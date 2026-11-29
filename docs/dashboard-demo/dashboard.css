@@ -878,6 +878,10 @@ textarea:focus-visible {
   overflow: hidden;
 }
 
+.analytics-drawer--top {
+  margin-bottom: 14px;
+}
+
 .analytics-drawer > summary {
   display: flex;
   align-items: center;

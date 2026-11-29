@@ -1231,18 +1231,6 @@ def render_librarian_workbench(
         )
     )
 
-    parts.append(
-        _render_view_tabs(
-            active_view=view,
-            open_total=open_total,
-            feedback_count=len(recent_feedbacks),
-            inbox_count=inbox_count,
-            show_closed=show_closed,
-        )
-    )
-
-    grid_parts: list[str] = []
-    split_bottom = show_inbox and show_feedback
     if show_cases:
         wait_panel = _render_wait_donut_panel(
             open_total=open_total,
@@ -1257,12 +1245,26 @@ def render_librarian_workbench(
             pace_fn=pace_fn,
             hbar_fn=hbar_fn,
         )
-        grid_parts.append(
-            '<details class="analytics-drawer">'
+        parts.append(
+            '<details class="analytics-drawer analytics-drawer--top" open>'
             "<summary>今日运行统计图表（待办结构 · 入队趋势 · 响应耗时分布）</summary>"
             f'<div class="analytics-drawer-body">{wait_panel}{charts_html}</div>'
             "</details>"
         )
+
+    parts.append(
+        _render_view_tabs(
+            active_view=view,
+            open_total=open_total,
+            feedback_count=len(recent_feedbacks),
+            inbox_count=inbox_count,
+            show_closed=show_closed,
+        )
+    )
+
+    grid_parts: list[str] = []
+    split_bottom = show_inbox and show_feedback
+    if show_cases:
         grid_parts.append(
             _render_open_todo_panel(
                 open_todo,
