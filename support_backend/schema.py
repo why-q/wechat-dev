@@ -443,4 +443,19 @@ CREATE TABLE IF NOT EXISTS preset_drafts (
 
 CREATE INDEX IF NOT EXISTS idx_preset_drafts_status
     ON preset_drafts(status, updated_at_epoch DESC);
+
+CREATE TABLE IF NOT EXISTS triage_feedback (
+    feedback_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL UNIQUE REFERENCES triage_runs(run_id) ON DELETE CASCADE,
+    expected_route TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    operator_username TEXT NOT NULL DEFAULT '',
+    created_at_epoch REAL NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    updated_at_epoch REAL NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_triage_feedback_updated
+    ON triage_feedback(updated_at_epoch DESC);
 """

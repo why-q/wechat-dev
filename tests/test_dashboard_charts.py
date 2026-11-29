@@ -335,7 +335,7 @@ class DashboardChartsTests(unittest.TestCase):
         self.assertNotIn("<body", html_out.lower())
         self.assertNotIn("<script", html_out.lower())
         # Semantic strings & XSS escaping
-        self.assertIn("微信接口已受理", html_out)
+        self.assertIn("实际发送", html_out)
         self.assertIn("影子模式", html_out)
         self.assertIn("metric-delta--warn", html_out)
         self.assertIn("含 1 紧急", html_out)
@@ -362,7 +362,7 @@ class DashboardChartsTests(unittest.TestCase):
         empty_out = render_admin_overview({}, reply_mode_text="")
         self.assertIn("metric-strip", empty_out)
         self.assertIn("dashboard-grid", empty_out)
-        self.assertIn("微信接口已受理", empty_out)
+        self.assertIn("实际发送", empty_out)
         self.assertIn("影子模式", empty_out)
         self.assertIn("暂无记录", empty_out)
         _assert_no_bad_numbers(self, empty_out)

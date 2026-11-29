@@ -176,7 +176,7 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn("影子模式", admin.text)
         self.assertIn("自动回复已关闭", admin.text)
         self.assertIn('href="/dashboard/librarian"', admin.text)
-        self.assertIn("微信接口已受理", admin.text)
+        self.assertIn("实际发送", admin.text)
         self.assertIn("1,234", _overview_panels({"inbound_categories": {"question": 1234}}))
 
         insecure = self.client.request(
@@ -422,6 +422,70 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn("工单已标记结案", after.text)
         self.assertIn("已在后台指引 &lt;挂失&gt;", after.text)
         self.assertNotIn("<挂失>", after.text)
+
+    def test_admin_triage_feedback_and_draft_preset_flow(self) -> None:
+        ing = self.store.ingest_event(
+            {
+                "to_user": "official-account",
+                "from_user": "reader_triage",
+                "msg_type": "text",
+                "msg_id": "m_triage_1",
+                "content": "静音舱怎么预约",
+            },
+            FilterDecision(category="question", reason="question", normalized_text="静音舱怎么预约"),
+        )
+        assert ing.batch is not None
+        run_id = self.store.record_triage_run(
+            batch_id=ing.batch.batch_id,
+            account_id="official-account",
+            reader_id="reader_triage",
+            generation=1,
+            clarified_already=False,
+            stage_path="tier2_error_fallback",
+            decision_route="public_qa",
+            decision_preset_id="",
+            decision_confidence=0.81,
+            decision_duration_ms=920,
+            preset_id="",
+            source_url="",
+            section_title="",
+            reply_preview="暂时无法解答，已转人工。",
+            staff_case_id=None,
+        )
+        base_headers = {
+            "content-type": "application/x-www-form-urlencoded",
+            "origin": "https://dashboard.example",
+            "sec-fetch-site": "same-origin",
+        }
+        save_fb = self.client.request(
+            "POST",
+            f"/dashboard/admin/triage/{run_id}/feedback",
+            body=urlencode({"expected_route": "corpus_gap", "note": "需补充静音舱预约说明"}).encode(),
+            headers={**base_headers, **self._request_headers("admin", "admin-test-password")},
+        )
+        self.assertEqual(save_fb.status_code, 303)
+        self.assertEqual(save_fb.headers["location"], "/dashboard/admin?result=triage-saved")
+
+        admin = self.client.request(
+            "GET",
+            "/dashboard/admin?result=triage-saved",
+            headers=self._request_headers("admin", "admin-test-password"),
+        )
+        self.assertEqual(admin.status_code, 200)
+        self.assertIn("静音舱怎么预约", admin.text)
+        self.assertIn("需补充静音舱预约说明", admin.text)
+        self.assertIn("已标注", admin.text)
+
+        draft_res = self.client.request(
+            "POST",
+            f"/dashboard/admin/triage/{run_id}/draft-preset",
+            headers={**base_headers, **self._request_headers("admin", "admin-test-password")},
+        )
+        self.assertEqual(draft_res.status_code, 303)
+        self.assertIn("/dashboard/presets?tab=draft", draft_res.headers["location"])
+        drafts = self.store.list_preset_drafts(status="draft")
+        self.assertEqual(len(drafts), 1)
+        self.assertEqual(drafts[0]["source_question"], "静音舱怎么预约")
 
 
 if __name__ == "__main__":

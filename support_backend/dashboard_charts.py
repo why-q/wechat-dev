@@ -897,13 +897,43 @@ def _render_alert_rows(alerts: Sequence[Any]) -> str:
     return f'<ol class="alert-list">{"".join(rows)}</ol>'
 
 
+_TRIAGE_FEEDBACK_OPTIONS = (
+    ("tier1_preset", "应走 T1 预设直返"),
+    ("tier2_rag", "应走 T2 语料检索"),
+    ("staff_action", "应转人工待办"),
+    ("corpus_gap", "0. 语料覆盖缺口"),
+    ("false_alarm", "误触发兜底/紧急"),
+    ("ok", "判定正确（留存样本）"),
+)
+_TRIAGE_FEEDBACK_LABELS = dict(_TRIAGE_FEEDBACK_OPTIONS)
+
+
 def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -> str:
-    """Render sanitized recent triage routing audit panel (metadata only, no PII)."""
+    """Render aligned triage routing audit table with inline diagnostic & correction drawers."""
     rows_clean = [row for row in recent_triage_runs if isinstance(row, Mapping)]
+    abnormal_count = sum(
+        1
+        for row in rows_clean
+        if str(row.get("severity") or "").strip().lower() in ("urgent", "ochre")
+        or "fallback" in str(row.get("stage_path") or "").lower()
+    )
+    filter_bar = (
+        '<div class="case-filter-toggle" id="triage-filter-bar" role="group" aria-label="分诊记录筛选">'
+        '<button type="button" class="triage-filter-btn" data-filter="all" aria-pressed="true">'
+        f"全部 ({_fmt_count(len(rows_clean))})</button>"
+        '<button type="button" class="triage-filter-btn" data-filter="abnormal" aria-pressed="false">'
+        f"仅看兜底与异常 ({_fmt_count(abnormal_count)})</button>"
+        "</div>"
+        if rows_clean
+        else ""
+    )
     header = (
         '<div class="panel-head">'
         '<h2 id="triage-audit-title">最近分诊路由审计</h2>'
-        f'<span class="period-chip">最近 {_fmt_count(len(rows_clean))} 次 · 仅路由元数据</span>'
+        '<div class="panel-head-actions">'
+        f"{filter_bar}"
+        f'<span class="period-chip">最近 {_fmt_count(len(rows_clean))} 次 · 点击行展开诊断</span>'
+        "</div>"
         "</div>"
     )
     if not rows_clean:
@@ -912,6 +942,17 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
             f'{header}<p class="panel-note">暂无分诊记录。</p>'
             "</section>"
         )
+
+    table_head = (
+        '<div class="triage-head" aria-hidden="true">'
+        "<span>时间</span>"
+        "<span>分诊路径</span>"
+        "<span>读者问题 / 命中摘要</span>"
+        "<span>决策模型</span>"
+        "<span>耗时</span>"
+        "<span>工单 / 编号</span>"
+        "</div>"
+    )
 
     items: list[str] = []
     for row in rows_clean:
@@ -922,56 +963,141 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
         severity = str(row.get("severity") or "muted").strip().lower()
         if severity not in ("good", "ochre", "urgent", "muted"):
             severity = "muted"
+        is_abnormal = severity in ("urgent", "ochre") or "fallback" in stage_path.lower()
+
+        preset_id = str(row.get("preset_id") or "").strip()
+        decision_preset_id = str(row.get("decision_preset_id") or "").strip()
+        section_title = str(row.get("section_title") or "").strip()
+        source_url = str(row.get("source_url") or "").strip()
+        decision_route = str(row.get("decision_route") or "").strip()
+        reader_text = str(row.get("reader_text") or "").strip()
+        reply_preview = str(row.get("reply_preview") or "").strip()
+        clarified = bool(row.get("clarified_already"))
 
         meta_parts: list[str] = []
-        preset_id = str(row.get("preset_id") or "").strip()
-        section_title = str(row.get("section_title") or "").strip()
-        decision_route = str(row.get("decision_route") or "").strip()
+        if reader_text:
+            flat_q = " ".join(reader_text.split())
+            meta_parts.append(flat_q[:46] + ("…" if len(flat_q) > 46 else ""))
         if preset_id:
             meta_parts.append(f"预设 {preset_id}")
         if section_title:
             meta_parts.append(f"出处「{section_title}」")
-        if decision_route:
-            conf = row.get("decision_confidence")
-            if conf is not None:
-                try:
-                    meta_parts.append(f"决策 {decision_route} ({float(conf):.2f})")
-                except (TypeError, ValueError):
-                    meta_parts.append(f"决策 {decision_route}")
-            else:
-                meta_parts.append(f"决策 {decision_route}")
-        if row.get("clarified_already"):
+        if clarified:
             meta_parts.append("澄清后续判")
         if not meta_parts and stage_path:
             meta_parts.append(stage_path)
 
+        decision_cell = "—"
+        if decision_route:
+            conf = row.get("decision_confidence")
+            if conf is not None:
+                try:
+                    decision_cell = f"{decision_route} · {float(conf):.2f}"
+                except (TypeError, ValueError):
+                    decision_cell = decision_route
+            else:
+                decision_cell = decision_route
+
         dur_ms = row.get("decision_duration_ms")
-        dur_html = ""
+        dur_text = "—"
         if dur_ms is not None:
             try:
-                dur_html = f'<span class="triage-ms">{int(dur_ms)}ms</span>'
+                dur_text = f"{int(dur_ms)}ms"
             except (TypeError, ValueError):
-                dur_html = ""
+                dur_text = "—"
 
         case_id = row.get("staff_case_id")
-        case_html = (
-            f'<span class="badge ochre">工单 #{int(case_id)}</span>'
-            if case_id is not None and _safe_int(case_id) > 0
+        has_case = case_id is not None and _safe_int(case_id) > 0
+        case_html = f'<span class="badge ochre">工单 #{int(case_id)}</span>' if has_case else ""
+
+        fb = row.get("audit_feedback") if isinstance(row.get("audit_feedback"), Mapping) else None
+        fb_route = str(fb.get("expected_route") or "").strip() if fb else ""
+        fb_note = str(fb.get("note") or "").strip() if fb else ""
+        fb_badge = (
+            f'<span class="badge good" title="已标注纠偏：{_escape(_TRIAGE_FEEDBACK_LABELS.get(fb_route, fb_route))}">已标注</span>'
+            if fb_route
             else ""
         )
 
+        # Expanded diagnostic details
+        diag_facts: list[str] = [f"<span>路径码：<code>{_escape(stage_path or '—')}</code></span>"]
+        if decision_route:
+            diag_facts.append(f"<span>决策路由：<code>{_escape(decision_cell)}</code></span>")
+        if decision_preset_id:
+            diag_facts.append(f"<span>模型建议预设：<code>{_escape(decision_preset_id)}</code></span>")
+        if preset_id:
+            diag_facts.append(f"<span>实际命中预设：<code>{_escape(preset_id)}</code></span>")
+        if section_title:
+            diag_facts.append(f"<span>命中章节：{_escape(section_title)}</span>")
+        if source_url:
+            diag_facts.append(f"<span>文档来源：<code>{_escape(source_url)}</code></span>")
+        if clarified:
+            diag_facts.append("<span>状态：已使用过澄清额度</span>")
+
+        opt_html = []
+        for val, lbl in _TRIAGE_FEEDBACK_OPTIONS:
+            sel = " selected" if val == fb_route else ""
+            opt_html.append(f'<option value="{_escape(val)}"{sel}>{_escape(lbl)}</option>')
+
+        draft_btn = (
+            f'<form method="post" action="/dashboard/admin/triage/{run_id}/draft-preset">'
+            '<button class="button button--quiet button--xs" type="submit">沉淀为 1. 标准模板草稿</button>'
+            "</form>"
+            if reader_text
+            else ""
+        )
+        case_link = (
+            '<a class="button button--quiet button--xs" href="/dashboard/librarian?view=cases">前往工单队列</a>'
+            if has_case
+            else ""
+        )
+
+        detail_body = (
+            '<div class="triage-detail-body">'
+            '<div class="triage-detail-grid">'
+            '<div class="triage-detail-block">'
+            '<span class="triage-detail-label">读者原话</span>'
+            f'<p class="triage-detail-text">{_escape(reader_text or "（无合并消息记录）")}</p>'
+            "</div>"
+            '<div class="triage-detail-block">'
+            '<span class="triage-detail-label">系统实际回复</span>'
+            f'<p class="triage-detail-text">{_escape(reply_preview or "（无回复预览）")}</p>'
+            "</div>"
+            "</div>"
+            f'<div class="triage-detail-facts">{"".join(diag_facts)}</div>'
+            '<div class="triage-correct-bar">'
+            f'<form class="triage-feedback-form" method="post" action="/dashboard/admin/triage/{run_id}/feedback">'
+            '<select class="form-control" name="expected_route" aria-label="期望路由">'
+            f'{"".join(opt_html)}'
+            "</select>"
+            f'<input class="form-control" type="text" name="note" value="{_escape(fb_note)}" maxlength="500" '
+            'placeholder="备注误判原因或期望改法（选填，入离线评测集）">'
+            '<button class="button button--xs" type="submit">保存纠偏标注</button>'
+            "</form>"
+            f'<div class="triage-quick-links">{draft_btn}{case_link}</div>'
+            "</div>"
+            "</div>"
+        )
+
         items.append(
-            '<li class="triage-row">'
-            f'<time class="inbox-time">{_escape(time_utc8)}</time>'
-            f'<span class="badge {_escape(severity)}">{_escape(stage_label)}</span>'
+            f'<li class="triage-item" data-abnormal="{"1" if is_abnormal else "0"}">'
+            '<details class="triage-details">'
+            '<summary class="triage-row">'
+            f'<time class="triage-col-time">{_escape(time_utc8)}</time>'
+            f'<span class="triage-col-stage"><span class="badge {_escape(severity)}">{_escape(stage_label)}</span></span>'
             f'<span class="triage-meta">{_escape(" · ".join(meta_parts))}</span>'
-            f'<span class="triage-tail">{dur_html}{case_html}<span class="triage-id">#{run_id}</span></span>'
+            f'<span class="triage-col-decision">{_escape(decision_cell)}</span>'
+            f'<span class="triage-ms">{_escape(dur_text)}</span>'
+            f'<span class="triage-tail">{fb_badge}{case_html}<span class="triage-id">#{run_id}</span></span>'
+            "</summary>"
+            f"{detail_body}"
+            "</details>"
             "</li>"
         )
 
     return (
         '<section class="panel panel--span-12" aria-labelledby="triage-audit-title">'
-        f'{header}<ol class="triage-list">{"".join(items)}</ol>'
+        f'{header}{table_head}<ol class="triage-list">{"".join(items)}</ol>'
         "</section>"
     )
 
@@ -1197,7 +1323,6 @@ def render_admin_overview(analytics: dict[str, Any], *, reply_mode_text: str) ->
         f'<span class="period-chip">{outcome_chip}</span>'
         "</div>"
         f"{reply_donut}"
-        '<p class="panel-footnote">实际发送指微信接口已受理（不代表已读） · 影子模式仅记录未发信</p>'
         "</section>"
     )
 
@@ -1293,7 +1418,7 @@ def render_admin_overview(analytics: dict[str, Any], *, reply_mode_text: str) ->
 
     panel_triage = render_triage_audit_panel(recent_triage_runs)
     grid = (
-        '<div class="dashboard-grid" aria-label="运营图表">'
+        '<div class="dashboard-grid dashboard-grid--admin" aria-label="运营图表">'
         f"{panel_trend}{panel_hourly}{panel_outcomes}"
         f"{panel_categories}{panel_routing}{panel_operations}"
         f"{panel_triage}"

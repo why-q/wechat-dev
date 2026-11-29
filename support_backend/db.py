@@ -2597,17 +2597,62 @@ class SupportStore:
                 "tier2_error_fallback": ("检索异常兜底", "urgent"),
                 "tier2_unavailable_fallback": ("检索不可用", "urgent"),
             }
-            recent_triage_runs: list[dict[str, Any]] = []
-            for row in self._conn.execute(
+            triage_rows = self._conn.execute(
                 """
                 SELECT run_id, batch_id, clarified_already, stage_path, decision_route,
-                       decision_confidence, decision_duration_ms, preset_id, section_title,
+                       decision_preset_id, decision_confidence, decision_duration_ms,
+                       preset_id, source_url, section_title, reply_preview,
                        staff_case_id, created_at_epoch
                 FROM triage_runs
                 ORDER BY run_id DESC
-                LIMIT 15
+                LIMIT 20
                 """
-            ).fetchall():
+            ).fetchall()
+
+            triage_batch_ids = list({int(r["batch_id"]) for r in triage_rows if r["batch_id"] is not None})
+            reader_text_by_batch: dict[int, str] = {}
+            if triage_batch_ids:
+                placeholders = ",".join("?" for _ in triage_batch_ids)
+                msg_groups: dict[int, list[str]] = {bid: [] for bid in triage_batch_ids}
+                for mrow in self._conn.execute(
+                    f"""
+                    SELECT batch_id, text_content
+                    FROM batch_messages
+                    WHERE batch_id IN ({placeholders})
+                    ORDER BY received_at_epoch ASC, event_seq ASC
+                    """,
+                    triage_batch_ids,
+                ).fetchall():
+                    bid = int(mrow["batch_id"])
+                    txt = str(mrow["text_content"] or "").strip()
+                    if txt and bid in msg_groups:
+                        msg_groups[bid].append(txt)
+                for bid, texts in msg_groups.items():
+                    reader_text_by_batch[bid] = "\n".join(texts)
+
+            triage_run_ids = [int(r["run_id"]) for r in triage_rows]
+            feedback_by_run: dict[int, dict[str, Any]] = {}
+            if triage_run_ids:
+                placeholders = ",".join("?" for _ in triage_run_ids)
+                for frow in self._conn.execute(
+                    f"""
+                    SELECT run_id, expected_route, note, operator_username, updated_at_utc
+                    FROM triage_feedback
+                    WHERE run_id IN ({placeholders})
+                    """,
+                    triage_run_ids,
+                ).fetchall():
+                    feedback_by_run[int(frow["run_id"])] = {
+                        "expected_route": str(frow["expected_route"] or ""),
+                        "note": str(frow["note"] or ""),
+                        "operator_username": str(frow["operator_username"] or ""),
+                        "updated_at_utc": str(frow["updated_at_utc"] or ""),
+                    }
+
+            recent_triage_runs: list[dict[str, Any]] = []
+            for row in triage_rows:
+                rid = int(row["run_id"])
+                bid = int(row["batch_id"])
                 stage = str(row["stage_path"] or "")
                 label, severity = stage_meta.get(stage, (stage or "未知路径", "muted"))
                 ep = float(row["created_at_epoch"])
@@ -2615,19 +2660,24 @@ class SupportStore:
                 dur_val = row["decision_duration_ms"]
                 recent_triage_runs.append(
                     {
-                        "run_id": int(row["run_id"]),
-                        "batch_id": int(row["batch_id"]),
+                        "run_id": rid,
+                        "batch_id": bid,
                         "time_utc8": _epoch_to_utc8(ep).strftime("%m-%d %H:%M"),
                         "stage_path": stage,
                         "stage_label": label,
                         "severity": severity,
                         "decision_route": str(row["decision_route"] or ""),
+                        "decision_preset_id": str(row["decision_preset_id"] or ""),
                         "decision_confidence": round(float(conf_val), 2) if conf_val is not None else None,
                         "decision_duration_ms": int(dur_val) if dur_val is not None else None,
                         "preset_id": str(row["preset_id"] or ""),
+                        "source_url": str(row["source_url"] or ""),
                         "section_title": str(row["section_title"] or ""),
+                        "reply_preview": str(row["reply_preview"] or ""),
+                        "reader_text": reader_text_by_batch.get(bid, ""),
                         "clarified_already": bool(row["clarified_already"]),
                         "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
+                        "audit_feedback": feedback_by_run.get(rid),
                     }
                 )
 
@@ -2653,6 +2703,124 @@ class SupportStore:
                 "open_cases": open_cases,
                 "recent_alerts": recent_alerts,
                 "recent_triage_runs": recent_triage_runs,
+            }
+
+    def get_triage_run(self, run_id: int) -> dict[str, Any] | None:
+        """Fetch a single triage run with merged reader_text and audit feedback (no reader_id)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT run_id, batch_id, clarified_already, stage_path, decision_route,
+                       decision_preset_id, decision_confidence, decision_duration_ms,
+                       preset_id, source_url, section_title, reply_preview,
+                       staff_case_id, created_at_epoch, created_at_utc
+                FROM triage_runs
+                WHERE run_id = ?
+                """,
+                (int(run_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            bid = int(row["batch_id"])
+            msg_rows = self._conn.execute(
+                "SELECT text_content FROM batch_messages WHERE batch_id = ? ORDER BY received_at_epoch ASC, event_seq ASC",
+                (bid,),
+            ).fetchall()
+            reader_text = "\n".join(
+                str(m["text_content"] or "").strip() for m in msg_rows if str(m["text_content"] or "").strip()
+            )
+            fb_row = self._conn.execute(
+                """
+                SELECT expected_route, note, operator_username, updated_at_utc
+                FROM triage_feedback
+                WHERE run_id = ?
+                """,
+                (int(run_id),),
+            ).fetchone()
+            fb = (
+                {
+                    "expected_route": str(fb_row["expected_route"] or ""),
+                    "note": str(fb_row["note"] or ""),
+                    "operator_username": str(fb_row["operator_username"] or ""),
+                    "updated_at_utc": str(fb_row["updated_at_utc"] or ""),
+                }
+                if fb_row is not None
+                else None
+            )
+            return {
+                "run_id": int(row["run_id"]),
+                "batch_id": bid,
+                "stage_path": str(row["stage_path"] or ""),
+                "decision_route": str(row["decision_route"] or ""),
+                "decision_preset_id": str(row["decision_preset_id"] or ""),
+                "decision_confidence": row["decision_confidence"],
+                "decision_duration_ms": row["decision_duration_ms"],
+                "preset_id": str(row["preset_id"] or ""),
+                "source_url": str(row["source_url"] or ""),
+                "section_title": str(row["section_title"] or ""),
+                "reply_preview": str(row["reply_preview"] or ""),
+                "reader_text": reader_text,
+                "clarified_already": bool(row["clarified_already"]),
+                "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
+                "created_at_utc": str(row["created_at_utc"] or ""),
+                "audit_feedback": fb,
+            }
+
+    def upsert_triage_feedback(
+        self,
+        *,
+        run_id: int,
+        expected_route: str,
+        note: str = "",
+        operator_username: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Record or update admin misroute feedback for a triage run."""
+        clean_route = str(expected_route or "").strip()
+        if not clean_route:
+            raise ValueError("expected_route is required")
+        clean_note = str(note or "").strip()[:500]
+        clean_op = str(operator_username or "").strip()[:64]
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT 1 FROM triage_runs WHERE run_id = ?",
+                (int(run_id),),
+            ).fetchone()
+            if exists is None:
+                return None
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO triage_feedback(
+                        run_id, expected_route, note, operator_username,
+                        created_at_epoch, created_at_utc, updated_at_epoch, updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        expected_route = excluded.expected_route,
+                        note = excluded.note,
+                        operator_username = excluded.operator_username,
+                        updated_at_epoch = excluded.updated_at_epoch,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        int(run_id),
+                        clean_route,
+                        clean_note,
+                        clean_op,
+                        now_val,
+                        now_utc,
+                        now_val,
+                        now_utc,
+                    ),
+                )
+            return {
+                "run_id": int(run_id),
+                "expected_route": clean_route,
+                "note": clean_note,
+                "operator_username": clean_op,
+                "updated_at_utc": now_utc,
             }
 
     def dashboard_librarian_analytics(

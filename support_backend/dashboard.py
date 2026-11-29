@@ -65,7 +65,7 @@ _ADMIN_ALLOWLIST_SCRIPT = (
     "var b=[].slice.call(document.querySelectorAll('.allowlist-check'));"
     "var c=document.getElementById('selected-count');"
     "var d=document.getElementById('batch-remove-details');"
-    "if(!a||!b.length)return;"
+    "if(a&&b.length){"
     "function s(){"
     "var n=b.filter(function(x){return x.checked;}).length;"
     "a.checked=n===b.length;"
@@ -76,6 +76,19 @@ _ADMIN_ALLOWLIST_SCRIPT = (
     "a.addEventListener('change',function(){b.forEach(function(x){x.checked=a.checked;});s();});"
     "b.forEach(function(x){x.addEventListener('change',s);});"
     "s();"
+    "}"
+    "var tf=document.getElementById('triage-filter-bar');"
+    "if(tf){"
+    "var btns=[].slice.call(tf.querySelectorAll('.triage-filter-btn'));"
+    "var rows=[].slice.call(document.querySelectorAll('.triage-item'));"
+    "btns.forEach(function(btn){"
+    "btn.addEventListener('click',function(){"
+    "var mode=btn.getAttribute('data-filter')||'all';"
+    "btns.forEach(function(x){x.setAttribute('aria-pressed',x===btn?'true':'false');});"
+    "rows.forEach(function(r){r.hidden=(mode==='abnormal'&&r.getAttribute('data-abnormal')!=='1');});"
+    "});"
+    "});"
+    "}"
     "})();"
 )
 _ADMIN_SCRIPT_SHA256 = base64.b64encode(
@@ -829,9 +842,13 @@ _ADMIN_RESULT_NOTICES = {
     "existing": "条目已存在，已更新来源。",
     "removed": "已移出动态名单。",
     "batch-removed": "已批量移出选中的动态名单条目。",
-    "not-found": "没有找到该动态条目。",
+    "triage-saved": "分诊纠偏标注已保存（可用于后续离线评测与路由调优）。",
+    "not-found": "没有找到该记录。",
     "invalid": "操作未执行，请先勾选条目或检查输入。",
 }
+_VALID_TRIAGE_FEEDBACK_ROUTES = frozenset(
+    {"tier1_preset", "tier2_rag", "staff_action", "corpus_gap", "false_alarm", "ok"}
+)
 _USER_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "created": ("馆员账号已创建。", "info"),
     "updated": ("账号权限与状态已保存。", "info"),
@@ -1474,6 +1491,76 @@ def create_dashboard_router(
             created_by=principal.username,
         )
         return _redirect_librarian("draft-created", view=view, show_closed=show_closed)
+
+    @router.post("/dashboard/admin/triage/{run_id}/feedback")
+    async def save_triage_feedback(request: Request, run_id: int) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "admin access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        expected_route = form.get("expected_route", "").strip()
+        note = form.get("note", "").strip()
+        if expected_route not in _VALID_TRIAGE_FEEDBACK_ROUTES or len(note) > _MAX_NOTE_LENGTH:
+            return _redirect_admin("invalid")
+        saved = store.upsert_triage_feedback(
+            run_id=run_id,
+            expected_route=expected_route,
+            note=note,
+            operator_username=principal.username,
+        )
+        if saved is None:
+            return _redirect_admin("not-found")
+        return _redirect_admin("triage-saved")
+
+    @router.post("/dashboard/admin/triage/{run_id}/draft-preset")
+    async def draft_preset_from_triage(request: Request, run_id: int) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "admin access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        run = store.get_triage_run(run_id)
+        if run is None:
+            return _redirect_admin("not-found")
+        question = str(run.get("reader_text") or "").strip()
+        if not question:
+            return _redirect_admin("invalid")
+        staff_reply = str(run.get("reply_preview") or "").strip() or "（请管理员补充标准回复正文）"
+        catalog = _active_preset_catalog(request)
+        proposal = await asyncio.to_thread(
+            generate_preset_proposal,
+            question=question,
+            staff_reply=staff_reply,
+            catalog=catalog,
+            llm_fn=preset_generator_llm_fn,
+        )
+        store.create_preset_draft(
+            source_case_id=run.get("staff_case_id"),
+            source_question=question,
+            staff_reply=staff_reply,
+            mode=proposal.mode,
+            target_preset_id=proposal.target_preset_id,
+            preset_id=proposal.preset_id,
+            title=proposal.title,
+            aliases=proposal.aliases,
+            applicability=proposal.applicability,
+            body=proposal.body,
+            ai_generation_note=proposal.note,
+            created_by=principal.username,
+        )
+        return _redirect_presets("saved", tab="draft")
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/reply")
     async def reply_inbox_from_dashboard(
