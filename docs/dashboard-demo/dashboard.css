@@ -760,7 +760,26 @@ textarea:focus-visible {
   grid-column: span 4;
 }
 
-/* Workbench Bounded Panels: prevent long message walls on "all" view */
+/* Workbench Bounded Symmetric 6:6 Panels: exact column & height alignment */
+.dashboard-grid--workbench {
+  align-items: stretch;
+}
+
+.dashboard-grid--workbench > .panel--queue-main,
+.dashboard-grid--workbench > .panel--inbox-split,
+.dashboard-grid--workbench > .panel--feedback-split,
+.dashboard-grid--workbench > .panel--recent-closed {
+  grid-column: span 6;
+  display: flex;
+  flex-direction: column;
+}
+
+.dashboard-grid--workbench > #inbox > .panel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
 .dashboard-grid--workbench .panel--queue-main > .queue-list {
   max-height: 480px;
   overflow-y: auto;
@@ -1870,6 +1889,29 @@ textarea.form-control {
   font-size: 13px;
 }
 
+.alert-row:has(> time) {
+  display: grid;
+  grid-template-columns: 44px 56px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.alert-row > time {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.alert-row:has(> time) > .badge {
+  justify-content: center;
+}
+
+.alert-row:has(> time) > .alert-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .alert-row:last-child {
   border-bottom: 0;
 }
@@ -2607,6 +2649,10 @@ textarea.form-control {
   .panel--inbox-split,
   .panel--feedback-split,
   .panel--recent-closed,
+  .dashboard-grid--workbench > .panel--queue-main,
+  .dashboard-grid--workbench > .panel--inbox-split,
+  .dashboard-grid--workbench > .panel--feedback-split,
+  .dashboard-grid--workbench > .panel--recent-closed,
   .analytics-drawer-body > .panel {
     grid-column: span 12;
   }
