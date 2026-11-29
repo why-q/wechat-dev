@@ -1100,22 +1100,37 @@ textarea.form-control {
 .case-filter-toggle {
   display: inline-flex;
   align-items: center;
-  padding: 4px 10px;
+  gap: 4px;
+  padding: 3px;
   border-radius: var(--radius-small);
-  border: 1px solid var(--rule-strong);
-  background: var(--surface);
-  color: var(--body-ink);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+}
+
+.case-filter-toggle a {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 4px;
+  color: var(--muted);
   font-size: 12px;
   font-weight: 550;
   text-decoration: none;
-  transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
+  white-space: nowrap;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+
+.case-filter-toggle a[aria-current="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
 }
 
 @media (hover: hover) {
-  .case-filter-toggle:hover {
-    background: var(--surface-hover);
-    border-color: var(--ink);
+  .case-filter-toggle a:hover:not([aria-current="true"]) {
     color: var(--ink);
+    background: var(--surface-hover);
   }
 }
 
