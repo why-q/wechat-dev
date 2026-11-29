@@ -521,15 +521,15 @@ textarea:focus-visible {
 .metric-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 16px;
+  gap: 10px;
+  margin-bottom: 12px;
 }
 
 .metric {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 14px 16px;
+  gap: 4px;
+  padding: 11px 14px;
   background: var(--surface);
   border: 1px solid var(--rule);
   border-radius: var(--radius-medium);
@@ -580,7 +580,7 @@ textarea:focus-visible {
 .metric-value {
   margin: 0;
   color: var(--ink);
-  font-size: 26px;
+  font-size: 22px;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.1;
@@ -723,17 +723,26 @@ textarea:focus-visible {
   grid-column: span 12;
 }
 
-.panel--span-8,
-.panel--queue-main {
+.panel--span-8 {
   grid-column: span 8;
 }
 
-.panel--span-7 {
+.panel--span-7,
+.panel--queue-main {
   grid-column: span 7;
 }
 
-.panel--span-5 {
+.panel--span-6,
+.panel--feedback-split,
+.panel--recent-closed {
+  grid-column: span 6;
+  min-width: 0;
+}
+
+.panel--span-5,
+.panel--inbox-split {
   grid-column: span 5;
+  min-width: 0;
 }
 
 .panel--span-4,
@@ -751,14 +760,28 @@ textarea:focus-visible {
   grid-column: span 4;
 }
 
-.panel--inbox-split {
-  grid-column: span 7;
-  min-width: 0;
+/* Workbench Bounded Panels: prevent long message walls on "all" view */
+.dashboard-grid--workbench .panel--queue-main > .queue-list {
+  max-height: 480px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
-.panel--feedback-split {
-  grid-column: span 5;
-  min-width: 0;
+.dashboard-grid--workbench #inbox .case-list {
+  max-height: 480px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.dashboard-grid--workbench #feedback .case-list,
+.dashboard-grid--workbench .panel--recent-closed .alert-list {
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.analytics-drawer-body > .panel {
+  grid-column: span 4;
 }
 
 .right-stack {
@@ -1102,18 +1125,28 @@ textarea.form-control {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 
 .queue-row {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border-radius: var(--radius-medium);
+  gap: 6px;
+  padding: 11px 14px;
+  border-radius: var(--radius-small);
   border: 1px solid var(--rule);
   background: var(--surface-tint);
   transition: border-color 150ms var(--ease);
+}
+
+.queue-preview {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .queue-row:hover {
@@ -2492,6 +2525,7 @@ textarea.form-control {
   .panel--span-8,
   .panel--queue-main,
   .panel--span-7,
+  .panel--span-6,
   .panel--span-5,
   .panel--span-4,
   .right-stack,
@@ -2499,7 +2533,9 @@ textarea.form-control {
   .panel--outcomes,
   .panel--operations,
   .panel--inbox-split,
-  .panel--feedback-split {
+  .panel--feedback-split,
+  .panel--recent-closed,
+  .analytics-drawer-body > .panel {
     grid-column: span 12;
   }
 }

@@ -677,6 +677,7 @@ def _render_emergency_banners(
             if can_close
             else ""
         )
+        open_attr = " open" if idx == 0 else ""
         banners.append(
             f'<section class="urgent-banner" aria-labelledby="{heading_id}">'
             '<div class="urgent-banner-head">'
@@ -688,7 +689,7 @@ def _render_emergency_banners(
             "</div>"
             '<div class="urgent-banner-meta"><span>已发紧急联系方式</span></div>'
             "</div>"
-            '<details class="queue-details" open>'
+            f'<details class="queue-details"{open_attr}>'
             f"<summary>{details_label}</summary>"
             f"{thread_html}{reply_html}{close_html}"
             "</details>"
@@ -815,9 +816,14 @@ def _render_open_todo_panel(
         if show_closed
         else ""
     )
+    panel_cls = (
+        "panel panel--span-12 panel--queue-main"
+        if active_view == "cases"
+        else "panel panel--span-7 panel--queue-main"
+    )
     if not open_todo:
         return (
-            '<section class="panel panel--span-8 panel--queue-main" aria-labelledby="queue-title">'
+            f'<section class="{panel_cls}" aria-labelledby="queue-title">'
             f"{header}"
             '<p class="panel-note">当前没有未结普通待办。</p>'
             f"{closed_html}"
@@ -827,8 +833,11 @@ def _render_open_todo_panel(
     max_wait = max((max(0, _int(case.get("wait_minutes"))) for case in open_todo), default=0)
     details_label = _details_summary_label(can_reply=can_reply, can_close=can_close, is_open=True)
     rows: list[str] = []
-    for idx, case in enumerate(open_todo):
+    for case in open_todo:
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "未命名待办"), limit=48)
+        latest_raw = str(case.get("latest_message") or "").strip()
+        preview_text = _truncate(latest_raw, limit=68) if latest_raw and latest_raw != summary else ""
+        preview_html = f'<p class="queue-preview">{_esc(preview_text)}</p>' if preview_text else ""
         raw_kind = str(case.get("case_kind") or "staff_todo").strip().lower()
         kind_label = _CASE_KIND_LABELS.get(raw_kind, raw_kind or "待办")
         created_hm = _extract_hm(case.get("created_hm") or case.get("created_at_utc8"))
@@ -867,7 +876,6 @@ def _render_open_todo_panel(
             if can_close
             else ""
         )
-        open_attr = " open" if idx < 3 else ""
         rows.append(
             '<li class="queue-row">'
             '<div class="queue-row-head">'
@@ -884,7 +892,8 @@ def _render_open_todo_panel(
             f"{priority_badge}"
             "</div>"
             "</div>"
-            f'<details class="queue-details"{open_attr}>'
+            f"{preview_html}"
+            '<details class="queue-details">'
             f"<summary>{details_label}</summary>"
             f"{thread_html}{reply_html}{close_html}"
             "</details>"
@@ -892,17 +901,16 @@ def _render_open_todo_panel(
         )
 
     return (
-        '<section class="panel panel--span-8 panel--queue-main" aria-labelledby="queue-title">'
+        f'<section class="{panel_cls}" aria-labelledby="queue-title">'
         f'{header}<ol class="queue-list">{"".join(rows)}</ol>{closed_html}'
         "</section>"
     )
 
 
-def _render_right_stack(
+def _render_wait_donut_panel(
     *,
     open_total: int,
     wait_buckets: Mapping[str, Any],
-    recent_closed: Sequence[Mapping[str, Any]],
     donut_fn: Callable[..., str],
 ) -> str:
     emg = max(0, _int(wait_buckets.get("emergency")))
@@ -925,8 +933,8 @@ def _render_right_stack(
         center_label="待跟进",
         aria_label=donut_aria,
     )
-    wait_panel = (
-        '<section class="panel" aria-labelledby="wait-dist-title">'
+    return (
+        '<section class="panel panel--span-4" aria-labelledby="wait-dist-title">'
         '<div class="panel-head">'
         '<h2 id="wait-dist-title">待办结构</h2>'
         f'<span class="period-chip">{open_total} 项未结</span>'
@@ -935,6 +943,12 @@ def _render_right_stack(
         "</section>"
     )
 
+
+def _render_recent_closed_panel(
+    recent_closed: Sequence[Mapping[str, Any]],
+    *,
+    split: bool = False,
+) -> str:
     shown_closed = list(recent_closed[:6])
     if not shown_closed:
         closed_body = '<p class="panel-note">暂无已结工单</p>'
@@ -956,8 +970,9 @@ def _render_right_stack(
             )
         closed_body = f'<ul class="alert-list">{"".join(items)}</ul>'
 
-    closed_panel = (
-        '<section class="panel" aria-labelledby="closed-title">'
+    panel_cls = "panel panel--recent-closed" if split else "panel panel--span-12"
+    return (
+        f'<section class="{panel_cls}" aria-labelledby="closed-title">'
         '<div class="panel-head">'
         '<h2 id="closed-title">最近已结工单</h2>'
         f'<span class="badge good">{len(recent_closed)} 条</span>'
@@ -965,7 +980,6 @@ def _render_right_stack(
         f"{closed_body}"
         "</section>"
     )
-    return f'<div class="right-stack">{wait_panel}{closed_panel}</div>'
 
 
 def _render_charts_row(
@@ -1228,6 +1242,7 @@ def render_librarian_workbench(
     )
 
     grid_parts: list[str] = []
+    split_bottom = show_inbox and show_feedback
     if show_cases:
         grid_parts.append(
             _render_open_todo_panel(
@@ -1240,21 +1255,18 @@ def render_librarian_workbench(
                 can_draft_preset=can_draft_preset,
             )
         )
-        grid_parts.append(
-            _render_right_stack(
-                open_total=open_total,
-                wait_buckets=wait_buckets,
-                recent_closed=recent_closed,
-                donut_fn=donut_fn,
-            )
-        )
-    split_bottom = show_inbox and show_feedback
     if show_inbox:
         inbox_cls = "panel--inbox-split" if split_bottom else "panel--span-12"
         grid_parts.append(f'<div id="inbox" class="{inbox_cls}">{inbox_html}</div>')
     if show_feedback:
         grid_parts.append(_render_feedback_panel(recent_feedbacks, split=split_bottom))
     if show_cases:
+        grid_parts.append(_render_recent_closed_panel(recent_closed, split=split_bottom))
+        wait_panel = _render_wait_donut_panel(
+            open_total=open_total,
+            wait_buckets=wait_buckets,
+            donut_fn=donut_fn,
+        )
         charts_html = _render_charts_row(
             hourly_pace=hourly_pace,
             today_stats=today_stats,
@@ -1265,10 +1277,11 @@ def render_librarian_workbench(
         )
         grid_parts.append(
             '<details class="analytics-drawer">'
-            "<summary>今日运行统计图表（入队趋势 · 响应耗时分布）</summary>"
-            f'<div class="analytics-drawer-body">{charts_html}</div>'
+            "<summary>今日运行统计图表（待办结构 · 入队趋势 · 响应耗时分布）</summary>"
+            f'<div class="analytics-drawer-body">{wait_panel}{charts_html}</div>'
             "</details>"
         )
 
-    parts.append(f'<div class="dashboard-grid">{"".join(grid_parts)}</div>')
+    grid_cls = "dashboard-grid dashboard-grid--workbench" if view == "all" else "dashboard-grid"
+    parts.append(f'<div class="{grid_cls}">{"".join(grid_parts)}</div>')
     return "".join(parts)
