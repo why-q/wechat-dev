@@ -1231,26 +1231,25 @@ def render_librarian_workbench(
         )
     )
 
-    if show_cases:
-        wait_panel = _render_wait_donut_panel(
-            open_total=open_total,
-            wait_buckets=wait_buckets,
-            donut_fn=donut_fn,
-        )
-        charts_html = _render_charts_row(
-            hourly_pace=hourly_pace,
-            today_stats=today_stats,
-            response_stats=response_stats,
-            latency_buckets=latency_buckets,
-            pace_fn=pace_fn,
-            hbar_fn=hbar_fn,
-        )
-        parts.append(
-            '<details class="analytics-drawer analytics-drawer--top" open>'
-            "<summary>今日运行统计图表（待办结构 · 入队趋势 · 响应耗时分布）</summary>"
-            f'<div class="analytics-drawer-body">{wait_panel}{charts_html}</div>'
-            "</details>"
-        )
+    wait_panel = _render_wait_donut_panel(
+        open_total=open_total,
+        wait_buckets=wait_buckets,
+        donut_fn=donut_fn,
+    )
+    charts_html = _render_charts_row(
+        hourly_pace=hourly_pace,
+        today_stats=today_stats,
+        response_stats=response_stats,
+        latency_buckets=latency_buckets,
+        pace_fn=pace_fn,
+        hbar_fn=hbar_fn,
+    )
+    parts.append(
+        '<details class="analytics-drawer analytics-drawer--top" open>'
+        "<summary>今日运行统计图表（待办结构 · 入队趋势 · 响应耗时分布）</summary>"
+        f'<div class="analytics-drawer-body">{wait_panel}{charts_html}</div>'
+        "</details>"
+    )
 
     parts.append(
         _render_view_tabs(
