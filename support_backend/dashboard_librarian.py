@@ -485,6 +485,8 @@ def _render_close_form(case_id: object, *, active_view: str, show_closed: bool =
     safe_id = _safe_case_id(case_id)
     show_val = "all" if show_closed else "open"
     return (
+        '<details class="case-close-details">'
+        "<summary>无回复直接结案…</summary>"
         f'<form class="case-close-form" method="post" action="/dashboard/librarian/cases/{safe_id}/close">'
         f'<input type="hidden" name="view" value="{_esc(active_view)}">'
         f'<input type="hidden" name="show" value="{show_val}">'
@@ -492,8 +494,9 @@ def _render_close_form(case_id: object, *, active_view: str, show_closed: bool =
         'placeholder="填写处理结果或备注（选填）">'
         '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
         "确认已在公众号后台回复/处置</label>"
-        '<button class="button button--quiet" type="submit">标记结案</button>'
+        '<button class="button button--quiet button--xs" type="submit">标记结案</button>'
         "</form>"
+        "</details>"
     )
 
 
@@ -676,6 +679,7 @@ def _render_emergency_banners(
         )
         banners.append(
             f'<section class="urgent-banner" aria-labelledby="{heading_id}">'
+            '<div class="urgent-banner-head">'
             '<div class="urgent-banner-main">'
             '<span class="urgent-dot" aria-hidden="true"></span>'
             '<span class="badge urgent">紧急</span>'
@@ -683,7 +687,8 @@ def _render_emergency_banners(
             f'<span class="urgent-banner-desc">{_esc(" · ".join(desc_parts))}</span>'
             "</div>"
             '<div class="urgent-banner-meta"><span>已发紧急联系方式</span></div>'
-            '<details class="queue-details">'
+            "</div>"
+            '<details class="queue-details" open>'
             f"<summary>{details_label}</summary>"
             f"{thread_html}{reply_html}{close_html}"
             "</details>"
@@ -822,7 +827,7 @@ def _render_open_todo_panel(
     max_wait = max((max(0, _int(case.get("wait_minutes"))) for case in open_todo), default=0)
     details_label = _details_summary_label(can_reply=can_reply, can_close=can_close, is_open=True)
     rows: list[str] = []
-    for case in open_todo:
+    for idx, case in enumerate(open_todo):
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "未命名待办"), limit=48)
         raw_kind = str(case.get("case_kind") or "staff_todo").strip().lower()
         kind_label = _CASE_KIND_LABELS.get(raw_kind, raw_kind or "待办")
@@ -862,19 +867,24 @@ def _render_open_todo_panel(
             if can_close
             else ""
         )
+        open_attr = " open" if idx < 3 else ""
         rows.append(
             '<li class="queue-row">'
+            '<div class="queue-row-head">'
             '<div class="queue-title-line">'
             f"<h3>{_esc(summary)}</h3>"
             f'<span class="badge muted">{_esc(kind_label)}</span>'
             f"{time_html}"
             "</div>"
+            '<div class="queue-row-meta">'
             '<div class="wait-cell">'
             f'<div class="{wait_cls}"><span>等待</span><strong>{wait_min}分</strong></div>'
             f'<span class="bar-track" aria-hidden="true"><span class="{bar_cls}" style="--bar-size: {bar_pct}%"></span></span>'
             "</div>"
             f"{priority_badge}"
-            '<details class="queue-details">'
+            "</div>"
+            "</div>"
+            f'<details class="queue-details"{open_attr}>'
             f"<summary>{details_label}</summary>"
             f"{thread_html}{reply_html}{close_html}"
             "</details>"
@@ -1169,15 +1179,23 @@ def render_librarian_workbench(
     pace_fn = render_pace_fn or _default_pace_chart
     hbar_fn = render_hbar_fn or _default_hbar
 
-    parts: list[str] = [
-        _render_view_tabs(
-            active_view=view,
-            open_total=open_total,
-            feedback_count=len(recent_feedbacks),
-            inbox_count=inbox_count,
-            show_closed=show_closed,
+    show_cases = view in ("all", "cases")
+    show_feedback = view in ("all", "feedback")
+    show_inbox = view in ("all", "inbox")
+
+    parts: list[str] = []
+
+    if show_cases and open_emergency:
+        parts.append(
+            _render_emergency_banners(
+                open_emergency,
+                active_view=view,
+                show_closed=show_closed,
+                can_reply=can_reply,
+                can_close=can_close,
+                can_draft_preset=can_draft_preset,
+            )
         )
-    ]
 
     clean_notice = str(notice or "").strip()
     if clean_notice:
@@ -1199,21 +1217,15 @@ def render_librarian_workbench(
         )
     )
 
-    show_cases = view in ("all", "cases")
-    show_feedback = view in ("all", "feedback")
-    show_inbox = view in ("all", "inbox")
-
-    if show_cases and open_emergency:
-        parts.append(
-            _render_emergency_banners(
-                open_emergency,
-                active_view=view,
-                show_closed=show_closed,
-                can_reply=can_reply,
-                can_close=can_close,
-                can_draft_preset=can_draft_preset,
-            )
+    parts.append(
+        _render_view_tabs(
+            active_view=view,
+            open_total=open_total,
+            feedback_count=len(recent_feedbacks),
+            inbox_count=inbox_count,
+            show_closed=show_closed,
         )
+    )
 
     grid_parts: list[str] = []
     if show_cases:
@@ -1236,22 +1248,27 @@ def render_librarian_workbench(
                 donut_fn=donut_fn,
             )
         )
-        grid_parts.append(
-            _render_charts_row(
-                hourly_pace=hourly_pace,
-                today_stats=today_stats,
-                response_stats=response_stats,
-                latency_buckets=latency_buckets,
-                pace_fn=pace_fn,
-                hbar_fn=hbar_fn,
-            )
-        )
     split_bottom = show_inbox and show_feedback
     if show_inbox:
         inbox_cls = "panel--inbox-split" if split_bottom else "panel--span-12"
         grid_parts.append(f'<div id="inbox" class="{inbox_cls}">{inbox_html}</div>')
     if show_feedback:
         grid_parts.append(_render_feedback_panel(recent_feedbacks, split=split_bottom))
+    if show_cases:
+        charts_html = _render_charts_row(
+            hourly_pace=hourly_pace,
+            today_stats=today_stats,
+            response_stats=response_stats,
+            latency_buckets=latency_buckets,
+            pace_fn=pace_fn,
+            hbar_fn=hbar_fn,
+        )
+        grid_parts.append(
+            '<details class="analytics-drawer">'
+            "<summary>今日运行统计图表（入队趋势 · 响应耗时分布）</summary>"
+            f'<div class="analytics-drawer-body">{charts_html}</div>'
+            "</details>"
+        )
 
     parts.append(f'<div class="dashboard-grid">{"".join(grid_parts)}</div>')
     return "".join(parts)

@@ -471,6 +471,42 @@ def _status_banner(text: str) -> str:
     return f'<p class="status-note" role="status">{_escape(text)}</p>'
 
 
+_NAV_ICONS = {
+    "admin": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<rect x="2" y="2" width="5" height="5" rx="1"/>'
+        '<rect x="9" y="2" width="5" height="5" rx="1"/>'
+        '<rect x="2" y="9" width="5" height="5" rx="1"/>'
+        '<rect x="9" y="9" width="5" height="5" rx="1"/>'
+        "</svg>"
+    ),
+    "librarian": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M2.5 3.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z"/>'
+        '<path d="M1.5 8.5h3.5l1.2 1.8h3.6L11 8.5h3.5"/>'
+        "</svg>"
+    ),
+    "presets": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M3 2.5h7.5L13 5v8.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"/>'
+        '<path d="M5 7.5h6M5 10.5h4"/>'
+        "</svg>"
+    ),
+    "users": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<circle cx="6.2" cy="5.2" r="2.4"/>'
+        '<path d="M2 13.2c.4-2.1 2-3.4 4.2-3.4s3.8 1.3 4.2 3.4"/>'
+        '<path d="M11.2 6.8a1.9 1.9 0 1 0 0-3.8"/>'
+        '<path d="M11.6 9.8c1.4.2 2.4 1.3 2.7 3.1"/>'
+        "</svg>"
+    ),
+}
+
+
 def _page_frame(
     *,
     principal: DashboardPrincipal,
@@ -480,10 +516,10 @@ def _page_frame(
     script: str = "",
 ) -> str:
     nav_items: list[tuple[str, str, str]] = []
-    if principal.is_admin:
-        nav_items.append(("admin", "/dashboard/admin", "服务总览"))
     if principal.has_permission(PERM_VIEW_WORKBENCH):
         nav_items.append(("librarian", "/dashboard/librarian", "馆员工作台"))
+    if principal.is_admin:
+        nav_items.append(("admin", "/dashboard/admin", "服务总览"))
     if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
         nav_items.append(("presets", "/dashboard/presets", "标准模板"))
     if principal.is_admin:
@@ -492,19 +528,22 @@ def _page_frame(
     links = []
     for name, href, label in nav_items:
         current = ' aria-current="page"' if active == name else ""
-        links.append(f'<a href="{href}"{current}>{label}</a>')
+        icon = _NAV_ICONS.get(name, "")
+        links.append(f'<a href="{href}"{current}>{icon}<span>{label}</span></a>')
     navigation = "".join(links)
-    home_href = "/dashboard/admin" if principal.is_admin else "/dashboard/librarian"
+    home_href = "/dashboard/librarian" if principal.has_permission(PERM_VIEW_WORKBENCH) else "/dashboard/admin"
     style_tag = _inline_css_tag()
     script_tag = f"<script>{script}</script>" if script else ""
     user_label = principal.display_name or principal.username
+    avatar_char = (user_label or "馆")[:1].upper()
+    role_text = "管理员" if principal.is_admin else "馆员"
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#f3f1e9">
+  <meta name="theme-color" content="#14221e">
   <meta name="referrer" content="strict-origin">
   <title>图书馆智能客服 · {_escape(footer)}</title>
   <link rel="icon" href="{_FAVICON_DATA_URI}">
@@ -513,23 +552,34 @@ def _page_frame(
 <body>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
   <div class="shell">
-    <header class="masthead">
-      <a class="brand" href="{home_href}" aria-label="图书馆智能客服，工作台">
-        <span class="brand-mark" aria-hidden="true">馆</span>
-        <span class="brand-name">图书馆智能客服</span>
-      </a>
-      <div class="masthead-right">
+    <aside class="sidebar masthead" aria-label="主导航">
+      <div class="sidebar-top">
+        <a class="brand" href="{home_href}" aria-label="图书馆智能客服，工作台">
+          <span class="brand-mark" aria-hidden="true">馆</span>
+          <span class="brand-copy">
+            <span class="brand-name">图书馆智能客服</span>
+            <span class="brand-sub">汕头大学图书馆</span>
+          </span>
+        </a>
         <nav class="role-switch" aria-label="工作视图">{navigation}</nav>
+      </div>
+      <div class="masthead-right sidebar-footer">
         <div class="nav-user">
-          <span class="nav-user-name" title="{_escape(principal.username)}">{_escape(user_label)}</span>
+          <span class="nav-avatar" aria-hidden="true">{_escape(avatar_char)}</span>
+          <div class="nav-user-meta">
+            <span class="nav-user-name" title="{_escape(principal.username)}">{_escape(user_label)}</span>
+            <span class="nav-user-role">{role_text}</span>
+          </div>
           <form method="post" action="/dashboard/logout">
-            <button class="nav-logout" type="submit">退出</button>
+            <button class="nav-logout" type="submit" title="退出登录">退出</button>
           </form>
         </div>
       </div>
-    </header>
-    <main id="main-content">{main}</main>
-    <footer class="footer"><span>{_escape(footer)}</span><span>仅授权馆员访问 · 页面不缓存</span></footer>
+    </aside>
+    <div class="workspace">
+      <main id="main-content">{main}</main>
+      <footer class="footer"><span>{_escape(footer)}</span><span>仅授权馆员访问 · 页面不缓存</span></footer>
+    </div>
   </div>
   {script_tag}
 </body>
@@ -613,19 +663,19 @@ def _overview_panels(metrics: dict[str, object]) -> str:
     return (
         '<div class="dashboard-grid" aria-label="服务运营详情">'
         '<section class="panel panel--traffic" aria-labelledby="category-title">'
-        '<div class="panel-head"><div><p class="eyebrow">入站记录</p>'
+        '<div class="panel-head"><div>'
         '<h2 id="category-title">Filter 分类</h2>'
         '<p class="panel-note">按实际入库记录累计</p></div></div>'
         f'{_data_table("Filter 分类累计", ("类别", "记录数"), category_rows)}'
         "</section>"
         '<section class="panel panel--outcomes" aria-labelledby="reply-title">'
-        '<div class="panel-head"><div><p class="eyebrow">出站记录</p>'
+        '<div class="panel-head"><div>'
         '<h2 id="reply-title">回复状态</h2>'
         '<p class="panel-note">实际状态计数，不代表读者已读</p></div></div>'
         f'{_data_table("回复状态", ("状态", "记录数"), reply_rows)}'
         "</section>"
         '<section class="panel panel--operations" aria-labelledby="batch-title">'
-        '<div class="panel-head"><div><p class="eyebrow">队列</p>'
+        '<div class="panel-head"><div>'
         '<h2 id="batch-title">问答批次</h2>'
         '<p class="panel-note">按 SQLite 中当前批次状态统计</p></div></div>'
         f'{_data_table("问答批次状态", ("批次状态", "批次数"), batch_rows)}'
@@ -700,7 +750,7 @@ def _admin_allowlist_panel(store: SupportStore, pipeline: object, metrics: dict[
     )
     return (
         '<div class="dashboard-grid"><section class="panel panel--allowlist" aria-labelledby="allowlist-title">'
-        '<div class="panel-head"><div><p class="eyebrow">管理员专属</p>'
+        '<div class="panel-head"><div>'
         '<h2 id="allowlist-title">动态自动回复名单</h2>'
         f'<p class="panel-note">动态条目 {_count(dynamic_total)} 条，环境变量静态名单 {_count(static_total)} 条，只读。</p>'
         "</div></div>"

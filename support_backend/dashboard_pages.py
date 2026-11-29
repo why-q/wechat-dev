@@ -106,7 +106,7 @@ def render_login_page(
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '  <meta name="color-scheme" content="light">\n'
-        '  <meta name="theme-color" content="#f3f1e9">\n'
+        '  <meta name="theme-color" content="#14221e">\n'
         '  <meta name="referrer" content="strict-origin">\n'
         "  <title>图书馆智能客服 · 登录工作台</title>\n"
         f"  {favicon_html}{style_html}"
@@ -117,7 +117,10 @@ def render_login_page(
         '      <div class="login-brand">\n'
         '        <span class="brand">\n'
         '          <span class="brand-mark" aria-hidden="true">馆</span>\n'
-        '          <span class="brand-name">图书馆智能客服</span>\n'
+        '          <span class="brand-copy">\n'
+        '            <span class="brand-name">图书馆智能客服</span>\n'
+        '            <span class="brand-sub">汕头大学图书馆</span>\n'
+        "          </span>\n"
         "        </span>\n"
         '        <h1 id="login-title">登录工作台</h1>\n'
         "      </div>\n"
@@ -125,10 +128,10 @@ def render_login_page(
         '      <form class="login-form" method="post" action="/dashboard/login">\n'
         f'        <input type="hidden" name="next" value="{_esc(safe_next)}">\n'
         "        <label>账号"
-        '<input class="form-control" name="username" required autocomplete="username">'
+        '<input class="form-control" name="username" required autocomplete="username" autofocus placeholder="请输入馆员或管理员账号">'
         "</label>\n"
         "        <label>密码"
-        '<input class="form-control" type="password" name="password" required autocomplete="current-password">'
+        '<input class="form-control" type="password" name="password" required autocomplete="current-password" placeholder="请输入密码">'
         "</label>\n"
         '        <button class="button login-submit" type="submit">登录工作台</button>\n'
         "      </form>\n"
@@ -156,7 +159,6 @@ def render_admin_users_page(
         '<section class="panel panel--span-12" aria-labelledby="user-create-title">'
         '<div class="panel-head">'
         "<div>"
-        '<p class="eyebrow">管理员专属 · 账号管理</p>'
         '<h2 id="user-create-title">新建馆员/管理员账号</h2>'
         f'<p class="panel-note">当前操作账号：<code>{_esc(clean_current)}</code> · 管理员角色默认拥有全部权限</p>'
         "</div>"
@@ -282,17 +284,14 @@ def render_admin_users_page(
     list_panel = (
         '<section class="panel panel--span-12" aria-labelledby="user-list-title">'
         '<div class="panel-head">'
-        "<div>"
-        '<p class="eyebrow">数据库账号</p>'
         '<h2 id="user-list-title">账号与权限列表</h2>'
-        "</div>"
         f'<span class="period-chip">共 {len(user_list)} 个账号</span>'
         "</div>"
         f"{list_body}"
         "</section>"
     )
 
-    return f'{notice_html}<div class="dashboard-grid">{create_panel}{list_panel}</div>'
+    return f'{notice_html}<div class="dashboard-grid">{list_panel}{create_panel}</div>'
 
 
 def _normalize_active_preset(item: Any) -> dict[str, Any]:
@@ -392,10 +391,7 @@ def _render_merge_diff_box(old_preset: Mapping[str, Any], new_body: str) -> str:
 def _render_active_presets_panel(active_presets: Sequence[Mapping[str, Any]]) -> str:
     header = (
         '<div class="panel-head">'
-        "<div>"
-        '<p class="eyebrow">热重载生效目录</p>'
         '<h2 id="active-presets-title">当前生效 1. 模板</h2>'
-        "</div>"
         f'<span class="period-chip">{len(active_presets)} 条</span>'
         "</div>"
     )
