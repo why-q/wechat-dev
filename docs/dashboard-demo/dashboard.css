@@ -1430,8 +1430,47 @@ textarea.form-control {
 .case-row--compact {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: start;
-  gap: 8px 12px;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 9px 0;
+}
+
+.case-row--compact > .inbox-text {
+  grid-column: 1 / 3;
+  grid-row: 1;
+}
+
+.case-row--compact > .inbox-time {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+}
+
+.case-row--compact > .case-state {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.case-row--compact > .inbox-reply-log {
+  grid-column: 2;
+  grid-row: 2;
+}
+
+.case-row--compact > .inbox-reply-log:not(:last-of-type) {
+  display: none;
+}
+
+.case-row--compact > .inbox-reply-details {
+  grid-column: 3;
+  grid-row: 2;
+  justify-self: end;
+}
+
+.case-row--compact > .inbox-reply-details[open] {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  justify-self: stretch;
+  margin-top: 6px;
 }
 
 .case-main {
@@ -1465,41 +1504,55 @@ textarea.form-control {
 
 .inbox-time {
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11.5px;
   white-space: nowrap;
-  padding-top: 2px;
 }
 
 .inbox-text {
+  margin: 0;
   min-width: 0;
-  word-break: break-word;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inbox-text .badge {
+  margin-right: 6px;
+  vertical-align: 1px;
 }
 
 .inbox-reply-log {
-  margin: 6px 0 0;
-  padding: 6px 9px;
+  margin: 0;
+  padding: 1px 7px;
   border-radius: var(--radius-small);
   background: var(--green-soft);
   color: oklch(0.32 0.08 166);
-  font-size: 12px;
+  font-size: 11.5px;
   line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .inbox-reply-details {
-  grid-column: 2 / -1;
-  margin-top: 4px;
+  margin: 0;
 }
 
 .inbox-reply-details > summary {
   display: inline-flex;
   align-items: center;
-  padding: 3px 9px;
+  padding: 1px 8px;
   border-radius: var(--radius-small);
   border: 1px solid var(--rule);
   background: var(--surface-tint);
   color: var(--green);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
   cursor: pointer;
   list-style: none;
 }
@@ -2589,12 +2642,6 @@ textarea.form-control {
 @media (max-width: 600px) {
   .metric-strip {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .case-row--compact {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .inbox-reply-details {
-    grid-column: 1 / -1;
   }
   .donut-layout {
     flex-direction: column;

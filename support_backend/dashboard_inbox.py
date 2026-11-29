@@ -212,7 +212,7 @@ def render_inbox(
         items.append(
             '<li class="case-row case-row--compact">'
             f'<time class="inbox-time" datetime="{_esc(iso_time)}" title="{_esc(full_time)}">{_esc(short_time)}</time>'
-            f'<p class="inbox-text">{badge_html}{_esc(content)}</p>'
+            f'<p class="inbox-text" title="{_esc(content)}">{badge_html}{_esc(content)}</p>'
             '<span class="case-state">未结案</span>'
             f"{reply_logs_html}"
             f"{reply_control_html}"
