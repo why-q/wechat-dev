@@ -1244,24 +1244,6 @@ def render_librarian_workbench(
     grid_parts: list[str] = []
     split_bottom = show_inbox and show_feedback
     if show_cases:
-        grid_parts.append(
-            _render_open_todo_panel(
-                open_todo,
-                active_view=view,
-                show_closed=show_closed,
-                closed_cases=closed_cases,
-                can_reply=can_reply,
-                can_close=can_close,
-                can_draft_preset=can_draft_preset,
-            )
-        )
-    if show_inbox:
-        inbox_cls = "panel--inbox-split" if split_bottom else "panel--span-12"
-        grid_parts.append(f'<div id="inbox" class="{inbox_cls}">{inbox_html}</div>')
-    if show_feedback:
-        grid_parts.append(_render_feedback_panel(recent_feedbacks, split=split_bottom))
-    if show_cases:
-        grid_parts.append(_render_recent_closed_panel(recent_closed, split=split_bottom))
         wait_panel = _render_wait_donut_panel(
             open_total=open_total,
             wait_buckets=wait_buckets,
@@ -1281,6 +1263,24 @@ def render_librarian_workbench(
             f'<div class="analytics-drawer-body">{wait_panel}{charts_html}</div>'
             "</details>"
         )
+        grid_parts.append(
+            _render_open_todo_panel(
+                open_todo,
+                active_view=view,
+                show_closed=show_closed,
+                closed_cases=closed_cases,
+                can_reply=can_reply,
+                can_close=can_close,
+                can_draft_preset=can_draft_preset,
+            )
+        )
+    if show_inbox:
+        inbox_cls = "panel--inbox-split" if split_bottom else "panel--span-12"
+        grid_parts.append(f'<div id="inbox" class="{inbox_cls}">{inbox_html}</div>')
+    if show_feedback:
+        grid_parts.append(_render_feedback_panel(recent_feedbacks, split=split_bottom))
+    if show_cases:
+        grid_parts.append(_render_recent_closed_panel(recent_closed, split=split_bottom))
 
     grid_cls = "dashboard-grid dashboard-grid--workbench" if view == "all" else "dashboard-grid"
     parts.append(f'<div class="{grid_cls}">{"".join(grid_parts)}</div>')
