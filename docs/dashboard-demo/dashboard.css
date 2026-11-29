@@ -1,5 +1,9 @@
 @charset "utf-8";
 
+@view-transition {
+  navigation: auto;
+}
+
 :root {
   color-scheme: light;
   /* Committed Shell: Deep Midnight Pine */
@@ -723,25 +727,33 @@ textarea:focus-visible {
   grid-column: span 12;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .panel--span-8 {
   grid-column: span 8;
 }
 
-.panel--span-7,
-.panel--queue-main {
+.panel--span-7 {
   grid-column: span 7;
 }
 
-.panel--span-6,
-.panel--feedback-split,
-.panel--recent-closed {
+.panel--span-6 {
   grid-column: span 6;
   min-width: 0;
 }
 
-.panel--span-5,
-.panel--inbox-split {
+.panel--span-5 {
   grid-column: span 5;
+  min-width: 0;
+}
+
+.panel--queue-main,
+.panel--inbox-split,
+.panel--feedback-split,
+.panel--recent-closed {
+  grid-column: span 12;
   min-width: 0;
 }
 

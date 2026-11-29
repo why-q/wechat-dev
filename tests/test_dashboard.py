@@ -350,7 +350,7 @@ class DashboardRouteTests(unittest.TestCase):
             "/dashboard/librarian",
             headers=self._request_headers("librarian", "librarian-test-password"),
         )
-        self.assertIn("script-src 'none'", lib_csp.headers["content-security-policy"])
+        self.assertIn("script-src 'sha256-", lib_csp.headers["content-security-policy"])
 
         css = self.client.request("GET", "/dashboard/static/dashboard.css")
         self.assertEqual(css.status_code, 200)

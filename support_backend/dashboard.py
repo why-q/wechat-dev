@@ -81,6 +81,43 @@ _ADMIN_ALLOWLIST_SCRIPT = (
 _ADMIN_SCRIPT_SHA256 = base64.b64encode(
     hashlib.sha256(_ADMIN_ALLOWLIST_SCRIPT.encode("utf-8")).digest()
 ).decode("ascii")
+_LIBRARIAN_TABS_SCRIPT = (
+    "(function(){"
+    "var nav=document.querySelector('.view-tabs');"
+    "var grid=document.querySelector('.dashboard-grid');"
+    "if(!nav||!grid)return;"
+    "var q=grid.querySelector('.panel--queue-main');"
+    "var ib=document.getElementById('inbox');"
+    "var fb=document.getElementById('feedback');"
+    "var cl=grid.querySelector('.panel--recent-closed');"
+    "if(!q||!ib||!fb)return;"
+    "var links=[].slice.call(nav.querySelectorAll('a[href]'));"
+    "function getView(href){"
+    "try{var u=new URL(href,location.href);return u.searchParams.get('view')||'all';}catch(e){return 'all';}"
+    "}"
+    "function apply(v){"
+    "var sc=v==='all'||v==='cases',si=v==='all'||v==='inbox',sf=v==='all'||v==='feedback';"
+    "q.hidden=!sc;if(cl)cl.hidden=!sc;ib.hidden=!si;fb.hidden=!sf;"
+    "grid.classList.toggle('dashboard-grid--workbench',v==='all');"
+    "links.forEach(function(a){"
+    "if(getView(a.href)===v){a.setAttribute('aria-current','page');}else{a.removeAttribute('aria-current');}"
+    "});"
+    "document.querySelectorAll('input[name=\"view\"]').forEach(function(inp){inp.value=v;});"
+    "}"
+    "links.forEach(function(a){"
+    "a.addEventListener('click',function(e){"
+    "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
+    "e.preventDefault();"
+    "var v=getView(a.href);"
+    "apply(v);"
+    "if(history.replaceState)history.replaceState(null,'',a.href);"
+    "});"
+    "});"
+    "})();"
+)
+_LIBRARIAN_SCRIPT_SHA256 = base64.b64encode(
+    hashlib.sha256(_LIBRARIAN_TABS_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -98,6 +135,14 @@ _ADMIN_SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; style-src 'self' 'unsafe-inline'; "
         f"img-src 'self' data:; script-src 'sha256-{_ADMIN_SCRIPT_SHA256}'; "
+        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    ),
+}
+_LIBRARIAN_SECURITY_HEADERS = {
+    **_SECURITY_HEADERS,
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data:; script-src 'sha256-{_LIBRARIAN_SCRIPT_SHA256}'; "
         "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
     ),
 }
@@ -951,7 +996,13 @@ def _librarian_dashboard(
         + _status_banner(_reply_mode(pipeline))
         + workbench
     )
-    return _page_frame(principal=principal, active="librarian", main=main, footer="馆员工作视图")
+    return _page_frame(
+        principal=principal,
+        active="librarian",
+        main=main,
+        footer="馆员工作视图",
+        script=_LIBRARIAN_TABS_SCRIPT,
+    )
 
 
 def _valid_identifier(value: str) -> bool:
@@ -1292,7 +1343,8 @@ def create_dashboard_router(
                 active_view=active_view,
                 show_closed=show_closed,
                 result=result,
-            )
+            ),
+            headers=_LIBRARIAN_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/librarian/cases/{case_id}/reply")
