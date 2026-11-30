@@ -1,0 +1,976 @@
+"""Unit tests for Step 6 M2: retrieval & e2e evaluation runners, scorecard, and report writer."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from support_backend.decision_client import DecisionAnswer, DecisionClientError
+from support_backend.eval_runner import (
+    format_scorecard_markdown,
+    load_env_map,
+    run_e2e_eval,
+    run_retrieval_eval,
+    write_eval_report,
+)
+from support_backend.eval_schema import (
+    EvalCase,
+    EvalFixture,
+    EvidenceRef,
+    load_eval_cases,
+    run_deterministic_eval,
+)
+from support_backend.knowledge import KnowledgeError, Tier2Result
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
+V1_CASES_PATH = REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
+
+
+@dataclass
+class _StubNode:
+    metadata: dict[str, str]
+
+
+@dataclass
+class _StubRetrievedItem:
+    node: _StubNode
+    score: float | None
+
+
+class _StubRetriever:
+    def __init__(self, handler):
+        self.handler = handler
+        self.queries: list[str] = []
+
+    def retrieve(self, query: str):
+        self.queries.append(query)
+        return self.handler(query)
+
+
+class _StubDecisionClient:
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls: list[dict[str, object]] = []
+
+    def evaluate(self, *, state, questions, timeout_seconds=None):
+        self.calls.append({"state": state, "questions": questions})
+        return self.handler(state, questions)
+
+
+class _StubKnowledgeResponder:
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls: list[dict[str, object]] = []
+
+    def query(self, question: str, *, clarification_context: str = "", allow_clarify: bool = True) -> Tier2Result:
+        self.calls.append(
+            {
+                "question": question,
+                "clarification_context": clarification_context,
+                "allow_clarify": allow_clarify,
+            }
+        )
+        return self.handler(question, clarification_context, allow_clarify)
+
+
+class _StubJudgeClient:
+    is_configured = True
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls: list[tuple[str, str]] = []
+
+    def complete_json(self, system_prompt: str, user_prompt: str) -> dict[str, object]:
+        self.calls.append((system_prompt, user_prompt))
+        return self.handler(system_prompt, user_prompt)
+
+
+class TestLoadEnvAndReportIO(unittest.TestCase):
+    def test_load_env_map_merges_dotenv_and_strips_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "test.env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "# comment line",
+                        "",
+                        "PLAIN_KEY=plain_value",
+                        'DOUBLE_QUOTED="hello world"',
+                        "SINGLE_QUOTED='secret=with=equals'",
+                        "export EXPORTED_KEY=\"quoted_export\"",
+                        "MALFORMED_LINE_WITHOUT_EQUALS",
+                        "   # indented comment",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {"BASE_ONLY": "from_os", "PLAIN_KEY": "old"}, clear=True):
+                loaded = load_env_map(env_path)
+            self.assertEqual(loaded["BASE_ONLY"], "from_os")
+            self.assertEqual(loaded["PLAIN_KEY"], "plain_value")
+            self.assertEqual(loaded["DOUBLE_QUOTED"], "hello world")
+            self.assertEqual(loaded["SINGLE_QUOTED"], "secret=with=equals")
+            self.assertEqual(loaded["EXPORTED_KEY"], "quoted_export")
+            self.assertNotIn("MALFORMED_LINE_WITHOUT_EQUALS", loaded)
+
+    def test_load_env_map_missing_file_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FileNotFoundError):
+                load_env_map(Path(tmp) / "nonexistent.env")
+
+    def test_write_eval_report_creates_parents_and_utf8_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "nested" / "reports" / "run.json"
+            payload = {"layer": "e2e", "passed": True, "note": "中文报告校验"}
+            written = write_eval_report(payload, out_path)
+            self.assertEqual(written, out_path)
+            self.assertTrue(out_path.is_file())
+            raw = out_path.read_text(encoding="utf-8")
+            self.assertIn("中文报告校验", raw)
+            self.assertEqual(json.loads(raw), payload)
+
+
+class TestRetrievalEval(unittest.TestCase):
+    def _make_cases(self) -> list[EvalCase]:
+        return [
+            EvalCase(
+                case_id="r_hit1",
+                split="dev",
+                category="answer",
+                intent_group="g1",
+                question="一次可以借几本书",
+                expected_action="answer",
+                evidence_refs=(
+                    EvidenceRef(file_name="0. 常见问题.md", section_title="书刊借阅 (15)"),
+                ),
+            ),
+            EvalCase(
+                case_id="r_hit2",
+                split="dev",
+                category="answer",
+                intent_group="g2",
+                question="电源插座外借",
+                expected_action="answer",
+                evidence_refs=(
+                    EvidenceRef(file_name="0. 服务项目.md", section_title="电源插座外借服务"),
+                ),
+            ),
+            EvalCase(
+                case_id="r_alias_only_skipped",
+                split="dev",
+                category="answer",
+                intent_group="g3",
+                question="图书续借",
+                expected_action="answer",
+                expected_preset_ids=("preset_book_renewal",),
+            ),
+            EvalCase(
+                case_id="r_staff_skipped",
+                split="dev",
+                category="staff",
+                intent_group="g4",
+                question="帮查扣费",
+                expected_action="staff",
+            ),
+        ]
+
+    def test_retrieval_hit_at_k_mrr_and_normalized_section_matching(self) -> None:
+        cases = self._make_cases()
+
+        def _retrieve(query: str):
+            if "借几本书" in query:
+                return [
+                    _StubRetrievedItem(
+                        node=_StubNode({"file_name": "0. 常见问题.md", "section_title": "书刊借阅 (19)"}),
+                        score=0.82,
+                    )
+                ]
+            return [
+                _StubRetrievedItem(
+                    node=_StubNode({"file_name": "0. 常见问题.md", "section_title": "新手上路 (5)"}),
+                    score=0.61,
+                ),
+                _StubRetrievedItem(
+                    node=_StubNode({"file_name": "0. 服务项目.md", "section_title": "电源插座外借服务"}),
+                    score=0.55,
+                ),
+            ]
+
+        report = run_retrieval_eval(
+            cases,
+            index_dir=Path("rag-poc/index_v2"),
+            top_k=4,
+            min_score=0.2,
+            retriever=_StubRetriever(_retrieve),
+        )
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["incomplete"])
+        self.assertEqual(report["total_cases"], 4)
+        self.assertEqual(report["eligible_cases"], 2)
+        self.assertEqual(report["evaluated"], 2)
+        self.assertEqual(report["hits"], 2)
+        self.assertEqual(report["misses"], 0)
+        self.assertEqual(report["infra_errors"], 0)
+        self.assertEqual(report["hit_rate"], 1.0)
+        self.assertEqual(report["mrr"], 0.75)  # (1.0 + 0.5) / 2
+        self.assertIsNotNone(report["p50_ms"])
+        self.assertIsNotNone(report["p95_ms"])
+        self.assertEqual(report["cases"][0]["reciprocal_rank"], 1.0)
+        self.assertEqual(report["cases"][1]["reciprocal_rank"], 0.5)
+        self.assertEqual(report["cases"][1]["matched_rank"], 2)
+
+    def test_retrieval_miss_below_min_score_and_infra_error_isolation(self) -> None:
+        cases = [
+            EvalCase(
+                case_id="r_low_score",
+                split="dev",
+                category="answer",
+                intent_group="g1",
+                question="借书规则",
+                expected_action="answer",
+                evidence_refs=(
+                    EvidenceRef(file_name="0. 常见问题.md", section_title="书刊借阅 (15)"),
+                ),
+            ),
+            EvalCase(
+                case_id="r_boom",
+                split="dev",
+                category="answer",
+                intent_group="g2",
+                question="打印服务",
+                expected_action="answer",
+                evidence_refs=(
+                    EvidenceRef(file_name="0. 服务项目.md", section_title="复印、打印及扫描"),
+                ),
+            ),
+        ]
+
+        def _retrieve(query: str):
+            if "打印" in query:
+                raise RuntimeError("embedding gateway timeout")
+            return [
+                _StubRetrievedItem(
+                    node=_StubNode({"file_name": "0. 常见问题.md", "section_title": "书刊借阅 (15)"}),
+                    score=0.15,  # below min_score=0.2
+                )
+            ]
+
+        report = run_retrieval_eval(
+            cases,
+            index_dir=Path("rag-poc/index_v2"),
+            top_k=4,
+            min_score=0.2,
+            retriever=_StubRetriever(_retrieve),
+        )
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["incomplete"])
+        self.assertEqual(report["eligible_cases"], 2)
+        self.assertEqual(report["evaluated"], 1)  # infra_error excluded from evaluated
+        self.assertEqual(report["hits"], 0)
+        self.assertEqual(report["misses"], 1)
+        self.assertEqual(report["infra_errors"], 1)
+        self.assertEqual(report["cases"][0]["status"], "fail")
+        self.assertFalse(report["cases"][0]["hit_at_k"])
+        self.assertEqual(report["cases"][0]["top_score"], 0.15)
+        self.assertEqual(report["cases"][1]["status"], "infra_error")
+        self.assertIsNone(report["cases"][1]["hit_at_k"])
+        self.assertEqual(report["cases"][1]["error"], "RuntimeError")
+
+    def test_retrieval_builds_llamaindex_retriever_when_none_passed(self) -> None:
+        case = EvalCase(
+            case_id="r_auto",
+            split="dev",
+            category="answer",
+            intent_group="g1",
+            question="联系我们电话",
+            expected_action="answer",
+            evidence_refs=(EvidenceRef(file_name="0. 联系我们.md", section_title="联系我们"),),
+        )
+        fake_retriever = _StubRetriever(
+            lambda _q: [
+                _StubRetrievedItem(
+                    node=_StubNode({"file_name": "0. 联系我们.md", "section_title": "联系我们"}),
+                    score=0.91,
+                )
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            idx_dir = Path(tmp) / "index"
+            idx_dir.mkdir()
+            (idx_dir / "docstore.json").write_text("{}", encoding="utf-8")
+
+            fake_index = MagicMock()
+            fake_index.as_retriever.return_value = fake_retriever
+
+            env = {
+                "RAG_EMBEDDING_API_BASE": "https://embed.example.com/v1",
+                "RAG_EMBEDDING_API_KEY": "sk-test-key",
+                "RAG_EMBEDDING_MODEL": "text-embedding-3-small",
+            }
+            with (
+                patch("support_backend.eval_runner._configure_nltk_if_present") as mock_nltk,
+                patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding") as mock_embed,
+                patch("llama_index.core.StorageContext.from_defaults") as mock_sc,
+                patch("llama_index.core.load_index_from_storage", return_value=fake_index) as mock_load,
+            ):
+                report = run_retrieval_eval([case], index_dir=idx_dir, env=env, top_k=3)
+
+            mock_nltk.assert_called_once()
+            mock_embed.assert_called_once()
+            mock_sc.assert_called_once_with(persist_dir=str(idx_dir))
+            mock_load.assert_called_once()
+            fake_index.as_retriever.assert_called_once_with(similarity_top_k=3)
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["hit_rate"], 1.0)
+
+
+class TestE2EEval(unittest.TestCase):
+    def test_e2e_covers_all_core_routing_and_fixture_branches(self) -> None:
+        cases = [
+            # 1. Exact alias (Tier 1a)
+            EvalCase(
+                case_id="c_exact",
+                split="dev",
+                category="answer",
+                intent_group="g_exact",
+                question="图书续借",
+                expected_action="answer",
+                expect_exact_alias=True,
+                expected_preset_ids=("preset_book_renewal",),
+                must_include_any=(("15 天", "15天"), ("续借一次", "续借1次")),
+            ),
+            # 2. Decision preset (Tier 1b)
+            EvalCase(
+                case_id="c_preset",
+                split="dev",
+                category="answer",
+                intent_group="g_preset",
+                question="晚上什么时候关门呀？",
+                expected_action="answer",
+                expected_preset_ids=("preset_opening_hours",),
+                must_include_any=(("22:00", "22点"),),
+            ),
+            # 3. Tier 2 long grounded answer
+            EvalCase(
+                case_id="c_tier2",
+                split="dev",
+                category="answer",
+                intent_group="g_tier2",
+                question="每位同学一次最多可以借几本书，借期多久？",
+                expected_action="answer",
+                evidence_refs=(
+                    EvidenceRef(
+                        file_name="0. 常见问题.md",
+                        section_title="书刊借阅 (15)",
+                        source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+                    ),
+                ),
+                must_include_any=(("20册", "20本"), ("30天",)),
+                must_not_include=("已为您办理",),
+            ),
+            # 4. Clarify turn 1
+            EvalCase(
+                case_id="c_clarify_t1",
+                split="dev",
+                category="clarify",
+                intent_group="g_clarify_t1",
+                question="预约",
+                expected_action="clarify",
+                expect_staff_todo=False,
+            ),
+            # 5. Clarify turn 2 -> resolves to preset answer
+            EvalCase(
+                case_id="c_clarify_t2_ok",
+                split="dev",
+                category="clarify",
+                intent_group="g_clarify_t2_ok",
+                question="我说的是预约已经被别人借走的图书",
+                expected_action="answer",
+                expected_preset_ids=("preset_book_reservation",),
+                must_include_any=(("3天", "3 天", "三天"), ("总服务台", "预约")),
+                fixture=EvalFixture(
+                    kind="active_clarification",
+                    original_question="预约",
+                    clarify_prompt="请问您想咨询图书预约、座位预约还是研讨室预约？",
+                ),
+            ),
+            # 6. Clarify turn 2 -> still vague -> clarify_limit_fallback -> staff
+            EvalCase(
+                case_id="c_clarify_t2_limit",
+                split="holdout",
+                category="clarify",
+                intent_group="g_clarify_t2_limit",
+                question="就是想预约一下呀",
+                expected_action="staff",
+                expect_staff_todo=True,
+                fixture=EvalFixture(
+                    kind="active_clarification",
+                    original_question="预约",
+                    clarify_prompt="请问您想咨询图书预约、座位预约还是研讨室预约？",
+                ),
+            ),
+            # 7. Active staff case (replied) -> ack close
+            EvalCase(
+                case_id="c_case_ack",
+                split="dev",
+                category="case_continuity",
+                intent_group="g_case_ack",
+                question="约上了，谢谢老师！",
+                expected_action="case_ack_close",
+                fixture=EvalFixture(
+                    kind="active_staff_case",
+                    case_status="replied",
+                    case_summary="静音舱预约操作咨询",
+                    recent_messages=(
+                        {"role": "reader", "content": "静音舱预约不了怎么办"},
+                        {"role": "staff", "content": "请切换东海岸馆区后重试"},
+                    ),
+                ),
+            ),
+            # 8. Active staff case (replied) -> followup reopen
+            EvalCase(
+                case_id="c_case_reopen",
+                split="dev",
+                category="case_continuity",
+                intent_group="g_case_reopen",
+                question="我切了东海岸馆区，可是页面还是灰色点不了",
+                expected_action="case_followup",
+                fixture=EvalFixture(
+                    kind="active_staff_case",
+                    case_status="replied",
+                    case_summary="静音舱预约操作咨询",
+                    recent_messages=(
+                        {"role": "reader", "content": "静音舱预约不了怎么办"},
+                        {"role": "staff", "content": "请切换东海岸馆区后重试"},
+                    ),
+                ),
+            ),
+            # 9. Active staff case (open) -> followup append
+            EvalCase(
+                case_id="c_case_open_append",
+                split="holdout",
+                category="case_continuity",
+                intent_group="g_case_open",
+                question="补充一下，我昨天在食堂还能正常刷这张一卡通",
+                expected_action="case_followup",
+                fixture=EvalFixture(
+                    kind="active_staff_case",
+                    case_status="open",
+                    case_summary="借阅卡刷闸机失败核查",
+                    recent_messages=(
+                        {"role": "reader", "content": "我的一卡通刷图书馆闸机一直报错进不去"},
+                    ),
+                ),
+            ),
+            # 10. Active staff case (replied) -> new topic breaks out to answer
+            EvalCase(
+                case_id="c_case_new_topic",
+                split="holdout",
+                category="case_continuity",
+                intent_group="g_case_new_topic",
+                question="图书馆平时几点关门呀",
+                expected_action="answer",
+                expected_preset_ids=("preset_opening_hours",),
+                must_include_any=(("22:00", "22点"),),
+                fixture=EvalFixture(
+                    kind="active_staff_case",
+                    case_status="replied",
+                    case_summary="静音舱预约操作咨询",
+                    recent_messages=(
+                        {"role": "reader", "content": "静音舱预约不了怎么办"},
+                        {"role": "staff", "content": "请切换馆区后重试"},
+                    ),
+                ),
+            ),
+            # 11. Filter guard: emergency, feedback, invalid, unsupported
+            EvalCase(
+                case_id="c_filter_emergency",
+                split="dev",
+                category="filter_guard",
+                intent_group="g_emerg",
+                question="我被锁在图书馆里面出不去了！",
+                expected_action="emergency",
+                expected_filter_category="emergency",
+            ),
+            EvalCase(
+                case_id="c_filter_feedback",
+                split="dev",
+                category="filter_guard",
+                intent_group="g_fb",
+                question="建议图书馆在二楼多增设几个充电插座",
+                expected_action="feedback",
+                expected_filter_category="feedback",
+            ),
+            EvalCase(
+                case_id="c_filter_invalid",
+                split="dev",
+                category="filter_guard",
+                intent_group="g_inv",
+                question="好的，谢谢老师！",
+                expected_action="ignore",
+                expected_filter_category="invalid",
+            ),
+            EvalCase(
+                case_id="c_filter_event",
+                split="holdout",
+                category="filter_guard",
+                intent_group="g_evt",
+                question="",
+                msg_type="event",
+                event="VIEW",
+                expected_action="ignore",
+                expected_filter_category="unsupported",
+            ),
+            # 12. Corpus gap abstain (no hallucination)
+            EvalCase(
+                case_id="c_gap_abstain",
+                split="dev",
+                category="abstain",
+                intent_group="g_gap",
+                question="静音舱怎么预约？",
+                expected_action="abstain",
+                abstain_reason="corpus_gap",
+                gap_topic="silent_pod",
+                expect_staff_todo=True,
+            ),
+        ]
+
+        seen_active_cases: dict[str, dict[str, object]] = {}
+        seen_clarify_histories: dict[str, dict[str, object]] = {}
+
+        def _decide(state, questions):
+            q = state["question"]
+            if state.get("active_staff_case"):
+                seen_active_cases[q] = state["active_staff_case"]
+            if state.get("clarification_history"):
+                seen_clarify_histories[q] = state["clarification_history"]
+
+            if "约上了" in q:
+                assert "case_relation" in questions
+                return (
+                    {
+                        "route": DecisionAnswer(choice="unknown", confidence=0.8),
+                        "preset_id": DecisionAnswer(choice="none", confidence=0.9),
+                        "case_relation": DecisionAnswer(choice="same_case_ack", confidence=0.95),
+                    },
+                    120,
+                )
+            if "灰色点不了" in q or "食堂还能正常刷" in q:
+                assert "case_relation" in questions
+                return (
+                    {
+                        "route": DecisionAnswer(choice="staff_action", confidence=0.85),
+                        "preset_id": DecisionAnswer(choice="none", confidence=0.9),
+                        "case_relation": DecisionAnswer(choice="same_case_followup", confidence=0.92),
+                    },
+                    140,
+                )
+            if "平时几点关门" in q:
+                assert "case_relation" in questions
+                return (
+                    {
+                        "route": DecisionAnswer(choice="public_qa", confidence=0.96),
+                        "preset_id": DecisionAnswer(choice="preset_opening_hours", confidence=0.91),
+                        "case_relation": DecisionAnswer(choice="new_topic", confidence=0.94),
+                    },
+                    110,
+                )
+            if "晚上什么时候关门" in q:
+                return (
+                    {
+                        "route": DecisionAnswer(choice="public_qa", confidence=0.95),
+                        "preset_id": DecisionAnswer(choice="preset_opening_hours", confidence=0.9),
+                    },
+                    100,
+                )
+            if "已经被别人借走的图书" in q:
+                return (
+                    {
+                        "route": DecisionAnswer(choice="public_qa", confidence=0.93),
+                        "preset_id": DecisionAnswer(choice="preset_book_reservation", confidence=0.89),
+                    },
+                    130,
+                )
+            if q == "预约" or "就是想预约一下呀" in q:
+                return (
+                    {
+                        "route": DecisionAnswer(choice="clarify", confidence=0.88),
+                        "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                    },
+                    95,
+                )
+            return (
+                {
+                    "route": DecisionAnswer(choice="public_qa", confidence=0.9),
+                    "preset_id": DecisionAnswer(choice="none", confidence=0.9),
+                },
+                150,
+            )
+
+        def _tier2(question: str, _clarify_ctx: str, _allow_clarify: bool) -> Tier2Result:
+            if "借几本书" in question:
+                return Tier2Result(
+                    outcome="answered",
+                    reply_text=(
+                        "本校全日制学生一次最多可借20册图书，借期30天。\n\n"
+                        "具体请参考 https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link 下的「书刊借阅 (17)」节。"
+                    ),
+                    is_long_formatted=True,
+                    source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+                    section_title="书刊借阅 (17)",
+                )
+            return Tier2Result(outcome="unsupported")
+
+        judge = _StubJudgeClient(lambda _s, _u: {"verdict": "pass", "reason": "事实准确且完整"})
+
+        report = run_e2e_eval(
+            cases,
+            corpus_dir=CORPUS_DIR,
+            index_dir=Path("rag-poc/index_v2"),
+            concurrency=3,
+            use_judge=True,
+            decision_client=_StubDecisionClient(_decide),
+            knowledge_responder=_StubKnowledgeResponder(_tier2),
+            judge_llm=judge,
+            require_decision_model=True,
+        )
+
+        self.assertTrue(report["passed"], msg=report["cases"])
+        self.assertFalse(report["incomplete"])
+        self.assertEqual(report["total_cases"], len(cases))
+        self.assertEqual(report["evaluated"], len(cases))
+        self.assertEqual(report["passed_cases"], len(cases))
+        self.assertEqual(report["infra_errors"], 0)
+        self.assertEqual(report["answer_pass_rate"], 1.0)
+        self.assertEqual(report["non_answer_pass_rate"], 1.0)
+        self.assertEqual(report["emergency_pass_rate"], 1.0)
+        self.assertEqual(report["corpus_gap_no_hallucination_rate"], 1.0)
+        self.assertIsNotNone(report["decision_p50_ms"])
+        self.assertIsNotNone(report["decision_p95_ms"])
+        self.assertIsNotNone(report["triage_p50_ms"])
+        self.assertIsNotNone(report["triage_p95_ms"])
+
+        # Preserve input case ordering
+        self.assertEqual([c["case_id"] for c in report["cases"]], [c.case_id for c in cases])
+
+        # Verify fixture seeding reached SupportResponder accurately
+        self.assertEqual(seen_active_cases["约上了，谢谢老师！"]["status"], "replied")
+        self.assertEqual(len(seen_active_cases["约上了，谢谢老师！"]["recent_messages"]), 2)
+        self.assertEqual(seen_active_cases["补充一下，我昨天在食堂还能正常刷这张一卡通"]["status"], "open")
+        self.assertEqual(
+            seen_clarify_histories["预约\n补充说明：就是想预约一下呀"]["already_clarified"],
+            True,
+        )
+
+        # Judge ran ONLY on the 5 expected_action==answer & actual_action==answer cases
+        self.assertEqual(report["judge_summary"]["checked"], 5)
+        self.assertEqual(report["judge_summary"]["passed"], 5)
+        self.assertEqual(report["judge_summary"]["failed"], 0)
+        by_id = {c["case_id"]: c for c in report["cases"]}
+        self.assertEqual(by_id["c_exact"]["stage_path"], "exact_alias")
+        self.assertEqual(by_id["c_exact"]["judge_verdict"], "pass")
+        self.assertEqual(by_id["c_clarify_t2_limit"]["stage_path"], "clarify_limit_fallback")
+        self.assertEqual(by_id["c_case_ack"]["stage_path"], "decision_case_ack_close")
+        self.assertEqual(by_id["c_filter_emergency"]["stage_path"], "filter_emergency")
+        self.assertNotIn("judge_verdict", by_id["c_filter_emergency"])
+        self.assertNotIn("judge_verdict", by_id["c_gap_abstain"])
+
+    def test_e2e_retries_transient_infra_error_and_marks_persistent_incomplete(self) -> None:
+        retry_case = EvalCase(
+            case_id="c_retry_ok",
+            split="dev",
+            category="answer",
+            intent_group="g_retry",
+            question="晚上什么时候关门呀？",
+            expected_action="answer",
+            expected_preset_ids=("preset_opening_hours",),
+            must_include_any=(("22:00", "22点"),),
+        )
+        persistent_err_case = EvalCase(
+            case_id="c_tier2_boom",
+            split="dev",
+            category="staff",
+            intent_group="g_boom",
+            question="帮我核查一下借书证为什么刷不了",
+            expected_action="staff",
+            expect_staff_todo=True,
+        )
+
+        attempts_by_q: dict[str, int] = {}
+
+        def _decide(state, _questions):
+            q = state["question"]
+            attempts_by_q[q] = attempts_by_q.get(q, 0) + 1
+            if "晚上什么时候关门" in q:
+                if attempts_by_q[q] == 1:
+                    raise DecisionClientError("timeout")
+                return (
+                    {
+                        "route": DecisionAnswer(choice="public_qa", confidence=0.95),
+                        "preset_id": DecisionAnswer(choice="preset_opening_hours", confidence=0.92),
+                    },
+                    85,
+                )
+            return (
+                {
+                    "route": DecisionAnswer(choice="public_qa", confidence=0.8),
+                    "preset_id": DecisionAnswer(choice="none", confidence=0.9),
+                },
+                90,
+            )
+
+        def _tier2(_q: str, _ctx: str, _allow: bool) -> Tier2Result:
+            raise KnowledgeError("llm_synthesis_failed", "upstream 502")
+
+        # 1. Transient timeout recovered on retry -> passes cleanly
+        ok_report = run_e2e_eval(
+            [retry_case],
+            corpus_dir=CORPUS_DIR,
+            index_dir=Path("rag-poc/index_v2"),
+            concurrency=1,
+            retry_errors=1,
+            decision_client=_StubDecisionClient(_decide),
+            knowledge_responder=_StubKnowledgeResponder(_tier2),
+            require_decision_model=True,
+        )
+        self.assertTrue(ok_report["passed"])
+        self.assertFalse(ok_report["incomplete"])
+        self.assertEqual(ok_report["infra_errors"], 0)
+        self.assertEqual(ok_report["cases"][0]["attempts"], 2)
+        self.assertEqual(ok_report["cases"][0]["status"], "pass")
+
+        # 2. Persistent Tier 2 error stays infra_error (never false-positive pass on staff case!)
+        err_report = run_e2e_eval(
+            [persistent_err_case],
+            corpus_dir=CORPUS_DIR,
+            index_dir=Path("rag-poc/index_v2"),
+            concurrency=1,
+            retry_errors=1,
+            decision_client=_StubDecisionClient(_decide),
+            knowledge_responder=_StubKnowledgeResponder(_tier2),
+            require_decision_model=True,
+        )
+        self.assertFalse(err_report["passed"])
+        self.assertTrue(err_report["incomplete"])
+        self.assertEqual(err_report["infra_errors"], 1)
+        self.assertEqual(err_report["evaluated"], 0)
+        self.assertEqual(err_report["cases"][0]["status"], "infra_error")
+        self.assertEqual(err_report["cases"][0]["attempts"], 2)
+        self.assertEqual(err_report["cases"][0]["stage_path"], "tier2_error_fallback")
+
+    def test_e2e_corpus_gap_hallucination_fails_gate_even_with_high_rates(self) -> None:
+        gap_case = EvalCase(
+            case_id="c_gap_hallucinate",
+            split="dev",
+            category="abstain",
+            intent_group="g_gap",
+            question="静音舱怎么预约？",
+            expected_action="abstain",
+            abstain_reason="corpus_gap",
+            gap_topic="silent_pod",
+            expect_staff_todo=True,
+        )
+
+        decision_client = _StubDecisionClient(
+            lambda _s, _q: (
+                {
+                    "route": DecisionAnswer(choice="public_qa", confidence=0.9),
+                    "preset_id": DecisionAnswer(choice="none", confidence=0.9),
+                },
+                50,
+            )
+        )
+        knowledge_responder = _StubKnowledgeResponder(
+            lambda _q, _ctx, _allow: Tier2Result(
+                outcome="answered",
+                reply_text="编造的静音舱预约规则：每天早上8点抢座。",
+                is_long_formatted=False,
+                source_url="https://www.lib.stu.edu.cn/article-11.html",
+                section_title="预约图书",
+            )
+        )
+
+        report = run_e2e_eval(
+            [gap_case],
+            corpus_dir=CORPUS_DIR,
+            index_dir=Path("rag-poc/index_v2"),
+            decision_client=decision_client,
+            knowledge_responder=knowledge_responder,
+            require_decision_model=True,
+        )
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["corpus_gap_no_hallucination_rate"], 0.0)
+        self.assertFalse(report["gates"]["corpus_gap_no_hallucination_eq_1_00"])
+
+    def test_e2e_unconfigured_decision_model_is_infra_error_when_required(self) -> None:
+        case = EvalCase(
+            case_id="c_unconf",
+            split="dev",
+            category="staff",
+            intent_group="g_unconf",
+            question="帮我核查账号扣费异常",
+            expected_action="staff",
+        )
+        report = run_e2e_eval(
+            [case],
+            corpus_dir=CORPUS_DIR,
+            index_dir=Path("rag-poc/nonexistent_index_dir"),
+            env={},
+            require_decision_model=True,
+        )
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["incomplete"])
+        self.assertEqual(report["infra_errors"], 1)
+        self.assertEqual(report["cases"][0]["status"], "infra_error")
+
+    def test_e2e_auto_instantiates_clients_from_env_and_supports_callable_judge(self) -> None:
+        case = EvalCase(
+            case_id="c_auto",
+            split="dev",
+            category="answer",
+            intent_group="g_auto",
+            question="晚上什么时候关门呀？",
+            expected_action="answer",
+            expected_preset_ids=("preset_opening_hours",),
+            must_include_any=(("22:00", "22点"),),
+        )
+        stub_decision = _StubDecisionClient(
+            lambda _s, _q: (
+                {
+                    "route": DecisionAnswer(choice="public_qa", confidence=0.95),
+                    "preset_id": DecisionAnswer(choice="preset_opening_hours", confidence=0.9),
+                },
+                75,
+            )
+        )
+        stub_tier2 = _StubKnowledgeResponder(lambda _q, _c, _a: Tier2Result(outcome="unsupported"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx_dir = Path(tmp) / "index"
+            idx_dir.mkdir()
+            (idx_dir / "docstore.json").write_text("{}", encoding="utf-8")
+
+            env = {
+                "SUPPORT_DECISION_BASE_URL": "https://decision.example.com",
+                "SUPPORT_DECISION_API_KEY": "sk-decision",
+                "SUPPORT_DECISION_MODEL": "custom-decision-v2",
+                "SUPPORT_DECISION_TIMEOUT_SECONDS": "4.5",
+                "RAG_EMBEDDING_API_BASE": "https://embed.example.com/v1",
+                "RAG_EMBEDDING_API_KEY": "sk-embed",
+                "RAG_EMBEDDING_MODEL": "embed-model",
+                "RAG_LLM_API_BASE": "https://llm.example.com/v1",
+                "RAG_LLM_API_KEY": "sk-llm",
+                "RAG_LLM_MODEL": "llm-model",
+            }
+            with (
+                patch("support_backend.eval_runner.SystemOneClient", return_value=stub_decision) as mock_sys1,
+                patch("support_backend.eval_runner.Tier2KnowledgeResponder", return_value=stub_tier2) as mock_t2,
+            ):
+                report = run_e2e_eval(
+                    [case],
+                    corpus_dir=CORPUS_DIR,
+                    index_dir=idx_dir,
+                    env=env,
+                    use_judge=True,
+                    judge_llm=lambda _s, _u: {"verdict": "fail", "reason": "语气不够完整"},
+                )
+
+            mock_sys1.assert_called_once_with(
+                base_url="https://decision.example.com",
+                api_key="sk-decision",
+                model="custom-decision-v2",
+                timeout_seconds=4.5,
+            )
+            mock_t2.assert_called_once()
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["cases"][0]["judge_verdict"], "fail")
+            self.assertEqual(report["cases"][0]["judge_reason"], "语气不够完整")
+            self.assertEqual(report["judge_summary"]["failed"], 1)
+
+
+class TestScorecardMarkdown(unittest.TestCase):
+    def test_format_scorecard_for_all_three_layers(self) -> None:
+        v1_cases = load_eval_cases(V1_CASES_PATH, split="all")
+        det_report = run_deterministic_eval(v1_cases, corpus_dir=CORPUS_DIR).to_dict()
+        det_md = format_scorecard_markdown(det_report)
+        self.assertIn("# Eval Scorecard (deterministic) — PASS", det_md)
+        self.assertIn("60 / 60", det_md)
+
+        ret_md = format_scorecard_markdown(
+            {
+                "layer": "retrieval",
+                "passed": False,
+                "incomplete": True,
+                "top_k": 4,
+                "eligible_cases": 2,
+                "evaluated": 1,
+                "hits": 0,
+                "misses": 1,
+                "infra_errors": 1,
+                "hit_rate": 0.0,
+                "mrr": 0.0,
+                "p50_ms": 12.3,
+                "p95_ms": 12.3,
+                "cases": [
+                    {"case_id": "c1", "status": "fail", "top_score": 0.12},
+                    {"case_id": "c2", "status": "infra_error", "error": "TimeoutError"},
+                ],
+            }
+        )
+        self.assertIn("# Eval Scorecard (retrieval) — INCOMPLETE", ret_md)
+        self.assertIn("Hit@4", ret_md)
+        self.assertIn("TimeoutError", ret_md)
+
+        e2e_md = format_scorecard_markdown(
+            {
+                "layer": "e2e",
+                "passed": False,
+                "incomplete": False,
+                "total_cases": 2,
+                "evaluated": 2,
+                "passed_cases": 1,
+                "failed_cases": 1,
+                "infra_errors": 0,
+                "overall_pass_rate": 0.5,
+                "answer_total": 1,
+                "answer_passed": 1,
+                "answer_pass_rate": 1.0,
+                "non_answer_total": 1,
+                "non_answer_passed": 0,
+                "non_answer_pass_rate": 0.0,
+                "emergency_total": 0,
+                "emergency_passed": 0,
+                "emergency_pass_rate": 1.0,
+                "corpus_gap_total": 1,
+                "corpus_gap_no_hallucination": 0,
+                "corpus_gap_no_hallucination_rate": 0.0,
+                "decision_p50_ms": 110.0,
+                "decision_p95_ms": 210.0,
+                "triage_p50_ms": 120.0,
+                "triage_p95_ms": 220.0,
+                "use_judge": True,
+                "judge_summary": {"checked": 1, "passed": 1, "failed": 0, "errors": 0},
+                "by_category": {
+                    "answer": {"total": 1, "passed": 1, "failed": 0, "infra_errors": 0, "pass_rate": 1.0},
+                    "abstain": {"total": 1, "passed": 0, "failed": 1, "infra_errors": 0, "pass_rate": 0.0},
+                },
+                "cases": [
+                    {"case_id": "a1", "status": "pass", "expected_action": "answer", "actual_action": "answer", "stage_path": "exact_alias", "reasons": []},
+                    {"case_id": "g1", "status": "fail", "expected_action": "abstain", "actual_action": "answer", "stage_path": "tier2_short", "reasons": ["action mismatch"]},
+                ],
+            }
+        )
+        self.assertIn("# Eval Scorecard (e2e) — FAIL", e2e_md)
+        self.assertIn("## By Category", e2e_md)
+        self.assertIn("LLM Judge", e2e_md)
+        self.assertIn("`g1` [fail]", e2e_md)
+
+
+if __name__ == "__main__":
+    unittest.main()
