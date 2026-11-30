@@ -12,6 +12,7 @@ BindReadOnlyPaths=/root/Work/wechat_dev_test/support_backend:/srv/wechat-relay/s
 BindReadOnlyPaths=/root/Work/wechat_dev_test/docs/dashboard-demo/dashboard.css:/srv/wechat-relay/dashboard.css
 BindReadOnlyPaths=/root/Work/wechat_dev_test/rag-poc/corpus:/srv/wechat-relay/rag-poc/corpus
 BindReadOnlyPaths=/root/Work/wechat_dev_test/rag-poc/index_v2:/srv/wechat-relay/rag-poc/index_v2
+BindReadOnlyPaths=/root/Work/wechat_dev_test/data/eval:/srv/wechat-relay/data/eval
 BindReadOnlyPaths=/root/Work/wechat_dev_test/rag-poc/.venv:/srv/wechat-relay/.venv
 StateDirectory=wechat-relay
 StateDirectoryMode=0700
@@ -22,6 +23,8 @@ Environment=SUPPORT_DB_PATH=/var/lib/private/wechat-relay/library-support.db
 Environment=SUPPORT_CORPUS_DIR=/srv/wechat-relay/rag-poc/corpus
 Environment=SUPPORT_DYNAMIC_PRESETS_DIR=/var/lib/private/wechat-relay/presets
 Environment=SUPPORT_ARTICLES_DIR=/var/lib/private/wechat-relay/articles
+Environment=SUPPORT_EVAL_CASES_PATH=/srv/wechat-relay/data/eval/eval_cases.v1.jsonl
+Environment=SUPPORT_EVAL_DIR=/var/lib/private/wechat-relay/eval
 Environment=SUPPORT_INDEX_DIR=/srv/wechat-relay/rag-poc/index_v2
 Environment=RAG_NLTK_DATA_DIR=/var/lib/private/wechat-relay/nltk_data
 Environment=PYTHONDONTWRITEBYTECODE=1

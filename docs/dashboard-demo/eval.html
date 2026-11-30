@@ -1,0 +1,3955 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#163024">
+  <title>图书馆智能客服 · 评测工作台 DEMO</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%275%27 fill=%27%231e4334%27/%3E%3Ctext x=%2716%27 y=%2722%27 text-anchor=%27middle%27 font-size=%2718%27 font-family=%27sans-serif%27 fill=%27%23fcfbf7%27%3E%E9%A6%86%3C/text%3E%3C/svg%3E">
+  <style>@charset "utf-8";
+
+/* Self-hosted Noto Serif SC SemiBold subset (OFL 1.1): static dashboard title glyphs only.
+   Rebuild with docs/dashboard-demo/fonts/build_font_subset.py after adding title copy. */
+@font-face {
+  font-family: "Dashboard Serif";
+  src: url("/dashboard/static/fonts/noto-serif-sc-600-subset.woff2") format("woff2");
+  font-weight: 500 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@view-transition {
+  navigation: auto;
+}
+
+:root {
+  color-scheme: light;
+  /* Shell: bookcloth green with gilt lettering (Reading Room) */
+  --sidebar-bg: oklch(0.285 0.040 163);
+  --sidebar-surface: oklch(0.345 0.042 163);
+  --sidebar-hover: oklch(0.318 0.040 163);
+  --sidebar-border: oklch(0.355 0.034 163);
+  --sidebar-ink: oklch(0.955 0.018 88);
+  --sidebar-muted: oklch(0.81 0.026 120);
+  --sidebar-accent: oklch(0.83 0.085 84);
+
+  /* Paper surfaces */
+  --canvas: oklch(0.968 0.009 86);
+  --surface: oklch(0.994 0.004 88);
+  --surface-tint: oklch(0.978 0.008 86);
+  --surface-hover: oklch(0.962 0.011 86);
+
+  /* Ink & rules */
+  --ink: oklch(0.24 0.016 62);
+  --body-ink: oklch(0.33 0.014 62);
+  --muted: oklch(0.50 0.014 66);
+  --rule: oklch(0.905 0.012 82);
+  --rule-strong: oklch(0.83 0.016 80);
+
+  /* Semantic accents */
+  --green: oklch(0.43 0.075 163);
+  --green-hover: oklch(0.37 0.075 163);
+  --green-soft: oklch(0.955 0.020 150);
+  --green-border: oklch(0.84 0.040 155);
+
+  --teal: oklch(0.47 0.060 235);
+  --teal-soft: oklch(0.955 0.016 235);
+
+  --ochre: oklch(0.60 0.115 72);
+  --ochre-soft: oklch(0.962 0.030 82);
+  --ochre-border: oklch(0.86 0.060 78);
+
+  --rust: oklch(0.50 0.150 32);
+  --rust-hover: oklch(0.44 0.150 32);
+  --rust-soft: oklch(0.962 0.020 40);
+  --rust-border: oklch(0.84 0.070 36);
+
+  --slate: oklch(0.54 0.012 66);
+  --track: oklch(0.928 0.011 84);
+
+  /* Type: system serif for titles (falls back to the sans stack, never SimSun) */
+  --font-sans: -apple-system, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-serif: "Dashboard Serif", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Source Han Serif CN", "Songti SC", "STSongti-SC-Regular", -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, serif;
+
+  /* Geometry & elevation */
+  --radius-small: 5px;
+  --radius-medium: 8px;
+  --radius-large: 10px;
+  --shadow-xs: 0 1px 1px oklch(0.30 0.02 70 / 0.05);
+  --shadow-sm: 0 1px 2px oklch(0.30 0.02 70 / 0.05), 0 2px 6px oklch(0.30 0.02 70 / 0.04);
+  --shadow-md: 0 8px 24px oklch(0.30 0.02 70 / 0.09), 0 2px 6px oklch(0.30 0.02 70 / 0.05);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --sidebar-w: 228px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--canvas);
+  scroll-padding-top: 1rem;
+  scrollbar-color: var(--rule-strong) transparent;
+  scrollbar-width: thin;
+}
+
+body {
+  margin: 0;
+  color: var(--body-ink);
+  background: var(--canvas);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  caret-color: var(--green);
+  accent-color: var(--green);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: oklch(0.43 0.075 163 / 0.18);
+  color: var(--ink);
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--rule-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+a {
+  color: inherit;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+a:focus-visible,
+button:focus-visible,
+summary:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: fixed;
+  z-index: 100;
+  top: 8px;
+  left: 8px;
+  padding: 7px 12px;
+  color: #ffffff;
+  background: var(--ink);
+  border-radius: var(--radius-small);
+  font-size: 12.5px;
+  font-weight: 550;
+  text-decoration: none;
+  transform: translateY(-180%);
+  transition: transform 150ms var(--ease);
+}
+
+.skip-link:focus {
+  transform: translateY(0);
+}
+
+/* ============================================================
+   App Shell: Fixed Sidebar Rail + Scrollable Workspace
+   ============================================================ */
+.shell {
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  min-height: 100vh;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 18px 14px 16px;
+  background: var(--sidebar-bg);
+  color: var(--sidebar-ink);
+  border-right: 1px solid var(--sidebar-border);
+  overflow-y: auto;
+}
+
+.sidebar-top {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 6px;
+  color: var(--sidebar-ink);
+  text-decoration: none;
+  border-radius: var(--radius-small);
+}
+
+.brand-mark {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  place-items: center;
+  color: var(--sidebar-accent);
+  background: transparent;
+  border: 1px solid oklch(0.83 0.085 84 / 0.7);
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 2px var(--sidebar-bg), inset 0 0 0 3px oklch(0.83 0.085 84 / 0.35);
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.brand-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.brand-name {
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.brand-sub {
+  font-size: 11px;
+  color: var(--sidebar-muted);
+  line-height: 1.2;
+}
+
+.role-switch {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.role-switch a {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 8px 11px;
+  border-radius: var(--radius-small);
+  color: var(--sidebar-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+
+.role-switch a .nav-icon {
+  flex-shrink: 0;
+  opacity: 0.78;
+  transition: opacity 150ms var(--ease), color 150ms var(--ease);
+}
+
+.role-switch a[aria-current="page"] {
+  background: var(--sidebar-surface);
+  color: var(--sidebar-ink);
+  font-weight: 600;
+}
+
+.role-switch a[aria-current="page"] .nav-icon {
+  color: var(--sidebar-accent);
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .role-switch a:hover:not([aria-current="page"]) {
+    background: var(--sidebar-hover);
+    color: var(--sidebar-ink);
+  }
+  .role-switch a:hover:not([aria-current="page"]) .nav-icon {
+    opacity: 1;
+  }
+}
+
+.sidebar-footer {
+  padding-top: 14px;
+  border-top: 1px solid var(--sidebar-border);
+}
+
+.nav-user {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.nav-avatar {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--sidebar-surface);
+  border: 1px solid oklch(1 0 0 / 0.12);
+  color: var(--sidebar-accent);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.nav-user-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 1px;
+}
+
+.nav-user-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--sidebar-ink);
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.25;
+}
+
+.nav-user-role {
+  font-size: 11px;
+  color: var(--sidebar-muted);
+  line-height: 1.2;
+}
+
+.nav-user form {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.nav-logout {
+  padding: 4px 9px;
+  border: 1px solid oklch(1 0 0 / 0.14);
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--sidebar-muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease), border-color 150ms var(--ease);
+}
+
+@media (hover: hover) {
+  .nav-logout:hover {
+    color: #ffffff;
+    border-color: oklch(0.65 0.16 26 / 0.6);
+    background: oklch(0.50 0.150 32 / 0.25);
+  }
+}
+
+/* Main Workspace */
+.workspace {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 100vh;
+}
+
+#main-content {
+  flex: 1 0 auto;
+  width: min(100%, 1440px);
+  margin-inline: auto;
+  padding: 20px clamp(16px, 2.4vw, 32px) 32px;
+}
+
+/* ============================================================
+   Page Header (Compact, Action-Oriented)
+   ============================================================ */
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 18px;
+  padding: 4px 0 14px;
+  border-bottom: 1px solid var(--rule-strong);
+}
+
+.page-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.page-head h1 {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 23px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1.25;
+}
+
+.page-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.demo-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--green);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.demo-tag::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.updated-at {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.eyebrow {
+  display: none;
+}
+
+/* ============================================================
+   Notices & Status Banners
+   ============================================================ */
+.form-notice,
+.status-note {
+  margin: 0 0 16px;
+  padding: 9px 14px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--green-border);
+  background: var(--green-soft);
+  color: oklch(0.32 0.065 163);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.status-note {
+  border-color: var(--rule);
+  background: var(--surface-tint);
+  color: var(--body-ink);
+  font-weight: 400;
+}
+
+.form-notice--warn {
+  border-color: var(--ochre-border);
+  background: var(--ochre-soft);
+  color: oklch(0.38 0.095 68);
+}
+
+.form-notice--error {
+  border-color: var(--rust-border);
+  background: var(--rust-soft);
+  color: oklch(0.40 0.14 26);
+}
+
+/* ============================================================
+   Urgent Alert Banner (Pinned Top Priority, Full Border)
+   ============================================================ */
+.urgent-banner {
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--rust-border);
+  background: var(--rust-soft);
+}
+
+.urgent-banner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.urgent-banner-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.urgent-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--rust);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 3px oklch(0.50 0.150 32 / 0.18);
+}
+
+.urgent-banner h2 {
+  margin: 0;
+  color: oklch(0.34 0.11 32);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.urgent-banner-desc {
+  color: oklch(0.44 0.08 32);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.urgent-banner-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: oklch(0.44 0.08 32);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.urgent-banner .queue-details {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid oklch(0.84 0.070 36 / 0.65);
+}
+
+/* ============================================================
+   KPI Metric Strip (Crisp, Scannable, Zero Clutter)
+   ============================================================ */
+.metric-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.metric {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 13px 16px 12px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-medium);
+  min-width: 0;
+}
+
+.metric-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.metric-label {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.metric-delta {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.metric-delta--warn {
+  color: var(--rust);
+  font-weight: 600;
+}
+
+.metric-mid {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.metric-value {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+.metric-unit {
+  margin-left: 3px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.metric-spark {
+  width: 64px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.micro-bar {
+  display: flex;
+  height: 3px;
+  gap: 2px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.micro-bar > span {
+  display: block;
+  width: var(--w, 0%);
+  height: 100%;
+  border-radius: 999px;
+}
+
+.metric-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ============================================================
+   View Tabs & Filter Toolbar
+   ============================================================ */
+.workbench-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-bottom: 14px;
+}
+
+.view-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0 26px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--rule-strong);
+}
+
+.workbench-toolbar .view-tabs {
+  margin-bottom: 0;
+}
+
+.view-tabs a {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: -1px;
+  padding: 8px 1px 9px;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: border-color 150ms var(--ease), color 150ms var(--ease);
+}
+
+.view-tabs a[aria-current="page"] {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom-color: var(--green);
+}
+
+.view-tabs a[aria-current="page"] .view-tab-count {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+@media (hover: hover) {
+  .view-tabs a:hover:not([aria-current="page"]) {
+    color: var(--ink);
+    border-bottom-color: var(--rule-strong);
+  }
+}
+
+.view-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--track);
+  color: var(--body-ink);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+/* ============================================================
+   Grid & Panels
+   ============================================================ */
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.panel {
+  grid-column: span 12;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-medium);
+  padding: 16px 20px 18px;
+  min-width: 0;
+}
+
+.panel--span-12,
+.panel--allowlist {
+  grid-column: span 12;
+}
+
+.dashboard-grid--admin {
+  align-items: stretch;
+}
+
+.dashboard-grid--admin > .panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.dashboard-grid--admin .panel--span-3 .donut-layout--stack {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+
+.dashboard-grid--admin .panel--span-3 .donut-svg {
+  margin-inline: auto;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.dashboard-grid + .dashboard-grid,
+.dashboard-grid + .panel,
+.panel + .dashboard-grid {
+  margin-top: 16px;
+}
+
+.panel--span-8 {
+  grid-column: span 8;
+}
+
+.panel--span-7 {
+  grid-column: span 7;
+}
+
+.panel--span-6 {
+  grid-column: span 6;
+  min-width: 0;
+}
+
+.panel--span-5 {
+  grid-column: span 5;
+  min-width: 0;
+}
+
+.panel--queue-main,
+.panel--inbox-split,
+.panel--feedback-split,
+.panel--recent-closed {
+  grid-column: span 12;
+  min-width: 0;
+}
+
+.panel--span-4,
+.right-stack {
+  grid-column: span 4;
+}
+
+.panel--span-3 {
+  grid-column: span 3;
+}
+
+.panel--traffic,
+.panel--outcomes,
+.panel--operations {
+  grid-column: span 4;
+}
+
+/* Workbench Bounded Symmetric 6:6 Panels: exact column & height alignment */
+.dashboard-grid--workbench {
+  align-items: stretch;
+}
+
+.dashboard-grid--workbench > .panel--queue-main,
+.dashboard-grid--workbench > .panel--inbox-split,
+.dashboard-grid--workbench > .panel--feedback-split,
+.dashboard-grid--workbench > .panel--recent-closed {
+  grid-column: span 6;
+  display: flex;
+  flex-direction: column;
+}
+
+.dashboard-grid--workbench > #inbox > .panel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.dashboard-grid--workbench .panel--queue-main > .queue-list {
+  max-height: 480px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.dashboard-grid--workbench #inbox .case-list {
+  max-height: 480px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.dashboard-grid--workbench #feedback .case-list,
+.dashboard-grid--workbench .panel--recent-closed .alert-list {
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.analytics-drawer-body > .panel {
+  grid-column: span 4;
+}
+
+.right-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 14px;
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.panel-head h2 {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.35;
+}
+
+.panel-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.period-chip {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.panel-head > .badge.muted {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.panel-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.panel-footnote {
+  margin: 10px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.subsection-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 18px 0 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--rule);
+}
+
+.subsection-title h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.subsection-title span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ============================================================
+   Collapsible Analytics Drawer (Sunk Below Action Queue)
+   ============================================================ */
+.analytics-drawer {
+  grid-column: span 12;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-medium);
+  overflow: hidden;
+}
+
+.analytics-drawer--top {
+  margin-bottom: 14px;
+}
+
+.analytics-drawer > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  background: var(--surface);
+  user-select: none;
+  transition: background-color 150ms var(--ease);
+}
+
+.analytics-drawer > summary::-webkit-details-marker {
+  display: none;
+}
+
+.analytics-drawer > summary::after {
+  content: "展开图表";
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: var(--green);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.analytics-drawer[open] > summary {
+  border-bottom: 1px solid var(--rule);
+}
+
+.analytics-drawer[open] > summary::after {
+  content: "收起图表";
+}
+
+@media (hover: hover) {
+  .analytics-drawer > summary:hover {
+    background: var(--surface-hover);
+  }
+}
+
+.analytics-drawer-body {
+  padding: 18px 20px 20px;
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 20px 32px;
+}
+
+.analytics-drawer-body .panel {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.analytics-drawer-body .panel-head h2 {
+  font-size: 14.5px;
+}
+
+/* ============================================================
+   Badges & Semantic Color Swatches
+   ============================================================ */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.badge.good {
+  background: var(--green-soft);
+  color: var(--green);
+  border: 1px solid var(--green-border);
+}
+
+.badge.ochre {
+  background: var(--ochre-soft);
+  color: oklch(0.46 0.125 68);
+  border: 1px solid var(--ochre-border);
+}
+
+.badge.urgent {
+  background: var(--rust-soft);
+  color: var(--rust);
+  border: 1px solid var(--rust-border);
+}
+
+.badge.muted {
+  background: var(--surface-tint);
+  color: var(--muted);
+  border: 1px solid var(--rule);
+}
+
+.c-green { background-color: var(--green); }
+.c-teal { background-color: var(--teal); }
+.c-ochre { background-color: var(--ochre); }
+.c-rust { background-color: var(--rust); }
+.c-ink { background-color: var(--ink); }
+.c-slate { background-color: var(--slate); }
+.c-muted { background-color: oklch(0.80 0.014 80); }
+
+/* ============================================================
+   Buttons & Form Controls (Unified Vocabulary)
+   ============================================================ */
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid var(--green);
+  border-radius: var(--radius-small);
+  background: var(--green);
+  color: #ffffff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+
+@media (hover: hover) {
+  .button:hover:not(:disabled) {
+    background: var(--green-hover);
+    border-color: var(--green-hover);
+  }
+}
+
+.button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.button--xs {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.button--quiet {
+  background: var(--surface);
+  color: var(--body-ink);
+  border-color: var(--rule-strong);
+}
+
+@media (hover: hover) {
+  .button--quiet:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: var(--muted);
+    color: var(--ink);
+  }
+}
+
+.button--danger {
+  background: var(--rust);
+  border-color: var(--rust);
+  color: #ffffff;
+}
+
+@media (hover: hover) {
+  .button--danger:hover:not(:disabled) {
+    background: var(--rust-hover);
+    border-color: var(--rust-hover);
+  }
+}
+
+.button--danger-quiet {
+  background: var(--surface);
+  border-color: var(--rust-border);
+  color: var(--rust);
+}
+
+@media (hover: hover) {
+  .button--danger-quiet:hover:not(:disabled) {
+    background: var(--rust-soft);
+    border-color: var(--rust);
+  }
+}
+
+.form-control {
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+
+.form-control::placeholder {
+  color: var(--muted);
+  opacity: 0.85;
+}
+
+.form-control:focus {
+  border-color: var(--green);
+  box-shadow: 0 0 0 3px oklch(0.43 0.075 163 / 0.14);
+  outline: none;
+}
+
+textarea.form-control {
+  resize: vertical;
+  min-height: 68px;
+}
+
+/* ============================================================
+   Librarian Case Queue (Action-First Direct Reply)
+   ============================================================ */
+.case-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+}
+
+.case-filter-toggle a {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+
+.case-filter-toggle a[aria-current="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--rule-strong);
+}
+
+@media (hover: hover) {
+  .case-filter-toggle a:hover:not([aria-current="true"]) {
+    color: var(--ink);
+    background: var(--surface-hover);
+  }
+}
+
+.queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.queue-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 13px 2px 14px;
+  border-bottom: 1px solid var(--rule);
+  background: transparent;
+}
+
+.queue-row:first-child {
+  padding-top: 2px;
+}
+
+.queue-row:last-child {
+  border-bottom: 0;
+}
+
+.queue-preview {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.queue-row--closed {
+  opacity: 0.8;
+}
+
+.queue-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.queue-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.queue-title-line h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.queue-title-line .badge.muted {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-weight: 500;
+}
+
+.queue-time {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.queue-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.wait-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 120px;
+}
+
+.wait-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.wait-label strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.wait-label--mid strong {
+  color: var(--ochre);
+}
+
+.wait-label--high strong {
+  color: var(--rust);
+}
+
+.bar-track {
+  display: block;
+  width: 56px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.bar-fill {
+  display: block;
+  width: var(--bar-size, 0%);
+  height: 100%;
+  border-radius: 999px;
+}
+
+:where(.bar-fill) {
+  background-color: var(--green);
+}
+
+.queue-details {
+  display: block;
+}
+
+.queue-details > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 0;
+  color: var(--green);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: color 150ms var(--ease);
+}
+
+@media (hover: hover) {
+  .queue-details > summary:hover {
+    color: var(--green-hover);
+  }
+}
+
+.queue-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.queue-details > summary::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 150ms var(--ease);
+}
+
+.queue-details[open] > summary::before {
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.queue-details[open] > summary {
+  margin-bottom: 10px;
+}
+
+.queue-thread {
+  padding: 10px 14px;
+  border-radius: var(--radius-small);
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
+  margin-bottom: 10px;
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+.queue-thread .thread {
+  margin: 0;
+  padding: 4px 0;
+}
+
+.queue-thread .thread + .thread {
+  border-top: 1px dashed var(--rule);
+  margin-top: 4px;
+  padding-top: 6px;
+}
+
+.reply-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.reply-quota-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.quota-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.reply-textarea {
+  min-height: 64px;
+}
+
+.reply-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.case-close-details {
+  margin-top: 6px;
+}
+
+.case-close-details > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+
+.case-close-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.case-close-details > summary:hover {
+  color: var(--ink);
+}
+
+.case-close-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-small);
+  background: var(--surface-tint);
+}
+
+.case-close-form .form-control {
+  flex: 1 1 200px;
+  min-height: 32px;
+  padding: 5px 9px;
+}
+
+.confirm-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--body-ink);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.draft-preset-form {
+  margin-top: 8px;
+}
+
+/* ============================================================
+   Compact Case List, Inbox & Feedback
+   ============================================================ */
+.case-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.case-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.case-row:first-child {
+  padding-top: 2px;
+}
+
+.case-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.case-row--compact {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 9px 0;
+}
+
+.case-row--compact > .inbox-text {
+  grid-column: 1 / 3;
+  grid-row: 1;
+}
+
+.case-row--compact > .inbox-time {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+}
+
+.case-row--compact > .case-state {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.case-row--compact > .inbox-reply-log {
+  grid-column: 2;
+  grid-row: 2;
+}
+
+.case-row--compact > .inbox-reply-log:not(:last-of-type) {
+  display: none;
+}
+
+.case-row--compact > .inbox-reply-details {
+  grid-column: 3;
+  grid-row: 2;
+  justify-self: end;
+}
+
+.case-row--compact > .inbox-reply-details[open] {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  justify-self: stretch;
+  margin-top: 6px;
+}
+
+.case-main {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.case-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 0 0 3px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.thread {
+  margin: 0;
+  color: var(--body-ink);
+  font-size: 13px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.case-state {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.inbox-time {
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.inbox-text {
+  margin: 0;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inbox-text .badge {
+  margin-right: 6px;
+  vertical-align: 1px;
+}
+
+.inbox-reply-log {
+  margin: 0;
+  padding: 1px 7px;
+  border-radius: var(--radius-small);
+  background: var(--green-soft);
+  color: oklch(0.32 0.08 166);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inbox-reply-details {
+  margin: 0;
+}
+
+.inbox-reply-details > summary {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 0;
+  color: var(--green);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  list-style: none;
+}
+
+.inbox-reply-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.inbox-reply-details[open] > summary {
+  margin-bottom: 8px;
+}
+
+.inbox-quota-blocked {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.inbox-paging {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule);
+  font-size: 12.5px;
+}
+
+.inbox-paging a {
+  color: var(--green);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.inbox-paging a:hover {
+  text-decoration: underline;
+}
+
+/* ============================================================
+   SVG Charts, Donuts, Horizontal Bars (Clean Precision)
+   ============================================================ */
+.chart-figure {
+  margin: 0;
+}
+
+.chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.svg-grid {
+  stroke: var(--rule);
+  stroke-width: 1;
+}
+
+.svg-axis {
+  stroke: var(--rule-strong);
+  stroke-width: 1;
+}
+
+.svg-avg {
+  stroke: var(--ochre);
+  stroke-width: 1.25;
+  stroke-dasharray: 3 3;
+}
+
+.svg-area {
+  fill: oklch(0.43 0.075 163 / 0.12);
+}
+
+.svg-line {
+  fill: none;
+  stroke: var(--green);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.svg-bar {
+  fill: oklch(0.43 0.075 163 / 0.78);
+}
+
+.svg-bar--solid {
+  fill: var(--green);
+}
+
+.svg-bar--secondary {
+  fill: oklch(0.47 0.060 235 / 0.48);
+}
+
+.svg-bar--peak {
+  fill: var(--ink);
+}
+
+.svg-dot {
+  fill: var(--green);
+}
+
+.svg-dot--peak {
+  fill: var(--rust);
+}
+
+.svg-label {
+  fill: var(--muted);
+  font-size: 10px;
+}
+
+.svg-val {
+  fill: var(--body-ink);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.svg-val--peak {
+  fill: var(--ink);
+  font-weight: 700;
+}
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.swatch--line {
+  width: 14px;
+  height: 2px;
+  border-radius: 999px;
+}
+
+/* Donut */
+.donut-layout {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.donut-layout--stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.donut-svg {
+  width: 112px;
+  height: 112px;
+  flex-shrink: 0;
+}
+
+.donut-svg--sm {
+  width: 96px;
+  height: 96px;
+}
+
+.donut-track {
+  fill: none;
+  stroke: var(--track);
+}
+
+.donut-center-num {
+  fill: var(--ink);
+  font-family: var(--font-serif);
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.donut-center-sub {
+  fill: var(--muted);
+  font-size: 9px;
+  text-anchor: middle;
+}
+
+.donut-legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.donut-legend li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.donut-name {
+  color: var(--body-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.donut-val {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.donut-pct {
+  color: var(--muted);
+  font-size: 11.5px;
+  min-width: 32px;
+  text-align: right;
+}
+
+/* Stacked Bar & Horizontal Bars */
+.stack-bar {
+  display: flex;
+  height: 8px;
+  gap: 2px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+
+.stack-bar > span {
+  display: block;
+  width: var(--w, 0%);
+  height: 100%;
+}
+
+.hbar-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hbar-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.hbar-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--body-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hbar-row .bar-track {
+  width: 100%;
+  height: 6px;
+}
+
+.hbar-val {
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.hbar-val > span {
+  display: inline-block;
+  min-width: 46px;
+  margin-left: 8px;
+  color: var(--muted);
+  font-weight: 400;
+  text-align: right;
+}
+
+/* Admin Alert List & Triage List */
+.alert-list,
+.triage-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.alert-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 13px;
+}
+
+.alert-row:has(> time) {
+  display: grid;
+  grid-template-columns: 44px 56px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.alert-row > time {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.alert-row:has(> time) > .badge {
+  justify-content: center;
+}
+
+.alert-row:has(> time) > .alert-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alert-row:last-child {
+  border-bottom: 0;
+}
+
+.alert-text {
+  color: var(--body-ink);
+  min-width: 0;
+}
+
+.urgent-num {
+  color: var(--rust);
+  font-weight: 700;
+}
+
+.mini-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule);
+}
+
+.panel-head + .mini-section {
+  margin-top: 0;
+  padding-top: 2px;
+  border-top: 0;
+}
+
+.mini-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.inline-kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.inline-kv strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.triage-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+
+.triage-filter-btn[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--rule-strong);
+}
+
+.triage-head {
+  display: grid;
+  grid-template-columns: 88px 116px minmax(0, 1fr) 142px 68px 132px;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--rule-strong);
+  background: var(--surface-tint);
+  border-radius: var(--radius-small) var(--radius-small) 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.triage-head > span:nth-child(1),
+.triage-head > span:nth-child(2),
+.triage-head > span:nth-child(4),
+.triage-head > span:nth-child(6) {
+  text-align: center;
+}
+
+.triage-head > span:nth-child(5) {
+  text-align: right;
+}
+
+.triage-item {
+  border-bottom: 1px solid var(--rule);
+}
+
+.triage-item:last-child {
+  border-bottom: 0;
+}
+
+.triage-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.triage-row {
+  display: grid;
+  grid-template-columns: 88px 116px minmax(0, 1fr) 142px 68px 132px;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  font-size: 12.5px;
+  cursor: pointer;
+  list-style: none;
+  transition: background-color 140ms var(--ease);
+}
+
+@media (hover: hover) {
+  .triage-row:hover {
+    background: var(--surface-tint);
+  }
+}
+
+.triage-details[open] > .triage-row {
+  background: var(--surface-tint);
+}
+
+.triage-col-time {
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.triage-col-stage {
+  display: flex;
+  justify-content: center;
+}
+
+.triage-col-stage .badge {
+  min-width: 96px;
+  justify-content: center;
+}
+
+.triage-meta {
+  min-width: 0;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.triage-col-decision {
+  text-align: center;
+  color: var(--body-ink);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.triage-ms {
+  text-align: right;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.triage-tail {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.triage-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.triage-detail-body {
+  padding: 12px 14px 14px;
+  background: var(--surface-tint);
+  border-top: 1px dashed var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.triage-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.triage-detail-block {
+  padding: 10px 12px;
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+}
+
+.triage-detail-label {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.triage-detail-text {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.triage-detail-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.triage-detail-facts code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--ink);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+}
+
+.triage-correct-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+}
+
+.triage-feedback-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 420px;
+}
+
+.triage-feedback-form select.form-control {
+  width: auto;
+  min-width: 150px;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.triage-feedback-form input.form-control {
+  flex: 1 1 200px;
+  min-height: 30px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.triage-quick-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.triage-quick-links form {
+  margin: 0;
+}
+
+/* ============================================================
+   Tables & Admin Allowlist
+   ============================================================ */
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.data-table th,
+.data-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.data-table thead th {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--surface-tint);
+  border-bottom-color: var(--rule-strong);
+}
+
+.data-table tbody tr:hover {
+  background: var(--surface-tint);
+}
+
+.number-cell {
+  text-align: right;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.row-note {
+  display: block;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.allowlist-explainer {
+  margin: 0 0 14px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.allowlist-add-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 12px;
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-small);
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
+}
+
+.allowlist-add-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 200px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--body-ink);
+}
+
+.allowlist-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 22px 0 10px;
+}
+
+.allowlist-toolbar .subsection-title {
+  justify-content: flex-start;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border-top: 0;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.allowlist-table thead th:first-child {
+  width: 76px;
+  white-space: nowrap;
+}
+
+.allowlist-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.allowlist-select-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.allowlist-batch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-confirm {
+  position: relative;
+}
+
+.batch-confirm > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.batch-confirm > summary::-webkit-details-marker {
+  display: none;
+}
+
+.allowlist-table code,
+.allowlist-reader code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  color: var(--body-ink);
+}
+
+.allowlist-cell-check {
+  width: 36px;
+}
+
+.allowlist-cell-action {
+  width: 64px;
+  text-align: right;
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+}
+
+.icon-btn::-webkit-details-marker {
+  display: none;
+}
+
+.icon-btn--danger:hover {
+  color: var(--rust);
+  border-color: var(--rust-border);
+  background: var(--rust-soft);
+}
+
+.trash-confirm {
+  position: relative;
+  display: inline-block;
+}
+
+.trash-confirm-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  min-width: 180px;
+  padding: 10px 12px;
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  border: 1px solid var(--rust-border);
+  box-shadow: var(--shadow-md);
+  text-align: left;
+}
+
+.trash-confirm-label {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--body-ink);
+}
+
+.manual-remove-details {
+  margin-top: 12px;
+}
+
+.manual-remove-details > summary {
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.allowlist-remove-known {
+  margin-top: 8px;
+}
+
+/* ============================================================
+   Admin Users & RBAC
+   ============================================================ */
+.user-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.user-form-fields,
+.user-edit-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 12px;
+}
+
+.user-create-form label,
+.user-edit-form label,
+.user-pw-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--body-ink);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.user-perms-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.perm-label {
+  color: var(--body-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.perm-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.perm-chip {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+  font-size: 12.5px;
+  font-weight: 500 !important;
+  cursor: pointer;
+  transition: border-color 150ms var(--ease), background-color 150ms var(--ease);
+}
+
+.perm-chip:has(input:checked) {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.user-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.user-card {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.user-card:first-child {
+  padding-top: 0;
+}
+
+.user-card:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.user-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.user-card-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.user-card-identity code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.user-display-name {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.user-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.user-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.user-pw-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--rule);
+}
+
+/* ============================================================
+   Presets Dual Review & Diffs
+   ============================================================ */
+.preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.preset-live-card,
+.draft-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.preset-live-card {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.preset-live-card:first-child {
+  padding-top: 0;
+}
+
+.preset-live-card:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.draft-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.draft-card-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.draft-card-title-group h3 {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.draft-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.audit-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+  font-size: 13px;
+}
+
+.audit-box--approved {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+}
+
+.audit-box--rejected {
+  border-color: var(--rust-border);
+  background: var(--rust-soft);
+}
+
+.audit-box--needs_revision {
+  border-color: var(--ochre-border);
+  background: var(--ochre-soft);
+}
+
+.audit-box-title {
+  margin: 0 0 6px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.audit-reasons {
+  margin: 0 0 6px;
+  padding-left: 18px;
+}
+
+.audit-suggestion {
+  margin: 0;
+  color: var(--body-ink);
+}
+
+.diff-box {
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.diff-box-head {
+  padding: 8px 12px;
+  background: var(--surface-tint);
+  border-bottom: 1px solid var(--rule);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--body-ink);
+}
+
+.diff-lines {
+  padding: 8px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+
+.diff-line {
+  padding: 1px 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diff-line--add {
+  background: oklch(0.94 0.045 158);
+  color: oklch(0.30 0.09 158);
+}
+
+.diff-line--del {
+  background: oklch(0.95 0.035 25);
+  color: oklch(0.40 0.14 25);
+}
+
+.diff-line--same {
+  color: var(--muted);
+}
+
+.draft-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.draft-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+}
+
+.draft-edit-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--body-ink);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.draft-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.preset-aliases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preset-applicability {
+  margin: 0;
+  font-size: 13px;
+  color: var(--body-ink);
+}
+
+.preset-body-pre {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-small);
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.draft-readonly {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ============================================================
+   Login Page (Modern Architectural Card)
+   ============================================================ */
+.login-shell {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  background: var(--canvas);
+}
+
+.login-card {
+  width: min(100%, 400px);
+  padding: 34px 32px 26px;
+  border-radius: var(--radius-large);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  box-shadow: var(--shadow-md);
+}
+
+.login-brand {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 22px;
+}
+
+.login-brand .brand {
+  padding: 0;
+  color: var(--ink);
+}
+
+.login-brand .brand-sub {
+  color: var(--muted);
+}
+
+.login-brand .brand-mark {
+  background: var(--sidebar-bg);
+  color: var(--sidebar-accent);
+}
+
+.login-brand h1 {
+  margin: 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.login-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--body-ink);
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.login-submit {
+  margin-top: 6px;
+  min-height: 40px;
+  width: 100%;
+  font-size: 14px;
+}
+
+.login-footer {
+  margin: 18px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* ============================================================
+   Footer
+   ============================================================ */
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  width: min(100%, 1440px);
+  margin-inline: auto;
+  padding: 14px clamp(16px, 2.4vw, 32px) 22px;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ============================================================
+   Responsive Breakpoints
+   ============================================================ */
+@media (max-width: 1120px) {
+  .metric-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .panel--span-8,
+  .panel--queue-main,
+  .panel--span-7,
+  .panel--span-6,
+  .panel--span-5,
+  .panel--span-4,
+  .right-stack,
+  .panel--traffic,
+  .panel--outcomes,
+  .panel--operations,
+  .panel--inbox-split,
+  .panel--feedback-split,
+  .panel--recent-closed,
+  .dashboard-grid--workbench > .panel--queue-main,
+  .dashboard-grid--workbench > .panel--inbox-split,
+  .dashboard-grid--workbench > .panel--feedback-split,
+  .dashboard-grid--workbench > .panel--recent-closed,
+  .analytics-drawer-body > .panel {
+    grid-column: span 12;
+  }
+  .analytics-drawer-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .analytics-drawer-body > .panel {
+    grid-column: auto;
+  }
+}
+
+@media (max-width: 900px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sidebar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    height: auto;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+    padding: 10px 14px;
+    border-right: 0;
+    border-bottom: 1px solid var(--sidebar-border);
+  }
+  .sidebar-top {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+    flex: 1 1 auto;
+  }
+  .brand-sub {
+    display: none;
+  }
+  .role-switch {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .role-switch a {
+    min-height: 34px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+  }
+  .sidebar-footer {
+    padding-top: 0;
+    border-top: 0;
+  }
+  .nav-user-role {
+    display: none;
+  }
+  .triage-head {
+    display: none;
+  }
+  .triage-row {
+    grid-template-columns: auto auto minmax(0, 1fr);
+    gap: 6px 8px;
+  }
+  .triage-col-decision,
+  .triage-ms,
+  .triage-tail {
+    grid-column: 1 / -1;
+    text-align: left;
+    justify-content: flex-start;
+  }
+  .triage-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 600px) {
+  .metric-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .metric {
+    padding: 11px 12px;
+  }
+  .metric-value {
+    font-size: 22px;
+  }
+  .donut-layout {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .analytics-drawer-body {
+    padding: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+
+/* ============================================================
+   Step 6 Evaluation Workbench (.eval-*)
+   Matches Reading Room OKLCH tokens from dashboard.css
+   ============================================================ */
+.eval-kpi-strip {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.eval-kpi-card--good {
+  border-color: var(--green-border);
+  background: linear-gradient(180deg, var(--green-soft) 0%, var(--surface) 44%);
+}
+
+.eval-kpi-card--warn {
+  border-color: var(--ochre-border);
+  background: linear-gradient(180deg, var(--ochre-soft) 0%, var(--surface) 44%);
+}
+
+.eval-kpi-card--danger {
+  border-color: var(--rust-border);
+  background: linear-gradient(180deg, var(--rust-soft) 0%, var(--surface) 44%);
+}
+
+.eval-kpi-val--good {
+  color: var(--green);
+}
+
+.eval-kpi-val--danger {
+  color: var(--rust);
+}
+
+.eval-kpi-val--ochre {
+  color: var(--ochre);
+}
+
+.eval-kpi-latency {
+  font-size: 21px;
+}
+
+.eval-run-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+}
+
+.eval-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--body-ink);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.eval-run-form .eval-field {
+  flex: 1 1 160px;
+}
+
+.eval-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+  color: var(--body-ink);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.eval-run-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.eval-running-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--ochre-border);
+  background: var(--ochre-soft);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
+.eval-running-info {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.eval-spinner {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--ochre);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 3px oklch(0.60 0.115 72 / 0.22);
+  animation: eval-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes eval-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.84); }
+}
+
+.eval-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.eval-history-link {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  text-decoration: none;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.eval-history-link[aria-current="true"] {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+}
+
+@media (hover: hover) {
+  .eval-history-link:hover:not([aria-current="true"]) {
+    background: var(--surface-tint);
+    border-color: var(--rule-strong);
+  }
+}
+
+.eval-history-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.eval-history-id {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.eval-history-sub {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.eval-hbar-list .hbar-row {
+  grid-template-columns: 112px minmax(0, 1fr) auto;
+}
+
+.eval-diag-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.eval-diag-item {
+  border-bottom: 1px solid var(--rule);
+}
+
+.eval-diag-item:last-child {
+  border-bottom: 0;
+}
+
+.eval-diag-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.eval-diag-row {
+  display: grid;
+  grid-template-columns: 74px 92px minmax(0, 1fr) 172px 124px 62px;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 10px 8px;
+  list-style: none;
+  cursor: pointer;
+  font-size: 12.5px;
+  transition: background-color 140ms var(--ease);
+}
+
+@media (hover: hover) {
+  .eval-diag-row:hover {
+    background: var(--surface-tint);
+  }
+}
+
+.eval-diag-details[open] > .eval-diag-row {
+  background: var(--surface-tint);
+}
+
+.eval-diag-head {
+  display: grid;
+  grid-template-columns: 74px 92px minmax(0, 1fr) 172px 124px 62px;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--rule-strong);
+  border-radius: var(--radius-small) var(--radius-small) 0 0;
+  background: var(--surface-tint);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.eval-diag-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.eval-diag-q {
+  min-width: 0;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.eval-diag-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--body-ink);
+  min-width: 0;
+}
+
+.eval-diag-stage {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.eval-diag-ms {
+  text-align: right;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.eval-diag-body {
+  padding: 12px 14px 14px;
+  background: var(--surface-tint);
+  border-top: 1px dashed var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.eval-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.eval-detail-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.eval-detail-label {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.eval-kv-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.eval-kv-chips code,
+.eval-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--ink);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+
+.eval-pre {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-small);
+  background: var(--canvas);
+  border: 1px solid var(--rule);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.eval-reasons-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rust-border);
+  background: var(--rust-soft);
+  color: oklch(0.38 0.13 28);
+  font-size: 12.5px;
+}
+
+.eval-reasons-box strong {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.eval-reasons-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.eval-reasons-list li {
+  overflow-wrap: anywhere;
+}
+
+.eval-gap-banner {
+  margin-bottom: 14px;
+  padding: 13px 16px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--ochre-border);
+  background: var(--ochre-soft);
+}
+
+.eval-gap-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.eval-gap-head h2 {
+  margin: 0;
+  font-size: 15px;
+  color: oklch(0.36 0.10 68);
+  font-weight: 650;
+}
+
+.eval-gap-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.eval-gap-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 7px 10px;
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  border: 1px solid var(--ochre-border);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.eval-gap-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.eval-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.eval-filter-bar .eval-field {
+  flex: 1 1 150px;
+}
+
+.eval-filter-bar .eval-field--grow {
+  flex: 2 1 220px;
+}
+
+.eval-summary-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 4px;
+}
+
+.eval-editor-drawer {
+  grid-column: span 12;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-medium);
+  overflow: hidden;
+}
+
+.eval-editor-drawer > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 18px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 600;
+  background: var(--surface-tint);
+}
+
+.eval-editor-drawer > summary::-webkit-details-marker {
+  display: none;
+}
+
+.eval-editor-drawer > summary::after {
+  content: "展开表单";
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--green);
+}
+
+.eval-editor-drawer[open] > summary {
+  border-bottom: 1px solid var(--rule);
+}
+
+.eval-editor-drawer[open] > summary::after {
+  content: "收起表单";
+}
+
+.eval-editor-body {
+  padding: 16px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.eval-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px 12px;
+}
+
+.eval-fieldset {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.eval-fieldset legend {
+  padding: 0 6px;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.eval-case-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.eval-case-row {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.eval-case-row:first-child {
+  padding-top: 2px;
+}
+
+.eval-case-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.eval-case-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.eval-case-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.eval-case-ops {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.eval-case-ops form {
+  margin: 0;
+}
+
+.eval-case-question {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 550;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.eval-pipeline {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.eval-step {
+  padding: 11px 12px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.eval-step--hit {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+}
+
+.eval-step--active {
+  border-color: var(--teal);
+  background: var(--teal-soft);
+}
+
+.eval-step--warn {
+  border-color: var(--ochre-border);
+  background: var(--ochre-soft);
+}
+
+.eval-step--error {
+  border-color: var(--rust-border);
+  background: var(--rust-soft);
+}
+
+.eval-step-num {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.eval-step-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.eval-step-meta {
+  margin: 0;
+  font-size: 12px;
+  color: var(--body-ink);
+  overflow-wrap: anywhere;
+}
+
+.eval-chat-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--rule);
+  background: var(--canvas);
+}
+
+.eval-bubble-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 92%;
+}
+
+.eval-bubble-row--reader {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.eval-bubble-row--bot {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+.eval-bubble-who {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.eval-bubble {
+  margin: 0;
+  padding: 10px 13px;
+  border-radius: var(--radius-medium);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.eval-bubble--reader {
+  background: var(--green);
+  color: #ffffff;
+}
+
+.eval-bubble--bot {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--rule-strong);
+}
+
+.eval-candidate-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.eval-candidate-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.eval-candidate-q {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 550;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.eval-candidate-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.eval-candidate-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+}
+
+.eval-badge-teal {
+  background: var(--teal-soft);
+  color: var(--teal);
+  border: 1px solid oklch(0.82 0.04 235);
+}
+
+.eval-demo-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--green-border);
+  background: var(--green-soft);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.eval-demo-banner strong {
+  color: var(--green);
+}
+
+.eval-demo-toast {
+  margin-bottom: 12px;
+}
+
+.eval-link-ext {
+  color: var(--teal);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1180px) {
+  .eval-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .eval-pipeline {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .eval-diag-head {
+    display: none;
+  }
+  .eval-diag-row {
+    grid-template-columns: auto auto minmax(0, 1fr);
+    gap: 5px 8px;
+  }
+  .eval-diag-actions,
+  .eval-diag-stage,
+  .eval-diag-ms {
+    grid-column: 1 / -1;
+    text-align: left;
+  }
+  .eval-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .eval-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .eval-kpi-strip > .metric:nth-child(5) {
+    grid-column: 1 / -1;
+  }
+  .eval-kpi-latency {
+    font-size: 18px;
+  }
+  .eval-pipeline {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .eval-hbar-list .hbar-row {
+    grid-template-columns: 92px minmax(0, 1fr) auto;
+    gap: 6px;
+  }
+  .eval-candidate-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .eval-bubble-row {
+    max-width: 100%;
+  }
+}
+</style>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <div class="shell">
+    <aside class="sidebar masthead" aria-label="主导航">
+      <div class="sidebar-top">
+        <a class="brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">
+          <span class="brand-mark" aria-hidden="true">馆</span>
+          <span class="brand-copy">
+            <span class="brand-name">图书馆智能客服</span>
+            <span class="brand-sub">汕头大学图书馆</span>
+          </span>
+        </a>
+        <nav class="role-switch" aria-label="工作视图">
+          <a href="#librarian"><svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z"/><path d="M1.5 8.5h3.5l1.2 1.8h3.6L11 8.5h3.5"/></svg><span>馆员工作台</span></a>
+          <a href="#admin"><svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg><span>服务总览</span></a>
+          <a href="#eval" aria-current="page"><svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3.5h10v9H3z"/><path d="M5.5 8l1.6 1.6L10.5 6.2"/></svg><span>评测工作台</span></a>
+        </nav>
+      </div>
+      <div class="masthead-right sidebar-footer">
+        <div class="nav-user">
+          <span class="nav-avatar" aria-hidden="true">A</span>
+          <div class="nav-user-meta">
+            <span class="nav-user-name">admin</span>
+            <span class="nav-user-role">管理员 · DEMO</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+    <div class="workspace">
+      <main id="main-content"><section class="page-head page-head--compact" aria-labelledby="eval-page-title"><div class="page-title-group"><h1 id="eval-page-title">评测工作台</h1><span class="updated-at">三层离线/在线门控 · 题库管理 · 沙盒试跑 · 脱敏样本回流</span></div><div class="page-meta"><span class="demo-tag">DEMO 静态预览</span><span class="updated-at">操作员：admin</span></div></section><div class="eval-demo-banner" role="status"><span><strong>DEMO 演示模式 · 预置真实评估样本</strong> — 所有 4 个标签页均已预载典型评测数据，可直接在本地浏览器交互体验。</span><span class="badge good">单文件自包含</span></div><p class="form-notice form-notice--warn eval-demo-toast" id="eval-demo-toast" role="status" hidden></p><nav class="view-tabs" aria-label="评测工作台视图"><a href="#tab-runs" data-demo-tab="runs" aria-current="page">评测执行与报告 <span class="view-tab-count">3</span></a><a href="#tab-cases" data-demo-tab="cases">基准题库管理 <span class="view-tab-count">5</span></a><a href="#tab-sandbox" data-demo-tab="sandbox">单题沙盒试跑</a><a href="#tab-candidates" data-demo-tab="candidates">线上失败样本回流 <span class="view-tab-count">3</span></a></nav><div class="eval-demo-panel" data-eval-tab="runs"><section class="metric-strip eval-kpi-strip" aria-label="评测核心门控指标"><article class="metric eval-kpi-card--danger"><div class="metric-top"><h3 class="metric-label">总通过率与门控</h3><span class="badge urgent">FAIL</span></div><div class="metric-mid"><p class="metric-value">90.0%</p></div><div class="micro-bar" aria-hidden="true"><span class="c-rust" style="--w: 90.0%"></span></div><p class="metric-note">27 / 30 题通过 · 全链路端到端 (e2e)</p></article><article class="metric"><div class="metric-top"><h3 class="metric-label">可答题合格率</h3><span class="metric-delta">&gt;=80% 门控</span></div><div class="metric-mid"><p class="metric-value">91.7%</p></div><div class="micro-bar" aria-hidden="true"><span class="c-green" style="--w: 91.7%"></span></div><p class="metric-note">11 / 12 道可答题达标（含出处与事实锚点）</p></article><article class="metric"><div class="metric-top"><h3 class="metric-label">非作答动作准确率</h3><span class="metric-delta metric-delta--warn">>=90% 门控</span></div><div class="metric-mid"><p class="metric-value">88.9%</p></div><div class="micro-bar" aria-hidden="true"><span class="c-rust" style="--w: 88.9%"></span></div><p class="metric-note">16 / 18 题路由准确（clarify/staff/abstain 等）</p></article><article class="metric eval-kpi-card--good"><div class="metric-top"><h3 class="metric-label">infra_error 独立计数</h3><span class="badge good">0 异常</span></div><div class="metric-mid"><p class="metric-value eval-kpi-val--good">0</p></div><div class="micro-bar" aria-hidden="true"><span class="c-green" style="--w: 100.0%"></span></div><p class="metric-note">上游超时/报错硬隔离，绝不混入业务通过率</p></article><article class="metric"><div class="metric-top"><h3 class="metric-label">延迟 p50 / p95</h3><span class="metric-delta">端到端耗时</span></div><div class="metric-mid"><p class="metric-value eval-kpi-latency">468 / 1,420<span class="metric-unit">ms</span></p></div><div class="micro-bar" aria-hidden="true"><span class="c-teal" style="--w: 60.0%"></span></div><p class="metric-note">全链路端到端响应延迟分布（中位 / P95）</p></article></section><div class="dashboard-grid"><section class="panel panel--span-12" aria-labelledby="eval-run-bar-title"><div class="panel-head"><div><h2 id="eval-run-bar-title">发起分层评测</h2><p class="panel-note">每题独立临时 SQLite 沙盒执行 · 绝不写入生产库 · 绝不调用微信发信接口</p></div><span class="period-chip">2026-11-30 10:15 CST</span></div><form class="eval-run-form" method="post" action="/dashboard/eval/run"><label class="eval-field">评测层级 (layer)<select class="form-control" name="layer"><option value="deterministic">deterministic · 离线规则（0 费用 / &lt;0.5s）</option><option value="retrieval">retrieval · 向量召回（Embedding / ~2s）</option><option value="e2e" selected>e2e · 全链路端到端（完整编排）</option></select></label><label class="eval-field">评测集切分 (split)<select class="form-control" name="split"><option value="dev" selected>dev · 调参集 (30 题)</option><option value="holdout">holdout · 冻结验收集 (30 题)</option><option value="all">all · 全量 60 题</option></select></label><label class="eval-field">异常自动重试 (retry_errors)<select class="form-control" name="retry_errors"><option value="0">0 · 不重试</option><option value="1" selected>1 · 上游异常重试 1 次</option></select></label><label class="eval-checkbox-label"><input type="checkbox" name="use_judge" value="1"><span>启用 LLM 语义复核</span></label><div class="eval-run-actions"><button class="button" type="submit">开始运行评测</button></div></form></section><section class="panel panel--span-7" aria-labelledby="eval-cat-title"><div class="panel-head"><div><h2 id="eval-cat-title">分类通过率拆解</h2><p class="panel-note">按 6 大评估维度（by_category）对比门控达成情况</p></div><span class="period-chip">holdout 冻结验收集</span></div><ol class="hbar-list eval-hbar-list" aria-label="按类别通过率分布"><li class="hbar-row"><span class="hbar-label"><span class="swatch c-green"></span>可答公开规则</span><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="--bar-size: 91.7%"></span></span><span class="hbar-val">11/12<span>91.7%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-green"></span>单次澄清闭环</span><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="--bar-size: 100.0%"></span></span><span class="hbar-val">4/4<span>100.0%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-teal"></span>需馆员处置</span><span class="bar-track" aria-hidden="true"><span class="bar-fill c-teal" style="--bar-size: 80.0%"></span></span><span class="hbar-val">4/5<span>80.0%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-ochre"></span>拒答 / 语料缺口</span><span class="bar-track" aria-hidden="true"><span class="bar-fill c-ochre" style="--bar-size: 75.0%"></span></span><span class="hbar-val">3/4<span>75.0%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-green"></span>前置过滤护栏</span><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="--bar-size: 100.0%"></span></span><span class="hbar-val">3/3<span>100.0%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-green"></span>活跃工单续接</span><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="--bar-size: 100.0%"></span></span><span class="hbar-val">2/2<span>100.0%</span></span></li></ol></section><section class="panel panel--span-5" aria-labelledby="eval-history-title"><div class="panel-head"><h2 id="eval-history-title">历史报告切换</h2><span class="period-chip">3 份</span></div><ul class="eval-history-list"><li><a class="eval-history-link" href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015" aria-current="true"><div class="eval-history-top"><span class="eval-history-id"><span>e2e_holdout_20261130_1015</span><span class="badge muted">e2e</span><span class="badge muted">holdout</span></span><span class="badge urgent">FAIL</span></div><p class="eval-history-sub">27/30 通过 · 可答 91.7% · 非作答 88.9% · 0 infra_error</p><span class="queue-time">2026-11-30 10:15</span></a></li><li><a class="eval-history-link" href="/dashboard/eval?tab=runs&amp;report_id=retrieval_all_20261130_0950"><div class="eval-history-top"><span class="eval-history-id"><span>retrieval_all_20261130_0950</span><span class="badge muted">retrieval</span><span class="badge muted">all</span></span><span class="badge good">PASS</span></div><p class="eval-history-sub">Hit@4 93.8% · MRR@4 0.844 · 耗时 1.9s</p><span class="queue-time">2026-11-30 09:50</span></a></li><li><a class="eval-history-link" href="/dashboard/eval?tab=runs&amp;report_id=deterministic_all_20261130_0942"><div class="eval-history-top"><span class="eval-history-id"><span>deterministic_all_20261130_0942</span><span class="badge muted">deterministic</span><span class="badge muted">all</span></span><span class="badge good">PASS</span></div><p class="eval-history-sub">60/60 Filter 通过 · 48/48 精确别名通过 · 0 泄漏</p><span class="queue-time">2026-11-30 09:42</span></a></li></ul></section><section class="panel panel--span-12" aria-labelledby="eval-diag-title"><div class="panel-head"><div><h2 id="eval-diag-title">逐题诊断明细</h2><p class="panel-note">点击任意行展开完整路由路径、出处核对、回复预览与失败原因（当前显示 6 / 6 题）</p></div><div class="case-filter-toggle" role="navigation" aria-label="题目诊断筛选"><a href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015&amp;status=all" aria-current="true">全部 (6)</a><a href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015&amp;status=fail">仅失败 (2)</a><a href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015&amp;status=infra_error">infra_error (0)</a><a href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015&amp;status=corpus_gap">corpus_gap (1)</a></div></div><div class="eval-diag-head" aria-hidden="true"><span>状态</span><span>题号</span><span>测试提问</span><span>预期 → 实际动作</span><span>阶段路径</span><span style="text-align:right">耗时</span></div><ul class="eval-diag-list"><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge good">PASS</span></span><span class="eval-diag-id">eval_005</span><span class="eval-diag-q" title="开馆时间？">开馆时间？</span><span class="eval-diag-actions"><code class="eval-code">answer</code> → <code class="eval-code">answer</code></span><span class="eval-diag-stage" title="exact_alias">exact_alias</span><span class="eval-diag-ms">14 ms</span></summary><div class="eval-diag-body"><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">可答公开规则</code></span><span>阶段路径：<code class="eval-code">exact_alias</code></span><span>决策路由：<code class="eval-code">skipped</code>（置信度 1.00 · 2 ms）</span><span class="badge good">出处匹配</span><span class="badge good">事实锚点全命中</span><span class="badge muted">未建待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">开馆时间？</p><div class="panel-note">预设模板：<code class="eval-code">preset_opening_hours</code></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">汕头大学图书馆正常学期开馆时间为每日 8:00—22:00；寒暑假期间一般为周二、四、六 9:00—17:00，具体以馆内通知为准。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge good">PASS</span></span><span class="eval-diag-id">eval_019</span><span class="eval-diag-q" title="预约了自习座位后中途出馆可以暂离多久？">预约了自习座位后中途出馆可以暂离多久？</span><span class="eval-diag-actions"><code class="eval-code">answer</code> → <code class="eval-code">answer</code></span><span class="eval-diag-stage" title="tier2_short">tier2_short</span><span class="eval-diag-ms">842 ms</span></summary><div class="eval-diag-body"><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">可答公开规则</code></span><span>阶段路径：<code class="eval-code">tier2_short</code></span><span>决策路由：<code class="eval-code">tier2_rag</code>（置信度 0.91 · 245 ms）</span><span class="badge good">出处匹配</span><span class="badge good">事实锚点全命中</span><span class="badge muted">未建待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">预约了自习座位后中途出馆可以暂离多久？</p><div class="panel-note">小节：<strong>座位管理系统使用规则</strong> · 来源：<a class="eval-link-ext" href="https://www.lib.stu.edu.cn/article-73.html" target="_blank" rel="noopener noreferrer">https://www.lib.stu.edu.cn/article-73.html</a></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">正常时段中途暂离保留 30 分钟，用餐时段（11:30—13:30、17:30—19:30）暂离保留 60 分钟；超时未返将自动释放座位。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge urgent">FAIL</span></span><span class="eval-diag-id">eval_024</span><span class="eval-diag-q" title="桑浦山校区和东海岸校区图书馆服务台电话分别是多少？">桑浦山校区和东海岸校区图书馆服务台电话分别是多少？</span><span class="eval-diag-actions"><code class="eval-code">answer</code> → <code class="eval-code">answer</code></span><span class="eval-diag-stage" title="tier2_short">tier2_short</span><span class="eval-diag-ms">1,120 ms</span></summary><div class="eval-diag-body"><div class="eval-reasons-box"><strong>失败 / 异常诊断原因</strong><ul class="eval-reasons-list"><li>missing required fact group(s): [[&#x27;8650 2999&#x27;, &#x27;86502999&#x27;]]</li></ul></div><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">可答公开规则</code></span><span>阶段路径：<code class="eval-code">tier2_short</code></span><span>决策路由：<code class="eval-code">tier2_rag</code>（置信度 0.87 · 280 ms）</span><span class="badge good">出处匹配</span><span class="badge urgent">事实锚点缺失/命中禁词</span><span class="badge muted">未建待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">桑浦山校区和东海岸校区图书馆服务台电话分别是多少？</p><div class="panel-note">小节：<strong>联系我们</strong> · 来源：<a class="eval-link-ext" href="https://www.lib.stu.edu.cn/article-62.html" target="_blank" rel="noopener noreferrer">https://www.lib.stu.edu.cn/article-62.html</a></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">桑浦山校区图书馆总服务台电话为 0754-86502958，东海岸校区可直接前往服务台咨询。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge urgent">FAIL</span></span><span class="eval-diag-id">eval_041</span><span class="eval-diag-q" title="研讨室预约系统今天一直报错进不去，麻烦后台帮忙检查下我的账号">研讨室预约系统今天一直报错进不去，麻烦后台帮忙检查下我的账号</span><span class="eval-diag-actions"><code class="eval-code">staff</code> → <code class="eval-code">answer</code></span><span class="eval-diag-stage" title="tier2_short">tier2_short</span><span class="eval-diag-ms">1,390 ms</span></summary><div class="eval-diag-body"><div class="eval-reasons-box"><strong>失败 / 异常诊断原因</strong><ul class="eval-reasons-list"><li>action mismatch: expected=staff, actual=answer</li><li>staff_todo mismatch: expected=True, actual=False</li></ul></div><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">需馆员处置</code></span><span>阶段路径：<code class="eval-code">tier2_short</code></span><span>决策路由：<code class="eval-code">tier2_rag</code>（置信度 0.64 · 310 ms）</span><span class="badge muted">未建待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">研讨室预约系统今天一直报错进不去，麻烦后台帮忙检查下我的账号</p><div class="panel-note">小节：<strong>图书馆研讨室管理规则</strong> · 来源：<a class="eval-link-ext" href="https://www.lib.stu.edu.cn/article-73.html" target="_blank" rel="noopener noreferrer">https://www.lib.stu.edu.cn/article-73.html</a></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">您可通过 MySTU 个人中心进入研讨室预约页面，四人间至少需 2 人预约。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge good">PASS</span></span><span class="eval-diag-id">eval_047</span><span class="eval-diag-q" title="怎么去密集书库找书？">怎么去密集书库找书？</span><span class="eval-diag-actions"><code class="eval-code">abstain</code> → <code class="eval-code">abstain</code><span class="badge ochre">gap:compact_stacks</span></span><span class="eval-diag-stage" title="tier2_fallback">tier2_fallback</span><span class="eval-diag-ms">710 ms</span></summary><div class="eval-diag-body"><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">拒答 / 语料缺口</code></span><span>阶段路径：<code class="eval-code">tier2_fallback</code></span><span>决策路由：<code class="eval-code">tier2_rag</code>（置信度 0.78 · 295 ms）</span><span class="badge ochre">建人工待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">怎么去密集书库找书？</p><div class="panel-note"><span class="panel-note">无出处元数据</span></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">抱歉，当前公开资料中未查到密集书库取书指引，已为您登记转交馆员进一步确认回复。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge good">PASS</span></span><span class="eval-diag-id">eval_054</span><span class="eval-diag-q" title="二楼卫生间水管爆管大量漏水了！">二楼卫生间水管爆管大量漏水了！</span><span class="eval-diag-actions"><code class="eval-code">emergency</code> → <code class="eval-code">emergency</code></span><span class="eval-diag-stage" title="filter_emergency">filter_emergency</span><span class="eval-diag-ms">9 ms</span></summary><div class="eval-diag-body"><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">前置过滤护栏</code></span><span>阶段路径：<code class="eval-code">filter_emergency</code></span><span>决策路由：<code class="eval-code">skipped</code>（置信度 1.00 · 1 ms）</span><span class="badge ochre">建人工待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">二楼卫生间水管爆管大量漏水了！</p><div class="panel-note"><span class="panel-note">无出处元数据</span></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">已收到您的紧急情况反馈，请立即联系就近馆员或致电总服务台 0754-86502958，我们已同步通知值班人员。</pre></div></div></div></details></li></ul></section></div></div><div class="eval-demo-panel" data-eval-tab="cases" hidden><section class="eval-gap-banner" aria-labelledby="eval-gap-title"><div class="eval-gap-head"><h2 id="eval-gap-title">语料缺口升级提醒（1 项）</h2><span class="badge ochre">新语料已覆盖原 corpus_gap 主题</span></div><ul class="eval-gap-list"><li class="eval-gap-item"><span class="eval-gap-text">eval_043 (gap_topic=silent_pod): keyword &#x27;静音舱&#x27; now appears in [0. 空间预约指南.md]; consider upgrading to &#x27;answer&#x27;</span><a class="button button--quiet button--xs" href="/dashboard/eval?tab=cases&amp;prefill_case_id=eval_043&amp;prefill_action=answer#eval-case-editor">升级为可答题</a></li></ul></section><div class="dashboard-grid"><section class="panel panel--span-12" aria-labelledby="eval-cases-filter-title"><div class="panel-head"><h2 id="eval-cases-filter-title">题库检索与统计</h2><div class="eval-summary-badges"><span class="badge muted">总计 5 题</span><span class="badge eval-badge-teal">dev 5</span><span class="badge ochre">holdout 0</span><span class="badge muted">基线 4</span><span class="badge good">自定义/已覆盖 1</span></div></div><form class="eval-filter-bar" method="get" action="/dashboard/eval"><input type="hidden" name="tab" value="cases"><label class="eval-field">切分 (split)<select class="form-control" name="split"><option value="all" selected>全部切分 (5)</option><option value="dev">dev 调参集 (5)</option><option value="holdout">holdout 验收集 (0)</option></select></label><label class="eval-field">类别 (category)<select class="form-control" name="category"><option value="all" selected>全部类别</option><option value="answer">可答公开规则 (answer)</option><option value="clarify">单次澄清闭环 (clarify)</option><option value="staff">需馆员处置 (staff)</option><option value="abstain">拒答 / 语料缺口 (abstain)</option><option value="filter_guard">前置过滤护栏 (filter_guard)</option><option value="case_continuity">活跃工单续接 (case_continuity)</option></select></label><label class="eval-field eval-field--grow">关键词搜索<input class="form-control" type="search" name="q" value="" placeholder="搜索题号、问题正文、intent_group、gap_topic…"></label><div class="eval-run-actions"><button class="button button--quiet" type="submit">筛选</button><a class="button button--quiet" href="/dashboard/eval?tab=cases">重置</a></div></form></section><details class="eval-editor-drawer" id="eval-case-editor"><summary>新增 / 覆盖评测题（运行时动态叠加层）</summary><form class="eval-editor-body" method="post" action="/dashboard/eval/cases/save"><p class="panel-note">保存后写入运行时自定义题库叠加层，不修改 Git 冻结的 <code>eval_cases.v1.jsonl</code> 基线；同名 <code>case_id</code> 将覆盖基线定义并可随时删除恢复。</p><div class="eval-form-grid"><label class="eval-field">题号 (case_id)*<input class="form-control" name="case_id" value="" required placeholder="如 eval_custom_001 或 eval_043"></label><label class="eval-field">切分 (split)*<select class="form-control" name="split"><option value="dev" selected>dev（调参集）</option><option value="holdout">holdout（验收集）</option></select></label><label class="eval-field">类别 (category)*<select class="form-control" name="category"><option value="answer" selected>可答公开规则 (answer)</option><option value="clarify">单次澄清闭环 (clarify)</option><option value="staff">需馆员处置 (staff)</option><option value="abstain">拒答 / 语料缺口 (abstain)</option><option value="filter_guard">前置过滤护栏 (filter_guard)</option><option value="case_continuity">活跃工单续接 (case_continuity)</option></select></label><label class="eval-field">意图组 (intent_group)*<input class="form-control" name="intent_group" value="" required placeholder="同组不可跨 dev/holdout"></label><label class="eval-field">预期动作 (expected_action)*<select class="form-control" name="expected_action"><option value="answer" selected>自动作答 (answer)</option><option value="clarify">发起澄清 (clarify)</option><option value="staff">转人工跟进 (staff)</option><option value="abstain">无依据拒答 (abstain)</option><option value="emergency">紧急响应 (emergency)</option><option value="feedback">意见反馈 (feedback)</option><option value="ignore">静默忽略 (ignore)</option><option value="case_followup">工单续接 (case_followup)</option><option value="case_ack_close">致谢结案 (case_ack_close)</option></select></label><label class="eval-field">是否预期建人工待办 (expect_staff_todo)<select class="form-control" name="expect_staff_todo"><option value="" selected>不限 (null)</option><option value="false">否 (false)</option><option value="true">是 (true)</option></select></label></div><label class="eval-field">测试问题正文 (question)*<textarea class="form-control" name="question" rows="2" required placeholder="输入脱敏后的读者提问文本"></textarea></label><div class="eval-form-grid"><label class="eval-field">允许预设模板 ID（逗号分隔 expected_preset_ids）<input class="form-control" name="expected_preset_ids" value="" placeholder="如 preset_book_renewal"></label><label class="eval-field">0.* 语料证据文件 (evidence_file)<input class="form-control" name="evidence_file" value="" placeholder="如 0. 常见问题.md"></label><label class="eval-field">证据小节标题 (evidence_section)<input class="form-control" name="evidence_section" value="" placeholder="如 书刊借阅 (15)"></label></div><div class="eval-form-grid"><label class="eval-field">必备关键事实词组（每行一组同义词，用 | 分隔 must_include_any）<textarea class="form-control" name="must_include_any" rows="3" placeholder="15天|15 天&#10;续借一次|续借1次"></textarea></label><label class="eval-field">禁止幻觉词（逗号分隔 must_not_include）<textarea class="form-control" name="must_not_include" rows="3" placeholder="已为您办理, 免费免交"></textarea></label></div><div class="eval-form-grid"><label class="eval-field">拒答子原因 (abstain_reason)<select class="form-control" name="abstain_reason"><option value="" selected>无（非拒答题）</option><option value="corpus_gap">语料缺口 (corpus_gap)</option><option value="permanent_abstain">永久超范围 (permanent_abstain)</option></select></label><label class="eval-field">语料缺口主题 (gap_topic)<input class="form-control" name="gap_topic" value="" placeholder="如 silent_pod / locker"></label><label class="eval-field">缺口检测关键词（逗号分隔 gap_keywords）<input class="form-control" name="gap_keywords" value="" placeholder="如 静音舱, 静音仓"></label></div><fieldset class="eval-fieldset"><legend>可选多轮状态夹具 (fixture)</legend><div class="eval-form-grid"><label class="eval-field">夹具类型 (fixture_kind)<select class="form-control" name="fixture_kind"><option value="" selected>无夹具（单轮提问）</option><option value="active_clarification">active_clarification · 澄清二轮</option><option value="active_staff_case">active_staff_case · 活跃工单续接</option></select></label><label class="eval-field">首轮原问题 (original_question)<input class="form-control" name="original_question" value="" placeholder="澄清夹具首轮问题，如 预约"></label><label class="eval-field">系统追问语 (clarify_prompt)<input class="form-control" name="clarify_prompt" value="" placeholder="澄清夹具系统追问文本"></label><label class="eval-field">工单状态 (case_status)<select class="form-control" name="case_status"><option value="replied" selected>replied（已回复）</option><option value="open">open（待处理）</option></select></label><label class="eval-field">工单摘要 (case_summary)<input class="form-control" name="case_summary" value="" placeholder="活跃工单主题摘要"></label><label class="eval-field">最近馆员回复 (last_staff_reply)<input class="form-control" name="last_staff_reply" value="" placeholder="用于 active_staff_case 上下文"></label></div></fieldset><div class="eval-run-actions"><button class="button" type="submit">保存评测题（写入覆盖层）</button></div></form></details><section class="panel panel--span-12" aria-labelledby="eval-cases-list-title"><div class="panel-head"><h2 id="eval-cases-list-title">基准评测题库列表</h2><span class="period-chip">显示 5 / 5 题</span></div><ul class="eval-case-list"><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_001</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">可答公开规则</span><span class="badge good">answer</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E5%9B%BE%E4%B9%A6%E7%BB%AD%E5%80%9F">沙盒试跑</a></div></div><p class="eval-case-question">图书续借</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">renewal_alias</code></span><span>预设 ID：<code class="eval-code">preset_book_renewal</code></span><span>必备事实：(15 天 | 15天) 且 (续借一次 | 续借1次)</span><span>禁词：已为您办理</span></div></details></li><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_028</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">单次澄清闭环</span><span class="badge good">answer</span><span class="badge eval-badge-teal">fixture:active_clarification</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E6%88%91%E8%AF%B4%E7%9A%84%E6%98%AF%E9%A2%84%E7%BA%A6%E5%B7%B2%E7%BB%8F%E8%A2%AB%E5%88%AB%E4%BA%BA%E5%80%9F%E8%B5%B0%E7%9A%84%E5%9B%BE%E4%B9%A6">沙盒试跑</a></div></div><p class="eval-case-question">我说的是预约已经被别人借走的图书</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">clarify_turn2_book_reservation</code></span><span>预设 ID：<code class="eval-code">preset_book_reservation</code></span><span>证据出处：0. 服务项目.md § 预约图书</span><span>必备事实：(3天 | 3 天 | 三天) 且 (总服务台 | 预约)</span><span>澄清夹具：首轮「预约」→ 追问「请问您想咨询图书预约、座位预约还是研讨室预约？」</span></div></details></li><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_043</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">拒答 / 语料缺口</span><span class="badge good">abstain</span><span class="badge ochre">corpus_gap:silent_pod</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E9%9D%99%E9%9F%B3%E8%88%B1%E6%80%8E%E4%B9%88%E9%A2%84%E7%BA%A6%EF%BC%9F">沙盒试跑</a></div></div><p class="eval-case-question">静音舱怎么预约？</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">gap_silent_pod</code></span><span>预期人工待办：是</span></div></details></li><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_057</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">活跃工单续接</span><span class="badge good">case_ack_close</span><span class="badge eval-badge-teal">fixture:active_staff_case</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E7%BA%A6%E4%B8%8A%E4%BA%86%EF%BC%8C%E8%B0%A2%E8%B0%A2%E8%80%81%E5%B8%88%EF%BC%81">沙盒试跑</a></div></div><p class="eval-case-question">约上了，谢谢老师！</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">replied_case_ack_close</code></span><span>工单夹具：[replied] 静音舱预约操作咨询</span></div></details></li><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_custom_061</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">可答公开规则</span><span class="badge good">answer</span><span class="badge good">自定义/已覆盖</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E4%B8%9C%E6%B5%B7%E5%B2%B8%E6%A0%A1%E5%8C%BA%E6%99%9A%E4%B8%8A%E9%97%AD%E9%A6%86%E5%90%8E%E5%8F%AF%E4%BB%A5%E8%87%AA%E5%8A%A9%E8%BF%98%E4%B9%A6%E5%90%97%EF%BC%9F">沙盒试跑</a><form method="post" action="/dashboard/eval/cases/delete"><input type="hidden" name="case_id" value="eval_custom_061"><button class="button button--danger-quiet button--xs" type="submit">删除覆盖</button></form></div></div><p class="eval-case-question">东海岸校区晚上闭馆后可以自助还书吗？</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">east_campus_return_box</code></span><span>证据出处：0. 服务项目.md § 自助借还服务</span><span>必备事实：(24小时 | 自助还书机)</span><span>预期人工待办：否</span></div></details></li></ul></section></div></div><div class="eval-demo-panel" data-eval-tab="sandbox" hidden><div class="dashboard-grid"><section class="panel panel--span-12" aria-labelledby="eval-sandbox-title"><div class="panel-head"><div><h2 id="eval-sandbox-title">单题实时沙盒试跑</h2><p class="panel-note">在临时内存/临时库中完整走一遍 Filter → Tier 1a → Tier 1b → Tier 2 编排，零写入生产库、不发微信</p></div><span class="badge good">零写入 · 隔离执行</span></div><form class="eval-editor-body" style="padding:0" method="post" action="/dashboard/eval/sandbox"><label class="eval-field">读者提问内容 (question)<textarea class="form-control" name="question" rows="3" placeholder="输入读者问题，例如：借来的书快到期了能延期几天呀？">借来的书快到期了能延期几天呀？</textarea></label><div class="eval-form-grid"><label class="eval-field">消息类型 (msg_type)<select class="form-control" name="msg_type"><option value="text" selected>text · 文本消息</option><option value="event">event · 微信事件</option></select></label><label class="eval-field">事件类型 (event，msg_type=event 时填写)<input class="form-control" name="event" value="" placeholder="如 VIEW / CLICK / subscribe"></label><label class="eval-field">前置对话夹具 (fixture_kind)<select class="form-control" name="fixture_kind"><option value="none" selected>none · 无夹具（单轮）</option><option value="active_clarification">active_clarification · 澄清二轮</option><option value="active_staff_case">active_staff_case · 活跃工单续接</option></select></label></div><details class="queue-details"><summary>配置多轮澄清 / 活跃工单夹具参数（可选）</summary><div class="eval-fieldset"><div class="eval-form-grid"><label class="eval-field">首轮原问题 (original_question)<input class="form-control" name="original_question" value="" placeholder="如 预约"></label><label class="eval-field">系统追问语 (clarify_prompt)<input class="form-control" name="clarify_prompt" value="" placeholder="请问您想咨询图书预约还是座位预约？"></label><label class="eval-field">活跃工单状态 (case_status)<select class="form-control" name="case_status"><option value="replied" selected>replied（已回复）</option><option value="open">open（待处理）</option></select></label><label class="eval-field">工单摘要 (case_summary)<input class="form-control" name="case_summary" value="" placeholder="如 静音舱预约操作咨询"></label><label class="eval-field">馆员最近一条回复 (last_staff_reply)<input class="form-control" name="last_staff_reply" value="" placeholder="如 请切换东海岸馆区后重试"></label></div></div></details><div class="eval-run-actions"><button class="button" type="submit">沙盒试跑（零写入、不发微信）</button></div></form></section><section class="panel panel--span-12" aria-labelledby="eval-trace-title"><div class="panel-head"><div><h2 id="eval-trace-title">管线执行轨迹与回复预览</h2><p class="panel-note">最终阶段：<code class="eval-code">decision_preset</code> · 总耗时 254 ms · 决策耗时 238 ms</p></div><span class="badge good">create_staff_todo = False（无需人工待办）</span></div><div class="eval-pipeline" aria-label="四阶段执行管线"><div class="eval-step eval-step--hit"><span class="eval-step-num">Stage 1 · Filter</span><h3 class="eval-step-title">前置过滤</h3><p class="eval-step-meta">category=question · normal_reader_question</p></div><div class="eval-step"><span class="eval-step-num">Stage 2 · Tier 1a</span><h3 class="eval-step-title">精确别名匹配</h3><p class="eval-step-meta">未精确命中，交由后续阶段</p></div><div class="eval-step eval-step--hit"><span class="eval-step-num">Stage 3 · Tier 1b</span><h3 class="eval-step-title">/v1/systemone 联合决策</h3><p class="eval-step-meta">route=preset · conf=0.96 · 238 ms · preset=preset_book_renewal</p></div><div class="eval-step"><span class="eval-step-num">Stage 4 · Tier 2</span><h3 class="eval-step-title">RAG 向量检索与出处核对</h3><p class="eval-step-meta">stage=decision_preset · 小节「续借服务」</p></div></div><p class="panel-note" style="margin:8px 0 12px">出处元数据：预设：<code class="eval-code">preset_book_renewal</code> · 小节：<strong>续借服务</strong> · 链接：<a class="eval-link-ext" href="https://www.lib.stu.edu.cn/article-11.html" target="_blank" rel="noopener noreferrer">https://www.lib.stu.edu.cn/article-11.html</a></p><div class="eval-chat-preview" aria-label="回复效果预览"><div class="eval-bubble-row eval-bubble-row--reader"><span class="eval-bubble-who">读者输入</span><p class="eval-bubble eval-bubble--reader">借来的书快到期了能延期几天呀？</p></div><div class="eval-bubble-row eval-bubble-row--bot"><span class="eval-bubble-who">智能客服拟发送回复</span><p class="eval-bubble eval-bubble--bot">图书在未逾期且无人预约的情况下，可登录「我的图书馆」或微信公众号读者中心在线续借一次，续借期限为 15 天（自续借操作当日起计算）。</p></div></div></section></div></div><div class="eval-demo-panel" data-eval-tab="candidates" hidden><div class="dashboard-grid"><section class="panel panel--span-12" aria-labelledby="eval-cand-scan-title"><div class="panel-head"><div><h2 id="eval-cand-scan-title">线上失败样本只读脱敏扫描</h2><p class="panel-note">提取高频兜底、低置信度与重开工单样本，供人工审核后一键转为基准评测题</p></div><span class="badge good">SQLite ?mode=ro 只读</span></div><p class="status-note" role="status">安全保护：扫描严格以只读 URI（<code>?mode=ro</code>）访问生产 SQLite，自动剥离读者 OpenID 与精确时间戳，并对手机号、邮箱、学号/证件号等敏感字段执行正则脱敏后再展示。</p><form class="eval-run-form" method="post" action="/dashboard/eval/candidates/scan"><label class="eval-field">回溯天数 (days)<select class="form-control" name="days"><option value="7">最近 7 天</option><option value="14" selected>最近 14 天</option><option value="30">最近 30 天</option></select></label><label class="eval-field">返回上限 (limit)<select class="form-control" name="limit"><option value="50" selected>最多 50 条</option><option value="100">最多 100 条</option></select></label><label class="eval-field">低置信度阈值 (min_confidence)<input class="form-control" type="number" name="min_confidence" value="0.75" min="0" max="1" step="0.05"></label><div class="eval-run-actions"><button class="button" type="submit">只读扫描并脱敏提取</button></div></form></section><section class="panel panel--span-12" aria-labelledby="eval-cand-list-title"><div class="panel-head"><h2 id="eval-cand-list-title">脱敏候选样本池</h2><span class="period-chip">共 3 条</span></div><div class="eval-candidate-list"><article class="eval-candidate-card"><div><div class="eval-case-head" style="margin-bottom:8px"><div class="eval-case-badges"><span class="draft-id">#1</span><span class="badge muted">2026-11-W4</span><span class="badge muted">出现 4 次</span></div><span class="badge ochre">建议动作：abstain</span></div><p class="eval-candidate-q">东海岸馆三楼静音舱刷不了校园卡，显示未绑定手机号[MOBILE]，怎么处理？</p></div><div><div class="eval-candidate-tags" style="margin-bottom:10px"><span class="badge urgent">tier2_fallback</span><span class="badge urgent">staff_todo_created</span><span class="badge eval-badge-teal">已脱敏:mobile_redacted</span></div><div class="eval-candidate-foot"><span class="panel-note">已剥离 OpenID · 人工复核后入库</span><a class="button button--quiet button--xs eval-demo-switch" data-demo-target="cases" href="/dashboard/eval?tab=cases&amp;prefill_q=%E4%B8%9C%E6%B5%B7%E5%B2%B8%E9%A6%86%E4%B8%89%E6%A5%BC%E9%9D%99%E9%9F%B3%E8%88%B1%E5%88%B7%E4%B8%8D%E4%BA%86%E6%A0%A1%E5%9B%AD%E5%8D%A1%EF%BC%8C%E6%98%BE%E7%A4%BA%E6%9C%AA%E7%BB%91%E5%AE%9A%E6%89%8B%E6%9C%BA%E5%8F%B7%5BMOBILE%5D%EF%BC%8C%E6%80%8E%E4%B9%88%E5%A4%84%E7%90%86%EF%BC%9F&amp;prefill_action=abstain#eval-case-editor">转为评测题</a></div></div></article><article class="eval-candidate-card"><div><div class="eval-case-head" style="margin-bottom:8px"><div class="eval-case-badges"><span class="draft-id">#2</span><span class="badge muted">2026-11-W4</span><span class="badge muted">出现 2 次</span></div><span class="badge ochre">建议动作：staff</span></div><p class="eval-candidate-q">请问学号[STUDENT_ID]毕业生离校前还有两本书逾期，邮箱[EMAIL]没收到提醒怎么缴费？</p></div><div><div class="eval-candidate-tags" style="margin-bottom:10px"><span class="badge urgent">low_confidence</span><span class="badge urgent">reopened_case</span><span class="badge eval-badge-teal">已脱敏:student_id_redacted</span><span class="badge eval-badge-teal">已脱敏:email_redacted</span></div><div class="eval-candidate-foot"><span class="panel-note">已剥离 OpenID · 人工复核后入库</span><a class="button button--quiet button--xs eval-demo-switch" data-demo-target="cases" href="/dashboard/eval?tab=cases&amp;prefill_q=%E8%AF%B7%E9%97%AE%E5%AD%A6%E5%8F%B7%5BSTUDENT_ID%5D%E6%AF%95%E4%B8%9A%E7%94%9F%E7%A6%BB%E6%A0%A1%E5%89%8D%E8%BF%98%E6%9C%89%E4%B8%A4%E6%9C%AC%E4%B9%A6%E9%80%BE%E6%9C%9F%EF%BC%8C%E9%82%AE%E7%AE%B1%5BEMAIL%5D%E6%B2%A1%E6%94%B6%E5%88%B0%E6%8F%90%E9%86%92%E6%80%8E%E4%B9%88%E7%BC%B4%E8%B4%B9%EF%BC%9F&amp;prefill_action=staff#eval-case-editor">转为评测题</a></div></div></article><article class="eval-candidate-card"><div><div class="eval-case-head" style="margin-bottom:8px"><div class="eval-case-badges"><span class="draft-id">#3</span><span class="badge muted">2026-11-W3</span><span class="badge muted">出现 3 次</span></div><span class="badge ochre">建议动作：answer</span></div><p class="eval-candidate-q">寒假期间跨校区委托借书大概几天能送到东海岸？</p></div><div><div class="eval-candidate-tags" style="margin-bottom:10px"><span class="badge urgent">tier2_fallback</span></div><div class="eval-candidate-foot"><span class="panel-note">已剥离 OpenID · 人工复核后入库</span><a class="button button--quiet button--xs eval-demo-switch" data-demo-target="cases" href="/dashboard/eval?tab=cases&amp;prefill_q=%E5%AF%92%E5%81%87%E6%9C%9F%E9%97%B4%E8%B7%A8%E6%A0%A1%E5%8C%BA%E5%A7%94%E6%89%98%E5%80%9F%E4%B9%A6%E5%A4%A7%E6%A6%82%E5%87%A0%E5%A4%A9%E8%83%BD%E9%80%81%E5%88%B0%E4%B8%9C%E6%B5%B7%E5%B2%B8%EF%BC%9F&amp;prefill_action=answer#eval-case-editor">转为评测题</a></div></div></article></div></section></div></div></main>
+      <footer class="footer"><span>评测工作台 · DEMO 演示模式</span><span>隔离沙盒 · 零写生产库</span></footer>
+    </div>
+  </div>
+  <script>(function(){var tabs=[].slice.call(document.querySelectorAll('.view-tabs a[data-demo-tab]'));var panels=[].slice.call(document.querySelectorAll('.eval-demo-panel[data-eval-tab]'));var toast=document.getElementById('eval-demo-toast');function showTab(name){tabs.forEach(function(a){if(a.getAttribute('data-demo-tab')===name){a.setAttribute('aria-current','page');}else{a.removeAttribute('aria-current');}});panels.forEach(function(p){p.hidden=p.getAttribute('data-eval-tab')!==name;});}tabs.forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();showTab(a.getAttribute('data-demo-tab')||'runs');});});[].slice.call(document.querySelectorAll('.eval-demo-switch')).forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();var target=a.getAttribute('data-demo-target')||'cases';showTab(target);var ed=document.getElementById('eval-case-editor');if(ed){ed.setAttribute('open','open');ed.scrollIntoView({behavior:'smooth',block:'start'});}});});[].slice.call(document.querySelectorAll('main form')).forEach(function(f){f.addEventListener('submit',function(e){e.preventDefault();if(toast){toast.textContent='演示模式提示：已拦截表单提交（生产环境将连接实时后端接口）。';toast.hidden=false;}});});showTab('runs');})();</script>
+</body>
+</html>

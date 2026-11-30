@@ -40,6 +40,7 @@ from .dashboard_charts import (
     render_sparkline,
     render_stack_hbar_list,
 )
+from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_inbox import format_utc8_short, render_inbox
 from .dashboard_librarian import render_librarian_workbench
 from .dashboard_pages import (
@@ -48,6 +49,8 @@ from .dashboard_pages import (
     render_presets_review_page,
 )
 from .db import SupportStore
+from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
+from .eval_workspace import EvalWorkspace
 from .preset_workflow import (
     audit_preset_for_publish,
     evaluate_and_generate_preset_proposal,
@@ -237,18 +240,22 @@ def _load_inline_css_cached(path_str: str, mtime_ns: int, size: int) -> str:
     return _minify_css(raw)
 
 
-def _inline_css_tag() -> str:
+def _inline_css_tag(*, extra_css: str = "") -> str:
+    extra_min = _minify_css(extra_css) if extra_css else ""
     stylesheet = _find_stylesheet_path()
     if stylesheet is None:
-        return '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
+        link = '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
+        return f"{link}<style>{extra_min}</style>" if extra_min else link
     try:
         stat = stylesheet.stat()
         minified = _load_inline_css_cached(str(stylesheet), stat.st_mtime_ns, stat.st_size)
     except OSError:
-        return '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
+        link = '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
+        return f"{link}<style>{extra_min}</style>" if extra_min else link
     if not minified:
-        return '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
-    return f"<style>{minified}</style>"
+        link = '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
+        return f"{link}<style>{extra_min}</style>" if extra_min else link
+    return f"<style>{minified}{extra_min}</style>"
 
 
 _DASHBOARD_SERIF_FONT = "noto-serif-sc-600-subset.woff2"
@@ -607,6 +614,18 @@ _NAV_ICONS = {
         '<path d="M11.6 9.8c1.4.2 2.4 1.3 2.7 3.1"/>'
         "</svg>"
     ),
+    "eval": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M2.5 13h11"/>'
+        '<path d="M4.5 10.5V7"/>'
+        '<path d="M8 10.5V4"/>'
+        '<path d="M11.5 10.5V6"/>'
+        '<circle cx="4.5" cy="5.5" r="1"/>'
+        '<circle cx="8" cy="2.8" r="1"/>'
+        '<circle cx="11.5" cy="4.5" r="1"/>'
+        "</svg>"
+    ),
 }
 
 
@@ -617,6 +636,7 @@ def _page_frame(
     main: str,
     footer: str,
     script: str = "",
+    extra_css: str = "",
 ) -> str:
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -625,6 +645,8 @@ def _page_frame(
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
     if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
         nav_items.append(("presets", "/dashboard/presets", "标准模板"))
+    if principal.is_admin:
+        nav_items.append(("eval", "/dashboard/eval", "评测工作台"))
     if principal.is_admin:
         nav_items.append(("users", "/dashboard/admin/users", "账号权限"))
 
@@ -635,7 +657,7 @@ def _page_frame(
         links.append(f'<a href="{href}"{current}>{icon}<span>{label}</span></a>')
     navigation = "".join(links)
     home_href = "/dashboard/librarian" if principal.has_permission(PERM_VIEW_WORKBENCH) else "/dashboard/admin"
-    style_tag = _inline_css_tag()
+    style_tag = _inline_css_tag(extra_css=extra_css)
     font_preload = _font_preload_tag()
     font_preload_line = f"\n  {font_preload}" if font_preload else ""
     script_tag = f"<script>{script}</script>" if script else ""
@@ -2113,6 +2135,425 @@ def create_dashboard_router(
         for account_id, reader_id in targets:
             removed_total += store.remove_allowlist(reader_id, account_id=account_id)
         return _redirect_admin("batch-removed" if removed_total > 0 else "not-found")
+
+    def _eval_workspace_from_request(request: Request) -> EvalWorkspace:
+        existing = getattr(request.app.state, "eval_workspace", None)
+        if isinstance(existing, EvalWorkspace):
+            return existing
+        root = Path(__file__).resolve().parents[1]
+        store = _store_from_request(request)
+        responder = _responder_from_request(request)
+        static_cases_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
+        static_cases_path = (
+            Path(static_cases_raw)
+            if static_cases_raw
+            else root / "data" / "eval" / "eval_cases.v1.jsonl"
+        )
+        runtime_raw = os.environ.get("SUPPORT_EVAL_DIR", "").strip()
+        if runtime_raw:
+            runtime_dir = Path(runtime_raw)
+        elif store is not None and getattr(store, "db_path", None):
+            runtime_dir = Path(store.db_path).parent / "eval"
+        else:
+            runtime_dir = root / "data" / "eval" / "runtime"
+        corpus_raw = os.environ.get("SUPPORT_CORPUS_DIR", "").strip()
+        corpus_dir = (
+            Path(responder.corpus_dir)
+            if responder is not None and getattr(responder, "corpus_dir", None)
+            else (Path(corpus_raw) if corpus_raw else root / "rag-poc" / "corpus")
+        )
+        index_raw = os.environ.get("SUPPORT_INDEX_DIR", "").strip()
+        index_dir = Path(index_raw) if index_raw else root / "rag-poc" / "index_v2"
+        dyn_presets = _dynamic_presets_dir(request, store)
+        db_path = Path(store.db_path) if store is not None and getattr(store, "db_path", None) else None
+        ws = EvalWorkspace(
+            static_cases_path=static_cases_path,
+            runtime_dir=runtime_dir,
+            corpus_dir=corpus_dir,
+            index_dir=index_dir,
+            dynamic_presets_dir=dyn_presets,
+            db_path=db_path,
+        )
+        request.app.state.eval_workspace = ws
+        return ws
+
+    def _redirect_eval(
+        result: str,
+        *,
+        tab: str = "runs",
+        report_id: str = "",
+        msg: str = "",
+    ) -> RedirectResponse:
+        params: list[str] = [f"tab={quote(tab, safe='')}"]
+        if report_id:
+            params.append(f"report_id={quote(report_id, safe='._-')}")
+        if result:
+            params.append(f"result={quote(result, safe='-_')}")
+        if msg:
+            params.append(f"msg={quote(msg[:180], safe='')}")
+        return RedirectResponse(
+            "/dashboard/eval?" + "&".join(params),
+            status_code=303,
+            headers=_SECURITY_HEADERS,
+        )
+
+    def _eval_notice(result: str, msg: str = "") -> tuple[str, str]:
+        mapping: dict[str, tuple[str, str]] = {
+            "det-pass": ("离线规则层（deterministic）评测已完成，全部门控通过。", "success"),
+            "det-fail": ("离线规则层（deterministic）评测完成，存在未通过项，请查看下方明细。", "warn"),
+            "started": ("在线评测任务已在后台启动，点击「刷新状态」可查看进度与报告。", "info"),
+            "busy": ("已有评测任务正在运行，请等待当前任务完成后再启动新任务。", "warn"),
+            "saved": ("评测题已保存至运行期动态覆盖集并即时生效。", "success"),
+            "deleted": ("已移除该自定义覆盖评测题。", "success"),
+            "not-found": ("未找到指定的自定义评测题。", "warn"),
+            "scanned": ("已完成只读脱敏扫描，请审核下方候选样本。", "success"),
+            "invalid": ("提交参数格式有误，请检查后重试。", "error"),
+            "error": (msg or "操作执行失败，请检查配置或输入参数。", "error"),
+        }
+        if result in mapping:
+            base_msg, kind = mapping[result]
+            if msg and result != "error":
+                return f"{base_msg}（{msg}）", kind
+            return base_msg, kind
+        return "", "info"
+
+    def _parse_eval_fixture_from_form(form: Mapping[str, str]) -> EvalFixture:
+        kind = form.get("fixture_kind", "").strip().lower()
+        if kind == "active_clarification":
+            oq = form.get("original_question", "").strip()
+            cp = form.get("clarify_prompt", "").strip()
+            if oq and cp:
+                return EvalFixture(kind=kind, original_question=oq, clarify_prompt=cp)
+        elif kind == "active_staff_case":
+            summary = form.get("case_summary", "").strip()
+            case_status = form.get("case_status", "replied").strip().lower()
+            if case_status not in ("open", "replied"):
+                case_status = "replied"
+            last_staff = form.get("last_staff_reply", "").strip()
+            msgs: list[dict[str, str]] = []
+            if summary:
+                msgs.append({"role": "reader", "content": summary})
+            if last_staff:
+                msgs.append({"role": "staff", "content": last_staff})
+            if summary and msgs:
+                return EvalFixture(
+                    kind=kind,
+                    case_status=case_status,
+                    case_summary=summary,
+                    recent_messages=tuple(msgs),
+                )
+        return EvalFixture()
+
+    @router.get("/dashboard/eval", response_class=HTMLResponse)
+    async def eval_workbench_page(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+
+        ws = _eval_workspace_from_request(request)
+        tab = (request.query_params.get("tab") or "runs").strip().lower()
+        if tab not in ("runs", "cases", "sandbox", "candidates"):
+            tab = "runs"
+        report_id = (request.query_params.get("report_id") or "").strip()
+        split_filter = (request.query_params.get("split") or "all").strip().lower()
+        category_filter = (request.query_params.get("category") or "all").strip().lower()
+        status_filter = (request.query_params.get("status") or "all").strip().lower()
+        query_filter = (request.query_params.get("q") or "").strip()
+        result_code = (request.query_params.get("result") or "").strip()
+        result_msg = (request.query_params.get("msg") or "").strip()
+        notice, notice_kind = _eval_notice(result_code, result_msg)
+
+        cases, custom_ids = await asyncio.to_thread(ws.load_merged_cases, split="all")
+        validation = await asyncio.to_thread(
+            validate_eval_cases,
+            cases,
+            corpus_dir=ws.corpus_dir,
+            dynamic_presets_dir=ws.dynamic_presets_dir,
+        )
+        history_reports = await asyncio.to_thread(ws.list_reports, limit=20)
+        active_report = await asyncio.to_thread(ws.load_report, report_id or None)
+        running_job = ws.get_running_job()
+        candidates = await asyncio.to_thread(ws.load_cached_candidates)
+
+        prefill_case: dict[str, Any] | None = None
+        prefill_q = (request.query_params.get("prefill_q") or "").strip()
+        prefill_action = (request.query_params.get("prefill_action") or "").strip()
+        prefill_case_id = (request.query_params.get("prefill_case_id") or "").strip()
+        if prefill_case_id:
+            for item in cases:
+                if item.case_id == prefill_case_id:
+                    prefill_case = {
+                        "case_id": item.case_id,
+                        "split": item.split,
+                        "category": "answer" if prefill_action == "answer" else item.category,
+                        "intent_group": item.intent_group,
+                        "question": item.question,
+                        "expected_action": prefill_action or item.expected_action,
+                        "expected_preset_ids": ", ".join(item.expected_preset_ids),
+                        "evidence_file": item.evidence_refs[0].file_name if item.evidence_refs else "",
+                        "evidence_section": item.evidence_refs[0].section_title if item.evidence_refs else "",
+                        "must_include_any": "\n".join(" | ".join(g) for g in item.must_include_any),
+                        "must_not_include": ", ".join(item.must_not_include),
+                        "abstain_reason": "" if prefill_action == "answer" else item.abstain_reason,
+                        "gap_topic": "" if prefill_action == "answer" else item.gap_topic,
+                        "gap_keywords": "" if prefill_action == "answer" else ", ".join(item.gap_keywords),
+                        "expect_staff_todo": (
+                            "false"
+                            if prefill_action == "answer"
+                            else ("" if item.expect_staff_todo is None else str(item.expect_staff_todo).lower())
+                        ),
+                    }
+                    break
+        elif prefill_q:
+            prefill_case = {
+                "case_id": f"custom_{len(cases) + 1:03d}",
+                "split": "dev",
+                "category": (
+                    prefill_action
+                    if prefill_action in ("answer", "clarify", "staff", "abstain")
+                    else "staff"
+                ),
+                "intent_group": f"intake_{len(cases) + 1:03d}",
+                "question": prefill_q,
+                "expected_action": prefill_action or "staff",
+            }
+
+        main_html = render_eval_workbench(
+            active_tab=tab,
+            active_report=active_report,
+            history_reports=history_reports,
+            running_job=running_job,
+            cases=cases,
+            custom_case_ids=custom_ids,
+            corpus_gap_warnings=validation.corpus_gap_warnings,
+            candidates=candidates,
+            prefill_case=prefill_case,
+            split_filter=split_filter,
+            category_filter=category_filter,
+            status_filter=status_filter,
+            query_filter=query_filter,
+            notice=notice,
+            notice_kind=notice_kind,
+            current_username=principal.username,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="eval",
+                main=main_html,
+                footer="评测工作台",
+                extra_css=EVAL_EXTRA_CSS,
+            )
+        )
+
+    @router.post("/dashboard/eval/run")
+    async def eval_run_action(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_FORM_BYTES, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        ws = _eval_workspace_from_request(request)
+        layer = form.get("layer", "deterministic").strip().lower()
+        split = form.get("split", "all").strip().lower()
+        try:
+            retry_errors = int(form.get("retry_errors", "0").strip() or "0")
+        except ValueError:
+            return _redirect_eval("invalid", tab="runs")
+        use_judge = form.get("use_judge", "").strip().lower() in ("1", "true", "on", "yes")
+        try:
+            report_id, _job = await asyncio.to_thread(
+                ws.run_sync_or_start_job,
+                layer=layer,
+                split=split,
+                retry_errors=retry_errors,
+                use_judge=use_judge,
+            )
+        except RuntimeError as exc:
+            return _redirect_eval("busy", tab="runs", msg=str(exc))
+        except Exception as exc:
+            return _redirect_eval("error", tab="runs", msg=str(exc))
+
+        if report_id is not None:
+            loaded = await asyncio.to_thread(ws.load_report, report_id)
+            code = "det-pass" if loaded and loaded.get("passed") else "det-fail"
+            return _redirect_eval(code, tab="runs", report_id=report_id)
+        return _redirect_eval("started", tab="runs")
+
+    @router.post("/dashboard/eval/cases/save")
+    async def eval_save_case_action(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=32)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        ws = _eval_workspace_from_request(request)
+
+        try:
+            case_id = form.get("case_id", "").strip()
+            split = form.get("split", "dev").strip().lower()
+            category = form.get("category", "answer").strip().lower()
+            intent_group = form.get("intent_group", "").strip()
+            question = form.get("question", "").strip()
+            expected_action = form.get("expected_action", "answer").strip().lower()
+
+            preset_ids = tuple(
+                p.strip() for p in re.split(r"[,，\n]+", form.get("expected_preset_ids", "")) if p.strip()
+            )
+            ev_file = form.get("evidence_file", "").strip()
+            ev_sec = form.get("evidence_section", "").strip()
+            evidence_refs = (
+                (EvidenceRef(file_name=ev_file, section_title=ev_sec),)
+                if ev_file and ev_sec
+                else ()
+            )
+            must_include: list[tuple[str, ...]] = []
+            for raw_line in form.get("must_include_any", "").splitlines():
+                tokens = tuple(t.strip() for t in re.split(r"[|｜,，]+", raw_line) if t.strip())
+                if tokens:
+                    must_include.append(tokens)
+            must_not = tuple(
+                t.strip() for t in re.split(r"[,，\n]+", form.get("must_not_include", "")) if t.strip()
+            )
+            abstain_reason = form.get("abstain_reason", "").strip().lower()
+            gap_topic = form.get("gap_topic", "").strip()
+            gap_keywords = tuple(
+                t.strip() for t in re.split(r"[,，\n]+", form.get("gap_keywords", "")) if t.strip()
+            )
+            todo_raw = form.get("expect_staff_todo", "").strip().lower()
+            expect_staff_todo: bool | None = (
+                True if todo_raw == "true" else (False if todo_raw == "false" else None)
+            )
+            fixture = _parse_eval_fixture_from_form(form)
+            case = EvalCase(
+                case_id=case_id,
+                split=split,
+                category=category,
+                intent_group=intent_group,
+                question=question,
+                expected_action=expected_action,
+                expected_preset_ids=preset_ids,
+                evidence_refs=evidence_refs,
+                must_include_any=tuple(must_include),
+                must_not_include=must_not,
+                abstain_reason=abstain_reason,
+                gap_topic=gap_topic,
+                gap_keywords=gap_keywords,
+                expect_staff_todo=expect_staff_todo,
+                fixture=fixture,
+            )
+            if not case.case_id or not case.intent_group or not case.question:
+                raise ValueError("case_id、intent_group 与问题内容均为必填项")
+            await asyncio.to_thread(ws.save_custom_case, case)
+        except Exception as exc:
+            return _redirect_eval("error", tab="cases", msg=str(exc))
+        return _redirect_eval("saved", tab="cases")
+
+    @router.post("/dashboard/eval/cases/delete")
+    async def eval_delete_case_action(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_FORM_BYTES, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        ws = _eval_workspace_from_request(request)
+        case_id = form.get("case_id", "").strip()
+        removed = await asyncio.to_thread(ws.delete_custom_case, case_id)
+        return _redirect_eval("deleted" if removed else "not-found", tab="cases")
+
+    @router.post("/dashboard/eval/sandbox", response_class=HTMLResponse)
+    async def eval_sandbox_action(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=20)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        ws = _eval_workspace_from_request(request)
+        question = form.get("question", "").strip()
+        msg_type = form.get("msg_type", "text").strip().lower() or "text"
+        event = form.get("event", "").strip()
+        fixture = _parse_eval_fixture_from_form(form)
+        responder = _responder_from_request(request)
+        dc = getattr(responder, "decision_client", None) if responder is not None else None
+        kr = getattr(responder, "knowledge_responder", None) if responder is not None else None
+
+        sandbox_result = await asyncio.to_thread(
+            ws.run_sandbox_probe,
+            question=question,
+            msg_type=msg_type,
+            event=event,
+            fixture=fixture,
+            decision_client=dc,
+            knowledge_responder=kr,
+        )
+        cases, custom_ids = await asyncio.to_thread(ws.load_merged_cases, split="all")
+        validation = await asyncio.to_thread(
+            validate_eval_cases,
+            cases,
+            corpus_dir=ws.corpus_dir,
+            dynamic_presets_dir=ws.dynamic_presets_dir,
+        )
+        main_html = render_eval_workbench(
+            active_tab="sandbox",
+            cases=cases,
+            custom_case_ids=custom_ids,
+            corpus_gap_warnings=validation.corpus_gap_warnings,
+            sandbox_result=sandbox_result,
+            sandbox_form_defaults=dict(form),
+            notice="沙盒试跑已完成（全流程隔离临时库，未写入生产库且未向微信发信）。",
+            notice_kind="info",
+            current_username=principal.username,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="eval",
+                main=main_html,
+                footer="评测工作台",
+                extra_css=EVAL_EXTRA_CSS,
+            )
+        )
+
+    @router.post("/dashboard/eval/candidates/scan")
+    async def eval_scan_candidates_action(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_FORM_BYTES, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        ws = _eval_workspace_from_request(request)
+        try:
+            days = int(form.get("days", "7").strip() or "7")
+            limit = int(form.get("limit", "100").strip() or "100")
+            min_conf = float(form.get("min_confidence", "0.75").strip() or "0.75")
+            summary = await asyncio.to_thread(
+                ws.scan_candidates,
+                days=days,
+                limit=limit,
+                min_confidence=min_conf,
+            )
+        except Exception as exc:
+            return _redirect_eval("error", tab="candidates", msg=str(exc))
+        return _redirect_eval(
+            "scanned",
+            tab="candidates",
+            msg=f"共提取 {summary.get('exported_count', 0)} 条去重脱敏样本",
+        )
 
     return router
 

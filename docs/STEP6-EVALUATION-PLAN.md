@@ -1,7 +1,7 @@
 # Step 6：全链路分层评测与脱敏样本回流方案
 
-> 日期：2026-11-29  
-> 状态：提案待确认（Proposed）  
+> 日期：2026-11-29（2026-11-30 落地含 `/dashboard/eval` 评测前端与独立交互 Demo）  
+> 状态：已实现并验证（Implemented & Verified）  
 > 关联背景：[RAG-DATASET-TEST-PLAN.md](RAG-DATASET-TEST-PLAN.md)、[DESIGN.md](DESIGN.md)、[FUTURE-BACKLOG.md](FUTURE-BACKLOG.md)
 
 ## 1. 目标与边界

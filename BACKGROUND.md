@@ -104,6 +104,11 @@
 - 2026-11-30 公众号语料采集策略调整为 Obsidian Web Clipper 手动导入 + 后端清洗：实测确认微信官方 `freepublish/batchget` 仅覆盖「仅发布（不群发通知）」文章（共 4 篇）而 `material/batchget_material` 止步于 2021 年旧图文素材（45 篇），且海外自建服务器直爬公开微信网页易触反爬校验；决定**暂停服务端自动爬取公众号文章（现有 `/sync/articles` 与 `/relay/articles/ingest` 保留备用）**，改为使用浏览器端 Obsidian Web Clipper 手动精选剪藏 `.md`，再由新增的 [support_backend/obsidian_cleaner.py](support_backend/obsidian_cleaner.py)（CLI：`python -m support_backend clean-obsidian <input> --out <dir>`）完成首行公众号/发布日期回填 `author`/`published`、去图、修复邮箱 `\_` 转义、合并 `**01**`+`**小节**` 为 `##`/`###` 层次标题、清理文末编审名单与 `Read more` 等标准化清洗。
 - 2026-11-30 看板「阅览室」视觉方向定稿：在不改布局、导航与控件的前提下，以暖纸色底、书脊布面绿侧栏 + 烫金品牌印记、系统宋体标题（缺失时回落无衬线，不回落 SimSun）、发丝线面板与目录式下划线标签体现图书馆气质；去除面板阴影与大部分胶囊徽标，工单队列改为分隔线条目，修复横条图数值与百分比粘连等信息清晰度问题。新增 `docs/dashboard-demo/render_snapshots.py` + `shoot.sh` 作为种子数据截图回归手段。详见 [阅览室设计记录](docs/DASHBOARD-READING-ROOM-DESIGN.md)。
 
+### 2026-11-30 · 第六步：全链路分层评测引擎、只读脱敏导出与 `/dashboard/eval` 评测前端
+
+- **三层评测引擎与 60 题基准集**：新增 [eval_schema.py](support_backend/eval_schema.py)、[eval_runner.py](support_backend/eval_runner.py)、[eval_export.py](support_backend/eval_export.py) 与 [eval_workspace.py](support_backend/eval_workspace.py)，并在 `python -m support_backend` 挂载 `eval`（`deterministic` / `retrieval` / `e2e` 三层）与 `export-eval-candidates`（SQLite `?mode=ro` 只读提取 + OpenID/手机/邮箱/长数字脱敏）。首批冻结 60 题 [eval_cases.v1.jsonl](data/eval/eval_cases.v1.jsonl)（`30 dev` / `30 holdout`，按 `intent_group` 严防泄漏，覆盖 6 类场景及 `corpus_gap` 演进标签、二轮澄清与活跃工单夹具）；强制按 `stage_path` / `decision_route` 将上游超时与模型异常隔离至独立 `infra_error` 桶防止假通过。首轮实测 `deterministic` 60/60 全过，`retrieval`（`dev`）11/11 达成 `Hit@4=100%`、`MRR@4=1.0000`（`p50=509ms`）。
+- **管理员评测前端与独立交互 Demo**：新增 [dashboard_eval.py](support_backend/dashboard_eval.py) 并在 [dashboard.py](support_backend/dashboard.py) 接入管理员专属 `/dashboard/eval` 评测工作台（统一阅览室视觉、Session/Basic 管理员鉴权与同源 CSRF），包含「运行评测与历史报告 / 基准题库管理（静态基准 + 运行期覆盖）/ 单题沙盒试跑（零生产写入、不发微信）/ 线上失败样本只读脱敏回流」4 个页签；同步生成独立单文件交互演示页 [eval.html](docs/dashboard-demo/eval.html) 与 `wechat-relay.service` 只读挂载配置。详见 [Step 6 评测方案](docs/STEP6-EVALUATION-PLAN.md)。
+
 ## Reference
 
 - [消息与事件推送介绍](https://developers.weixin.qq.com/doc/subscription/guide/dev/push/)
