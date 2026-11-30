@@ -168,25 +168,36 @@ def run_retrieval_eval(
             if case.fixture.kind == "active_clarification"
             else case.question
         )
+        expected_refs_dicts = [ref.to_dict() for ref in case.evidence_refs]
         started = time.monotonic()
         try:
             raw_items = list(active_retriever.retrieve(query_text))
         except Exception as exc:
             duration_ms = round((time.monotonic() - started) * 1000, 1)
             infra_errors += 1
+            err_tag = _safe_error_tag(exc)
             case_records.append(
                 {
                     "case_id": case.case_id,
                     "split": case.split,
                     "category": case.category,
+                    "question": case.question,
+                    "expected_action": case.expected_action,
+                    "actual_action": "infra_error",
+                    "stage_path": "retrieval_infra_error",
                     "status": "infra_error",
                     "hit_at_k": None,
                     "reciprocal_rank": None,
                     "top_score": None,
                     "duration_ms": duration_ms,
                     "matched_rank": None,
+                    "matched_citation": None,
+                    "source_url": "",
+                    "section_title": "",
+                    "expected_refs": expected_refs_dicts,
                     "retrieved": [],
-                    "error": _safe_error_tag(exc),
+                    "reasons": [f"retrieval error: {err_tag}"],
+                    "error": err_tag,
                 }
             )
             continue
@@ -218,11 +229,13 @@ def run_retrieval_eval(
 
             file_name = str(meta.get("file_name") or "").strip()
             section_title = str(meta.get("section_title") or "").strip()
+            source_url = str(meta.get("source") or "").strip()
             retrieved_summary.append(
                 {
                     "rank": rank,
                     "file_name": file_name,
                     "section_title": section_title,
+                    "source_url": source_url,
                     "score": round(score, 4) if score is not None else None,
                 }
             )
@@ -239,18 +252,40 @@ def run_retrieval_eval(
             misses += 1
         rr_sum += rr
 
+        primary_hit = (
+            retrieved_summary[matched_rank - 1]
+            if matched_rank is not None and 1 <= matched_rank <= len(retrieved_summary)
+            else (retrieved_summary[0] if retrieved_summary else {})
+        )
+        miss_reasons = (
+            []
+            if hit
+            else [
+                f"expected evidence not found in top-{top_k} (min_score={min_score})"
+            ]
+        )
+
         case_records.append(
             {
                 "case_id": case.case_id,
                 "split": case.split,
                 "category": case.category,
+                "question": case.question,
+                "expected_action": case.expected_action,
+                "actual_action": f"hit@{matched_rank}" if hit else "miss",
+                "stage_path": f"retrieval_hit@{matched_rank}" if hit else "retrieval_miss",
                 "status": "pass" if hit else "fail",
                 "hit_at_k": hit,
                 "reciprocal_rank": round(rr, 4),
                 "top_score": round(top_score, 4) if top_score is not None else None,
                 "duration_ms": duration_ms,
                 "matched_rank": matched_rank,
+                "matched_citation": hit,
+                "source_url": str(primary_hit.get("source_url") or ""),
+                "section_title": str(primary_hit.get("section_title") or ""),
+                "expected_refs": expected_refs_dicts,
                 "retrieved": retrieved_summary,
+                "reasons": miss_reasons,
             }
         )
 

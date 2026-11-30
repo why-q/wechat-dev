@@ -629,6 +629,73 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertEqual(audit.inline_handlers, [])
         self.assertEqual(audit.unsafe_hrefs, [])
 
+    def test_retrieval_report_renders_question_stage_actions_and_backfills_legacy_reports(self) -> None:
+        sample_case = EvalCase(
+            case_id="eval_009",
+            split="dev",
+            category="answer",
+            intent_group="borrow_quota",
+            question="每位同学一次最多可以借几本书，借期多久？",
+            expected_action="answer",
+            evidence_refs=(
+                EvidenceRef(
+                    file_name="0. 常见问题.md",
+                    section_title="书刊借阅 (15)",
+                    source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+                ),
+            ),
+        )
+        # Legacy retrieval report shape (missing question, expected_action, actual_action, stage_path)
+        legacy_report = {
+            "layer": "retrieval",
+            "split": "dev",
+            "passed": True,
+            "incomplete": False,
+            "total_cases": 30,
+            "eligible_cases": 1,
+            "evaluated": 1,
+            "hits": 1,
+            "misses": 0,
+            "infra_errors": 0,
+            "hit_rate": 1.0,
+            "mrr": 1.0,
+            "p50_ms": 480.0,
+            "p95_ms": 480.0,
+            "cases": [
+                {
+                    "case_id": "eval_009",
+                    "split": "dev",
+                    "category": "answer",
+                    "status": "pass",
+                    "hit_at_k": True,
+                    "reciprocal_rank": 1.0,
+                    "top_score": 0.7821,
+                    "duration_ms": 480.0,
+                    "matched_rank": 1,
+                    "retrieved": [
+                        {
+                            "rank": 1,
+                            "file_name": "0. 常见问题.md",
+                            "section_title": "书刊借阅 (15)",
+                            "score": 0.7821,
+                        }
+                    ],
+                }
+            ],
+        }
+        rendered = render_eval_workbench(
+            active_tab="runs",
+            active_report=legacy_report,
+            cases=[sample_case],
+        )
+        self.assertIn("每位同学一次最多可以借几本书，借期多久？", rendered)
+        self.assertNotIn("无文本输入 / 事件消息", rendered)
+        self.assertIn("hit@1", rendered)
+        self.assertIn("retrieval_hit@1", rendered)
+        self.assertIn("向量召回 Top-K 命中明细", rendered)
+        self.assertIn("0. 常见问题.md / 书刊借阅 (15) ✓", rendered)
+        self.assertIn("1 / 1", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
