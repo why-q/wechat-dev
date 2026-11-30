@@ -1,0 +1,743 @@
+"""Step 7 M1: Multi-provider model configuration, 0600 atomic JSON storage, env bootstrap, and hot-reload registry."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit
+
+from .decision_client import DEFAULT_DECISION_MODEL, DEFAULT_DECISION_TIMEOUT_SECONDS, build_systemone_url
+
+MODELS_CONFIG_SCHEMA_VERSION = 1
+
+VALID_PROTOCOLS = frozenset({"openai_chat", "systemone"})
+VALID_CAPABILITIES = frozenset({"chat", "decision", "embedding"})
+VALID_REASONING_EFFORTS = frozenset({"default", "none", "low", "medium", "high"})
+VALID_REASONING_STYLES = frozenset({"openai_reasoning_effort", "deepseek_thinking", "none"})
+
+SLOT_TIER1_DECISION = "tier1_decision"
+SLOT_TIER2_RAG_CHAT = "tier2_rag_chat"
+SLOT_PRESET_WORKFLOW = "preset_workflow"
+SLOT_EVAL_JUDGE = "eval_judge"
+SLOT_RAG_EMBEDDING = "rag_embedding"
+
+CANONICAL_SLOTS: tuple[str, ...] = (
+    SLOT_TIER1_DECISION,
+    SLOT_TIER2_RAG_CHAT,
+    SLOT_PRESET_WORKFLOW,
+    SLOT_EVAL_JUDGE,
+    SLOT_RAG_EMBEDDING,
+)
+
+SLOT_LABELS: dict[str, str] = {
+    SLOT_TIER1_DECISION: "Tier 1b 决策路由（支持 SystemOne -> OpenAI Chat 跨协议回退）",
+    SLOT_TIER2_RAG_CHAT: "Tier 2 公开资料 RAG 合成与澄清",
+    SLOT_PRESET_WORKFLOW: "1. 标准模板自动草稿与 AI 双审",
+    SLOT_EVAL_JUDGE: "评测工作台语义裁判（--judge）",
+    SLOT_RAG_EMBEDDING: "Tier 2 向量检索 Embedding（换模型需重建 index_v2）",
+}
+
+SLOT_ALLOWED_CAPABILITIES: dict[str, frozenset[str]] = {
+    SLOT_TIER1_DECISION: frozenset({"decision", "chat"}),
+    SLOT_TIER2_RAG_CHAT: frozenset({"chat"}),
+    SLOT_PRESET_WORKFLOW: frozenset({"chat"}),
+    SLOT_EVAL_JUDGE: frozenset({"chat"}),
+    SLOT_RAG_EMBEDDING: frozenset({"embedding"}),
+}
+
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+
+
+def mask_api_key(api_key: str) -> str:
+    """Return a non-reversible masked representation of an API key for UI/API display."""
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 8:
+        return "••••" + cleaned[-2:] if len(cleaned) >= 2 else "••••"
+    prefix = cleaned[:4]
+    suffix = cleaned[-4:]
+    return f"{prefix}••••{suffix}"
+
+
+def validate_http_base_url(url: str, *, protocol: str = "openai_chat") -> str:
+    """Validate an HTTP(S) base URL without embedded credentials or control characters."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("base_url 不能为空")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("base_url 包含非法空白或控制字符")
+    if protocol == "systemone":
+        # Validates scheme/host/credentials via existing SystemOne URL validator.
+        build_systemone_url(cleaned)
+        return cleaned.rstrip("/")
+    parsed = urlsplit(cleaned)
+    _ = parsed.port
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("base_url 必须是合法的 http(s) 地址")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("base_url 不得包含账号密码、查询参数或片段")
+    return cleaned.rstrip("/")
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderConfig:
+    id: str
+    name: str
+    protocol: str  # openai_chat | systemone
+    base_url: str
+    api_key: str
+    default_timeout_seconds: float = 20.0
+    enabled: bool = True
+
+    def to_dict(self, *, mask_secret: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "protocol": self.protocol,
+            "base_url": self.base_url,
+            "default_timeout_seconds": self.default_timeout_seconds,
+            "enabled": self.enabled,
+        }
+        if mask_secret:
+            out["api_key_masked"] = mask_api_key(self.api_key)
+            out["has_api_key"] = bool(self.api_key.strip())
+        else:
+            out["api_key"] = self.api_key
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> ProviderConfig:
+        pid = str(raw.get("id") or "").strip()
+        if not _SAFE_ID_RE.match(pid):
+            raise ValueError(f"提供商 ID 格式无效：{pid!r}")
+        name = str(raw.get("name") or pid).strip() or pid
+        protocol = str(raw.get("protocol") or "openai_chat").strip().lower()
+        if protocol not in VALID_PROTOCOLS:
+            raise ValueError(f"提供商 {pid} 协议不支持：{protocol}")
+        base_url = validate_http_base_url(str(raw.get("base_url") or ""), protocol=protocol)
+        api_key = str(raw.get("api_key") or "").strip()
+        if not api_key:
+            raise ValueError(f"提供商 {pid} 缺少 api_key")
+        try:
+            timeout = float(raw.get("default_timeout_seconds", 3.0 if protocol == "systemone" else 20.0))
+        except (TypeError, ValueError):
+            raise ValueError(f"提供商 {pid} 超时秒数无效") from None
+        if timeout <= 0 or timeout > 300:
+            raise ValueError(f"提供商 {pid} 超时秒数必须在 (0, 300] 之间")
+        enabled = bool(raw.get("enabled", True))
+        return cls(
+            id=pid,
+            name=name,
+            protocol=protocol,
+            base_url=base_url,
+            api_key=api_key,
+            default_timeout_seconds=round(timeout, 2),
+            enabled=enabled,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ModelConfig:
+    id: str
+    name: str
+    provider_id: str
+    model_name: str
+    capabilities: tuple[str, ...] = ("chat",)
+    reasoning_effort: str = "default"  # default | none | low | medium | high
+    reasoning_style: str = "openai_reasoning_effort"  # openai_reasoning_effort | deepseek_thinking | none
+    timeout_seconds: float | None = None
+    temperature: float | None = None
+    enabled: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "provider_id": self.provider_id,
+            "model_name": self.model_name,
+            "capabilities": list(self.capabilities),
+            "reasoning_effort": self.reasoning_effort,
+            "reasoning_style": self.reasoning_style,
+            "enabled": self.enabled,
+        }
+        if self.timeout_seconds is not None:
+            out["timeout_seconds"] = self.timeout_seconds
+        if self.temperature is not None:
+            out["temperature"] = self.temperature
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> ModelConfig:
+        mid = str(raw.get("id") or "").strip()
+        if not _SAFE_ID_RE.match(mid):
+            raise ValueError(f"模型 ID 格式无效：{mid!r}")
+        name = str(raw.get("name") or mid).strip() or mid
+        provider_id = str(raw.get("provider_id") or "").strip()
+        if not provider_id:
+            raise ValueError(f"模型 {mid} 缺少 provider_id")
+        model_name = str(raw.get("model_name") or "").strip()
+        if not model_name:
+            raise ValueError(f"模型 {mid} 缺少 model_name")
+        caps_raw = raw.get("capabilities")
+        if isinstance(caps_raw, str):
+            caps_list = [c.strip().lower() for c in caps_raw.split(",") if c.strip()]
+        elif isinstance(caps_raw, Sequence):
+            caps_list = [str(c).strip().lower() for c in caps_raw if str(c).strip()]
+        else:
+            caps_list = ["chat"]
+        caps = tuple(dict.fromkeys(caps_list))
+        if not caps or any(c not in VALID_CAPABILITIES for c in caps):
+            raise ValueError(f"模型 {mid} 能力标签无效：{caps}")
+
+        effort = str(raw.get("reasoning_effort") or "default").strip().lower()
+        if effort not in VALID_REASONING_EFFORTS:
+            raise ValueError(f"模型 {mid} 推理强度无效：{effort}")
+        style = str(raw.get("reasoning_style") or "openai_reasoning_effort").strip().lower()
+        if style not in VALID_REASONING_STYLES:
+            raise ValueError(f"模型 {mid} 推理协议风格无效：{style}")
+
+        timeout_raw = raw.get("timeout_seconds")
+        timeout_val: float | None = None
+        if timeout_raw is not None and str(timeout_raw).strip() != "":
+            try:
+                timeout_val = float(timeout_raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"模型 {mid} 超时秒数无效") from None
+            if timeout_val <= 0 or timeout_val > 300:
+                raise ValueError(f"模型 {mid} 超时秒数必须在 (0, 300] 之间")
+            timeout_val = round(timeout_val, 2)
+
+        temp_raw = raw.get("temperature")
+        temp_val: float | None = None
+        if temp_raw is not None and str(temp_raw).strip() != "":
+            try:
+                temp_val = float(temp_raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"模型 {mid} temperature 无效") from None
+            if temp_val < 0.0 or temp_val > 2.0:
+                raise ValueError(f"模型 {mid} temperature 必须在 [0.0, 2.0] 之间")
+            temp_val = round(temp_val, 3)
+
+        return cls(
+            id=mid,
+            name=name,
+            provider_id=provider_id,
+            model_name=model_name,
+            capabilities=caps,
+            reasoning_effort=effort,
+            reasoning_style=style,
+            timeout_seconds=timeout_val,
+            temperature=temp_val,
+            enabled=bool(raw.get("enabled", True)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SlotConfig:
+    primary: str = ""
+    fallbacks: tuple[str, ...] = ()
+
+    def ordered_ids(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for mid in (self.primary, *self.fallbacks):
+            clean = (mid or "").strip()
+            if clean and clean not in seen:
+                seen.append(clean)
+        return tuple(seen)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"primary": self.primary, "fallbacks": list(self.fallbacks)}
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> SlotConfig:
+        if not isinstance(raw, Mapping):
+            return cls()
+        primary = str(raw.get("primary") or "").strip()
+        fb_raw = raw.get("fallbacks") or ()
+        if isinstance(fb_raw, str):
+            fbs = [x.strip() for x in fb_raw.split(",") if x.strip()]
+        elif isinstance(fb_raw, Sequence):
+            fbs = [str(x).strip() for x in fb_raw if str(x).strip()]
+        else:
+            fbs = []
+        dedup_fbs = tuple(dict.fromkeys(x for x in fbs if x != primary))
+        return cls(primary=primary, fallbacks=dedup_fbs)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedModel:
+    """Concrete runtime binding of one ModelConfig + its ProviderConfig."""
+
+    model: ModelConfig
+    provider: ProviderConfig
+
+    @property
+    def id(self) -> str:
+        return self.model.id
+
+    @property
+    def protocol(self) -> str:
+        return self.provider.protocol
+
+    @property
+    def effective_timeout_seconds(self) -> float:
+        if self.model.timeout_seconds is not None:
+            return self.model.timeout_seconds
+        return self.provider.default_timeout_seconds
+
+
+@dataclass(frozen=True, slots=True)
+class ModelsConfig:
+    schema_version: int = MODELS_CONFIG_SCHEMA_VERSION
+    providers: tuple[ProviderConfig, ...] = ()
+    models: tuple[ModelConfig, ...] = ()
+    slots: dict[str, SlotConfig] = field(default_factory=dict)
+    source: str = "file"  # "file" | "env_fallback"
+
+    def provider_map(self) -> dict[str, ProviderConfig]:
+        return {p.id: p for p in self.providers}
+
+    def model_map(self) -> dict[str, ModelConfig]:
+        return {m.id: m for m in self.models}
+
+    def validate(self) -> None:
+        prov_ids: set[str] = set()
+        prov_by_id: dict[str, ProviderConfig] = {}
+        for p in self.providers:
+            if p.id in prov_ids:
+                raise ValueError(f"重复的提供商 ID：{p.id}")
+            prov_ids.add(p.id)
+            prov_by_id[p.id] = p
+
+        model_ids: set[str] = set()
+        model_by_id: dict[str, ModelConfig] = {}
+        for m in self.models:
+            if m.id in model_ids:
+                raise ValueError(f"重复的模型 ID：{m.id}")
+            if m.provider_id not in prov_by_id:
+                raise ValueError(f"模型 {m.id} 引用了不存在的提供商：{m.provider_id}")
+            prov = prov_by_id[m.provider_id]
+            if prov.protocol == "systemone" and "decision" not in m.capabilities:
+                raise ValueError(f"SystemOne 提供商下的模型 {m.id} 必须包含 decision 能力")
+            model_ids.add(m.id)
+            model_by_id[m.id] = m
+
+        for slot_name, slot_cfg in self.slots.items():
+            if slot_name not in CANONICAL_SLOTS:
+                raise ValueError(f"未知业务槽位：{slot_name}")
+            allowed_caps = SLOT_ALLOWED_CAPABILITIES[slot_name]
+            ordered = slot_cfg.ordered_ids()
+            for mid in ordered:
+                if mid not in model_by_id:
+                    raise ValueError(f"槽位 {slot_name} 引用了不存在的模型：{mid}")
+                m = model_by_id[mid]
+                if not any(cap in allowed_caps for cap in m.capabilities):
+                    raise ValueError(
+                        f"模型 {mid} 的能力 {list(m.capabilities)} 不适用于槽位 {slot_name}"
+                    )
+            if slot_name == SLOT_RAG_EMBEDDING and len(ordered) > 1:
+                primary_model_name = model_by_id[ordered[0]].model_name
+                for fb_id in ordered[1:]:
+                    fb_name = model_by_id[fb_id].model_name
+                    if fb_name != primary_model_name:
+                        raise ValueError(
+                            f"向量检索槽位 rag_embedding 禁止跨不同模型回退（主模型 {primary_model_name} != 回退模型 {fb_name}）；仅允许同模型多线路镜像。"
+                        )
+
+    def resolve_slot(self, slot_name: str, *, include_disabled: bool = False) -> list[ResolvedModel]:
+        slot_cfg = self.slots.get(slot_name)
+        if slot_cfg is None:
+            return []
+        provs = self.provider_map()
+        mods = self.model_map()
+        resolved: list[ResolvedModel] = []
+        for mid in slot_cfg.ordered_ids():
+            m = mods.get(mid)
+            if m is None:
+                continue
+            p = provs.get(m.provider_id)
+            if p is None:
+                continue
+            if not include_disabled and (not m.enabled or not p.enabled):
+                continue
+            resolved.append(ResolvedModel(model=m, provider=p))
+        return resolved
+
+    def resolve_model(self, model_id: str) -> ResolvedModel | None:
+        m = self.model_map().get((model_id or "").strip())
+        if m is None:
+            return None
+        p = self.provider_map().get(m.provider_id)
+        if p is None:
+            return None
+        return ResolvedModel(model=m, provider=p)
+
+    def to_dict(self, *, mask_secrets: bool = False) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "source": self.source,
+            "providers": [p.to_dict(mask_secret=mask_secrets) for p in self.providers],
+            "models": [m.to_dict() for m in self.models],
+            "slots": {
+                name: self.slots.get(name, SlotConfig()).to_dict()
+                for name in CANONICAL_SLOTS
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any], *, source: str = "file") -> ModelsConfig:
+        providers = tuple(
+            ProviderConfig.from_dict(item)
+            for item in (raw.get("providers") or ())
+            if isinstance(item, Mapping)
+        )
+        models = tuple(
+            ModelConfig.from_dict(item)
+            for item in (raw.get("models") or ())
+            if isinstance(item, Mapping)
+        )
+        raw_slots = raw.get("slots") if isinstance(raw.get("slots"), Mapping) else {}
+        slots: dict[str, SlotConfig] = {}
+        for name in CANONICAL_SLOTS:
+            slots[name] = SlotConfig.from_dict(raw_slots.get(name))
+        cfg = cls(
+            schema_version=int(raw.get("schema_version") or MODELS_CONFIG_SCHEMA_VERSION),
+            providers=providers,
+            models=models,
+            slots=slots,
+            source=source,
+        )
+        cfg.validate()
+        return cfg
+
+
+def bootstrap_config_from_env(env: Mapping[str, str] | None = None) -> ModelsConfig:
+    """Derive a valid ModelsConfig directly from legacy `/etc/wechat-relay.env` variables."""
+    env_map = os.environ if env is None else env
+    providers: list[ProviderConfig] = []
+    models: list[ModelConfig] = []
+    slots: dict[str, SlotConfig] = {name: SlotConfig() for name in CANONICAL_SLOTS}
+
+    # 1. Decision model (/v1/systemone)
+    dec_base = env_map.get("SUPPORT_DECISION_BASE_URL", "").strip()
+    dec_key = env_map.get("SUPPORT_DECISION_API_KEY", "").strip()
+    dec_model = env_map.get("SUPPORT_DECISION_MODEL", DEFAULT_DECISION_MODEL).strip() or DEFAULT_DECISION_MODEL
+    try:
+        dec_timeout = float(env_map.get("SUPPORT_DECISION_TIMEOUT_SECONDS", DEFAULT_DECISION_TIMEOUT_SECONDS))
+    except ValueError:
+        dec_timeout = DEFAULT_DECISION_TIMEOUT_SECONDS
+    if dec_base and dec_key:
+        try:
+            p_dec = ProviderConfig(
+                id="env_systemone",
+                name="环境变量 · SystemOne 决策源",
+                protocol="systemone",
+                base_url=validate_http_base_url(dec_base, protocol="systemone"),
+                api_key=dec_key,
+                default_timeout_seconds=max(0.5, min(60.0, dec_timeout)),
+                enabled=True,
+            )
+            m_dec = ModelConfig(
+                id="env_decision_primary",
+                name=f"SystemOne · {dec_model}",
+                provider_id=p_dec.id,
+                model_name=dec_model,
+                capabilities=("decision",),
+                reasoning_effort="default",
+                reasoning_style="none",
+                timeout_seconds=p_dec.default_timeout_seconds,
+                enabled=True,
+            )
+            providers.append(p_dec)
+            models.append(m_dec)
+            slots[SLOT_TIER1_DECISION] = SlotConfig(primary=m_dec.id)
+        except ValueError:
+            pass
+
+    # 2. Chat LLM (RAG_LLM_*)
+    llm_base = env_map.get("RAG_LLM_API_BASE", "").strip()
+    llm_key = env_map.get("RAG_LLM_API_KEY", "").strip()
+    llm_model = env_map.get("RAG_LLM_MODEL", "").strip()
+    if llm_base and llm_key and llm_model:
+        try:
+            p_chat = ProviderConfig(
+                id="env_openai_chat",
+                name="环境变量 · OpenAI 兼容对话源",
+                protocol="openai_chat",
+                base_url=validate_http_base_url(llm_base, protocol="openai_chat"),
+                api_key=llm_key,
+                default_timeout_seconds=25.0,
+                enabled=True,
+            )
+            m_chat = ModelConfig(
+                id="env_chat_primary",
+                name=f"Chat · {llm_model}",
+                provider_id=p_chat.id,
+                model_name=llm_model,
+                capabilities=("chat",),
+                reasoning_effort="default",
+                reasoning_style="openai_reasoning_effort",
+                timeout_seconds=25.0,
+                enabled=True,
+            )
+            providers.append(p_chat)
+            models.append(m_chat)
+            slots[SLOT_TIER2_RAG_CHAT] = SlotConfig(primary=m_chat.id)
+            slots[SLOT_PRESET_WORKFLOW] = SlotConfig(primary=m_chat.id)
+            slots[SLOT_EVAL_JUDGE] = SlotConfig(primary=m_chat.id)
+            # If decision exists, attach chat model as automatic fallback!
+            if slots[SLOT_TIER1_DECISION].primary:
+                slots[SLOT_TIER1_DECISION] = SlotConfig(
+                    primary=slots[SLOT_TIER1_DECISION].primary,
+                    fallbacks=(m_chat.id,),
+                )
+            else:
+                slots[SLOT_TIER1_DECISION] = SlotConfig(primary=m_chat.id)
+        except ValueError:
+            pass
+
+    # 3. Embedding (RAG_EMBEDDING_*)
+    emb_base = env_map.get("RAG_EMBEDDING_API_BASE", "").strip()
+    emb_key = env_map.get("RAG_EMBEDDING_API_KEY", "").strip()
+    emb_model = env_map.get("RAG_EMBEDDING_MODEL", "").strip()
+    if emb_base and emb_key and emb_model:
+        try:
+            p_emb = ProviderConfig(
+                id="env_embedding",
+                name="环境变量 · Embedding 向量源",
+                protocol="openai_chat",
+                base_url=validate_http_base_url(emb_base, protocol="openai_chat"),
+                api_key=emb_key,
+                default_timeout_seconds=25.0,
+                enabled=True,
+            )
+            m_emb = ModelConfig(
+                id="env_embedding_primary",
+                name=f"Embedding · {emb_model}",
+                provider_id=p_emb.id,
+                model_name=emb_model,
+                capabilities=("embedding",),
+                reasoning_effort="default",
+                reasoning_style="none",
+                timeout_seconds=25.0,
+                enabled=True,
+            )
+            providers.append(p_emb)
+            models.append(m_emb)
+            slots[SLOT_RAG_EMBEDDING] = SlotConfig(primary=m_emb.id)
+        except ValueError:
+            pass
+
+    cfg = ModelsConfig(
+        schema_version=MODELS_CONFIG_SCHEMA_VERSION,
+        providers=tuple(providers),
+        models=tuple(models),
+        slots=slots,
+        source="env_fallback",
+    )
+    cfg.validate()
+    return cfg
+
+
+class ModelRegistry:
+    """Thread-safe, mtime-aware hot-reloading registry backed by a 0600 JSON config file."""
+
+    def __init__(
+        self,
+        config_path: Path,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        self.config_path = Path(config_path)
+        self._env_override = dict(env) if env is not None else None
+        self._lock = threading.RLock()
+        self._cached_mtime_ns: int | None = None
+        self._version: int = 0
+        self._config: ModelsConfig = self._load_unlocked()
+
+    def _active_env(self) -> Mapping[str, str]:
+        return os.environ if self._env_override is None else self._env_override
+
+    def _load_unlocked(self) -> ModelsConfig:
+        if self.config_path.is_file():
+            stat = self.config_path.stat()
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+            cfg = ModelsConfig.from_dict(raw, source="file")
+            self._cached_mtime_ns = stat.st_mtime_ns
+            self._version += 1
+            return cfg
+        self._cached_mtime_ns = None
+        self._version += 1
+        return bootstrap_config_from_env(self._active_env())
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def get_config(self) -> ModelsConfig:
+        """Return current config, hot-reloading automatically if the file changed on disk."""
+        with self._lock:
+            try:
+                if self.config_path.is_file():
+                    mtime_ns = self.config_path.stat().st_mtime_ns
+                    if mtime_ns != self._cached_mtime_ns:
+                        self._config = self._load_unlocked()
+                elif self._cached_mtime_ns is not None:
+                    self._config = self._load_unlocked()
+            except Exception:
+                # Never break live serving if disk file has a transient parse issue; keep last known good.
+                pass
+            return self._config
+
+    def resolve_slot(self, slot_name: str) -> list[ResolvedModel]:
+        return self.get_config().resolve_slot(slot_name)
+
+    def resolve_model(self, model_id: str) -> ResolvedModel | None:
+        return self.get_config().resolve_model(model_id)
+
+    def save_config(self, new_config: ModelsConfig) -> ModelsConfig:
+        """Validate and atomically persist config with mode 0600, refreshing in-memory state."""
+        validated = ModelsConfig(
+            schema_version=MODELS_CONFIG_SCHEMA_VERSION,
+            providers=new_config.providers,
+            models=new_config.models,
+            slots={name: new_config.slots.get(name, SlotConfig()) for name in CANONICAL_SLOTS},
+            source="file",
+        )
+        validated.validate()
+        payload = json.dumps(validated.to_dict(mask_secrets=False), ensure_ascii=False, indent=2) + "\n"
+        with self._lock:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".models-", dir=str(self.config_path.parent))
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, self.config_path)
+            finally:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            self._cached_mtime_ns = self.config_path.stat().st_mtime_ns
+            self._config = validated
+            self._version += 1
+            return validated
+
+    def upsert_provider(
+        self,
+        *,
+        provider_id: str,
+        name: str,
+        protocol: str,
+        base_url: str,
+        api_key: str = "",
+        default_timeout_seconds: float = 20.0,
+        enabled: bool = True,
+    ) -> ModelsConfig:
+        """Create or update a provider; blank api_key preserves the existing stored key."""
+        with self._lock:
+            cfg = self.get_config()
+            existing = cfg.provider_map().get(provider_id.strip())
+            effective_key = api_key.strip() or (existing.api_key if existing is not None else "")
+            new_prov = ProviderConfig.from_dict(
+                {
+                    "id": provider_id,
+                    "name": name,
+                    "protocol": protocol,
+                    "base_url": base_url,
+                    "api_key": effective_key,
+                    "default_timeout_seconds": default_timeout_seconds,
+                    "enabled": enabled,
+                }
+            )
+            providers = [p for p in cfg.providers if p.id != new_prov.id]
+            providers.append(new_prov)
+            return self.save_config(
+                ModelsConfig(
+                    providers=tuple(providers),
+                    models=cfg.models,
+                    slots=dict(cfg.slots),
+                )
+            )
+
+    def delete_provider(self, provider_id: str) -> ModelsConfig:
+        clean_id = (provider_id or "").strip()
+        with self._lock:
+            cfg = self.get_config()
+            if clean_id not in cfg.provider_map():
+                raise ValueError(f"未找到提供商：{clean_id}")
+            bound_models = [m.id for m in cfg.models if m.provider_id == clean_id]
+            if bound_models:
+                raise ValueError(f"提供商 {clean_id} 仍被模型引用（{', '.join(bound_models)}），请先删除或改绑模型")
+            providers = tuple(p for p in cfg.providers if p.id != clean_id)
+            return self.save_config(
+                ModelsConfig(
+                    providers=providers,
+                    models=cfg.models,
+                    slots=dict(cfg.slots),
+                )
+            )
+
+    def upsert_model(self, raw_model: Mapping[str, Any]) -> ModelsConfig:
+        with self._lock:
+            cfg = self.get_config()
+            new_model = ModelConfig.from_dict(raw_model)
+            models = [m for m in cfg.models if m.id != new_model.id]
+            models.append(new_model)
+            return self.save_config(
+                ModelsConfig(
+                    providers=cfg.providers,
+                    models=tuple(models),
+                    slots=dict(cfg.slots),
+                )
+            )
+
+    def delete_model(self, model_id: str) -> ModelsConfig:
+        clean_id = (model_id or "").strip()
+        with self._lock:
+            cfg = self.get_config()
+            if clean_id not in cfg.model_map():
+                raise ValueError(f"未找到模型：{clean_id}")
+            new_slots: dict[str, SlotConfig] = {}
+            for slot_name in CANONICAL_SLOTS:
+                sc = cfg.slots.get(slot_name, SlotConfig())
+                remaining = [mid for mid in sc.ordered_ids() if mid != clean_id]
+                new_slots[slot_name] = SlotConfig(
+                    primary=remaining[0] if remaining else "",
+                    fallbacks=tuple(remaining[1:]),
+                )
+            models = tuple(m for m in cfg.models if m.id != clean_id)
+            return self.save_config(
+                ModelsConfig(
+                    providers=cfg.providers,
+                    models=models,
+                    slots=new_slots,
+                )
+            )
+
+    def update_slots(self, raw_slots: Mapping[str, Mapping[str, Any]]) -> ModelsConfig:
+        with self._lock:
+            cfg = self.get_config()
+            merged_slots = dict(cfg.slots)
+            for name in CANONICAL_SLOTS:
+                if name in raw_slots:
+                    merged_slots[name] = SlotConfig.from_dict(raw_slots[name])
+            return self.save_config(
+                ModelsConfig(
+                    providers=cfg.providers,
+                    models=cfg.models,
+                    slots=merged_slots,
+                )
+            )

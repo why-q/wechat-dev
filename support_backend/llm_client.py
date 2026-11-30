@@ -1,0 +1,553 @@
+"""Step 7 M1: Unified OpenAI SDK model router with ordered fallback chains, reasoning_effort, and SystemOne->Chat decision fallback."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import logging
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+from .decision_client import DecisionAnswer, DecisionClientError, SystemOneClient
+from .model_config import (
+    SLOT_TIER1_DECISION,
+    ModelRegistry,
+    ResolvedModel,
+)
+from .shared import extract_json_object
+
+_LOGGER = logging.getLogger("uvicorn.error")
+
+
+class ModelRouterError(RuntimeError):
+    """Safe error raised when every model in a slot's primary+fallback chain fails."""
+
+    def __init__(self, code: str, message: str, *, attempts: Sequence[Mapping[str, Any]] = ()) -> None:
+        self.code = code
+        self.message = message
+        self.attempts = tuple(dict(a) for a in attempts)
+        super().__init__(f"[{code}] {message}")
+
+
+@dataclass(frozen=True, slots=True)
+class ChatCallResult:
+    content: str
+    model_id: str
+    provider_id: str
+    model_name: str
+    duration_ms: int
+    attempts: tuple[dict[str, Any], ...] = ()
+    fallback_used: bool = False
+
+
+def build_reasoning_kwargs(resolved: ResolvedModel) -> dict[str, Any]:
+    """Translate (reasoning_effort, reasoning_style) into OpenAI SDK completion kwargs."""
+    effort = (resolved.model.reasoning_effort or "default").strip().lower()
+    style = (resolved.model.reasoning_style or "openai_reasoning_effort").strip().lower()
+    if effort == "default" or style == "none":
+        return {}
+    if style == "openai_reasoning_effort":
+        if effort in {"none", "low", "medium", "high"}:
+            return {"reasoning_effort": effort}
+        return {}
+    if style == "deepseek_thinking":
+        if effort == "none":
+            return {
+                "extra_body": {
+                    "thinking": {"type": "disabled"},
+                    "enable_thinking": False,
+                }
+            }
+        return {
+            "extra_body": {
+                "thinking": {"type": "enabled"},
+                "enable_thinking": True,
+                "reasoning_effort": effort,
+            }
+        }
+    return {}
+
+
+def _is_param_compatibility_error(exc: BaseException) -> bool:
+    """Return True when an upstream API rejected optional kwargs like response_format or reasoning_effort."""
+    if isinstance(exc, TypeError):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status in (400, 422):
+        return True
+    text = str(exc).lower()
+    return any(
+        tok in text
+        for tok in (
+            "reasoning_effort",
+            "enable_thinking",
+            "thinking",
+            "response_format",
+            "json_object",
+            "unknown parameter",
+            "unrecognized request argument",
+            "extra_forbidden",
+            "unsupported",
+        )
+    )
+
+
+def _safe_exc_code(exc: BaseException) -> str:
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return f"http_{status}"
+    name = type(exc).__name__
+    low = f"{name} {exc}".lower()
+    if "timeout" in low or "timed out" in low:
+        return "timeout"
+    return name
+
+
+def _default_openai_chat_caller(
+    resolved: ResolvedModel,
+    messages: Sequence[Mapping[str, str]],
+    *,
+    json_mode: bool,
+    temperature: float | None,
+    timeout_seconds: float,
+) -> str:
+    """Invoke an OpenAI-compatible chat endpoint using the official `openai` Python SDK."""
+    from openai import OpenAI
+
+    client = OpenAI(
+        api_key=resolved.provider.api_key,
+        base_url=resolved.provider.base_url,
+        timeout=timeout_seconds,
+        max_retries=0,
+    )
+    base_kwargs: dict[str, Any] = {
+        "model": resolved.model.model_name,
+        "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
+    }
+    eff_temp = temperature if temperature is not None else resolved.model.temperature
+    if eff_temp is not None:
+        base_kwargs["temperature"] = float(eff_temp)
+
+    reasoning_kwargs = build_reasoning_kwargs(resolved)
+    json_kwargs: dict[str, Any] = {"response_format": {"type": "json_object"}} if json_mode else {}
+
+    # Progressive parameter degradation on 400/422 compatibility rejections (same model, no failover yet):
+    # 1) Full (reasoning + json_mode) -> 2) Drop reasoning -> 3) Drop json_mode -> 4) Bare base_kwargs
+    candidate_variants: list[dict[str, Any]] = []
+    if reasoning_kwargs and json_kwargs:
+        candidate_variants.append({**base_kwargs, **reasoning_kwargs, **json_kwargs})
+        candidate_variants.append({**base_kwargs, **json_kwargs})
+        candidate_variants.append({**base_kwargs, **reasoning_kwargs})
+        candidate_variants.append(dict(base_kwargs))
+    elif reasoning_kwargs:
+        candidate_variants.append({**base_kwargs, **reasoning_kwargs})
+        candidate_variants.append(dict(base_kwargs))
+    elif json_kwargs:
+        candidate_variants.append({**base_kwargs, **json_kwargs})
+        candidate_variants.append(dict(base_kwargs))
+    else:
+        candidate_variants.append(dict(base_kwargs))
+
+    last_exc: BaseException | None = None
+    for idx, kwargs in enumerate(candidate_variants):
+        try:
+            resp = client.chat.completions.create(**kwargs)
+            choices = getattr(resp, "choices", None) or []
+            if not choices:
+                raise RuntimeError("empty_choices")
+            msg = getattr(choices[0], "message", None)
+            content = getattr(msg, "content", None)
+            if content is None:
+                raise RuntimeError("empty_content")
+            return str(content)
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < len(candidate_variants) and _is_param_compatibility_error(exc):
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _default_systemone_caller(
+    resolved: ResolvedModel,
+    *,
+    state: Any,
+    questions: dict[str, dict[str, Any]],
+) -> tuple[dict[str, DecisionAnswer], int]:
+    client = SystemOneClient(
+        base_url=resolved.provider.base_url,
+        api_key=resolved.provider.api_key,
+        model=resolved.model.model_name,
+        timeout_seconds=resolved.effective_timeout_seconds,
+    )
+    return client.evaluate(state=state, questions=questions)
+
+
+def _build_chat_decision_prompts(
+    *,
+    state: Any,
+    questions: dict[str, dict[str, Any]],
+) -> tuple[str, str]:
+    """Convert a `/v1/systemone` multi-question choice spec into strict JSON Chat prompts."""
+    schema_lines: list[str] = []
+    for qid, qspec in questions.items():
+        criteria = qspec.get("criteria") if isinstance(qspec, Mapping) else {}
+        allowed = list(criteria.keys()) if isinstance(criteria, Mapping) else []
+        schema_lines.append(
+            f'  "{qid}": {{"choice": one of {json.dumps(allowed, ensure_ascii=False)}, "confidence": float 0.0..1.0}}'
+        )
+    system_prompt = (
+        "You are a precise routing classifier for the Shantou University Library WeChat assistant. "
+        "Read the JSON state and answer EVERY question in `questions` by picking strictly one valid key "
+        "from that question's `criteria` object. Return ONLY one valid JSON object matching:\n{\n"
+        + ",\n".join(schema_lines)
+        + "\n}\nDo not include markdown fences or extra prose."
+    )
+    user_payload = {
+        "state": state,
+        "questions": questions,
+    }
+    return system_prompt, json.dumps(user_payload, ensure_ascii=False)
+
+
+def _parse_chat_decision_json(
+    parsed: Mapping[str, Any],
+    questions: dict[str, dict[str, Any]],
+) -> dict[str, DecisionAnswer]:
+    """Validate and coerce an OpenAI Chat JSON response into DecisionAnswer map."""
+    answers: dict[str, DecisionAnswer] = {}
+    root = parsed.get("answers") if isinstance(parsed.get("answers"), Mapping) else parsed
+    for qid, qspec in questions.items():
+        criteria = qspec.get("criteria") if isinstance(qspec, Mapping) else {}
+        allowed = set(criteria.keys()) if isinstance(criteria, Mapping) else set()
+        entry = root.get(qid)
+        choice_val: str | None = None
+        conf_val: float | None = None
+        if isinstance(entry, str):
+            choice_val = entry.strip()
+        elif isinstance(entry, Mapping):
+            raw_c = entry.get("choice") or entry.get("answer") or entry.get("label")
+            if isinstance(raw_c, str):
+                choice_val = raw_c.strip()
+            raw_conf = entry.get("confidence")
+            if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+                conf_val = max(0.0, min(1.0, float(raw_conf)))
+        if allowed and choice_val not in allowed:
+            raise ValueError(f"invalid choice for {qid}: {choice_val!r}")
+        answers[qid] = DecisionAnswer(choice=choice_val, confidence=conf_val)
+    return answers
+
+
+ChatCallerFn = Callable[..., str]
+SystemOneCallerFn = Callable[..., tuple[dict[str, DecisionAnswer], int]]
+
+
+class UnifiedModelRouter:
+    """Slot-based model router with ordered fallback chains, OpenAI SDK chat, and SystemOne->Chat failover."""
+
+    def __init__(
+        self,
+        registry: ModelRegistry,
+        *,
+        chat_caller: ChatCallerFn | None = None,
+        systemone_caller: SystemOneCallerFn | None = None,
+    ) -> None:
+        self.registry = registry
+        self._chat_caller = chat_caller or _default_openai_chat_caller
+        self._systemone_caller = systemone_caller or _default_systemone_caller
+
+    def is_slot_ready(self, slot_name: str) -> bool:
+        return bool(self.registry.resolve_slot(slot_name))
+
+    def chat_text(
+        self,
+        slot_name: str,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        json_mode: bool = False,
+        temperature: float | None = None,
+        model_id_override: str | None = None,
+    ) -> ChatCallResult:
+        """Execute chat completion across a slot's ordered primary -> fallbacks chain."""
+        if model_id_override:
+            single = self.registry.resolve_model(model_id_override)
+            candidates = [single] if single is not None else []
+        else:
+            candidates = [
+                rm
+                for rm in self.registry.resolve_slot(slot_name)
+                if rm.protocol == "openai_chat"
+            ]
+        if not candidates:
+            raise ModelRouterError("slot_unconfigured", f"槽位 {slot_name} 未配置可用对话模型")
+
+        attempts: list[dict[str, Any]] = []
+        last_code = "all_failed"
+        for idx, resolved in enumerate(candidates):
+            t0 = time.monotonic()
+            try:
+                content = self._chat_caller(
+                    resolved,
+                    messages,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    timeout_seconds=resolved.effective_timeout_seconds,
+                )
+                dur_ms = int(round((time.monotonic() - t0) * 1000))
+                if json_mode:
+                    # Validate JSON immediately so malformed output triggers failover to fallback model!
+                    extract_json_object(content)
+                attempts.append(
+                    {
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "model_name": resolved.model.model_name,
+                        "ok": True,
+                        "error": "",
+                        "duration_ms": dur_ms,
+                    }
+                )
+                if idx > 0:
+                    _LOGGER.info(
+                        "Model failover succeeded: slot=%s used_model=%s attempt=%d/%d duration_ms=%d",
+                        slot_name,
+                        resolved.id,
+                        idx + 1,
+                        len(candidates),
+                        dur_ms,
+                    )
+                return ChatCallResult(
+                    content=content,
+                    model_id=resolved.id,
+                    provider_id=resolved.provider.id,
+                    model_name=resolved.model.model_name,
+                    duration_ms=dur_ms,
+                    attempts=tuple(attempts),
+                    fallback_used=idx > 0,
+                )
+            except Exception as exc:
+                dur_ms = int(round((time.monotonic() - t0) * 1000))
+                code = "llm_invalid_json" if isinstance(exc, ValueError) and json_mode else _safe_exc_code(exc)
+                last_code = code
+                attempts.append(
+                    {
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "model_name": resolved.model.model_name,
+                        "ok": False,
+                        "error": code,
+                        "duration_ms": dur_ms,
+                    }
+                )
+                _LOGGER.warning(
+                    "Model call failed: slot=%s model=%s attempt=%d/%d code=%s duration_ms=%d",
+                    slot_name,
+                    resolved.id,
+                    idx + 1,
+                    len(candidates),
+                    code,
+                    dur_ms,
+                )
+
+        raise ModelRouterError(
+            last_code,
+            f"槽位 {slot_name} 全部 {len(candidates)} 个候选模型调用失败（last={last_code}）",
+            attempts=attempts,
+        )
+
+    def chat_json(
+        self,
+        slot_name: str,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float | None = 0.1,
+    ) -> tuple[dict[str, Any], ChatCallResult]:
+        """Execute JSON-mode chat completion with failover and return (parsed_dict, result)."""
+        messages: list[dict[str, str]] = []
+        if system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_prompt})
+        res = self.chat_text(
+            slot_name,
+            messages,
+            json_mode=True,
+            temperature=temperature,
+        )
+        return extract_json_object(res.content), res
+
+    def evaluate_decision(
+        self,
+        *,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
+        slot_name: str = SLOT_TIER1_DECISION,
+    ) -> tuple[dict[str, DecisionAnswer], int]:
+        """Evaluate Tier 1b decision across ordered chain, seamlessly failing over SystemOne -> OpenAI Chat JSON."""
+        candidates = self.registry.resolve_slot(slot_name)
+        if not candidates:
+            raise DecisionClientError("unconfigured")
+
+        last_reason = "error"
+        for idx, resolved in enumerate(candidates):
+            t0 = time.monotonic()
+            try:
+                if resolved.protocol == "systemone":
+                    answers, duration_ms = self._systemone_caller(
+                        resolved,
+                        state=state,
+                        questions=questions,
+                    )
+                    return answers, int(duration_ms)
+
+                # Fallback or primary ordinary OpenAI Chat model doing strict JSON routing!
+                sys_prompt, usr_prompt = _build_chat_decision_prompts(
+                    state=state,
+                    questions=questions,
+                )
+                raw = self._chat_caller(
+                    resolved,
+                    [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": usr_prompt},
+                    ],
+                    json_mode=True,
+                    temperature=0.0,
+                    timeout_seconds=resolved.effective_timeout_seconds,
+                )
+                parsed = extract_json_object(raw)
+                answers = _parse_chat_decision_json(parsed, questions)
+                duration_ms = int(round((time.monotonic() - t0) * 1000))
+                if idx > 0:
+                    _LOGGER.info(
+                        "Tier 1b decision failover succeeded via OpenAI chat: model=%s attempt=%d/%d duration_ms=%d",
+                        resolved.id,
+                        idx + 1,
+                        len(candidates),
+                        duration_ms,
+                    )
+                return answers, duration_ms
+            except DecisionClientError as exc:
+                last_reason = exc.reason_code
+                _LOGGER.warning(
+                    "Decision candidate failed: model=%s protocol=%s attempt=%d/%d reason=%s",
+                    resolved.id,
+                    resolved.protocol,
+                    idx + 1,
+                    len(candidates),
+                    exc.reason_code,
+                )
+            except Exception as exc:
+                last_reason = _safe_exc_code(exc)
+                _LOGGER.warning(
+                    "Decision candidate failed: model=%s protocol=%s attempt=%d/%d reason=%s",
+                    resolved.id,
+                    resolved.protocol,
+                    idx + 1,
+                    len(candidates),
+                    last_reason,
+                )
+
+        raise DecisionClientError(last_reason)
+
+    def probe_model(self, model_id: str) -> dict[str, Any]:
+        """Run a fast, safe single-model connectivity probe for `/dashboard/admin/models`."""
+        resolved = self.registry.resolve_model(model_id)
+        if resolved is None:
+            return {
+                "ok": False,
+                "model_id": model_id,
+                "duration_ms": 0,
+                "code": "not_found",
+                "message": f"未找到模型：{model_id}",
+                "preview": "",
+            }
+        t0 = time.monotonic()
+        try:
+            if resolved.protocol == "systemone":
+                answers, dur = self._systemone_caller(
+                    resolved,
+                    state={"question": "图书馆几点开门？"},
+                    questions={
+                        "route": {
+                            "type": "choice",
+                            "instructions": "选择路由",
+                            "criteria": {"public_qa": "公开咨询", "unknown": "其他"},
+                        }
+                    },
+                )
+                route_ans = answers.get("route")
+                choice = route_ans.choice if route_ans else ""
+                return {
+                    "ok": True,
+                    "model_id": resolved.id,
+                    "provider_id": resolved.provider.id,
+                    "model_name": resolved.model.model_name,
+                    "protocol": resolved.protocol,
+                    "duration_ms": int(dur),
+                    "code": "ok",
+                    "message": "SystemOne 连通正常",
+                    "preview": f"route={choice}",
+                }
+
+            if "embedding" in resolved.model.capabilities and "chat" not in resolved.model.capabilities:
+                from openai import OpenAI
+
+                client = OpenAI(
+                    api_key=resolved.provider.api_key,
+                    base_url=resolved.provider.base_url,
+                    timeout=min(15.0, resolved.effective_timeout_seconds),
+                    max_retries=0,
+                )
+                resp = client.embeddings.create(
+                    model=resolved.model.model_name,
+                    input="图书馆开馆时间测试",
+                )
+                dim = len(resp.data[0].embedding) if resp.data else 0
+                dur = int(round((time.monotonic() - t0) * 1000))
+                return {
+                    "ok": dim > 0,
+                    "model_id": resolved.id,
+                    "provider_id": resolved.provider.id,
+                    "model_name": resolved.model.model_name,
+                    "protocol": resolved.protocol,
+                    "duration_ms": dur,
+                    "code": "ok" if dim > 0 else "empty_embedding",
+                    "message": f"Embedding 连通正常（向量维度 {dim}）" if dim > 0 else "返回空向量",
+                    "preview": f"dim={dim}",
+                }
+
+            reply = self._chat_caller(
+                resolved,
+                [{"role": "user", "content": "Reply with one word: ok"}],
+                json_mode=False,
+                temperature=0.0,
+                timeout_seconds=min(15.0, resolved.effective_timeout_seconds),
+            )
+            dur = int(round((time.monotonic() - t0) * 1000))
+            return {
+                "ok": True,
+                "model_id": resolved.id,
+                "provider_id": resolved.provider.id,
+                "model_name": resolved.model.model_name,
+                "protocol": resolved.protocol,
+                "duration_ms": dur,
+                "code": "ok",
+                "message": "OpenAI Chat 连通正常",
+                "preview": reply.strip()[:80],
+            }
+        except Exception as exc:
+            dur = int(round((time.monotonic() - t0) * 1000))
+            code = exc.reason_code if isinstance(exc, DecisionClientError) else _safe_exc_code(exc)
+            return {
+                "ok": False,
+                "model_id": resolved.id,
+                "provider_id": resolved.provider.id,
+                "model_name": resolved.model.model_name,
+                "protocol": resolved.protocol,
+                "duration_ms": dur,
+                "code": code,
+                "message": f"连通测试失败（{code}）",
+                "preview": "",
+            }
