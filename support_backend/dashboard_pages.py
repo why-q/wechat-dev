@@ -106,7 +106,7 @@ def render_login_page(
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '  <meta name="color-scheme" content="light">\n'
-        '  <meta name="theme-color" content="#14221e">\n'
+        '  <meta name="theme-color" content="#163024">\n'
         '  <meta name="referrer" content="strict-origin">\n'
         "  <title>图书馆智能客服 · 登录工作台</title>\n"
         f"  {favicon_html}{style_html}"

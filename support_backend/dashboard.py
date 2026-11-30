@@ -601,7 +601,7 @@ def _page_frame(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#14221e">
+  <meta name="theme-color" content="#163024">
   <meta name="referrer" content="strict-origin">
   <title>图书馆智能客服 · {_escape(footer)}</title>
   <link rel="icon" href="{_FAVICON_DATA_URI}">
