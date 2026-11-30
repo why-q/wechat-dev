@@ -1,5 +1,15 @@
 @charset "utf-8";
 
+/* Self-hosted Noto Serif SC SemiBold subset (OFL 1.1): static dashboard title glyphs only.
+   Rebuild with docs/dashboard-demo/fonts/build_font_subset.py after adding title copy. */
+@font-face {
+  font-family: "Dashboard Serif";
+  src: url("/dashboard/static/fonts/noto-serif-sc-600-subset.woff2") format("woff2");
+  font-weight: 500 700;
+  font-style: normal;
+  font-display: swap;
+}
+
 @view-transition {
   navigation: auto;
 }
@@ -51,7 +61,7 @@
 
   /* Type: system serif for titles (falls back to the sans stack, never SimSun) */
   --font-sans: -apple-system, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
-  --font-serif: "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Source Han Serif CN", "Songti SC", "STSongti-SC-Regular", -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, serif;
+  --font-serif: "Dashboard Serif", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Source Han Serif CN", "Songti SC", "STSongti-SC-Regular", -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, serif;
 
   /* Geometry & elevation */
   --radius-small: 5px;
@@ -514,7 +524,7 @@ textarea:focus-visible {
 .urgent-banner h2 {
   margin: 0;
   color: oklch(0.34 0.11 32);
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 16px;
   font-weight: 600;
   line-height: 1.35;
@@ -2682,7 +2692,7 @@ textarea.form-control {
 .draft-card-title-group h3 {
   margin: 0;
   color: var(--ink);
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 16px;
   font-weight: 600;
 }

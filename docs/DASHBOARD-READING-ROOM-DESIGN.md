@@ -30,7 +30,15 @@
 - `docs/dashboard-demo/shoot.sh`：使用本机 Playwright 缓存的 `chrome-headless-shell` 截图（桌面 1440、手机 390）。
 - 沙箱内只有文泉驿正黑，截图显示的是**宋体缺失时的回落效果**；macOS（Songti SC）与装有 Noto Serif CJK 的 Linux 会显示宋体标题。
 
+## 2026-11-30 追加：自托管宋体子集
+
+- 用户确认后，自托管 **Noto Serif SC SemiBold** 子集（SIL OFL 1.1，许可见 `docs/dashboard-demo/fonts/OFL.txt`），字体名 `Dashboard Serif`，置于 `--font-serif` 首位；各平台标题一致显示宋体，不再依赖本机是否装有宋体。
+- 子集只含 `support_backend/dashboard*.py` 中出现的全部中文字符 + 可打印 ASCII + 常用中文标点：572 字 → **95.6 KiB** woff2（远小于预估的 200–400KB）。
+- 只有**静态 UI 文案**使用该字体。动态读者文本（紧急事项摘要 `.urgent-banner h2`、模板草稿标题 `.draft-card-title-group h3`）改回无衬线，避免缺字导致同一标题中宋体/黑体混排。
+- 新增标题文案后需重建：`uv run --with fonttools --with brotli python docs/dashboard-demo/fonts/build_font_subset.py`（源字体下载命令见脚本 docstring）。
+- 服务端：`GET /dashboard/static/fonts/{name}` 白名单文件名、`font/woff2`、30 天 immutable 缓存；页面 `<head>` 在字体存在时 `preload`。CSP 现有 `default-src 'self'` 已覆盖字体，无需放宽。
+- 校验：对 7 个页面中所有使用宋体的元素（页面标题、面板标题、品牌名、KPI 数字、名单小节标题）做字形覆盖检查，缺字为 0。
+
 ## 未做 / 待定
 
-- 未引入网络字体（CSP 严格 + 用户偏好系统字体）。如需各平台一致的宋体标题，可考虑自托管子集化思源宋体（仅标题字符，约 200–400KB）。
 - 各工单行"优先"标签的判定规则未改（当前 ≥60 分钟即标记，种子数据中全部命中）。
