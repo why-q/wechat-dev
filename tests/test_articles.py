@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import stat
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import uvicorn
 import yaml
 
 os.environ.setdefault("WECHAT_TOKEN", "test-only-token")
 
+import app as wechat_app
 import relay_receiver
 from support_backend.articles import (
     ArticleArchiveStore,
@@ -252,6 +257,252 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
             self.assertEqual(listed["total_count"], 1)
             self.assertEqual(listed["non_empty_count"], 1)
             self.assertEqual(listed["articles"][0]["title"], "入馆须知")
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class CloudArticleSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.articles_dir = Path(self.tmpdir.name) / "articles"
+        self.cloud_client = _ASGIClient(wechat_app.app)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_sync_articles_auth_validation_and_dry_run(self):
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", ""),
+            patch.object(wechat_app, "_FORWARD_TOKEN", ""),
+        ):
+            disabled = self.cloud_client.request("POST", "/sync/articles")
+        self.assertEqual(disabled.status_code, 404)
+
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", ""),
+            patch.object(wechat_app, "_FORWARD_TOKEN", "shared-token"),
+            patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True),
+            patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
+        ):
+            unauth = self.cloud_client.request("POST", "/sync/articles")
+            self.assertEqual(unauth.status_code, 401)
+
+            auth = {"authorization": "Bearer shared-token"}
+            bad_source = self.cloud_client.request(
+                "POST",
+                "/sync/articles",
+                body=b'{"source":"unknown"}',
+                headers=auth,
+            )
+            self.assertEqual(bad_source.status_code, 422)
+
+            mock_page = {
+                "total_count": 12,
+                "item_count": 1,
+                "item": [
+                    {
+                        "article_id": "a-1",
+                        "update_time": 1764460800,
+                        "content": {
+                            "news_item": [
+                                {
+                                    "title": "测试通知",
+                                    "content": "<p>正文</p>",
+                                    "url": "https://mp.weixin.qq.com/s/test1",
+                                }
+                            ]
+                        },
+                    }
+                ],
+            }
+            with patch.object(wechat_app, "_request_json", return_value=mock_page) as mock_req:
+                res = self.cloud_client.request(
+                    "POST",
+                    "/sync/articles",
+                    body=b'{"dry_run":true,"page_size":1,"max_pages":1}',
+                    headers=auth,
+                )
+            self.assertEqual(res.status_code, 200)
+            data = json.loads(res.text)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["dry_run"])
+            self.assertEqual(data["mode"], "cloud_open_api")
+            self.assertEqual(data["total_count"], 12)
+            self.assertEqual(data["items_fetched"], 1)
+            self.assertEqual(data["batches_forwarded"], 0)
+            self.assertTrue(data["has_more"])
+            called_url = mock_req.call_args[0][0]
+            self.assertEqual(called_url, "http://api.weixin.qq.com/cgi-bin/freepublish/batchget")
+
+    def test_sync_articles_surfaces_wechat_api_errcode(self):
+        with (
+            patch.object(wechat_app, "_FORWARD_TOKEN", "shared-token"),
+            patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
+            patch.object(
+                wechat_app,
+                "_request_json",
+                return_value={"errcode": 48001, "errmsg": "api unauthorized"},
+            ),
+        ):
+            res = self.cloud_client.request(
+                "POST",
+                "/sync/articles",
+                body=b'{"dry_run":true}',
+                headers={"authorization": "Bearer shared-token"},
+            )
+        self.assertEqual(res.status_code, 502)
+        detail = json.loads(res.text)["detail"]
+        self.assertEqual(detail["code"], "wechat_api_rejected")
+        self.assertEqual(detail["errcode"], 48001)
+
+    def test_end_to_end_cloud_sync_paginates_and_writes_cleaned_markdown_on_backend(self):
+        port = _free_tcp_port()
+        log_path = Path(self.tmpdir.name) / "relay" / "events.jsonl"
+        db_path = Path(self.tmpdir.name) / "relay" / "support.db"
+        auth_token = "e2e-article-token"
+
+        with (
+            patch.object(relay_receiver, "_AUTH_TOKEN", auth_token),
+            patch.object(relay_receiver, "_LOG_PATH", log_path),
+            patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(db_path)),
+            patch.object(relay_receiver, "_SUPPORT_ARTICLES_DIR_RAW", str(self.articles_dir)),
+            patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", False),
+            patch.object(relay_receiver, "_CLOUD_EXPECTED_SOURCE", ""),
+            patch.object(relay_receiver, "_CLOUD_EXPECTED_ENV", ""),
+            patch.object(relay_receiver, "_CLOUD_EXPECTED_APPID", ""),
+        ):
+            config = uvicorn.Config(
+                relay_receiver.app,
+                host="127.0.0.1",
+                port=port,
+                log_level="warning",
+                access_log=False,
+            )
+            server = uvicorn.Server(config)
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while not server.started and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(server.started, "relay receiver server failed to start")
+
+                pages = {
+                    0: {
+                        "total_count": 3,
+                        "item_count": 2,
+                        "item": [
+                            {
+                                "article_id": "art-001",
+                                "update_time": 1764460800,
+                                "content": {
+                                    "news_item": [
+                                        {
+                                            "title": "图书馆座位预约说明",
+                                            "author": "汕大图书馆",
+                                            "digest": "座位预约规则",
+                                            "content": "<h2>预约流程</h2><p>通过公众号菜单进入预约。</p><img data-src='https://mmbiz.qpic.cn/seat.png'/>",
+                                            "url": "https://mp.weixin.qq.com/s/seat-guide",
+                                        }
+                                    ]
+                                },
+                            },
+                            {
+                                "article_id": "art-002",
+                                "update_time": 1764374400,
+                                "content": {
+                                    "news_item": [
+                                        {
+                                            "title": "电子资源校外访问",
+                                            "author": "技术部",
+                                            "digest": "CARSI 登录说明",
+                                            "content": "<p>支持<strong>CARSI</strong>校外访问知网。</p>",
+                                            "url": "https://mp.weixin.qq.com/s/carsi",
+                                        }
+                                    ]
+                                },
+                            },
+                        ],
+                    },
+                    2: {
+                        "total_count": 3,
+                        "item_count": 1,
+                        "item": [
+                            {
+                                "article_id": "art-003",
+                                "update_time": 1764288000,
+                                "content": {
+                                    "news_item": [
+                                        {
+                                            "title": "纯海报推送",
+                                            "author": "宣传部",
+                                            "digest": "活动海报",
+                                            "content": "<p><img data-src='https://mmbiz.qpic.cn/poster.jpg'/></p>",
+                                            "url": "https://mp.weixin.qq.com/s/poster-only",
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    },
+                }
+
+                def fake_wechat_api(url: str, payload: dict | None = None, *, timeout: float = 5):
+                    self.assertEqual(url, "http://api.weixin.qq.com/cgi-bin/freepublish/batchget")
+                    assert payload is not None
+                    return pages[payload["offset"]]
+
+                forward_url = f"http://127.0.0.1:{port}/relay/wechat"
+                with (
+                    patch.object(wechat_app, "_FORWARD_URL", forward_url),
+                    patch.object(wechat_app, "_FORWARD_TOKEN", auth_token),
+                    patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", ""),
+                    patch.object(wechat_app, "_ARTICLE_INGEST_URL", ""),
+                    patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
+                    patch.object(wechat_app, "_request_json", side_effect=fake_wechat_api),
+                ):
+                    first = self.cloud_client.request(
+                        "POST",
+                        "/sync/articles",
+                        body=b'{"page_size":2,"forward_batch_size":1}',
+                        headers={"authorization": f"Bearer {auth_token}"},
+                    )
+                    self.assertEqual(first.status_code, 200)
+                    first_data = json.loads(first.text)
+                    self.assertEqual(first_data["pages_fetched"], 2)
+                    self.assertEqual(first_data["items_fetched"], 3)
+                    self.assertEqual(first_data["batches_forwarded"], 3)
+                    self.assertEqual(first_data["created"], 3)
+                    self.assertEqual(first_data["total_stored"], 3)
+                    self.assertFalse(first_data["has_more"])
+
+                    # Re-syncing identical articles must be idempotent.
+                    second = self.cloud_client.request(
+                        "POST",
+                        "/sync/articles",
+                        body=b'{"page_size":2,"forward_batch_size":2}',
+                        headers={"authorization": f"Bearer {auth_token}"},
+                    )
+                    self.assertEqual(second.status_code, 200)
+                    second_data = json.loads(second.text)
+                    self.assertEqual(second_data["created"], 0)
+                    self.assertEqual(second_data["unchanged"], 3)
+
+                md_files = sorted(self.articles_dir.glob("*.md"))
+                self.assertEqual(len(md_files), 3)
+                combined_text = "\n".join(p.read_text(encoding="utf-8") for p in md_files)
+                self.assertIn("通过公众号菜单进入预约", combined_text)
+                self.assertIn("**CARSI**", combined_text)
+                self.assertNotIn("mmbiz.qpic.cn", combined_text)
+                self.assertTrue((self.articles_dir / "manifest.json").is_file())
+                self.assertTrue((self.articles_dir / "sync-runs.jsonl").is_file())
+            finally:
+                server.should_exit = True
+                thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":
