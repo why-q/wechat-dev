@@ -692,8 +692,10 @@ def _render_emergency_banners(
             else ""
         )
         open_attr = " open" if idx == 0 else ""
+        safe_id = _safe_case_id(case.get("case_id", ""))
+        id_attr = f' id="case-{safe_id}"' if safe_id else ""
         banners.append(
-            f'<section class="urgent-banner" aria-labelledby="{heading_id}">'
+            f'<section{id_attr} class="urgent-banner" aria-labelledby="{heading_id}">'
             '<div class="urgent-banner-head">'
             '<div class="urgent-banner-main">'
             '<span class="urgent-dot" aria-hidden="true"></span>'
@@ -778,8 +780,10 @@ def _render_closed_cases_section(
             if (can_draft_preset and _has_staff_reply_or_note(closed_case_payload))
             else ""
         )
+        safe_id = _safe_case_id(case.get("case_id", ""))
+        id_attr = f' id="case-{safe_id}"' if safe_id else ""
         rows.append(
-            '<li class="queue-row queue-row--closed">'
+            f'<li{id_attr} class="queue-row queue-row--closed">'
             '<div class="queue-title-line">'
             f"{status_badge}"
             f"<h3>{_esc(summary)}</h3>"
@@ -895,8 +899,10 @@ def _render_open_todo_panel(
             if can_close
             else ""
         )
+        safe_id = _safe_case_id(case.get("case_id", ""))
+        id_attr = f' id="case-{safe_id}"' if safe_id else ""
         rows.append(
-            '<li class="queue-row">'
+            f'<li{id_attr} class="queue-row">'
             '<div class="queue-row-head">'
             '<div class="queue-title-line">'
             f"<h3>{_esc(summary)}</h3>"

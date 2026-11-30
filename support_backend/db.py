@@ -24,6 +24,7 @@ from .auth import (
     verify_password,
 )
 from .filters import FilterDecision, is_reader_closing_ack
+from .notifications import classify_notification_reason, truncate_notification_text
 from .schema import (
     SCHEMA_SQL as _SCHEMA_SQL,
     SCHEMA_VERSION,
@@ -4570,4 +4571,152 @@ class SupportStore:
                 "decision_errors_24h": decision_error_24h,
                 "total_runtime_errors_24h": outbound_failed_24h + triage_infra_24h + decision_error_24h,
             },
+        }
+
+    def get_open_case_counts(self) -> dict[str, int]:
+        """Return lightweight counts of currently open manual-reply cases (zero PII)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS open_total,
+                    COALESCE(SUM(CASE WHEN case_kind = 'emergency' THEN 1 ELSE 0 END), 0) AS open_emergency
+                FROM staff_cases
+                WHERE status = 'open'
+                """
+            ).fetchone()
+            total = int(row["open_total"]) if row is not None else 0
+            emergency = int(row["open_emergency"]) if row is not None else 0
+            return {
+                "open_count": total,
+                "emergency_count": emergency,
+                "todo_count": max(0, total - emergency),
+            }
+
+    def poll_manual_reply_notifications(
+        self,
+        *,
+        after_id: int | None = None,
+        limit: int = 20,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Return incremental manual-reply alert items (fallback/staff/emergency/followup) with zero PII.
+
+        When `after_id` is None, initializes the client cursor (`latest_id`) and current open counts
+        without returning historical items. When `after_id` is an integer, returns reader messages
+        with `staff_case_messages.item_id > after_id` whose associated `staff_cases.status` is still
+        `'open'`.
+        """
+        clamped_limit = max(1, min(50, int(limit)))
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_dt = _epoch_to_utc8(now_val)
+            counts_row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS open_total,
+                    COALESCE(SUM(CASE WHEN case_kind = 'emergency' THEN 1 ELSE 0 END), 0) AS open_emergency
+                FROM staff_cases
+                WHERE status = 'open'
+                """
+            ).fetchone()
+            open_count = int(counts_row["open_total"]) if counts_row is not None else 0
+            emergency_count = int(counts_row["open_emergency"]) if counts_row is not None else 0
+            todo_count = max(0, open_count - emergency_count)
+
+            latest_row = self._conn.execute(
+                """
+                SELECT COALESCE(MAX(item_id), 0) AS latest_id
+                FROM staff_case_messages
+                WHERE sender_role = 'reader'
+                """
+            ).fetchone()
+            latest_id = int(latest_row["latest_id"]) if latest_row is not None else 0
+
+            items: list[dict[str, Any]] = []
+            if after_id is not None:
+                cursor_val = max(0, int(after_id))
+                rows = self._conn.execute(
+                    """
+                    SELECT
+                        scm.item_id,
+                        scm.case_id,
+                        scm.batch_id,
+                        scm.content,
+                        scm.created_at_epoch,
+                        scm.created_at_utc,
+                        sc.case_kind,
+                        sc.summary,
+                        (
+                            SELECT COUNT(*)
+                            FROM staff_case_messages prev
+                            WHERE prev.case_id = scm.case_id
+                              AND prev.sender_role = 'reader'
+                              AND prev.item_id <= scm.item_id
+                        ) AS reader_msg_index,
+                        COALESCE(
+                            (
+                                SELECT tr.stage_path
+                                FROM triage_runs tr
+                                WHERE scm.batch_id IS NOT NULL AND tr.batch_id = scm.batch_id
+                                ORDER BY tr.run_id DESC
+                                LIMIT 1
+                            ),
+                            (
+                                SELECT tr.stage_path
+                                FROM triage_runs tr
+                                WHERE tr.staff_case_id = scm.case_id
+                                ORDER BY tr.run_id DESC
+                                LIMIT 1
+                            ),
+                            ''
+                        ) AS stage_path
+                    FROM staff_case_messages scm
+                    JOIN staff_cases sc ON sc.case_id = scm.case_id
+                    WHERE scm.item_id > ?
+                      AND scm.sender_role = 'reader'
+                      AND sc.status = 'open'
+                    ORDER BY scm.item_id ASC
+                    LIMIT ?
+                    """,
+                    (cursor_val, clamped_limit),
+                ).fetchall()
+                for row in rows:
+                    case_id = int(row["case_id"])
+                    case_kind = str(row["case_kind"] or "staff_todo")
+                    stage_path = str(row["stage_path"] or "")
+                    reader_msg_index = int(row["reader_msg_index"] or 1)
+                    reason_code, reason_label, reason_hint = classify_notification_reason(
+                        case_kind=case_kind,
+                        stage_path=stage_path,
+                        reader_msg_index=reader_msg_index,
+                    )
+                    created_dt = _epoch_to_utc8(float(row["created_at_epoch"]))
+                    items.append(
+                        {
+                            "notification_id": int(row["item_id"]),
+                            "case_id": case_id,
+                            "case_kind": case_kind,
+                            "reason_code": reason_code,
+                            "reason_label": reason_label,
+                            "reason_hint": reason_hint,
+                            "stage_path": stage_path,
+                            "summary": truncate_notification_text(str(row["summary"] or ""), limit=80),
+                            "message_preview": truncate_notification_text(
+                                str(row["content"] or row["summary"] or ""),
+                                limit=120,
+                            ),
+                            "created_hm": created_dt.strftime("%H:%M"),
+                            "created_at_utc": str(row["created_at_utc"] or ""),
+                            "target_url": f"/dashboard/librarian?view=cases#case-{case_id}",
+                        }
+                    )
+
+        return {
+            "latest_id": latest_id,
+            "open_count": open_count,
+            "emergency_count": emergency_count,
+            "todo_count": todo_count,
+            "server_time_utc8": now_dt.strftime("%H:%M:%S"),
+            "items": items,
         }
