@@ -62,8 +62,12 @@ from .dashboard_rag import (
     delete_staged_markdown_file,
     delete_staged_markdown_files,
     load_rag_document_inventory,
+    read_staged_markdown_file,
     render_admin_rag_page,
+    render_staged_markdown_editor_page,
+    save_edited_staged_markdown_file,
     save_uploaded_markdown_files,
+    validate_staged_markdown,
 )
 from .db import SupportStore
 from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
@@ -1740,6 +1744,8 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "上传总大小超过 4 MiB 上限，请分批上传。", "error"
     if result == "deleted":
         return "已从暂存区移除该文档。", "success"
+    if result == "edited":
+        return "格式校验通过，已保存暂存 Markdown 文档。", "success"
     if result == "batch-deleted":
         deleted_count = params.get("deleted", "0")
         return f"已从暂存区批量移除 {deleted_count} 篇文档。", "success"
@@ -2751,6 +2757,115 @@ def create_dashboard_router(
         manager = _rag_promotion_manager_from_request(request, store)
         manager.trigger_index_rebuild(reason=f"manual:{principal.username}")
         return _redirect_rag("rebuild-started", tab=safe_tab)
+
+    @router.get("/dashboard/admin/rag/staged/edit")
+    async def admin_rag_edit_staged_page(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        filename = request.query_params.get("filename", "").strip()
+        tab = request.query_params.get("tab", "staged").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "staged"
+        store = _store_from_request(request)
+        _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
+        loaded = await asyncio.to_thread(read_staged_markdown_file, staged_dir, filename)
+        if loaded is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+        clean_name, content = loaded
+        main = (
+            _compact_page_head(
+                title="编辑暂存 Markdown",
+                subtitle="先校验 Frontmatter 与 Markdown 格式，确认无误后再保存",
+                tag="管理员专属",
+            )
+            + render_staged_markdown_editor_page(
+                filename=clean_name,
+                markdown_content=content,
+                return_tab=safe_tab,
+            )
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="编辑暂存文档",
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+            ),
+            headers=_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/rag/staged/edit")
+    async def admin_rag_edit_staged_submit(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=2 * 1024 * 1024, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        filename = form.get("filename", "").strip()
+        tab = form.get("tab", "staged").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "staged"
+        action = form.get("action", "validate").strip().lower()
+        markdown_content = form.get("markdown_content", "")
+
+        store = _store_from_request(request)
+        _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
+        loaded = await asyncio.to_thread(read_staged_markdown_file, staged_dir, filename)
+        if loaded is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+        clean_name, _ = loaded
+
+        if action == "save":
+            saved_ok, validation = await asyncio.to_thread(
+                save_edited_staged_markdown_file,
+                staged_dir,
+                clean_name,
+                markdown_content,
+            )
+            if validation is None:
+                return _redirect_rag("not-found", tab=safe_tab)
+            if saved_ok:
+                return _redirect_rag("edited", tab=safe_tab)
+            attempted_save = True
+        else:
+            validation = await asyncio.to_thread(
+                validate_staged_markdown,
+                markdown_content,
+                filename=clean_name,
+            )
+            attempted_save = False
+
+        main = (
+            _compact_page_head(
+                title="编辑暂存 Markdown",
+                subtitle="先校验 Frontmatter 与 Markdown 格式，确认无误后再保存",
+                tag="管理员专属",
+            )
+            + render_staged_markdown_editor_page(
+                filename=clean_name,
+                markdown_content=markdown_content,
+                return_tab=safe_tab,
+                validation=validation,
+                attempted_save=attempted_save,
+            )
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="编辑暂存文档",
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+            ),
+            headers=_SECURITY_HEADERS,
+        )
 
     @router.get("/dashboard/admin/monitor")
     async def admin_monitor_page(request: Request) -> Response:

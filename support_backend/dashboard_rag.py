@@ -28,7 +28,17 @@ from .obsidian_cleaner import (
     clean_obsidian_clipper_markdown,
     safe_obsidian_output_filename,
 )
-from .presets import PresetCatalog, split_frontmatter
+from .presets import PresetCatalog, _fallback_parse_yaml_mapping, split_frontmatter
+
+try:
+    import yaml as _yaml
+except ModuleNotFoundError:  # pragma: no cover - root venv without PyYAML
+    _yaml = None
+
+_STRICT_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
+_FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_HEADING_NO_SPACE_RE = re.compile(r"^(#{1,6})([^\s#])")
+_INLINE_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
 
 
 UTC_PLUS_8 = timezone(timedelta(hours=8))
@@ -542,6 +552,110 @@ RAG_DOCS_EXTRA_CSS: str = """
   word-break: break-word;
   max-height: 460px;
   overflow: auto;
+}
+
+.rag-md-pane-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-top: 8px;
+}
+
+.rag-md-pane-bar + .rag-md-pre {
+  margin-top: 8px;
+}
+
+.rag-editor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.rag-editor-back {
+  color: var(--green);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.rag-editor-back:hover {
+  text-decoration: underline;
+}
+
+.rag-editor-textarea {
+  width: 100%;
+  min-height: 420px;
+  padding: 14px 16px;
+  border: 1px solid var(--rule-strong, var(--rule));
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.65;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.rag-editor-textarea:focus {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+}
+
+.rag-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.rag-val-box {
+  margin: 0 0 14px;
+  padding: 12px 16px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.rag-val-box--ok {
+  background: var(--green-soft);
+  border-color: var(--green-border, var(--green));
+  color: var(--green-ink, var(--green));
+}
+
+.rag-val-box--error {
+  background: var(--rust-soft);
+  border-color: var(--rust-border, var(--rust));
+  color: var(--rust);
+}
+
+.rag-val-title {
+  margin: 0 0 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.rag-val-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.rag-val-list li {
+  margin: 2px 0;
+}
+
+.rag-val-warn-block {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--rule);
+  color: var(--ochre-ink, var(--muted));
 }
 
 .rag-row-actions {
@@ -1329,6 +1443,300 @@ def delete_staged_markdown_file(staged_dir: Path, filename: str) -> bool:
     return delete_staged_markdown_files(staged_dir, (filename,)) > 0
 
 
+@dataclass(frozen=True)
+class StagedMarkdownValidation:
+    """Deterministic format validation result for an edited staged Markdown document."""
+
+    ok: bool
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+    title: str
+    source: str
+    author: str
+    published: str
+    char_count: int
+    byte_size: int
+    preview_chunks: tuple[RagChunkCard, ...]
+    normalized_markdown: str
+
+
+def _resolve_staged_file(staged_dir: Path, filename: str) -> Path | None:
+    root = Path(staged_dir).resolve()
+    if not root.is_dir():
+        return None
+    clean_name = str(filename or "").strip()
+    if (
+        not clean_name
+        or "/" in clean_name
+        or "\\" in clean_name
+        or ".." in clean_name
+        or clean_name.startswith(".")
+        or not clean_name.lower().endswith(".md")
+    ):
+        return None
+    target = (root / clean_name).resolve()
+    if target.parent != root or not target.is_file():
+        return None
+    return target
+
+
+def read_staged_markdown_file(staged_dir: Path, filename: str) -> tuple[str, str] | None:
+    """Safely read a single staged `.md` file inside `staged_dir`."""
+    target = _resolve_staged_file(staged_dir, filename)
+    if target is None:
+        return None
+    try:
+        content = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return target.name, content
+
+
+def _stringify_meta_scalar(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return ", ".join(_stringify_meta_scalar(item) for item in value if _stringify_meta_scalar(item))
+    return str(value).strip()
+
+
+def validate_staged_markdown(raw_markdown: str, *, filename: str = "") -> StagedMarkdownValidation:
+    """Validate YAML frontmatter, Markdown syntax, size limits, and RAG chunkability."""
+    normalized = str(raw_markdown or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if "\x00" in normalized:
+        errors.append("文档包含非法空字符（NUL）。")
+    if not normalized.strip():
+        errors.append("文档内容不能为空。")
+
+    encoded_bytes = normalized.encode("utf-8")
+    byte_size = len(encoded_bytes)
+    if byte_size > MAX_UPLOAD_FILE_BYTES:
+        errors.append(f"文档超过 512 KiB 大小上限（当前 {byte_size:,} 字节）。")
+
+    meta: dict[str, object] = {}
+    body = ""
+    title = ""
+    source = ""
+    author = ""
+    published = ""
+
+    if normalized.strip():
+        first_line = normalized.split("\n", 1)[0].strip()
+        if first_line != "---":
+            errors.append("缺少 YAML Frontmatter 头部（文档首行须以 --- 开头并包含 title 字段）。")
+            body = normalized.strip()
+        else:
+            fm_match = _STRICT_FRONTMATTER_RE.match(normalized)
+            if fm_match is None:
+                errors.append("YAML Frontmatter 缺少结束分隔线 ---。")
+                body = ""
+            else:
+                raw_yaml = fm_match.group(1)
+                body = normalized[fm_match.end() :].strip()
+                parsed_yaml: object = None
+                yaml_ok = True
+                if _yaml is not None:
+                    try:
+                        parsed_yaml = _yaml.safe_load(raw_yaml)
+                    except _yaml.YAMLError as exc:
+                        yaml_ok = False
+                        mark = getattr(exc, "problem_mark", None)
+                        if mark is not None:
+                            errors.append(
+                                f"YAML Frontmatter 语法错误（第 {mark.line + 2} 行第 {mark.column + 1} 列）。"
+                            )
+                        else:
+                            errors.append("YAML Frontmatter 语法错误，请检查键值与缩进格式。")
+                else:
+                    parsed_yaml = _fallback_parse_yaml_mapping(raw_yaml)
+
+                if yaml_ok:
+                    if not isinstance(parsed_yaml, dict):
+                        errors.append("YAML Frontmatter 必须是键值对映射（key: value）。")
+                    else:
+                        meta = parsed_yaml
+                        title = _stringify_meta_scalar(meta.get("title"))
+                        if not title:
+                            errors.append("YAML Frontmatter 缺少非空的 title 字段。")
+                        raw_source = _stringify_meta_scalar(meta.get("source"))
+                        if raw_source:
+                            safe_src = _safe_http_url(raw_source)
+                            if not safe_src:
+                                errors.append("Frontmatter 中的 source 字段不是合法的 http/https 链接。")
+                            else:
+                                source = safe_src
+                        else:
+                            warnings.append("未配置 source 原文链接（如需在问答引用中附带原文链接建议补充）。")
+
+                        raw_aliases = meta.get("aliases")
+                        if raw_aliases is not None:
+                            if not isinstance(raw_aliases, list) or not all(
+                                isinstance(item, (str, int, float)) and str(item).strip()
+                                for item in raw_aliases
+                            ):
+                                errors.append("Frontmatter 中的 aliases 字段必须是非空字符串列表。")
+
+                        author = _stringify_meta_scalar(meta.get("author"))
+                        published = _stringify_meta_scalar(meta.get("published") or meta.get("created"))
+
+    if normalized.strip() and not body:
+        errors.append("Markdown 正文为空，请补充有效文本内容后再保存。")
+
+    if body:
+        open_fence_char = ""
+        open_fence_len = 0
+        open_fence_line = 0
+        heading_no_space_lines: list[int] = []
+        image_count = 0
+
+        for idx, line in enumerate(body.splitlines(), start=1):
+            fence_match = _FENCE_LINE_RE.match(line)
+            if fence_match is not None:
+                marker = fence_match.group(1)
+                rest = fence_match.group(2).strip()
+                if not open_fence_char:
+                    open_fence_char = marker[0]
+                    open_fence_len = len(marker)
+                    open_fence_line = idx
+                    continue
+                if marker[0] == open_fence_char and len(marker) >= open_fence_len and not rest:
+                    open_fence_char = ""
+                    open_fence_len = 0
+                    open_fence_line = 0
+                    continue
+            if open_fence_char:
+                continue
+
+            if _HEADING_NO_SPACE_RE.match(line):
+                heading_no_space_lines.append(idx)
+            image_count += len(_INLINE_MD_IMAGE_RE.findall(line))
+
+        if open_fence_char:
+            errors.append(
+                f"正文第 {open_fence_line} 行开始的代码块围栏（{open_fence_char * open_fence_len}）未闭合。"
+            )
+        if heading_no_space_lines:
+            shown = "、".join(str(n) for n in heading_no_space_lines[:3])
+            suffix = " 等" if len(heading_no_space_lines) > 3 else ""
+            warnings.append(
+                f"正文第 {shown}{suffix} 行标题符号“#”后缺少空格，可能无法识别为标准 Markdown 标题。"
+            )
+        if image_count > 0:
+            warnings.append(
+                f"正文包含 {image_count} 处 Markdown 图片语法，纯文本 RAG 检索不会读取图片内容。"
+            )
+        if len(body) > 300 and not re.search(r"^#{1,3}\s+\S", body, re.MULTILINE):
+            warnings.append("正文超过 300 字但未包含 Markdown 标题（如 ## 章节名），可能影响分块粒度。")
+
+    preview_chunks: tuple[RagChunkCard, ...] = ()
+    if body:
+        try:
+            preview_chunks = _preview_chunks_for_markdown(
+                body,
+                doc_title=title or Path(filename or "staged.md").stem,
+                file_name=filename or "staged.md",
+                source_url=source,
+            )
+        except Exception:
+            errors.append("RAG 模拟切块失败，请检查 Markdown 结构。")
+        else:
+            if not preview_chunks:
+                errors.append("未能生成有效的 RAG 模拟切块，请检查正文结构。")
+
+    final_markdown = normalized if normalized.endswith("\n") else (normalized + "\n")
+    return StagedMarkdownValidation(
+        ok=len(errors) == 0,
+        errors=tuple(errors),
+        warnings=tuple(warnings),
+        title=title,
+        source=source,
+        author=author,
+        published=published,
+        char_count=len(body),
+        byte_size=len(final_markdown.encode("utf-8")),
+        preview_chunks=preview_chunks,
+        normalized_markdown=final_markdown,
+    )
+
+
+def save_edited_staged_markdown_file(
+    staged_dir: Path,
+    filename: str,
+    raw_markdown: str,
+) -> tuple[bool, StagedMarkdownValidation | None]:
+    """Validate format strictly first, then atomically save an edited staged `.md` file."""
+    target = _resolve_staged_file(staged_dir, filename)
+    if target is None:
+        return False, None
+
+    validation = validate_staged_markdown(raw_markdown, filename=target.name)
+    if not validation.ok:
+        return False, validation
+
+    _atomic_write_staged(target, validation.normalized_markdown)
+
+    root = Path(staged_dir).resolve()
+    manifest_path = root / "manifest.json"
+    now_iso = datetime.now(UTC_PLUS_8).isoformat(timespec="seconds")
+    manifest_articles: dict[str, dict[str, Any]] = {}
+    if manifest_path.is_file():
+        try:
+            raw_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(raw_m, dict) and isinstance(raw_m.get("articles"), dict):
+                manifest_articles = {
+                    str(k): dict(v)
+                    for k, v in raw_m["articles"].items()
+                    if isinstance(k, str) and isinstance(v, dict)
+                }
+        except (OSError, ValueError):
+            manifest_articles = {}
+
+    matched_key: str | None = None
+    existing_meta: dict[str, Any] = {}
+    for key, val in manifest_articles.items():
+        if val.get("filename") == target.name:
+            matched_key = key
+            existing_meta = dict(val)
+            break
+
+    doc_key = matched_key or f"local_file:{target.name}"
+    origin_source = str(existing_meta.get("origin_source") or "local_file")
+    content_sha256 = hashlib.sha256(validation.normalized_markdown.encode("utf-8")).hexdigest()
+    manifest_articles[doc_key] = {
+        **existing_meta,
+        "doc_key": doc_key,
+        "title": validation.title,
+        "source": validation.source,
+        "author": validation.author,
+        "published": validation.published,
+        "origin_source": origin_source,
+        "content_sha256": content_sha256,
+        "empty_content": validation.char_count == 0,
+        "char_count": validation.char_count,
+        "filename": target.name,
+        "fetched_at": str(existing_meta.get("fetched_at") or now_iso),
+        "updated_at": now_iso,
+    }
+    manifest_payload = {
+        "schema_version": 1,
+        "updated_at": now_iso,
+        "count": len(manifest_articles),
+        "articles": manifest_articles,
+    }
+    _atomic_write_staged(
+        manifest_path,
+        json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+    )
+    return True, validation
+
+
 _LINK_ICON_SVG = (
     '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
     'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -1617,7 +2025,7 @@ def render_admin_rag_page(
                 + _render_exclusive_drawers(
                     (
                         ("chunks", f"查看分块卡片（{len(doc.chunks)} 张）", _render_chunk_cards(doc.chunks)),
-                        ("md", "查看原始 Markdown 文档", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),
+                        ("md", "查看原始 Markdown", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),
                     )
                 )
                 + "</article>"
@@ -1653,10 +2061,9 @@ def render_admin_rag_page(
                 "</div>"
                 f'<span class="rag-tab-count">{_esc(source_label)} · {len(card.aliases)} 个别名 · {card.char_count:,} 字</span>'
                 "</div>"
-                + (f'<p class="rag-applicability">适用条件：{_esc(card.applicability)}</p>' if card.applicability else "")
                 + (f'<div class="rag-alias-row" aria-label="触发别名">{alias_chips}</div>' if alias_chips else "")
                 + _render_exclusive_drawers(
-                    (("md", "查看直返正文与原始 Markdown", f'<pre class="rag-md-pre">{_esc(card.raw_markdown)}</pre>'),)
+                    (("md", "查看原始 Markdown", f'<pre class="rag-md-pre">{_esc(card.raw_markdown)}</pre>'),)
                 )
                 + "</article>"
             )
@@ -1706,7 +2113,7 @@ def render_admin_rag_page(
                 "</div>"
                 "</div>"
                 + _render_exclusive_drawers(
-                    (("md", "查看原始 Markdown 文档", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),)
+                    (("md", "查看原始 Markdown", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),)
                 )
                 + "</article>"
             )
@@ -1780,7 +2187,15 @@ def render_admin_rag_page(
                 + _render_exclusive_drawers(
                     (
                         ("chunks", f"查看模拟切块卡片（{len(doc.preview_chunks)} 张）", _render_chunk_cards(doc.preview_chunks)),
-                        ("md", "查看 Markdown 文档内容", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),
+                        (
+                            "md",
+                            "查看原始 Markdown",
+                            '<div class="rag-md-pane-bar">'
+                            f'<span class="rag-inline-meta">暂存文件 · {len(doc.raw_markdown.encode("utf-8")):,} 字节</span>'
+                            f'<a class="button button--xs" href="/dashboard/admin/rag/staged/edit?filename={quote(doc.file_name, safe="")}&tab={_esc(tab)}">进入编辑页面</a>'
+                            "</div>"
+                            f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>',
+                        ),
                     )
                 )
                 + "</article>"
@@ -1844,3 +2259,106 @@ def render_admin_rag_page(
         + toolbar
         + f'<div class="dashboard-grid">{"".join(sections)}</div>'
     )
+
+
+def render_staged_markdown_editor_page(
+    *,
+    filename: str,
+    markdown_content: str,
+    return_tab: str = "staged",
+    validation: StagedMarkdownValidation | None = None,
+    attempted_save: bool = False,
+) -> str:
+    """Render admin editor for a staged `.md` document with format validation before save."""
+    safe_tab = return_tab if return_tab in VALID_RAG_TABS else "staged"
+    back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
+
+    validation_html = ""
+    if validation is not None:
+        warnings_html = ""
+        if validation.warnings:
+            warn_items = "".join(f"<li>{_esc(w)}</li>" for w in validation.warnings)
+            warnings_html = (
+                '<div class="rag-val-warn-block">'
+                "<strong>格式建议（不阻塞保存）：</strong>"
+                f'<ul class="rag-val-list">{warn_items}</ul>'
+                "</div>"
+            )
+        if validation.ok:
+            meta_bits = [
+                f"标题：{validation.title}",
+                f"模拟切块：{len(validation.preview_chunks)} 块",
+                f"正文：{validation.char_count:,} 字",
+                f"大小：{validation.byte_size:,} 字节",
+            ]
+            if validation.published:
+                meta_bits.append(f"发布日期：{validation.published}")
+            if validation.source:
+                meta_bits.append("已配置原文链接")
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--ok" role="status">'
+                '<p class="rag-val-title">格式校验通过，确认无误后可点击“确认保存”</p>'
+                f'<p class="panel-note">{_esc(" · ".join(meta_bits))}</p>'
+                f"{warnings_html}"
+                "</div>"
+            )
+        else:
+            err_items = "".join(f"<li>{_esc(err)}</li>" for err in validation.errors)
+            heading = "格式校验未通过，未保存更改" if attempted_save else "格式校验未通过"
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--error" role="alert">'
+                f'<p class="rag-val-title">{_esc(heading)}</p>'
+                f'<ul class="rag-val-list">{err_items}</ul>'
+                f"{warnings_html}"
+                "</div>"
+            )
+
+    if validation is not None and validation.ok:
+        action_buttons = (
+            '<button class="button button--primary" type="submit" name="action" value="save">确认保存</button>'
+            '<button class="button button--secondary" type="submit" name="action" value="validate">重新校验格式</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+    else:
+        action_buttons = (
+            '<button class="button button--primary" type="submit" name="action" value="validate">校验格式</button>'
+            '<button class="button button--secondary" type="submit" name="action" value="save">校验并保存</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+
+    preview_section = ""
+    if validation is not None and validation.preview_chunks:
+        preview_section = (
+            '<section class="panel panel--span-12" aria-labelledby="rag-editor-preview-title">'
+            '<div class="panel-head">'
+            "<div>"
+            f'<h2 id="rag-editor-preview-title">模拟切块预览（{len(validation.preview_chunks)} 张）</h2>'
+            '<p class="panel-note">基于当前编辑器内容实时模拟切分，保存前可确认章节与分块效果。</p>'
+            "</div>"
+            "</div>"
+            f"{_render_chunk_cards(validation.preview_chunks)}"
+            "</section>"
+        )
+
+    editor_panel = (
+        '<section class="panel panel--span-12" aria-labelledby="rag-editor-title">'
+        '<div class="rag-editor-head">'
+        f'<a class="rag-editor-back" href="{back_href}">← 返回 RAG 文档库</a>'
+        f'<code class="rag-file-code" title="{_esc(filename)}">{_esc(filename)}</code>'
+        "</div>"
+        '<div class="panel-head">'
+        "<div>"
+        '<h2 id="rag-editor-title">编辑暂存 Markdown</h2>'
+        '<p class="panel-note">保存前强制校验：首行须为 YAML Frontmatter（<code>--- ... ---</code>）且含非空 <code>title</code>；<code>source</code> 若填写须为合法 http/https 链接；正文非空、代码块围栏闭合且总大小 ≤ 512 KiB。</p>'
+        "</div>"
+        "</div>"
+        f"{validation_html}"
+        '<form method="post" action="/dashboard/admin/rag/staged/edit">'
+        f'<input type="hidden" name="filename" value="{_esc(filename)}">'
+        f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<textarea id="rag-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="Markdown 正文内容">{_esc(markdown_content)}</textarea>'
+        f'<div class="rag-editor-actions">{action_buttons}</div>'
+        "</form>"
+        "</section>"
+    )
+    return f'<div class="dashboard-grid">{editor_panel}{preview_section}</div>'
