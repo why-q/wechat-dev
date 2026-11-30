@@ -186,10 +186,14 @@ def main() -> None:
         }
         for name, target in pages.items():
             html = client.get(target, admin)
-            # file:// snapshots cannot reach the server route; point fonts at the repo copy.
+            # file:// snapshots cannot reach server routes; point fonts & assets at repo copies.
             html = html.replace(
                 "/dashboard/static/fonts/",
                 (Path(__file__).resolve().parent / "fonts").as_uri() + "/",
+            )
+            html = html.replace(
+                "/dashboard/static/assets/",
+                (ROOT / "support_backend" / "assets").as_uri() + "/",
             )
             (out / f"{name}.html").write_text(html, encoding="utf-8")
             print(name, len(html))

@@ -284,7 +284,7 @@ RAG_DOCS_EXTRA_CSS: str = """
 
 .rag-tier-tag--preset {
   background: var(--teal-soft);
-  border-color: oklch(0.84 0.035 235);
+  border-color: var(--teal-border);
   color: var(--teal);
 }
 

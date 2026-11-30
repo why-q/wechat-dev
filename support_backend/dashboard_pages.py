@@ -89,6 +89,9 @@ def render_login_page(
     style_tag: str = "",
     favicon_uri: str = "",
     font_preload_tag: str = "",
+    theme: str = "system",
+    brand_logo_html: str = "",
+    theme_switcher_html: str = "",
 ) -> str:
     """Render a standalone, zero-JS responsive HTML login page for dashboard operators."""
     safe_next = str(next_path or "/dashboard/librarian")
@@ -101,14 +104,37 @@ def render_login_page(
     favicon_html = f'<link rel="icon" href="{_esc(favicon_uri)}">\n  ' if favicon_uri else ""
     style_html = f"{style_tag}\n" if style_tag else ""
     preload_html = f"  {font_preload_tag}\n" if font_preload_tag else ""
+    safe_theme = theme if theme in ("system", "light", "dark") else "system"
+    if safe_theme == "dark":
+        theme_meta = (
+            '  <meta name="color-scheme" content="dark">\n'
+            '  <meta name="theme-color" content="#1a1917">\n'
+        )
+    elif safe_theme == "light":
+        theme_meta = (
+            '  <meta name="color-scheme" content="light">\n'
+            '  <meta name="theme-color" content="#f1ede3">\n'
+        )
+    else:
+        theme_meta = (
+            '  <meta name="color-scheme" content="light dark">\n'
+            '  <meta name="theme-color" content="#f1ede3" media="(prefers-color-scheme: light)">\n'
+            '  <meta name="theme-color" content="#1a1917" media="(prefers-color-scheme: dark)">\n'
+        )
+    logo_block = brand_logo_html or (
+        '<span class="brand-mark" aria-hidden="true">'
+        '<img class="brand-logo brand-logo--light" src="/dashboard/static/assets/stu-logo-color.png" alt="" width="40" height="40">'
+        '<img class="brand-logo brand-logo--dark" src="/dashboard/static/assets/stu-logo-white.png" alt="" width="40" height="40">'
+        "</span>"
+    )
+    switcher_block = f'      <div class="login-theme-row">{theme_switcher_html}</div>\n' if theme_switcher_html else ""
     return (
         "<!doctype html>\n"
-        '<html lang="zh-CN">\n'
+        f'<html lang="zh-CN" data-theme="{safe_theme}">\n'
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        '  <meta name="color-scheme" content="light">\n'
-        '  <meta name="theme-color" content="#163024">\n'
+        f"{theme_meta}"
         '  <meta name="referrer" content="strict-origin">\n'
         f"{preload_html}"
         "  <title>图书馆智能客服 · 登录工作台</title>\n"
@@ -119,7 +145,7 @@ def render_login_page(
         '    <main class="login-card" aria-labelledby="login-title">\n'
         '      <div class="login-brand">\n'
         '        <span class="brand">\n'
-        '          <span class="brand-mark" aria-hidden="true">馆</span>\n'
+        f"          {logo_block}\n"
         '          <span class="brand-copy">\n'
         '            <span class="brand-name">图书馆智能客服</span>\n'
         '            <span class="brand-sub">汕头大学图书馆</span>\n'
@@ -138,6 +164,7 @@ def render_login_page(
         "</label>\n"
         '        <button class="button login-submit" type="submit">登录工作台</button>\n'
         "      </form>\n"
+        f"{switcher_block}"
         '      <p class="login-footer">使用馆员独立账号或管理员账号登录 · 会话仅限 HTTPS 传输</p>\n'
         "    </main>\n"
         "  </div>\n"
