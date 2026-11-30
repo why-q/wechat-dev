@@ -1,0 +1,800 @@
+"""Unit tests for built-in service health probing engine and background scheduler."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from support_backend.db import SupportStore
+from support_backend.decision_client import DecisionAnswer, DecisionClientError
+from support_backend.filters import classify_message
+from support_backend.monitor import (
+    AI_DEEP_SERVICE_KEYS,
+    BUILTIN_SERVICE_KEYS,
+    DEFAULT_DEEP_PROBE_TIMEOUT_SECONDS,
+    DEFAULT_MONITOR_INTERVAL_SECONDS,
+    DEFAULT_MONITOR_RETENTION_DAYS,
+    DEFAULT_PROBE_TIMEOUT_SECONDS,
+    HttpProbeResponse,
+    ServiceMonitor,
+    ServiceSpec,
+    sanitize_endpoint_url,
+)
+
+
+@dataclass
+class _FakePresetCatalog:
+    presets: list[str]
+
+
+class _FakeResponder:
+    def __init__(self, *, knowledge_responder: object | None, presets: list[str] | None = None) -> None:
+        self.knowledge_responder = knowledge_responder
+        self.preset_catalog = _FakePresetCatalog(presets=presets or [])
+
+
+class _FakeTask:
+    def __init__(self, *, done: bool) -> None:
+        self._done = done
+
+    def done(self) -> bool:
+        return self._done
+
+
+class _FakePipeline:
+    def __init__(self, *, running: bool = True, auto_reply_enabled: bool = True) -> None:
+        self._scheduler_task = _FakeTask(done=not running)
+        self.auto_reply_enabled = auto_reply_enabled
+
+
+def _write_sample_index(index_dir: Path, *, include_vector_store: bool = True) -> None:
+    index_dir.mkdir(parents=True, exist_ok=True)
+    docstore = {
+        "docstore/data": {
+            "n1": {
+                "__data__": {
+                    "id_": "n1",
+                    "text": "桑浦山校区图书馆开放时间 8:00-22:30",
+                    "metadata": {"file_name": "0.开馆时间.md", "doc_title": "开馆时间"},
+                }
+            },
+            "n2": {
+                "__data__": {
+                    "id_": "n2",
+                    "text": "东海岸校区图书馆开放时间 8:00-22:30",
+                    "metadata": {"file_name": "0.开馆时间.md", "doc_title": "开馆时间"},
+                }
+            },
+            "n3": {
+                "__data__": {
+                    "id_": "n3",
+                    "text": "借阅规则说明",
+                    "metadata": {"file_name": "0.借阅规则.md", "doc_title": "借阅规则"},
+                }
+            },
+        }
+    }
+    (index_dir / "docstore.json").write_text(json.dumps(docstore, ensure_ascii=False), encoding="utf-8")
+    if include_vector_store:
+        (index_dir / "default__vector_store.json").write_text("{}", encoding="utf-8")
+
+
+class SanitizeEndpointUrlTest(unittest.TestCase):
+    def test_strips_userinfo_query_and_fragment(self) -> None:
+        self.assertEqual(
+            sanitize_endpoint_url("https://user:pass@api.example.com:8443/v1/models?api_key=sk-123#frag"),
+            "https://api.example.com:8443/v1/models",
+        )
+        self.assertEqual(
+            sanitize_endpoint_url("HTTP://API.WEIXIN.QQ.COM/cgi-bin/token?secret=topsecret"),
+            "http://api.weixin.qq.com/cgi-bin/token",
+        )
+        self.assertEqual(sanitize_endpoint_url("not-a-url"), "")
+        self.assertEqual(sanitize_endpoint_url("ftp://example.com/file"), "")
+        self.assertEqual(sanitize_endpoint_url("https://bad host/v1"), "")
+
+    def test_constants_and_specs(self) -> None:
+        self.assertEqual(DEFAULT_MONITOR_INTERVAL_SECONDS, 300.0)
+        self.assertEqual(DEFAULT_MONITOR_RETENTION_DAYS, 14)
+        self.assertEqual(DEFAULT_PROBE_TIMEOUT_SECONDS, 6.0)
+        self.assertEqual(DEFAULT_DEEP_PROBE_TIMEOUT_SECONDS, 12.0)
+        self.assertEqual(len(BUILTIN_SERVICE_KEYS), 8)
+        self.assertEqual(AI_DEEP_SERVICE_KEYS, ("decision_api", "rag_llm_api", "rag_embedding_api"))
+        spec = ServiceSpec(key="x", name="X", group="external_api", description="desc", supports_deep=True)
+        self.assertTrue(spec.supports_deep)
+
+
+class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
+    async def test_wechat_api_probes_light_retry_40001_deep_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            try:
+                # 1. Unconfigured
+                monitor_unconf = ServiceMonitor(store, env={})
+                res = await monitor_unconf.probe_one("wechat_api")
+                self.assertEqual(res["status"], "unconfigured")
+                self.assertEqual(res["summary"], "未配置 WECHAT_APP_ID / WECHAT_APP_SECRET")
+
+                # 2. Light mode with 40001 retry via wechat_token_getter
+                token_calls: list[bool] = []
+
+                def fake_token_getter(force_refresh: bool = False) -> str:
+                    token_calls.append(force_refresh)
+                    return "fresh_tok_2" if force_refresh else "stale_tok_1"
+
+                http_calls: list[str] = []
+
+                def fake_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    http_calls.append(url)
+                    qs = parse_qs(urlsplit(url).query)
+                    tok = qs.get("access_token", [""])[0]
+                    if tok == "stale_tok_1":
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"errcode": 40001, "errmsg": "invalid credential"}).encode(),
+                            latency_ms=45,
+                        )
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"ip_list": ["101.226.103.0/25", "140.207.54.0/25"]}).encode(),
+                        latency_ms=60,
+                    )
+
+                monitor = ServiceMonitor(
+                    store,
+                    env={"WECHAT_APP_ID": "wx123456", "WECHAT_APP_SECRET": "wx_secret_abc"},
+                    wechat_token_getter=fake_token_getter,
+                    http_request_fn=fake_http,
+                )
+                light_res = await monitor.probe_one("wechat_api", mode="light")
+                self.assertEqual(light_res["status"], "ok")
+                self.assertEqual(light_res["probe_mode"], "light")
+                self.assertEqual(token_calls, [False, True])
+                self.assertTrue(light_res["detail"]["token_retried"])
+                self.assertEqual(light_res["detail"]["ip_count"], 2)
+
+                # 3. Deep mode forces token refresh immediately
+                token_calls.clear()
+                deep_res = await monitor.probe_one("wechat_api", mode="deep")
+                self.assertEqual(deep_res["status"], "ok")
+                self.assertEqual(deep_res["probe_mode"], "deep")
+                self.assertEqual(token_calls, [True])
+                self.assertTrue(deep_res["detail"]["token_refreshed"])
+
+                # 4. High latency (>3000ms) -> degraded
+                def slow_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"ip_list": ["1.2.3.4"]}).encode(),
+                        latency_ms=3500,
+                    )
+
+                monitor_slow = ServiceMonitor(
+                    store,
+                    env={"WECHAT_APP_ID": "wx123", "WECHAT_APP_SECRET": "sec_12345"},
+                    wechat_token_getter=lambda force_refresh=False: "ok_tok",
+                    http_request_fn=slow_http,
+                )
+                slow_res = await monitor_slow.probe_one("wechat_api")
+                self.assertEqual(slow_res["status"], "degraded")
+                self.assertEqual(slow_res["error_code"], "high_latency")
+
+                # 5. Built-in token fetch + errcode error + timeout + HTTP 502
+                def errcode_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    if "/cgi-bin/token" in url:
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"access_token": "tok_builtin_999", "expires_in": 7200}).encode(),
+                        )
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"errcode": 40164, "errmsg": "invalid ip"}).encode(),
+                    )
+
+                monitor_err = ServiceMonitor(
+                    store,
+                    env={"WECHAT_APP_ID": "wx123", "WECHAT_APP_SECRET": "sec_12345"},
+                    http_request_fn=errcode_http,
+                )
+                err_res = await monitor_err.probe_one("wechat_api")
+                self.assertEqual(err_res["status"], "down")
+                self.assertEqual(err_res["error_code"], "wechat_errcode_40164")
+
+                def timeout_http(*args, **kwargs):
+                    raise TimeoutError("timed out")
+
+                monitor_to = ServiceMonitor(
+                    store,
+                    env={"WECHAT_APP_ID": "wx123", "WECHAT_APP_SECRET": "sec_12345"},
+                    wechat_token_getter=lambda force_refresh=False: "tok_to",
+                    http_request_fn=timeout_http,
+                )
+                to_res = await monitor_to.probe_one("wechat_api")
+                self.assertEqual(to_res["status"], "down")
+                self.assertEqual(to_res["error_code"], "timeout")
+
+                def http_502(*args, **kwargs):
+                    return HttpProbeResponse(status_code=502, body=b"bad gateway", latency_ms=20)
+
+                monitor_502 = ServiceMonitor(
+                    store,
+                    env={"WECHAT_APP_ID": "wx123", "WECHAT_APP_SECRET": "sec_12345"},
+                    wechat_token_getter=lambda force_refresh=False: "tok_502",
+                    http_request_fn=http_502,
+                )
+                res_502 = await monitor_502.probe_one("wechat_api")
+                self.assertEqual(res_502["status"], "down")
+                self.assertEqual(res_502["http_status"], 502)
+                self.assertEqual(res_502["error_code"], "http_502")
+            finally:
+                store.close()
+
+    async def test_decision_api_light_and_deep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            try:
+                base_env = {
+                    "SUPPORT_DECISION_BASE_URL": "https://decision.example.com/v1",
+                    "SUPPORT_DECISION_API_KEY": "dec-key-secret-123",
+                    "SUPPORT_DECISION_MODEL": "decision-model-preview",
+                }
+
+                # 1. Light 200 with model listed
+                def http_models_ok(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    self.assertEqual(method, "GET")
+                    self.assertEqual(url, "https://decision.example.com/v1/models")
+                    self.assertEqual(headers["Authorization"], "Bearer dec-key-secret-123")
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"data": [{"id": "decision-model-preview"}]}).encode(),
+                        latency_ms=110,
+                    )
+
+                mon_ok = ServiceMonitor(store, env=base_env, http_request_fn=http_models_ok)
+                r1 = await mon_ok.probe_one("decision_api", mode="light")
+                self.assertEqual(r1["status"], "ok")
+                self.assertEqual(r1["http_status"], 200)
+                self.assertTrue(r1["detail"]["model_listed"])
+
+                # 2. Light 200 with model missing -> degraded
+                def http_models_missing(*args, **kwargs):
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"data": [{"id": "other-model"}]}).encode(),
+                        latency_ms=80,
+                    )
+
+                mon_missing = ServiceMonitor(store, env=base_env, http_request_fn=http_models_missing)
+                r2 = await mon_missing.probe_one("decision_api", mode="light")
+                self.assertEqual(r2["status"], "degraded")
+                self.assertEqual(r2["error_code"], "model_not_listed")
+
+                # 3. Light 404 -> degraded models_endpoint_unsupported
+                def http_404(*args, **kwargs):
+                    return HttpProbeResponse(status_code=404, body=b"not found", latency_ms=50)
+
+                mon_404 = ServiceMonitor(store, env=base_env, http_request_fn=http_404)
+                r3 = await mon_404.probe_one("decision_api", mode="light")
+                self.assertEqual(r3["status"], "degraded")
+                self.assertEqual(r3["http_status"], 404)
+                self.assertEqual(r3["error_code"], "models_endpoint_unsupported")
+                self.assertIn("深度验证", r3["summary"])
+
+                # 4. Light 401 -> down auth_failed
+                def http_401(*args, **kwargs):
+                    return HttpProbeResponse(status_code=401, body=b"unauthorized", latency_ms=40)
+
+                mon_401 = ServiceMonitor(store, env=base_env, http_request_fn=http_401)
+                r4 = await mon_401.probe_one("decision_api", mode="light")
+                self.assertEqual(r4["status"], "down")
+                self.assertEqual(r4["error_code"], "auth_failed")
+
+                # 5. Deep mode via decision_probe_fn
+                captured_args: dict[str, Any] = {}
+
+                def fake_decision_probe(**kwargs: Any):
+                    captured_args.update(kwargs)
+                    return {"route": DecisionAnswer(choice="ok", confidence=0.95)}, 210
+
+                mon_deep = ServiceMonitor(store, env=base_env, decision_probe_fn=fake_decision_probe)
+                r5 = await mon_deep.probe_one("decision_api", mode="deep")
+                self.assertEqual(r5["status"], "ok")
+                self.assertEqual(r5["probe_mode"], "deep")
+                self.assertEqual(r5["latency_ms"], 210)
+                self.assertEqual(r5["detail"]["choice"], "ok")
+                self.assertEqual(captured_args["state"], "开馆时间")
+                self.assertIn("route", captured_args["questions"])
+
+                # 6. Deep mode failure -> down
+                def fail_decision_probe(**kwargs: Any):
+                    raise DecisionClientError("http_503", status_code=503)
+
+                mon_deep_fail = ServiceMonitor(store, env=base_env, decision_probe_fn=fail_decision_probe)
+                r6 = await mon_deep_fail.probe_one("decision_api", mode="deep")
+                self.assertEqual(r6["status"], "down")
+                self.assertEqual(r6["http_status"], 503)
+                self.assertEqual(r6["error_code"], "http_503")
+
+                # 7. Invalid URL -> down invalid_url
+                mon_bad_url = ServiceMonitor(
+                    store,
+                    env={
+                        "SUPPORT_DECISION_BASE_URL": "ftp://bad.example.com",
+                        "SUPPORT_DECISION_API_KEY": "dec-key",
+                    },
+                )
+                r7 = await mon_bad_url.probe_one("decision_api", mode="light")
+                self.assertEqual(r7["status"], "down")
+                self.assertEqual(r7["error_code"], "invalid_url")
+            finally:
+                store.close()
+
+    async def test_rag_llm_and_embedding_light_and_deep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            try:
+                env = {
+                    "RAG_LLM_API_BASE": "https://llm.example.com/v1/",
+                    "RAG_LLM_API_KEY": "llm-secret-xyz",
+                    "RAG_LLM_MODEL": "qwen-plus",
+                    "RAG_EMBEDDING_API_BASE": "https://embed.example.com/v1",
+                    "RAG_EMBEDDING_API_KEY": "embed-secret-xyz",
+                    "RAG_EMBEDDING_MODEL": "text-embedding-v3",
+                }
+                seen_requests: list[tuple[str, str, Any]] = []
+
+                def fake_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    seen_requests.append((method, url, json_body))
+                    if url == "https://llm.example.com/v1/models":
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"data": [{"id": "qwen-plus"}]}).encode(),
+                            latency_ms=130,
+                        )
+                    if url == "https://llm.example.com/v1/chat/completions":
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"choices": [{"message": {"content": "pong"}}]}).encode(),
+                            latency_ms=420,
+                        )
+                    if url == "https://embed.example.com/v1/models":
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"data": [{"id": "text-embedding-v3"}]}).encode(),
+                            latency_ms=95,
+                        )
+                    if url == "https://embed.example.com/v1/embeddings":
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"data": [{"embedding": [0.1, 0.2, 0.3, 0.4]}]}).encode(),
+                            latency_ms=260,
+                        )
+                    raise AssertionError(f"Unexpected URL: {url}")
+
+                monitor = ServiceMonitor(store, env=env, http_request_fn=fake_http)
+                llm_light = await monitor.probe_one("rag_llm_api", mode="light")
+                self.assertEqual(llm_light["status"], "ok")
+                self.assertEqual(llm_light["latency_ms"], 130)
+
+                llm_deep = await monitor.probe_one("rag_llm_api", mode="deep")
+                self.assertEqual(llm_deep["status"], "ok")
+                self.assertEqual(llm_deep["probe_mode"], "deep")
+                self.assertEqual(llm_deep["detail"]["choice_count"], 1)
+
+                emb_light = await monitor.probe_one("rag_embedding_api", mode="light")
+                self.assertEqual(emb_light["status"], "ok")
+
+                emb_deep = await monitor.probe_one("rag_embedding_api", mode="deep")
+                self.assertEqual(emb_deep["status"], "ok")
+                self.assertEqual(emb_deep["probe_mode"], "deep")
+                self.assertEqual(emb_deep["detail"]["dimensions"], 4)
+
+                # Verify request payloads
+                chat_req = [b for m, u, b in seen_requests if u.endswith("/chat/completions")][0]
+                self.assertEqual(chat_req["max_tokens"], 4)
+                self.assertEqual(chat_req["temperature"], 0)
+                emb_req = [b for m, u, b in seen_requests if u.endswith("/embeddings")][0]
+                self.assertEqual(emb_req["input"], "健康检查")
+            finally:
+                store.close()
+
+    async def test_cloud_hosting_unconfigured_ok_and_503(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            try:
+                mon_unconf = ServiceMonitor(store, env={})
+                r_unconf = await mon_unconf.probe_one("cloud_hosting")
+                self.assertEqual(r_unconf["status"], "unconfigured")
+
+                captured_headers: dict[str, str] = {}
+
+                def http_ok(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    self.assertEqual(url, "https://cloud.example.com/healthz")
+                    captured_headers.update(headers or {})
+                    return HttpProbeResponse(status_code=200, body=b'{"ok":true}', latency_ms=88)
+
+                mon_ok = ServiceMonitor(
+                    store,
+                    env={"WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com/"},
+                    http_request_fn=http_ok,
+                )
+                r_ok = await mon_ok.probe_one("cloud_hosting", mode="deep")
+                # supports_deep=False normalizes to light
+                self.assertEqual(r_ok["probe_mode"], "light")
+                self.assertEqual(r_ok["status"], "ok")
+                self.assertEqual(r_ok["http_status"], 200)
+                self.assertEqual(captured_headers.get("User-Agent"), "WeChatSupportMonitor/1.0")
+
+                def http_503(*args, **kwargs):
+                    return HttpProbeResponse(status_code=503, body=b"unavailable", latency_ms=120)
+
+                mon_503 = ServiceMonitor(
+                    store,
+                    env={"WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com"},
+                    http_request_fn=http_503,
+                )
+                r_503 = await mon_503.probe_one("cloud_hosting")
+                self.assertEqual(r_503["status"], "down")
+                self.assertEqual(r_503["http_status"], 503)
+                self.assertEqual(r_503["error_code"], "http_503")
+            finally:
+                store.close()
+
+    async def test_local_runtime_probes_sqlite_rag_index_and_relay_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            store = SupportStore(tmp_path / "support.db", merge_enabled=True)
+            try:
+                index_dir = tmp_path / "index_v2"
+                _write_sample_index(index_dir, include_vector_store=True)
+                relay_log = tmp_path / "relay_events.jsonl"
+                relay_log.write_text("", encoding="utf-8")
+
+                responder_ready = _FakeResponder(knowledge_responder=object(), presets=["p1", "p2", "p3"])
+                pipeline_running = _FakePipeline(running=True, auto_reply_enabled=True)
+
+                monitor = ServiceMonitor(
+                    store,
+                    env={},
+                    pipeline=pipeline_running,
+                    responder=responder_ready,
+                    index_dir=index_dir,
+                    relay_log_path=relay_log,
+                )
+
+                # sqlite_store light & deep
+                sql_light = await monitor.probe_one("sqlite_store", mode="light")
+                self.assertEqual(sql_light["status"], "ok")
+                self.assertEqual(sql_light["detail"]["journal_mode"].lower(), "wal")
+                self.assertEqual(sql_light["detail"]["integrity"], "skipped")
+                self.assertGreater(sql_light["detail"]["db_size_bytes"], 0)
+
+                sql_deep = await monitor.probe_one("sqlite_store", mode="deep")
+                self.assertEqual(sql_deep["status"], "ok")
+                self.assertEqual(sql_deep["probe_mode"], "deep")
+                self.assertEqual(sql_deep["detail"]["integrity"].lower(), "ok")
+
+                # rag_index ok
+                idx_ok = await monitor.probe_one("rag_index")
+                self.assertEqual(idx_ok["status"], "ok")
+                self.assertEqual(idx_ok["detail"]["doc_count"], 2)
+                self.assertEqual(idx_ok["detail"]["chunk_count"], 3)
+                self.assertEqual(idx_ok["detail"]["preset_count"], 3)
+                self.assertTrue(idx_ok["detail"]["tier2_ready"])
+
+                # rag_index degraded when tier2_ready=False
+                monitor_degraded = ServiceMonitor(
+                    store,
+                    env={},
+                    responder=_FakeResponder(knowledge_responder=None, presets=["p1"]),
+                    index_dir=index_dir,
+                )
+                idx_deg = await monitor_degraded.probe_one("rag_index")
+                self.assertEqual(idx_deg["status"], "degraded")
+                self.assertEqual(idx_deg["error_code"], "tier2_not_loaded")
+
+                # rag_index down when corrupt
+                bad_dir = tmp_path / "bad_index"
+                bad_dir.mkdir()
+                (bad_dir / "docstore.json").write_text("{corrupt json", encoding="utf-8")
+                monitor_bad = ServiceMonitor(store, env={}, index_dir=bad_dir)
+                idx_bad = await monitor_bad.probe_one("rag_index")
+                self.assertEqual(idx_bad["status"], "down")
+                self.assertEqual(idx_bad["error_code"], "docstore_corrupt")
+
+                # relay_pipeline ok
+                pipe_ok = await monitor.probe_one("relay_pipeline")
+                self.assertEqual(pipe_ok["status"], "ok")
+                self.assertTrue(pipe_ok["detail"]["scheduler_running"])
+                self.assertTrue(pipe_ok["detail"]["auto_reply_enabled"])
+                self.assertTrue(pipe_ok["detail"]["relay_log_accessible"])
+
+                # relay_pipeline down when scheduler stopped
+                monitor_stopped = ServiceMonitor(
+                    store,
+                    env={},
+                    pipeline=_FakePipeline(running=False, auto_reply_enabled=False),
+                )
+                pipe_down = await monitor_stopped.probe_one("relay_pipeline")
+                self.assertEqual(pipe_down["status"], "down")
+                self.assertEqual(pipe_down["error_code"], "scheduler_stopped")
+
+                # relay_pipeline degraded when backlog > 20
+                for idx in range(21):
+                    payload = {
+                        "transport": "direct",
+                        "to_user": "gh_test",
+                        "from_user": f"reader_{idx}",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": f"msg_{idx}",
+                        "create_time": "1700000000",
+                        "content": "请问怎么借书",
+                        "wx_headers": {},
+                        "raw_body": "",
+                    }
+                    decision = classify_message("text", "请问怎么借书", "")
+                    store.ingest_event(payload, decision, client_ip="127.0.0.1")
+                pipe_backlog = await monitor.probe_one("relay_pipeline")
+                self.assertEqual(pipe_backlog["status"], "degraded")
+                self.assertEqual(pipe_backlog["error_code"], "batch_backlog_high")
+                self.assertGreater(pipe_backlog["detail"]["backlog_batches"], 20)
+            finally:
+                store.close()
+
+    async def test_secret_redaction_across_results_and_dashboard_payload(self) -> None:
+        secrets = {
+            "WECHAT_APP_ID": "wx_public_id",
+            "WECHAT_APP_SECRET": "TOP_SECRET_WX_APPSECRET_999",
+            "SUPPORT_DECISION_BASE_URL": "https://user:PASS_DEC@decision.example.com/v1?api_key=QUERY_SECRET_111",
+            "SUPPORT_DECISION_API_KEY": "TOP_SECRET_DECISION_KEY_888",
+            "RAG_LLM_API_BASE": "https://llm.example.com/v1",
+            "RAG_LLM_API_KEY": "TOP_SECRET_LLM_KEY_777",
+            "RAG_LLM_MODEL": "qwen-max",
+            "RAG_EMBEDDING_API_BASE": "https://embed.example.com/v1",
+            "RAG_EMBEDDING_API_KEY": "TOP_SECRET_EMBED_KEY_666",
+            "RAG_EMBEDDING_MODEL": "bge-m3",
+            "WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com/healthz?token=CLOUD_QUERY_SECRET_444",
+        }
+        token_secret = "TOP_SECRET_ACCESS_TOKEN_555"
+
+        def leaky_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+            if "api.weixin.qq.com" in url:
+                return HttpProbeResponse(
+                    status_code=200,
+                    body=json.dumps(
+                        {
+                            "errcode": 40013,
+                            "errmsg": f"bad secret TOP_SECRET_WX_APPSECRET_999 token {token_secret}",
+                        }
+                    ).encode(),
+                    latency_ms=30,
+                )
+            return HttpProbeResponse(
+                status_code=401,
+                body=f"invalid Authorization: Bearer {secrets['RAG_LLM_API_KEY']}".encode(),
+                latency_ms=25,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            store = SupportStore(tmp_path / "support.db", merge_enabled=True)
+            try:
+                index_dir = tmp_path / "index_v2"
+                _write_sample_index(index_dir)
+                monitor = ServiceMonitor(
+                    store,
+                    env=secrets,
+                    wechat_token_getter=lambda force_refresh=False: token_secret,
+                    http_request_fn=leaky_http,
+                    index_dir=index_dir,
+                    pipeline=_FakePipeline(running=True),
+                    responder=_FakeResponder(knowledge_responder=object(), presets=["p1"]),
+                )
+                results = await monitor.probe_all(mode="light")
+                payload = monitor.get_dashboard_payload()
+                serialized = json.dumps({"results": results, "payload": payload}, ensure_ascii=False)
+
+                forbidden_substrings = [
+                    "TOP_SECRET_WX_APPSECRET_999",
+                    "TOP_SECRET_DECISION_KEY_888",
+                    "TOP_SECRET_LLM_KEY_777",
+                    "TOP_SECRET_EMBED_KEY_666",
+                    token_secret,
+                    "PASS_DEC",
+                    "QUERY_SECRET_111",
+                    "CLOUD_QUERY_SECRET_444",
+                    "access_token=",
+                ]
+                for secret in forbidden_substrings:
+                    self.assertNotIn(secret, serialized)
+            finally:
+                store.close()
+
+    async def test_probe_all_dashboard_payload_and_background_scheduler(self) -> None:
+        now = 1_764_600_000.0
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            store = SupportStore(tmp_path / "support.db", clock=lambda: now)
+            try:
+                # Insert an expired record (>14 days old) to verify full-cycle pruning
+                store.record_service_health_check(
+                    service_key="wechat_api",
+                    status="ok",
+                    latency_ms=100,
+                    checked_at_epoch=now - 16 * 86400,
+                )
+
+                index_dir = tmp_path / "index_v2"
+                _write_sample_index(index_dir)
+
+                env = {
+                    "WECHAT_APP_ID": "wx_app",
+                    "WECHAT_APP_SECRET": "wx_sec",
+                    "SUPPORT_DECISION_BASE_URL": "https://decision.example.com",
+                    "SUPPORT_DECISION_API_KEY": "dec_key",
+                    "RAG_LLM_API_BASE": "https://llm.example.com/v1",
+                    "RAG_LLM_API_KEY": "llm_key",
+                    "RAG_LLM_MODEL": "qwen-plus",
+                    "RAG_EMBEDDING_API_BASE": "https://embed.example.com/v1",
+                    "RAG_EMBEDDING_API_KEY": "embed_key",
+                    "RAG_EMBEDDING_MODEL": "bge-m3",
+                    # cloud_hosting intentionally left unconfigured
+                }
+
+                def ok_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    if "get_api_domain_ip" in url:
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"ip_list": ["10.0.0.1"]}).encode(),
+                            latency_ms=100,
+                        )
+                    if "decision.example.com" in url:
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"data": [{"id": "decision-model-preview"}]}).encode(),
+                            latency_ms=200,
+                        )
+                    if "llm.example.com" in url:
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"data": [{"id": "qwen-plus"}]}).encode(),
+                            latency_ms=300,
+                        )
+                    if "embed.example.com" in url:
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"data": [{"id": "bge-m3"}]}).encode(),
+                            latency_ms=400,
+                        )
+                    raise AssertionError(f"Unexpected URL: {url}")
+
+                monitor = ServiceMonitor(
+                    store,
+                    env=env,
+                    pipeline=_FakePipeline(running=True),
+                    responder=_FakeResponder(knowledge_responder=object(), presets=["p1", "p2"]),
+                    index_dir=index_dir,
+                    wechat_token_getter=lambda force_refresh=False: "tok_ok",
+                    interval_seconds=0.05,
+                    initial_delay_seconds=0.01,
+                    http_request_fn=ok_http,
+                )
+
+                # Before any cycle
+                initial_payload = monitor.get_dashboard_payload()
+                self.assertIsNone(initial_payload["last_cycle_at_utc"])
+                self.assertFalse(initial_payload["scheduler_running"])
+                self.assertEqual(initial_payload["summary_counts"]["total"], 8)
+                self.assertEqual(initial_payload["summary_counts"]["configured"], 7)
+                self.assertEqual(initial_payload["summary_counts"]["unconfigured"], 1)
+
+                # Run full probe_all
+                all_results = await monitor.probe_all(mode="light")
+                self.assertEqual(len(all_results), 8)
+                self.assertEqual([r["service_key"] for r in all_results], list(BUILTIN_SERVICE_KEYS))
+                self.assertFalse(monitor.probe_in_progress)
+
+                payload = monitor.get_dashboard_payload()
+                self.assertIsNotNone(payload["last_cycle_at_utc"])
+                self.assertEqual(payload["overall_status"], "ok")
+                self.assertEqual(payload["summary_counts"]["ok"], 7)
+                self.assertEqual(payload["summary_counts"]["unconfigured"], 1)
+                self.assertEqual(payload["summary_counts"]["down"], 0)
+                self.assertEqual(payload["summary_counts"]["degraded"], 0)
+                self.assertAlmostEqual(payload["overall_uptime_24h_pct"], 100.0, places=2)
+                # External configured APIs latencies: 100, 200, 300, 400 -> avg 250
+                self.assertEqual(payload["external_avg_latency_ms"], 250)
+                self.assertEqual([s["key"] for s in payload["services"]], list(BUILTIN_SERVICE_KEYS))
+                self.assertIn("runtime_errors_24h", payload)
+
+                # Expired 16-day-old check was pruned during full cycle
+                wx_service = next(s for s in payload["services"] if s["key"] == "wechat_api")
+                self.assertEqual(len(wx_service["history"]), 1)
+
+                # Test validation of unknown service key
+                with self.assertRaises(ValueError):
+                    await monitor.probe_one("nonexistent_service")
+
+                # Test background start() / stop() lifecycle
+                await monitor.start()
+                self.assertTrue(monitor.scheduler_running)
+                await asyncio.sleep(0.08)
+                await monitor.stop()
+                self.assertFalse(monitor.scheduler_running)
+
+                after_bg = monitor.get_dashboard_payload()
+                wx_after = next(s for s in after_bg["services"] if s["key"] == "wechat_api")
+                self.assertGreaterEqual(len(wx_after["history"]), 2)
+            finally:
+                store.close()
+
+    async def test_overall_status_degraded_down_and_ai_subset_deep_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            store = SupportStore(tmp_path / "support.db")
+            try:
+                env = {
+                    "SUPPORT_DECISION_BASE_URL": "https://decision.example.com",
+                    "SUPPORT_DECISION_API_KEY": "dec_key",
+                    "RAG_LLM_API_BASE": "https://llm.example.com/v1",
+                    "RAG_LLM_API_KEY": "llm_key",
+                    "RAG_LLM_MODEL": "qwen-plus",
+                    "RAG_EMBEDDING_API_BASE": "https://embed.example.com/v1",
+                    "RAG_EMBEDDING_API_KEY": "embed_key",
+                    "RAG_EMBEDDING_MODEL": "bge-m3",
+                }
+                index_dir = tmp_path / "index_v2"
+                _write_sample_index(index_dir)
+
+                def http_degraded(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    if url.endswith("/chat/completions"):
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode(),
+                            latency_ms=6500,
+                        )
+                    if url.endswith("/embeddings"):
+                        return HttpProbeResponse(
+                            status_code=200,
+                            body=json.dumps({"data": [{"embedding": [0.5, 0.5]}]}).encode(),
+                            latency_ms=100,
+                        )
+                    return HttpProbeResponse(status_code=404, body=b"not found", latency_ms=20)
+
+                monitor = ServiceMonitor(
+                    store,
+                    env=env,
+                    index_dir=index_dir,
+                    pipeline=_FakePipeline(running=True),
+                    responder=_FakeResponder(knowledge_responder=object()),
+                    http_request_fn=http_degraded,
+                    decision_probe_fn=lambda **kw: ({"route": DecisionAnswer(choice="ok")}, 150),
+                )
+                ai_results = await monitor.probe_all(mode="deep", service_keys=AI_DEEP_SERVICE_KEYS)
+                self.assertEqual([r["service_key"] for r in ai_results], list(AI_DEEP_SERVICE_KEYS))
+                self.assertEqual(ai_results[0]["status"], "ok")
+                self.assertEqual(ai_results[1]["status"], "degraded")  # >6000ms
+                self.assertEqual(ai_results[2]["status"], "ok")
+
+                payload_deg = monitor.get_dashboard_payload()
+                self.assertEqual(payload_deg["overall_status"], "degraded")
+                self.assertEqual(payload_deg["summary_counts"]["degraded"], 1)
+
+                # Now record a down check -> overall_status becomes down
+                store.record_service_health_check(service_key="rag_llm_api", status="down", error_code="timeout")
+                payload_down = monitor.get_dashboard_payload()
+                self.assertEqual(payload_down["overall_status"], "down")
+                self.assertEqual(payload_down["summary_counts"]["down"], 1)
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
