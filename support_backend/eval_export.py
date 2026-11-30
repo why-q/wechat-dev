@@ -1,0 +1,525 @@
+"""Step 6 M3: Read-only SQLite evaluator candidate exporter with deterministic PII redaction."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+import csv
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+from typing import Any
+
+from .eval_schema import normalize_match_text
+
+_UTC8 = timezone(timedelta(hours=8))
+
+CANDIDATE_STAGE_PATHS: tuple[str, ...] = (
+    "tier2_fallback",
+    "clarify_limit_fallback",
+    "tier2_error_fallback",
+    "decision_clarify",
+    "tier2_clarify",
+    "reopened_closed_case_followup",
+)
+_CANDIDATE_STAGE_PATH_SET = frozenset(CANDIDATE_STAGE_PATHS)
+
+_CLARIFY_STAGE_PATHS = frozenset({"decision_clarify", "tier2_clarify"})
+_STAFF_STAGE_PATHS = frozenset(
+    {
+        "clarify_limit_fallback",
+        "reopened_closed_case_followup",
+        "decision_staff",
+        "tier2_staff",
+        "tier2_error_fallback",
+        "tier2_unavailable_fallback",
+        "staff_case_appended",
+    }
+)
+_ANSWER_STAGE_PATHS = frozenset(
+    {"exact_alias", "decision_preset", "tier2_short", "tier2_long"}
+)
+_ABSTAIN_STAGE_PATHS = frozenset({"tier2_fallback", "decision_unknown_fallback"})
+
+# Preserve legitimate STU library phone numbers (0754-8650xxxx / 8650xxxx).
+_LIB_PHONE_RE = re.compile(r"(?<!\d)(?:0754[-—―\s]*)?8650[-—―\s]?\d{4}(?!\d)")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_OPENID_RE = re.compile(r"(?<![A-Za-z0-9_-])o[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
+_MOBILE_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_LONG_ID_RE = re.compile(r"(?<!\d)(?:\d{17}[Xx](?![A-Za-z0-9])|\d{8,18})(?!\d)")
+
+CSV_FIELDNAMES: tuple[str, ...] = (
+    "candidate_id",
+    "question",
+    "date_bucket",
+    "suggested_action",
+    "review_status",
+    "sources",
+    "candidate_reasons",
+    "stage_paths",
+    "min_confidence",
+    "redaction_tags",
+    "occurrence_count",
+)
+
+
+def redact_eval_text(text: str) -> tuple[str, tuple[str, ...]]:
+    """Deterministically scrub PII while preserving STU library phone numbers.
+
+    Returns ``(redacted_text, sorted_unique_tags)``.
+    """
+    working = text or ""
+    if not working:
+        return "", ()
+
+    # Stash STU library phone numbers with a collision-free sentinel before scrubbing.
+    sentinel_base = "\x1fLIBPHONE_"
+    while sentinel_base in working:
+        sentinel_base += "X"
+
+    stashed: dict[str, str] = {}
+
+    def _stash_lib_phone(match: re.Match[str]) -> str:
+        token = f"{sentinel_base}{len(stashed)}\x1f"
+        stashed[token] = match.group(0)
+        return token
+
+    working = _LIB_PHONE_RE.sub(_stash_lib_phone, working)
+
+    tags: set[str] = set()
+
+    def _apply(pattern: re.Pattern[str], replacement: str, tag: str) -> None:
+        nonlocal working
+        updated, count = pattern.subn(replacement, working)
+        if count > 0:
+            working = updated
+            tags.add(tag)
+
+    # Order matters: emails first (may contain digits/openid-like local parts),
+    # then OpenIDs (may contain digits), then 11-digit mobiles before 8-18 digit IDs.
+    _apply(_EMAIL_RE, "[REDACTED_EMAIL]", "email")
+    _apply(_OPENID_RE, "[REDACTED_OPENID]", "openid")
+    _apply(_MOBILE_PHONE_RE, "[REDACTED_PHONE]", "mobile_phone")
+    _apply(_LONG_ID_RE, "[REDACTED_ID]", "long_id")
+
+    for token, original in stashed.items():
+        working = working.replace(token, original)
+
+    return working, tuple(sorted(tags))
+
+
+def _epoch_to_utc8_date_bucket(epoch_seconds: float) -> str:
+    return datetime.fromtimestamp(float(epoch_seconds), tz=_UTC8).strftime("%Y-%m-%d")
+
+
+def _suggest_action(*, sources: set[str], stage_paths: set[str]) -> str:
+    if "preset_drafts" in sources:
+        return "answer"
+    if stage_paths & _ABSTAIN_STAGE_PATHS:
+        return "abstain"
+    if stage_paths & _CLARIFY_STAGE_PATHS:
+        return "clarify"
+    if (stage_paths & _STAFF_STAGE_PATHS) or ("staff_cases" in sources):
+        return "staff"
+    if stage_paths & _ANSWER_STAGE_PATHS:
+        return "answer"
+    return "staff"
+
+
+@dataclass
+class _CandidateAccumulator:
+    candidate_id: str
+    question: str
+    latest_epoch: float
+    date_bucket: str
+    sources: set[str] = field(default_factory=set)
+    candidate_reasons: set[str] = field(default_factory=set)
+    stage_paths: set[str] = field(default_factory=set)
+    redaction_tags: set[str] = field(default_factory=set)
+    min_confidence: float | None = None
+    occurrence_count: int = 0
+
+    def observe(
+        self,
+        *,
+        epoch_ts: float,
+        source: str,
+        reasons: list[str],
+        stage_path: str = "",
+        confidence: float | None = None,
+        tags: tuple[str, ...] = (),
+    ) -> None:
+        self.occurrence_count += 1
+        self.sources.add(source)
+        self.candidate_reasons.update(r for r in reasons if r)
+        if stage_path:
+            self.stage_paths.add(stage_path)
+        if tags:
+            self.redaction_tags.update(tags)
+        if epoch_ts >= self.latest_epoch:
+            self.latest_epoch = epoch_ts
+            self.date_bucket = _epoch_to_utc8_date_bucket(epoch_ts)
+        if confidence is not None:
+            conf_val = round(float(confidence), 4)
+            if self.min_confidence is None or conf_val < self.min_confidence:
+                self.min_confidence = conf_val
+
+    def to_record(self) -> dict[str, Any]:
+        return {
+            "candidate_id": self.candidate_id,
+            "question": self.question,
+            "date_bucket": self.date_bucket,
+            "suggested_action": _suggest_action(
+                sources=self.sources, stage_paths=self.stage_paths
+            ),
+            "review_status": "draft",
+            "sources": sorted(self.sources),
+            "candidate_reasons": sorted(self.candidate_reasons),
+            "stage_paths": sorted(self.stage_paths),
+            "min_confidence": self.min_confidence,
+            "redaction_tags": sorted(self.redaction_tags),
+            "occurrence_count": self.occurrence_count,
+        }
+
+
+def _atomic_write_text(path: Path, content: str, *, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".eval-export-", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    fd_owned_by_file = False
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            fd_owned_by_file = True
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+        os.chmod(path, mode)
+    except Exception:
+        if not fd_owned_by_file:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _format_records_jsonl(records: list[dict[str, Any]]) -> str:
+    if not records:
+        return ""
+    return "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records)
+
+
+def _format_records_csv(records: list[dict[str, Any]]) -> str:
+    buf = io.StringIO()
+    writer = csv.DictWriter(
+        buf, fieldnames=list(CSV_FIELDNAMES), lineterminator="\n"
+    )
+    writer.writeheader()
+    for rec in records:
+        writer.writerow(
+            {
+                "candidate_id": rec["candidate_id"],
+                "question": rec["question"],
+                "date_bucket": rec["date_bucket"],
+                "suggested_action": rec["suggested_action"],
+                "review_status": rec["review_status"],
+                "sources": ";".join(rec["sources"]),
+                "candidate_reasons": ";".join(rec["candidate_reasons"]),
+                "stage_paths": ";".join(rec["stage_paths"]),
+                "min_confidence": (
+                    ""
+                    if rec["min_confidence"] is None
+                    else f"{rec['min_confidence']:.4f}"
+                ),
+                "redaction_tags": ";".join(rec["redaction_tags"]),
+                "occurrence_count": rec["occurrence_count"],
+            }
+        )
+    return buf.getvalue()
+
+
+def _existing_tables(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+    ).fetchall()
+    return {str(row["name"]) for row in rows}
+
+
+def export_eval_candidates(
+    *,
+    db_path: Path,
+    out_path: Path,
+    days: int = 7,
+    limit: int = 100,
+    min_confidence_threshold: float = 0.75,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Read-only export of redacted, deduplicated evaluation candidates from SQLite."""
+    if days <= 0:
+        raise ValueError("days must be positive")
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+
+    db_file = Path(db_path)
+    out_file = Path(out_path)
+    if not db_file.is_file():
+        raise FileNotFoundError(f"SQLite database not found: {db_file}")
+
+    now_val = float(time.time() if now_epoch is None else now_epoch)
+    cutoff_epoch = now_val - float(days) * 86400.0
+    conf_threshold = float(min_confidence_threshold)
+
+    uri = f"file:{db_file.resolve()}?mode=ro"
+    accumulators: dict[str, _CandidateAccumulator] = {}
+    deduped_skipped = 0
+
+    def _record_observation(
+        *,
+        raw_text: str,
+        epoch_ts: float,
+        source: str,
+        reasons: list[str],
+        stage_path: str = "",
+        confidence: float | None = None,
+    ) -> None:
+        nonlocal deduped_skipped
+        cleaned = (raw_text or "").strip()
+        if not cleaned:
+            return
+        scrubbed, tags = redact_eval_text(cleaned)
+        scrubbed = scrubbed.strip()
+        norm_key = normalize_match_text(scrubbed)
+        if not norm_key:
+            return
+
+        acc = accumulators.get(norm_key)
+        if acc is None:
+            cand_id = f"cand_{hashlib.sha256(norm_key.encode('utf-8')).hexdigest()[:12]}"
+            acc = _CandidateAccumulator(
+                candidate_id=cand_id,
+                question=scrubbed,
+                latest_epoch=float(epoch_ts),
+                date_bucket=_epoch_to_utc8_date_bucket(epoch_ts),
+            )
+            accumulators[norm_key] = acc
+        else:
+            deduped_skipped += 1
+
+        acc.observe(
+            epoch_ts=float(epoch_ts),
+            source=source,
+            reasons=reasons,
+            stage_path=stage_path,
+            confidence=confidence,
+            tags=tags,
+        )
+
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON;")
+        tables = _existing_tables(conn)
+
+        if "triage_runs" in tables and "merge_batches" in tables:
+            placeholders = ", ".join("?" for _ in CANDIDATE_STAGE_PATHS)
+            rows = conn.execute(
+                f"""
+                SELECT
+                    tr.stage_path,
+                    tr.decision_confidence,
+                    tr.created_at_epoch,
+                    mb.merged_text
+                FROM triage_runs AS tr
+                LEFT JOIN merge_batches AS mb ON tr.batch_id = mb.batch_id
+                WHERE tr.created_at_epoch >= ?
+                  AND (
+                      tr.stage_path IN ({placeholders})
+                      OR (tr.decision_confidence IS NOT NULL AND tr.decision_confidence < ?)
+                  )
+                ORDER BY tr.created_at_epoch DESC, tr.run_id DESC
+                """,
+                (cutoff_epoch, *CANDIDATE_STAGE_PATHS, conf_threshold),
+            ).fetchall()
+            for row in rows:
+                merged_text = row["merged_text"]
+                if not isinstance(merged_text, str) or not merged_text.strip():
+                    continue
+                stage_path = str(row["stage_path"] or "").strip()
+                conf_raw = row["decision_confidence"]
+                conf_val = float(conf_raw) if conf_raw is not None else None
+                reasons: list[str] = []
+                if stage_path in _CANDIDATE_STAGE_PATH_SET:
+                    reasons.append(stage_path)
+                if conf_val is not None and conf_val < conf_threshold:
+                    reasons.append("low_confidence")
+                _record_observation(
+                    raw_text=merged_text,
+                    epoch_ts=float(row["created_at_epoch"]),
+                    source="triage_runs",
+                    reasons=reasons,
+                    stage_path=stage_path,
+                    confidence=conf_val,
+                )
+
+        if "staff_cases" in tables:
+            rows = conn.execute(
+                """
+                SELECT
+                    case_kind,
+                    summary,
+                    latest_message,
+                    created_at_epoch,
+                    updated_at_epoch
+                FROM staff_cases
+                WHERE created_at_epoch >= ? OR updated_at_epoch >= ?
+                ORDER BY COALESCE(updated_at_epoch, created_at_epoch) DESC, case_id DESC
+                """,
+                (cutoff_epoch, cutoff_epoch),
+            ).fetchall()
+            for row in rows:
+                latest_msg = str(row["latest_message"] or "").strip()
+                summary_txt = str(row["summary"] or "").strip()
+                question_text = latest_msg or summary_txt
+                if not question_text:
+                    continue
+                case_kind = str(row["case_kind"] or "staff_todo").strip()
+                ts = (
+                    float(row["updated_at_epoch"])
+                    if row["updated_at_epoch"] is not None
+                    else float(row["created_at_epoch"])
+                )
+                _record_observation(
+                    raw_text=question_text,
+                    epoch_ts=ts,
+                    source="staff_cases",
+                    reasons=[f"staff_case:{case_kind}"],
+                )
+
+        if "preset_drafts" in tables:
+            rows = conn.execute(
+                """
+                SELECT
+                    source_question,
+                    created_at_epoch,
+                    updated_at_epoch
+                FROM preset_drafts
+                WHERE created_at_epoch >= ? OR updated_at_epoch >= ?
+                ORDER BY COALESCE(updated_at_epoch, created_at_epoch) DESC, draft_id DESC
+                """,
+                (cutoff_epoch, cutoff_epoch),
+            ).fetchall()
+            for row in rows:
+                src_q = str(row["source_question"] or "").strip()
+                if not src_q:
+                    continue
+                ts = (
+                    float(row["updated_at_epoch"])
+                    if row["updated_at_epoch"] is not None
+                    else float(row["created_at_epoch"])
+                )
+                _record_observation(
+                    raw_text=src_q,
+                    epoch_ts=ts,
+                    source="preset_drafts",
+                    reasons=["preset_draft"],
+                )
+
+    ordered = sorted(
+        accumulators.values(),
+        key=lambda acc: (-acc.latest_epoch, -acc.occurrence_count, acc.candidate_id),
+    )
+    selected_records = [acc.to_record() for acc in ordered[: int(limit)]]
+
+    fmt = "csv" if out_file.suffix.lower() == ".csv" else "jsonl"
+    serialized = (
+        _format_records_csv(selected_records)
+        if fmt == "csv"
+        else _format_records_jsonl(selected_records)
+    )
+    _atomic_write_text(out_file, serialized, mode=0o600)
+
+    source_breakdown: dict[str, int] = {
+        "triage_runs": 0,
+        "staff_cases": 0,
+        "preset_drafts": 0,
+    }
+    redacted_count = 0
+    for rec in selected_records:
+        if rec["redaction_tags"]:
+            redacted_count += 1
+        for src in rec["sources"]:
+            source_breakdown[src] = source_breakdown.get(src, 0) + 1
+
+    return {
+        "db_path": str(db_file),
+        "out_path": str(out_file),
+        "format": fmt,
+        "days": int(days),
+        "exported_count": len(selected_records),
+        "redacted_count": redacted_count,
+        "deduped_skipped": deduped_skipped,
+        "source_breakdown": source_breakdown,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m support_backend export-eval-candidates",
+        description="Export redacted, deduplicated evaluation candidates from SQLite (read-only).",
+    )
+    parser.add_argument(
+        "--db",
+        default="/var/lib/private/wechat-relay/library-support.db",
+        help="Path to SQLite database (opened read-only via ?mode=ro)",
+    )
+    parser.add_argument(
+        "--out",
+        default="/tmp/eval-candidates.jsonl",
+        help="Output path (.jsonl or .csv, written atomically with mode 0600)",
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=7,
+        help="Lookback window in days (default: 7)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Maximum deduplicated candidates to export (default: 100)",
+    )
+    parser.add_argument(
+        "--min-confidence",
+        type=float,
+        default=0.75,
+        help="Include triage_runs with decision_confidence below this threshold (default: 0.75)",
+    )
+    args = parser.parse_args(argv)
+    summary = export_eval_candidates(
+        db_path=Path(args.db),
+        out_path=Path(args.out),
+        days=args.days,
+        limit=args.limit,
+        min_confidence_threshold=args.min_confidence,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
