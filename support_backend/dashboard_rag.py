@@ -28,7 +28,15 @@ from .obsidian_cleaner import (
     clean_obsidian_clipper_markdown,
     safe_obsidian_output_filename,
 )
-from .presets import PresetCatalog, _fallback_parse_yaml_mapping, split_frontmatter
+from .presets import (
+    PresetCatalog,
+    PresetDocument,
+    _fallback_parse_yaml_mapping,
+    normalize_alias_text,
+    render_preset_markdown,
+    split_frontmatter,
+    write_dynamic_preset,
+)
 
 try:
     import yaml as _yaml
@@ -38,7 +46,15 @@ except ModuleNotFoundError:  # pragma: no cover - root venv without PyYAML
 _STRICT_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
 _FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _HEADING_NO_SPACE_RE = re.compile(r"^(#{1,6})([^\s#])")
+_HEADING_TOO_DEEP_RE = re.compile(r"^#{7,}(?:\s|$)")
 _INLINE_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
+_MD_LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)]*)\)")
+_DANGEROUS_HTML_RE = re.compile(r"<\s*/?\s*(script|iframe|style|object|embed)\b", re.IGNORECASE)
+_PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
+_TABLE_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
+
+MAX_PRESET_FILE_BYTES = 64 * 1024
+_MAX_PRESET_WECHAT_BYTES = 1800
 
 
 UTC_PLUS_8 = timezone(timedelta(hours=8))
@@ -1737,6 +1753,441 @@ def save_edited_staged_markdown_file(
     return True, validation
 
 
+@dataclass(frozen=True)
+class PresetMarkdownValidation:
+    """Deterministic format validation result for an edited `1.` fixed-answer preset card."""
+
+    ok: bool
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+    preset_id: str
+    title: str
+    aliases: tuple[str, ...]
+    applicability: str
+    body: str
+    char_count: int
+    body_bytes: int
+    byte_size: int
+
+
+def _strip_inline_code_and_check_backticks(line: str) -> tuple[str, bool]:
+    """Strip balanced CommonMark inline code spans on a line and report unclosed backticks."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n and line[i + 1] == "`":
+            out.append("  ")
+            i += 2
+            continue
+        if ch == "`":
+            run = 1
+            while i + run < n and line[i + run] == "`":
+                run += 1
+            j = i + run
+            found_close = -1
+            while j < n:
+                if line[j] == "`":
+                    close_run = 1
+                    while j + close_run < n and line[j + close_run] == "`":
+                        close_run += 1
+                    if close_run == run:
+                        found_close = j + close_run
+                        break
+                    j += close_run
+                else:
+                    j += 1
+            if found_close == -1:
+                return "".join(out), True
+            out.append(" ")
+            i = found_close
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), False
+
+
+def _split_markdown_table_cells(line: str, *, allow_single: bool = False) -> list[str] | None:
+    stripped = line.strip()
+    if "|" not in stripped:
+        return None
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith("\\|"):
+        stripped = stripped[:-1]
+    cells = re.split(r"(?<!\\)\|", stripped)
+    if not allow_single and len(cells) < 2:
+        return None
+    return [cell.strip() for cell in cells]
+
+
+def _is_table_separator_row(cells: Sequence[str]) -> bool:
+    return bool(cells) and all(bool(_TABLE_SEP_CELL_RE.match(cell)) for cell in cells)
+
+
+def read_preset_markdown_by_id(
+    corpus_dir: Path,
+    dynamic_presets_dir: Path | None,
+    preset_id: str,
+) -> tuple[PresetDocument, str, PresetCatalog] | None:
+    """Safely load a `1.` preset card and its current raw Markdown by `preset_id`."""
+    clean_id = str(preset_id or "").strip()
+    if not clean_id or not _PRESET_ID_RE.match(clean_id):
+        return None
+    catalog = PresetCatalog.from_corpus_dirs(Path(corpus_dir), dynamic_presets_dir)
+    preset = catalog.get_by_id(clean_id)
+    if preset is None:
+        return None
+    raw_text = ""
+    if preset.source_path is not None and preset.source_path.is_file():
+        try:
+            raw_text = preset.source_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raw_text = ""
+    if not raw_text:
+        raw_text = render_preset_markdown(
+            preset_id=preset.preset_id,
+            title=preset.title,
+            aliases=preset.aliases,
+            applicability=preset.applicability,
+            body=preset.body,
+        )
+    return preset, raw_text, catalog
+
+
+def validate_preset_markdown(
+    raw_markdown: str,
+    *,
+    expected_preset_id: str,
+    catalog: PresetCatalog | None = None,
+) -> PresetMarkdownValidation:
+    """Strictly validate YAML frontmatter, preset schema, alias uniqueness, and Markdown syntax."""
+    normalized = str(raw_markdown or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if "\x00" in normalized:
+        errors.append("文档包含非法空字符（NUL）。")
+    if not normalized.strip():
+        errors.append("卡片内容不能为空。")
+
+    encoded_bytes = normalized.encode("utf-8")
+    byte_size = len(encoded_bytes)
+    if byte_size > MAX_PRESET_FILE_BYTES:
+        errors.append(f"卡片文件超过 64 KiB 大小上限（当前 {byte_size:,} 字节）。")
+
+    preset_id = ""
+    title = ""
+    aliases: list[str] = []
+    applicability = ""
+    body = ""
+
+    if normalized.strip():
+        first_line = normalized.split("\n", 1)[0].strip()
+        if first_line != "---":
+            errors.append("缺少 YAML Frontmatter 头部（文档首行须以 --- 开头并包含 id、title、aliases 字段）。")
+            body = normalized.strip()
+        else:
+            fm_match = _STRICT_FRONTMATTER_RE.match(normalized)
+            if fm_match is None:
+                errors.append("YAML Frontmatter 缺少结束分隔线 ---。")
+                body = ""
+            else:
+                raw_yaml = fm_match.group(1)
+                body = normalized[fm_match.end() :].strip()
+                parsed_yaml: object = None
+                yaml_ok = True
+                if _yaml is not None:
+                    try:
+                        parsed_yaml = _yaml.safe_load(raw_yaml)
+                    except _yaml.YAMLError as exc:
+                        yaml_ok = False
+                        mark = getattr(exc, "problem_mark", None)
+                        if mark is not None:
+                            errors.append(
+                                f"YAML Frontmatter 语法错误（第 {mark.line + 2} 行第 {mark.column + 1} 列）。"
+                            )
+                        else:
+                            errors.append("YAML Frontmatter 语法错误，请检查键值与缩进格式。")
+                else:
+                    parsed_yaml = _fallback_parse_yaml_mapping(raw_yaml)
+
+                if yaml_ok:
+                    if not isinstance(parsed_yaml, dict):
+                        errors.append("YAML Frontmatter 必须是键值对映射（key: value）。")
+                    else:
+                        raw_id = parsed_yaml.get("id")
+                        preset_id = str(raw_id).strip() if isinstance(raw_id, str) else ""
+                        if not preset_id:
+                            errors.append("YAML Frontmatter 缺少必填的字符串字段 id。")
+                        elif not _PRESET_ID_RE.match(preset_id):
+                            errors.append("Frontmatter 中的 id 格式非法（仅允许 3–64 位字母、数字、下划线或连字符）。")
+                        elif expected_preset_id and preset_id != expected_preset_id:
+                            errors.append(
+                                f"Frontmatter 中的 id（{preset_id}）须与当前卡片 ID（{expected_preset_id}）保持一致，不允许篡改卡片 ID。"
+                            )
+
+                        raw_title = parsed_yaml.get("title")
+                        if not isinstance(raw_title, str) or not raw_title.strip():
+                            errors.append("YAML Frontmatter 缺少非空字符串字段 title。")
+                        else:
+                            title = raw_title.strip()
+                            if "\n" in title:
+                                errors.append("Frontmatter 中的 title 必须为单行文本。")
+                            elif len(title) < 2 or len(title) > 80:
+                                errors.append("Frontmatter 中的 title 长度需在 2–80 个字符之间。")
+
+                        raw_aliases = parsed_yaml.get("aliases")
+                        if raw_aliases is None:
+                            errors.append("YAML Frontmatter 缺少 aliases 列表字段（至少写为 aliases: []）。")
+                        elif not isinstance(raw_aliases, list):
+                            errors.append("Frontmatter 中的 aliases 字段必须是 YAML 列表。")
+                        else:
+                            other_alias_owner: dict[str, PresetDocument] = {}
+                            if catalog is not None:
+                                for existing in catalog.presets:
+                                    if existing.preset_id == expected_preset_id:
+                                        continue
+                                    for ex_alias in existing.aliases:
+                                        norm_ex = normalize_alias_text(ex_alias)
+                                        if norm_ex:
+                                            other_alias_owner[norm_ex] = existing
+
+                            seen_norm: set[str] = set()
+                            invalid_alias_found = False
+                            for item in raw_aliases:
+                                if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+                                    invalid_alias_found = True
+                                    continue
+                                text = str(item).strip()
+                                if not text or "\n" in text:
+                                    invalid_alias_found = True
+                                    continue
+                                norm_key = normalize_alias_text(text)
+                                if not norm_key:
+                                    invalid_alias_found = True
+                                    continue
+                                if norm_key in seen_norm:
+                                    warnings.append(f"aliases 中存在归一化重复项「{text}」，保存时将自动去重。")
+                                    continue
+                                collision = other_alias_owner.get(norm_key)
+                                if collision is not None:
+                                    errors.append(
+                                        f"触发别名「{text}」与另一张卡片「{collision.title}」（{collision.preset_id}）冲突，请修改。"
+                                    )
+                                    continue
+                                seen_norm.add(norm_key)
+                                aliases.append(text)
+                            if invalid_alias_found:
+                                errors.append("Frontmatter 中的 aliases 列表包含空白、换行或非字符串条目。")
+                            if not aliases and not invalid_alias_found:
+                                warnings.append("aliases 为空：卡片无法通过精确别名直返，仅能依靠决策路由匹配。")
+
+                        raw_app = parsed_yaml.get("applicability")
+                        if raw_app is None:
+                            applicability = ""
+                            warnings.append("未填写 applicability 适用边界说明，建议补充以防决策路由误触发。")
+                        elif not isinstance(raw_app, str):
+                            errors.append("Frontmatter 中的 applicability 字段必须是字符串。")
+                        else:
+                            applicability = " ".join(raw_app.split())
+                            if not applicability:
+                                warnings.append("applicability 适用边界为空，建议补充。")
+
+    if normalized.strip() and len(body.strip()) < 2:
+        errors.append("Markdown 正文为空或过短（至少 2 个字符），请补充完整回复内容。")
+
+    if body:
+        body_lines = body.splitlines()
+        open_fence_char = ""
+        open_fence_len = 0
+        open_fence_line = 0
+        heading_no_space_lines: list[int] = []
+        heading_too_deep_lines: list[int] = []
+        unclosed_backtick_lines: list[int] = []
+        unbalanced_bold_lines: list[int] = []
+        broken_link_lines: list[int] = []
+        unsafe_link_lines: list[int] = []
+        dangerous_html_lines: list[int] = []
+        table_mismatch_lines: list[int] = []
+        image_count = 0
+
+        non_fence_lines: list[tuple[int, str]] = []
+        for idx, line in enumerate(body_lines, start=1):
+            fence_match = _FENCE_LINE_RE.match(line)
+            if fence_match is not None:
+                marker = fence_match.group(1)
+                rest = fence_match.group(2).strip()
+                if not open_fence_char:
+                    open_fence_char = marker[0]
+                    open_fence_len = len(marker)
+                    open_fence_line = idx
+                    continue
+                if marker[0] == open_fence_char and len(marker) >= open_fence_len and not rest:
+                    open_fence_char = ""
+                    open_fence_len = 0
+                    open_fence_line = 0
+                    continue
+            if open_fence_char:
+                continue
+
+            non_fence_lines.append((idx, line))
+
+            if _HEADING_TOO_DEEP_RE.match(line):
+                heading_too_deep_lines.append(idx)
+            elif _HEADING_NO_SPACE_RE.match(line):
+                heading_no_space_lines.append(idx)
+
+            stripped_line, has_unclosed_bt = _strip_inline_code_and_check_backticks(line)
+            if has_unclosed_bt:
+                unclosed_backtick_lines.append(idx)
+
+            if _DANGEROUS_HTML_RE.search(stripped_line):
+                dangerous_html_lines.append(idx)
+
+            # Check unbalanced bold (`**`) outside inline code and escaped asterisks.
+            bold_probe = stripped_line.replace("\\*", "  ")
+            if bold_probe.count("**") % 2 != 0:
+                unbalanced_bold_lines.append(idx)
+
+            for link_match in _MD_LINK_RE.finditer(stripped_line):
+                is_img = bool(link_match.group(1))
+                target = link_match.group(3).strip()
+                if is_img:
+                    image_count += 1
+                if not target:
+                    broken_link_lines.append(idx)
+                else:
+                    lower_target = target.lower()
+                    if lower_target.startswith("javascript:") or lower_target.startswith("data:"):
+                        unsafe_link_lines.append(idx)
+
+        # Validate Markdown pipe-table column alignment across consecutive table blocks.
+        i = 0
+        while i + 1 < len(non_fence_lines):
+            line_no, raw_line = non_fence_lines[i]
+            next_no, next_line = non_fence_lines[i + 1]
+            if next_no == line_no + 1:
+                header_cells = _split_markdown_table_cells(raw_line)
+                sep_cells = _split_markdown_table_cells(next_line)
+                if header_cells is not None and sep_cells is not None and _is_table_separator_row(sep_cells):
+                    expected_cols = len(header_cells)
+                    if len(sep_cells) != expected_cols:
+                        table_mismatch_lines.append(next_no)
+                    j = i + 2
+                    prev_no = next_no
+                    while j < len(non_fence_lines) and non_fence_lines[j][0] == prev_no + 1:
+                        row_no, row_line = non_fence_lines[j]
+                        row_cells = _split_markdown_table_cells(row_line, allow_single=True)
+                        if row_cells is None:
+                            break
+                        if len(row_cells) != expected_cols:
+                            table_mismatch_lines.append(row_no)
+                        prev_no = row_no
+                        j += 1
+                    i = j
+                    continue
+            i += 1
+
+        def _fmt_lines(lines: Sequence[int]) -> str:
+            shown = "、".join(str(n) for n in lines[:3])
+            return f"{shown} 等" if len(lines) > 3 else shown
+
+        if open_fence_char:
+            errors.append(
+                f"正文第 {open_fence_line} 行开始的代码块围栏（{open_fence_char * open_fence_len}）未闭合。"
+            )
+        if heading_too_deep_lines:
+            errors.append(
+                f"正文第 {_fmt_lines(heading_too_deep_lines)} 行标题层级超过 6 级（Markdown 仅支持 # 到 ######）。"
+            )
+        if heading_no_space_lines:
+            errors.append(
+                f"正文第 {_fmt_lines(heading_no_space_lines)} 行标题符号“#”后缺少空格，不符合标准 Markdown 标题语法。"
+            )
+        if unclosed_backtick_lines:
+            errors.append(
+                f"正文第 {_fmt_lines(unclosed_backtick_lines)} 行存在未闭合的行内代码反引号（`）。"
+            )
+        if unbalanced_bold_lines:
+            errors.append(
+                f"正文第 {_fmt_lines(unbalanced_bold_lines)} 行存在未闭合的加粗标记（**）。"
+            )
+        if broken_link_lines:
+            errors.append(
+                f"正文第 {_fmt_lines(broken_link_lines)} 行存在空目标的 Markdown 链接/图片语法（[]()）。"
+            )
+        if unsafe_link_lines:
+            errors.append(
+                f"正文第 {_fmt_lines(unsafe_link_lines)} 行包含不安全的链接协议（禁止 javascript: 或 data:）。"
+            )
+        if dangerous_html_lines:
+            errors.append(
+                f"正文第 {_fmt_lines(dangerous_html_lines)} 行包含禁止的原始 HTML 标签（如 <script>/<iframe>/<style>）。"
+            )
+        if table_mismatch_lines:
+            errors.append(
+                f"正文第 {_fmt_lines(table_mismatch_lines)} 行 Markdown 表格列数与表头不一致。"
+            )
+        if image_count > 0:
+            warnings.append(
+                f"正文包含 {image_count} 处 Markdown 图片语法，微信客服纯文本回复不会展示图片。"
+            )
+
+    body_bytes = len(body.encode("utf-8"))
+    if body and body_bytes > _MAX_PRESET_WECHAT_BYTES:
+        warnings.append(
+            f"正文 UTF-8 字节数（{body_bytes:,} B）超过微信客服单条文本回复 {_MAX_PRESET_WECHAT_BYTES} B 建议上限，推送时可能被截断。"
+        )
+
+    final_markdown = normalized if normalized.endswith("\n") else (normalized + "\n")
+    return PresetMarkdownValidation(
+        ok=len(errors) == 0,
+        errors=tuple(errors),
+        warnings=tuple(warnings),
+        preset_id=preset_id or expected_preset_id,
+        title=title,
+        aliases=tuple(aliases),
+        applicability=applicability,
+        body=body,
+        char_count=len(body),
+        body_bytes=body_bytes,
+        byte_size=len(final_markdown.encode("utf-8")),
+    )
+
+
+def save_edited_preset_markdown(
+    *,
+    corpus_dir: Path,
+    dynamic_presets_dir: Path,
+    preset_id: str,
+    raw_markdown: str,
+) -> tuple[bool, PresetMarkdownValidation | None]:
+    """Validate preset Markdown strictly first, then atomically save dynamic preset overlay."""
+    loaded = read_preset_markdown_by_id(corpus_dir, dynamic_presets_dir, preset_id)
+    if loaded is None:
+        return False, None
+    preset, _, catalog = loaded
+    validation = validate_preset_markdown(
+        raw_markdown,
+        expected_preset_id=preset.preset_id,
+        catalog=catalog,
+    )
+    if not validation.ok:
+        return False, validation
+
+    write_dynamic_preset(
+        dynamic_presets_dir,
+        preset_id=validation.preset_id,
+        title=validation.title,
+        aliases=validation.aliases,
+        applicability=validation.applicability,
+        body=validation.body,
+    )
+    return True, validation
+
+
 _LINK_ICON_SVG = (
     '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
     'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -2047,6 +2498,9 @@ def render_admin_rag_page(
         rows = []
         for card in presets_filtered:
             source_label = "动态热更" if card.source_kind == "dynamic" else "内置静态"
+            edit_href = (
+                f'/dashboard/admin/rag/presets/edit?preset_id={quote(card.preset_id, safe="")}&tab={_esc(tab)}'
+            )
             alias_chips = "".join(
                 f'<span class="rag-alias-chip">{_esc(alias)}</span>' for alias in card.aliases
             )
@@ -2059,11 +2513,24 @@ def render_admin_rag_page(
                 f'<code class="rag-file-code" title="{_esc(card.preset_id)}">{_esc(card.preset_id)}</code>'
                 f'<code class="rag-file-code" title="{_esc(card.file_name)}">{_esc(card.file_name)}</code>'
                 "</div>"
+                '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(source_label)} · {len(card.aliases)} 个别名 · {card.char_count:,} 字</span>'
+                f'<a class="button button--xs" href="{edit_href}">编辑</a>'
+                "</div>"
                 "</div>"
                 + (f'<div class="rag-alias-row" aria-label="触发别名">{alias_chips}</div>' if alias_chips else "")
                 + _render_exclusive_drawers(
-                    (("md", "查看原始 Markdown", f'<pre class="rag-md-pre">{_esc(card.raw_markdown)}</pre>'),)
+                    (
+                        (
+                            "md",
+                            "查看原始 Markdown",
+                            '<div class="rag-md-pane-bar">'
+                            f'<span class="rag-inline-meta">只读预览 · {_esc(source_label)} · {len(card.raw_markdown.encode("utf-8")):,} 字节</span>'
+                            f'<a class="button button--xs" href="{edit_href}">编辑此卡片</a>'
+                            "</div>"
+                            f'<pre class="rag-md-pre">{_esc(card.raw_markdown)}</pre>',
+                        ),
+                    )
                 )
                 + "</article>"
             )
@@ -2073,7 +2540,7 @@ def render_admin_rag_page(
             '<div class="panel-head">'
             "<div>"
             '<h2 id="rag-presets-title">固定答案卡片（1. Tier 1 预设）</h2>'
-            '<p class="panel-note">用于精确别名匹配与决策路由直返，不入向量库；如需审核或发布草稿请前往 <a href="/dashboard/presets">标准模板</a>。</p>'
+            '<p class="panel-note">用于精确别名匹配与决策路由直返，不入向量库；默认只读，点击「编辑」可手工修改并经 Markdown 校验后热重载生效。</p>'
             "</div>"
             "</div>"
             f"{body_html}"
@@ -2362,3 +2829,99 @@ def render_staged_markdown_editor_page(
         "</section>"
     )
     return f'<div class="dashboard-grid">{editor_panel}{preview_section}</div>'
+
+
+def render_preset_markdown_editor_page(
+    *,
+    preset: PresetDocument,
+    markdown_content: str,
+    return_tab: str = "presets",
+    validation: PresetMarkdownValidation | None = None,
+    attempted_save: bool = False,
+) -> str:
+    """Render admin editor for a `1.` fixed-answer preset card with strict Markdown validation."""
+    safe_tab = return_tab if return_tab in VALID_RAG_TABS else "presets"
+    back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
+    file_name = preset.source_path.name if preset.source_path is not None else f"1. {preset.title}.md"
+    source_label = "动态热更" if preset.is_dynamic else "内置静态（保存后将以动态覆盖热重载）"
+
+    validation_html = ""
+    if validation is not None:
+        warnings_html = ""
+        if validation.warnings:
+            warn_items = "".join(f"<li>{_esc(w)}</li>" for w in validation.warnings)
+            warnings_html = (
+                '<div class="rag-val-warn-block">'
+                "<strong>格式建议（不阻塞保存）：</strong>"
+                f'<ul class="rag-val-list">{warn_items}</ul>'
+                "</div>"
+            )
+        if validation.ok:
+            meta_bits = [
+                f"标题：{validation.title}",
+                f"触发别名：{len(validation.aliases)} 个",
+                f"正文：{validation.char_count:,} 字（{validation.body_bytes:,} B）",
+                f"文件大小：{validation.byte_size:,} 字节",
+            ]
+            alias_preview = ""
+            if validation.aliases:
+                chips = "".join(
+                    f'<span class="rag-alias-chip">{_esc(alias)}</span>' for alias in validation.aliases
+                )
+                alias_preview = f'<div class="rag-alias-row" aria-label="校验通过的触发别名">{chips}</div>'
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--ok" role="status">'
+                '<p class="rag-val-title">Markdown 与 Frontmatter 校验通过，确认无误后可点击“确认保存”</p>'
+                f'<p class="panel-note">{_esc(" · ".join(meta_bits))}</p>'
+                f"{alias_preview}"
+                f"{warnings_html}"
+                "</div>"
+            )
+        else:
+            err_items = "".join(f"<li>{_esc(err)}</li>" for err in validation.errors)
+            heading = "Markdown 格式校验未通过，未保存更改" if attempted_save else "Markdown 格式校验未通过"
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--error" role="alert">'
+                f'<p class="rag-val-title">{_esc(heading)}</p>'
+                f'<ul class="rag-val-list">{err_items}</ul>'
+                f"{warnings_html}"
+                "</div>"
+            )
+
+    if validation is not None and validation.ok:
+        action_buttons = (
+            '<button class="button button--primary" type="submit" name="action" value="save">确认保存并热重载</button>'
+            '<button class="button button--secondary" type="submit" name="action" value="validate">重新校验格式</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+    else:
+        action_buttons = (
+            '<button class="button button--primary" type="submit" name="action" value="validate">校验格式</button>'
+            '<button class="button button--secondary" type="submit" name="action" value="save">校验并保存</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+
+    editor_panel = (
+        '<section class="panel panel--span-12" aria-labelledby="rag-preset-editor-title">'
+        '<div class="rag-editor-head">'
+        f'<a class="rag-editor-back" href="{back_href}">← 返回固定答案卡片</a>'
+        f'<code class="rag-file-code" title="{_esc(preset.preset_id)}">{_esc(preset.preset_id)}</code>'
+        f'<code class="rag-file-code" title="{_esc(file_name)}">{_esc(file_name)}</code>'
+        f'<span class="rag-tab-count">{_esc(source_label)}</span>'
+        "</div>"
+        '<div class="panel-head">'
+        "<div>"
+        f'<h2 id="rag-preset-editor-title">编辑固定答案卡片：{_esc(preset.title)}</h2>'
+        '<p class="panel-note">保存前强制校验：首行须为 YAML Frontmatter（<code>--- ... ---</code>），包含与当前一致的 <code>id</code>、单行 <code>title</code> 与不冲突的 <code>aliases</code> 列表；正文须满足标准 Markdown 语法（标题空格、代码块/行内代码/加粗闭合、合法链接、表格列数一致且无危险 HTML）。</p>'
+        "</div>"
+        "</div>"
+        f"{validation_html}"
+        '<form method="post" action="/dashboard/admin/rag/presets/edit">'
+        f'<input type="hidden" name="preset_id" value="{_esc(preset.preset_id)}">'
+        f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<textarea id="rag-preset-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="固定答案卡片 Markdown 内容">{_esc(markdown_content)}</textarea>'
+        f'<div class="rag-editor-actions">{action_buttons}</div>'
+        "</form>"
+        "</section>"
+    )
+    return f'<div class="dashboard-grid">{editor_panel}</div>'
