@@ -29,6 +29,7 @@ _SENDER_ROLE_LABELS = {
 }
 
 _FEEDBACK_STATUS_LABELS = {
+    "recorded": ("已记录", "muted"),
     "open": ("待阅", "ochre"),
     "new": ("待阅", "ochre"),
     "pending": ("待阅", "ochre"),
@@ -1080,7 +1081,7 @@ def _render_feedback_panel(
         created_at = str(fb.get("created_at_utc8") or "").strip()
         content = str(fb.get("content") or "").strip() or "（空内容）"
         raw_status = str(fb.get("status") or "open").strip().lower()
-        status_label, badge_kind = _FEEDBACK_STATUS_LABELS.get(raw_status, (raw_status or "已记录", "muted"))
+        status_label, badge_kind = _FEEDBACK_STATUS_LABELS.get(raw_status, ("已记录", "muted"))
         staff_note = str(fb.get("staff_note") or "").strip()
         note_html = f'<p class="case-meta"><span>馆员备注：{_esc(staff_note)}</span></p>' if staff_note else ""
         meta_html = f'<p class="case-meta"><span>{_esc(created_at)}</span></p>' if created_at else ""

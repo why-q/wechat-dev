@@ -2592,7 +2592,7 @@ class SupportStore:
                 "fallback_case_followup": ("降级续接原工单", "ochre"),
                 "reopened_closed_case_followup": ("追问重开原工单", "ochre"),
                 "clarify_limit_fallback": ("澄清上限兜底", "ochre"),
-                "decision_unknown_fallback": ("超范围兜底", "muted"),
+                "decision_unknown_fallback": ("超范围兜底", "ochre"),
                 "tier2_fallback": ("检索无据兜底", "ochre"),
                 "tier2_error_fallback": ("检索异常兜底", "urgent"),
                 "tier2_unavailable_fallback": ("检索不可用", "urgent"),
