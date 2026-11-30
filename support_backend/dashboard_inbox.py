@@ -145,14 +145,14 @@ def _render_inbox_filter_toggle(
     all_curr = ' aria-current="true"' if not hide_auto_replied else ""
     unreplied_curr = ' aria-current="true"' if hide_auto_replied else ""
     return (
-        '<div class="case-filter-toggle" role="group" aria-label="私信智能回复筛选">'
-        f'<a href="{all_href}"{all_curr}>全部私信</a>'
-        f'<a href="{unreplied_href}"{unreplied_curr}>隐藏智能客服已回复</a>'
+        '<div class="case-filter-toggle" role="group" aria-label="私信智能回复筛选" data-inbox-filter-toggle="1">'
+        f'<a href="{all_href}" data-inbox-filter="all"{all_curr}>全部私信</a>'
+        f'<a href="{unreplied_href}" data-inbox-filter="unreplied"{unreplied_curr}>隐藏智能客服已回复</a>'
         "</div>"
     )
 
 
-def _render_inbox_state(row: Mapping[str, object]) -> str:
+def _row_auto_reply_info(row: Mapping[str, object]) -> tuple[bool, list[str]]:
     raw_auto = row.get("auto_replies")
     auto_replies = (
         raw_auto
@@ -164,7 +164,12 @@ def _render_inbox_state(row: Mapping[str, object]) -> str:
         for rep in auto_replies
         if isinstance(rep, Mapping) and str(rep.get("status") or "").strip().lower() == "sent"
     ]
-    if bool(row.get("auto_replied")) or sent_kinds:
+    return bool(row.get("auto_replied")) or bool(sent_kinds), sent_kinds
+
+
+def _render_inbox_state(row: Mapping[str, object]) -> str:
+    is_auto_replied, sent_kinds = _row_auto_reply_info(row)
+    if is_auto_replied:
         latest_kind = sent_kinds[-1] if sent_kinds else ""
         if latest_kind in _HANDOFF_TRIGGER_KINDS:
             return '<span class="badge ochre case-state">智能客服已回复·转人工</span>'
@@ -325,7 +330,7 @@ def render_inbox(
             else "当前没有保留中的读者私信。"
         )
         return (
-            '<section class="panel queue-panel">'
+            '<section class="panel queue-panel" data-inbox-count="0">'
             '<div class="panel-head">'
             "<h2>读者私信</h2>"
             f'<div class="panel-head-actions">{filter_toggle}<span class="period-chip">{chip}</span></div>'
@@ -362,6 +367,7 @@ def render_inbox(
         full_time = local.strftime("%Y-%m-%d %H:%M UTC+8")
         iso_time = local.isoformat(timespec="minutes")
 
+        is_auto_replied, _ = _row_auto_reply_info(row)
         state_html = _render_inbox_state(row)
         auto_replies_html = _render_auto_replies(row)
         reply_logs_html = _render_staff_replies(row) if can_reply else ""
@@ -377,8 +383,9 @@ def render_inbox(
             else ""
         )
 
+        auto_attr = "1" if is_auto_replied else "0"
         items.append(
-            '<li class="case-row case-row--compact">'
+            f'<li class="case-row case-row--compact" data-auto-replied="{auto_attr}">'
             f'<time class="inbox-time" datetime="{_esc(iso_time)}" title="{_esc(full_time)}">{_esc(short_time)}</time>'
             f'<p class="inbox-text" title="{_esc(content)}">{badge_html}{_esc(content)}</p>'
             f"{state_html}"
@@ -408,7 +415,7 @@ def render_inbox(
         )
     chip = f"本页 {len(page)} 条 · 支持 48h 内直复" if can_reply else f"本页 {len(page)} 条 · 按未结案展示"
     return (
-        '<section class="panel queue-panel">'
+        f'<section class="panel queue-panel" data-inbox-count="{len(page)}">'
         '<div class="panel-head">'
         "<h2>读者私信</h2>"
         f'<div class="panel-head-actions">{filter_toggle}<span class="period-chip">{chip}</span></div>'

@@ -1658,7 +1658,44 @@ textarea.form-control {
   font-weight: 550;
   text-decoration: none;
   white-space: nowrap;
-  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+  transition: background-color 150ms var(--ease), color 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+
+#inbox .case-list,
+#inbox > .queue-panel > .panel-note {
+  transition: opacity 140ms var(--ease);
+}
+
+#inbox.is-loading .case-list,
+#inbox.is-loading > .queue-panel > .panel-note {
+  opacity: 0.58;
+}
+
+@keyframes inbox-fade-in {
+  from {
+    opacity: 0.52;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+#inbox.inbox-enter .case-list,
+#inbox.inbox-enter > .queue-panel > .panel-note {
+  animation: inbox-fade-in 160ms var(--ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #inbox .case-list,
+  #inbox > .queue-panel > .panel-note {
+    transition: none;
+  }
+  #inbox.inbox-enter .case-list,
+  #inbox.inbox-enter > .queue-panel > .panel-note {
+    animation: none;
+  }
 }
 
 .case-filter-toggle a[aria-current="true"] {
