@@ -18,7 +18,7 @@ import tempfile
 import threading
 from typing import Any
 
-from bs4 import BeautifulSoup, Comment, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from html_to_markdown import ConversionOptions, InlineDataMedia, convert as html_to_md_convert
 import yaml
 
@@ -63,7 +63,14 @@ _WECHAT_CHROME_LINES = frozenset(
         "继续滑动看下一个",
         "向上滑动看下一个",
         "轻触阅读原文",
+        "点击蓝字关注我们",
     }
+)
+_WECHAT_CHROME_PATTERNS = (
+    re.compile(r"^[\-—–~·•*\s]*END[\-—–~·•*\s]*$", re.IGNORECASE),
+    re.compile(r"^扫码(?:查看|关注|识别|进入|访问|了解|获取|阅读)[^。！？!?]{0,16}$"),
+    re.compile(r"^扫描(?:上方|下方|图中)?二维码[^。！？!?]{0,20}$"),
+    re.compile(r"^长按(?:识别|扫描)?二维码[^。！？!?]{0,20}$"),
 )
 
 _HIDDEN_STYLE_RE = re.compile(
@@ -74,6 +81,12 @@ _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _EMPTY_MD_LINK_RE = re.compile(r"\[\s*\]\([^)]*\)")
 _EMPTY_EMPHASIS_LINE_RE = re.compile(r"^[*_~\s]+$")
+_ESCAPED_ORDERED_LIST_RE = re.compile(r"^(\s*\d+)\\\.(\s+)")
+_ADJACENT_BOLD_RE = re.compile(r"(?<!\*)\*\*\*\*(?!\*)")
+_SPLIT_BOLD_SPACE_RE = re.compile(r"(?<!\*)\*\*([ \t]+)\*\*(?!\*)")
+_NUMBERED_SECTION_RE = re.compile(
+    r"^(?:[一二三四五六七八九十]+[、.．]|（[一二三四五六七八九十]+）|\([一二三四五六七八九十]+\))\s*\S+"
+)
 _MULTI_BLANK_LINES_RE = re.compile(r"\n{3,}")
 _SAFE_SLUG_STRIP_RE = re.compile(r"[^\w\u4e00-\u9fff\-]+")
 _COLLAPSE_DASH_RE = re.compile(r"[-_]{2,}")
@@ -117,6 +130,13 @@ def _clean_inline_text(value: object) -> str:
         return ""
     cleaned = _ZERO_WIDTH_RE.sub("", value).replace("\xa0", " ")
     return " ".join(cleaned.split()).strip()
+
+
+def _normalize_article_url(value: object) -> str:
+    cleaned = _clean_inline_text(value)
+    if cleaned.startswith("http://mp.weixin.qq.com/"):
+        return "https://" + cleaned[len("http://") :]
+    return cleaned
 
 
 def _coerce_int(value: object, default: int = 0) -> int:
@@ -247,7 +267,7 @@ def normalize_wechat_article_items(
                         author=_clean_inline_text(news.get("author")),
                         digest=_clean_inline_text(news.get("digest")),
                         content_html=news.get("content") if isinstance(news.get("content"), str) else "",
-                        url=_clean_inline_text(news.get("url") or news.get("content_source_url")),
+                        url=_normalize_article_url(news.get("url") or news.get("content_source_url")),
                         update_timestamp=_coerce_int(news.get("update_time"), update_ts),
                         origin_source=origin_source,
                         is_deleted=bool(news.get("is_deleted", False)),
@@ -278,7 +298,7 @@ def normalize_wechat_article_items(
                             else ""
                         )
                     ),
-                    url=_clean_inline_text(
+                    url=_normalize_article_url(
                         entry.get("url") or entry.get("source") or entry.get("content_source_url")
                     ),
                     update_timestamp=_coerce_int(
@@ -299,6 +319,36 @@ def _is_hidden_tag(tag: Tag) -> bool:
     if isinstance(style, str) and _HIDDEN_STYLE_RE.search(style):
         return True
     return False
+
+
+def _is_wechat_chrome_text(text: str) -> bool:
+    normalized = text.strip().strip("*_~` ")
+    if not normalized:
+        return False
+    if normalized in _WECHAT_CHROME_LINES:
+        return True
+    return any(pattern.match(normalized) for pattern in _WECHAT_CHROME_PATTERNS)
+
+
+def _merge_adjacent_bold_tags(soup: BeautifulSoup) -> None:
+    """Merge consecutive <strong>/<b> siblings so converters do not emit '****'."""
+    bold_names = {"strong", "b"}
+    for tag in list(soup.find_all(bold_names)):
+        if tag.parent is None:
+            continue
+        while True:
+            nxt = tag.next_sibling
+            whitespace_nodes: list[NavigableString] = []
+            while isinstance(nxt, NavigableString) and not str(nxt).strip():
+                whitespace_nodes.append(nxt)
+                nxt = nxt.next_sibling
+            if not isinstance(nxt, Tag) or (nxt.name or "").lower() not in bold_names:
+                break
+            for ws in whitespace_nodes:
+                tag.append(ws.extract())
+            for child in list(nxt.contents):
+                tag.append(child.extract())
+            nxt.decompose()
 
 
 def _preprocess_wechat_html(html: str) -> str:
@@ -325,6 +375,8 @@ def _preprocess_wechat_html(html: str) -> str:
         if cleaned != raw:
             text_node.replace_with(cleaned)
 
+    _merge_adjacent_bold_tags(soup)
+
     # Remove unambiguous WeChat UI chrome leaf nodes and empty anchors.
     for tag in list(soup.find_all(True)):
         if tag.parent is None:
@@ -334,7 +386,7 @@ def _preprocess_wechat_html(html: str) -> str:
         if name == "a" and not text:
             tag.decompose()
             continue
-        if text in _WECHAT_CHROME_LINES and not tag.find(["table", "ul", "ol"]):
+        if _is_wechat_chrome_text(text) and not tag.find(["table", "ul", "ol"]):
             tag.decompose()
 
     # Shift body headings down by 1 if <h1> appears, keeping H1 reserved for article title.
@@ -350,7 +402,36 @@ def _normalize_title_compare(text: str) -> str:
     stripped = text.strip()
     stripped = re.sub(r"^#{1,6}\s+", "", stripped)
     stripped = stripped.strip("*_~`\"'“”《》 ")
-    return " ".join(stripped.split())
+    return "".join(stripped.split())
+
+
+def _extract_whole_line_bold(line: str) -> str | None:
+    stripped = line.strip()
+    if len(stripped) <= 4 or not (stripped.startswith("**") and stripped.endswith("**")):
+        return None
+    inner = stripped[2:-2]
+    if "**" in inner:
+        return None
+    return inner.strip()
+
+
+def _is_promotable_pseudo_heading(inner: str, *, global_bold: bool) -> bool:
+    if not inner or len(inner) > 24:
+        return False
+    if _NUMBERED_SECTION_RE.match(inner):
+        return True
+    if global_bold:
+        return False
+    if len(inner) < 2 or len(inner) > 18:
+        return False
+    if any(ch in inner for ch in "。？！?!；;，,：:"):
+        return False
+    lowered = inner.lower()
+    if lowered.startswith(("http://", "https://", "isbn")):
+        return False
+    if inner in {"图书馆", "汕头大学图书馆"}:
+        return False
+    return True
 
 
 def clean_wechat_html_to_markdown(html: str, *, title: str = "") -> str:
@@ -369,27 +450,55 @@ def clean_wechat_html_to_markdown(html: str, *, title: str = "") -> str:
     cleaned_lines: list[str] = []
     for raw_line in markdown.split("\n"):
         line = raw_line.rstrip()
+        line = _ADJACENT_BOLD_RE.sub("", line)
+        line = _SPLIT_BOLD_SPACE_RE.sub(r"\1", line)
+        line = _ESCAPED_ORDERED_LIST_RE.sub(r"\1.\2", line)
         stripped = line.strip()
         if not stripped:
             cleaned_lines.append("")
             continue
-        if stripped in _WECHAT_CHROME_LINES:
+        if _is_wechat_chrome_text(stripped):
             continue
         if _EMPTY_EMPHASIS_LINE_RE.match(stripped) and stripped not in {"---", "***", "___"}:
             continue
         cleaned_lines.append(line)
 
-    # Drop a duplicate leading title line if it matches the article title verbatim.
+    # Drop duplicate leading title across the first 1 or 2 non-empty lines.
     target_title = _normalize_title_compare(title)
     if target_title:
-        for idx, line in enumerate(cleaned_lines):
-            if not line.strip():
-                continue
-            if _normalize_title_compare(line) == target_title:
-                cleaned_lines[idx] = ""
-            break
+        non_empty_indices = [idx for idx, line in enumerate(cleaned_lines) if line.strip()]
+        if non_empty_indices:
+            first_idx = non_empty_indices[0]
+            if _normalize_title_compare(cleaned_lines[first_idx]) == target_title:
+                cleaned_lines[first_idx] = ""
+            elif len(non_empty_indices) >= 2:
+                second_idx = non_empty_indices[1]
+                combined = _normalize_title_compare(cleaned_lines[first_idx]) + _normalize_title_compare(
+                    cleaned_lines[second_idx]
+                )
+                if combined == target_title:
+                    cleaned_lines[first_idx] = ""
+                    cleaned_lines[second_idx] = ""
 
-    joined = "\n".join(cleaned_lines)
+    # Detect template-wide bold articles (e.g. Xiumi/135 templates wrapping most lines in <strong>).
+    non_empty_lines = [line for line in cleaned_lines if line.strip()]
+    whole_bold_count = sum(1 for line in non_empty_lines if _extract_whole_line_bold(line) is not None)
+    global_bold = len(non_empty_lines) >= 6 and (whole_bold_count / len(non_empty_lines)) >= 0.65
+
+    final_lines: list[str] = []
+    for idx, line in enumerate(cleaned_lines):
+        inner = _extract_whole_line_bold(line)
+        if inner is not None:
+            has_following_content = any(l.strip() for l in cleaned_lines[idx + 1 :])
+            if has_following_content and _is_promotable_pseudo_heading(inner, global_bold=global_bold):
+                final_lines.append(f"## {inner}")
+                continue
+            if global_bold or len(inner) > 50:
+                final_lines.append(inner)
+                continue
+        final_lines.append(line)
+
+    joined = "\n".join(final_lines)
     joined = _MULTI_BLANK_LINES_RE.sub("\n\n", joined)
     return joined.strip()
 
