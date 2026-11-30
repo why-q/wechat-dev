@@ -1773,6 +1773,14 @@ def create_dashboard_router(
         )
         return resp
 
+    @router.api_route("/", methods=["GET", "HEAD"])
+    @router.api_route("/dashboard", methods=["GET", "HEAD"])
+    @router.api_route("/dashboard/", methods=["GET", "HEAD"])
+    async def dashboard_entry(request: Request) -> Response:
+        if not _secure_public_request(request, settings):
+            return _plain_error(404, "not found")
+        return RedirectResponse("/dashboard/login", status_code=303, headers=_SECURITY_HEADERS)
+
     @router.get("/dashboard/login")
     async def login_page(request: Request) -> Response:
         if not _secure_public_request(request, settings):

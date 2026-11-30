@@ -34,10 +34,13 @@ class _ASGIClient:
     ) -> SimpleNamespace:
         parsed = urlsplit(target)
         path = parsed.path or "/"
-        raw_headers = [(b"host", b"dashboard.example")]
+        provided = {name.lower(): value for name, value in (headers or {}).items()}
+        raw_headers = []
+        if "host" not in provided:
+            raw_headers.append((b"host", b"dashboard.example"))
         raw_headers.extend(
-            (name.lower().encode("ascii"), value.encode("utf-8"))
-            for name, value in (headers or {}).items()
+            (name.encode("ascii"), value.encode("utf-8"))
+            for name, value in provided.items()
         )
         scope = {
             "type": "http",
@@ -669,6 +672,39 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertEqual(sanitized.status_code, 303)
         self.assertEqual(sanitized.headers["location"], "/dashboard/librarian")
         self.assertIn("library_dashboard_theme=system", sanitized.headers.get("set-cookie", ""))
+
+    def test_root_and_dashboard_entry_redirect_to_login(self) -> None:
+        for method, path in (
+            ("GET", "/"),
+            ("HEAD", "/"),
+            ("GET", "/dashboard"),
+            ("GET", "/dashboard/"),
+        ):
+            res = self.client.request(method, path)
+            self.assertEqual(res.status_code, 303, f"{method} {path}")
+            self.assertEqual(res.headers["location"], "/dashboard/login")
+            self.assertEqual(res.headers["cache-control"], "no-store")
+
+        login = self.client.request("GET", "/dashboard/login")
+        self.assertEqual(login.status_code, 200)
+        self.assertIn('action="/dashboard/login"', login.text)
+
+        insecure = self.client.request("GET", "/", scheme="http")
+        self.assertEqual(insecure.status_code, 404)
+
+        wrong_host = self.client.request("GET", "/", headers={"host": "other.example"})
+        self.assertEqual(wrong_host.status_code, 404)
+
+        disabled_app = FastAPI()
+        disabled_app.include_router(
+            create_dashboard_router(
+                admin_password="",
+                librarian_password="",
+                public_origin="https://dashboard.example",
+            )
+        )
+        disabled_res = _ASGIClient(disabled_app).request("GET", "/")
+        self.assertEqual(disabled_res.status_code, 404)
 
 
 if __name__ == "__main__":
