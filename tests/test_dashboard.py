@@ -820,6 +820,75 @@ class DashboardRouteTests(unittest.TestCase):
         )
         self.assertEqual(bad_cursor.status_code, 400)
 
+    def test_librarian_workbench_custom_page_size_cookie_and_pagination(self) -> None:
+        # Seed 15 open todo cases so page_size=10 splits across 2 pages in 全部视图
+        for idx in range(15):
+            self.store.create_staff_case(
+                account_id="library",
+                reader_id=f"o_case_reader_{idx}",
+                summary=f"工单分页测试 #{idx + 1:02d}",
+                latest_message=f"需要处理 #{idx + 1:02d}",
+                case_kind="staff_todo",
+            )
+
+        # 1) Explicit page_size=20 sets cookie and paginates inbox (51 msgs -> 3 pages)
+        res_20 = self.client.request(
+            "GET",
+            "/dashboard/librarian?page_size=20",
+            headers=self._request_headers("admin", "admin-test-password"),
+        )
+        self.assertEqual(res_20.status_code, 200)
+        self.assertIn("library_dashboard_page_size=20", res_20.headers.get("set-cookie", ""))
+        self.assertEqual(res_20.text.count('class="case-state">未结案'), 20)
+        self.assertIn("第 1 / 3 页（共 51 条）", res_20.text)
+        self.assertIn("每页条数", res_20.text)
+
+        # 2) Subsequent request without query param remembers cookie page_size=20
+        res_cookie = self.client.request(
+            "GET",
+            "/dashboard/librarian",
+            headers={
+                **self._request_headers("admin", "admin-test-password"),
+                "cookie": "library_dashboard_page_size=20",
+            },
+        )
+        self.assertEqual(res_cookie.status_code, 200)
+        self.assertEqual(res_cookie.text.count('class="case-state">未结案'), 20)
+        self.assertIn('aria-current="true">20</a>', res_cookie.text)
+
+        # 3) Custom page_size=30, inbox_page=2 shows remaining 21 messages
+        res_30_p2 = self.client.request(
+            "GET",
+            "/dashboard/librarian?page_size=30&inbox_page=2",
+            headers=self._request_headers("admin", "admin-test-password"),
+        )
+        self.assertEqual(res_30_p2.status_code, 200)
+        self.assertEqual(res_30_p2.text.count('class="case-state">未结案'), 21)
+        self.assertIn("第 2 / 2 页（共 51 条）", res_30_p2.text)
+
+        # 4) Cases pagination works in 全部视图 alongside inbox pagination
+        res_cases_p2 = self.client.request(
+            "GET",
+            "/dashboard/librarian?page_size=10&cases_page=2&inbox_page=2",
+            headers=self._request_headers("admin", "admin-test-password"),
+        )
+        self.assertEqual(res_cases_p2.status_code, 200)
+        self.assertIn("第 2 / 2 页（共 15 条）", res_cases_p2.text)
+        self.assertIn("工单分页测试 #11", res_cases_p2.text)
+        self.assertNotIn("工单分页测试 #02", res_cases_p2.text)
+        self.assertIn("第 2 / 6 页（共 51 条）", res_cases_p2.text)
+
+        # 5) Smooth inbox-fragment endpoint also honors page_size & inbox_page
+        frag = self.client.request(
+            "GET",
+            "/dashboard/librarian/inbox-fragment?page_size=20&inbox_page=3",
+            headers=self._request_headers("admin", "admin-test-password"),
+        )
+        self.assertEqual(frag.status_code, 200)
+        self.assertIn('data-inbox-count="11"', frag.text)
+        self.assertIn('data-inbox-total="51"', frag.text)
+        self.assertIn("第 3 / 3 页（共 51 条）", frag.text)
+
 
 if __name__ == "__main__":
     unittest.main()

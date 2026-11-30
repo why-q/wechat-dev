@@ -8,6 +8,14 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
 
+from .dashboard_inbox import (
+    MAX_PAGE_SIZE,
+    MIN_PAGE_SIZE,
+    PAGE_SIZE,
+    PAGE_SIZE_PRESETS,
+    normalize_page_size,
+)
+
 
 _VALID_VIEWS = frozenset({"all", "cases", "inbox", "feedback"})
 
@@ -327,6 +335,11 @@ def _librarian_url(
     view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    explicit_page_size: bool = False,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
 ) -> str:
     params: list[str] = []
     if view in _VALID_VIEWS and view != "all":
@@ -335,6 +348,14 @@ def _librarian_url(
         params.append("show=all")
     if hide_auto_replied:
         params.append("inbox_filter=unreplied")
+    if explicit_page_size or page_size != PAGE_SIZE:
+        params.append(f"page_size={int(page_size)}")
+    if cases_page > 1:
+        params.append(f"cases_page={int(cases_page)}")
+    if closed_page > 1:
+        params.append(f"closed_page={int(closed_page)}")
+    if inbox_page > 1:
+        params.append(f"inbox_page={int(inbox_page)}")
     return f"/dashboard/librarian?{'&'.join(params)}" if params else "/dashboard/librarian"
 
 
@@ -346,12 +367,13 @@ def _render_view_tabs(
     inbox_count: int | None,
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
 ) -> str:
     tabs: list[tuple[str, str, str, int | None]] = [
-        ("all", _librarian_url(view="all", show_closed=show_closed, hide_auto_replied=hide_auto_replied), "全部视图", None),
-        ("cases", _librarian_url(view="cases", show_closed=show_closed, hide_auto_replied=hide_auto_replied), "待办工单", open_total),
-        ("inbox", _librarian_url(view="inbox", show_closed=show_closed, hide_auto_replied=hide_auto_replied), "读者私信", inbox_count),
-        ("feedback", _librarian_url(view="feedback", show_closed=show_closed, hide_auto_replied=hide_auto_replied), "意见反馈", feedback_count),
+        ("all", _librarian_url(view="all", show_closed=show_closed, hide_auto_replied=hide_auto_replied, page_size=page_size), "全部视图", None),
+        ("cases", _librarian_url(view="cases", show_closed=show_closed, hide_auto_replied=hide_auto_replied, page_size=page_size), "待办工单", open_total),
+        ("inbox", _librarian_url(view="inbox", show_closed=show_closed, hide_auto_replied=hide_auto_replied, page_size=page_size), "读者私信", inbox_count),
+        ("feedback", _librarian_url(view="feedback", show_closed=show_closed, hide_auto_replied=hide_auto_replied, page_size=page_size), "意见反馈", feedback_count),
     ]
     links: list[str] = []
     for key, href, label, count in tabs:
@@ -361,14 +383,73 @@ def _render_view_tabs(
     return f'<nav class="view-tabs" aria-label="视图筛选">{"".join(links)}</nav>'
 
 
+def _render_page_size_control(
+    *,
+    active_view: str,
+    show_closed: bool,
+    hide_auto_replied: bool,
+    page_size: int,
+) -> str:
+    preset_links: list[str] = []
+    for preset in PAGE_SIZE_PRESETS:
+        href = _librarian_url(
+            view=active_view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            page_size=preset,
+            explicit_page_size=True,
+        )
+        curr = ' aria-current="true"' if page_size == preset else ""
+        preset_links.append(f'<a href="{href}"{curr}>{preset}</a>')
+    hidden_inputs: list[str] = []
+    if active_view != "all":
+        hidden_inputs.append(f'<input type="hidden" name="view" value="{_esc(active_view)}">')
+    if show_closed:
+        hidden_inputs.append('<input type="hidden" name="show" value="all">')
+    if hide_auto_replied:
+        hidden_inputs.append('<input type="hidden" name="inbox_filter" value="unreplied">')
+    return (
+        '<div class="page-size-control" role="region" aria-label="每页显示条数设置">'
+        '<span class="page-size-label">每页条数</span>'
+        f'<div class="case-filter-toggle page-size-presets" role="group" aria-label="常用每页条数">{"".join(preset_links)}</div>'
+        '<form class="page-size-form" method="get" action="/dashboard/librarian">'
+        f'{"".join(hidden_inputs)}'
+        f'<input class="page-size-input" type="number" name="page_size" min="{MIN_PAGE_SIZE}" max="{MAX_PAGE_SIZE}" value="{page_size}" aria-label="自定义每页条数（{MIN_PAGE_SIZE}-{MAX_PAGE_SIZE}）">'
+        '<button class="button button--xs button--ghost" type="submit">应用</button>'
+        "</form>"
+        "</div>"
+    )
+
+
+def _render_list_paging(
+    *,
+    aria_label: str,
+    current_page: int,
+    total_pages: int,
+    total_items: int,
+    href_for_page: Callable[[int], str],
+) -> str:
+    if total_pages <= 1:
+        return ""
+    parts = [f'<span class="paging-meta">第 {current_page} / {total_pages} 页（共 {total_items} 条）</span>']
+    if current_page > 1:
+        parts.append(f'<a href="{href_for_page(1)}">首页</a>')
+        parts.append(f'<a href="{href_for_page(current_page - 1)}">上一页</a>')
+    if current_page < total_pages:
+        parts.append(f'<a href="{href_for_page(current_page + 1)}">下一页</a>')
+        parts.append(f'<a href="{href_for_page(total_pages)}">末页</a>')
+    return f'<nav class="inbox-paging" aria-label="{_esc(aria_label)}">{"".join(parts)}</nav>'
+
+
 def _render_case_filter_toggle(
     *,
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
 ) -> str:
-    open_href = _librarian_url(view=active_view, show_closed=False, hide_auto_replied=hide_auto_replied)
-    all_href = _librarian_url(view=active_view, show_closed=True, hide_auto_replied=hide_auto_replied)
+    open_href = _librarian_url(view=active_view, show_closed=False, hide_auto_replied=hide_auto_replied, page_size=page_size)
+    all_href = _librarian_url(view=active_view, show_closed=True, hide_auto_replied=hide_auto_replied, page_size=page_size)
     open_curr = ' aria-current="true"' if not show_closed else ""
     all_curr = ' aria-current="true"' if show_closed else ""
     return (
@@ -720,12 +801,26 @@ def _render_closed_cases_section(
     active_view: str,
     can_reply: bool,
     can_draft_preset: bool,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
 ) -> str:
     count = len(closed_cases)
+    safe_size = normalize_page_size(page_size)
+    total_pages = max(1, (count + safe_size - 1) // safe_size)
+    current_page = max(1, min(max(1, int(closed_page)), total_pages))
+    page_items = closed_cases[(current_page - 1) * safe_size : current_page * safe_size]
+    count_label = (
+        f"第 {current_page}/{total_pages} 页 · {count} 条"
+        if total_pages > 1
+        else f"{count} 条"
+    )
     section_head = (
         '<div class="subsection-title closed-cases-head">'
         "<h3>已处理 / 已结案工单</h3>"
-        f"<span>{count} 条</span>"
+        f"<span>{count_label}</span>"
         "</div>"
     )
     if not closed_cases:
@@ -738,7 +833,7 @@ def _render_closed_cases_section(
 
     details_label = _details_summary_label(can_reply=can_reply, can_close=False, is_open=False)
     rows: list[str] = []
-    for case in closed_cases:
+    for case in page_items:
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "已处理工单"), limit=48)
         row_status = str(case.get("status") or "closed").strip().lower()
         is_replied = row_status == "replied"
@@ -796,9 +891,24 @@ def _render_closed_cases_section(
             "</details>"
             "</li>"
         )
+    paging_html = _render_list_paging(
+        aria_label="已结案工单分页",
+        current_page=current_page,
+        total_pages=total_pages,
+        total_items=count,
+        href_for_page=lambda p: _librarian_url(
+            view=active_view,
+            show_closed=True,
+            hide_auto_replied=hide_auto_replied,
+            page_size=safe_size,
+            cases_page=cases_page,
+            closed_page=p,
+            inbox_page=inbox_page,
+        ),
+    )
     return (
         '<div class="closed-cases-section">'
-        f'{section_head}<ol class="queue-list closed-cases-list">{"".join(rows)}</ol>'
+        f'{section_head}<ol class="queue-list closed-cases-list">{"".join(rows)}</ol>{paging_html}'
         "</div>"
     )
 
@@ -813,19 +923,34 @@ def _render_open_todo_panel(
     can_close: bool = True,
     can_draft_preset: bool = False,
     hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
 ) -> str:
     count = len(open_todo)
+    safe_size = normalize_page_size(page_size)
+    total_pages = max(1, (count + safe_size - 1) // safe_size)
+    current_page = max(1, min(max(1, int(cases_page)), total_pages))
+    page_items = open_todo[(current_page - 1) * safe_size : current_page * safe_size]
+
     toggle_html = _render_case_filter_toggle(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        page_size=safe_size,
+    )
+    chip_text = (
+        f"第 {current_page}/{total_pages} 页 · 按等待时长降序 · {count} 条"
+        if total_pages > 1
+        else f"按等待时长降序 · {count} 条"
     )
     header = (
         '<div class="panel-head">'
         '<h2 id="queue-title">普通未结案队列</h2>'
         '<div class="panel-head-actions">'
         f"{toggle_html}"
-        f'<span class="period-chip">按等待时长降序 · {count} 条</span>'
+        f'<span class="period-chip">{chip_text}</span>'
         "</div>"
         "</div>"
     )
@@ -835,6 +960,11 @@ def _render_open_todo_panel(
             active_view=active_view,
             can_reply=can_reply,
             can_draft_preset=can_draft_preset,
+            hide_auto_replied=hide_auto_replied,
+            page_size=safe_size,
+            cases_page=current_page,
+            closed_page=closed_page,
+            inbox_page=inbox_page,
         )
         if show_closed
         else ""
@@ -856,7 +986,7 @@ def _render_open_todo_panel(
     max_wait = max((max(0, _int(case.get("wait_minutes"))) for case in open_todo), default=0)
     details_label = _details_summary_label(can_reply=can_reply, can_close=can_close, is_open=True)
     rows: list[str] = []
-    for case in open_todo:
+    for case in page_items:
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "未命名待办"), limit=48)
         latest_raw = str(case.get("latest_message") or "").strip()
         preview_text = _truncate(latest_raw, limit=68) if latest_raw and latest_raw != summary else ""
@@ -925,9 +1055,24 @@ def _render_open_todo_panel(
             "</li>"
         )
 
+    paging_html = _render_list_paging(
+        aria_label="工单分页",
+        current_page=current_page,
+        total_pages=total_pages,
+        total_items=count,
+        href_for_page=lambda p: _librarian_url(
+            view=active_view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            page_size=safe_size,
+            cases_page=p,
+            closed_page=closed_page,
+            inbox_page=inbox_page,
+        ),
+    )
     return (
         f'<section class="{panel_cls}" aria-labelledby="queue-title">'
-        f'{header}<ol class="queue-list">{"".join(rows)}</ol>{closed_html}'
+        f'{header}<ol class="queue-list">{"".join(rows)}</ol>{paging_html}{closed_html}'
         "</section>"
     )
 
@@ -1135,6 +1280,10 @@ def render_librarian_workbench(
     notice_kind: str = "info",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
@@ -1277,15 +1426,25 @@ def render_librarian_workbench(
         "</details>"
     )
 
+    safe_page_size = normalize_page_size(page_size)
     parts.append(
-        _render_view_tabs(
+        '<div class="workbench-bar">'
+        + _render_view_tabs(
             active_view=view,
             open_total=open_total,
             feedback_count=len(recent_feedbacks),
             inbox_count=inbox_count,
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
+            page_size=safe_page_size,
         )
+        + _render_page_size_control(
+            active_view=view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            page_size=safe_page_size,
+        )
+        + "</div>"
     )
 
     grid_parts: list[str] = []
@@ -1301,6 +1460,10 @@ def render_librarian_workbench(
                 can_close=can_close,
                 can_draft_preset=can_draft_preset,
                 hide_auto_replied=hide_auto_replied,
+                page_size=safe_page_size,
+                cases_page=cases_page,
+                closed_page=closed_page,
+                inbox_page=inbox_page,
             )
         )
     if show_inbox:

@@ -1897,15 +1897,48 @@ class SupportStore:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def count_librarian_inbox(self, *, hide_auto_replied: bool = False) -> int:
+        """Return total count of retained reader messages matching the librarian inbox filter."""
+        with self._lock:
+            now = float(self._clock())
+            clauses = [
+                "ie.reader_id <> ''",
+                "ie.msg_type <> 'event'",
+                "ie.event = ''",
+                "ie.received_at_epoch >= ?",
+                "(ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)",
+            ]
+            params: list[Any] = [now - DEFAULT_RETENTION_SECONDS, now]
+            if hide_auto_replied:
+                clauses.append(
+                    f"""NOT EXISTS (
+                        SELECT 1
+                        FROM outbound_replies AS o
+                        WHERE o.status = 'sent'
+                          AND {_INBOX_AUTO_REPLY_MATCH_SQL}
+                    )"""
+                )
+            row = self._conn.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM inbound_events AS ie
+                WHERE {' AND '.join(clauses)}
+                """,
+                tuple(params),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
     def list_librarian_inbox(
         self,
         *,
         before: int | None = None,
         limit: int = 50,
+        offset: int = 0,
         hide_auto_replied: bool = False,
     ) -> list[dict[str, Any]]:
         """Return retained reader messages for librarian inbox pages without exposing reader_id."""
         bounded = max(1, min(limit, 200))
+        safe_offset = max(0, int(offset))
         with self._lock:
             now = float(self._clock())
             clauses = [
@@ -1928,7 +1961,7 @@ class SupportStore:
                           AND {_INBOX_AUTO_REPLY_MATCH_SQL}
                     )"""
                 )
-            params.append(bounded)
+            params.extend((bounded, safe_offset))
             rows = self._conn.execute(
                 f"""
                 SELECT ie.seq, ie.received_at_utc, ie.msg_type, ie.content,
@@ -1936,7 +1969,7 @@ class SupportStore:
                 FROM inbound_events AS ie
                 WHERE {' AND '.join(clauses)}
                 ORDER BY ie.seq DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
                 tuple(params),
             ).fetchall()
@@ -2932,7 +2965,7 @@ class SupportStore:
                 FROM staff_cases
                 WHERE status = 'open' AND case_kind <> 'emergency'
                 ORDER BY created_at_epoch ASC, case_id ASC
-                LIMIT 100
+                LIMIT 500
                 """
             ).fetchall()
 
@@ -2953,11 +2986,11 @@ class SupportStore:
                 FROM staff_cases
                 WHERE status = 'replied'
                 ORDER BY updated_at_epoch DESC, case_id DESC
-                LIMIT 50
+                LIMIT 200
                 """
             ).fetchall()
 
-            closed_detail_rows = (list(replied_rows) + list(all_closed_rows))[:50] if include_closed else []
+            closed_detail_rows = (list(replied_rows) + list(all_closed_rows))[:500] if include_closed else []
             msg_case_ids = (
                 [int(r["case_id"]) for r in open_emerg_rows]
                 + [int(r["case_id"]) for r in open_todo_rows]

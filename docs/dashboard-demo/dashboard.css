@@ -2221,13 +2221,75 @@ textarea.form-control {
 
 .inbox-paging {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 12px;
+  gap: 8px 12px;
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px solid var(--rule);
   font-size: 12.5px;
+}
+
+.inbox-paging .paging-meta {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.workbench-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-bottom: 14px;
+}
+
+.workbench-bar > .view-tabs {
+  margin-bottom: 0;
+}
+
+.page-size-control {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.page-size-label {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.page-size-presets a {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.page-size-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+}
+
+.page-size-input {
+  width: 58px;
+  height: 27px;
+  padding: 2px 6px;
+  border: 1px solid var(--rule-strong, var(--rule));
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.page-size-input:focus {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
 }
 
 .inbox-paging a {

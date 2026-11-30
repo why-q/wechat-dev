@@ -527,6 +527,70 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", html_out)
         self.assertIsNone(re.search(r"<[^>]*\bon[a-z]+\s*=", html_out, re.IGNORECASE))
 
+    def test_cases_pagination_and_custom_page_size_control(self):
+        open_todo = [
+            {
+                "case_id": idx + 1,
+                "case_kind": "staff_todo",
+                "summary": f"待办工单 #{idx + 1:02d}",
+                "latest_message": f"读者咨询 #{idx + 1:02d}",
+                "wait_minutes": 60 - idx,
+                "created_hm": "10:00",
+            }
+            for idx in range(25)
+        ]
+        closed_cases = [
+            {
+                "case_id": 500 + idx,
+                "case_kind": "staff_todo",
+                "status": "closed",
+                "summary": f"已结工单 #{idx + 1:02d}",
+                "latest_message": f"结案消息 #{idx + 1:02d}",
+                "closed_at_utc8": "2026-11-30 12:00",
+            }
+            for idx in range(15)
+        ]
+        analytics = _sample_analytics()
+        analytics["open_todo"] = open_todo
+        analytics["closed_cases"] = closed_cases
+        analytics["open_counts"] = {"total": 25, "emergency": 0, "staff_todo": 25}
+
+        p1 = render_librarian_workbench(
+            analytics,
+            inbox_html="",
+            active_view="all",
+            show_closed=True,
+            page_size=20,
+            cases_page=1,
+            closed_page=1,
+        )
+        self.assertIn("每页条数", p1)
+        self.assertIn('name="page_size"', p1)
+        self.assertIn('aria-current="true">20</a>', p1)
+        self.assertIn("第 1 / 2 页（共 25 条）", p1)
+        self.assertIn("待办工单 #01", p1)
+        self.assertIn("待办工单 #20", p1)
+        self.assertNotIn("待办工单 #21", p1)
+        self.assertIn("cases_page=2", p1)
+        self.assertIn("page_size=20", p1)
+
+        p2 = render_librarian_workbench(
+            analytics,
+            inbox_html="",
+            active_view="all",
+            show_closed=True,
+            page_size=10,
+            cases_page=3,
+            closed_page=2,
+        )
+        self.assertIn("第 3 / 3 页（共 25 条）", p2)
+        self.assertIn("待办工单 #21", p2)
+        self.assertIn("待办工单 #25", p2)
+        self.assertNotIn("待办工单 #20", p2)
+        self.assertIn("第 2 / 2 页（共 15 条）", p2)
+        self.assertIn("已结工单 #11", p2)
+        self.assertNotIn("已结工单 #10", p2)
+
 
 if __name__ == "__main__":
     unittest.main()
