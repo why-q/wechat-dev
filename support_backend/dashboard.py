@@ -78,6 +78,12 @@ from .monitor import (
     SERVICE_SPECS_BY_KEY,
     ServiceMonitor,
 )
+from .notifications import (
+    NOTIFICATION_SCRIPT,
+    NOTIFICATION_SCRIPT_SHA256,
+    render_notification_sidebar_control,
+    render_notification_toast_region,
+)
 from .preset_workflow import (
     audit_preset_for_publish,
     evaluate_and_generate_preset_proposal,
@@ -310,11 +316,12 @@ def _csp_headers(*script_hashes: str) -> dict[str, str]:
 
 
 _THEME_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256)
-_ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
-_LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
-_EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
-_RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
-_MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
+_PAGE_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256)
+_ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
+_LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
+_EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
+_RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
+_MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
 _TRASH_ICON_SVG = (
     '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
     'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -936,6 +943,15 @@ def _render_theme_switcher(*, theme: str, next_path: str) -> str:
     )
 
 
+def _open_case_counts(store: SupportStore | None) -> dict[str, int]:
+    if store is None:
+        return {"open_count": 0, "emergency_count": 0, "todo_count": 0}
+    try:
+        return store.get_open_case_counts()
+    except Exception:
+        return {"open_count": 0, "emergency_count": 0, "todo_count": 0}
+
+
 def _page_frame(
     *,
     principal: DashboardPrincipal,
@@ -946,6 +962,7 @@ def _page_frame(
     extra_css: str = "",
     theme: str = "system",
     current_path: str = "/dashboard/librarian",
+    open_case_counts: Mapping[str, int] | None = None,
 ) -> str:
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -963,6 +980,11 @@ def _page_frame(
     if principal.is_admin:
         nav_items.append(("users", "/dashboard/admin/users", "账号权限"))
 
+    can_notify = principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH)
+    counts = open_case_counts or {}
+    open_count = max(0, int(counts.get("open_count", 0) or 0))
+    emergency_count = max(0, int(counts.get("emergency_count", 0) or 0))
+
     links = []
     active_label = footer
     for name, href, label in nav_items:
@@ -970,14 +992,30 @@ def _page_frame(
         if active == name:
             active_label = label
         icon = _NAV_ICONS.get(name, "")
-        links.append(f'<a href="{href}"{current}>{icon}<span>{label}</span></a>')
+        badge_html = ""
+        if name == "librarian" and can_notify:
+            badge_cls = "nav-count nav-count--urgent" if emergency_count > 0 else "nav-count"
+            hidden_attr = "" if open_count > 0 else " hidden"
+            badge_text = "99+" if open_count > 99 else (str(open_count) if open_count > 0 else "")
+            badge_html = f'<span class="{badge_cls}" data-notif-open-badge{hidden_attr}>{badge_text}</span>'
+        links.append(f'<a href="{href}"{current}>{icon}<span>{label}</span>{badge_html}</a>')
     navigation = "".join(links)
     home_href = "/dashboard/librarian" if principal.has_permission(PERM_VIEW_WORKBENCH) else "/dashboard/admin"
     style_tag = _inline_css_tag(extra_css=extra_css)
     font_preload = _font_preload_tag()
     font_preload_line = f"\n  {font_preload}" if font_preload else ""
-    theme_script_tag = f"<script>{_THEME_SWITCH_SCRIPT}</script>"
-    script_tag = f"{theme_script_tag}<script>{script}</script>" if script else theme_script_tag
+    script_parts = [f"<script>{_THEME_SWITCH_SCRIPT}</script>"]
+    if can_notify:
+        script_parts.append(f"<script>{NOTIFICATION_SCRIPT}</script>")
+    if script:
+        script_parts.append(f"<script>{script}</script>")
+    script_tag = "".join(script_parts)
+    notif_control_html = (
+        render_notification_sidebar_control(open_count=open_count, emergency_count=emergency_count)
+        if can_notify
+        else ""
+    )
+    notif_toasts_html = render_notification_toast_region() if can_notify else ""
     user_label = principal.display_name or principal.username
     avatar_char = (user_label or "馆")[:1].upper()
     role_text = "管理员" if principal.is_admin else "馆员"
@@ -1020,6 +1058,7 @@ def _page_frame(
         <nav class="role-switch" aria-label="工作视图">{navigation}</nav>
       </div>
       <div class="masthead-right sidebar-footer">
+        {notif_control_html}
         {theme_switcher}
         <div class="nav-user">
           <span class="nav-avatar" aria-hidden="true">{_escape(avatar_char)}</span>
@@ -1052,6 +1091,7 @@ def _page_frame(
       <footer class="footer"><span>{_escape(footer)}</span><span>仅授权馆员访问 · 页面不缓存</span></footer>
     </div>
   </div>
+  {notif_toasts_html}
   {script_tag}
 </body>
 </html>"""
@@ -1339,6 +1379,7 @@ def _admin_dashboard(
         script=_ADMIN_ALLOWLIST_SCRIPT,
         theme=theme,
         current_path=current_path,
+        open_case_counts=_open_case_counts(store),
     )
 
 
@@ -1456,6 +1497,7 @@ def _librarian_dashboard(
         script=_LIBRARIAN_TABS_SCRIPT,
         theme=theme,
         current_path=current_path,
+        open_case_counts=_open_case_counts(store),
     )
 
 
@@ -2110,6 +2152,45 @@ def create_dashboard_router(
         resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/dashboard/", secure=True, httponly=True, samesite="lax")
         return resp
 
+    @router.get("/dashboard/notifications/poll")
+    async def poll_dashboard_notifications(request: Request) -> Response:
+        principal, error = _authenticate_principal(
+            request,
+            settings,
+            any_permissions=(PERM_VIEW_WORKBENCH,),
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        after_values = request.query_params.getlist("after_id")
+        if len(after_values) > 1:
+            return _plain_error(400, "invalid notification cursor")
+        after_id: int | None = None
+        if after_values and after_values[0].strip() != "":
+            try:
+                after_id = int(after_values[0].strip())
+            except ValueError:
+                return _plain_error(400, "invalid notification cursor")
+            if after_id < 0 or after_id > _MAX_SQLITE_INTEGER:
+                return _plain_error(400, "invalid notification cursor")
+
+        limit_raw = request.query_params.get("limit", "20").strip()
+        try:
+            limit = int(limit_raw) if limit_raw else 20
+        except ValueError:
+            return _plain_error(400, "invalid notification limit")
+        limit = max(1, min(50, limit))
+
+        payload = await asyncio.to_thread(
+            store.poll_manual_reply_notifications,
+            after_id=after_id,
+            limit=limit,
+        )
+        return JSONResponse(payload, headers=_SECURITY_HEADERS)
+
     @router.get("/dashboard/librarian")
     async def librarian_dashboard(request: Request) -> Response:
         principal, error = _authenticate_principal(
@@ -2581,6 +2662,7 @@ def create_dashboard_router(
                 extra_css=RAG_DOCS_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                open_case_counts=_open_case_counts(store),
             ),
             headers=_RAG_SECURITY_HEADERS,
         )
@@ -2793,8 +2875,9 @@ def create_dashboard_router(
                 extra_css=RAG_DOCS_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                open_case_counts=_open_case_counts(store),
             ),
-            headers=_SECURITY_HEADERS,
+            headers=_PAGE_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/admin/rag/staged/edit")
@@ -2863,8 +2946,9 @@ def create_dashboard_router(
                 extra_css=RAG_DOCS_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                open_case_counts=_open_case_counts(store),
             ),
-            headers=_SECURITY_HEADERS,
+            headers=_PAGE_SECURITY_HEADERS,
         )
 
     @router.get("/dashboard/admin/monitor")
@@ -2905,6 +2989,7 @@ def create_dashboard_router(
                 extra_css=MONITOR_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/monitor"),
+                open_case_counts=_open_case_counts(_store_from_request(request)),
             ),
             headers=_MONITOR_SECURITY_HEADERS,
         )
@@ -3004,8 +3089,9 @@ def create_dashboard_router(
                 footer="账号权限管理",
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/users"),
+                open_case_counts=_open_case_counts(store),
             ),
-            headers=_THEME_SECURITY_HEADERS,
+            headers=_PAGE_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/admin/users/create")
@@ -3141,8 +3227,9 @@ def create_dashboard_router(
                 footer="标准模板审核",
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/presets"),
+                open_case_counts=_open_case_counts(store),
             ),
-            headers=_THEME_SECURITY_HEADERS,
+            headers=_PAGE_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/presets/drafts/{draft_id}/save")
@@ -3534,8 +3621,9 @@ def create_dashboard_router(
                 extra_css=EVAL_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/eval"),
+                open_case_counts=_open_case_counts(_store_from_request(request)),
             ),
-            headers=_EVAL_SECURITY_HEADERS if is_eval_running else _THEME_SECURITY_HEADERS,
+            headers=_EVAL_SECURITY_HEADERS if is_eval_running else _PAGE_SECURITY_HEADERS,
         )
 
     @router.get("/dashboard/eval/status")
@@ -3726,8 +3814,9 @@ def create_dashboard_router(
                 extra_css=EVAL_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/eval?tab=sandbox"),
+                open_case_counts=_open_case_counts(_store_from_request(request)),
             ),
-            headers=_THEME_SECURITY_HEADERS,
+            headers=_PAGE_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/eval/candidates/scan")
