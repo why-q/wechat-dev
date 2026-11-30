@@ -7,6 +7,8 @@ import base64
 import binascii
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 from functools import lru_cache
 import hashlib
 import hmac
@@ -47,6 +49,14 @@ from .dashboard_pages import (
     render_admin_users_page,
     render_login_page,
     render_presets_review_page,
+)
+from .dashboard_rag import (
+    RAG_DOCS_EXTRA_CSS,
+    VALID_RAG_TABS,
+    delete_staged_markdown_file,
+    load_rag_document_inventory,
+    render_admin_rag_page,
+    save_uploaded_markdown_files,
 )
 from .db import SupportStore
 from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
@@ -179,6 +189,7 @@ _FAVICON_DATA_URI = (
 )
 _MAX_FORM_BYTES = 4096
 _MAX_RICH_FORM_BYTES = 65536
+_MAX_UPLOAD_REQUEST_BYTES = 4 * 1024 * 1024
 _MAX_IDENTIFIER_LENGTH = 255
 _MAX_NOTE_LENGTH = 500
 _MAX_SQLITE_INTEGER = 2**63 - 1
@@ -626,6 +637,14 @@ _NAV_ICONS = {
         '<circle cx="11.5" cy="4.5" r="1"/>'
         "</svg>"
     ),
+    "rag": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M2.5 3.2A1.7 1.7 0 0 1 4.2 1.5H13v12H4.2a1.7 1.7 0 0 0-1.7 1.5V3.2Z"/>'
+        '<path d="M2.5 13.5A1.5 1.5 0 0 1 4 12h9"/>'
+        '<path d="M5.5 5h5M5.5 8h4"/>'
+        "</svg>"
+    ),
 }
 
 
@@ -645,6 +664,8 @@ def _page_frame(
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
     if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
         nav_items.append(("presets", "/dashboard/presets", "标准模板"))
+    if principal.is_admin:
+        nav_items.append(("rag", "/dashboard/admin/rag", "RAG 文档"))
     if principal.is_admin:
         nav_items.append(("eval", "/dashboard/eval", "评测工作台"))
     if principal.is_admin:
@@ -1213,6 +1234,123 @@ def _redirect_presets(result: str, *, tab: str = "draft") -> RedirectResponse:
         status_code=303,
         headers=_SECURITY_HEADERS,
     )
+
+
+def _redirect_rag(
+    result: str,
+    *,
+    tab: str = "all",
+    saved: int | None = None,
+    skipped: int | None = None,
+) -> RedirectResponse:
+    safe_tab = tab if tab in VALID_RAG_TABS else "all"
+    params = [f"tab={safe_tab}", f"result={quote(result, safe='-_')}"]
+    if saved is not None:
+        params.append(f"saved={max(0, int(saved))}")
+    if skipped is not None:
+        params.append(f"skipped={max(0, int(skipped))}")
+    return RedirectResponse(
+        f"/dashboard/admin/rag?{'&'.join(params)}",
+        status_code=303,
+        headers=_SECURITY_HEADERS,
+    )
+
+
+def _rag_paths_from_request(
+    request: Request, store: SupportStore | None
+) -> tuple[Path, Path | None, Path | None, Path]:
+    responder = _responder_from_request(request)
+    corpus_dir = getattr(responder, "corpus_dir", None)
+    if not isinstance(corpus_dir, Path):
+        corpus_dir = Path(os.environ.get("SUPPORT_CORPUS_DIR", "rag-poc/corpus"))
+
+    dynamic_presets_dir = _dynamic_presets_dir(request, store)
+
+    knowledge = getattr(responder, "knowledge_responder", None)
+    index_dir = getattr(knowledge, "index_dir", None)
+    if not isinstance(index_dir, Path):
+        index_raw = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
+        index_dir = Path(index_raw) if index_raw else None
+
+    article_store = getattr(request.app.state, "article_store", None)
+    staged_dir = getattr(article_store, "root_dir", None)
+    if not isinstance(staged_dir, Path):
+        articles_raw = os.environ.get("SUPPORT_ARTICLES_DIR", "").strip()
+        if articles_raw:
+            staged_dir = Path(articles_raw)
+        elif store is not None:
+            staged_dir = store.db_path.parent / "articles"
+        else:
+            staged_dir = Path("data/articles")
+    return corpus_dir, dynamic_presets_dir, index_dir, staged_dir
+
+
+async def _read_multipart_uploads(
+    request: Request,
+    *,
+    max_bytes: int = _MAX_UPLOAD_REQUEST_BYTES,
+) -> tuple[dict[str, str], list[tuple[str, bytes]], int]:
+    """Parse ``multipart/form-data`` using stdlib email parser with strict size cap."""
+    content_type = request.headers.get("content-type", "")
+    if not content_type.lower().startswith("multipart/form-data"):
+        return {}, [], 400
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > max_bytes:
+            return {}, [], 413
+        body.extend(chunk)
+    if not body:
+        return {}, [], 400
+
+    raw_mime = (
+        f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="ignore")
+        + bytes(body)
+    )
+    try:
+        message = BytesParser(policy=email_default_policy).parsebytes(raw_mime)
+    except Exception:
+        return {}, [], 400
+    if not message.is_multipart():
+        return {}, [], 400
+
+    fields: dict[str, str] = {}
+    uploads: list[tuple[str, bytes]] = []
+    for part in message.iter_parts():
+        field_name = part.get_param("name", header="content-disposition")
+        if not isinstance(field_name, str) or not field_name:
+            continue
+        filename = part.get_filename()
+        payload_bytes = part.get_payload(decode=True)
+        if payload_bytes is None:
+            raw_content = part.get_payload()
+            payload_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else b""
+        if filename is not None:
+            if filename.strip() or payload_bytes:
+                uploads.append((filename, payload_bytes))
+        else:
+            fields[field_name] = payload_bytes.decode("utf-8", errors="replace").strip()
+    return fields, uploads, 200
+
+
+def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
+    result = (params.get("result") or "").strip().lower()
+    if not result:
+        return "", "info"
+    saved = params.get("saved", "0")
+    skipped = params.get("skipped", "0")
+    if result == "uploaded":
+        if skipped.isdigit() and int(skipped) > 0:
+            return f"已成功导入 {saved} 篇 Markdown 文档到暂存区，跳过 {skipped} 个无效文件。", "warn"
+        return f"已成功导入 {saved} 篇 Markdown 文档到暂存区（未自动改动线上向量索引）。", "success"
+    if result == "upload-empty":
+        return "没有可保存的有效 .md 文件（仅支持 UTF-8 编码、≤ 512 KiB 的 .md / .markdown 文件）。", "error"
+    if result == "upload-too-large":
+        return "上传总大小超过 4 MiB 上限，请分批上传。", "error"
+    if result == "deleted":
+        return "已从暂存区移除该文档。", "success"
+    if result == "not-found":
+        return "未找到指定的暂存文档或文件名不合法。", "error"
+    return "", "info"
 
 
 def _active_preset_catalog(request: Request) -> PresetCatalog:
@@ -1806,6 +1944,97 @@ def create_dashboard_router(
             ),
             headers=_ADMIN_SECURITY_HEADERS,
         )
+
+    @router.get("/dashboard/admin/rag")
+    async def admin_rag_docs_page(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        store = _store_from_request(request)
+        corpus_dir, dynamic_presets_dir, index_dir, staged_dir = _rag_paths_from_request(request, store)
+        inventory = await asyncio.to_thread(
+            load_rag_document_inventory,
+            corpus_dir=corpus_dir,
+            dynamic_presets_dir=dynamic_presets_dir,
+            index_dir=index_dir,
+            staged_dir=staged_dir,
+        )
+        tab = request.query_params.get("tab", "all").strip().lower()
+        if tab not in VALID_RAG_TABS:
+            tab = "all"
+        query = request.query_params.get("q", "").strip()[:120]
+        notice, notice_kind = _rag_notice_from_params(request.query_params)
+        main = (
+            _compact_page_head(
+                title="RAG 文档与知识卡片",
+                subtitle="全量查看 0. 向量分块、1. 固定卡片、9. 背景资料与暂存上传文档",
+                tag="管理员专属",
+            )
+            + render_admin_rag_page(
+                inventory,
+                active_tab=tab,
+                query=query,
+                notice=notice,
+                notice_kind=notice_kind,
+            )
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="RAG 文档库",
+                extra_css=RAG_DOCS_EXTRA_CSS,
+            )
+        )
+
+    @router.post("/dashboard/admin/rag/upload")
+    async def admin_rag_upload_markdown(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        fields, uploads, status = await _read_multipart_uploads(request)
+        if status == 413:
+            return _redirect_rag("upload-too-large", tab="staged")
+        if status != 200:
+            return _plain_error(400, "invalid multipart form")
+
+        store = _store_from_request(request)
+        _, _, _, staged_dir = _rag_paths_from_request(request, store)
+        clean_obsidian = fields.get("clean_obsidian", "").lower() in {"1", "true", "on", "yes"}
+        outcome = await asyncio.to_thread(
+            save_uploaded_markdown_files,
+            staged_dir,
+            uploads,
+            clean_obsidian=clean_obsidian,
+        )
+        if outcome["saved"] <= 0:
+            return _redirect_rag("upload-empty", tab="staged")
+        return _redirect_rag(
+            "uploaded",
+            tab="staged",
+            saved=outcome["saved"],
+            skipped=outcome["skipped"],
+        )
+
+    @router.post("/dashboard/admin/rag/staged/delete")
+    async def admin_rag_delete_staged(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        filename = form.get("filename", "").strip()
+        tab = form.get("tab", "staged").strip().lower()
+        store = _store_from_request(request)
+        _, _, _, staged_dir = _rag_paths_from_request(request, store)
+        deleted = await asyncio.to_thread(delete_staged_markdown_file, staged_dir, filename)
+        return _redirect_rag("deleted" if deleted else "not-found", tab=tab if tab in VALID_RAG_TABS else "staged")
 
     @router.get("/dashboard/admin/users")
     async def admin_users_page(request: Request) -> Response:
