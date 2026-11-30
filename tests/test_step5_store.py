@@ -154,8 +154,8 @@ class Step5StoreTests(unittest.TestCase):
 
         store = SupportStore(self.db_path)
         try:
-            self.assertEqual(SCHEMA_VERSION, 5)
-            self.assertEqual(store.overview_metrics()["schema_version"], 5)
+            self.assertGreaterEqual(SCHEMA_VERSION, 5)
+            self.assertEqual(store.overview_metrics()["schema_version"], SCHEMA_VERSION)
 
             # Verify migrated columns and new tables exist.
             cases = store.list_staff_cases(status="open")

@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -194,6 +194,38 @@ class ClarificationSnapshot:
             "asked_at_utc": self.asked_at_utc,
             "expires_at_epoch": self.expires_at_epoch,
             "consumed_at_utc": self.consumed_at_utc,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceHealthCheckSnapshot:
+    """Recorded result of a single built-in service or API health probe."""
+
+    check_id: int
+    service_key: str
+    probe_mode: str
+    status: str
+    latency_ms: int | None
+    http_status: int | None
+    error_code: str
+    summary: str
+    detail: dict[str, Any]
+    checked_at_epoch: float
+    checked_at_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check_id": self.check_id,
+            "service_key": self.service_key,
+            "probe_mode": self.probe_mode,
+            "status": self.status,
+            "latency_ms": self.latency_ms,
+            "http_status": self.http_status,
+            "error_code": self.error_code,
+            "summary": self.summary,
+            "detail": dict(self.detail),
+            "checked_at_epoch": self.checked_at_epoch,
+            "checked_at_utc": self.checked_at_utc,
         }
 
 
@@ -458,4 +490,24 @@ CREATE TABLE IF NOT EXISTS triage_feedback (
 
 CREATE INDEX IF NOT EXISTS idx_triage_feedback_updated
     ON triage_feedback(updated_at_epoch DESC);
+
+CREATE TABLE IF NOT EXISTS service_health_checks (
+    check_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    service_key TEXT NOT NULL,
+    probe_mode TEXT NOT NULL DEFAULT 'light',
+    status TEXT NOT NULL,
+    latency_ms INTEGER,
+    http_status INTEGER,
+    error_code TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    checked_at_epoch REAL NOT NULL,
+    checked_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_health_checks_service_time
+    ON service_health_checks(service_key, checked_at_epoch DESC, check_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_health_checks_time
+    ON service_health_checks(checked_at_epoch DESC, check_id DESC);
 """
