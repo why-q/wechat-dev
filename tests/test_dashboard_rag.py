@@ -16,6 +16,7 @@ from support_backend.dashboard_rag import (
     delete_staged_markdown_file,
     load_rag_document_inventory,
     save_uploaded_markdown_files,
+    validate_preset_markdown,
     validate_staged_markdown,
 )
 from support_backend.db import SupportStore
@@ -603,6 +604,311 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual(after_page.status_code, 200)
         self.assertIn("格式校验通过，已保存暂存 Markdown 文档。", after_page.text)
         self.assertIn("更新后标题", after_page.text)
+
+    def test_validate_preset_markdown_strict_rules(self):
+        # Add a second preset to test cross-preset alias collision.
+        (self.corpus_dir / "1. 图书续借.md").write_text(
+            "---\nid: book-renewal\ntitle: 图书续借\naliases:\n  - 怎么续借\n"
+            "applicability: 图书续借\n---\n在线续借一次 15 天。\n",
+            encoding="utf-8",
+        )
+        catalog = PresetCatalog.from_corpus_dirs(self.corpus_dir, self.dynamic_presets_dir)
+
+        valid_md = (
+            "---\n"
+            'id: "opening-hours"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            '  - "周末开馆时间"\n'
+            'applicability: "常规开闭馆时间咨询"\n'
+            "---\n"
+            "## 日常开放\n\n"
+            "每天 **8:00-22:30** 开放，详情见 [图书馆官网](https://www.lib.stu.edu.cn/)。\n\n"
+            "| 区域 | 时间 |\n"
+            "| --- | --- |\n"
+            "| 主馆 | 8:00-22:30 |\n"
+        )
+        ok_res = validate_preset_markdown(
+            valid_md,
+            expected_preset_id="opening-hours",
+            catalog=catalog,
+        )
+        self.assertTrue(ok_res.ok, ok_res.errors)
+        self.assertEqual(ok_res.title, "开馆时间")
+        self.assertEqual(ok_res.aliases, ("几点开门", "周末开馆时间"))
+
+        # Every built-in production 1.*.md preset must pass strict validation.
+        repo_corpus = Path(__file__).resolve().parent.parent / "rag-poc" / "corpus"
+        if repo_corpus.is_dir():
+            prod_catalog = PresetCatalog.from_corpus_dir(repo_corpus)
+            for preset in prod_catalog.presets:
+                raw_text = preset.source_path.read_text(encoding="utf-8")
+                res = validate_preset_markdown(
+                    raw_text,
+                    expected_preset_id=preset.preset_id,
+                    catalog=prod_catalog,
+                )
+                self.assertTrue(res.ok, f"{preset.preset_id} failed: {res.errors}")
+
+        # Mismatched id + alias collision + multiple Markdown syntax errors must all be caught.
+        bad_md = (
+            "---\n"
+            'id: "hijacked-id"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "怎么续借"\n'
+            'applicability: "测试"\n'
+            "---\n"
+            "#无空格标题\n"
+            "####### 超深标题\n"
+            "行内代码 `未闭合\n"
+            "未闭合 **加粗\n"
+            "空链接 [点击]() 和 [危险](javascript:alert(1))\n"
+            "<script>alert(1)</script>\n"
+            "| A | B |\n"
+            "| --- | --- |\n"
+            "| 只有一列 |\n"
+            "```text\n未闭合围栏\n"
+        )
+        bad_res = validate_preset_markdown(
+            bad_md,
+            expected_preset_id="opening-hours",
+            catalog=catalog,
+        )
+        self.assertFalse(bad_res.ok)
+        joined = "\n".join(bad_res.errors)
+        self.assertIn("不允许篡改卡片 ID", joined)
+        self.assertIn("冲突", joined)
+        self.assertIn("缺少空格", joined)
+        self.assertIn("超过 6 级", joined)
+        self.assertIn("反引号", joined)
+        self.assertIn("加粗标记", joined)
+        self.assertIn("空目标", joined)
+        self.assertIn("javascript:", joined)
+        self.assertIn("原始 HTML", joined)
+        self.assertIn("表格列数", joined)
+        self.assertIn("围栏", joined)
+
+        # Bad YAML syntax fails cleanly with line/column.
+        bad_yaml = "---\nid: opening-hours\ntitle: [unclosed\n---\n正文内容。\n"
+        yaml_res = validate_preset_markdown(
+            bad_yaml,
+            expected_preset_id="opening-hours",
+            catalog=catalog,
+        )
+        self.assertFalse(yaml_res.ok)
+        self.assertTrue(any("YAML" in err for err in yaml_res.errors))
+
+        # Non-blocking warnings: image + WeChat > 1800 bytes + duplicate alias.
+        warn_md = (
+            "---\n"
+            'id: "opening-hours"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            '  - "几点开门？"\n'
+            'applicability: ""\n'
+            "---\n"
+            "![示意图](https://www.lib.stu.edu.cn/pic.png)\n\n"
+            + ("馆藏开放时间说明" * 120)
+            + "\n"
+        )
+        warn_res = validate_preset_markdown(
+            warn_md,
+            expected_preset_id="opening-hours",
+            catalog=catalog,
+        )
+        self.assertTrue(warn_res.ok, warn_res.errors)
+        self.assertEqual(warn_res.aliases, ("几点开门",))
+        warn_joined = "\n".join(warn_res.warnings)
+        self.assertIn("图片", warn_joined)
+        self.assertIn("1800", warn_joined)
+
+    def test_preset_manual_edit_readonly_validate_save_and_hot_reload(self):
+        from urllib.parse import urlencode
+
+        reload_calls: list[int] = []
+
+        def _reload_presets():
+            reload_calls.append(1)
+            self.app.state.support_responder.preset_catalog = PresetCatalog.from_corpus_dirs(
+                self.corpus_dir,
+                self.dynamic_presets_dir,
+            )
+
+        self.app.state.support_responder.reload_presets = _reload_presets
+
+        # 1) Default list page is read-only (no textarea) and renders the Edit button.
+        list_resp = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag",
+            query="tab=presets",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(list_resp.status_code, 200)
+        self.assertNotIn("<textarea", list_resp.text)
+        self.assertIn(
+            "/dashboard/admin/rag/presets/edit?preset_id=opening-hours&tab=presets",
+            list_resp.text,
+        )
+
+        # 2) Librarian cannot access preset editor.
+        lib_resp = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag/presets/edit",
+            query="preset_id=opening-hours",
+            headers=self.librarian_auth,
+        )
+        self.assertEqual(lib_resp.status_code, 403)
+
+        # 3) Admin opens preset editor with existing Markdown prefilled.
+        edit_get = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag/presets/edit",
+            query="preset_id=opening-hours&tab=presets",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(edit_get.status_code, 200)
+        self.assertIn("<textarea", edit_get.text)
+        self.assertIn("每天 8:00-22:30 开放。", edit_get.text)
+
+        # 4) Missing Origin header fails CSRF check.
+        csrf_fail = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/presets/edit",
+            body=urlencode(
+                {
+                    "preset_id": "opening-hours",
+                    "tab": "presets",
+                    "action": "save",
+                    "markdown_content": "invalid",
+                }
+            ).encode("utf-8"),
+            headers={
+                **self.admin_auth,
+                "content-type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(csrf_fail.status_code, 403)
+
+        # 5) Attempting to save invalid Markdown returns 422, refuses disk write, keeps user draft.
+        invalid_md = (
+            "---\n"
+            "id: opening-hours\n"
+            "title: 开馆时间\n"
+            "aliases:\n"
+            "  - 几点开门\n"
+            "applicability: 常规开馆\n"
+            "---\n"
+            "#缺少空格\n"
+            "未闭合 **加粗文本\n"
+        )
+        bad_save = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/presets/edit",
+            body=urlencode(
+                {
+                    "preset_id": "opening-hours",
+                    "tab": "presets",
+                    "action": "save",
+                    "markdown_content": invalid_md,
+                }
+            ).encode("utf-8"),
+            headers={
+                **self.admin_auth,
+                "origin": _PUBLIC_ORIGIN,
+                "content-type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(bad_save.status_code, 422)
+        self.assertIn("Markdown 格式校验未通过，未保存更改", bad_save.text)
+        self.assertIn("缺少空格", bad_save.text)
+        self.assertIn("加粗标记", bad_save.text)
+        self.assertIn("未闭合 **加粗文本", bad_save.text)
+        self.assertEqual(list(self.dynamic_presets_dir.glob("1.*.md")), [])
+        self.assertEqual(reload_calls, [])
+
+        # 6) Validate-only passes (200) without touching disk or reloading.
+        valid_md = (
+            "---\n"
+            'id: "opening-hours"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            '  - "周日几点开馆"\n'
+            'applicability: "常规开闭馆时间咨询"\n'
+            "---\n"
+            "## 日常开放时间\n\n"
+            "每天 **7:30-22:30** 开放（手工修订版）。\n"
+        )
+        val_ok = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/presets/edit",
+            body=urlencode(
+                {
+                    "preset_id": "opening-hours",
+                    "tab": "presets",
+                    "action": "validate",
+                    "markdown_content": valid_md,
+                }
+            ).encode("utf-8"),
+            headers={
+                **self.admin_auth,
+                "origin": _PUBLIC_ORIGIN,
+                "content-type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(val_ok.status_code, 200)
+        self.assertIn("Markdown 与 Frontmatter 校验通过", val_ok.text)
+        self.assertIn("周日几点开馆", val_ok.text)
+        self.assertEqual(list(self.dynamic_presets_dir.glob("1.*.md")), [])
+        self.assertEqual(reload_calls, [])
+
+        # 7) Valid save writes dynamic overlay, hot-reloads catalog, leaves static file untouched.
+        static_before = (self.corpus_dir / "1. 开馆时间.md").read_text(encoding="utf-8")
+        save_ok = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/presets/edit",
+            body=urlencode(
+                {
+                    "preset_id": "opening-hours",
+                    "tab": "presets",
+                    "action": "save",
+                    "markdown_content": valid_md,
+                }
+            ).encode("utf-8"),
+            headers={
+                **self.admin_auth,
+                "origin": _PUBLIC_ORIGIN,
+                "content-type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(save_ok.status_code, 303)
+        self.assertIn("result=preset-saved", save_ok.headers["location"])
+        self.assertIn("tab=presets", save_ok.headers["location"])
+        self.assertEqual(len(reload_calls), 1)
+        self.assertEqual((self.corpus_dir / "1. 开馆时间.md").read_text(encoding="utf-8"), static_before)
+
+        dyn_files = list(self.dynamic_presets_dir.glob("1.*.md"))
+        self.assertEqual(len(dyn_files), 1)
+        self.assertIn("手工修订版", dyn_files[0].read_text(encoding="utf-8"))
+
+        reloaded_hit = self.app.state.support_responder.preset_catalog.match_exact("周日几点开馆")
+        self.assertIsNotNone(reloaded_hit)
+        assert reloaded_hit is not None
+        self.assertIn("手工修订版", reloaded_hit.body)
+
+        after_list = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag",
+            query="tab=presets&result=preset-saved",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(after_list.status_code, 200)
+        self.assertIn("固定答案卡片已通过 Markdown 校验并保存，已热重载生效。", after_list.text)
+        self.assertIn("动态热更", after_list.text)
+        self.assertIn("周日几点开馆", after_list.text)
 
 
 if __name__ == "__main__":

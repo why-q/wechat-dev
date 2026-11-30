@@ -62,11 +62,15 @@ from .dashboard_rag import (
     delete_staged_markdown_file,
     delete_staged_markdown_files,
     load_rag_document_inventory,
+    read_preset_markdown_by_id,
     read_staged_markdown_file,
     render_admin_rag_page,
+    render_preset_markdown_editor_page,
     render_staged_markdown_editor_page,
+    save_edited_preset_markdown,
     save_edited_staged_markdown_file,
     save_uploaded_markdown_files,
+    validate_preset_markdown,
     validate_staged_markdown,
 )
 from .db import SupportStore
@@ -1746,6 +1750,10 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "已从暂存区移除该文档。", "success"
     if result == "edited":
         return "格式校验通过，已保存暂存 Markdown 文档。", "success"
+    if result == "preset-saved":
+        return "固定答案卡片已通过 Markdown 校验并保存，已热重载生效。", "success"
+    if result == "preset-no-dir":
+        return "未配置动态预设目录，无法保存固定答案卡片。", "error"
     if result == "batch-deleted":
         deleted_count = params.get("deleted", "0")
         return f"已从暂存区批量移除 {deleted_count} 篇文档。", "success"
@@ -2864,6 +2872,135 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
             ),
+            headers=_SECURITY_HEADERS,
+        )
+
+    @router.get("/dashboard/admin/rag/presets/edit")
+    async def admin_rag_edit_preset_page(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        preset_id = request.query_params.get("preset_id", "").strip()
+        tab = request.query_params.get("tab", "presets").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "presets"
+        store = _store_from_request(request)
+        corpus_dir, _, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(request, store)
+        loaded = await asyncio.to_thread(
+            read_preset_markdown_by_id,
+            corpus_dir,
+            dynamic_presets_dir,
+            preset_id,
+        )
+        if loaded is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+        preset, content, _ = loaded
+        main = (
+            _compact_page_head(
+                title="编辑固定答案卡片",
+                subtitle="先校验 Frontmatter 与 Markdown 格式，校验通过后保存并热重载",
+                tag="管理员专属",
+            )
+            + render_preset_markdown_editor_page(
+                preset=preset,
+                markdown_content=content,
+                return_tab=safe_tab,
+            )
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="编辑固定答案卡片",
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+            ),
+            headers=_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/rag/presets/edit")
+    async def admin_rag_edit_preset_submit(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=256 * 1024, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        preset_id = form.get("preset_id", "").strip()
+        tab = form.get("tab", "presets").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "presets"
+        action = form.get("action", "validate").strip().lower()
+        markdown_content = form.get("markdown_content", "")
+
+        store = _store_from_request(request)
+        corpus_dir, _, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(request, store)
+        loaded = await asyncio.to_thread(
+            read_preset_markdown_by_id,
+            corpus_dir,
+            dynamic_presets_dir,
+            preset_id,
+        )
+        if loaded is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+        preset, _, catalog = loaded
+
+        if action == "save":
+            if dynamic_presets_dir is None:
+                return _redirect_rag("preset-no-dir", tab=safe_tab)
+            saved_ok, validation = await asyncio.to_thread(
+                save_edited_preset_markdown,
+                corpus_dir=corpus_dir,
+                dynamic_presets_dir=dynamic_presets_dir,
+                preset_id=preset.preset_id,
+                raw_markdown=markdown_content,
+            )
+            if validation is None:
+                return _redirect_rag("not-found", tab=safe_tab)
+            if saved_ok:
+                responder = _responder_from_request(request)
+                if responder is not None and hasattr(responder, "reload_presets"):
+                    await asyncio.to_thread(responder.reload_presets)
+                return _redirect_rag("preset-saved", tab=safe_tab)
+            attempted_save = True
+            status_code = 422
+        else:
+            validation = await asyncio.to_thread(
+                validate_preset_markdown,
+                markdown_content,
+                expected_preset_id=preset.preset_id,
+                catalog=catalog,
+            )
+            attempted_save = False
+            status_code = 200 if validation.ok else 422
+
+        main = (
+            _compact_page_head(
+                title="编辑固定答案卡片",
+                subtitle="先校验 Frontmatter 与 Markdown 格式，校验通过后保存并热重载",
+                tag="管理员专属",
+            )
+            + render_preset_markdown_editor_page(
+                preset=preset,
+                markdown_content=markdown_content,
+                return_tab=safe_tab,
+                validation=validation,
+                attempted_save=attempted_save,
+            )
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="编辑固定答案卡片",
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+            ),
+            status_code=status_code,
             headers=_SECURITY_HEADERS,
         )
 
