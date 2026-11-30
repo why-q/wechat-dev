@@ -1,0 +1,755 @@
+"""WeChat Official Account article cleaner and Markdown archive store.
+
+Converts WeChat HTML article payloads (from ``freepublish/batchget`` or
+``material/batchget_material``) into clean, text-only Markdown files with YAML
+frontmatter in an isolated directory for future RAG ingestion.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+from typing import Any
+
+from bs4 import BeautifulSoup, Comment, Tag
+from html_to_markdown import ConversionOptions, InlineDataMedia, convert as html_to_md_convert
+import yaml
+
+
+UTC_PLUS_8 = timezone(timedelta(hours=8))
+
+_NOISE_TAGS = frozenset(
+    {
+        "script",
+        "style",
+        "noscript",
+        "template",
+        "iframe",
+        "object",
+        "embed",
+        "svg",
+        "canvas",
+        "img",
+        "picture",
+        "figure",
+        "figcaption",
+        "video",
+        "audio",
+        "source",
+        "track",
+        "map",
+        "area",
+        "mpvoice",
+        "mp-common-mpaudio",
+        "mp-common-videosnap",
+        "mp-common-profile",
+        "mp-miniprogram",
+        "qqmusic",
+        "wx-open-launch-weapp",
+        "wx-open-subscribe",
+    }
+)
+
+_WECHAT_CHROME_LINES = frozenset(
+    {
+        "预览时标签不可点",
+        "继续滑动看下一个",
+        "向上滑动看下一个",
+        "轻触阅读原文",
+    }
+)
+
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\s*(?:px|em|rem|%)?\s*(?:;|!|$)))",
+    re.IGNORECASE,
+)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_EMPTY_MD_LINK_RE = re.compile(r"\[\s*\]\([^)]*\)")
+_EMPTY_EMPHASIS_LINE_RE = re.compile(r"^[*_~\s]+$")
+_MULTI_BLANK_LINES_RE = re.compile(r"\n{3,}")
+_SAFE_SLUG_STRIP_RE = re.compile(r"[^\w\u4e00-\u9fff\-]+")
+_COLLAPSE_DASH_RE = re.compile(r"[-_]{2,}")
+
+_CONVERSION_OPTIONS = ConversionOptions(
+    heading_style="atx",
+    skip_images=True,
+    inline_data_media=InlineDataMedia.DROP_ELEMENT,
+    hidden_content="drop",
+    whitespace_mode="normalized",
+    code_block_style="backticks",
+    br_in_tables=True,
+    extract_metadata=False,
+)
+
+
+def _format_utc8_iso(timestamp: int | None) -> str:
+    if timestamp is None or timestamp <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(timestamp, tz=UTC_PLUS_8).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _date_prefix_from_timestamp(timestamp: int | None) -> str:
+    if timestamp is None or timestamp <= 0:
+        return "undated"
+    try:
+        return datetime.fromtimestamp(timestamp, tz=UTC_PLUS_8).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return "undated"
+
+
+def _now_utc8_iso() -> str:
+    return datetime.now(UTC_PLUS_8).isoformat(timespec="seconds")
+
+
+def _clean_inline_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = _ZERO_WIDTH_RE.sub("", value).replace("\xa0", " ")
+    return " ".join(cleaned.split()).strip()
+
+
+def _coerce_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return default
+
+
+@dataclass(frozen=True)
+class RawWeChatArticle:
+    """Normalized representation of a single WeChat Official Account article."""
+
+    article_id: str
+    article_index: int
+    title: str
+    author: str
+    digest: str
+    content_html: str
+    url: str
+    update_timestamp: int
+    origin_source: str = "freepublish"
+    is_deleted: bool = False
+
+    @property
+    def doc_key(self) -> str:
+        if self.article_id:
+            return f"{self.origin_source}:{self.article_id}:{self.article_index}"
+        fallback_seed = f"{self.url}\n{self.title}\n{self.update_timestamp}"
+        digest = hashlib.sha256(fallback_seed.encode("utf-8")).hexdigest()[:16]
+        return f"{self.origin_source}:hash-{digest}:{self.article_index}"
+
+
+@dataclass(frozen=True)
+class CleanedArticle:
+    """Cleaned Markdown article ready to be written to disk."""
+
+    doc_key: str
+    article_id: str
+    article_index: int
+    title: str
+    source: str
+    author: str
+    digest: str
+    update_time: str
+    update_timestamp: int
+    origin_source: str
+    content_sha256: str
+    empty_content: bool
+    fetched_at: str
+    body_markdown: str
+    markdown_text: str
+
+
+@dataclass(frozen=True)
+class ArticleIngestSummary:
+    """Aggregate statistics returned after ingesting a batch of articles."""
+
+    created: int
+    updated: int
+    unchanged: int
+    skipped: int
+    total_stored: int
+    articles_dir: str
+    processed: list[dict[str, Any]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "created": self.created,
+            "updated": self.updated,
+            "unchanged": self.unchanged,
+            "skipped": self.skipped,
+            "total_stored": self.total_stored,
+            "articles_dir": self.articles_dir,
+            "processed": list(self.processed),
+        }
+
+
+def normalize_wechat_article_items(
+    payload: dict[str, Any],
+    *,
+    default_origin_source: str = "freepublish",
+) -> list[RawWeChatArticle]:
+    """Extract normalized article records from raw WeChat or flat batch payloads.
+
+    Supports two payload shapes:
+    1. ``{"items": [...]}`` matching WeChat ``freepublish/batchget`` or
+       ``material/batchget_material`` items (each with ``content.news_item``).
+    2. ``{"articles": [...]}`` containing already-flattened article objects.
+    """
+    raw_origin = payload.get("origin_source") or payload.get("source")
+    origin_source = (
+        raw_origin.strip().lower()
+        if isinstance(raw_origin, str) and raw_origin.strip()
+        else default_origin_source
+    )
+    results: list[RawWeChatArticle] = []
+
+    raw_items = payload.get("items")
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            article_id = _clean_inline_text(
+                entry.get("article_id") or entry.get("media_id") or ""
+            )
+            update_ts = _coerce_int(entry.get("update_time"), 0)
+            content_obj = entry.get("content")
+            news_items = (
+                content_obj.get("news_item")
+                if isinstance(content_obj, dict)
+                else entry.get("news_item")
+            )
+            if not isinstance(news_items, list):
+                continue
+            for idx, news in enumerate(news_items):
+                if not isinstance(news, dict):
+                    continue
+                results.append(
+                    RawWeChatArticle(
+                        article_id=article_id,
+                        article_index=idx,
+                        title=_clean_inline_text(news.get("title")),
+                        author=_clean_inline_text(news.get("author")),
+                        digest=_clean_inline_text(news.get("digest")),
+                        content_html=news.get("content") if isinstance(news.get("content"), str) else "",
+                        url=_clean_inline_text(news.get("url") or news.get("content_source_url")),
+                        update_timestamp=_coerce_int(news.get("update_time"), update_ts),
+                        origin_source=origin_source,
+                        is_deleted=bool(news.get("is_deleted", False)),
+                    )
+                )
+
+    flat_articles = payload.get("articles")
+    if isinstance(flat_articles, list):
+        for entry in flat_articles:
+            if not isinstance(entry, dict):
+                continue
+            entry_origin = _clean_inline_text(entry.get("origin_source")) or origin_source
+            results.append(
+                RawWeChatArticle(
+                    article_id=_clean_inline_text(
+                        entry.get("article_id") or entry.get("media_id") or ""
+                    ),
+                    article_index=_coerce_int(entry.get("article_index"), 0),
+                    title=_clean_inline_text(entry.get("title")),
+                    author=_clean_inline_text(entry.get("author")),
+                    digest=_clean_inline_text(entry.get("digest")),
+                    content_html=(
+                        entry.get("content")
+                        if isinstance(entry.get("content"), str)
+                        else (
+                            entry.get("content_html")
+                            if isinstance(entry.get("content_html"), str)
+                            else ""
+                        )
+                    ),
+                    url=_clean_inline_text(
+                        entry.get("url") or entry.get("source") or entry.get("content_source_url")
+                    ),
+                    update_timestamp=_coerce_int(
+                        entry.get("update_timestamp", entry.get("update_time")), 0
+                    ),
+                    origin_source=entry_origin,
+                    is_deleted=bool(entry.get("is_deleted", False)),
+                )
+            )
+
+    return results
+
+
+def _is_hidden_tag(tag: Tag) -> bool:
+    if tag.has_attr("hidden"):
+        return True
+    style = tag.get("style")
+    if isinstance(style, str) and _HIDDEN_STYLE_RE.search(style):
+        return True
+    return False
+
+
+def _preprocess_wechat_html(html: str) -> str:
+    if not html or not html.strip():
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+
+    for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
+        comment.extract()
+
+    for tag in list(soup.find_all(True)):
+        if tag.parent is None:
+            continue
+        name = (tag.name or "").lower()
+        if name in _NOISE_TAGS or _is_hidden_tag(tag):
+            tag.decompose()
+
+    # Clean zero-width characters and non-breaking spaces in text nodes.
+    for text_node in list(soup.find_all(string=True)):
+        if text_node.parent is None:
+            continue
+        raw = str(text_node)
+        cleaned = _ZERO_WIDTH_RE.sub("", raw).replace("\xa0", " ")
+        if cleaned != raw:
+            text_node.replace_with(cleaned)
+
+    # Remove unambiguous WeChat UI chrome leaf nodes and empty anchors.
+    for tag in list(soup.find_all(True)):
+        if tag.parent is None:
+            continue
+        name = (tag.name or "").lower()
+        text = " ".join(tag.get_text(" ", strip=True).split())
+        if name == "a" and not text:
+            tag.decompose()
+            continue
+        if text in _WECHAT_CHROME_LINES and not tag.find(["table", "ul", "ol"]):
+            tag.decompose()
+
+    # Shift body headings down by 1 if <h1> appears, keeping H1 reserved for article title.
+    if soup.find("h1") is not None:
+        for level in range(5, 0, -1):
+            for heading in soup.find_all(f"h{level}"):
+                heading.name = f"h{level + 1}"
+
+    return str(soup)
+
+
+def _normalize_title_compare(text: str) -> str:
+    stripped = text.strip()
+    stripped = re.sub(r"^#{1,6}\s+", "", stripped)
+    stripped = stripped.strip("*_~`\"'“”《》 ")
+    return " ".join(stripped.split())
+
+
+def clean_wechat_html_to_markdown(html: str, *, title: str = "") -> str:
+    """Clean WeChat article HTML and convert it to text-only Markdown."""
+    preprocessed = _preprocess_wechat_html(html)
+    if not preprocessed.strip():
+        return ""
+
+    result = html_to_md_convert(preprocessed, _CONVERSION_OPTIONS)
+    markdown = result.content or ""
+    markdown = markdown.replace("\r\n", "\n").replace("\r", "\n")
+    markdown = _ZERO_WIDTH_RE.sub("", markdown).replace("\xa0", " ")
+    markdown = _MD_IMAGE_RE.sub("", markdown)
+    markdown = _EMPTY_MD_LINK_RE.sub("", markdown)
+
+    cleaned_lines: list[str] = []
+    for raw_line in markdown.split("\n"):
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if not stripped:
+            cleaned_lines.append("")
+            continue
+        if stripped in _WECHAT_CHROME_LINES:
+            continue
+        if _EMPTY_EMPHASIS_LINE_RE.match(stripped) and stripped not in {"---", "***", "___"}:
+            continue
+        cleaned_lines.append(line)
+
+    # Drop a duplicate leading title line if it matches the article title verbatim.
+    target_title = _normalize_title_compare(title)
+    if target_title:
+        for idx, line in enumerate(cleaned_lines):
+            if not line.strip():
+                continue
+            if _normalize_title_compare(line) == target_title:
+                cleaned_lines[idx] = ""
+            break
+
+    joined = "\n".join(cleaned_lines)
+    joined = _MULTI_BLANK_LINES_RE.sub("\n\n", joined)
+    return joined.strip()
+
+
+def render_article_markdown(
+    article: RawWeChatArticle,
+    *,
+    fetched_at: str | None = None,
+) -> CleanedArticle:
+    """Clean an article and render its full Markdown document with YAML frontmatter."""
+    body_markdown = clean_wechat_html_to_markdown(article.content_html, title=article.title)
+    empty_content = not bool(body_markdown.strip())
+    title = article.title or article.article_id or "未命名文章"
+    update_time = _format_utc8_iso(article.update_timestamp)
+    fetched_iso = fetched_at or _now_utc8_iso()
+
+    fingerprint_payload = json.dumps(
+        {
+            "title": title,
+            "source": article.url,
+            "author": article.author,
+            "digest": article.digest,
+            "update_timestamp": article.update_timestamp,
+            "body_markdown": body_markdown,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    content_sha256 = hashlib.sha256(fingerprint_payload.encode("utf-8")).hexdigest()
+
+    frontmatter_data: dict[str, Any] = {
+        "title": title,
+        "source": article.url,
+        "article_id": article.article_id,
+        "article_index": article.article_index,
+        "author": article.author,
+        "digest": article.digest,
+        "update_time": update_time,
+        "update_timestamp": article.update_timestamp,
+        "origin_source": article.origin_source,
+        "content_sha256": content_sha256,
+        "empty_content": empty_content,
+        "fetched_at": fetched_iso,
+    }
+    frontmatter_yaml = yaml.safe_dump(
+        frontmatter_data,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    ).strip()
+
+    if body_markdown:
+        markdown_text = f"---\n{frontmatter_yaml}\n---\n\n# {title}\n\n{body_markdown}\n"
+    else:
+        markdown_text = f"---\n{frontmatter_yaml}\n---\n\n# {title}\n"
+
+    return CleanedArticle(
+        doc_key=article.doc_key,
+        article_id=article.article_id,
+        article_index=article.article_index,
+        title=title,
+        source=article.url,
+        author=article.author,
+        digest=article.digest,
+        update_time=update_time,
+        update_timestamp=article.update_timestamp,
+        origin_source=article.origin_source,
+        content_sha256=content_sha256,
+        empty_content=empty_content,
+        fetched_at=fetched_iso,
+        body_markdown=body_markdown,
+        markdown_text=markdown_text,
+    )
+
+
+def safe_article_filename(article: CleanedArticle) -> str:
+    """Build a deterministic, traversal-safe Markdown filename for an article."""
+    date_prefix = _date_prefix_from_timestamp(article.update_timestamp)
+    key_hash = hashlib.sha256(article.doc_key.encode("utf-8")).hexdigest()[:10]
+    slug = _SAFE_SLUG_STRIP_RE.sub("-", article.title).strip("-_")
+    slug = _COLLAPSE_DASH_RE.sub("-", slug)
+    if not slug:
+        slug = "article"
+    slug = slug[:48].rstrip("-_") or "article"
+    return f"{date_prefix}_{key_hash}_{slug}.md"
+
+
+def _atomic_write_text(path: Path, content: str, *, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+class ArticleArchiveStore:
+    """Persistent, idempotent Markdown archive for synced WeChat articles."""
+
+    def __init__(self, root_dir: Path) -> None:
+        self.root_dir = Path(root_dir)
+        self.manifest_path = self.root_dir / "manifest.json"
+        self.runs_log_path = self.root_dir / "sync-runs.jsonl"
+        self._lock = threading.Lock()
+        self._ensure_dir()
+
+    def _ensure_dir(self) -> None:
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.root_dir, 0o700)
+        except OSError:
+            pass
+
+    def _load_manifest_unlocked(self) -> dict[str, dict[str, Any]]:
+        if not self.manifest_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        entries = raw.get("articles") if isinstance(raw, dict) else None
+        if not isinstance(entries, dict):
+            return {}
+        return {
+            str(key): dict(val)
+            for key, val in entries.items()
+            if isinstance(key, str) and isinstance(val, dict)
+        }
+
+    def _save_manifest_unlocked(self, entries: dict[str, dict[str, Any]]) -> None:
+        payload = {
+            "schema_version": 1,
+            "updated_at": _now_utc8_iso(),
+            "count": len(entries),
+            "articles": entries,
+        }
+        _atomic_write_text(
+            self.manifest_path,
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
+        )
+
+    def _append_run_log_unlocked(self, record: dict[str, Any]) -> None:
+        self._ensure_dir()
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        fd = os.open(
+            self.runs_log_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o600,
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+
+    def ingest_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        sync_run_id: str | None = None,
+    ) -> ArticleIngestSummary:
+        """Normalize, clean, and store all articles from a batch ingest payload."""
+        articles = normalize_wechat_article_items(payload)
+        run_id = sync_run_id or (
+            payload.get("sync_run_id").strip()
+            if isinstance(payload.get("sync_run_id"), str) and payload.get("sync_run_id").strip()
+            else ""
+        )
+        return self.ingest_articles(articles, sync_run_id=run_id or None)
+
+    def ingest_articles(
+        self,
+        articles: list[RawWeChatArticle],
+        *,
+        sync_run_id: str | None = None,
+    ) -> ArticleIngestSummary:
+        """Clean and atomically persist articles with manifest deduplication."""
+        fetched_at = _now_utc8_iso()
+        with self._lock:
+            self._ensure_dir()
+            manifest = self._load_manifest_unlocked()
+
+            created = 0
+            updated = 0
+            unchanged = 0
+            skipped = 0
+            processed: list[dict[str, Any]] = []
+            seen_in_batch: set[str] = set()
+
+            for raw_article in articles:
+                if raw_article.is_deleted:
+                    skipped += 1
+                    processed.append(
+                        {
+                            "doc_key": raw_article.doc_key,
+                            "title": raw_article.title,
+                            "status": "skipped_deleted",
+                        }
+                    )
+                    continue
+                if not raw_article.title and not raw_article.content_html.strip():
+                    skipped += 1
+                    processed.append(
+                        {
+                            "doc_key": raw_article.doc_key,
+                            "title": "",
+                            "status": "skipped_empty",
+                        }
+                    )
+                    continue
+                if raw_article.doc_key in seen_in_batch:
+                    skipped += 1
+                    processed.append(
+                        {
+                            "doc_key": raw_article.doc_key,
+                            "title": raw_article.title,
+                            "status": "skipped_duplicate_in_batch",
+                        }
+                    )
+                    continue
+                seen_in_batch.add(raw_article.doc_key)
+
+                cleaned = render_article_markdown(raw_article, fetched_at=fetched_at)
+                filename = safe_article_filename(cleaned)
+                target_path = self.root_dir / filename
+                existing = manifest.get(cleaned.doc_key)
+
+                if (
+                    existing is not None
+                    and existing.get("content_sha256") == cleaned.content_sha256
+                    and existing.get("filename") == filename
+                    and target_path.is_file()
+                ):
+                    unchanged += 1
+                    processed.append(
+                        {
+                            "doc_key": cleaned.doc_key,
+                            "title": cleaned.title,
+                            "filename": filename,
+                            "empty_content": cleaned.empty_content,
+                            "status": "unchanged",
+                        }
+                    )
+                    continue
+
+                _atomic_write_text(target_path, cleaned.markdown_text, mode=0o600)
+                if existing is not None:
+                    old_filename = existing.get("filename")
+                    if (
+                        isinstance(old_filename, str)
+                        and old_filename
+                        and old_filename != filename
+                    ):
+                        old_path = (self.root_dir / Path(old_filename).name)
+                        if old_path.is_file():
+                            try:
+                                old_path.unlink()
+                            except OSError:
+                                pass
+                    updated += 1
+                    status = "updated"
+                else:
+                    created += 1
+                    status = "created"
+
+                manifest[cleaned.doc_key] = {
+                    "doc_key": cleaned.doc_key,
+                    "article_id": cleaned.article_id,
+                    "article_index": cleaned.article_index,
+                    "title": cleaned.title,
+                    "source": cleaned.source,
+                    "author": cleaned.author,
+                    "digest": cleaned.digest,
+                    "update_time": cleaned.update_time,
+                    "update_timestamp": cleaned.update_timestamp,
+                    "origin_source": cleaned.origin_source,
+                    "content_sha256": cleaned.content_sha256,
+                    "empty_content": cleaned.empty_content,
+                    "char_count": len(cleaned.body_markdown),
+                    "filename": filename,
+                    "fetched_at": cleaned.fetched_at,
+                }
+                processed.append(
+                    {
+                        "doc_key": cleaned.doc_key,
+                        "title": cleaned.title,
+                        "filename": filename,
+                        "empty_content": cleaned.empty_content,
+                        "char_count": len(cleaned.body_markdown),
+                        "status": status,
+                    }
+                )
+
+            if created or updated or not self.manifest_path.is_file():
+                self._save_manifest_unlocked(manifest)
+
+            self._append_run_log_unlocked(
+                {
+                    "ts": fetched_at,
+                    "sync_run_id": sync_run_id or "",
+                    "received": len(articles),
+                    "created": created,
+                    "updated": updated,
+                    "unchanged": unchanged,
+                    "skipped": skipped,
+                    "total_stored": len(manifest),
+                }
+            )
+
+            return ArticleIngestSummary(
+                created=created,
+                updated=updated,
+                unchanged=unchanged,
+                skipped=skipped,
+                total_stored=len(manifest),
+                articles_dir=str(self.root_dir),
+                processed=processed,
+            )
+
+    def list_articles(
+        self,
+        *,
+        limit: int = 50,
+        include_empty: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            manifest = self._load_manifest_unlocked()
+        all_items = list(manifest.values())
+        all_items.sort(
+            key=lambda item: (
+                int(item.get("update_timestamp") or 0),
+                str(item.get("fetched_at") or ""),
+                str(item.get("doc_key") or ""),
+            ),
+            reverse=True,
+        )
+        non_empty_count = sum(1 for item in all_items if not item.get("empty_content"))
+        empty_count = len(all_items) - non_empty_count
+        filtered = (
+            all_items
+            if include_empty
+            else [item for item in all_items if not item.get("empty_content")]
+        )
+        return {
+            "total_count": len(all_items),
+            "non_empty_count": non_empty_count,
+            "empty_count": empty_count,
+            "articles_dir": str(self.root_dir),
+            "count": len(filtered[:limit]),
+            "articles": filtered[:limit],
+        }

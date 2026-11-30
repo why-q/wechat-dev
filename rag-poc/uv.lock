@@ -778,6 +778,19 @@ wheels = [
 ]
 
 [[package]]
+name = "html-to-markdown"
+version = "3.23.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/8b/8d98e97a4adcc6a5a88337d0d43b38e0cd8579b5a34c6d5b800a07685c60/html_to_markdown-3.23.5.tar.gz", hash = "sha256:066e99cb367e26f2b21d34e7588f819e334f748ec38d9310d2781e6eb671a3a5", size = 6213481, upload-time = "2026-11-27T12:50:25.486Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/22/77/044a9a7419309f05cbbb601d04b2bcc1ef2b1729e1b29d401933f2ac557e/html_to_markdown-3.23.5-cp311-abi3-macosx_15_0_arm64.whl", hash = "sha256:1cf7bf8ae07105248e6cdfb7303ac96f54432cbe5c1a3bb84c2c452569b36d93", size = 8133974, upload-time = "2026-11-27T12:50:16.529Z" },
+    { url = "https://files.pythonhosted.org/packages/be/06/04961b838d525626423f4d7b5d8412e3d8a16f562fc4b36c8310ffedbacf/html_to_markdown-3.23.5-cp311-abi3-macosx_15_0_x86_64.whl", hash = "sha256:f88cbd270935d43489df035e840b86d5cd1bf5f4ed4cbd3aa47f976f5840b629", size = 8613236, upload-time = "2026-11-27T12:50:18.603Z" },
+    { url = "https://files.pythonhosted.org/packages/67/84/d4ab9dc293bbe167588e9ba83da8298412b872e18cc2b7382fd413cfd591/html_to_markdown-3.23.5-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0ccb8d11510ed1d7915707d4e2991b31e47af75edb1de532a799cbc1891a1050", size = 8385891, upload-time = "2026-11-27T12:50:20.289Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/2b/1f5e46473a5e3159a648f14f1225ffc0195460bdd661cba4f808063959e2/html_to_markdown-3.23.5-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:89af627bd70ea5c358e3887ae8f28c5b736f3b70258bc8fcc658f3184756a6ec", size = 8872742, upload-time = "2026-11-27T12:50:21.873Z" },
+    { url = "https://files.pythonhosted.org/packages/0b/26/9490c06a060af1d93be4d7b2a106e8af9dfd0c0c3b0212d8789864a917bf/html_to_markdown-3.23.5-cp311-abi3-win_amd64.whl", hash = "sha256:ff6a7ccf96fecbc727f1168dc7957c55a0946757d7de583765274fe4118f59e0", size = 8930402, upload-time = "2026-11-27T12:50:23.721Z" },
+]
+
+[[package]]
 name = "httpcore"
 version = "1.0.9"
 source = { registry = "https://pypi.org/simple" }
@@ -2668,6 +2681,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "defusedxml" },
     { name = "fastapi" },
+    { name = "html-to-markdown" },
     { name = "llama-index-core" },
     { name = "llama-index-embeddings-openai-like" },
     { name = "llama-index-llms-openai-like" },
@@ -2680,6 +2694,7 @@ dependencies = [
 requires-dist = [
     { name = "defusedxml", specifier = ">=0.7.1,<1" },
     { name = "fastapi", specifier = ">=0.115,<1" },
+    { name = "html-to-markdown", specifier = ">=3.23.5" },
     { name = "llama-index-core", specifier = ">=0.12,<1" },
     { name = "llama-index-embeddings-openai-like", specifier = ">=0.4,<1" },
     { name = "llama-index-llms-openai-like", specifier = ">=0.4,<1" },

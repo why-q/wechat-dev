@@ -12,6 +12,7 @@ dependencies = [
     "defusedxml>=0.7.1,<1",
     "fastapi>=0.115,<1",
     "uvicorn>=0.34,<1",
+    "html-to-markdown>=3.23.5",
 ]
 
 [tool.uv]
