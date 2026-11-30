@@ -561,10 +561,10 @@ class DashboardRouteTests(unittest.TestCase):
 
     def test_collapsible_sidebar_and_mobile_drawer_markup(self) -> None:
         pages = [
-            ("/dashboard/librarian", "馆员工作台", None),
-            ("/dashboard/admin", "服务总览", None),
-            ("/dashboard/presets", "标准模板", "script-src 'none'"),
-            ("/dashboard/admin/users", "账号权限", "script-src 'none'"),
+            ("/dashboard/librarian", "馆员工作台", "script-src 'sha256-"),
+            ("/dashboard/admin", "服务总览", "script-src 'sha256-"),
+            ("/dashboard/presets", "标准模板", "script-src 'sha256-"),
+            ("/dashboard/admin/users", "账号权限", "script-src 'sha256-"),
         ]
         for path, active_label, expected_csp in pages:
             resp = self.client.request(
@@ -660,7 +660,18 @@ class DashboardRouteTests(unittest.TestCase):
             self.assertIn(f'<html lang="zh-CN" data-theme="{mode}">', page.text)
             self.assertIn(f'<meta name="color-scheme" content="{expected_scheme}">', page.text)
             self.assertIn(f'name="theme" value="{mode}" aria-pressed="true"', page.text)
-            self.assertIn("script-src 'none'", page.headers["content-security-policy"])
+            self.assertIn("script-src 'sha256-", page.headers["content-security-policy"])
+            self.assertIn("startViewTransition", page.text)
+
+        # Fetch background persistence returns 204 No Content without page reload
+        fetch_res = self.client.request(
+            "POST",
+            "/dashboard/theme",
+            body=urlencode({"theme": "dark", "next": "/dashboard/admin/users"}).encode(),
+            headers={**base_post_headers, "x-requested-with": "fetch"},
+        )
+        self.assertEqual(fetch_res.status_code, 204)
+        self.assertIn("library_dashboard_theme=dark", fetch_res.headers.get("set-cookie", ""))
 
         # Invalid theme & unsafe next redirect clamp cleanly
         sanitized = self.client.request(

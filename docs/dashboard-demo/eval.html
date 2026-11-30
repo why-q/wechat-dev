@@ -24,6 +24,33 @@
   navigation: auto;
 }
 
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 240ms;
+  animation-timing-function: var(--ease);
+}
+
+html.theme-switching,
+html.theme-switching body,
+html.theme-switching .sidebar,
+html.theme-switching .workspace-topbar,
+html.theme-switching .panel,
+html.theme-switching .metric,
+html.theme-switching .login-card,
+html.theme-switching .form-control,
+html.theme-switching .theme-switcher,
+html.theme-switching .theme-opt,
+html.theme-switching .role-switch a,
+html.theme-switching .urgent-banner,
+html.theme-switching .status-note,
+html.theme-switching .form-notice {
+  transition:
+    background-color 220ms var(--ease),
+    color 220ms var(--ease),
+    border-color 220ms var(--ease),
+    box-shadow 220ms var(--ease) !important;
+}
+
 :root {
   color-scheme: light;
   /* Shell: Warm Linen Light (Reading Room — matches STU VI light-surface crest) */
@@ -1872,6 +1899,7 @@ textarea.form-control {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  margin-bottom: 10px;
 }
 
 .quota-badge {
@@ -4421,6 +4449,97 @@ textarea.form-control {
   }
 }
 
+.eval-progress-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--ochre-border);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, var(--ochre-soft) 0%, var(--surface) 55%);
+  display: grid;
+  gap: 10px;
+}
+
+.eval-progress-card--failed {
+  border-color: var(--rust-border);
+  background: linear-gradient(180deg, var(--rust-soft) 0%, var(--surface) 55%);
+}
+
+.eval-progress-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.eval-progress-bar-wrap {
+  display: grid;
+  gap: 5px;
+}
+
+.eval-progress-bar-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.eval-progress-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.eval-progress-fill {
+  display: block;
+  height: 100%;
+  width: var(--w, 0%);
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--green) 0%, var(--teal) 100%);
+  transition: width 0.35s ease;
+}
+
+.eval-progress-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--body-ink);
+}
+
+.eval-progress-feed {
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  border-top: 1px dashed var(--rule-strong);
+  background: var(--surface-tint);
+  border-radius: var(--radius-small);
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.eval-progress-feed-item {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.eval-progress-feed-q {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+}
+
 @media (max-width: 640px) {
   .eval-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4443,6 +4562,9 @@ textarea.form-control {
   }
   .eval-bubble-row {
     max-width: 100%;
+  }
+  .eval-progress-feed-item {
+    grid-template-columns: auto auto minmax(0, 1fr);
   }
 }
 </style>
@@ -4503,6 +4625,6 @@ textarea.form-control {
       <footer class="footer"><span>评测工作台 · DEMO 演示模式</span><span>隔离沙盒 · 零写生产库</span></footer>
     </div>
   </div>
-  <script>(function(){var root=document.documentElement;var themeBtns=[].slice.call(document.querySelectorAll('.theme-switcher [data-demo-theme]'));function applyTheme(t){if(t!=='light'&&t!=='dark'&&t!=='system')t='system';root.setAttribute('data-theme',t);themeBtns.forEach(function(b){b.setAttribute('aria-pressed',b.getAttribute('data-demo-theme')===t?'true':'false');});try{localStorage.setItem('stu-dashboard-demo-theme',t);}catch(e){}}if(themeBtns.length){var saved='system';try{saved=localStorage.getItem('stu-dashboard-demo-theme')||'system';}catch(e){}applyTheme(saved);themeBtns.forEach(function(b){b.addEventListener('click',function(){applyTheme(b.getAttribute('data-demo-theme')||'system');});});}var tabs=[].slice.call(document.querySelectorAll('.view-tabs a[data-demo-tab]'));var panels=[].slice.call(document.querySelectorAll('.eval-demo-panel[data-eval-tab]'));var toast=document.getElementById('eval-demo-toast');function showTab(name){tabs.forEach(function(a){if(a.getAttribute('data-demo-tab')===name){a.setAttribute('aria-current','page');}else{a.removeAttribute('aria-current');}});panels.forEach(function(p){p.hidden=p.getAttribute('data-eval-tab')!==name;});}tabs.forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();showTab(a.getAttribute('data-demo-tab')||'runs');});});[].slice.call(document.querySelectorAll('.eval-demo-switch')).forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();var target=a.getAttribute('data-demo-target')||'cases';showTab(target);var ed=document.getElementById('eval-case-editor');if(ed){ed.setAttribute('open','open');ed.scrollIntoView({behavior:'smooth',block:'start'});}});});[].slice.call(document.querySelectorAll('main form')).forEach(function(f){f.addEventListener('submit',function(e){e.preventDefault();if(toast){toast.textContent='演示模式提示：已拦截表单提交（生产环境将连接实时后端接口）。';toast.hidden=false;}});});showTab('runs');})();</script>
+  <script>(function(){var root=document.documentElement;var themeBtns=[].slice.call(document.querySelectorAll('.theme-switcher [data-demo-theme]'));var themeTimer=0;function applyTheme(t,animate){if(t!=='light'&&t!=='dark'&&t!=='system')t='system';var swap=function(){if(animate)root.classList.add('theme-switching');root.setAttribute('data-theme',t);themeBtns.forEach(function(b){b.setAttribute('aria-pressed',b.getAttribute('data-demo-theme')===t?'true':'false');});try{localStorage.setItem('stu-dashboard-demo-theme',t);}catch(e){}if(animate){clearTimeout(themeTimer);themeTimer=setTimeout(function(){root.classList.remove('theme-switching');},260);}};var reduced=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;if(animate&&document.startViewTransition&&!reduced){try{document.startViewTransition(swap);}catch(e){swap();}}else{swap();}}if(themeBtns.length){var saved='system';try{saved=localStorage.getItem('stu-dashboard-demo-theme')||'system';}catch(e){}applyTheme(saved,false);themeBtns.forEach(function(b){b.addEventListener('click',function(){var next=b.getAttribute('data-demo-theme')||'system';if(root.getAttribute('data-theme')!==next)applyTheme(next,true);});});}var tabs=[].slice.call(document.querySelectorAll('.view-tabs a[data-demo-tab]'));var panels=[].slice.call(document.querySelectorAll('.eval-demo-panel[data-eval-tab]'));var toast=document.getElementById('eval-demo-toast');function showTab(name){tabs.forEach(function(a){if(a.getAttribute('data-demo-tab')===name){a.setAttribute('aria-current','page');}else{a.removeAttribute('aria-current');}});panels.forEach(function(p){p.hidden=p.getAttribute('data-eval-tab')!==name;});}tabs.forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();showTab(a.getAttribute('data-demo-tab')||'runs');});});[].slice.call(document.querySelectorAll('.eval-demo-switch')).forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();var target=a.getAttribute('data-demo-target')||'cases';showTab(target);var ed=document.getElementById('eval-case-editor');if(ed){ed.setAttribute('open','open');ed.scrollIntoView({behavior:'smooth',block:'start'});}});});[].slice.call(document.querySelectorAll('main form')).forEach(function(f){f.addEventListener('submit',function(e){e.preventDefault();if(toast){toast.textContent='演示模式提示：已拦截表单提交（生产环境将连接实时后端接口）。';toast.hidden=false;}});});showTab('runs');})();</script>
 </body>
 </html>

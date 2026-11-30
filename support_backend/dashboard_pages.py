@@ -92,6 +92,7 @@ def render_login_page(
     theme: str = "system",
     brand_logo_html: str = "",
     theme_switcher_html: str = "",
+    script: str = "",
 ) -> str:
     """Render a standalone, zero-JS responsive HTML login page for dashboard operators."""
     safe_next = str(next_path or "/dashboard/librarian")
@@ -128,6 +129,7 @@ def render_login_page(
         "</span>"
     )
     switcher_block = f'      <div class="login-theme-row">{theme_switcher_html}</div>\n' if theme_switcher_html else ""
+    script_block = f"  <script>{script}</script>\n" if script else ""
     return (
         "<!doctype html>\n"
         f'<html lang="zh-CN" data-theme="{safe_theme}">\n'
@@ -168,6 +170,7 @@ def render_login_page(
         '      <p class="login-footer">使用馆员独立账号或管理员账号登录 · 会话仅限 HTTPS 传输</p>\n'
         "    </main>\n"
         "  </div>\n"
+        f"{script_block}"
         "</body>\n"
         "</html>"
     )
