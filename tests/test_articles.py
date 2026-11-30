@@ -130,6 +130,74 @@ class ArticleCleanerTests(unittest.TestCase):
         self.assertTrue(filename.endswith(".md"))
         self.assertTrue(filename.startswith("2025-11-30_"))
 
+    def test_cleans_real_world_wechat_quirks_lists_bold_headings_chrome_and_https(self):
+        html = """
+        <section>
+            <p><strong>一、预约方式</strong></p>
+            <p>1. 线上预约：读者可通过<strong>图书馆主页（</strong><strong>https://www.lib.stu.edu.cn）或公众号</strong>预约。</p>
+            <p>2. 现场预约：刷卡入馆扫码预约。</p>
+            <p><strong>温馨提示</strong></p>
+            <p>请勿占位。</p>
+            <p><strong>扫码查看图书详情</strong></p>
+            <p><strong>扫描二维码 访问移动端书展</strong></p>
+            <p>END</p>
+        </section>
+        """
+        cleaned = clean_wechat_html_to_markdown(html, title="自修室温馨提示")
+        self.assertIn("## 一、预约方式", cleaned)
+        self.assertIn("## 温馨提示", cleaned)
+        self.assertIn("1. 线上预约：", cleaned)
+        self.assertNotIn("1\\.", cleaned)
+        self.assertNotIn("****", cleaned)
+        self.assertIn("**图书馆主页（https://www.lib.stu.edu.cn）或公众号**", cleaned)
+        self.assertNotIn("扫码查看图书详情", cleaned)
+        self.assertNotIn("扫描二维码", cleaned)
+        self.assertNotIn("END", cleaned)
+
+    def test_unwraps_global_bold_template_and_drops_two_line_duplicate_title(self):
+        html = """
+        <section>
+            <p><strong>先进模范人物主题书展</strong></p>
+            <p><strong>「第三期」</strong></p>
+            <p><strong>为进一步培育和践行社会主义核心价值观，广泛宣传模范先进事迹，弘扬模范精神，图书馆现推出先进模范人物系列主题书展，激励引导广大青年学生向先进典型学习。</strong></p>
+            <p><strong>生命叙事与时代印记</strong></p>
+            <p><strong>姚力等著</strong></p>
+            <p><strong>本书采访了15位劳模并记录了他们的口述历史。</strong></p>
+            <p><strong>一村之长</strong></p>
+            <p><strong>王钢著</strong></p>
+            <p><strong>本书生动记述了最美奋斗者的感人事迹。</strong></p>
+        </section>
+        """
+        cleaned = clean_wechat_html_to_markdown(html, title="先进模范人物主题书展 「第三期」")
+        self.assertFalse(cleaned.startswith("先进模范人物主题书展"))
+        self.assertNotIn("「第三期」", cleaned)
+        # Global template bold should be unwrapped to clean plain text.
+        self.assertNotIn("**", cleaned)
+        self.assertIn("为进一步培育和践行社会主义核心价值观", cleaned)
+        self.assertIn("生命叙事与时代印记", cleaned)
+
+    def test_upgrades_http_wechat_source_url_to_https(self):
+        items = normalize_wechat_article_items(
+            {
+                "items": [
+                    {
+                        "article_id": "a-http",
+                        "update_time": 1764460800,
+                        "content": {
+                            "news_item": [
+                                {
+                                    "title": "通知",
+                                    "content": "<p>正文</p>",
+                                    "url": "http://mp.weixin.qq.com/s?__biz=abc&mid=1",
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        )
+        self.assertEqual(items[0].url, "https://mp.weixin.qq.com/s?__biz=abc&mid=1")
+
 
 class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
     def setUp(self):
