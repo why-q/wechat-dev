@@ -14,6 +14,8 @@ from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import urlsplit
 
+from .llm_client import UnifiedModelRouter
+from .model_config import SLOT_PRESET_WORKFLOW
 from .presets import PresetCatalog, normalize_alias_text
 from .shared import extract_json_object
 
@@ -182,6 +184,20 @@ class OpenAICompatiblePresetLLM:
         if not isinstance(content, str) or not content.strip():
             raise RuntimeError("LLM 响应缺少 message.content 内容")
         return _extract_json_dict(content)
+
+
+def make_preset_llm_fn(model_router: UnifiedModelRouter) -> Callable[[str, str], dict[str, Any]]:
+    """Build a JSON completion callable backed by UnifiedModelRouter's `preset_workflow` slot."""
+
+    def _call(system_prompt: str, user_prompt: str) -> dict[str, Any]:
+        parsed, _ = model_router.chat_json(
+            SLOT_PRESET_WORKFLOW,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        return parsed
+
+    return _call
 
 
 def _strip_allowed_public_tokens(text: str) -> str:

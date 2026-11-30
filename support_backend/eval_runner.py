@@ -29,11 +29,14 @@ from .knowledge import (
     DEFAULT_MIN_SCORE,
     DEFAULT_RAG_TIMEOUT_SECONDS,
     DEFAULT_TOP_K,
+    KnowledgeApiConfig,
     KnowledgeError,
     Tier2KnowledgeResponder,
     _configure_nltk_if_present,
     load_knowledge_api_config,
 )
+from .llm_client import UnifiedModelRouter
+from .model_config import SLOT_EVAL_JUDGE, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .preset_workflow import OpenAICompatiblePresetLLM
 from .presets import PresetCatalog
 from .responder import SupportResponder
@@ -109,8 +112,20 @@ def _build_retrieval_retriever(
     index_dir: Path,
     env: Mapping[str, str],
     top_k: int,
+    model_router: UnifiedModelRouter | None = None,
 ) -> Any:
-    config = load_knowledge_api_config(env, require_llm=False)
+    config: KnowledgeApiConfig | None = None
+    if model_router is not None:
+        emb_candidates = model_router.registry.resolve_slot(SLOT_RAG_EMBEDDING)
+        if emb_candidates:
+            emb_primary = emb_candidates[0]
+            config = KnowledgeApiConfig(
+                embedding_api_base=emb_primary.provider.base_url.strip(),
+                embedding_api_key=emb_primary.provider.api_key.strip(),
+                embedding_model=emb_primary.model.model_name.strip(),
+            )
+    if config is None:
+        config = load_knowledge_api_config(env, require_llm=False)
     _configure_nltk_if_present()
     index_path = Path(index_dir)
     if not index_path.is_dir() or not any(index_path.iterdir()):
@@ -142,6 +157,7 @@ def run_retrieval_eval(
     top_k: int = DEFAULT_TOP_K,
     min_score: float = DEFAULT_MIN_SCORE,
     retriever: Any | None = None,
+    model_router: UnifiedModelRouter | None = None,
     on_progress: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Layer 2: Evaluate pure vector retrieval Hit@K & MRR@K against ``evidence_refs``."""
@@ -153,6 +169,7 @@ def run_retrieval_eval(
             index_dir=Path(index_dir),
             env=env_map,
             top_k=top_k,
+            model_router=model_router,
         )
 
     evaluated = 0
@@ -440,10 +457,20 @@ def _maybe_build_knowledge_responder(
     *,
     index_dir: Path,
     env: Mapping[str, str],
+    model_router: UnifiedModelRouter | None = None,
 ) -> Tier2KnowledgeResponder | None:
     index_path = Path(index_dir)
     if not index_path.is_dir() or not any(index_path.iterdir()):
         return None
+    if model_router is not None:
+        if not model_router.is_slot_ready(SLOT_TIER2_RAG_CHAT):
+            return None
+        try:
+            return Tier2KnowledgeResponder(index_dir=index_path, env=env, model_router=model_router)
+        except KnowledgeError as exc:
+            if exc.code == "rag_config_missing":
+                return None
+            raise
     if not all(env.get(key, "").strip() for key in _REQUIRED_TIER2_ENV_KEYS):
         return None
     return Tier2KnowledgeResponder(index_dir=index_path, env=env)
@@ -516,6 +543,7 @@ def run_e2e_eval(
     decision_client: Any | None = None,
     knowledge_responder: Any | None = None,
     judge_llm: Any | None = None,
+    model_router: UnifiedModelRouter | None = None,
     require_decision_model: bool = True,
     on_progress: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -525,21 +553,36 @@ def run_e2e_eval(
     dynamic_path = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
     preset_catalog = PresetCatalog.from_corpus_dirs(corpus_path, dynamic_path)
 
-    active_decision_client = (
-        decision_client
-        if decision_client is not None
-        else _maybe_build_decision_client(env_map)
-    )
+    if decision_client is not None:
+        active_decision_client = decision_client
+    elif model_router is not None:
+        active_decision_client = None
+    else:
+        active_decision_client = _maybe_build_decision_client(env_map)
+
     active_knowledge_responder = (
         knowledge_responder
         if knowledge_responder is not None
-        else _maybe_build_knowledge_responder(index_dir=Path(index_dir), env=env_map)
+        else _maybe_build_knowledge_responder(
+            index_dir=Path(index_dir),
+            env=env_map,
+            model_router=model_router,
+        )
     )
-    active_judge_llm = (
-        judge_llm
-        if judge_llm is not None
-        else (OpenAICompatiblePresetLLM(env=env_map) if use_judge else None)
-    )
+    if judge_llm is not None:
+        active_judge_llm: Any = judge_llm
+    elif use_judge and model_router is not None:
+        active_judge_llm = (
+            lambda sys_p, usr_p: model_router.chat_json(
+                SLOT_EVAL_JUDGE,
+                system_prompt=sys_p,
+                user_prompt=usr_p,
+            )[0]
+        )
+    elif use_judge:
+        active_judge_llm = OpenAICompatiblePresetLLM(env=env_map)
+    else:
+        active_judge_llm = None
     clarify_generator = (
         getattr(active_knowledge_responder, "generate_clarify_question", None)
         if active_knowledge_responder is not None
@@ -658,6 +701,7 @@ def run_e2e_eval(
                                 store=store,
                                 preset_catalog=preset_catalog,
                                 decision_client=active_decision_client,
+                                model_router=model_router,
                                 knowledge_responder=active_knowledge_responder,
                                 clarify_generator=clarify_generator,
                                 corpus_dir=corpus_path,

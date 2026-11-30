@@ -16,6 +16,8 @@ import threading
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
+from .llm_client import ModelRouterError, UnifiedModelRouter
+from .model_config import SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .presets import split_frontmatter
 from .shared import extract_json_object
 
@@ -507,9 +509,24 @@ class Tier2KnowledgeResponder:
         min_score: float = DEFAULT_MIN_SCORE,
         long_threshold: int = DEFAULT_LONG_ANSWER_CHARS,
         timeout_seconds: float = DEFAULT_RAG_TIMEOUT_SECONDS,
+        model_router: UnifiedModelRouter | None = None,
     ) -> None:
         env_map = os.environ if env is None else env
-        config = load_knowledge_api_config(env_map, require_llm=True)
+        self._model_router = model_router
+        if model_router is not None:
+            emb_candidates = model_router.registry.resolve_slot(SLOT_RAG_EMBEDDING)
+            if emb_candidates:
+                emb_primary = emb_candidates[0]
+                embed_base = _validate_api_base("RAG_EMBEDDING_API_BASE", emb_primary.provider.base_url)
+                config = KnowledgeApiConfig(
+                    embedding_api_base=embed_base,
+                    embedding_api_key=emb_primary.provider.api_key.strip(),
+                    embedding_model=emb_primary.model.model_name.strip(),
+                )
+            else:
+                config = load_knowledge_api_config(env_map, require_llm=False)
+        else:
+            config = load_knowledge_api_config(env_map, require_llm=True)
         _configure_nltk_if_present()
         self.index_dir = Path(index_dir)
         self.top_k = top_k
@@ -523,7 +540,8 @@ class Tier2KnowledgeResponder:
         try:
             from llama_index.core import Settings, StorageContext, load_index_from_storage
             from llama_index.embeddings.openai_like import OpenAILikeEmbedding
-            from llama_index.llms.openai_like import OpenAILike
+            if model_router is None:
+                from llama_index.llms.openai_like import OpenAILike
         except ModuleNotFoundError:
             raise KnowledgeError("llamaindex_missing", "缺少 llama_index 依赖") from None
 
@@ -534,17 +552,20 @@ class Tier2KnowledgeResponder:
             timeout=timeout_seconds,
             max_retries=0,
         )
-        llm = OpenAILike(
-            model=config.llm_model or "",
-            api_base=config.llm_api_base,
-            api_key=config.llm_api_key,
-            is_chat_model=True,
-            is_function_calling_model=False,
-            timeout=timeout_seconds,
-            max_retries=0,
-        )
+        if model_router is None:
+            llm: Any = OpenAILike(
+                model=config.llm_model or "",
+                api_base=config.llm_api_base,
+                api_key=config.llm_api_key,
+                is_chat_model=True,
+                is_function_calling_model=False,
+                timeout=timeout_seconds,
+                max_retries=0,
+            )
+            Settings.llm = llm
+        else:
+            llm = None
         Settings.embed_model = embed_model
-        Settings.llm = llm
         storage_context = StorageContext.from_defaults(persist_dir=str(self.index_dir))
         index = load_index_from_storage(storage_context, embed_model=embed_model)
         self._embed_model = embed_model
@@ -567,6 +588,17 @@ class Tier2KnowledgeResponder:
 
     def generate_clarify_question(self, question: str, system_prompt: str) -> str:
         """Ask the configured chat model to phrase one concise clarifying question."""
+        router = getattr(self, "_model_router", None)
+        if router is not None:
+            res = router.chat_text(
+                SLOT_TIER2_RAG_CHAT,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": question},
+                ],
+            )
+            return res.content
+
         from llama_index.core.base.llms.types import ChatMessage, MessageRole
 
         with self._lock:
@@ -590,6 +622,7 @@ class Tier2KnowledgeResponder:
             return Tier2Result(outcome="unsupported")
 
         search_query = f"{clarification_context}\n{question}".strip() if clarification_context else question.strip()
+        router = getattr(self, "_model_router", None)
         with self._lock:
             try:
                 retrieved = self._retriever.retrieve(search_query)
@@ -620,38 +653,54 @@ class Tier2KnowledgeResponder:
                 source_count=len(selected),
                 allow_clarify=allow_clarify,
             )
-            try:
-                from llama_index.core.base.llms.types import ChatMessage, MessageRole
-
-                messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
+            raw_content: Any = ""
+            if router is None:
                 try:
-                    llm_response = self._llm.chat(
-                        messages,
-                        response_format={"type": "json_object"},
-                    )
-                except Exception as exc:
-                    err_text = str(exc).lower()
-                    if isinstance(exc, TypeError) or any(
-                        tok in err_text for tok in ("response_format", "json_object", "400", "422", "unsupported")
-                    ):
-                        llm_response = self._llm.chat(messages)
-                    else:
-                        raise
-                raw_content = getattr(llm_response.message, "content", None) or str(llm_response)
+                    from llama_index.core.base.llms.types import ChatMessage, MessageRole
+
+                    messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
+                    try:
+                        llm_response = self._llm.chat(
+                            messages,
+                            response_format={"type": "json_object"},
+                        )
+                    except Exception as exc:
+                        err_text = str(exc).lower()
+                        if isinstance(exc, TypeError) or any(
+                            tok in err_text for tok in ("response_format", "json_object", "400", "422", "unsupported")
+                        ):
+                            llm_response = self._llm.chat(messages)
+                        else:
+                            raise
+                    raw_content = getattr(llm_response.message, "content", None) or str(llm_response)
+                except Exception:
+                    raise KnowledgeError("llm_synthesis_failed", "公开资料归纳生成阶段失败") from None
+
+        if router is not None:
+            try:
+                parsed, _ = router.chat_json(
+                    SLOT_TIER2_RAG_CHAT,
+                    system_prompt="",
+                    user_prompt=prompt,
+                )
+            except ModelRouterError as exc:
+                if exc.code == "llm_invalid_json":
+                    raise KnowledgeError("llm_invalid_json", "生成结果不符合 JSON 结构") from None
+                raise KnowledgeError("llm_synthesis_failed", "公开资料归纳生成阶段失败") from None
             except Exception:
                 raise KnowledgeError("llm_synthesis_failed", "公开资料归纳生成阶段失败") from None
-
-        try:
-            parsed = _extract_json_object(str(raw_content))
-        except Exception:
-            raw_str = str(raw_content or "")
-            _LOGGER.warning(
-                "Tier 2 LLM returned non-JSON: len=%d has_open=%s has_close=%s",
-                len(raw_str),
-                str("{" in raw_str).lower(),
-                str("}" in raw_str).lower(),
-            )
-            raise KnowledgeError("llm_invalid_json", "生成结果不符合 JSON 结构") from None
+        else:
+            try:
+                parsed = _extract_json_object(str(raw_content))
+            except Exception:
+                raw_str = str(raw_content or "")
+                _LOGGER.warning(
+                    "Tier 2 LLM returned non-JSON: len=%d has_open=%s has_close=%s",
+                    len(raw_str),
+                    str("{" in raw_str).lower(),
+                    str("}" in raw_str).lower(),
+                )
+                raise KnowledgeError("llm_invalid_json", "生成结果不符合 JSON 结构") from None
 
         outcome = str(parsed.get("outcome") or "").strip().lower()
         if outcome not in {"answered", "need_clarify", "staff_action", "unsupported"}:
