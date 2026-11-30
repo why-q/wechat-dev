@@ -48,6 +48,7 @@ from support_backend import (
 )
 
 from support_backend.dashboard import router as _dashboard_router
+from support_backend.rag_pipeline import RagPromotionManager
 
 from support_backend.shared import (
     env_bool as _env_bool,
@@ -473,11 +474,23 @@ async def _lifespan(application: FastAPI):
         defer_case_routing_to_triage=True,
     )
     corpus_dir = Path(_SUPPORT_CORPUS_DIR_RAW)
+    dynamic_corpus_raw = os.environ.get("SUPPORT_DYNAMIC_CORPUS_DIR", "").strip()
+    dynamic_corpus_dir = (
+        Path(dynamic_corpus_raw)
+        if dynamic_corpus_raw
+        else (db_path.parent / "corpus")
+    )
     dynamic_presets_raw = os.environ.get("SUPPORT_DYNAMIC_PRESETS_DIR", "").strip()
     dynamic_presets_dir = (
         Path(dynamic_presets_raw)
         if dynamic_presets_raw
         else (db_path.parent / "presets")
+    )
+    runtime_index_raw = os.environ.get("SUPPORT_RUNTIME_INDEX_DIR", "").strip()
+    runtime_index_dir = (
+        Path(runtime_index_raw)
+        if runtime_index_raw
+        else (db_path.parent / "index_v2")
     )
     preset_catalog = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
 
@@ -494,7 +507,12 @@ async def _lifespan(application: FastAPI):
             _LOGGER.warning("Decision router config invalid: reason=%s", str(exc))
 
     knowledge_responder: Tier2KnowledgeResponder | None = None
-    index_dir = Path(_SUPPORT_INDEX_DIR_RAW)
+    baseline_index_dir = Path(_SUPPORT_INDEX_DIR_RAW)
+    index_dir = (
+        runtime_index_dir
+        if (runtime_index_dir / "docstore.json").is_file()
+        else baseline_index_dir
+    )
     if _SUPPORT_TIER2_ENABLED and index_dir.is_dir() and any(index_dir.iterdir()):
         try:
             knowledge_responder = Tier2KnowledgeResponder(
@@ -522,7 +540,9 @@ async def _lifespan(application: FastAPI):
         case_relation_min_confidence=_SUPPORT_CASE_RELATION_MIN_CONFIDENCE,
         replied_continuity_window_seconds=_SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS,
         corpus_dir=corpus_dir,
+        dynamic_corpus_dir=dynamic_corpus_dir,
         dynamic_presets_dir=dynamic_presets_dir,
+        runtime_index_dir=runtime_index_dir,
     )
     pipeline = SupportPipeline(
         support_store,
@@ -539,6 +559,13 @@ async def _lifespan(application: FastAPI):
     application.state.support_pipeline = pipeline
     articles_dir = _resolve_articles_dir(db_path)
     application.state.article_store = ArticleArchiveStore(articles_dir)
+    application.state.rag_promotion_manager = RagPromotionManager(
+        corpus_dir=corpus_dir,
+        dynamic_corpus_dir=dynamic_corpus_dir,
+        runtime_index_dir=runtime_index_dir,
+        staged_dir=articles_dir,
+        reload_index_fn=responder.reload_knowledge_index,
+    )
     service_monitor = ServiceMonitor(
         support_store,
         pipeline=pipeline,

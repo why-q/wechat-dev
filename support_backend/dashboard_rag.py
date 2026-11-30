@@ -77,17 +77,17 @@ RAG_DRAWER_SCRIPT: str = (
     "});"
     "var allCb=document.getElementById('rag-staged-select-all');"
     "var checks=[].slice.call(document.querySelectorAll('.rag-staged-check'));"
-    "var countEl=document.getElementById('rag-staged-selected-count');"
-    "var batchDet=document.getElementById('rag-staged-batch-details');"
-    "var batchBtn=document.getElementById('rag-staged-batch-submit');"
+    "var countEls=[].slice.call(document.querySelectorAll('.rag-staged-selected-count'));"
+    "var batchDets=[].slice.call(document.querySelectorAll('.rag-batch-details'));"
+    "var batchBtns=[].slice.call(document.querySelectorAll('.rag-batch-action-btn'));"
     "if(allCb&&checks.length){"
     "function syncSel(){"
     "var n=checks.filter(function(x){return x.checked;}).length;"
     "allCb.checked=n===checks.length;"
     "allCb.indeterminate=n>0&&n<checks.length;"
-    "if(countEl)countEl.textContent=n?' ('+n+')':'';"
-    "if(batchBtn)batchBtn.disabled=n===0;"
-    "if(batchDet&&!n)batchDet.removeAttribute('open');"
+    "countEls.forEach(function(el){el.textContent=n?' ('+n+')':'';});"
+    "batchBtns.forEach(function(b){b.disabled=n===0;});"
+    "if(!n)batchDets.forEach(function(d){d.removeAttribute('open');});"
     "}"
     "allCb.addEventListener('change',function(){checks.forEach(function(x){x.checked=allCb.checked;});syncSel();});"
     "checks.forEach(function(x){x.addEventListener('change',syncSel);});"
@@ -600,6 +600,134 @@ RAG_DOCS_EXTRA_CSS: str = """
   flex: 0 0 auto;
 }
 
+.rag-batch-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.rag-promote-menu {
+  position: relative;
+  display: inline-block;
+}
+
+.rag-promote-menu > summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--green);
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--green-border);
+  background: var(--green-soft);
+  user-select: none;
+}
+
+.rag-promote-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.rag-promote-menu[open] > summary {
+  background: var(--green);
+  color: var(--surface);
+  border-color: var(--green);
+}
+
+.rag-promote-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 30;
+  min-width: 196px;
+  background: var(--surface);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-small);
+  box-shadow: var(--shadow-md);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rag-promote-option {
+  width: 100%;
+  text-align: left;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 6px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rag-promote-option:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--green);
+}
+
+.rag-promote-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rag-promote-option small {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.rag-pipeline-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  font-size: 13px;
+  color: var(--body-ink);
+}
+
+.rag-pipeline-bar--running {
+  border-color: var(--ochre-border);
+  background: var(--ochre-soft);
+  color: var(--ink);
+}
+
+.rag-pipeline-bar--failed {
+  border-color: var(--rust-border);
+  background: var(--rust-soft);
+  color: var(--rust);
+}
+
+.rag-pipeline-bar--succeeded {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+}
+
+.rag-dynamic-pill {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--green-border);
+  background: var(--green-soft);
+  color: var(--green);
+  white-space: nowrap;
+}
+
 .rag-empty {
   padding: 20px 0;
   color: var(--muted);
@@ -644,6 +772,7 @@ class RagTier2Doc:
     raw_markdown: str
     chunks: tuple[RagChunkCard, ...]
     indexed: bool
+    is_dynamic: bool = False
 
 
 @dataclass(frozen=True)
@@ -671,6 +800,7 @@ class RagBackgroundDoc:
     char_count: int
     byte_size: int
     raw_markdown: str
+    is_dynamic: bool = False
 
 
 @dataclass(frozen=True)
@@ -802,66 +932,79 @@ def _preview_chunks_for_markdown(
 def load_rag_document_inventory(
     *,
     corpus_dir: Path,
+    dynamic_corpus_dir: Path | None = None,
     dynamic_presets_dir: Path | None = None,
     index_dir: Path | None = None,
     staged_dir: Path | None = None,
 ) -> RagDocumentInventory:
-    """Load read-only snapshots of all 4 RAG knowledge layers."""
+    """Load read-only snapshots of all 4 RAG knowledge layers (static + runtime overlay)."""
     corpus_path = Path(corpus_dir)
     live_chunks_by_file, index_ready = _read_live_index_chunks(index_dir)
 
-    tier2_docs: list[RagTier2Doc] = []
-    background_docs: list[RagBackgroundDoc] = []
+    merged_corpus_files: dict[str, tuple[Path, bool]] = {}
     if corpus_path.is_dir():
         for path in sorted(corpus_path.iterdir()):
-            if not path.is_file() or path.suffix.lower() not in {".md", ".txt"}:
-                continue
-            try:
-                raw_text = path.read_text(encoding="utf-8")
-                byte_size = path.stat().st_size
-            except OSError:
-                continue
-            fm, body = split_frontmatter(raw_text)
-            title = str(fm.get("title") or path.stem).strip()
-            source_url = str(fm.get("source") or "").strip()
+            if path.is_file() and path.suffix.lower() in {".md", ".txt"}:
+                merged_corpus_files[path.name] = (path, False)
+    if dynamic_corpus_dir is not None:
+        dyn_corpus_path = Path(dynamic_corpus_dir)
+        if dyn_corpus_path.is_dir():
+            for path in sorted(dyn_corpus_path.iterdir()):
+                if path.is_file() and path.suffix.lower() in {".md", ".txt"}:
+                    merged_corpus_files[path.name] = (path, True)
 
-            if path.name.startswith("0."):
-                live_chunks = live_chunks_by_file.get(path.name)
-                if live_chunks:
-                    chunks = tuple(live_chunks)
-                    indexed = True
-                else:
-                    chunks = _preview_chunks_for_markdown(
-                        body,
-                        doc_title=title,
-                        file_name=path.name,
-                        source_url=source_url,
-                    )
-                    indexed = False
-                tier2_docs.append(
-                    RagTier2Doc(
-                        file_name=path.name,
-                        title=title,
-                        source_url=source_url,
-                        char_count=len(body.strip()),
-                        byte_size=byte_size,
-                        updated_at=_format_mtime_utc8(path),
-                        raw_markdown=raw_text,
-                        chunks=chunks,
-                        indexed=indexed,
-                    )
+    tier2_docs: list[RagTier2Doc] = []
+    background_docs: list[RagBackgroundDoc] = []
+    for file_name in sorted(merged_corpus_files):
+        path, is_dynamic = merged_corpus_files[file_name]
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            byte_size = path.stat().st_size
+        except OSError:
+            continue
+        fm, body = split_frontmatter(raw_text)
+        title = str(fm.get("title") or path.stem).strip()
+        source_url = str(fm.get("source") or "").strip()
+
+        if path.name.startswith("0."):
+            live_chunks = live_chunks_by_file.get(path.name)
+            if live_chunks:
+                chunks = tuple(live_chunks)
+                indexed = True
+            else:
+                chunks = _preview_chunks_for_markdown(
+                    body,
+                    doc_title=title,
+                    file_name=path.name,
+                    source_url=source_url,
                 )
-            elif path.name.startswith("9."):
-                background_docs.append(
-                    RagBackgroundDoc(
-                        file_name=path.name,
-                        title=title,
-                        source_url=source_url,
-                        char_count=len(body.strip()),
-                        byte_size=byte_size,
-                        raw_markdown=raw_text,
-                    )
+                indexed = False
+            tier2_docs.append(
+                RagTier2Doc(
+                    file_name=path.name,
+                    title=title,
+                    source_url=source_url,
+                    char_count=len(body.strip()),
+                    byte_size=byte_size,
+                    updated_at=_format_mtime_utc8(path),
+                    raw_markdown=raw_text,
+                    chunks=chunks,
+                    indexed=indexed,
+                    is_dynamic=is_dynamic,
                 )
+            )
+        elif path.name.startswith("9."):
+            background_docs.append(
+                RagBackgroundDoc(
+                    file_name=path.name,
+                    title=title,
+                    source_url=source_url,
+                    char_count=len(body.strip()),
+                    byte_size=byte_size,
+                    raw_markdown=raw_text,
+                    is_dynamic=is_dynamic,
+                )
+            )
 
     preset_cards: list[RagPresetCard] = []
     catalog = PresetCatalog.from_corpus_dirs(corpus_path, dynamic_presets_dir)
@@ -1265,6 +1408,7 @@ def render_admin_rag_page(
     query: str = "",
     notice: str = "",
     notice_kind: str = "info",
+    rebuild_status: Any = None,
 ) -> str:
     """Render Reading Room HTML fragment for the admin RAG document library & upload page."""
     tab = active_tab if active_tab in VALID_RAG_TABS else "all"
@@ -1345,6 +1489,37 @@ def render_admin_rag_page(
         "</section>"
     )
 
+    rebuild_state = str(getattr(rebuild_status, "state", "idle") or "idle")
+    rebuild_bar_class = "rag-pipeline-bar"
+    if rebuild_state == "running":
+        rebuild_bar_class += " rag-pipeline-bar--running"
+        pending_note = "（已排队下一轮）" if getattr(rebuild_status, "pending_rerun", False) else ""
+        rebuild_text = f"向量索引后台重建中{pending_note}（触发源：{getattr(rebuild_status, 'trigger_reason', '') or '-'}）· 完成后自动热重载，刷新可查看最新块数。"
+    elif rebuild_state == "succeeded":
+        rebuild_bar_class += " rag-pipeline-bar--succeeded"
+        rebuild_text = (
+            f"向量索引已就绪 · 最近重建于 {getattr(rebuild_status, 'finished_at', '') or '-'}："
+            f"{getattr(rebuild_status, 'doc_count', 0)} 篇 · {getattr(rebuild_status, 'chunk_count', 0)} 块"
+            f"（耗时 {getattr(rebuild_status, 'duration_ms', 0)} ms）"
+        )
+    elif rebuild_state == "failed":
+        rebuild_bar_class += " rag-pipeline-bar--failed"
+        rebuild_text = f"最近一次向量索引重建失败：{getattr(rebuild_status, 'error_message', '') or '未知错误'}（线上检索仍保持旧索引可用）"
+    else:
+        rebuild_text = f"自动化分流管线就绪：分流至 0. 向量库后自动后台重建并热重载；当前已索引 {inventory.index_chunk_count:,} 个向量块。"
+
+    pipeline_bar = (
+        f'<div class="{rebuild_bar_class}" role="status">'
+        f"<span>{_esc(rebuild_text)}</span>"
+        '<form method="post" action="/dashboard/admin/rag/index/rebuild">'
+        f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+        '<button class="button button--ghost" type="submit"'
+        + (" disabled" if rebuild_state == "running" else "")
+        + ">立即重建向量索引</button>"
+        "</form>"
+        "</div>"
+    )
+
     upload_panel = (
         '<section class="panel panel--span-12" aria-labelledby="rag-upload-title">'
         '<div class="panel-head">'
@@ -1408,19 +1583,36 @@ def render_admin_rag_page(
         for doc in tier2_filtered:
             link_icon = _render_source_link_icon(doc.source_url)
             missing_url_note = "" if link_icon else '<span class="rag-inline-meta">未配置原文链接</span>'
-            idx_badge = "已建索引" if doc.indexed else "模拟切块"
+            idx_badge = "已建索引" if doc.indexed else "待建索引"
+            dyn_pill = '<span class="rag-dynamic-pill">动态入库</span>' if doc.is_dynamic else ""
+            dyn_delete = (
+                '<details class="rag-delete-confirm">'
+                "<summary>移除</summary>"
+                '<form method="post" action="/dashboard/admin/rag/dynamic/delete">'
+                f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<button class="button button--danger" type="submit">确认移除并重建索引</button>'
+                "</form>"
+                "</details>"
+                if doc.is_dynamic
+                else ""
+            )
             rows.append(
                 '<article class="rag-doc-row">'
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag rag-tier-tag--tier2">0. 向量库</span>'
+                f"{dyn_pill}"
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
                 f"{link_icon}"
                 f'<code class="rag-file-code" title="{_esc(doc.file_name)}">{_esc(doc.file_name)}</code>'
                 + (f'<span class="rag-inline-meta">更新 {_esc(doc.updated_at)}</span>' if doc.updated_at else "")
                 + f"{missing_url_note}"
                 + "</div>"
+                '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(idx_badge)} · {len(doc.chunks)} 块 · {doc.char_count:,} 字</span>'
+                f"{dyn_delete}"
+                "</div>"
                 "</div>"
                 + _render_exclusive_drawers(
                     (
@@ -1485,16 +1677,33 @@ def render_admin_rag_page(
         rows = []
         for doc in bg_filtered:
             link_icon = _render_source_link_icon(doc.source_url)
+            dyn_pill = '<span class="rag-dynamic-pill">动态入库</span>' if doc.is_dynamic else ""
+            dyn_delete = (
+                '<details class="rag-delete-confirm">'
+                "<summary>移除</summary>"
+                '<form method="post" action="/dashboard/admin/rag/dynamic/delete">'
+                f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<button class="button button--danger" type="submit">确认移除</button>'
+                "</form>"
+                "</details>"
+                if doc.is_dynamic
+                else ""
+            )
             rows.append(
                 '<article class="rag-doc-row">'
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag">9. 背景资料</span>'
+                f"{dyn_pill}"
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
                 f"{link_icon}"
                 f'<code class="rag-file-code" title="{_esc(doc.file_name)}">{_esc(doc.file_name)}</code>'
                 "</div>"
+                '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">不入向量库 · {doc.char_count:,} 字</span>'
+                f"{dyn_delete}"
+                "</div>"
                 "</div>"
                 + _render_exclusive_drawers(
                     (("md", "查看原始 Markdown 文档", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),)
@@ -1520,6 +1729,26 @@ def render_admin_rag_page(
             link_icon = _render_source_link_icon(doc.source_url)
             origin_label = _ORIGIN_LABELS.get(doc.origin_source, doc.origin_source or "暂存")
             empty_suffix = " · 纯图/空正文" if doc.empty_content else ""
+            promote_menu = (
+                '<details class="rag-promote-menu">'
+                "<summary>分流 ▾</summary>"
+                '<form class="rag-promote-popover" method="post" action="/dashboard/admin/rag/staged/promote">'
+                f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<button class="rag-promote-option" type="submit" name="target" value="tier2">'
+                "<span>→ 0. 向量检索文档</span><small>入动态 0. 语料并自动重建索引</small>"
+                "</button>"
+                '<button class="rag-promote-option" type="submit" name="target" value="preset">'
+                "<span>→ 1. 固定答案卡片</span><small>自动生成标准模板待审核草稿</small>"
+                "</button>"
+                '<button class="rag-promote-option" type="submit" name="target" value="background">'
+                "<span>→ 9. 背景参考资料</span><small>归档参考，不入向量库</small>"
+                "</button>"
+                "</form>"
+                "</details>"
+                if not doc.empty_content
+                else ""
+            )
             delete_form = (
                 '<details class="rag-delete-confirm">'
                 "<summary>删除</summary>"
@@ -1544,6 +1773,7 @@ def render_admin_rag_page(
                 + "</div>"
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(origin_label)} · {len(doc.preview_chunks)} 模拟块 · {doc.char_count:,} 字{_esc(empty_suffix)}</span>'
+                f"{promote_menu}"
                 f"{delete_form}"
                 "</div>"
                 "</div>"
@@ -1561,13 +1791,29 @@ def render_admin_rag_page(
             '<input type="checkbox" id="rag-staged-select-all">'
             f"<span>全选当前 {len(rows)} 篇</span>"
             "</label>"
-            '<details id="rag-staged-batch-details" class="rag-delete-confirm">'
-            '<summary>批量删除<span id="rag-staged-selected-count"></span></summary>'
+            '<div class="rag-batch-actions">'
+            '<details class="rag-promote-menu rag-batch-details">'
+            '<summary>批量分流<span class="rag-staged-selected-count"></span> ▾</summary>'
+            '<div class="rag-promote-popover">'
+            '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="tier2">'
+            "<span>→ 0. 向量检索文档</span><small>合并一次后台重建索引并热重载</small>"
+            "</button>"
+            '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="preset">'
+            "<span>→ 1. 固定答案卡片</span><small>逐篇生成标准模板待审核草稿</small>"
+            "</button>"
+            '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="background">'
+            "<span>→ 9. 背景参考资料</span><small>批量归档背景资料，不入向量库</small>"
+            "</button>"
+            "</div>"
+            "</details>"
+            '<details id="rag-staged-batch-details" class="rag-delete-confirm rag-batch-details">'
+            '<summary>批量删除<span class="rag-staged-selected-count"></span></summary>'
             '<form id="rag-staged-batch-form" method="post" action="/dashboard/admin/rag/staged/delete-batch">'
             f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-            '<button id="rag-staged-batch-submit" class="button button--danger" type="submit">确认批量删除</button>'
+            '<button id="rag-staged-batch-submit" class="button button--danger rag-batch-action-btn" type="submit">确认批量删除</button>'
             "</form>"
             "</details>"
+            "</div>"
             "</div>"
             if rows
             else ""
@@ -1582,7 +1828,7 @@ def render_admin_rag_page(
             '<div class="panel-head">'
             "<div>"
             '<h2 id="rag-staged-title">已上传 / 暂存文档</h2>'
-            f'<p class="panel-note">存放于独立暂存目录 <code>{_esc(inventory.staged_dir)}</code>，支持预览模拟切块后再决定是否并入正式 <code>0.</code> 语料库。</p>'
+            f'<p class="panel-note">存放于独立暂存目录 <code>{_esc(inventory.staged_dir)}</code>；核对切块后可一键分流至 0./1./9. 分类。</p>'
             "</div>"
             "</div>"
             f"{body_html}"
@@ -1593,6 +1839,7 @@ def render_admin_rag_page(
     return (
         notice_html
         + kpi_strip
+        + pipeline_bar
         + upload_panel
         + toolbar
         + f'<div class="dashboard-grid">{"".join(sections)}</div>'

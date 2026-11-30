@@ -80,6 +80,7 @@ from .preset_workflow import (
     generate_preset_proposal,
 )
 from .presets import PresetCatalog, write_dynamic_preset
+from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
 
 _SESSION_COOKIE_NAME = "library_dashboard_session"
 _SESSION_TTL_SECONDS = 12 * 3600
@@ -1580,6 +1581,7 @@ def _redirect_rag(
     saved: int | None = None,
     skipped: int | None = None,
     deleted: int | None = None,
+    promoted: int | None = None,
 ) -> RedirectResponse:
     safe_tab = tab if tab in VALID_RAG_TABS else "all"
     params = [f"tab={safe_tab}", f"result={quote(result, safe='-_')}"]
@@ -1589,6 +1591,8 @@ def _redirect_rag(
         params.append(f"skipped={max(0, int(skipped))}")
     if deleted is not None:
         params.append(f"deleted={max(0, int(deleted))}")
+    if promoted is not None:
+        params.append(f"promoted={max(0, int(promoted))}")
     return RedirectResponse(
         f"/dashboard/admin/rag?{'&'.join(params)}",
         status_code=303,
@@ -1598,19 +1602,45 @@ def _redirect_rag(
 
 def _rag_paths_from_request(
     request: Request, store: SupportStore | None
-) -> tuple[Path, Path | None, Path | None, Path]:
+) -> tuple[Path, Path, Path | None, Path | None, Path, Path]:
+    """Return (corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, active_index_dir, runtime_index_dir, staged_dir)."""
     responder = _responder_from_request(request)
     corpus_dir = getattr(responder, "corpus_dir", None)
     if not isinstance(corpus_dir, Path):
         corpus_dir = Path(os.environ.get("SUPPORT_CORPUS_DIR", "rag-poc/corpus"))
 
+    dynamic_corpus_dir = getattr(responder, "dynamic_corpus_dir", None)
+    if not isinstance(dynamic_corpus_dir, Path):
+        dyn_corpus_raw = os.environ.get("SUPPORT_DYNAMIC_CORPUS_DIR", "").strip()
+        if dyn_corpus_raw:
+            dynamic_corpus_dir = Path(dyn_corpus_raw)
+        elif store is not None:
+            dynamic_corpus_dir = store.db_path.parent / "corpus"
+        else:
+            dynamic_corpus_dir = Path("data/dynamic-corpus")
+
     dynamic_presets_dir = _dynamic_presets_dir(request, store)
 
+    runtime_index_dir = getattr(responder, "runtime_index_dir", None)
+    if not isinstance(runtime_index_dir, Path):
+        rt_idx_raw = os.environ.get("SUPPORT_RUNTIME_INDEX_DIR", "").strip()
+        if rt_idx_raw:
+            runtime_index_dir = Path(rt_idx_raw)
+        elif store is not None:
+            runtime_index_dir = store.db_path.parent / "index_v2"
+        else:
+            runtime_index_dir = Path("data/runtime-index")
+
     knowledge = getattr(responder, "knowledge_responder", None)
-    index_dir = getattr(knowledge, "index_dir", None)
-    if not isinstance(index_dir, Path):
-        index_raw = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
-        index_dir = Path(index_raw) if index_raw else None
+    active_index_dir = getattr(knowledge, "index_dir", None)
+    if not isinstance(active_index_dir, Path):
+        if (runtime_index_dir / "docstore.json").is_file():
+            active_index_dir = runtime_index_dir
+        else:
+            index_raw = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
+            active_index_dir = Path(index_raw) if index_raw else None
+    elif (runtime_index_dir / "docstore.json").is_file() and active_index_dir != runtime_index_dir:
+        active_index_dir = runtime_index_dir
 
     article_store = getattr(request.app.state, "article_store", None)
     staged_dir = getattr(article_store, "root_dir", None)
@@ -1622,7 +1652,29 @@ def _rag_paths_from_request(
             staged_dir = store.db_path.parent / "articles"
         else:
             staged_dir = Path("data/articles")
-    return corpus_dir, dynamic_presets_dir, index_dir, staged_dir
+    return corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, active_index_dir, runtime_index_dir, staged_dir
+
+
+def _rag_promotion_manager_from_request(
+    request: Request, store: SupportStore | None
+) -> RagPromotionManager:
+    existing = getattr(request.app.state, "rag_promotion_manager", None)
+    if isinstance(existing, RagPromotionManager):
+        return existing
+    corpus_dir, dynamic_corpus_dir, _, _, runtime_index_dir, staged_dir = _rag_paths_from_request(
+        request, store
+    )
+    responder = _responder_from_request(request)
+    reload_fn = getattr(responder, "reload_knowledge_index", None) if responder is not None else None
+    manager = RagPromotionManager(
+        corpus_dir=corpus_dir,
+        dynamic_corpus_dir=dynamic_corpus_dir,
+        runtime_index_dir=runtime_index_dir,
+        staged_dir=staged_dir,
+        reload_index_fn=reload_fn,
+    )
+    request.app.state.rag_promotion_manager = manager
+    return manager
 
 
 async def _read_multipart_uploads(
@@ -1693,8 +1745,23 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return f"已从暂存区批量移除 {deleted_count} 篇文档。", "success"
     if result == "batch-empty":
         return "未勾选任何可删除的暂存文档。", "warn"
+    if result == "promoted-tier2":
+        count = params.get("promoted", "1")
+        return f"已分流 {count} 篇文档至 0. 向量检索语料，正在后台自动重建向量索引并热重载。", "success"
+    if result == "promoted-preset":
+        count = params.get("promoted", "1")
+        return f"已将 {count} 篇文档转为 1. 固定答案草稿，请前往「标准模板」页复核别名并发布热重载。", "success"
+    if result == "promoted-background":
+        count = params.get("promoted", "1")
+        return f"已分流 {count} 篇文档至 9. 背景参考资料（不入向量库）。", "success"
+    if result == "promote-empty":
+        return "没有可分流的有效文档（空正文/纯图文档不支持分流，或未勾选文件）。", "warn"
+    if result == "dynamic-deleted":
+        return "已移除动态入库文档（若属 0. 向量库，已自动触发后台索引重建）。", "success"
+    if result == "rebuild-started":
+        return "已触发后台向量索引重建，完成后自动热重载线上检索器。", "info"
     if result == "not-found":
-        return "未找到指定的暂存文档或文件名不合法。", "error"
+        return "未找到指定的文档或文件名不合法。", "error"
     return "", "info"
 
 
@@ -2466,12 +2533,16 @@ def create_dashboard_router(
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         store = _store_from_request(request)
-        corpus_dir, dynamic_presets_dir, index_dir, staged_dir = _rag_paths_from_request(request, store)
+        corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, active_index_dir, _, staged_dir = (
+            _rag_paths_from_request(request, store)
+        )
+        manager = _rag_promotion_manager_from_request(request, store)
         inventory = await asyncio.to_thread(
             load_rag_document_inventory,
             corpus_dir=corpus_dir,
+            dynamic_corpus_dir=dynamic_corpus_dir,
             dynamic_presets_dir=dynamic_presets_dir,
-            index_dir=index_dir,
+            index_dir=active_index_dir,
             staged_dir=staged_dir,
         )
         tab = request.query_params.get("tab", "all").strip().lower()
@@ -2491,6 +2562,7 @@ def create_dashboard_router(
                 query=query,
                 notice=notice,
                 notice_kind=notice_kind,
+                rebuild_status=manager.get_rebuild_status(),
             )
         )
         return _response(
@@ -2521,7 +2593,7 @@ def create_dashboard_router(
             return _plain_error(400, "invalid multipart form")
 
         store = _store_from_request(request)
-        _, _, _, staged_dir = _rag_paths_from_request(request, store)
+        _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
         clean_obsidian = fields.get("clean_obsidian", "").lower() in {"1", "true", "on", "yes"}
         outcome = await asyncio.to_thread(
             save_uploaded_markdown_files,
@@ -2551,7 +2623,7 @@ def create_dashboard_router(
         filename = form.get("filename", "").strip()
         tab = form.get("tab", "staged").strip().lower()
         store = _store_from_request(request)
-        _, _, _, staged_dir = _rag_paths_from_request(request, store)
+        _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
         deleted = await asyncio.to_thread(delete_staged_markdown_file, staged_dir, filename)
         return _redirect_rag("deleted" if deleted else "not-found", tab=tab if tab in VALID_RAG_TABS else "staged")
 
@@ -2571,11 +2643,114 @@ def create_dashboard_router(
         if not filenames:
             return _redirect_rag("batch-empty", tab=safe_tab)
         store = _store_from_request(request)
-        _, _, _, staged_dir = _rag_paths_from_request(request, store)
+        _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
         deleted_count = await asyncio.to_thread(delete_staged_markdown_files, staged_dir, filenames)
         if deleted_count <= 0:
             return _redirect_rag("batch-empty", tab=safe_tab)
         return _redirect_rag("batch-deleted", tab=safe_tab, deleted=deleted_count)
+
+    @router.post("/dashboard/admin/rag/staged/promote")
+    async def admin_rag_promote_staged(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        filename = form.get("filename", "").strip()
+        target = form.get("target", "").strip().lower()
+        tab = form.get("tab", "staged").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "staged"
+        if not filename or target not in VALID_PROMOTE_TARGETS:
+            return _redirect_rag("promote-empty", tab=safe_tab)
+        store = _store_from_request(request)
+        manager = _rag_promotion_manager_from_request(request, store)
+        catalog = _active_preset_catalog(request)
+        outcome = await asyncio.to_thread(
+            manager.promote_staged_files,
+            (filename,),
+            target=target,
+            actor=principal.username,
+            store=store,
+            preset_catalog=catalog,
+            preset_llm_fn=preset_generator_llm_fn,
+        )
+        if not outcome.ok:
+            return _redirect_rag("promote-empty", tab=safe_tab)
+        dest_tab = "tier2" if target == "tier2" else ("background" if target == "background" else safe_tab)
+        return _redirect_rag(f"promoted-{target}", tab=dest_tab, promoted=outcome.promoted_count)
+
+    @router.post("/dashboard/admin/rag/staged/promote-batch")
+    async def admin_rag_promote_staged_batch(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form_multidict(request, max_bytes=32768, max_fields=256)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        filenames = [name.strip() for name in (form.get("filename") or []) if name.strip()]
+        target = (form.get("target") or [""])[0].strip().lower()
+        tab = (form.get("tab") or ["staged"])[0].strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "staged"
+        if not filenames or target not in VALID_PROMOTE_TARGETS:
+            return _redirect_rag("promote-empty", tab=safe_tab)
+        store = _store_from_request(request)
+        manager = _rag_promotion_manager_from_request(request, store)
+        catalog = _active_preset_catalog(request)
+        outcome = await asyncio.to_thread(
+            manager.promote_staged_files,
+            filenames,
+            target=target,
+            actor=principal.username,
+            store=store,
+            preset_catalog=catalog,
+            preset_llm_fn=preset_generator_llm_fn,
+        )
+        if not outcome.ok:
+            return _redirect_rag("promote-empty", tab=safe_tab)
+        dest_tab = "tier2" if target == "tier2" else ("background" if target == "background" else safe_tab)
+        return _redirect_rag(f"promoted-{target}", tab=dest_tab, promoted=outcome.promoted_count)
+
+    @router.post("/dashboard/admin/rag/dynamic/delete")
+    async def admin_rag_delete_dynamic(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        filename = form.get("filename", "").strip()
+        tab = form.get("tab", "all").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "all"
+        store = _store_from_request(request)
+        manager = _rag_promotion_manager_from_request(request, store)
+        deleted, _ = await asyncio.to_thread(
+            manager.delete_dynamic_corpus_file,
+            filename,
+            actor=principal.username,
+        )
+        return _redirect_rag("dynamic-deleted" if deleted else "not-found", tab=safe_tab)
+
+    @router.post("/dashboard/admin/rag/index/rebuild")
+    async def admin_rag_rebuild_index(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        tab = (form.get("tab", "tier2") if form is not None else "tier2").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "tier2"
+        store = _store_from_request(request)
+        manager = _rag_promotion_manager_from_request(request, store)
+        manager.trigger_index_rebuild(reason=f"manual:{principal.username}")
+        return _redirect_rag("rebuild-started", tab=safe_tab)
 
     @router.get("/dashboard/admin/monitor")
     async def admin_monitor_page(request: Request) -> Response:

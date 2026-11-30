@@ -18,7 +18,31 @@ from .eval_runner import (
 )
 from .eval_schema import load_eval_cases, run_deterministic_eval
 from .knowledge import main as knowledge_main
+from .obsidian_cleaner import main as obsidian_cleaner_main
 from .presets import export_dynamic_presets
+from .rag_pipeline import export_dynamic_corpus
+
+
+def _export_corpus_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="python -m support_backend export-corpus")
+    parser.add_argument(
+        "--from",
+        dest="dynamic_dir",
+        default="/var/lib/private/wechat-relay/corpus",
+        help="Runtime dynamic corpus overlay directory",
+    )
+    parser.add_argument(
+        "--to",
+        dest="target_dir",
+        default="rag-poc/corpus",
+        help="Target Git corpus directory",
+    )
+    args = parser.parse_args(argv)
+    written = export_dynamic_corpus(Path(args.dynamic_dir), Path(args.target_dir))
+    print(f"Exported {len(written)} corpus file(s) to {args.target_dir}")
+    for path in written:
+        print(f"  - {path}")
+    return 0
 
 
 def _export_presets_cli(argv: list[str]) -> int:
@@ -207,6 +231,10 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "export-presets":
         return _export_presets_cli(args[1:])
+    if args and args[0] == "export-corpus":
+        return _export_corpus_cli(args[1:])
+    if args and args[0] == "clean-obsidian":
+        return obsidian_cleaner_main(args[1:])
     if args and args[0] == "eval":
         return _eval_cli(args[1:])
     if args and args[0] == "export-eval-candidates":
