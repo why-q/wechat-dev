@@ -75,6 +75,24 @@ RAG_DRAWER_SCRIPT: str = (
     "p.hidden=!show;"
     "}"
     "});"
+    "var allCb=document.getElementById('rag-staged-select-all');"
+    "var checks=[].slice.call(document.querySelectorAll('.rag-staged-check'));"
+    "var countEl=document.getElementById('rag-staged-selected-count');"
+    "var batchDet=document.getElementById('rag-staged-batch-details');"
+    "var batchBtn=document.getElementById('rag-staged-batch-submit');"
+    "if(allCb&&checks.length){"
+    "function syncSel(){"
+    "var n=checks.filter(function(x){return x.checked;}).length;"
+    "allCb.checked=n===checks.length;"
+    "allCb.indeterminate=n>0&&n<checks.length;"
+    "if(countEl)countEl.textContent=n?' ('+n+')':'';"
+    "if(batchBtn)batchBtn.disabled=n===0;"
+    "if(batchDet&&!n)batchDet.removeAttribute('open');"
+    "}"
+    "allCb.addEventListener('change',function(){checks.forEach(function(x){x.checked=allCb.checked;});syncSel();});"
+    "checks.forEach(function(x){x.addEventListener('change',syncSel);});"
+    "syncSel();"
+    "}"
     "})();"
 )
 
@@ -551,6 +569,27 @@ RAG_DOCS_EXTRA_CSS: str = """
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+.rag-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 6px 0 10px;
+  border-bottom: 1px solid var(--rule);
+  margin-bottom: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.rag-staged-check {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  cursor: pointer;
+  flex: 0 0 auto;
 }
 
 .rag-empty {
@@ -1081,27 +1120,36 @@ def save_uploaded_markdown_files(
     }
 
 
-def delete_staged_markdown_file(staged_dir: Path, filename: str) -> bool:
-    """Safely delete a single `.md` file inside `staged_dir` and update manifest.json."""
-    clean_name = str(filename or "").strip()
-    if (
-        not clean_name
-        or "/" in clean_name
-        or "\\" in clean_name
-        or ".." in clean_name
-        or clean_name.startswith(".")
-        or not clean_name.lower().endswith(".md")
-    ):
-        return False
-
+def delete_staged_markdown_files(staged_dir: Path, filenames: Sequence[str]) -> int:
+    """Safely delete one or more `.md` files inside `staged_dir` and update manifest.json once."""
     root = Path(staged_dir).resolve()
-    target = (root / clean_name).resolve()
-    if target.parent != root or not target.is_file():
-        return False
-    try:
-        target.unlink()
-    except OSError:
-        return False
+    if not root.is_dir():
+        return 0
+
+    deleted_names: set[str] = set()
+    for raw_name in filenames:
+        clean_name = str(raw_name or "").strip()
+        if (
+            not clean_name
+            or clean_name in deleted_names
+            or "/" in clean_name
+            or "\\" in clean_name
+            or ".." in clean_name
+            or clean_name.startswith(".")
+            or not clean_name.lower().endswith(".md")
+        ):
+            continue
+        target = (root / clean_name).resolve()
+        if target.parent != root or not target.is_file():
+            continue
+        try:
+            target.unlink()
+            deleted_names.add(clean_name)
+        except OSError:
+            continue
+
+    if not deleted_names:
+        return 0
 
     manifest_path = root / "manifest.json"
     if manifest_path.is_file():
@@ -1111,7 +1159,7 @@ def delete_staged_markdown_file(staged_dir: Path, filename: str) -> bool:
                 filtered = {
                     k: v
                     for k, v in raw_m["articles"].items()
-                    if not (isinstance(v, dict) and v.get("filename") == clean_name)
+                    if not (isinstance(v, dict) and v.get("filename") in deleted_names)
                 }
                 raw_m["articles"] = filtered
                 raw_m["count"] = len(filtered)
@@ -1122,7 +1170,12 @@ def delete_staged_markdown_file(staged_dir: Path, filename: str) -> bool:
                 )
         except (OSError, ValueError):
             pass
-    return True
+    return len(deleted_names)
+
+
+def delete_staged_markdown_file(staged_dir: Path, filename: str) -> bool:
+    """Safely delete a single `.md` file inside `staged_dir` and update manifest.json."""
+    return delete_staged_markdown_files(staged_dir, (filename,)) > 0
 
 
 _LINK_ICON_SVG = (
@@ -1473,6 +1526,7 @@ def render_admin_rag_page(
                 '<article class="rag-doc-row">'
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
+                f'<input class="rag-staged-check" type="checkbox" form="rag-staged-batch-form" name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
                 '<span class="rag-tier-tag rag-tier-tag--staged">暂存文档</span>'
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
                 f"{link_icon}"
@@ -1493,7 +1547,28 @@ def render_admin_rag_page(
                 )
                 + "</article>"
             )
-        body_html = f'<div class="rag-doc-list">{"".join(rows)}</div>' if rows else '<p class="rag-empty">暂存区暂无文档，可通过上方表单上传 .md 文件。</p>'
+        batch_bar = (
+            '<div class="rag-batch-bar">'
+            '<label class="rag-check-label">'
+            '<input type="checkbox" id="rag-staged-select-all">'
+            f"<span>全选当前 {len(rows)} 篇</span>"
+            "</label>"
+            '<details id="rag-staged-batch-details" class="rag-delete-confirm">'
+            '<summary>批量删除<span id="rag-staged-selected-count"></span></summary>'
+            '<form id="rag-staged-batch-form" method="post" action="/dashboard/admin/rag/staged/delete-batch">'
+            f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+            '<button id="rag-staged-batch-submit" class="button button--danger" type="submit">确认批量删除</button>'
+            "</form>"
+            "</details>"
+            "</div>"
+            if rows
+            else ""
+        )
+        body_html = (
+            f'{batch_bar}<div class="rag-doc-list">{"".join(rows)}</div>'
+            if rows
+            else '<p class="rag-empty">暂存区暂无文档，可通过上方表单上传 .md 文件。</p>'
+        )
         sections.append(
             '<section class="panel panel--span-12" aria-labelledby="rag-staged-title">'
             '<div class="panel-head">'

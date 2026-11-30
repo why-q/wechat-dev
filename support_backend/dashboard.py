@@ -55,6 +55,7 @@ from .dashboard_rag import (
     RAG_DRAWER_SCRIPT,
     VALID_RAG_TABS,
     delete_staged_markdown_file,
+    delete_staged_markdown_files,
     load_rag_document_inventory,
     render_admin_rag_page,
     save_uploaded_markdown_files,
@@ -1504,6 +1505,7 @@ def _redirect_rag(
     tab: str = "all",
     saved: int | None = None,
     skipped: int | None = None,
+    deleted: int | None = None,
 ) -> RedirectResponse:
     safe_tab = tab if tab in VALID_RAG_TABS else "all"
     params = [f"tab={safe_tab}", f"result={quote(result, safe='-_')}"]
@@ -1511,6 +1513,8 @@ def _redirect_rag(
         params.append(f"saved={max(0, int(saved))}")
     if skipped is not None:
         params.append(f"skipped={max(0, int(skipped))}")
+    if deleted is not None:
+        params.append(f"deleted={max(0, int(deleted))}")
     return RedirectResponse(
         f"/dashboard/admin/rag?{'&'.join(params)}",
         status_code=303,
@@ -1610,6 +1614,11 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "上传总大小超过 4 MiB 上限，请分批上传。", "error"
     if result == "deleted":
         return "已从暂存区移除该文档。", "success"
+    if result == "batch-deleted":
+        deleted_count = params.get("deleted", "0")
+        return f"已从暂存区批量移除 {deleted_count} 篇文档。", "success"
+    if result == "batch-empty":
+        return "未勾选任何可删除的暂存文档。", "warn"
     if result == "not-found":
         return "未找到指定的暂存文档或文件名不合法。", "error"
     return "", "info"
@@ -2362,6 +2371,28 @@ def create_dashboard_router(
         _, _, _, staged_dir = _rag_paths_from_request(request, store)
         deleted = await asyncio.to_thread(delete_staged_markdown_file, staged_dir, filename)
         return _redirect_rag("deleted" if deleted else "not-found", tab=tab if tab in VALID_RAG_TABS else "staged")
+
+    @router.post("/dashboard/admin/rag/staged/delete-batch")
+    async def admin_rag_delete_staged_batch(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form_multidict(request, max_bytes=32768, max_fields=256)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        filenames = [name.strip() for name in (form.get("filename") or []) if name.strip()]
+        tab = (form.get("tab") or ["staged"])[0].strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "staged"
+        if not filenames:
+            return _redirect_rag("batch-empty", tab=safe_tab)
+        store = _store_from_request(request)
+        _, _, _, staged_dir = _rag_paths_from_request(request, store)
+        deleted_count = await asyncio.to_thread(delete_staged_markdown_files, staged_dir, filenames)
+        if deleted_count <= 0:
+            return _redirect_rag("batch-empty", tab=safe_tab)
+        return _redirect_rag("batch-deleted", tab=safe_tab, deleted=deleted_count)
 
     @router.get("/dashboard/admin/users")
     async def admin_users_page(request: Request) -> Response:
