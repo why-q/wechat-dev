@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sys
 
+from .eval_export import main as export_eval_candidates_main
+from .eval_runner import (
+    format_scorecard_markdown,
+    load_env_map,
+    run_e2e_eval,
+    run_retrieval_eval,
+    write_eval_report,
+)
+from .eval_schema import load_eval_cases, run_deterministic_eval
 from .knowledge import main as knowledge_main
-from .obsidian_cleaner import main as obsidian_cleaner_main
 from .presets import export_dynamic_presets
 
 
@@ -33,12 +43,153 @@ def _export_presets_cli(argv: list[str]) -> int:
     return 0
 
 
+def _eval_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m support_backend eval",
+        description="Run Step 6 layered evaluation (deterministic / retrieval / e2e).",
+    )
+    parser.add_argument(
+        "--cases",
+        type=Path,
+        default=Path("data/eval/eval_cases.v1.jsonl"),
+        help="Path to versioned JSONL benchmark file",
+    )
+    parser.add_argument(
+        "--layer",
+        choices=("deterministic", "retrieval", "e2e"),
+        default="deterministic",
+        help="Evaluation layer to run (default: deterministic)",
+    )
+    parser.add_argument(
+        "--split",
+        choices=("all", "dev", "holdout"),
+        default="all",
+        help="Dataset split filter (default: all)",
+    )
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        default=Path("rag-poc/corpus"),
+        help="Static corpus directory containing 0.* and 1.* files",
+    )
+    parser.add_argument(
+        "--dynamic-presets",
+        type=Path,
+        default=None,
+        help="Optional runtime dynamic presets directory",
+    )
+    parser.add_argument(
+        "--index-dir",
+        type=Path,
+        default=Path("rag-poc/index_v2"),
+        help="Tier 2 vector index directory",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional .env file for retrieval/e2e model credentials",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=4,
+        help="Top-K chunks for retrieval evaluation (default: 4)",
+    )
+    parser.add_argument(
+        "--min-score",
+        type=float,
+        default=0.2,
+        help="Minimum similarity score for retrieval hits (default: 0.2)",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=2,
+        help="Bounded concurrency for e2e evaluation (default: 2)",
+    )
+    parser.add_argument(
+        "--retry-errors",
+        type=int,
+        default=0,
+        help="Retries for infra_error cases in e2e layer (default: 0)",
+    )
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="Enable optional LLM semantic verification on e2e answer cases",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional JSON report output path (auto-saves under data/eval/reports/ if omitted for retrieval/e2e)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print raw JSON report instead of Markdown scorecard",
+    )
+    args = parser.parse_args(argv)
+    cases = load_eval_cases(args.cases, split=args.split)
+
+    if args.layer == "deterministic":
+        summary = run_deterministic_eval(
+            cases,
+            corpus_dir=args.corpus,
+            dynamic_presets_dir=args.dynamic_presets,
+        )
+        report = summary.to_dict()
+        report["split"] = args.split
+    elif args.layer == "retrieval":
+        env_map = load_env_map(args.env_file)
+        report = run_retrieval_eval(
+            cases,
+            index_dir=args.index_dir,
+            env=env_map,
+            top_k=args.top_k,
+            min_score=args.min_score,
+        )
+        report["split"] = args.split
+    else:
+        env_map = load_env_map(args.env_file)
+        report = run_e2e_eval(
+            cases,
+            corpus_dir=args.corpus,
+            index_dir=args.index_dir,
+            env=env_map,
+            dynamic_presets_dir=args.dynamic_presets,
+            concurrency=args.concurrency,
+            retry_errors=args.retry_errors,
+            use_judge=bool(args.judge),
+        )
+        report["split"] = args.split
+
+    out_path = args.out
+    if out_path is None and args.layer in {"retrieval", "e2e"}:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        out_path = Path("data/eval/reports") / f"{stamp}-{args.split}-{args.layer}.json"
+    if out_path is not None:
+        write_eval_report(report, out_path)
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_scorecard_markdown(report))
+        if out_path is not None:
+            print(f"\nReport saved: {out_path}")
+
+    return 0 if report.get("passed") else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "export-presets":
         return _export_presets_cli(args[1:])
-    if args and args[0] == "clean-obsidian":
-        return obsidian_cleaner_main(args[1:])
+    if args and args[0] == "eval":
+        return _eval_cli(args[1:])
+    if args and args[0] == "export-eval-candidates":
+        return export_eval_candidates_main(args[1:])
     return knowledge_main(args)
 
 
