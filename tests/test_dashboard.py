@@ -556,6 +556,33 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertEqual(len(drafts), 1)
         self.assertEqual(drafts[0]["source_question"], "静音舱怎么预约")
 
+    def test_collapsible_sidebar_and_mobile_drawer_markup(self) -> None:
+        pages = [
+            ("/dashboard/librarian", "馆员工作台", None),
+            ("/dashboard/admin", "服务总览", None),
+            ("/dashboard/presets", "标准模板", "script-src 'none'"),
+            ("/dashboard/admin/users", "账号权限", "script-src 'none'"),
+        ]
+        for path, active_label, expected_csp in pages:
+            resp = self.client.request(
+                "GET",
+                path,
+                headers=self._request_headers("admin", "admin-test-password"),
+            )
+            self.assertEqual(resp.status_code, 200, msg=path)
+            self.assertIn(
+                '<input type="checkbox" id="sidebar-toggle" class="sidebar-toggle-input"',
+                resp.text,
+            )
+            self.assertNotIn('id="sidebar-toggle" class="sidebar-toggle-input" checked', resp.text)
+            self.assertIn('<label for="sidebar-toggle" class="sidebar-backdrop"', resp.text)
+            self.assertIn('<label for="sidebar-toggle" class="sidebar-collapse-btn"', resp.text)
+            self.assertIn('<label for="sidebar-toggle" class="sidebar-open-btn"', resp.text)
+            self.assertIn(f'<span class="mobile-page-label">{active_label}</span>', resp.text)
+            self.assertIn(".sidebar-toggle-input:checked~.sidebar", resp.text)
+            if expected_csp is not None:
+                self.assertIn(expected_csp, resp.headers["content-security-policy"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -647,6 +647,35 @@ _NAV_ICONS = {
     ),
 }
 
+_SIDEBAR_COLLAPSE_ICON_SVG = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+    'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/>'
+    '<path d="M6 2.5v11"/>'
+    '<path d="M11 6l-2 2 2 2"/>'
+    "</svg>"
+)
+_SIDEBAR_EXPAND_ICON_SVG = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+    'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/>'
+    '<path d="M6 2.5v11"/>'
+    '<path d="M9 6l2 2-2 2"/>'
+    "</svg>"
+)
+_SIDEBAR_MENU_ICON_SVG = (
+    '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" '
+    'stroke-width="1.7" stroke-linecap="round" aria-hidden="true">'
+    '<path d="M2.75 4.75h12.5M2.75 9h12.5M2.75 13.25h12.5"/>'
+    "</svg>"
+)
+_SIDEBAR_CLOSE_ICON_SVG = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+    'stroke-width="1.7" stroke-linecap="round" aria-hidden="true">'
+    '<path d="M4 4l8 8M12 4l-8 8"/>'
+    "</svg>"
+)
+
 
 def _page_frame(
     *,
@@ -672,8 +701,11 @@ def _page_frame(
         nav_items.append(("users", "/dashboard/admin/users", "账号权限"))
 
     links = []
+    active_label = footer
     for name, href, label in nav_items:
         current = ' aria-current="page"' if active == name else ""
+        if active == name:
+            active_label = label
         icon = _NAV_ICONS.get(name, "")
         links.append(f'<a href="{href}"{current}>{icon}<span>{label}</span></a>')
     navigation = "".join(links)
@@ -700,15 +732,23 @@ def _page_frame(
 <body>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
   <div class="shell">
+    <input type="checkbox" id="sidebar-toggle" class="sidebar-toggle-input" aria-label="切换侧边栏">
+    <label for="sidebar-toggle" class="sidebar-backdrop" aria-hidden="true"></label>
     <aside class="sidebar masthead" aria-label="主导航">
       <div class="sidebar-top">
-        <a class="brand" href="{home_href}" aria-label="图书馆智能客服，工作台">
-          <span class="brand-mark" aria-hidden="true">馆</span>
-          <span class="brand-copy">
-            <span class="brand-name">图书馆智能客服</span>
-            <span class="brand-sub">汕头大学图书馆</span>
-          </span>
-        </a>
+        <div class="sidebar-brand-row">
+          <a class="brand" href="{home_href}" aria-label="图书馆智能客服，工作台">
+            <span class="brand-mark" aria-hidden="true">馆</span>
+            <span class="brand-copy">
+              <span class="brand-name">图书馆智能客服</span>
+              <span class="brand-sub">汕头大学图书馆</span>
+            </span>
+          </a>
+          <label for="sidebar-toggle" class="sidebar-collapse-btn" title="收起侧边栏" aria-label="收起侧边栏">
+            <span class="sidebar-icon-desktop" aria-hidden="true">{_SIDEBAR_COLLAPSE_ICON_SVG}</span>
+            <span class="sidebar-icon-mobile" aria-hidden="true">{_SIDEBAR_CLOSE_ICON_SVG}</span>
+          </label>
+        </div>
         <nav class="role-switch" aria-label="工作视图">{navigation}</nav>
       </div>
       <div class="masthead-right sidebar-footer">
@@ -725,6 +765,20 @@ def _page_frame(
       </div>
     </aside>
     <div class="workspace">
+      <header class="workspace-topbar">
+        <div class="workspace-topbar-inner">
+          <label for="sidebar-toggle" class="sidebar-open-btn" title="展开侧边栏" aria-label="展开侧边栏">
+            <span class="sidebar-icon-desktop" aria-hidden="true">{_SIDEBAR_EXPAND_ICON_SVG}</span>
+            <span class="sidebar-icon-mobile" aria-hidden="true">{_SIDEBAR_MENU_ICON_SVG}</span>
+            <span class="sidebar-open-label">展开侧边栏</span>
+          </label>
+          <a class="mobile-brand" href="{home_href}" aria-label="图书馆智能客服，工作台">
+            <span class="brand-mark" aria-hidden="true">馆</span>
+            <span class="brand-name">图书馆智能客服</span>
+          </a>
+          <span class="mobile-page-label">{_escape(active_label)}</span>
+        </div>
+      </header>
       <main id="main-content">{main}</main>
       <footer class="footer"><span>{_escape(footer)}</span><span>仅授权馆员访问 · 页面不缓存</span></footer>
     </div>

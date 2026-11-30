@@ -3276,6 +3276,31 @@ def render_standalone_eval_demo_html(css_text: str) -> str:
         "</svg>"
     )
 
+    collapse_icon = (
+        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M11 6l-2 2 2 2"/>'
+        "</svg>"
+    )
+    expand_icon = (
+        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M9 6l2 2-2 2"/>'
+        "</svg>"
+    )
+    menu_icon = (
+        '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" '
+        'stroke-width="1.7" stroke-linecap="round" aria-hidden="true">'
+        '<path d="M2.75 4.75h12.5M2.75 9h12.5M2.75 13.25h12.5"/>'
+        "</svg>"
+    )
+    close_icon = (
+        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.7" stroke-linecap="round" aria-hidden="true">'
+        '<path d="M4 4l8 8M12 4l-8 8"/>'
+        "</svg>"
+    )
+
     return (
         "<!doctype html>\n"
         '<html lang="zh-CN">\n'
@@ -3291,15 +3316,23 @@ def render_standalone_eval_demo_html(css_text: str) -> str:
         "<body>\n"
         '  <a class="skip-link" href="#main-content">跳到主要内容</a>\n'
         '  <div class="shell">\n'
+        '    <input type="checkbox" id="sidebar-toggle" class="sidebar-toggle-input" aria-label="切换侧边栏">\n'
+        '    <label for="sidebar-toggle" class="sidebar-backdrop" aria-hidden="true"></label>\n'
         '    <aside class="sidebar masthead" aria-label="主导航">\n'
         '      <div class="sidebar-top">\n'
-        '        <a class="brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">\n'
-        '          <span class="brand-mark" aria-hidden="true">馆</span>\n'
-        '          <span class="brand-copy">\n'
-        '            <span class="brand-name">图书馆智能客服</span>\n'
-        '            <span class="brand-sub">汕头大学图书馆</span>\n'
-        "          </span>\n"
-        "        </a>\n"
+        '        <div class="sidebar-brand-row">\n'
+        '          <a class="brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">\n'
+        '            <span class="brand-mark" aria-hidden="true">馆</span>\n'
+        '            <span class="brand-copy">\n'
+        '              <span class="brand-name">图书馆智能客服</span>\n'
+        '              <span class="brand-sub">汕头大学图书馆</span>\n'
+        "            </span>\n"
+        "          </a>\n"
+        '          <label for="sidebar-toggle" class="sidebar-collapse-btn" title="收起侧边栏" aria-label="收起侧边栏">\n'
+        f'            <span class="sidebar-icon-desktop" aria-hidden="true">{collapse_icon}</span>\n'
+        f'            <span class="sidebar-icon-mobile" aria-hidden="true">{close_icon}</span>\n'
+        "          </label>\n"
+        "        </div>\n"
         '        <nav class="role-switch" aria-label="工作视图">\n'
         f'          <a href="#librarian">{inbox_icon}<span>馆员工作台</span></a>\n'
         f'          <a href="#admin">{grid_icon}<span>服务总览</span></a>\n'
@@ -3317,6 +3350,20 @@ def render_standalone_eval_demo_html(css_text: str) -> str:
         "      </div>\n"
         "    </aside>\n"
         '    <div class="workspace">\n'
+        '      <header class="workspace-topbar">\n'
+        '        <div class="workspace-topbar-inner">\n'
+        '          <label for="sidebar-toggle" class="sidebar-open-btn" title="展开侧边栏" aria-label="展开侧边栏">\n'
+        f'            <span class="sidebar-icon-desktop" aria-hidden="true">{expand_icon}</span>\n'
+        f'            <span class="sidebar-icon-mobile" aria-hidden="true">{menu_icon}</span>\n'
+        '            <span class="sidebar-open-label">展开侧边栏</span>\n'
+        "          </label>\n"
+        '          <a class="mobile-brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">\n'
+        '            <span class="brand-mark" aria-hidden="true">馆</span>\n'
+        '            <span class="brand-name">图书馆智能客服</span>\n'
+        "          </a>\n"
+        '          <span class="mobile-page-label">评测工作台</span>\n'
+        "        </div>\n"
+        "      </header>\n"
         f'      <main id="main-content">{main_inner}</main>\n'
         '      <footer class="footer"><span>评测工作台 · DEMO 演示模式</span><span>隔离沙盒 · 零写生产库</span></footer>\n'
         "    </div>\n"

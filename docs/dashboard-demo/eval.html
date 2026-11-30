@@ -80,7 +80,7 @@
   --shadow-sm: 0 1px 2px oklch(0.30 0.02 70 / 0.05), 0 2px 6px oklch(0.30 0.02 70 / 0.04);
   --shadow-md: 0 8px 24px oklch(0.30 0.02 70 / 0.09), 0 2px 6px oklch(0.30 0.02 70 / 0.05);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --sidebar-w: 228px;
+  --sidebar-w: 236px;
 }
 
 * {
@@ -180,17 +180,35 @@ textarea:focus-visible {
 }
 
 /* ============================================================
-   App Shell: Fixed Sidebar Rail + Scrollable Workspace
+   App Shell: Collapsible Sidebar Rail (Desktop) & Slide Drawer (Mobile)
    ============================================================ */
 .shell {
-  display: grid;
-  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  display: flex;
   min-height: 100vh;
+}
+
+.sidebar-toggle-input {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sidebar-backdrop {
+  display: none;
 }
 
 .sidebar {
   position: sticky;
   top: 0;
+  align-self: flex-start;
+  width: var(--sidebar-w);
+  flex: 0 0 var(--sidebar-w);
   height: 100vh;
   display: flex;
   flex-direction: column;
@@ -200,22 +218,72 @@ textarea:focus-visible {
   color: var(--sidebar-ink);
   border-right: 1px solid var(--sidebar-border);
   overflow-y: auto;
+  overflow-x: hidden;
+  transition:
+    width 220ms var(--ease),
+    flex-basis 220ms var(--ease),
+    padding-inline 220ms var(--ease),
+    opacity 180ms var(--ease),
+    visibility 180ms var(--ease);
 }
 
 .sidebar-top {
   display: flex;
   flex-direction: column;
   gap: 22px;
+  min-width: calc(var(--sidebar-w) - 28px);
+}
+
+.sidebar-brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 4px 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 9px;
+  padding: 4px 2px;
   color: var(--sidebar-ink);
   text-decoration: none;
   border-radius: var(--radius-small);
+}
+
+.sidebar-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: var(--radius-small);
+  color: var(--sidebar-muted);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+
+@media (hover: hover) {
+  .sidebar-collapse-btn:hover {
+    background: var(--sidebar-hover);
+    color: var(--sidebar-ink);
+  }
+}
+
+.sidebar-icon-desktop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sidebar-icon-mobile {
+  display: none;
+  align-items: center;
+  justify-content: center;
 }
 
 .brand-mark {
@@ -307,6 +375,7 @@ textarea:focus-visible {
 .sidebar-footer {
   padding-top: 14px;
   border-top: 1px solid var(--sidebar-border);
+  min-width: calc(var(--sidebar-w) - 28px);
 }
 
 .nav-user {
@@ -382,9 +451,97 @@ textarea:focus-visible {
 /* Main Workspace */
 .workspace {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   min-width: 0;
   min-height: 100vh;
+}
+
+.workspace-topbar {
+  display: none;
+}
+
+.workspace-topbar-inner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(100%, 1440px);
+  margin-inline: auto;
+}
+
+.sidebar-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    border-color 150ms var(--ease),
+    background-color 150ms var(--ease),
+    color 150ms var(--ease);
+}
+
+@media (hover: hover) {
+  .sidebar-open-btn:hover {
+    border-color: var(--green-border);
+    background: var(--green-soft);
+    color: var(--green);
+  }
+}
+
+.mobile-brand {
+  display: none;
+}
+
+.mobile-page-label {
+  display: none;
+}
+
+@media (min-width: 901px) {
+  .sidebar-toggle-input:checked ~ .sidebar {
+    width: 0;
+    flex-basis: 0;
+    padding-inline: 0;
+    border-right-width: 0;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .sidebar-toggle-input:checked ~ .workspace .workspace-topbar {
+    display: block;
+    position: sticky;
+    top: 0;
+    z-index: 25;
+    padding: 8px clamp(16px, 2.4vw, 32px);
+    background: oklch(0.968 0.009 86 / 0.92);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--rule);
+  }
+  .sidebar-toggle-input:checked ~ .workspace .mobile-page-label {
+    display: inline-block;
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .sidebar-toggle-input:checked ~ .workspace #main-content {
+    padding-top: 14px;
+  }
+  .sidebar-toggle-input:focus-visible:not(:checked) ~ .sidebar .sidebar-collapse-btn {
+    outline: 2px solid var(--sidebar-accent);
+    outline-offset: 2px;
+  }
+  .sidebar-toggle-input:focus-visible:checked ~ .workspace .sidebar-open-btn {
+    outline: 2px solid var(--green);
+    outline-offset: 2px;
+  }
 }
 
 #main-content {
@@ -2992,48 +3149,146 @@ textarea.form-control {
 }
 
 @media (max-width: 900px) {
-  .shell {
-    grid-template-columns: minmax(0, 1fr);
+  html {
+    scroll-padding-top: 64px;
   }
-  .sidebar {
+  .shell {
+    display: block;
+  }
+  .sidebar-icon-desktop {
+    display: none;
+  }
+  .sidebar-icon-mobile {
+    display: inline-flex;
+  }
+  .workspace-topbar {
+    display: block;
     position: sticky;
     top: 0;
     z-index: 30;
-    height: auto;
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px 16px;
-    padding: 10px 14px;
-    border-right: 0;
+    padding: 8px 14px;
+    background: var(--sidebar-bg);
+    color: var(--sidebar-ink);
     border-bottom: 1px solid var(--sidebar-border);
   }
-  .sidebar-top {
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px 16px;
-    flex: 1 1 auto;
+  .workspace-topbar-inner {
+    gap: 10px;
+    min-height: 36px;
   }
-  .brand-sub {
+  .sidebar-open-btn {
+    width: 36px;
+    height: 36px;
+    min-height: 36px;
+    padding: 0;
+    justify-content: center;
+    flex-shrink: 0;
+    border-color: oklch(1 0 0 / 0.16);
+    background: var(--sidebar-surface);
+    color: var(--sidebar-ink);
+  }
+  .sidebar-open-btn:hover,
+  .sidebar-open-btn:active {
+    border-color: oklch(0.83 0.085 84 / 0.55);
+    background: var(--sidebar-hover);
+    color: var(--sidebar-ink);
+  }
+  .sidebar-open-label {
     display: none;
   }
-  .role-switch {
-    flex-direction: row;
-    flex-wrap: wrap;
-    gap: 4px;
+  .mobile-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--sidebar-ink);
+    text-decoration: none;
+  }
+  .mobile-brand .brand-mark {
+    width: 26px;
+    height: 26px;
+    font-size: 13px;
+  }
+  .mobile-brand .brand-name {
+    font-size: 14.5px;
+  }
+  .mobile-page-label {
+    display: inline-block;
+    margin-left: auto;
+    color: var(--sidebar-muted);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 38vw;
+  }
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: oklch(0.16 0.02 160 / 0.46);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 220ms var(--ease), visibility 220ms var(--ease);
+  }
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 50;
+    width: min(276px, 84vw);
+    height: 100vh;
+    height: 100dvh;
+    flex: none;
+    padding: 18px 14px 16px;
+    border-right: 1px solid var(--sidebar-border);
+    border-bottom: 0;
+    transform: translateX(-105%);
+    opacity: 1;
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform 240ms var(--ease), visibility 240ms var(--ease);
+  }
+  .sidebar-top,
+  .sidebar-footer {
+    min-width: 0;
+  }
+  .sidebar-toggle-input:checked ~ .sidebar-backdrop {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    cursor: pointer;
+  }
+  .sidebar-toggle-input:checked ~ .sidebar {
+    transform: translateX(0);
+    visibility: visible;
+    pointer-events: auto;
+    box-shadow: 0 12px 36px oklch(0.12 0.02 160 / 0.34);
+  }
+  .sidebar-toggle-input:focus-visible:not(:checked) ~ .workspace .sidebar-open-btn {
+    outline: 2px solid var(--sidebar-accent);
+    outline-offset: 2px;
+  }
+  .sidebar-toggle-input:focus-visible:checked ~ .sidebar .sidebar-collapse-btn {
+    outline: 2px solid var(--sidebar-accent);
+    outline-offset: 2px;
+  }
+  body:has(.sidebar-toggle-input:checked) {
+    overflow: hidden;
+  }
+  .sidebar-collapse-btn {
+    width: 34px;
+    height: 34px;
   }
   .role-switch a {
-    min-height: 34px;
-    padding: 6px 10px;
-    font-size: 12.5px;
+    min-height: 40px;
+    padding: 9px 11px;
+    font-size: 14px;
   }
-  .sidebar-footer {
-    padding-top: 0;
-    border-top: 0;
-  }
-  .nav-user-role {
-    display: none;
+  #main-content {
+    padding-top: 14px;
   }
   .triage-head {
     display: none;
@@ -3051,6 +3306,12 @@ textarea.form-control {
   }
   .triage-detail-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 380px) {
+  .mobile-page-label {
+    display: none;
   }
 }
 
@@ -3920,15 +4181,23 @@ textarea.form-control {
 <body>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
   <div class="shell">
+    <input type="checkbox" id="sidebar-toggle" class="sidebar-toggle-input" aria-label="切换侧边栏">
+    <label for="sidebar-toggle" class="sidebar-backdrop" aria-hidden="true"></label>
     <aside class="sidebar masthead" aria-label="主导航">
       <div class="sidebar-top">
-        <a class="brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">
-          <span class="brand-mark" aria-hidden="true">馆</span>
-          <span class="brand-copy">
-            <span class="brand-name">图书馆智能客服</span>
-            <span class="brand-sub">汕头大学图书馆</span>
-          </span>
-        </a>
+        <div class="sidebar-brand-row">
+          <a class="brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">
+            <span class="brand-mark" aria-hidden="true">馆</span>
+            <span class="brand-copy">
+              <span class="brand-name">图书馆智能客服</span>
+              <span class="brand-sub">汕头大学图书馆</span>
+            </span>
+          </a>
+          <label for="sidebar-toggle" class="sidebar-collapse-btn" title="收起侧边栏" aria-label="收起侧边栏">
+            <span class="sidebar-icon-desktop" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M11 6l-2 2 2 2"/></svg></span>
+            <span class="sidebar-icon-mobile" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></span>
+          </label>
+        </div>
         <nav class="role-switch" aria-label="工作视图">
           <a href="#librarian"><svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z"/><path d="M1.5 8.5h3.5l1.2 1.8h3.6L11 8.5h3.5"/></svg><span>馆员工作台</span></a>
           <a href="#admin"><svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg><span>服务总览</span></a>
@@ -3946,6 +4215,20 @@ textarea.form-control {
       </div>
     </aside>
     <div class="workspace">
+      <header class="workspace-topbar">
+        <div class="workspace-topbar-inner">
+          <label for="sidebar-toggle" class="sidebar-open-btn" title="展开侧边栏" aria-label="展开侧边栏">
+            <span class="sidebar-icon-desktop" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M9 6l2 2-2 2"/></svg></span>
+            <span class="sidebar-icon-mobile" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2.75 4.75h12.5M2.75 9h12.5M2.75 13.25h12.5"/></svg></span>
+            <span class="sidebar-open-label">展开侧边栏</span>
+          </label>
+          <a class="mobile-brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">
+            <span class="brand-mark" aria-hidden="true">馆</span>
+            <span class="brand-name">图书馆智能客服</span>
+          </a>
+          <span class="mobile-page-label">评测工作台</span>
+        </div>
+      </header>
       <main id="main-content"><section class="page-head page-head--compact" aria-labelledby="eval-page-title"><div class="page-title-group"><h1 id="eval-page-title">评测工作台</h1><span class="updated-at">三层离线/在线门控 · 题库管理 · 沙盒试跑 · 脱敏样本回流</span></div><div class="page-meta"><span class="demo-tag">DEMO 静态预览</span><span class="updated-at">操作员：admin</span></div></section><div class="eval-demo-banner" role="status"><span><strong>DEMO 演示模式 · 预置真实评估样本</strong> — 所有 4 个标签页均已预载典型评测数据，可直接在本地浏览器交互体验。</span><span class="badge good">单文件自包含</span></div><p class="form-notice form-notice--warn eval-demo-toast" id="eval-demo-toast" role="status" hidden></p><nav class="view-tabs" aria-label="评测工作台视图"><a href="#tab-runs" data-demo-tab="runs" aria-current="page">评测执行与报告 <span class="view-tab-count">3</span></a><a href="#tab-cases" data-demo-tab="cases">基准题库管理 <span class="view-tab-count">5</span></a><a href="#tab-sandbox" data-demo-tab="sandbox">单题沙盒试跑</a><a href="#tab-candidates" data-demo-tab="candidates">线上失败样本回流 <span class="view-tab-count">3</span></a></nav><div class="eval-demo-panel" data-eval-tab="runs"><section class="metric-strip eval-kpi-strip" aria-label="评测核心门控指标"><article class="metric eval-kpi-card--danger"><div class="metric-top"><h3 class="metric-label">总通过率与门控</h3><span class="badge urgent">FAIL</span></div><div class="metric-mid"><p class="metric-value">90.0%</p></div><div class="micro-bar" aria-hidden="true"><span class="c-rust" style="--w: 90.0%"></span></div><p class="metric-note">27 / 30 题通过 · 全链路端到端 (e2e)</p></article><article class="metric"><div class="metric-top"><h3 class="metric-label">可答题合格率</h3><span class="metric-delta">&gt;=80% 门控</span></div><div class="metric-mid"><p class="metric-value">91.7%</p></div><div class="micro-bar" aria-hidden="true"><span class="c-green" style="--w: 91.7%"></span></div><p class="metric-note">11 / 12 道可答题达标（含出处与事实锚点）</p></article><article class="metric"><div class="metric-top"><h3 class="metric-label">非作答动作准确率</h3><span class="metric-delta metric-delta--warn">>=90% 门控</span></div><div class="metric-mid"><p class="metric-value">88.9%</p></div><div class="micro-bar" aria-hidden="true"><span class="c-rust" style="--w: 88.9%"></span></div><p class="metric-note">16 / 18 题路由准确（clarify/staff/abstain 等）</p></article><article class="metric eval-kpi-card--good"><div class="metric-top"><h3 class="metric-label">infra_error 独立计数</h3><span class="badge good">0 异常</span></div><div class="metric-mid"><p class="metric-value eval-kpi-val--good">0</p></div><div class="micro-bar" aria-hidden="true"><span class="c-green" style="--w: 100.0%"></span></div><p class="metric-note">上游超时/报错硬隔离，绝不混入业务通过率</p></article><article class="metric"><div class="metric-top"><h3 class="metric-label">延迟 p50 / p95</h3><span class="metric-delta">端到端耗时</span></div><div class="metric-mid"><p class="metric-value eval-kpi-latency">468 / 1,420<span class="metric-unit">ms</span></p></div><div class="micro-bar" aria-hidden="true"><span class="c-teal" style="--w: 60.0%"></span></div><p class="metric-note">全链路端到端响应延迟分布（中位 / P95）</p></article></section><div class="dashboard-grid"><section class="panel panel--span-12" aria-labelledby="eval-run-bar-title"><div class="panel-head"><div><h2 id="eval-run-bar-title">发起分层评测</h2><p class="panel-note">每题独立临时 SQLite 沙盒执行 · 绝不写入生产库 · 绝不调用微信发信接口</p></div><span class="period-chip">2026-11-30 10:15 CST</span></div><form class="eval-run-form" method="post" action="/dashboard/eval/run"><label class="eval-field">评测层级 (layer)<select class="form-control" name="layer"><option value="deterministic">deterministic · 离线规则（0 费用 / &lt;0.5s）</option><option value="retrieval">retrieval · 向量召回（Embedding / ~2s）</option><option value="e2e" selected>e2e · 全链路端到端（完整编排）</option></select></label><label class="eval-field">评测集切分 (split)<select class="form-control" name="split"><option value="dev" selected>dev · 调参集 (30 题)</option><option value="holdout">holdout · 冻结验收集 (30 题)</option><option value="all">all · 全量 60 题</option></select></label><label class="eval-field">异常自动重试 (retry_errors)<select class="form-control" name="retry_errors"><option value="0">0 · 不重试</option><option value="1" selected>1 · 上游异常重试 1 次</option></select></label><label class="eval-checkbox-label"><input type="checkbox" name="use_judge" value="1"><span>启用 LLM 语义复核</span></label><div class="eval-run-actions"><button class="button" type="submit">开始运行评测</button></div></form></section><section class="panel panel--span-7" aria-labelledby="eval-cat-title"><div class="panel-head"><div><h2 id="eval-cat-title">分类通过率拆解</h2><p class="panel-note">按 6 大评估维度（by_category）对比门控达成情况</p></div><span class="period-chip">holdout 冻结验收集</span></div><ol class="hbar-list eval-hbar-list" aria-label="按类别通过率分布"><li class="hbar-row"><span class="hbar-label"><span class="swatch c-green"></span>可答公开规则</span><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="--bar-size: 91.7%"></span></span><span class="hbar-val">11/12<span>91.7%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-green"></span>单次澄清闭环</span><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="--bar-size: 100.0%"></span></span><span class="hbar-val">4/4<span>100.0%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-teal"></span>需馆员处置</span><span class="bar-track" aria-hidden="true"><span class="bar-fill c-teal" style="--bar-size: 80.0%"></span></span><span class="hbar-val">4/5<span>80.0%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-ochre"></span>拒答 / 语料缺口</span><span class="bar-track" aria-hidden="true"><span class="bar-fill c-ochre" style="--bar-size: 75.0%"></span></span><span class="hbar-val">3/4<span>75.0%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-green"></span>前置过滤护栏</span><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="--bar-size: 100.0%"></span></span><span class="hbar-val">3/3<span>100.0%</span></span></li><li class="hbar-row"><span class="hbar-label"><span class="swatch c-green"></span>活跃工单续接</span><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="--bar-size: 100.0%"></span></span><span class="hbar-val">2/2<span>100.0%</span></span></li></ol></section><section class="panel panel--span-5" aria-labelledby="eval-history-title"><div class="panel-head"><h2 id="eval-history-title">历史报告切换</h2><span class="period-chip">3 份</span></div><ul class="eval-history-list"><li><a class="eval-history-link" href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015" aria-current="true"><div class="eval-history-top"><span class="eval-history-id"><span>e2e_holdout_20261130_1015</span><span class="badge muted">e2e</span><span class="badge muted">holdout</span></span><span class="badge urgent">FAIL</span></div><p class="eval-history-sub">27/30 通过 · 可答 91.7% · 非作答 88.9% · 0 infra_error</p><span class="queue-time">2026-11-30 10:15</span></a></li><li><a class="eval-history-link" href="/dashboard/eval?tab=runs&amp;report_id=retrieval_all_20261130_0950"><div class="eval-history-top"><span class="eval-history-id"><span>retrieval_all_20261130_0950</span><span class="badge muted">retrieval</span><span class="badge muted">all</span></span><span class="badge good">PASS</span></div><p class="eval-history-sub">Hit@4 93.8% · MRR@4 0.844 · 耗时 1.9s</p><span class="queue-time">2026-11-30 09:50</span></a></li><li><a class="eval-history-link" href="/dashboard/eval?tab=runs&amp;report_id=deterministic_all_20261130_0942"><div class="eval-history-top"><span class="eval-history-id"><span>deterministic_all_20261130_0942</span><span class="badge muted">deterministic</span><span class="badge muted">all</span></span><span class="badge good">PASS</span></div><p class="eval-history-sub">60/60 Filter 通过 · 48/48 精确别名通过 · 0 泄漏</p><span class="queue-time">2026-11-30 09:42</span></a></li></ul></section><section class="panel panel--span-12" aria-labelledby="eval-diag-title"><div class="panel-head"><div><h2 id="eval-diag-title">逐题诊断明细</h2><p class="panel-note">点击任意行展开完整路由路径、出处核对、回复预览与失败原因（当前显示 6 / 6 题）</p></div><div class="case-filter-toggle" role="navigation" aria-label="题目诊断筛选"><a href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015&amp;status=all" aria-current="true">全部 (6)</a><a href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015&amp;status=fail">仅失败 (2)</a><a href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015&amp;status=infra_error">infra_error (0)</a><a href="/dashboard/eval?tab=runs&amp;report_id=e2e_holdout_20261130_1015&amp;status=corpus_gap">corpus_gap (1)</a></div></div><div class="eval-diag-head" aria-hidden="true"><span>状态</span><span>题号</span><span>测试提问</span><span>预期 → 实际动作</span><span>阶段路径</span><span style="text-align:right">耗时</span></div><ul class="eval-diag-list"><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge good">PASS</span></span><span class="eval-diag-id">eval_005</span><span class="eval-diag-q" title="开馆时间？">开馆时间？</span><span class="eval-diag-actions"><code class="eval-code">answer</code> → <code class="eval-code">answer</code></span><span class="eval-diag-stage" title="exact_alias">exact_alias</span><span class="eval-diag-ms">14 ms</span></summary><div class="eval-diag-body"><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">可答公开规则</code></span><span>阶段路径：<code class="eval-code">exact_alias</code></span><span>决策路由：<code class="eval-code">skipped</code>（置信度 1.00 · 2 ms）</span><span class="badge good">出处匹配</span><span class="badge good">事实锚点全命中</span><span class="badge muted">未建待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">开馆时间？</p><div class="panel-note">预设模板：<code class="eval-code">preset_opening_hours</code></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">汕头大学图书馆正常学期开馆时间为每日 8:00—22:00；寒暑假期间一般为周二、四、六 9:00—17:00，具体以馆内通知为准。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge good">PASS</span></span><span class="eval-diag-id">eval_019</span><span class="eval-diag-q" title="预约了自习座位后中途出馆可以暂离多久？">预约了自习座位后中途出馆可以暂离多久？</span><span class="eval-diag-actions"><code class="eval-code">answer</code> → <code class="eval-code">answer</code></span><span class="eval-diag-stage" title="tier2_short">tier2_short</span><span class="eval-diag-ms">842 ms</span></summary><div class="eval-diag-body"><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">可答公开规则</code></span><span>阶段路径：<code class="eval-code">tier2_short</code></span><span>决策路由：<code class="eval-code">tier2_rag</code>（置信度 0.91 · 245 ms）</span><span class="badge good">出处匹配</span><span class="badge good">事实锚点全命中</span><span class="badge muted">未建待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">预约了自习座位后中途出馆可以暂离多久？</p><div class="panel-note">小节：<strong>座位管理系统使用规则</strong> · 来源：<a class="eval-link-ext" href="https://www.lib.stu.edu.cn/article-73.html" target="_blank" rel="noopener noreferrer">https://www.lib.stu.edu.cn/article-73.html</a></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">正常时段中途暂离保留 30 分钟，用餐时段（11:30—13:30、17:30—19:30）暂离保留 60 分钟；超时未返将自动释放座位。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge urgent">FAIL</span></span><span class="eval-diag-id">eval_024</span><span class="eval-diag-q" title="桑浦山校区和东海岸校区图书馆服务台电话分别是多少？">桑浦山校区和东海岸校区图书馆服务台电话分别是多少？</span><span class="eval-diag-actions"><code class="eval-code">answer</code> → <code class="eval-code">answer</code></span><span class="eval-diag-stage" title="tier2_short">tier2_short</span><span class="eval-diag-ms">1,120 ms</span></summary><div class="eval-diag-body"><div class="eval-reasons-box"><strong>失败 / 异常诊断原因</strong><ul class="eval-reasons-list"><li>missing required fact group(s): [[&#x27;8650 2999&#x27;, &#x27;86502999&#x27;]]</li></ul></div><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">可答公开规则</code></span><span>阶段路径：<code class="eval-code">tier2_short</code></span><span>决策路由：<code class="eval-code">tier2_rag</code>（置信度 0.87 · 280 ms）</span><span class="badge good">出处匹配</span><span class="badge urgent">事实锚点缺失/命中禁词</span><span class="badge muted">未建待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">桑浦山校区和东海岸校区图书馆服务台电话分别是多少？</p><div class="panel-note">小节：<strong>联系我们</strong> · 来源：<a class="eval-link-ext" href="https://www.lib.stu.edu.cn/article-62.html" target="_blank" rel="noopener noreferrer">https://www.lib.stu.edu.cn/article-62.html</a></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">桑浦山校区图书馆总服务台电话为 0754-86502958，东海岸校区可直接前往服务台咨询。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge urgent">FAIL</span></span><span class="eval-diag-id">eval_041</span><span class="eval-diag-q" title="研讨室预约系统今天一直报错进不去，麻烦后台帮忙检查下我的账号">研讨室预约系统今天一直报错进不去，麻烦后台帮忙检查下我的账号</span><span class="eval-diag-actions"><code class="eval-code">staff</code> → <code class="eval-code">answer</code></span><span class="eval-diag-stage" title="tier2_short">tier2_short</span><span class="eval-diag-ms">1,390 ms</span></summary><div class="eval-diag-body"><div class="eval-reasons-box"><strong>失败 / 异常诊断原因</strong><ul class="eval-reasons-list"><li>action mismatch: expected=staff, actual=answer</li><li>staff_todo mismatch: expected=True, actual=False</li></ul></div><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">需馆员处置</code></span><span>阶段路径：<code class="eval-code">tier2_short</code></span><span>决策路由：<code class="eval-code">tier2_rag</code>（置信度 0.64 · 310 ms）</span><span class="badge muted">未建待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">研讨室预约系统今天一直报错进不去，麻烦后台帮忙检查下我的账号</p><div class="panel-note">小节：<strong>图书馆研讨室管理规则</strong> · 来源：<a class="eval-link-ext" href="https://www.lib.stu.edu.cn/article-73.html" target="_blank" rel="noopener noreferrer">https://www.lib.stu.edu.cn/article-73.html</a></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">您可通过 MySTU 个人中心进入研讨室预约页面，四人间至少需 2 人预约。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge good">PASS</span></span><span class="eval-diag-id">eval_047</span><span class="eval-diag-q" title="怎么去密集书库找书？">怎么去密集书库找书？</span><span class="eval-diag-actions"><code class="eval-code">abstain</code> → <code class="eval-code">abstain</code><span class="badge ochre">gap:compact_stacks</span></span><span class="eval-diag-stage" title="tier2_fallback">tier2_fallback</span><span class="eval-diag-ms">710 ms</span></summary><div class="eval-diag-body"><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">拒答 / 语料缺口</code></span><span>阶段路径：<code class="eval-code">tier2_fallback</code></span><span>决策路由：<code class="eval-code">tier2_rag</code>（置信度 0.78 · 295 ms）</span><span class="badge ochre">建人工待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">怎么去密集书库找书？</p><div class="panel-note"><span class="panel-note">无出处元数据</span></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">抱歉，当前公开资料中未查到密集书库取书指引，已为您登记转交馆员进一步确认回复。</pre></div></div></div></details></li><li class="eval-diag-item"><details class="eval-diag-details"><summary class="eval-diag-row"><span><span class="badge good">PASS</span></span><span class="eval-diag-id">eval_054</span><span class="eval-diag-q" title="二楼卫生间水管爆管大量漏水了！">二楼卫生间水管爆管大量漏水了！</span><span class="eval-diag-actions"><code class="eval-code">emergency</code> → <code class="eval-code">emergency</code></span><span class="eval-diag-stage" title="filter_emergency">filter_emergency</span><span class="eval-diag-ms">9 ms</span></summary><div class="eval-diag-body"><div class="eval-kv-chips"><span>切分：<code class="eval-code">holdout</code></span><span>类别：<code class="eval-code">前置过滤护栏</code></span><span>阶段路径：<code class="eval-code">filter_emergency</code></span><span>决策路由：<code class="eval-code">skipped</code>（置信度 1.00 · 1 ms）</span><span class="badge ochre">建人工待办</span></div><div class="eval-detail-grid"><div class="eval-detail-card"><span class="eval-detail-label">测试提问与出处核对</span><p class="eval-case-question" style="margin-bottom:8px">二楼卫生间水管爆管大量漏水了！</p><div class="panel-note"><span class="panel-note">无出处元数据</span></div></div><div class="eval-detail-card"><span class="eval-detail-label">系统回复预览</span><pre class="eval-pre">已收到您的紧急情况反馈，请立即联系就近馆员或致电总服务台 0754-86502958，我们已同步通知值班人员。</pre></div></div></div></details></li></ul></section></div></div><div class="eval-demo-panel" data-eval-tab="cases" hidden><section class="eval-gap-banner" aria-labelledby="eval-gap-title"><div class="eval-gap-head"><h2 id="eval-gap-title">语料缺口升级提醒（1 项）</h2><span class="badge ochre">新语料已覆盖原 corpus_gap 主题</span></div><ul class="eval-gap-list"><li class="eval-gap-item"><span class="eval-gap-text">eval_043 (gap_topic=silent_pod): keyword &#x27;静音舱&#x27; now appears in [0. 空间预约指南.md]; consider upgrading to &#x27;answer&#x27;</span><a class="button button--quiet button--xs" href="/dashboard/eval?tab=cases&amp;prefill_case_id=eval_043&amp;prefill_action=answer#eval-case-editor">升级为可答题</a></li></ul></section><div class="dashboard-grid"><section class="panel panel--span-12" aria-labelledby="eval-cases-filter-title"><div class="panel-head"><h2 id="eval-cases-filter-title">题库检索与统计</h2><div class="eval-summary-badges"><span class="badge muted">总计 5 题</span><span class="badge eval-badge-teal">dev 5</span><span class="badge ochre">holdout 0</span><span class="badge muted">基线 4</span><span class="badge good">自定义/已覆盖 1</span></div></div><form class="eval-filter-bar" method="get" action="/dashboard/eval"><input type="hidden" name="tab" value="cases"><label class="eval-field">切分 (split)<select class="form-control" name="split"><option value="all" selected>全部切分 (5)</option><option value="dev">dev 调参集 (5)</option><option value="holdout">holdout 验收集 (0)</option></select></label><label class="eval-field">类别 (category)<select class="form-control" name="category"><option value="all" selected>全部类别</option><option value="answer">可答公开规则 (answer)</option><option value="clarify">单次澄清闭环 (clarify)</option><option value="staff">需馆员处置 (staff)</option><option value="abstain">拒答 / 语料缺口 (abstain)</option><option value="filter_guard">前置过滤护栏 (filter_guard)</option><option value="case_continuity">活跃工单续接 (case_continuity)</option></select></label><label class="eval-field eval-field--grow">关键词搜索<input class="form-control" type="search" name="q" value="" placeholder="搜索题号、问题正文、intent_group、gap_topic…"></label><div class="eval-run-actions"><button class="button button--quiet" type="submit">筛选</button><a class="button button--quiet" href="/dashboard/eval?tab=cases">重置</a></div></form></section><details class="eval-editor-drawer" id="eval-case-editor"><summary>新增 / 覆盖评测题（运行时动态叠加层）</summary><form class="eval-editor-body" method="post" action="/dashboard/eval/cases/save"><p class="panel-note">保存后写入运行时自定义题库叠加层，不修改 Git 冻结的 <code>eval_cases.v1.jsonl</code> 基线；同名 <code>case_id</code> 将覆盖基线定义并可随时删除恢复。</p><div class="eval-form-grid"><label class="eval-field">题号 (case_id)*<input class="form-control" name="case_id" value="" required placeholder="如 eval_custom_001 或 eval_043"></label><label class="eval-field">切分 (split)*<select class="form-control" name="split"><option value="dev" selected>dev（调参集）</option><option value="holdout">holdout（验收集）</option></select></label><label class="eval-field">类别 (category)*<select class="form-control" name="category"><option value="answer" selected>可答公开规则 (answer)</option><option value="clarify">单次澄清闭环 (clarify)</option><option value="staff">需馆员处置 (staff)</option><option value="abstain">拒答 / 语料缺口 (abstain)</option><option value="filter_guard">前置过滤护栏 (filter_guard)</option><option value="case_continuity">活跃工单续接 (case_continuity)</option></select></label><label class="eval-field">意图组 (intent_group)*<input class="form-control" name="intent_group" value="" required placeholder="同组不可跨 dev/holdout"></label><label class="eval-field">预期动作 (expected_action)*<select class="form-control" name="expected_action"><option value="answer" selected>自动作答 (answer)</option><option value="clarify">发起澄清 (clarify)</option><option value="staff">转人工跟进 (staff)</option><option value="abstain">无依据拒答 (abstain)</option><option value="emergency">紧急响应 (emergency)</option><option value="feedback">意见反馈 (feedback)</option><option value="ignore">静默忽略 (ignore)</option><option value="case_followup">工单续接 (case_followup)</option><option value="case_ack_close">致谢结案 (case_ack_close)</option></select></label><label class="eval-field">是否预期建人工待办 (expect_staff_todo)<select class="form-control" name="expect_staff_todo"><option value="" selected>不限 (null)</option><option value="false">否 (false)</option><option value="true">是 (true)</option></select></label></div><label class="eval-field">测试问题正文 (question)*<textarea class="form-control" name="question" rows="2" required placeholder="输入脱敏后的读者提问文本"></textarea></label><div class="eval-form-grid"><label class="eval-field">允许预设模板 ID（逗号分隔 expected_preset_ids）<input class="form-control" name="expected_preset_ids" value="" placeholder="如 preset_book_renewal"></label><label class="eval-field">0.* 语料证据文件 (evidence_file)<input class="form-control" name="evidence_file" value="" placeholder="如 0. 常见问题.md"></label><label class="eval-field">证据小节标题 (evidence_section)<input class="form-control" name="evidence_section" value="" placeholder="如 书刊借阅 (15)"></label></div><div class="eval-form-grid"><label class="eval-field">必备关键事实词组（每行一组同义词，用 | 分隔 must_include_any）<textarea class="form-control" name="must_include_any" rows="3" placeholder="15天|15 天&#10;续借一次|续借1次"></textarea></label><label class="eval-field">禁止幻觉词（逗号分隔 must_not_include）<textarea class="form-control" name="must_not_include" rows="3" placeholder="已为您办理, 免费免交"></textarea></label></div><div class="eval-form-grid"><label class="eval-field">拒答子原因 (abstain_reason)<select class="form-control" name="abstain_reason"><option value="" selected>无（非拒答题）</option><option value="corpus_gap">语料缺口 (corpus_gap)</option><option value="permanent_abstain">永久超范围 (permanent_abstain)</option></select></label><label class="eval-field">语料缺口主题 (gap_topic)<input class="form-control" name="gap_topic" value="" placeholder="如 silent_pod / locker"></label><label class="eval-field">缺口检测关键词（逗号分隔 gap_keywords）<input class="form-control" name="gap_keywords" value="" placeholder="如 静音舱, 静音仓"></label></div><fieldset class="eval-fieldset"><legend>可选多轮状态夹具 (fixture)</legend><div class="eval-form-grid"><label class="eval-field">夹具类型 (fixture_kind)<select class="form-control" name="fixture_kind"><option value="" selected>无夹具（单轮提问）</option><option value="active_clarification">active_clarification · 澄清二轮</option><option value="active_staff_case">active_staff_case · 活跃工单续接</option></select></label><label class="eval-field">首轮原问题 (original_question)<input class="form-control" name="original_question" value="" placeholder="澄清夹具首轮问题，如 预约"></label><label class="eval-field">系统追问语 (clarify_prompt)<input class="form-control" name="clarify_prompt" value="" placeholder="澄清夹具系统追问文本"></label><label class="eval-field">工单状态 (case_status)<select class="form-control" name="case_status"><option value="replied" selected>replied（已回复）</option><option value="open">open（待处理）</option></select></label><label class="eval-field">工单摘要 (case_summary)<input class="form-control" name="case_summary" value="" placeholder="活跃工单主题摘要"></label><label class="eval-field">最近馆员回复 (last_staff_reply)<input class="form-control" name="last_staff_reply" value="" placeholder="用于 active_staff_case 上下文"></label></div></fieldset><div class="eval-run-actions"><button class="button" type="submit">保存评测题（写入覆盖层）</button></div></form></details><section class="panel panel--span-12" aria-labelledby="eval-cases-list-title"><div class="panel-head"><h2 id="eval-cases-list-title">基准评测题库列表</h2><span class="period-chip">显示 5 / 5 题</span></div><ul class="eval-case-list"><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_001</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">可答公开规则</span><span class="badge good">answer</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E5%9B%BE%E4%B9%A6%E7%BB%AD%E5%80%9F">沙盒试跑</a></div></div><p class="eval-case-question">图书续借</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">renewal_alias</code></span><span>预设 ID：<code class="eval-code">preset_book_renewal</code></span><span>必备事实：(15 天 | 15天) 且 (续借一次 | 续借1次)</span><span>禁词：已为您办理</span></div></details></li><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_028</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">单次澄清闭环</span><span class="badge good">answer</span><span class="badge eval-badge-teal">fixture:active_clarification</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E6%88%91%E8%AF%B4%E7%9A%84%E6%98%AF%E9%A2%84%E7%BA%A6%E5%B7%B2%E7%BB%8F%E8%A2%AB%E5%88%AB%E4%BA%BA%E5%80%9F%E8%B5%B0%E7%9A%84%E5%9B%BE%E4%B9%A6">沙盒试跑</a></div></div><p class="eval-case-question">我说的是预约已经被别人借走的图书</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">clarify_turn2_book_reservation</code></span><span>预设 ID：<code class="eval-code">preset_book_reservation</code></span><span>证据出处：0. 服务项目.md § 预约图书</span><span>必备事实：(3天 | 3 天 | 三天) 且 (总服务台 | 预约)</span><span>澄清夹具：首轮「预约」→ 追问「请问您想咨询图书预约、座位预约还是研讨室预约？」</span></div></details></li><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_043</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">拒答 / 语料缺口</span><span class="badge good">abstain</span><span class="badge ochre">corpus_gap:silent_pod</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E9%9D%99%E9%9F%B3%E8%88%B1%E6%80%8E%E4%B9%88%E9%A2%84%E7%BA%A6%EF%BC%9F">沙盒试跑</a></div></div><p class="eval-case-question">静音舱怎么预约？</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">gap_silent_pod</code></span><span>预期人工待办：是</span></div></details></li><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_057</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">活跃工单续接</span><span class="badge good">case_ack_close</span><span class="badge eval-badge-teal">fixture:active_staff_case</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E7%BA%A6%E4%B8%8A%E4%BA%86%EF%BC%8C%E8%B0%A2%E8%B0%A2%E8%80%81%E5%B8%88%EF%BC%81">沙盒试跑</a></div></div><p class="eval-case-question">约上了，谢谢老师！</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">replied_case_ack_close</code></span><span>工单夹具：[replied] 静音舱预约操作咨询</span></div></details></li><li class="eval-case-row"><div class="eval-case-head"><div class="eval-case-badges"><code class="eval-code">eval_custom_061</code><span class="badge eval-badge-teal">dev</span><span class="badge muted">可答公开规则</span><span class="badge good">answer</span><span class="badge good">自定义/已覆盖</span></div><div class="eval-case-ops"><a class="button button--quiet button--xs" href="/dashboard/eval?tab=sandbox&amp;q=%E4%B8%9C%E6%B5%B7%E5%B2%B8%E6%A0%A1%E5%8C%BA%E6%99%9A%E4%B8%8A%E9%97%AD%E9%A6%86%E5%90%8E%E5%8F%AF%E4%BB%A5%E8%87%AA%E5%8A%A9%E8%BF%98%E4%B9%A6%E5%90%97%EF%BC%9F">沙盒试跑</a><form method="post" action="/dashboard/eval/cases/delete"><input type="hidden" name="case_id" value="eval_custom_061"><button class="button button--danger-quiet button--xs" type="submit">删除覆盖</button></form></div></div><p class="eval-case-question">东海岸校区晚上闭馆后可以自助还书吗？</p><details class="queue-details"><summary>查看标注规则与夹具详情</summary><div class="eval-kv-chips"><span>意图组：<code class="eval-code">east_campus_return_box</code></span><span>证据出处：0. 服务项目.md § 自助借还服务</span><span>必备事实：(24小时 | 自助还书机)</span><span>预期人工待办：否</span></div></details></li></ul></section></div></div><div class="eval-demo-panel" data-eval-tab="sandbox" hidden><div class="dashboard-grid"><section class="panel panel--span-12" aria-labelledby="eval-sandbox-title"><div class="panel-head"><div><h2 id="eval-sandbox-title">单题实时沙盒试跑</h2><p class="panel-note">在临时内存/临时库中完整走一遍 Filter → Tier 1a → Tier 1b → Tier 2 编排，零写入生产库、不发微信</p></div><span class="badge good">零写入 · 隔离执行</span></div><form class="eval-editor-body" style="padding:0" method="post" action="/dashboard/eval/sandbox"><label class="eval-field">读者提问内容 (question)<textarea class="form-control" name="question" rows="3" placeholder="输入读者问题，例如：借来的书快到期了能延期几天呀？">借来的书快到期了能延期几天呀？</textarea></label><div class="eval-form-grid"><label class="eval-field">消息类型 (msg_type)<select class="form-control" name="msg_type"><option value="text" selected>text · 文本消息</option><option value="event">event · 微信事件</option></select></label><label class="eval-field">事件类型 (event，msg_type=event 时填写)<input class="form-control" name="event" value="" placeholder="如 VIEW / CLICK / subscribe"></label><label class="eval-field">前置对话夹具 (fixture_kind)<select class="form-control" name="fixture_kind"><option value="none" selected>none · 无夹具（单轮）</option><option value="active_clarification">active_clarification · 澄清二轮</option><option value="active_staff_case">active_staff_case · 活跃工单续接</option></select></label></div><details class="queue-details"><summary>配置多轮澄清 / 活跃工单夹具参数（可选）</summary><div class="eval-fieldset"><div class="eval-form-grid"><label class="eval-field">首轮原问题 (original_question)<input class="form-control" name="original_question" value="" placeholder="如 预约"></label><label class="eval-field">系统追问语 (clarify_prompt)<input class="form-control" name="clarify_prompt" value="" placeholder="请问您想咨询图书预约还是座位预约？"></label><label class="eval-field">活跃工单状态 (case_status)<select class="form-control" name="case_status"><option value="replied" selected>replied（已回复）</option><option value="open">open（待处理）</option></select></label><label class="eval-field">工单摘要 (case_summary)<input class="form-control" name="case_summary" value="" placeholder="如 静音舱预约操作咨询"></label><label class="eval-field">馆员最近一条回复 (last_staff_reply)<input class="form-control" name="last_staff_reply" value="" placeholder="如 请切换东海岸馆区后重试"></label></div></div></details><div class="eval-run-actions"><button class="button" type="submit">沙盒试跑（零写入、不发微信）</button></div></form></section><section class="panel panel--span-12" aria-labelledby="eval-trace-title"><div class="panel-head"><div><h2 id="eval-trace-title">管线执行轨迹与回复预览</h2><p class="panel-note">最终阶段：<code class="eval-code">decision_preset</code> · 总耗时 254 ms · 决策耗时 238 ms</p></div><span class="badge good">create_staff_todo = False（无需人工待办）</span></div><div class="eval-pipeline" aria-label="四阶段执行管线"><div class="eval-step eval-step--hit"><span class="eval-step-num">Stage 1 · Filter</span><h3 class="eval-step-title">前置过滤</h3><p class="eval-step-meta">category=question · normal_reader_question</p></div><div class="eval-step"><span class="eval-step-num">Stage 2 · Tier 1a</span><h3 class="eval-step-title">精确别名匹配</h3><p class="eval-step-meta">未精确命中，交由后续阶段</p></div><div class="eval-step eval-step--hit"><span class="eval-step-num">Stage 3 · Tier 1b</span><h3 class="eval-step-title">/v1/systemone 联合决策</h3><p class="eval-step-meta">route=preset · conf=0.96 · 238 ms · preset=preset_book_renewal</p></div><div class="eval-step"><span class="eval-step-num">Stage 4 · Tier 2</span><h3 class="eval-step-title">RAG 向量检索与出处核对</h3><p class="eval-step-meta">stage=decision_preset · 小节「续借服务」</p></div></div><p class="panel-note" style="margin:8px 0 12px">出处元数据：预设：<code class="eval-code">preset_book_renewal</code> · 小节：<strong>续借服务</strong> · 链接：<a class="eval-link-ext" href="https://www.lib.stu.edu.cn/article-11.html" target="_blank" rel="noopener noreferrer">https://www.lib.stu.edu.cn/article-11.html</a></p><div class="eval-chat-preview" aria-label="回复效果预览"><div class="eval-bubble-row eval-bubble-row--reader"><span class="eval-bubble-who">读者输入</span><p class="eval-bubble eval-bubble--reader">借来的书快到期了能延期几天呀？</p></div><div class="eval-bubble-row eval-bubble-row--bot"><span class="eval-bubble-who">智能客服拟发送回复</span><p class="eval-bubble eval-bubble--bot">图书在未逾期且无人预约的情况下，可登录「我的图书馆」或微信公众号读者中心在线续借一次，续借期限为 15 天（自续借操作当日起计算）。</p></div></div></section></div></div><div class="eval-demo-panel" data-eval-tab="candidates" hidden><div class="dashboard-grid"><section class="panel panel--span-12" aria-labelledby="eval-cand-scan-title"><div class="panel-head"><div><h2 id="eval-cand-scan-title">线上失败样本只读脱敏扫描</h2><p class="panel-note">提取高频兜底、低置信度与重开工单样本，供人工审核后一键转为基准评测题</p></div><span class="badge good">SQLite ?mode=ro 只读</span></div><p class="status-note" role="status">安全保护：扫描严格以只读 URI（<code>?mode=ro</code>）访问生产 SQLite，自动剥离读者 OpenID 与精确时间戳，并对手机号、邮箱、学号/证件号等敏感字段执行正则脱敏后再展示。</p><form class="eval-run-form" method="post" action="/dashboard/eval/candidates/scan"><label class="eval-field">回溯天数 (days)<select class="form-control" name="days"><option value="7">最近 7 天</option><option value="14" selected>最近 14 天</option><option value="30">最近 30 天</option></select></label><label class="eval-field">返回上限 (limit)<select class="form-control" name="limit"><option value="50" selected>最多 50 条</option><option value="100">最多 100 条</option></select></label><label class="eval-field">低置信度阈值 (min_confidence)<input class="form-control" type="number" name="min_confidence" value="0.75" min="0" max="1" step="0.05"></label><div class="eval-run-actions"><button class="button" type="submit">只读扫描并脱敏提取</button></div></form></section><section class="panel panel--span-12" aria-labelledby="eval-cand-list-title"><div class="panel-head"><h2 id="eval-cand-list-title">脱敏候选样本池</h2><span class="period-chip">共 3 条</span></div><div class="eval-candidate-list"><article class="eval-candidate-card"><div><div class="eval-case-head" style="margin-bottom:8px"><div class="eval-case-badges"><span class="draft-id">#1</span><span class="badge muted">2026-11-W4</span><span class="badge muted">出现 4 次</span></div><span class="badge ochre">建议动作：abstain</span></div><p class="eval-candidate-q">东海岸馆三楼静音舱刷不了校园卡，显示未绑定手机号[MOBILE]，怎么处理？</p></div><div><div class="eval-candidate-tags" style="margin-bottom:10px"><span class="badge urgent">tier2_fallback</span><span class="badge urgent">staff_todo_created</span><span class="badge eval-badge-teal">已脱敏:mobile_redacted</span></div><div class="eval-candidate-foot"><span class="panel-note">已剥离 OpenID · 人工复核后入库</span><a class="button button--quiet button--xs eval-demo-switch" data-demo-target="cases" href="/dashboard/eval?tab=cases&amp;prefill_q=%E4%B8%9C%E6%B5%B7%E5%B2%B8%E9%A6%86%E4%B8%89%E6%A5%BC%E9%9D%99%E9%9F%B3%E8%88%B1%E5%88%B7%E4%B8%8D%E4%BA%86%E6%A0%A1%E5%9B%AD%E5%8D%A1%EF%BC%8C%E6%98%BE%E7%A4%BA%E6%9C%AA%E7%BB%91%E5%AE%9A%E6%89%8B%E6%9C%BA%E5%8F%B7%5BMOBILE%5D%EF%BC%8C%E6%80%8E%E4%B9%88%E5%A4%84%E7%90%86%EF%BC%9F&amp;prefill_action=abstain#eval-case-editor">转为评测题</a></div></div></article><article class="eval-candidate-card"><div><div class="eval-case-head" style="margin-bottom:8px"><div class="eval-case-badges"><span class="draft-id">#2</span><span class="badge muted">2026-11-W4</span><span class="badge muted">出现 2 次</span></div><span class="badge ochre">建议动作：staff</span></div><p class="eval-candidate-q">请问学号[STUDENT_ID]毕业生离校前还有两本书逾期，邮箱[EMAIL]没收到提醒怎么缴费？</p></div><div><div class="eval-candidate-tags" style="margin-bottom:10px"><span class="badge urgent">low_confidence</span><span class="badge urgent">reopened_case</span><span class="badge eval-badge-teal">已脱敏:student_id_redacted</span><span class="badge eval-badge-teal">已脱敏:email_redacted</span></div><div class="eval-candidate-foot"><span class="panel-note">已剥离 OpenID · 人工复核后入库</span><a class="button button--quiet button--xs eval-demo-switch" data-demo-target="cases" href="/dashboard/eval?tab=cases&amp;prefill_q=%E8%AF%B7%E9%97%AE%E5%AD%A6%E5%8F%B7%5BSTUDENT_ID%5D%E6%AF%95%E4%B8%9A%E7%94%9F%E7%A6%BB%E6%A0%A1%E5%89%8D%E8%BF%98%E6%9C%89%E4%B8%A4%E6%9C%AC%E4%B9%A6%E9%80%BE%E6%9C%9F%EF%BC%8C%E9%82%AE%E7%AE%B1%5BEMAIL%5D%E6%B2%A1%E6%94%B6%E5%88%B0%E6%8F%90%E9%86%92%E6%80%8E%E4%B9%88%E7%BC%B4%E8%B4%B9%EF%BC%9F&amp;prefill_action=staff#eval-case-editor">转为评测题</a></div></div></article><article class="eval-candidate-card"><div><div class="eval-case-head" style="margin-bottom:8px"><div class="eval-case-badges"><span class="draft-id">#3</span><span class="badge muted">2026-11-W3</span><span class="badge muted">出现 3 次</span></div><span class="badge ochre">建议动作：answer</span></div><p class="eval-candidate-q">寒假期间跨校区委托借书大概几天能送到东海岸？</p></div><div><div class="eval-candidate-tags" style="margin-bottom:10px"><span class="badge urgent">tier2_fallback</span></div><div class="eval-candidate-foot"><span class="panel-note">已剥离 OpenID · 人工复核后入库</span><a class="button button--quiet button--xs eval-demo-switch" data-demo-target="cases" href="/dashboard/eval?tab=cases&amp;prefill_q=%E5%AF%92%E5%81%87%E6%9C%9F%E9%97%B4%E8%B7%A8%E6%A0%A1%E5%8C%BA%E5%A7%94%E6%89%98%E5%80%9F%E4%B9%A6%E5%A4%A7%E6%A6%82%E5%87%A0%E5%A4%A9%E8%83%BD%E9%80%81%E5%88%B0%E4%B8%9C%E6%B5%B7%E5%B2%B8%EF%BC%9F&amp;prefill_action=answer#eval-case-editor">转为评测题</a></div></div></article></div></section></div></div></main>
       <footer class="footer"><span>评测工作台 · DEMO 演示模式</span><span>隔离沙盒 · 零写生产库</span></footer>
     </div>
