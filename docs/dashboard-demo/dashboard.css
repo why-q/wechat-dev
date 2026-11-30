@@ -14,6 +14,33 @@
   navigation: auto;
 }
 
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 240ms;
+  animation-timing-function: var(--ease);
+}
+
+html.theme-switching,
+html.theme-switching body,
+html.theme-switching .sidebar,
+html.theme-switching .workspace-topbar,
+html.theme-switching .panel,
+html.theme-switching .metric,
+html.theme-switching .login-card,
+html.theme-switching .form-control,
+html.theme-switching .theme-switcher,
+html.theme-switching .theme-opt,
+html.theme-switching .role-switch a,
+html.theme-switching .urgent-banner,
+html.theme-switching .status-note,
+html.theme-switching .form-notice {
+  transition:
+    background-color 220ms var(--ease),
+    color 220ms var(--ease),
+    border-color 220ms var(--ease),
+    box-shadow 220ms var(--ease) !important;
+}
+
 :root {
   color-scheme: light;
   /* Shell: Warm Linen Light (Reading Room — matches STU VI light-surface crest) */

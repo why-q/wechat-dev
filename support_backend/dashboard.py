@@ -209,6 +209,61 @@ _EVAL_PROGRESS_SCRIPT = (
 _EVAL_SCRIPT_SHA256 = base64.b64encode(
     hashlib.sha256(_EVAL_PROGRESS_SCRIPT.encode("utf-8")).digest()
 ).decode("ascii")
+_THEME_SWITCH_SCRIPT = (
+    "(function(){"
+    "var f=document.querySelector('.theme-switcher');"
+    "if(!f)return;"
+    "var r=document.documentElement;"
+    "var btns=[].slice.call(f.querySelectorAll('button[name=\"theme\"]'));"
+    "var last='',timer=0;"
+    "btns.forEach(function(b){b.addEventListener('click',function(){last=b.value;});});"
+    "function updateMeta(t){"
+    "var cs=document.querySelector('meta[name=\"color-scheme\"]');"
+    "if(cs)cs.content=t==='system'?'light dark':t;"
+    "var dark=t==='dark'||(t==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);"
+    "var tc=document.querySelector('meta[name=\"theme-color\"]:not([media])');"
+    "if(tc)tc.content=dark?'#1a1917':'#f1ede3';"
+    "}"
+    "function apply(t){"
+    "if(t!=='light'&&t!=='dark'&&t!=='system')t='system';"
+    "var swap=function(){"
+    "r.classList.add('theme-switching');"
+    "r.setAttribute('data-theme',t);"
+    "btns.forEach(function(b){b.setAttribute('aria-pressed',b.value===t?'true':'false');});"
+    "updateMeta(t);"
+    "clearTimeout(timer);"
+    "timer=setTimeout(function(){r.classList.remove('theme-switching');},260);"
+    "};"
+    "var reduced=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;"
+    "if(document.startViewTransition&&!reduced){try{document.startViewTransition(swap);}catch(e){swap();}}else{swap();}"
+    "}"
+    "f.addEventListener('submit',function(e){"
+    "var t=(e.submitter&&e.submitter.value)||last;"
+    "if(!t)return;"
+    "e.preventDefault();"
+    "if(r.getAttribute('data-theme')===t)return;"
+    "apply(t);"
+    "var body=new URLSearchParams();"
+    "body.set('theme',t);"
+    "var nx=f.querySelector('input[name=\"next\"]');"
+    "if(nx&&nx.value)body.set('next',nx.value);"
+    "if(window.fetch){"
+    "fetch(f.action,{"
+    "method:'POST',"
+    "credentials:'same-origin',"
+    "headers:{'Content-Type':'application/x-www-form-urlencoded','X-Requested-With':'fetch'},"
+    "body:body.toString()"
+    "}).catch(function(){});"
+    "}"
+    "});"
+    "})();"
+)
+_THEME_SCRIPT_SHA256 = base64.b64encode(
+    hashlib.sha256(_THEME_SWITCH_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
+_RAG_SCRIPT_SHA256 = base64.b64encode(
+    hashlib.sha256(RAG_DRAWER_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -221,41 +276,25 @@ _SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Vary": "Authorization, Cookie",
 }
-_ADMIN_SECURITY_HEADERS = {
-    **_SECURITY_HEADERS,
-    "Content-Security-Policy": (
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-        f"img-src 'self' data:; script-src 'sha256-{_ADMIN_SCRIPT_SHA256}'; "
-        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-    ),
-}
-_LIBRARIAN_SECURITY_HEADERS = {
-    **_SECURITY_HEADERS,
-    "Content-Security-Policy": (
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-        f"img-src 'self' data:; script-src 'sha256-{_LIBRARIAN_SCRIPT_SHA256}'; "
-        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-    ),
-}
-_EVAL_SECURITY_HEADERS = {
-    **_SECURITY_HEADERS,
-    "Content-Security-Policy": (
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-        f"img-src 'self' data:; script-src 'sha256-{_EVAL_SCRIPT_SHA256}'; "
-        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-    ),
-}
-_RAG_SCRIPT_SHA256 = base64.b64encode(
-    hashlib.sha256(RAG_DRAWER_SCRIPT.encode("utf-8")).digest()
-).decode("ascii")
-_RAG_SECURITY_HEADERS = {
-    **_SECURITY_HEADERS,
-    "Content-Security-Policy": (
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-        f"img-src 'self' data:; script-src 'sha256-{_RAG_SCRIPT_SHA256}'; "
-        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-    ),
-}
+
+
+def _csp_headers(*script_hashes: str) -> dict[str, str]:
+    script_src = " ".join(f"'sha256-{h}'" for h in script_hashes) if script_hashes else "'none'"
+    return {
+        **_SECURITY_HEADERS,
+        "Content-Security-Policy": (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+            f"img-src 'self' data:; script-src {script_src}; "
+            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        ),
+    }
+
+
+_THEME_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256)
+_ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
+_LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
+_EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
+_RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
 _TRASH_ICON_SVG = (
     '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
     'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -909,7 +948,8 @@ def _page_frame(
     style_tag = _inline_css_tag(extra_css=extra_css)
     font_preload = _font_preload_tag()
     font_preload_line = f"\n  {font_preload}" if font_preload else ""
-    script_tag = f"<script>{script}</script>" if script else ""
+    theme_script_tag = f"<script>{_THEME_SWITCH_SCRIPT}</script>"
+    script_tag = f"{theme_script_tag}<script>{script}</script>" if script else theme_script_tag
     user_label = principal.display_name or principal.username
     avatar_char = (user_label or "馆")[:1].upper()
     role_text = "管理员" if principal.is_admin else "馆员"
@@ -1769,8 +1809,11 @@ def create_dashboard_router(
         if form is None:
             return _plain_error(400, "invalid form")
         theme = _normalize_theme(form.get("theme"))
-        dest = _safe_next_path(form.get("next", ""), default="/dashboard/librarian")
-        resp = RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
+        if request.headers.get("x-requested-with", "").strip().lower() == "fetch":
+            resp: Response = Response(status_code=204, headers=_SECURITY_HEADERS)
+        else:
+            dest = _safe_next_path(form.get("next", ""), default="/dashboard/librarian")
+            resp = RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
         resp.set_cookie(
             key=_THEME_COOKIE_NAME,
             value=theme,
@@ -1817,7 +1860,9 @@ def create_dashboard_router(
                 theme=theme,
                 brand_logo_html=_render_brand_logo(40),
                 theme_switcher_html=_render_theme_switcher(theme=theme, next_path=current_path),
-            )
+                script=_THEME_SWITCH_SCRIPT,
+            ),
+            headers=_THEME_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/login")
@@ -1849,8 +1894,10 @@ def create_dashboard_router(
                     theme=theme,
                     brand_logo_html=_render_brand_logo(40),
                     theme_switcher_html=_render_theme_switcher(theme=theme, next_path="/dashboard/login"),
+                    script=_THEME_SWITCH_SCRIPT,
                 ),
                 status_code=401,
+                headers=_THEME_SECURITY_HEADERS,
             )
         token = store.create_dashboard_session(
             principal.username,
@@ -2428,7 +2475,8 @@ def create_dashboard_router(
                 footer="账号权限管理",
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/users"),
-            )
+            ),
+            headers=_THEME_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/admin/users/create")
@@ -2564,7 +2612,8 @@ def create_dashboard_router(
                 footer="标准模板审核",
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/presets"),
-            )
+            ),
+            headers=_THEME_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/presets/drafts/{draft_id}/save")
@@ -2957,7 +3006,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/eval"),
             ),
-            headers=_EVAL_SECURITY_HEADERS if is_eval_running else _SECURITY_HEADERS,
+            headers=_EVAL_SECURITY_HEADERS if is_eval_running else _THEME_SECURITY_HEADERS,
         )
 
     @router.get("/dashboard/eval/status")
@@ -3148,7 +3197,8 @@ def create_dashboard_router(
                 extra_css=EVAL_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/eval?tab=sandbox"),
-            )
+            ),
+            headers=_THEME_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/eval/candidates/scan")
