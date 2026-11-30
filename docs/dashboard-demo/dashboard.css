@@ -2034,11 +2034,24 @@ textarea.form-control {
   justify-self: end;
 }
 
+.case-row--compact > .inbox-auto-replies {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
 .case-row--compact > .inbox-reply-details[open] {
   grid-column: 1 / -1;
   grid-row: 3;
   justify-self: stretch;
   margin-top: 6px;
+}
+
+.case-row--compact:has(> .inbox-auto-replies) > .inbox-reply-details[open] {
+  grid-row: 4;
 }
 
 .case-main {
@@ -2103,6 +2116,40 @@ textarea.form-control {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.inbox-auto-reply {
+  padding: 6px 10px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--green);
+  background: var(--surface-tint);
+}
+
+.inbox-auto-reply--shadow {
+  border-left-color: var(--ochre);
+}
+
+.inbox-auto-reply--failed {
+  border-left-color: var(--rust);
+}
+
+.inbox-auto-reply-meta {
+  display: block;
+  margin: 0 0 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.inbox-auto-reply-body {
+  margin: 0;
+  color: var(--body-ink);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .inbox-reply-details {

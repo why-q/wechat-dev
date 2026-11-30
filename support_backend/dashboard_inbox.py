@@ -20,6 +20,36 @@ _NON_TEXT_TYPES = {
     "link": "链接消息",
     "file": "文件消息",
 }
+_AUTO_REPLY_KIND_LABELS = {
+    "preset_exact": "标准预设",
+    "preset_decision": "智能预设",
+    "tier2_short": "大模型回答",
+    "tier2_long": "大模型引文回答",
+    "clarify": "智能追问",
+    "case_ack_close": "结案确认",
+    "staff_case_reopened": "续接工单提示",
+    "fallback_staff": "转人工提示",
+    "fallback_unknown": "兜底提示",
+    "fallback_clarify_limit": "澄清上限转人工",
+    "fallback_tier2_unavailable": "降级转人工",
+    "fallback_tier2_error": "异常转人工",
+    "fallback_unsupported": "暂不支持转人工",
+    "emergency": "紧急自动回复",
+    "feedback": "反馈确认",
+    "gray_enroll": "灰度入组确认",
+    "triage_reply": "智能回复",
+}
+_HANDOFF_TRIGGER_KINDS = frozenset(
+    {
+        "emergency",
+        "fallback_staff",
+        "fallback_clarify_limit",
+        "fallback_tier2_unavailable",
+        "fallback_tier2_error",
+        "fallback_unsupported",
+        "staff_case_reopened",
+    }
+)
 
 
 def _esc(value: object) -> str:
@@ -71,7 +101,13 @@ def format_utc8_short(raw_stamp: object) -> str:
     return parsed.astimezone(_SHANGHAI).strftime("%m-%d %H:%M")
 
 
-def _inbox_paging_href(*, before: int | None, active_view: str, show_closed: bool) -> str:
+def _inbox_paging_href(
+    *,
+    before: int | None,
+    active_view: str,
+    show_closed: bool,
+    hide_auto_replied: bool = False,
+) -> str:
     params: list[str] = []
     if before is not None:
         params.append(f"before={int(before)}")
@@ -79,11 +115,100 @@ def _inbox_paging_href(*, before: int | None, active_view: str, show_closed: boo
         params.append(f"view={active_view}")
     if show_closed:
         params.append("show=all")
+    if hide_auto_replied:
+        params.append("inbox_filter=unreplied")
     if before is not None:
         return f"?{'&'.join(params)}"
     if params:
         return f"/dashboard/librarian?{'&'.join(params)}"
     return "/dashboard/librarian"
+
+
+def _render_inbox_filter_toggle(
+    *,
+    active_view: str,
+    show_closed: bool,
+    hide_auto_replied: bool,
+) -> str:
+    all_href = _inbox_paging_href(
+        before=None,
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=False,
+    )
+    unreplied_href = _inbox_paging_href(
+        before=None,
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=True,
+    )
+    all_curr = ' aria-current="true"' if not hide_auto_replied else ""
+    unreplied_curr = ' aria-current="true"' if hide_auto_replied else ""
+    return (
+        '<div class="case-filter-toggle" role="group" aria-label="私信智能回复筛选">'
+        f'<a href="{all_href}"{all_curr}>全部私信</a>'
+        f'<a href="{unreplied_href}"{unreplied_curr}>隐藏智能客服已回复</a>'
+        "</div>"
+    )
+
+
+def _render_inbox_state(row: Mapping[str, object]) -> str:
+    raw_auto = row.get("auto_replies")
+    auto_replies = (
+        raw_auto
+        if isinstance(raw_auto, Sequence) and not isinstance(raw_auto, (str, bytes))
+        else ()
+    )
+    sent_kinds = [
+        str(rep.get("trigger_kind") or "").strip().lower()
+        for rep in auto_replies
+        if isinstance(rep, Mapping) and str(rep.get("status") or "").strip().lower() == "sent"
+    ]
+    if bool(row.get("auto_replied")) or sent_kinds:
+        latest_kind = sent_kinds[-1] if sent_kinds else ""
+        if latest_kind in _HANDOFF_TRIGGER_KINDS:
+            return '<span class="badge ochre case-state">智能客服已回复·转人工</span>'
+        return '<span class="badge good case-state">智能客服已回复</span>'
+    return '<span class="case-state">未结案</span>'
+
+
+def _render_auto_replies(row: Mapping[str, object]) -> str:
+    raw_replies = row.get("auto_replies")
+    if not isinstance(raw_replies, Sequence) or isinstance(raw_replies, (str, bytes)):
+        return ""
+    parts: list[str] = []
+    for rep in raw_replies:
+        if not isinstance(rep, Mapping):
+            continue
+        content = str(rep.get("content") or "").strip()
+        if not content:
+            continue
+        kind = str(rep.get("trigger_kind") or "").strip().lower()
+        kind_label = _AUTO_REPLY_KIND_LABELS.get(kind, "智能回复")
+        hm = _format_reply_hm(rep.get("created_hm") or rep.get("created_at_utc") or "")
+        status = str(rep.get("status") or "").strip().lower()
+        if status == "shadow":
+            cls = "inbox-auto-reply inbox-auto-reply--shadow"
+            who = "智能客服（影子未发送）"
+        elif status == "failed":
+            cls = "inbox-auto-reply inbox-auto-reply--failed"
+            who = "智能客服（发送失败）"
+        else:
+            cls = "inbox-auto-reply inbox-auto-reply--sent"
+            who = "智能客服"
+        meta_parts = [who, kind_label]
+        if hm:
+            meta_parts.append(hm)
+        meta = " · ".join(meta_parts)
+        parts.append(
+            f'<div class="{cls}">'
+            f'<span class="inbox-auto-reply-meta">{_esc(meta)}</span>'
+            f'<p class="inbox-auto-reply-body">{_esc(content)}</p>'
+            "</div>"
+        )
+    if not parts:
+        return ""
+    return f'<div class="inbox-auto-replies">{"".join(parts)}</div>'
 
 
 def _render_staff_replies(row: Mapping[str, object]) -> str:
@@ -112,6 +237,7 @@ def _render_inbox_reply_control(
     can_draft_preset: bool,
     active_view: str,
     show_closed: bool,
+    hide_auto_replied: bool = False,
 ) -> str:
     seq = _safe_int(row.get("seq"), 0)
     raw_quota = row.get("reply_quota")
@@ -129,12 +255,14 @@ def _render_inbox_reply_control(
         else:
             summary_text = "回复"
         show_val = "all" if show_closed else "open"
+        filter_val = "unreplied" if hide_auto_replied else "all"
         return (
             '<details class="inbox-reply-details">'
             f"<summary>{_esc(summary_text)}</summary>"
             f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply">'
             f'<input type="hidden" name="view" value="{_esc(active_view)}">'
             f'<input type="hidden" name="show" value="{show_val}">'
+            f'<input type="hidden" name="inbox_filter" value="{filter_val}">'
             '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="900" '
             'required placeholder="输入要直接发送给读者的微信回复（≤1800字节）"></textarea>'
             '<div class="reply-form-actions">'
@@ -162,13 +290,28 @@ def render_inbox(
     can_draft_preset: bool = False,
     active_view: str = "all",
     show_closed: bool = False,
+    hide_auto_replied: bool = False,
 ) -> str:
     """Render retained reader DMs compactly on one line, with optional 48h direct reply controls."""
     view = active_view if active_view in _VALID_VIEWS else "all"
-    rows = store.list_librarian_inbox(before=before, limit=PAGE_SIZE + 1)
+    rows = store.list_librarian_inbox(
+        before=before,
+        limit=PAGE_SIZE + 1,
+        hide_auto_replied=hide_auto_replied,
+    )
     has_older = len(rows) > PAGE_SIZE
     page = rows[:PAGE_SIZE]
-    latest_href = _inbox_paging_href(before=None, active_view=view, show_closed=show_closed)
+    latest_href = _inbox_paging_href(
+        before=None,
+        active_view=view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+    )
+    filter_toggle = _render_inbox_filter_toggle(
+        active_view=view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+    )
     if not page:
         latest = (
             f'<nav class="inbox-paging" aria-label="私信分页"><a href="{latest_href}">返回最新</a></nav>'
@@ -176,10 +319,18 @@ def render_inbox(
             else ""
         )
         chip = "支持 48h 内直复" if can_reply else "仅查看 · 未结案"
+        empty_note = (
+            "当前没有未由智能客服回复的读者私信。"
+            if hide_auto_replied
+            else "当前没有保留中的读者私信。"
+        )
         return (
             '<section class="panel queue-panel">'
-            f'<div class="panel-head"><h2>读者私信</h2><span class="period-chip">{chip}</span></div>'
-            f'<p class="panel-note">当前没有保留中的读者私信。</p>{latest}</section>'
+            '<div class="panel-head">'
+            "<h2>读者私信</h2>"
+            f'<div class="panel-head-actions">{filter_toggle}<span class="period-chip">{chip}</span></div>'
+            "</div>"
+            f'<p class="panel-note">{empty_note}</p>{latest}</section>'
         )
 
     items: list[str] = []
@@ -211,6 +362,8 @@ def render_inbox(
         full_time = local.strftime("%Y-%m-%d %H:%M UTC+8")
         iso_time = local.isoformat(timespec="minutes")
 
+        state_html = _render_inbox_state(row)
+        auto_replies_html = _render_auto_replies(row)
         reply_logs_html = _render_staff_replies(row) if can_reply else ""
         reply_control_html = (
             _render_inbox_reply_control(
@@ -218,6 +371,7 @@ def render_inbox(
                 can_draft_preset=can_draft_preset,
                 active_view=view,
                 show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
             )
             if can_reply
             else ""
@@ -227,9 +381,10 @@ def render_inbox(
             '<li class="case-row case-row--compact">'
             f'<time class="inbox-time" datetime="{_esc(iso_time)}" title="{_esc(full_time)}">{_esc(short_time)}</time>'
             f'<p class="inbox-text" title="{_esc(content)}">{badge_html}{_esc(content)}</p>'
-            '<span class="case-state">未结案</span>'
+            f"{state_html}"
             f"{reply_logs_html}"
             f"{reply_control_html}"
+            f"{auto_replies_html}"
             "</li>"
         )
 
@@ -239,7 +394,12 @@ def render_inbox(
         else ""
     )
     if has_older:
-        older_href = _inbox_paging_href(before=int(page[-1]["seq"]), active_view=view, show_closed=show_closed)
+        older_href = _inbox_paging_href(
+            before=int(page[-1]["seq"]),
+            active_view=view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+        )
         paging = (
             '<nav class="inbox-paging" aria-label="私信分页">'
             f'<a href="{older_href}">更早私信</a>'
@@ -251,7 +411,7 @@ def render_inbox(
         '<section class="panel queue-panel">'
         '<div class="panel-head">'
         "<h2>读者私信</h2>"
-        f'<span class="period-chip">{chip}</span>'
+        f'<div class="panel-head-actions">{filter_toggle}<span class="period-chip">{chip}</span></div>'
         "</div>"
         f'<ul class="case-list">{"".join(items)}</ul>{paging}</section>'
     )

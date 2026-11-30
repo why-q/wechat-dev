@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from support_backend import SupportPipeline, SupportStore
 from support_backend import dashboard as dashboard_module
 from support_backend.dashboard import create_dashboard_router, _overview_panels
-from support_backend.filters import FilterDecision
+from support_backend.filters import FilterDecision, classify_message
 
 
 class _ASGIClient:
@@ -716,6 +716,67 @@ class DashboardRouteTests(unittest.TestCase):
         )
         disabled_res = _ASGIClient(disabled_app).request("GET", "/")
         self.assertEqual(disabled_res.status_code, 404)
+
+    def test_librarian_inbox_auto_reply_filter_query_param(self) -> None:
+        res_ai = self.store.ingest_event(
+            {
+                "transport": "cloud",
+                "msg_type": "text",
+                "event": "",
+                "msg_id": "route-ai-1",
+                "from_user": "o_route_ai_reader",
+                "to_user": "library",
+                "content": "自习室几点开门？",
+                "create_time": "1800000100",
+            },
+            classify_message(msg_type="text", content="自习室几点开门？"),
+            client_ip="",
+        )
+        assert res_ai.batch is not None
+        self.store.record_outbound_reply(
+            account_id="library",
+            reader_id="o_route_ai_reader",
+            trigger_kind="tier2_short",
+            trigger_ref_id=res_ai.batch.batch_id,
+            content="自习室每天 8:00 开放。",
+            delivery_mode="direct_https",
+            status="sent",
+        )
+        self.store.ingest_event(
+            {
+                "transport": "cloud",
+                "msg_type": "text",
+                "event": "",
+                "msg_id": "route-plain-1",
+                "from_user": "o_route_plain_reader",
+                "to_user": "library",
+                "content": "需要人工查看的未自动回复私信",
+                "create_time": "1800000101",
+            },
+            classify_message(msg_type="text", content="需要人工查看的未自动回复私信"),
+            client_ip="",
+        )
+
+        all_res = self.client.request(
+            "GET",
+            "/dashboard/librarian?view=inbox",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(all_res.status_code, 200)
+        self.assertIn("智能客服已回复", all_res.text)
+        self.assertIn("自习室每天 8:00 开放。", all_res.text)
+        self.assertIn("inbox_filter=unreplied", all_res.text)
+
+        filtered_res = self.client.request(
+            "GET",
+            "/dashboard/librarian?view=inbox&inbox_filter=unreplied",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(filtered_res.status_code, 200)
+        self.assertNotIn("自习室几点开门？", filtered_res.text)
+        self.assertNotIn("自习室每天 8:00 开放。", filtered_res.text)
+        self.assertIn("需要人工查看的未自动回复私信", filtered_res.text)
+        self.assertNotIn("o_route_", filtered_res.text)
 
 
 if __name__ == "__main__":
