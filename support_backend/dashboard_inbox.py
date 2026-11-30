@@ -9,7 +9,19 @@ from html import escape
 from .db import SupportStore
 
 PAGE_SIZE = 50
+MIN_PAGE_SIZE = 5
+MAX_PAGE_SIZE = 100
+PAGE_SIZE_PRESETS: tuple[int, ...] = (20, 30, 50, 100)
 _SHANGHAI = timezone(timedelta(hours=8))
+
+
+def normalize_page_size(value: object, *, default: int = PAGE_SIZE) -> int:
+    """Parse and clamp per-page item count to [MIN_PAGE_SIZE, MAX_PAGE_SIZE]."""
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_PAGE_SIZE, min(parsed, MAX_PAGE_SIZE))
 _VALID_VIEWS = frozenset({"all", "cases", "inbox", "feedback"})
 _NON_TEXT_TYPES = {
     "image": "图片消息",
@@ -107,6 +119,10 @@ def _inbox_paging_href(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    inbox_page: int = 1,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    page_size: int = PAGE_SIZE,
 ) -> str:
     params: list[str] = []
     if before is not None:
@@ -117,6 +133,14 @@ def _inbox_paging_href(
         params.append("show=all")
     if hide_auto_replied:
         params.append("inbox_filter=unreplied")
+    if page_size != PAGE_SIZE:
+        params.append(f"page_size={int(page_size)}")
+    if cases_page > 1:
+        params.append(f"cases_page={int(cases_page)}")
+    if closed_page > 1:
+        params.append(f"closed_page={int(closed_page)}")
+    if before is None and inbox_page > 1:
+        params.append(f"inbox_page={int(inbox_page)}")
     if before is not None:
         return f"?{'&'.join(params)}"
     if params:
@@ -129,18 +153,27 @@ def _render_inbox_filter_toggle(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    page_size: int = PAGE_SIZE,
 ) -> str:
     all_href = _inbox_paging_href(
         before=None,
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=False,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        page_size=page_size,
     )
     unreplied_href = _inbox_paging_href(
         before=None,
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=True,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        page_size=page_size,
     )
     all_curr = ' aria-current="true"' if not hide_auto_replied else ""
     unreplied_curr = ' aria-current="true"' if hide_auto_replied else ""
@@ -243,6 +276,10 @@ def _render_inbox_reply_control(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    inbox_page: int = 1,
+    cases_page: int = 1,
+    closed_page: int = 1,
 ) -> str:
     seq = _safe_int(row.get("seq"), 0)
     raw_quota = row.get("reply_quota")
@@ -261,6 +298,15 @@ def _render_inbox_reply_control(
             summary_text = "回复"
         show_val = "all" if show_closed else "open"
         filter_val = "unreplied" if hide_auto_replied else "all"
+        extra_hidden = ""
+        if page_size != PAGE_SIZE:
+            extra_hidden += f'<input type="hidden" name="page_size" value="{int(page_size)}">'
+        if inbox_page > 1:
+            extra_hidden += f'<input type="hidden" name="inbox_page" value="{int(inbox_page)}">'
+        if cases_page > 1:
+            extra_hidden += f'<input type="hidden" name="cases_page" value="{int(cases_page)}">'
+        if closed_page > 1:
+            extra_hidden += f'<input type="hidden" name="closed_page" value="{int(closed_page)}">'
         return (
             '<details class="inbox-reply-details">'
             f"<summary>{_esc(summary_text)}</summary>"
@@ -268,6 +314,7 @@ def _render_inbox_reply_control(
             f'<input type="hidden" name="view" value="{_esc(active_view)}">'
             f'<input type="hidden" name="show" value="{show_val}">'
             f'<input type="hidden" name="inbox_filter" value="{filter_val}">'
+            f"{extra_hidden}"
             '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="900" '
             'required placeholder="输入要直接发送给读者的微信回复（≤1800字节）"></textarea>'
             '<div class="reply-form-actions">'
@@ -291,36 +338,62 @@ def render_inbox(
     store: SupportStore,
     *,
     before: int | None = None,
+    page: int = 1,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
     can_reply: bool = False,
     can_draft_preset: bool = False,
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
 ) -> str:
-    """Render retained reader DMs compactly on one line, with optional 48h direct reply controls."""
+    """Render retained reader DMs compactly on one line, with pagination and optional 48h direct reply controls."""
     view = active_view if active_view in _VALID_VIEWS else "all"
-    rows = store.list_librarian_inbox(
-        before=before,
-        limit=PAGE_SIZE + 1,
-        hide_auto_replied=hide_auto_replied,
-    )
-    has_older = len(rows) > PAGE_SIZE
-    page = rows[:PAGE_SIZE]
+    safe_size = normalize_page_size(page_size)
+    total_count = store.count_librarian_inbox(hide_auto_replied=hide_auto_replied)
+    total_pages = max(1, (total_count + safe_size - 1) // safe_size)
+
+    if before is not None:
+        rows = store.list_librarian_inbox(
+            before=before,
+            limit=safe_size + 1,
+            hide_auto_replied=hide_auto_replied,
+        )
+        has_older = len(rows) > safe_size
+        page_rows = rows[:safe_size]
+        current_page = 1
+    else:
+        current_page = max(1, min(max(1, int(page)), total_pages))
+        page_rows = store.list_librarian_inbox(
+            limit=safe_size,
+            offset=(current_page - 1) * safe_size,
+            hide_auto_replied=hide_auto_replied,
+        )
+        has_older = current_page < total_pages
+
     latest_href = _inbox_paging_href(
         before=None,
         active_view=view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_page=1,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        page_size=safe_size,
     )
     filter_toggle = _render_inbox_filter_toggle(
         active_view=view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        page_size=safe_size,
     )
-    if not page:
+    if not page_rows:
         latest = (
             f'<nav class="inbox-paging" aria-label="私信分页"><a href="{latest_href}">返回最新</a></nav>'
-            if before is not None
+            if (before is not None or current_page > 1)
             else ""
         )
         chip = "支持 48h 内直复" if can_reply else "仅查看 · 未结案"
@@ -330,7 +403,7 @@ def render_inbox(
             else "当前没有保留中的读者私信。"
         )
         return (
-            '<section class="panel queue-panel" data-inbox-count="0">'
+            '<section class="panel queue-panel" data-inbox-count="0" data-inbox-total="0">'
             '<div class="panel-head">'
             "<h2>读者私信</h2>"
             f'<div class="panel-head-actions">{filter_toggle}<span class="period-chip">{chip}</span></div>'
@@ -339,7 +412,7 @@ def render_inbox(
         )
 
     items: list[str] = []
-    for row in page:
+    for row in page_rows:
         content = str(row["content"] or "").strip()
         msg_type = str(row["msg_type"] or "").strip().lower()
         category = str(row["filter_category"] or "")
@@ -378,6 +451,10 @@ def render_inbox(
                 active_view=view,
                 show_closed=show_closed,
                 hide_auto_replied=hide_auto_replied,
+                page_size=safe_size,
+                inbox_page=current_page,
+                cases_page=cases_page,
+                closed_page=closed_page,
             )
             if can_reply
             else ""
@@ -395,27 +472,63 @@ def render_inbox(
             "</li>"
         )
 
-    paging = (
-        f'<nav class="inbox-paging" aria-label="私信分页"><a href="{latest_href}">返回最新</a></nav>'
-        if before is not None
-        else ""
+    paging = ""
+    if before is not None:
+        if has_older:
+            older_href = _inbox_paging_href(
+                before=int(page_rows[-1]["seq"]),
+                active_view=view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+                cases_page=cases_page,
+                closed_page=closed_page,
+                page_size=safe_size,
+            )
+            paging = (
+                '<nav class="inbox-paging" aria-label="私信分页">'
+                f'<a href="{older_href}">更早私信</a>'
+                f'<a href="{latest_href}">返回最新</a>'
+                "</nav>"
+            )
+        else:
+            paging = f'<nav class="inbox-paging" aria-label="私信分页"><a href="{latest_href}">返回最新</a></nav>'
+    elif total_pages > 1:
+        nav_parts = [f'<span class="paging-meta">第 {current_page} / {total_pages} 页（共 {total_count} 条）</span>']
+        if current_page > 1:
+            prev_href = _inbox_paging_href(
+                before=None,
+                active_view=view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+                inbox_page=current_page - 1,
+                cases_page=cases_page,
+                closed_page=closed_page,
+                page_size=safe_size,
+            )
+            nav_parts.append(f'<a href="{latest_href}">返回最新</a>')
+            nav_parts.append(f'<a href="{prev_href}">上一页</a>')
+        if current_page < total_pages:
+            next_href = _inbox_paging_href(
+                before=None,
+                active_view=view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+                inbox_page=current_page + 1,
+                cases_page=cases_page,
+                closed_page=closed_page,
+                page_size=safe_size,
+            )
+            nav_parts.append(f'<a href="{next_href}">下一页（更早私信）</a>')
+        paging = f'<nav class="inbox-paging" aria-label="私信分页">{"".join(nav_parts)}</nav>'
+
+    page_chip = (
+        f"第 {current_page}/{total_pages} 页 · 本页 {len(page_rows)}/{total_count} 条"
+        if (before is None and total_pages > 1)
+        else f"本页 {len(page_rows)} 条"
     )
-    if has_older:
-        older_href = _inbox_paging_href(
-            before=int(page[-1]["seq"]),
-            active_view=view,
-            show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
-        )
-        paging = (
-            '<nav class="inbox-paging" aria-label="私信分页">'
-            f'<a href="{older_href}">更早私信</a>'
-            f'<a href="{latest_href}">返回最新</a>'
-            "</nav>"
-        )
-    chip = f"本页 {len(page)} 条 · 支持 48h 内直复" if can_reply else f"本页 {len(page)} 条 · 按未结案展示"
+    chip = f"{page_chip} · 支持 48h 内直复" if can_reply else f"{page_chip} · 按未结案展示"
     return (
-        f'<section class="panel queue-panel" data-inbox-count="{len(page)}">'
+        f'<section class="panel queue-panel" data-inbox-count="{len(page_rows)}" data-inbox-total="{total_count}">'
         '<div class="panel-head">'
         "<h2>读者私信</h2>"
         f'<div class="panel-head-actions">{filter_toggle}<span class="period-chip">{chip}</span></div>'

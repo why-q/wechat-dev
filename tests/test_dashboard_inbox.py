@@ -477,6 +477,60 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_custom_page_size_and_page_navigation(self):
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "paging_inbox.db", clock=lambda: now[0])
+            try:
+                for idx in range(55):
+                    now[0] += 1
+                    store.ingest_event(
+                        {
+                            "transport": "cloud",
+                            "msg_type": "text",
+                            "event": "",
+                            "msg_id": f"pg-{idx}",
+                            "from_user": f"reader-pg-{idx}",
+                            "to_user": "library",
+                            "content": f"私信消息 #{idx:02d}",
+                            "create_time": str(int(now[0])),
+                        },
+                        classify_message(msg_type="text", content=f"私信消息 #{idx:02d}"),
+                        client_ip="",
+                    )
+
+                p1 = render_inbox(store, page=1, page_size=20)
+                self.assertEqual(p1.count('class="case-state"'), 20)
+                self.assertIn("第 1 / 3 页（共 55 条）", p1)
+                self.assertIn("私信消息 #54", p1)
+                self.assertNotIn("私信消息 #34", p1)
+                self.assertIn("inbox_page=2", p1)
+                self.assertIn("page_size=20", p1)
+                self.assertNotIn("上一页", p1)
+
+                p2 = render_inbox(store, page=2, page_size=20)
+                self.assertEqual(p2.count('class="case-state"'), 20)
+                self.assertIn("第 2 / 3 页（共 55 条）", p2)
+                self.assertIn("私信消息 #34", p2)
+                self.assertIn("上一页", p2)
+                self.assertIn("下一页（更早私信）", p2)
+
+                p3 = render_inbox(store, page=3, page_size=20)
+                self.assertEqual(p3.count('class="case-state"'), 15)
+                self.assertIn("第 3 / 3 页（共 55 条）", p3)
+                self.assertIn("私信消息 #00", p3)
+                self.assertNotIn("下一页（更早私信）", p3)
+
+                p100 = render_inbox(store, page=1, page_size=100)
+                self.assertEqual(p100.count('class="case-state"'), 55)
+                self.assertNotIn('aria-label="私信分页"', p100)
+
+                # Clamping below min (5)
+                p_min = render_inbox(store, page=1, page_size=1)
+                self.assertEqual(p_min.count('class="case-state"'), 5)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

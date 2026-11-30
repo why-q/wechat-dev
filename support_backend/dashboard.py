@@ -43,7 +43,7 @@ from .dashboard_charts import (
     render_stack_hbar_list,
 )
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
-from .dashboard_inbox import format_utc8_short, render_inbox
+from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
 from .dashboard_librarian import render_librarian_workbench
 from .dashboard_monitor import (
     MONITOR_EXTRA_CSS,
@@ -99,6 +99,7 @@ from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
 _SESSION_COOKIE_NAME = "library_dashboard_session"
 _SESSION_TTL_SECONDS = 12 * 3600
 _THEME_COOKIE_NAME = "library_dashboard_theme"
+_PAGE_SIZE_COOKIE_NAME = "library_dashboard_page_size"
 _THEME_TTL_SECONDS = 365 * 24 * 3600
 _VALID_THEMES = frozenset({"system", "light", "dark"})
 _MAX_REPLY_UTF8_BYTES = 1800
@@ -178,25 +179,32 @@ _LIBRARIAN_TABS_SCRIPT = (
     "function curSp(){return new URLSearchParams(location.search);}"
     "function curFilter(){return curSp().get('inbox_filter')==='unreplied'?'unreplied':'all';}"
     "function curBefore(){return curSp().get('before')||'';}"
-    "function cacheKey(f,b){return (f==='unreplied'?'unreplied':'all')+'|'+(b||'');}"
-    "cache[cacheKey(curFilter(),curBefore())]={html:ib.innerHTML,ts:Date.now()};"
-    "function buildUrls(f,b){"
+    "function curPage(){return curSp().get('inbox_page')||'';}"
+    "function curSize(){return curSp().get('page_size')||'';}"
+    "function cacheKey(f,b,pg,sz){return (f==='unreplied'?'unreplied':'all')+'|'+(b||'')+'|'+(pg||'')+'|'+(sz||'');}"
+    "cache[cacheKey(curFilter(),curBefore(),curPage(),curSize())]={html:ib.innerHTML,ts:Date.now()};"
+    "function buildUrls(f,b,pg,sz){"
     "var sp=curSp(),p=new URLSearchParams();"
-    "var v=sp.get('view')||'all',sh=sp.get('show')||'';"
+    "var v=sp.get('view')||'all',sh=sp.get('show')||'',cp=sp.get('cases_page')||'',clp=sp.get('closed_page')||'';"
+    "var effSz=sz||sp.get('page_size')||'';"
     "if(b)p.set('before',b);"
     "if(v&&v!=='all')p.set('view',v);"
     "if(sh==='all')p.set('show','all');"
     "if(f==='unreplied')p.set('inbox_filter','unreplied');"
+    "if(effSz)p.set('page_size',effSz);"
+    "if(cp&&cp!=='1')p.set('cases_page',cp);"
+    "if(clp&&clp!=='1')p.set('closed_page',clp);"
+    "if(!b&&pg&&pg!=='1')p.set('inbox_page',pg);"
     "var qs=p.toString();"
     "return {"
     "pageUrl:'/dashboard/librarian'+(qs?'?'+qs:''),"
     "fragUrl:'/dashboard/librarian/inbox-fragment'+(qs?'?'+qs:''),"
-    "key:cacheKey(f,b)"
+    "key:cacheKey(f,b,pg,effSz)"
     "};"
     "}"
     "function syncLinks(f){"
     "document.querySelectorAll('input[name=\"inbox_filter\"]').forEach(function(inp){inp.value=f;});"
-    "document.querySelectorAll('.view-tabs a[href],.panel--queue-main .case-filter-toggle a[href]').forEach(function(a){"
+    "document.querySelectorAll('.view-tabs a[href],.page-size-presets a[href],.panel--queue-main .case-filter-toggle a[href]').forEach(function(a){"
     "try{"
     "var u=new URL(a.href,location.href);"
     "if(f==='unreplied')u.searchParams.set('inbox_filter','unreplied');else u.searchParams.delete('inbox_filter');"
@@ -207,8 +215,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "function syncCount(){"
     "var sec=ib.querySelector('section[data-inbox-count]');"
     "if(!sec||!nav)return;"
-    "var cnt=sec.getAttribute('data-inbox-count');"
-    "var tab=nav.querySelector('a[href*=\"view=inbox\"] .count');"
+    "var cnt=sec.getAttribute('data-inbox-total')||sec.getAttribute('data-inbox-count');"
+    "var tab=nav.querySelector('a[href*=\"view=inbox\"] .view-tab-count, a[href*=\"view=inbox\"] .count');"
     "if(tab&&cnt!==null)tab.textContent=cnt;"
     "}"
     "function swapFragment(html,f){"
@@ -232,19 +240,21 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
     "e.preventDefault();"
     "var isFilter=a.hasAttribute('data-inbox-filter');"
-    "var prevFilter=curFilter(),prevBefore=curBefore();"
-    "var targetFilter,targetBefore='';"
+    "var prevFilter=curFilter(),prevBefore=curBefore(),prevPage=curPage();"
+    "var targetFilter,targetBefore='',targetPage='',targetSize=curSize();"
     "if(isFilter){"
     "targetFilter=a.getAttribute('data-inbox-filter')==='unreplied'?'unreplied':'all';"
-    "if(targetFilter===prevFilter&&!prevBefore&&!ib.classList.contains('is-loading'))return;"
+    "if(targetFilter===prevFilter&&!prevBefore&&!prevPage&&!ib.classList.contains('is-loading'))return;"
     "}else{"
     "try{"
     "var u=new URL(a.href,location.href);"
     "targetFilter=u.searchParams.get('inbox_filter')==='unreplied'?'unreplied':'all';"
     "targetBefore=u.searchParams.get('before')||'';"
+    "targetPage=u.searchParams.get('inbox_page')||'';"
+    "targetSize=u.searchParams.get('page_size')||targetSize;"
     "}catch(err){location.assign(a.href);return;}"
     "}"
-    "var urls=buildUrls(targetFilter,targetBefore);"
+    "var urls=buildUrls(targetFilter,targetBefore,targetPage,targetSize);"
     "if(isFilter){"
     "ib.querySelectorAll('a[data-inbox-filter]').forEach(function(btn){"
     "if(btn.getAttribute('data-inbox-filter')===targetFilter)btn.setAttribute('aria-current','true');"
@@ -258,7 +268,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "swapFragment(hit.html,targetFilter);"
     "if(Date.now()-hit.ts<15000)return;"
     "}else{"
-    "if(isFilter&&targetFilter==='unreplied'&&!prevBefore){"
+    "if(isFilter&&targetFilter==='unreplied'&&!prevBefore&&!prevPage){"
     "ib.querySelectorAll('li[data-auto-replied=\"1\"]').forEach(function(li){li.hidden=true;});"
     "}"
     "ib.classList.add('is-loading');"
@@ -573,6 +583,24 @@ def _normalize_theme(value: str | None) -> str:
 
 def _theme_from_request(request: Request) -> str:
     return _normalize_theme(request.cookies.get(_THEME_COOKIE_NAME))
+
+
+def _page_size_from_request(request: Request) -> tuple[int, bool]:
+    raw_query = request.query_params.get("page_size")
+    if raw_query is not None and raw_query.strip():
+        return normalize_page_size(raw_query, default=PAGE_SIZE), True
+    raw_cookie = request.cookies.get(_PAGE_SIZE_COOKIE_NAME)
+    if raw_cookie is not None and raw_cookie.strip():
+        return normalize_page_size(raw_cookie, default=PAGE_SIZE), False
+    return PAGE_SIZE, False
+
+
+def _parse_positive_page(raw: str | None) -> int:
+    try:
+        parsed = int(str(raw or "").strip())
+    except ValueError:
+        return 1
+    return max(1, min(parsed, 10000))
 
 
 def _current_path_from_request(request: Request, *, default: str = "/dashboard/librarian") -> str:
@@ -1542,6 +1570,10 @@ def _librarian_dashboard(
     *,
     principal: DashboardPrincipal,
     before: int | None = None,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
@@ -1550,10 +1582,12 @@ def _librarian_dashboard(
     current_path: str = "/dashboard/librarian",
 ) -> str:
     view = active_view if active_view in _VALID_LIBRARIAN_VIEWS else "all"
+    safe_page_size = normalize_page_size(page_size)
     can_reply = principal.has_permission(PERM_REPLY_READER)
     can_close = principal.has_permission(PERM_CLOSE_CASE)
     can_draft = principal.has_permission(PERM_DRAFT_PRESET)
     analytics = store.dashboard_librarian_analytics(include_closed=show_closed)
+    analytics["inbox_count"] = store.count_librarian_inbox(hide_auto_replied=hide_auto_replied)
     today_stats = analytics.get("today_stats") if isinstance(analytics.get("today_stats"), Mapping) else {}
     total_created = int(today_stats.get("created", 0) or 0)
     total_closed = int(today_stats.get("closed", 0) or 0)
@@ -1561,6 +1595,10 @@ def _librarian_dashboard(
         render_inbox(
             store,
             before=before,
+            page=inbox_page,
+            page_size=safe_page_size,
+            cases_page=cases_page,
+            closed_page=closed_page,
             can_reply=can_reply,
             can_draft_preset=can_draft,
             active_view=view,
@@ -1586,6 +1624,10 @@ def _librarian_dashboard(
         active_view=view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        page_size=safe_page_size,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
         can_reply=can_reply,
         can_close=can_close,
         can_draft_preset=can_draft,
@@ -1713,6 +1755,10 @@ def _redirect_librarian(
     view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
 ) -> RedirectResponse:
     params: list[str] = []
     if view in ("cases", "inbox", "feedback"):
@@ -1721,6 +1767,14 @@ def _redirect_librarian(
         params.append("show=all")
     if hide_auto_replied:
         params.append("inbox_filter=unreplied")
+    if page_size != PAGE_SIZE:
+        params.append(f"page_size={int(page_size)}")
+    if cases_page > 1:
+        params.append(f"cases_page={int(cases_page)}")
+    if closed_page > 1:
+        params.append(f"closed_page={int(closed_page)}")
+    if inbox_page > 1:
+        params.append(f"inbox_page={int(inbox_page)}")
     params.append(f"result={result}")
     return RedirectResponse(
         f"/dashboard/librarian?{'&'.join(params)}",
@@ -2344,13 +2398,21 @@ def create_dashboard_router(
             active_view = "inbox"
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
         hide_auto_replied = request.query_params.get("inbox_filter", "").strip().lower() == "unreplied"
+        page_size, explicit_page_size = _page_size_from_request(request)
+        cases_page = _parse_positive_page(request.query_params.get("cases_page"))
+        closed_page = _parse_positive_page(request.query_params.get("closed_page"))
+        inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
         result = request.query_params.get("result", "").strip().lower()
-        return _response(
+        resp = _response(
             _librarian_dashboard(
                 pipeline,
                 store,
                 principal=principal,
                 before=before,
+                page_size=page_size,
+                cases_page=cases_page,
+                closed_page=closed_page,
+                inbox_page=inbox_page,
                 active_view=active_view,
                 show_closed=show_closed,
                 hide_auto_replied=hide_auto_replied,
@@ -2360,6 +2422,17 @@ def create_dashboard_router(
             ),
             headers=_LIBRARIAN_SECURITY_HEADERS,
         )
+        if explicit_page_size:
+            resp.set_cookie(
+                _PAGE_SIZE_COOKIE_NAME,
+                str(page_size),
+                max_age=365 * 24 * 3600,
+                httponly=True,
+                secure=True,
+                samesite="lax",
+                path="/dashboard",
+            )
+        return resp
 
     @router.get("/dashboard/librarian/inbox-fragment")
     async def librarian_inbox_fragment(request: Request) -> Response:
@@ -2391,10 +2464,18 @@ def create_dashboard_router(
             active_view = "all"
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
         hide_auto_replied = request.query_params.get("inbox_filter", "").strip().lower() == "unreplied"
+        page_size, _ = _page_size_from_request(request)
+        cases_page = _parse_positive_page(request.query_params.get("cases_page"))
+        closed_page = _parse_positive_page(request.query_params.get("closed_page"))
+        inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
         fragment = await asyncio.to_thread(
             render_inbox,
             store,
             before=before,
+            page=inbox_page,
+            page_size=page_size,
+            cases_page=cases_page,
+            closed_page=closed_page,
             can_reply=principal.has_permission(PERM_REPLY_READER),
             can_draft_preset=principal.has_permission(PERM_DRAFT_PRESET),
             active_view=active_view,
@@ -2616,7 +2697,7 @@ def create_dashboard_router(
             return error or _plain_error(403, "permission denied")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=16384, max_fields=12)
+        form = await _read_form(request, max_bytes=16384, max_fields=16)
         if form is None:
             return _plain_error(400, "invalid form")
         pipeline = getattr(request.app.state, "support_pipeline", None)
@@ -2629,40 +2710,33 @@ def create_dashboard_router(
             view = "all"
         show_closed = form.get("show", "").strip().lower() == "all"
         hide_auto_replied = form.get("inbox_filter", "").strip().lower() == "unreplied"
+        page_size = normalize_page_size(form.get("page_size"), default=PAGE_SIZE)
+        cases_page = _parse_positive_page(form.get("cases_page"))
+        closed_page = _parse_positive_page(form.get("closed_page"))
+        inbox_page = _parse_positive_page(form.get("inbox_page"))
+        redir_kw: dict[str, Any] = {
+            "view": view,
+            "show_closed": show_closed,
+            "hide_auto_replied": hide_auto_replied,
+            "page_size": page_size,
+            "cases_page": cases_page,
+            "closed_page": closed_page,
+            "inbox_page": inbox_page,
+        }
         if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
-            return _redirect_librarian(
-                "invalid",
-                view=view,
-                show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
-            )
+            return _redirect_librarian("invalid", **redir_kw)
 
         reply_text = form.get("reply_text", "").strip()
         if not _valid_reply_text(reply_text):
-            return _redirect_librarian(
-                "invalid",
-                view=view,
-                show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
-            )
+            return _redirect_librarian("invalid", **redir_kw)
 
         target = store.get_inbox_event_target(event_seq)
         if target is None:
-            return _redirect_librarian(
-                "not-found",
-                view=view,
-                show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
-            )
+            return _redirect_librarian("not-found", **redir_kw)
 
         quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
         if not quota.get("can_reply"):
-            return _redirect_librarian(
-                "quota-blocked",
-                view=view,
-                show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
-            )
+            return _redirect_librarian("quota-blocked", **redir_kw)
 
         delivery = await pipeline.deliver_staff_reply(
             account_id=target["account_id"],
@@ -2672,12 +2746,7 @@ def create_dashboard_router(
             operator_username=principal.username,
         )
         if not delivery.get("ok"):
-            return _redirect_librarian(
-                "send-failed",
-                view=view,
-                show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
-            )
+            return _redirect_librarian("send-failed", **redir_kw)
 
         linked_case_id: int | None = (
             int(target["staff_case_id"]) if target.get("staff_case_id") else None
@@ -2708,12 +2777,7 @@ def create_dashboard_router(
             source_event_seq=event_seq,
             llm_fn=preset_generator_llm_fn,
         )
-        return _redirect_librarian(
-            "replied",
-            view=view,
-            show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
-        )
+        return _redirect_librarian("replied", **redir_kw)
 
     @router.post("/dashboard/librarian/cases/{case_id}/close")
     async def close_case_from_dashboard(request: Request, case_id: int) -> Response:
