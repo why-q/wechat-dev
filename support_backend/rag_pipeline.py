@@ -1,0 +1,572 @@
+"""Automated RAG document routing, runtime corpus overlay, and async index hot-reload pipeline.
+
+Promotes staged Markdown documents from ``SUPPORT_ARTICLES_DIR`` into:
+- ``tier2``: writes ``0. <title>.md`` to ``SUPPORT_DYNAMIC_CORPUS_DIR`` and triggers
+  coalesced background vector index rebuild + live ``Tier2KnowledgeResponder`` hot-reload.
+- ``preset``: converts document via ``generate_preset_proposal`` into a ``1.`` draft in
+  ``preset_drafts`` for dual AI+admin review on ``/dashboard/presets``.
+- ``background``: writes ``9. <title>.md`` to ``SUPPORT_DYNAMIC_CORPUS_DIR`` (no rebuild).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import threading
+import time
+from typing import Any
+
+import yaml
+
+from .articles import _COLLAPSE_DASH_RE, _SAFE_SLUG_STRIP_RE, _normalize_article_url
+from .dashboard_rag import delete_staged_markdown_files
+from .db import SupportStore
+from .knowledge import KnowledgeError, build_tier2_index
+from .preset_workflow import generate_preset_proposal
+from .presets import PresetCatalog, split_frontmatter
+
+
+UTC_PLUS_8 = timezone(timedelta(hours=8))
+_LOGGER = logging.getLogger("uvicorn.error")
+
+VALID_PROMOTE_TARGETS = frozenset({"tier2", "preset", "background"})
+_PRESET_BODY_MAX_CHARS = 3000
+
+BuildIndexFn = Callable[..., tuple[int, int]]
+ReloadIndexFn = Callable[[Path], bool]
+PresetLlmFn = Callable[[str, str], dict[str, Any]]
+
+
+def _now_utc8_iso() -> str:
+    return datetime.now(UTC_PLUS_8).isoformat(timespec="seconds")
+
+
+def _atomic_write_private(path: Path, content: str, *, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _append_audit_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def safe_promoted_filename(prefix: str, title: str, *, seed: str = "") -> str:
+    """Build a deterministic, traversal-safe `0. ...md` or `9. ...md` filename."""
+    clean_prefix = "0." if prefix.startswith("0") else "9."
+    clean_title = re.sub(r"^(?:0|1|9)\.\s*", "", str(title or "").strip())
+    slug = _SAFE_SLUG_STRIP_RE.sub("-", clean_title).strip("-_")
+    slug = _COLLAPSE_DASH_RE.sub("-", slug)[:44].rstrip("-_") or "doc"
+    short_hash = hashlib.sha256(f"{clean_prefix}:{clean_title}:{seed}".encode("utf-8")).hexdigest()[:6]
+    return f"{clean_prefix} {slug}-{short_hash}.md"
+
+
+def _render_promoted_markdown(
+    *,
+    title: str,
+    source_url: str,
+    body: str,
+    author: str = "",
+    published: str = "",
+    actor: str = "",
+    promoted_from: str = "",
+) -> str:
+    fm_data: dict[str, Any] = {
+        "title": title,
+        "source": source_url,
+    }
+    if author:
+        fm_data["author"] = author
+    if published:
+        fm_data["published"] = published
+    fm_data["promoted_at"] = _now_utc8_iso()
+    if actor:
+        fm_data["promoted_by"] = actor
+    if promoted_from:
+        fm_data["promoted_from"] = promoted_from
+
+    fm_yaml = yaml.safe_dump(
+        fm_data,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    ).strip()
+    clean_body = body.strip()
+    return f"---\n{fm_yaml}\n---\n\n{clean_body}\n"
+
+
+@dataclass(frozen=True)
+class PromotionOutcome:
+    """Result summary of promoting one or more staged Markdown documents."""
+
+    ok: bool
+    target: str
+    promoted_count: int
+    skipped_count: int
+    target_files: tuple[str, ...]
+    draft_ids: tuple[int, ...]
+    rebuild_triggered: bool
+    errors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class IndexRebuildStatus:
+    """Snapshot of the background Tier 2 vector index rebuild worker."""
+
+    state: str = "idle"  # idle | running | succeeded | failed
+    started_at: str = ""
+    finished_at: str = ""
+    duration_ms: int = 0
+    doc_count: int = 0
+    chunk_count: int = 0
+    trigger_reason: str = ""
+    error_message: str = ""
+    pending_rerun: bool = False
+
+
+class RagPromotionManager:
+    """Coordinates staged document promotion, dynamic corpus overlay, and async index hot-reload."""
+
+    def __init__(
+        self,
+        *,
+        corpus_dir: Path,
+        dynamic_corpus_dir: Path,
+        runtime_index_dir: Path,
+        staged_dir: Path,
+        build_index_fn: BuildIndexFn | None = None,
+        reload_index_fn: ReloadIndexFn | None = None,
+    ) -> None:
+        self.corpus_dir = Path(corpus_dir)
+        self.dynamic_corpus_dir = Path(dynamic_corpus_dir)
+        self.runtime_index_dir = Path(runtime_index_dir)
+        self.staged_dir = Path(staged_dir)
+        self._build_index_fn = build_index_fn or build_tier2_index
+        self._reload_index_fn = reload_index_fn
+        self._lock = threading.Lock()
+        self._status = IndexRebuildStatus()
+        self._running = False
+        self._pending_rerun = False
+        self._pending_reason = ""
+        self._worker_thread: threading.Thread | None = None
+
+    def get_rebuild_status(self) -> IndexRebuildStatus:
+        with self._lock:
+            return self._status
+
+    def wait_for_idle(self, timeout: float = 10.0) -> IndexRebuildStatus:
+        """Wait for any in-flight background rebuild thread (primarily for tests)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                thread = self._worker_thread
+                running = self._running
+            if not running or thread is None:
+                break
+            thread.join(timeout=0.1)
+        return self.get_rebuild_status()
+
+    def _run_rebuild_loop(self, initial_reason: str) -> None:
+        reason = initial_reason
+        while True:
+            started_mono = time.monotonic()
+            started_iso = _now_utc8_iso()
+            with self._lock:
+                self._status = IndexRebuildStatus(
+                    state="running",
+                    started_at=started_iso,
+                    trigger_reason=reason,
+                    pending_rerun=self._pending_rerun,
+                )
+            try:
+                doc_count, chunk_count = self._build_index_fn(
+                    corpus_dir=self.corpus_dir,
+                    index_dir=self.runtime_index_dir,
+                    dynamic_corpus_dir=self.dynamic_corpus_dir,
+                )
+                if self._reload_index_fn is not None:
+                    self._reload_index_fn(self.runtime_index_dir)
+                duration_ms = round((time.monotonic() - started_mono) * 1000)
+                finished_iso = _now_utc8_iso()
+                _LOGGER.info(
+                    "Tier 2 vector index rebuilt and hot-reloaded: reason=%s docs=%d chunks=%d duration_ms=%d",
+                    reason,
+                    doc_count,
+                    chunk_count,
+                    duration_ms,
+                )
+                with self._lock:
+                    rerun = self._pending_rerun
+                    next_reason = self._pending_reason or "coalesced_update"
+                    self._pending_rerun = False
+                    self._pending_reason = ""
+                    if not rerun:
+                        self._running = False
+                        self._worker_thread = None
+                        self._status = IndexRebuildStatus(
+                            state="succeeded",
+                            started_at=started_iso,
+                            finished_at=finished_iso,
+                            duration_ms=duration_ms,
+                            doc_count=doc_count,
+                            chunk_count=chunk_count,
+                            trigger_reason=reason,
+                            pending_rerun=False,
+                        )
+                        return
+                    reason = next_reason
+            except Exception as exc:
+                duration_ms = round((time.monotonic() - started_mono) * 1000)
+                finished_iso = _now_utc8_iso()
+                safe_error = (
+                    exc.message
+                    if isinstance(exc, KnowledgeError)
+                    else f"{type(exc).__name__}: 索引重建失败，请检查日志与 Embedding 配置"
+                )
+                _LOGGER.warning(
+                    "Tier 2 vector index rebuild failed: reason=%s error_type=%s duration_ms=%d",
+                    reason,
+                    type(exc).__name__,
+                    duration_ms,
+                )
+                with self._lock:
+                    rerun = self._pending_rerun
+                    next_reason = self._pending_reason or "coalesced_retry"
+                    self._pending_rerun = False
+                    self._pending_reason = ""
+                    if not rerun:
+                        self._running = False
+                        self._worker_thread = None
+                        self._status = IndexRebuildStatus(
+                            state="failed",
+                            started_at=started_iso,
+                            finished_at=finished_iso,
+                            duration_ms=duration_ms,
+                            trigger_reason=reason,
+                            error_message=safe_error,
+                            pending_rerun=False,
+                        )
+                        return
+                    reason = next_reason
+
+    def trigger_index_rebuild(
+        self,
+        *,
+        reason: str = "manual",
+        synchronous: bool = False,
+    ) -> IndexRebuildStatus:
+        """Schedule a coalesced background vector index rebuild and live hot-reload."""
+        with self._lock:
+            if self._running:
+                self._pending_rerun = True
+                self._pending_reason = reason
+                self._status = IndexRebuildStatus(
+                    state=self._status.state,
+                    started_at=self._status.started_at,
+                    finished_at=self._status.finished_at,
+                    duration_ms=self._status.duration_ms,
+                    doc_count=self._status.doc_count,
+                    chunk_count=self._status.chunk_count,
+                    trigger_reason=self._status.trigger_reason,
+                    error_message=self._status.error_message,
+                    pending_rerun=True,
+                )
+                return self._status
+            self._running = True
+            self._pending_rerun = False
+            self._pending_reason = ""
+            self._status = IndexRebuildStatus(
+                state="running",
+                started_at=_now_utc8_iso(),
+                trigger_reason=reason,
+                pending_rerun=False,
+            )
+            if not synchronous:
+                worker = threading.Thread(
+                    target=self._run_rebuild_loop,
+                    args=(reason,),
+                    name="rag-index-rebuild",
+                    daemon=True,
+                )
+                self._worker_thread = worker
+                worker.start()
+                return self._status
+
+        self._run_rebuild_loop(reason)
+        return self.get_rebuild_status()
+
+    def _validate_staged_file(self, filename: str) -> Path | None:
+        clean_name = str(filename or "").strip()
+        if (
+            not clean_name
+            or "/" in clean_name
+            or "\\" in clean_name
+            or ".." in clean_name
+            or clean_name.startswith(".")
+            or not clean_name.lower().endswith(".md")
+        ):
+            return None
+        root = self.staged_dir.resolve()
+        target = (root / clean_name).resolve()
+        if target.parent != root or not target.is_file():
+            return None
+        return target
+
+    def promote_staged_files(
+        self,
+        filenames: Sequence[str],
+        *,
+        target: str,
+        actor: str,
+        store: SupportStore | None = None,
+        preset_catalog: PresetCatalog | None = None,
+        preset_llm_fn: PresetLlmFn | None = None,
+        synchronous_rebuild: bool = False,
+    ) -> PromotionOutcome:
+        """Promote one or more staged `.md` files into `tier2`, `preset`, or `background`."""
+        clean_target = str(target or "").strip().lower()
+        if clean_target not in VALID_PROMOTE_TARGETS:
+            return PromotionOutcome(
+                ok=False,
+                target=clean_target,
+                promoted_count=0,
+                skipped_count=len(filenames),
+                target_files=(),
+                draft_ids=(),
+                rebuild_triggered=False,
+                errors=("无效的分流目标，仅支持 tier2 / preset / background",),
+            )
+        if clean_target == "preset" and store is None:
+            return PromotionOutcome(
+                ok=False,
+                target=clean_target,
+                promoted_count=0,
+                skipped_count=len(filenames),
+                target_files=(),
+                draft_ids=(),
+                rebuild_triggered=False,
+                errors=("数据库未就绪，无法创建 1. 固定答案草稿",),
+            )
+
+        promoted_staged_names: list[str] = []
+        target_files: list[str] = []
+        draft_ids: list[int] = []
+        errors: list[str] = []
+        seen: set[str] = set()
+        audit_path = self.dynamic_corpus_dir / "promotion-log.jsonl"
+
+        for raw_name in filenames:
+            clean_name = str(raw_name or "").strip()
+            if not clean_name or clean_name in seen:
+                continue
+            seen.add(clean_name)
+            staged_file = self._validate_staged_file(clean_name)
+            if staged_file is None:
+                errors.append(f"文件不存在或路径非法：{clean_name}")
+                continue
+            try:
+                raw_text = staged_file.read_text(encoding="utf-8")
+            except OSError:
+                errors.append(f"读取失败：{clean_name}")
+                continue
+
+            fm, body = split_frontmatter(raw_text)
+            clean_body = body.strip()
+            if not clean_body:
+                errors.append(f"空正文/纯图文档无法分流：{clean_name}")
+                continue
+
+            title = str(fm.get("title") or staged_file.stem).strip() or staged_file.stem
+            source_url = _normalize_article_url(fm.get("source"))
+            author = str(fm.get("author") or "").strip()
+            published = str(fm.get("published") or fm.get("update_time") or "").strip()
+            if len(published) > 10 and "T" in published:
+                published = published[:10]
+
+            if clean_target in {"tier2", "background"}:
+                prefix = "0." if clean_target == "tier2" else "9."
+                dest_name = safe_promoted_filename(prefix, title, seed=source_url or clean_name)
+                dest_path = self.dynamic_corpus_dir / dest_name
+                rendered = _render_promoted_markdown(
+                    title=title,
+                    source_url=source_url,
+                    body=clean_body,
+                    author=author,
+                    published=published,
+                    actor=actor,
+                    promoted_from=clean_name,
+                )
+                _atomic_write_private(dest_path, rendered, mode=0o600)
+                target_files.append(dest_name)
+                promoted_staged_names.append(clean_name)
+                _append_audit_jsonl(
+                    audit_path,
+                    {
+                        "ts": _now_utc8_iso(),
+                        "action": "promote",
+                        "target": clean_target,
+                        "actor": actor,
+                        "from_staged": clean_name,
+                        "to_file": dest_name,
+                        "title": title,
+                    },
+                )
+            elif clean_target == "preset":
+                assert store is not None
+                catalog = preset_catalog if preset_catalog is not None else PresetCatalog([])
+                excerpt = clean_body[:_PRESET_BODY_MAX_CHARS]
+                proposal = generate_preset_proposal(
+                    question=title,
+                    staff_reply=excerpt,
+                    catalog=catalog,
+                    llm_fn=preset_llm_fn,
+                )
+                created = store.create_preset_draft(
+                    source_question=f"[文档分流] {title}",
+                    staff_reply=excerpt,
+                    mode=proposal.mode,
+                    target_preset_id=proposal.target_preset_id,
+                    preset_id=proposal.preset_id,
+                    title=proposal.title or title,
+                    aliases=proposal.aliases or (title,),
+                    applicability=proposal.applicability,
+                    body=proposal.body or excerpt,
+                    ai_generation_note=proposal.note or f"由暂存文档 {clean_name} 自动分流生成",
+                    created_by=actor,
+                )
+                draft_id = int(created.get("draft_id") or created.get("id") or 0)
+                draft_ids.append(draft_id)
+                promoted_staged_names.append(clean_name)
+                _append_audit_jsonl(
+                    audit_path,
+                    {
+                        "ts": _now_utc8_iso(),
+                        "action": "promote",
+                        "target": "preset",
+                        "actor": actor,
+                        "from_staged": clean_name,
+                        "draft_id": draft_id,
+                        "title": title,
+                    },
+                )
+
+        if promoted_staged_names:
+            delete_staged_markdown_files(self.staged_dir, promoted_staged_names)
+
+        rebuild_triggered = False
+        if clean_target == "tier2" and promoted_staged_names:
+            self.trigger_index_rebuild(
+                reason=f"promote:{len(promoted_staged_names)}_docs",
+                synchronous=synchronous_rebuild,
+            )
+            rebuild_triggered = True
+
+        skipped = max(0, len(seen) - len(promoted_staged_names))
+        return PromotionOutcome(
+            ok=len(promoted_staged_names) > 0,
+            target=clean_target,
+            promoted_count=len(promoted_staged_names),
+            skipped_count=skipped,
+            target_files=tuple(target_files),
+            draft_ids=tuple(draft_ids),
+            rebuild_triggered=rebuild_triggered,
+            errors=tuple(errors),
+        )
+
+    def delete_dynamic_corpus_file(
+        self,
+        filename: str,
+        *,
+        actor: str,
+        synchronous_rebuild: bool = False,
+    ) -> tuple[bool, bool]:
+        """Safely delete a runtime-promoted `0.*.md` or `9.*.md` from `dynamic_corpus_dir`."""
+        clean_name = str(filename or "").strip()
+        if (
+            not clean_name
+            or "/" in clean_name
+            or "\\" in clean_name
+            or ".." in clean_name
+            or clean_name.startswith(".")
+            or not clean_name.lower().endswith(".md")
+            or not (clean_name.startswith("0.") or clean_name.startswith("9."))
+        ):
+            return False, False
+        if not self.dynamic_corpus_dir.is_dir():
+            return False, False
+        root = self.dynamic_corpus_dir.resolve()
+        target = (root / clean_name).resolve()
+        if target.parent != root or not target.is_file():
+            return False, False
+        try:
+            target.unlink()
+        except OSError:
+            return False, False
+
+        _append_audit_jsonl(
+            self.dynamic_corpus_dir / "promotion-log.jsonl",
+            {
+                "ts": _now_utc8_iso(),
+                "action": "delete_dynamic_corpus",
+                "actor": actor,
+                "file": clean_name,
+            },
+        )
+        rebuild_triggered = False
+        if clean_name.startswith("0."):
+            self.trigger_index_rebuild(
+                reason=f"delete:{clean_name}",
+                synchronous=synchronous_rebuild,
+            )
+            rebuild_triggered = True
+        return True, rebuild_triggered
+
+
+def export_dynamic_corpus(dynamic_corpus_dir: Path, target_corpus_dir: Path) -> list[Path]:
+    """Copy runtime-promoted `0.*.md` and `9.*.md` documents into the Git corpus directory."""
+    src_dir = Path(dynamic_corpus_dir)
+    dst_dir = Path(target_corpus_dir)
+    if not src_dir.is_dir():
+        return []
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    exported: list[Path] = []
+    for path in sorted(src_dir.iterdir()):
+        if (
+            path.is_file()
+            and path.suffix.lower() == ".md"
+            and (path.name.startswith("0.") or path.name.startswith("9."))
+        ):
+            dst = dst_dir / path.name
+            shutil.copyfile(path, dst)
+            exported.append(dst)
+    return exported

@@ -93,19 +93,28 @@ def strip_model_urls(text: str) -> str:
     return _RAW_URL_RE.sub("[链接已核对省略]", cleaned).strip()
 
 
-def list_tier2_source_files(corpus_dir: Path) -> list[Path]:
-    """Return strictly `0.`-prefixed Markdown/text files inside `corpus_dir`."""
+def list_tier2_source_files(
+    corpus_dir: Path,
+    dynamic_corpus_dir: Path | None = None,
+) -> list[Path]:
+    """Return strictly `0.`-prefixed Markdown/text files across static + optional dynamic corpus dirs."""
     corpus_path = Path(corpus_dir)
-    if not corpus_path.is_dir():
-        raise KnowledgeError("corpus_missing", f"语料目录不存在：{corpus_path}")
-    files = sorted(
-        path
-        for path in corpus_path.iterdir()
-        if path.is_file() and path.name.startswith("0.") and path.suffix.lower() in {".md", ".txt"}
-    )
-    if not files:
+    by_name: dict[str, Path] = {}
+    if corpus_path.is_dir():
+        for path in sorted(corpus_path.iterdir()):
+            if path.is_file() and path.name.startswith("0.") and path.suffix.lower() in {".md", ".txt"}:
+                by_name[path.name] = path
+    if dynamic_corpus_dir is not None:
+        dyn_path = Path(dynamic_corpus_dir)
+        if dyn_path.is_dir():
+            for path in sorted(dyn_path.iterdir()):
+                if path.is_file() and path.name.startswith("0.") and path.suffix.lower() in {".md", ".txt"}:
+                    by_name[path.name] = path
+    if not by_name:
+        if not corpus_path.is_dir():
+            raise KnowledgeError("corpus_missing", f"语料目录不存在：{corpus_path}")
         raise KnowledgeError("corpus_empty", f"语料目录中没有 `0.` 开头的公开资料：{corpus_path}")
-    return files
+    return [by_name[name] for name in sorted(by_name)]
 
 
 def _complete_header_path(ancestor_path: str, current_heading: str) -> str:
@@ -204,12 +213,13 @@ def _chunk_sections_pure_python(body: str, *, doc_title: str, file_name: str, so
 def build_chunks_from_corpus(
     corpus_dir: Path,
     *,
+    dynamic_corpus_dir: Path | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
     require_llamaindex: bool = False,
 ) -> list[ChunkPreview]:
     """Parse ONLY `0.` corpus docs: extract YAML `source`, strip frontmatter, split by section & `\n\n`."""
-    files = list_tier2_source_files(corpus_dir)
+    files = list_tier2_source_files(corpus_dir, dynamic_corpus_dir=dynamic_corpus_dir)
 
     try:
         from llama_index.core import Document
@@ -383,16 +393,18 @@ def build_tier2_index(
     *,
     corpus_dir: Path,
     index_dir: Path,
+    dynamic_corpus_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
 ) -> tuple[int, int]:
-    """Build and persist the `0.`-only vector index using section + paragraph chunks."""
+    """Build and atomically persist the `0.`-only vector index using section + paragraph chunks."""
     env_map = os.environ if env is None else env
     config = load_knowledge_api_config(env_map, require_llm=False)
     _configure_nltk_if_present()
     previews = build_chunks_from_corpus(
         corpus_dir,
+        dynamic_corpus_dir=dynamic_corpus_dir,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
         require_llamaindex=True,
@@ -422,15 +434,37 @@ def build_tier2_index(
         for item in previews
     ]
     index_path = Path(index_dir)
-    index_path.mkdir(parents=True, exist_ok=True)
-    storage_context = StorageContext.from_defaults(vector_store=SimpleVectorStore())
-    index = VectorStoreIndex(
-        nodes,
-        storage_context=storage_context,
-        embed_model=embed_model,
-        show_progress=False,
-    )
-    index.storage_context.persist(persist_dir=str(index_path))
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".index-stage-", dir=str(index_path.parent)))
+    backup_dir: Path | None = None
+    try:
+        storage_context = StorageContext.from_defaults(vector_store=SimpleVectorStore())
+        index = VectorStoreIndex(
+            nodes,
+            storage_context=storage_context,
+            embed_model=embed_model,
+            show_progress=False,
+        )
+        index.storage_context.persist(persist_dir=str(stage_dir))
+        if index_path.exists():
+            backup_dir = index_path.parent / f".index-prev-{os.getpid()}-{id(stage_dir)}"
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            index_path.rename(backup_dir)
+        stage_dir.rename(index_path)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not index_path.exists():
+            try:
+                backup_dir.rename(index_path)
+            except OSError:
+                pass
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    else:
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
     doc_files = len({item.file_name for item in previews})
     return doc_files, len(nodes)
 
@@ -513,8 +547,23 @@ class Tier2KnowledgeResponder:
         Settings.llm = llm
         storage_context = StorageContext.from_defaults(persist_dir=str(self.index_dir))
         index = load_index_from_storage(storage_context, embed_model=embed_model)
+        self._embed_model = embed_model
         self._retriever = index.as_retriever(similarity_top_k=self.top_k)
         self._llm = llm
+
+    def reload_from_dir(self, index_dir: Path | None = None) -> None:
+        """Thread-safely reload the vector retriever from an updated index directory."""
+        target = Path(index_dir) if index_dir is not None else self.index_dir
+        if not target.is_dir() or not any(target.iterdir()):
+            raise KnowledgeError("index_missing", f"Tier 2 索引目录为空或不存在：{target}")
+        from llama_index.core import StorageContext, load_index_from_storage
+
+        storage_context = StorageContext.from_defaults(persist_dir=str(target))
+        index = load_index_from_storage(storage_context, embed_model=self._embed_model)
+        new_retriever = index.as_retriever(similarity_top_k=self.top_k)
+        with self._lock:
+            self.index_dir = target
+            self._retriever = new_retriever
 
     def generate_clarify_question(self, question: str, system_prompt: str) -> str:
         """Ask the configured chat model to phrase one concise clarifying question."""

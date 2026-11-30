@@ -84,7 +84,9 @@ class SupportResponder:
         replied_continuity_window_seconds: float = DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS,
         clarify_ttl_seconds: float = 1800.0,
         corpus_dir: Path | None = None,
+        dynamic_corpus_dir: Path | None = None,
         dynamic_presets_dir: Path | None = None,
+        runtime_index_dir: Path | None = None,
     ) -> None:
         self.store = store
         self.preset_catalog = preset_catalog
@@ -96,8 +98,29 @@ class SupportResponder:
         self.replied_continuity_window_seconds = float(replied_continuity_window_seconds)
         self.clarify_ttl_seconds = float(clarify_ttl_seconds)
         self.corpus_dir = Path(corpus_dir) if corpus_dir is not None else None
+        self.dynamic_corpus_dir = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
+        self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir is not None else None
         self._preset_lock = threading.RLock()
+
+    def reload_knowledge_index(self, index_dir: Path) -> bool:
+        """Reload live Tier 2 vector retriever from `index_dir` without restarting service."""
+        target = Path(index_dir)
+        if not target.is_dir() or not (target / "docstore.json").is_file():
+            return False
+        if self.knowledge_responder is not None and hasattr(self.knowledge_responder, "reload_from_dir"):
+            self.knowledge_responder.reload_from_dir(target)
+            self.runtime_index_dir = target
+            return True
+        try:
+            reloaded = Tier2KnowledgeResponder(index_dir=target)
+        except Exception:
+            return False
+        self.knowledge_responder = reloaded
+        if self.clarify_generator is None:
+            self.clarify_generator = reloaded.generate_clarify_question
+        self.runtime_index_dir = target
+        return True
 
     def reload_presets(self) -> int:
         """Thread-safely reload the runtime PresetCatalog from static + dynamic corpus directories."""
