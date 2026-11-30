@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 from .knowledge import main as knowledge_main
+from .obsidian_cleaner import main as obsidian_cleaner_main
 from .presets import export_dynamic_presets
 
 
@@ -36,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "export-presets":
         return _export_presets_cli(args[1:])
+    if args and args[0] == "clean-obsidian":
+        return obsidian_cleaner_main(args[1:])
     return knowledge_main(args)
 
 

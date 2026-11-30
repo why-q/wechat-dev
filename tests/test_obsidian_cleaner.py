@@ -1,0 +1,152 @@
+"""Tests for Obsidian Web Clipper Markdown cleaner and CLI."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+from support_backend.obsidian_cleaner import (
+    clean_obsidian_clipper_markdown,
+    clean_obsidian_path,
+    main as cli_main,
+)
+
+
+def _split_fm(md: str) -> tuple[dict, str]:
+    assert md.startswith("---\n")
+    _, fm_raw, body = md.split("---\n", 2)
+    return yaml.safe_load(fm_raw), body.lstrip("\n")
+
+
+class ObsidianCleanerTests(unittest.TestCase):
+    def test_backfills_author_and_published_from_byline_and_strips_prefixed_title(self):
+        raw = """---
+title: "图书馆开放24小时阅览区"
+source: "http://mp.weixin.qq.com/s/sample123"
+author:
+published:
+created: 2026-11-30
+description: "期末考试复习期间开放24小时阅览区。"
+tags:
+  - "clippings"
+---
+## 通知 | 图书馆开放24小时阅览区
+
+汕头大学图书馆 *Nov 12, 2026, 2:57 PM*
+
+期末考试复习期间，图书馆将开放24小时阅览区。
+
+![Image](https://mmecoa.qpic.cn/test.jpg#imgIndex=0)
+"""
+        res = clean_obsidian_clipper_markdown(raw)
+        self.assertEqual(res.title, "图书馆开放24小时阅览区")
+        self.assertEqual(res.author, "汕头大学图书馆")
+        self.assertEqual(res.published, "2026-11-12")
+        self.assertEqual(res.source, "https://mp.weixin.qq.com/s/sample123")
+        self.assertEqual(res.removed_images, 1)
+        self.assertFalse(res.empty_content)
+
+        fm, body = _split_fm(res.markdown_text)
+        self.assertEqual(fm["author"], "汕头大学图书馆")
+        self.assertEqual(fm["published"], "2026-11-12")
+        self.assertNotIn("通知 | 图书馆开放24小时阅览区", body)
+        self.assertNotIn("Nov 12, 2026", body)
+        self.assertNotIn("![Image]", body)
+        self.assertTrue(body.startswith("# 图书馆开放24小时阅览区\n\n期末考试复习期间"))
+
+    def test_cleans_step_headers_escaped_email_credits_and_read_more(self):
+        raw = """---
+title: "线上荐购图书 | 活动通知"
+source: "https://mp.weixin.qq.com/s/sample456"
+author:
+published:
+created: 2026-11-30
+description: "荐购活动"
+tags:
+  - "clippings"
+---
+汕头大学图书馆 *Oct 23, 2026, 6:07 PM*
+
+![Image](https://mmecoa.qpic.cn/a.jpg) ![Image](https://mmbiz.qpic.cn/b.png)
+
+正文开场。
+
+**活动 亮点**
+
+- **海量书源任选** ：说明一。
+
+**参与方式** （超简单！）
+
+**01**
+
+**平台登录**
+
+电脑端：https://buy.example.com/
+
+**02**
+
+**图书荐购**
+
+点击纸书荐购即可。
+
+温馨提示
+
+- 咨询邮箱：o\\_refslib@stu.edu.cn。
+
+![Image](https://mmecoa.qpic.cn/footer.png)
+
+汕头大学图书馆宗旨
+
+文案| 学科部
+
+排版| 某某
+
+初审| 张三
+
+终审| 李四
+
+点击阅读原文，即刻开启选书之旅～
+
+Read more
+"""
+        res = clean_obsidian_clipper_markdown(raw)
+        self.assertEqual(res.published, "2026-10-23")
+        self.assertEqual(res.removed_images, 3)
+        self.assertIn("## 活动亮点", res.body_markdown)
+        self.assertIn("- **海量书源任选**：说明一。", res.body_markdown)
+        self.assertIn("## 参与方式", res.body_markdown)
+        self.assertIn("### 01 平台登录", res.body_markdown)
+        self.assertIn("### 02 图书荐购", res.body_markdown)
+        self.assertIn("## 温馨提示", res.body_markdown)
+        self.assertIn("o_refslib@stu.edu.cn", res.body_markdown)
+        self.assertNotIn("o\\_refslib", res.body_markdown)
+        self.assertNotIn("汕头大学图书馆宗旨", res.body_markdown)
+        self.assertNotIn("文案|", res.body_markdown)
+        self.assertNotIn("初审|", res.body_markdown)
+        self.assertNotIn("点击阅读原文", res.body_markdown)
+        self.assertNotIn("Read more", res.body_markdown)
+
+    def test_directory_cli_writes_cleaned_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = Path(tmp) / "in"
+            out_dir = Path(tmp) / "out"
+            in_dir.mkdir()
+            (in_dir / "notice.md").write_text(
+                "---\ntitle: \"测试通知\"\nsource: \"https://mp.weixin.qq.com/s/x\"\n---\n\n测试正文。\n\nRead more\n",
+                encoding="utf-8",
+            )
+            results = clean_obsidian_path(in_dir, out_dir)
+            self.assertEqual(len(results), 1)
+            out_files = list(out_dir.glob("*.md"))
+            self.assertEqual(len(out_files), 1)
+            self.assertNotIn("Read more", out_files[0].read_text(encoding="utf-8"))
+
+            rc = cli_main([str(in_dir), "--out", str(out_dir), "--dry-run"])
+            self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
