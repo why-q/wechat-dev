@@ -211,6 +211,8 @@ class DashboardRagTests(unittest.TestCase):
         self.assertIn("本馆简介", html_text)
         self.assertIn('action="/dashboard/admin/rag/upload"', html_text)
         self.assertIn('href="/dashboard/admin/rag"', html_text)
+        self.assertIn('class="rag-source-link" href="https://www.lib.stu.edu.cn/faq"', html_text)
+        self.assertNotIn(">https://www.lib.stu.edu.cn/faq</a>", html_text)
         self.assertIn("script-src 'none'", ok.headers["content-security-policy"])
 
     def test_upload_markdown_with_obsidian_cleaning_and_delete_staged_file(self):
