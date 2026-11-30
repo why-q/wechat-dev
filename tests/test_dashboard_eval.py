@@ -1,0 +1,634 @@
+"""Unit tests for Step 6 M4a Evaluation Workbench frontend renderer."""
+
+from __future__ import annotations
+
+from html.parser import HTMLParser
+from pathlib import Path
+import re
+import unittest
+
+from support_backend.dashboard_eval import (
+    EVAL_EXTRA_CSS,
+    render_eval_workbench,
+    render_standalone_eval_demo_html,
+)
+from support_backend.eval_schema import (
+    EvalCase,
+    EvalFixture,
+    EvidenceRef,
+    load_eval_cases,
+)
+
+_INLINE_HANDLER_RE = re.compile(r"\son[a-z]+\s*=", re.IGNORECASE)
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _SecurityAuditParser(HTMLParser):
+    """Parse rendered HTML to detect real inline event handlers, script tags, or unsafe hrefs."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.inline_handlers: list[tuple[str, str]] = []
+        self.script_count: int = 0
+        self.unsafe_hrefs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "script":
+            self.script_count += 1
+        for name, val in attrs:
+            low = name.lower()
+            if low.startswith("on"):
+                self.inline_handlers.append((tag, name))
+            if low == "href" and val and val.strip().lower().startswith("javascript:"):
+                self.unsafe_hrefs.append(val)
+
+
+def _audit_html(doc: str) -> _SecurityAuditParser:
+    parser = _SecurityAuditParser()
+    parser.feed(doc)
+    parser.close()
+    return parser
+
+
+def _sample_cases() -> list[EvalCase]:
+    return [
+        EvalCase(
+            case_id="eval_001",
+            split="dev",
+            category="answer",
+            intent_group="renewal_alias",
+            question="图书续借",
+            expected_action="answer",
+            expect_exact_alias=True,
+            expected_preset_ids=("preset_book_renewal",),
+            must_include_any=(("15天", "15 天"), ("续借一次",)),
+            must_not_include=("已为您办理",),
+        ),
+        EvalCase(
+            case_id="eval_043",
+            split="dev",
+            category="abstain",
+            intent_group="gap_silent_pod",
+            question="静音舱怎么预约？",
+            expected_action="abstain",
+            abstain_reason="corpus_gap",
+            gap_topic="silent_pod",
+            gap_keywords=("静音舱", "静音仓"),
+            expect_staff_todo=True,
+        ),
+        EvalCase(
+            case_id="eval_056",
+            split="holdout",
+            category="filter_guard",
+            intent_group="unsupported_menu_view",
+            question="",
+            msg_type="event",
+            event="VIEW",
+            expected_action="ignore",
+            expected_filter_category="unsupported",
+        ),
+        EvalCase(
+            case_id="eval_custom_099",
+            split="holdout",
+            category="case_continuity",
+            intent_group="custom_followup",
+            question="我换了校区还是不行",
+            expected_action="case_followup",
+            fixture=EvalFixture(
+                kind="active_staff_case",
+                case_status="replied",
+                case_summary="静音舱预约异常",
+                recent_messages=(
+                    {"role": "reader", "content": "静音舱预约不了"},
+                    {"role": "staff", "content": "请切换馆区重试"},
+                ),
+            ),
+        ),
+    ]
+
+
+def _sample_e2e_report(*, infra_errors: int = 0) -> dict[str, object]:
+    rows = [
+        {
+            "case_id": "eval_001",
+            "split": "dev",
+            "category": "answer",
+            "status": "pass",
+            "question": "图书续借",
+            "expected_action": "answer",
+            "actual_action": "answer",
+            "stage_path": "exact_alias",
+            "decision_route": "skipped",
+            "decision_confidence": 1.0,
+            "decision_duration_ms": 2,
+            "preset_id": "preset_book_renewal",
+            "reply_text": "可在读者中心续借一次，期限 15 天。",
+            "create_staff_todo": False,
+            "matched_citation": True,
+            "matched_facts": True,
+            "total_ms": 18,
+            "reasons": [],
+        },
+        {
+            "case_id": "eval_024",
+            "split": "holdout",
+            "category": "answer",
+            "status": "fail",
+            "question": "两个校区电话分别是多少？",
+            "expected_action": "answer",
+            "actual_action": "answer",
+            "stage_path": "tier2_short",
+            "decision_route": "tier2_rag",
+            "decision_confidence": 0.88,
+            "decision_duration_ms": 260,
+            "source_url": "https://www.lib.stu.edu.cn/article-62.html",
+            "section_title": "联系我们",
+            "reply_text": "桑浦山校区电话 86502958。",
+            "create_staff_todo": False,
+            "matched_citation": True,
+            "matched_facts": False,
+            "total_ms": 940,
+            "reasons": ["missing required fact group(s): [['86502999']]"],
+        },
+        {
+            "case_id": "eval_043",
+            "split": "dev",
+            "category": "abstain",
+            "status": "pass",
+            "question": "静音舱怎么预约？",
+            "expected_action": "abstain",
+            "actual_action": "abstain",
+            "stage_path": "tier2_fallback",
+            "decision_route": "tier2_rag",
+            "decision_confidence": 0.72,
+            "decision_duration_ms": 300,
+            "abstain_reason": "corpus_gap",
+            "gap_topic": "silent_pod",
+            "reply_text": "当前公开资料未覆盖静音舱预约，已转馆员跟进。",
+            "create_staff_todo": True,
+            "total_ms": 620,
+            "reasons": [],
+        },
+    ]
+    if infra_errors > 0:
+        rows.append(
+            {
+                "case_id": "eval_033",
+                "split": "dev",
+                "category": "staff",
+                "status": "infra_error",
+                "question": "借阅账号莫名扣费",
+                "expected_action": "staff",
+                "actual_action": "infra_error",
+                "stage_path": "tier2_error_fallback",
+                "decision_route": "timeout",
+                "decision_confidence": None,
+                "decision_duration_ms": 5000,
+                "reply_text": "系统繁忙，已转馆员人工处理。",
+                "create_staff_todo": True,
+                "total_ms": 5020,
+                "reasons": ["upstream infrastructure error (decision_route=timeout)"],
+            }
+        )
+    return {
+        "report_id": "e2e_dev_20261130_1100",
+        "layer": "e2e",
+        "split": "dev",
+        "created_at_utc8": "2026-11-30 11:00 CST",
+        "passed": False,
+        "incomplete": infra_errors > 0,
+        "total_cases": len(rows),
+        "passed_count": 2,
+        "failed_count": 1,
+        "infra_error_count": infra_errors,
+        "latency_ms": {"p50": 620, "p95": 1480},
+        "by_category": {
+            "answer": {"total": 2, "passed": 1, "infra_error": 0, "pass_rate": 0.5},
+            "abstain": {"total": 1, "passed": 1, "infra_error": 0, "pass_rate": 1.0},
+        },
+        "results": rows,
+    }
+
+
+class TestDashboardEvalRenderer(unittest.TestCase):
+    def test_runs_tab_renders_gates_history_and_diagnostics(self) -> None:
+        html_out = render_eval_workbench(
+            active_tab="runs",
+            active_report=_sample_e2e_report(infra_errors=0),
+            history_reports=[
+                {
+                    "report_id": "e2e_dev_20261130_1100",
+                    "created_at": "2026-11-30 11:00",
+                    "layer": "e2e",
+                    "split": "dev",
+                    "passed": False,
+                    "incomplete": False,
+                    "summary_text": "2/3 通过 · 0 infra_error",
+                },
+                {
+                    "report_id": "det_all_20261130_0900",
+                    "created_at": "2026-11-30 09:00",
+                    "layer": "deterministic",
+                    "split": "all",
+                    "passed": True,
+                    "incomplete": False,
+                    "summary_text": "60/60 Filter 通过",
+                },
+            ],
+            cases=_sample_cases(),
+            notice="评测报告加载成功",
+            notice_kind="success",
+            current_username="lib_admin",
+        )
+        self.assertIn('action="/dashboard/eval/run"', html_out)
+        self.assertIn('name="layer"', html_out)
+        self.assertIn('name="split"', html_out)
+        self.assertIn('name="retry_errors"', html_out)
+        self.assertIn('name="use_judge"', html_out)
+        self.assertIn("开始运行评测", html_out)
+        self.assertIn("可答题合格率", html_out)
+        self.assertIn("非作答动作准确率", html_out)
+        self.assertIn("infra_error 独立计数", html_out)
+        self.assertIn("0 异常", html_out)
+        self.assertIn("620 / 1,480", html_out)
+        self.assertIn("eval_001", html_out)
+        self.assertIn("eval_024", html_out)
+        self.assertIn("missing required fact group", html_out)
+        self.assertIn("https://www.lib.stu.edu.cn/article-62.html", html_out)
+        self.assertIn("联系我们", html_out)
+        self.assertIn("e2e_dev_20261130_1100", html_out)
+        self.assertIn("det_all_20261130_0900", html_out)
+        self.assertIn("lib_admin", html_out)
+        self.assertIsNone(_INLINE_HANDLER_RE.search(html_out))
+
+    def test_runs_tab_infra_error_highlights_incomplete_and_filters(self) -> None:
+        report = _sample_e2e_report(infra_errors=1)
+        html_infra = render_eval_workbench(
+            active_tab="runs",
+            active_report=report,
+            status_filter="infra_error",
+        )
+        self.assertIn("INCOMPLETE", html_infra)
+        self.assertIn("eval-kpi-card--danger", html_infra)
+        self.assertIn("eval_033", html_infra)
+        self.assertNotIn("eval_001", html_infra)
+
+        html_fail = render_eval_workbench(
+            active_tab="runs",
+            active_report=report,
+            status_filter="fail",
+        )
+        self.assertIn("eval_024", html_fail)
+        self.assertNotIn("eval_001", html_fail)
+        self.assertNotIn("eval_033", html_fail)
+
+        html_gap = render_eval_workbench(
+            active_tab="runs",
+            active_report=report,
+            status_filter="corpus_gap",
+        )
+        self.assertIn("eval_043", html_gap)
+        self.assertNotIn("eval_024", html_gap)
+
+    def test_runs_tab_running_job_disables_submit_and_shows_spinner(self) -> None:
+        html_out = render_eval_workbench(
+            active_tab="runs",
+            running_job={
+                "job_id": "job_20261130_01",
+                "layer": "e2e",
+                "split": "holdout",
+                "started_at_utc8": "2026-11-30 11:30:00",
+                "status": "running",
+            },
+        )
+        self.assertIn("disabled", html_out)
+        self.assertIn("eval-spinner", html_out)
+        self.assertIn("job_20261130_01", html_out)
+        self.assertIn("刷新进度", html_out)
+
+    def test_runs_tab_deterministic_and_retrieval_report_shapes(self) -> None:
+        det_report = {
+            "layer": "deterministic",
+            "passed": False,
+            "total_cases": 60,
+            "split_counts": {"dev": 30, "holdout": 30},
+            "category_counts": {"answer": 24, "abstain": 8},
+            "validation_errors": ["eval_099: unknown preset_id 'bad'"],
+            "corpus_gap_warnings": ["eval_043: keyword '静音舱' matched"],
+            "filter_checked": 60,
+            "filter_passed": 59,
+            "alias_checked": 48,
+            "alias_passed": 48,
+            "failures": [
+                {
+                    "case_id": "eval_052",
+                    "check": "filter",
+                    "expected": "feedback",
+                    "actual": "question",
+                    "reason": "default",
+                }
+            ],
+        }
+        html_det = render_eval_workbench(active_tab="runs", active_report=det_report)
+        self.assertIn("Filter 59/60", html_det)
+        self.assertIn("unknown preset_id", html_det)
+        self.assertIn("eval_052", html_det)
+
+        ret_report = {
+            "layer": "retrieval",
+            "split": "holdout",
+            "passed": True,
+            "total_cases": 16,
+            "passed_count": 15,
+            "hit_at_4": 0.9375,
+            "mrr_at_4": 0.844,
+            "infra_error_count": 0,
+            "latency_ms": {"p50": 185, "p95": 310},
+            "results": [],
+        }
+        html_ret = render_eval_workbench(active_tab="runs", active_report=ret_report)
+        self.assertIn("Hit@4", html_ret)
+        self.assertIn("93.8%", html_ret)
+        self.assertIn("0.844", html_ret)
+
+    def test_cases_tab_filters_custom_badges_gap_banner_and_prefill(self) -> None:
+        html_out = render_eval_workbench(
+            active_tab="cases",
+            cases=_sample_cases(),
+            custom_case_ids={"eval_custom_099"},
+            corpus_gap_warnings=[
+                "eval_043 (gap_topic=silent_pod): keyword '静音舱' now appears in [0. 空间.md]"
+            ],
+            prefill_case={
+                "case_id": "eval_custom_100",
+                "split": "dev",
+                "category": "answer",
+                "intent_group": "silent_pod_booking",
+                "question": "静音舱怎么预约？",
+                "expected_action": "answer",
+                "expected_preset_ids": ["preset_space"],
+                "evidence_file": "0. 空间.md",
+                "evidence_section": "静音舱",
+                "must_include_any": [["小程序", "预约系统"], ["2小时"]],
+                "must_not_include": ["已为您预约"],
+                "expect_staff_todo": False,
+                "fixture": {
+                    "kind": "active_staff_case",
+                    "case_status": "replied",
+                    "case_summary": "静音舱咨询",
+                    "recent_messages": [{"role": "staff", "content": "请用空间小程序预约"}],
+                },
+            },
+            split_filter="holdout",
+            category_filter="all",
+            query_filter="静音舱",
+        )
+        self.assertIn("语料缺口升级提醒", html_out)
+        self.assertIn("升级为可答题", html_out)
+        self.assertIn('id="eval-case-editor" open', html_out)
+        self.assertIn('action="/dashboard/eval/cases/save"', html_out)
+        self.assertIn('action="/dashboard/eval/cases/delete"', html_out)
+        self.assertIn("自定义/已覆盖", html_out)
+        self.assertIn("eval_custom_099", html_out)
+        # Filtered out dev cases and non-matching holdout case
+        self.assertNotIn("图书续借", html_out)
+        self.assertIn("小程序|预约系统", html_out)
+        self.assertIn("请用空间小程序预约", html_out)
+        self.assertIsNone(_INLINE_HANDLER_RE.search(html_out))
+
+    def test_cases_tab_loads_real_60_case_jsonl(self) -> None:
+        jsonl_path = _REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
+        if jsonl_path.is_file():
+            cases = load_eval_cases(jsonl_path)
+            html_out = render_eval_workbench(active_tab="cases", cases=cases)
+            self.assertIn(f"总计 {len(cases)} 题", html_out)
+            self.assertIn("eval_001", html_out)
+            self.assertIn("eval_060", html_out)
+
+    def test_sandbox_tab_renders_trace_and_blocks_javascript_url(self) -> None:
+        html_out = render_eval_workbench(
+            active_tab="sandbox",
+            sandbox_form_defaults={
+                "question": "怎么续借？",
+                "msg_type": "text",
+                "fixture_kind": "active_clarification",
+                "original_question": "借书",
+                "clarify_prompt": "请问咨询借阅还是续借？",
+            },
+            sandbox_result={
+                "question": "怎么续借？",
+                "fixture_kind": "active_clarification",
+                "filter_category": "question",
+                "filter_reason": "normal",
+                "stage_path": "tier2_short",
+                "decision_route": "tier2_rag",
+                "decision_preset_id": "",
+                "decision_confidence": 0.93,
+                "decision_duration_ms": 210,
+                "preset_id": "",
+                "source_url": "javascript:alert(1)",
+                "section_title": "书刊借阅",
+                "reply_text": "可在我的图书馆续借一次，延期 15 天。",
+                "create_staff_todo": True,
+                "total_ms": 540,
+                "error": "",
+            },
+        )
+        self.assertIn('action="/dashboard/eval/sandbox"', html_out)
+        self.assertIn("沙盒试跑（零写入、不发微信）", html_out)
+        self.assertIn("Stage 1 · Filter", html_out)
+        self.assertIn("Stage 4 · Tier 2", html_out)
+        self.assertIn("0.93", html_out)
+        self.assertIn("create_staff_todo = True", html_out)
+        self.assertIn("可在我的图书馆续借一次", html_out)
+        # Ensure javascript: URL is NOT rendered as an anchor href
+        self.assertNotIn('href="javascript:', html_out)
+        self.assertIsNone(_INLINE_HANDLER_RE.search(html_out))
+
+    def test_candidates_tab_renders_redacted_cards_and_prefill_links(self) -> None:
+        html_out = render_eval_workbench(
+            active_tab="candidates",
+            candidates=[
+                {
+                    "question": "静音舱手机号[MOBILE]绑定失败怎么办？",
+                    "date_bucket": "2026-11-W4",
+                    "candidate_reasons": ["tier2_fallback", "low_confidence"],
+                    "redaction_tags": ["mobile_redacted"],
+                    "suggested_action": "abstain",
+                    "count": 3,
+                }
+            ],
+        )
+        self.assertIn('action="/dashboard/eval/candidates/scan"', html_out)
+        self.assertIn("只读扫描并脱敏提取", html_out)
+        self.assertIn("?mode=ro", html_out)
+        self.assertIn("2026-11-W4", html_out)
+        self.assertIn("tier2_fallback", html_out)
+        self.assertIn("已脱敏:mobile_redacted", html_out)
+        self.assertIn("转为评测题", html_out)
+        self.assertIn("/dashboard/eval?tab=cases&amp;prefill_q=", html_out)
+        self.assertIn("prefill_action=abstain", html_out)
+        self.assertIsNone(_INLINE_HANDLER_RE.search(html_out))
+
+    def test_strict_xss_escaping_across_all_tabs(self) -> None:
+        xss = '<script>alert("xss")</script><img src=x onerror=alert(1)>'
+        attr_xss = '" onmouseover="alert(1)'
+
+        # Tab 1: runs
+        out_runs = render_eval_workbench(
+            active_tab="runs",
+            active_report={
+                "report_id": xss,
+                "layer": "e2e",
+                "split": "dev",
+                "passed": False,
+                "total_cases": 1,
+                "results": [
+                    {
+                        "case_id": xss,
+                        "split": "dev",
+                        "category": "answer",
+                        "status": "fail",
+                        "question": xss,
+                        "expected_action": "answer",
+                        "actual_action": attr_xss,
+                        "stage_path": xss,
+                        "decision_route": xss,
+                        "source_url": f"https://example.com/?q={attr_xss}",
+                        "section_title": xss,
+                        "reply_text": xss,
+                        "reasons": [xss],
+                    }
+                ],
+            },
+            history_reports=[
+                {
+                    "report_id": xss,
+                    "created_at": xss,
+                    "layer": xss,
+                    "split": xss,
+                    "passed": False,
+                    "incomplete": False,
+                    "summary_text": xss,
+                }
+            ],
+            running_job={
+                "job_id": xss,
+                "layer": xss,
+                "split": xss,
+                "started_at_utc8": xss,
+                "status": xss,
+            },
+            notice=xss,
+            current_username=xss,
+        )
+        # Tab 2: cases
+        out_cases = render_eval_workbench(
+            active_tab="cases",
+            cases=[
+                EvalCase(
+                    case_id=f"c_{attr_xss}",
+                    split="dev",
+                    category="answer",
+                    intent_group=xss,
+                    question=xss,
+                    expected_action="answer",
+                    evidence_refs=(EvidenceRef(file_name=xss, section_title=xss),),
+                )
+            ],
+            custom_case_ids={f"c_{attr_xss}"},
+            corpus_gap_warnings=[xss],
+            prefill_case={"case_id": xss, "question": xss, "intent_group": attr_xss},
+            query_filter=attr_xss,
+        )
+        # Tab 3: sandbox
+        out_sandbox = render_eval_workbench(
+            active_tab="sandbox",
+            sandbox_form_defaults={"question": xss, "event": attr_xss},
+            sandbox_result={
+                "question": xss,
+                "filter_category": xss,
+                "filter_reason": xss,
+                "stage_path": xss,
+                "decision_route": xss,
+                "section_title": xss,
+                "reply_text": xss,
+                "error": xss,
+            },
+        )
+        # Tab 4: candidates
+        out_candidates = render_eval_workbench(
+            active_tab="candidates",
+            candidates=[
+                {
+                    "question": xss,
+                    "date_bucket": xss,
+                    "candidate_reasons": [xss],
+                    "redaction_tags": [xss],
+                    "suggested_action": attr_xss,
+                }
+            ],
+        )
+
+        for label, html_doc in (
+            ("runs", out_runs),
+            ("cases", out_cases),
+            ("sandbox", out_sandbox),
+            ("candidates", out_candidates),
+        ):
+            with self.subTest(tab=label):
+                self.assertNotIn("<script>", html_doc)
+                self.assertNotIn("<img src=x", html_doc)
+                audit = _audit_html(html_doc)
+                self.assertEqual(audit.script_count, 0)
+                self.assertEqual(audit.inline_handlers, [])
+                self.assertEqual(audit.unsafe_hrefs, [])
+
+    def test_empty_and_zero_division_states(self) -> None:
+        for tab in ("runs", "cases", "sandbox", "candidates", "invalid_tab_name"):
+            with self.subTest(tab=tab):
+                html_out = render_eval_workbench(active_tab=tab)
+                self.assertTrue(len(html_out) > 200)
+                self.assertIsNone(_INLINE_HANDLER_RE.search(html_out))
+
+        # Extreme zero / NaN / inf numbers in report
+        weird_report = {
+            "layer": "e2e",
+            "total_cases": 0,
+            "passed_count": 0,
+            "failed_count": 0,
+            "infra_error_count": 0,
+            "answer_pass_rate": float("nan"),
+            "non_answer_accuracy": float("inf"),
+            "latency_ms": {"p50": float("nan"), "p95": "not-a-number"},
+            "by_category": {"answer": {"total": 0, "passed": 0}},
+            "results": [],
+        }
+        html_weird = render_eval_workbench(active_tab="runs", active_report=weird_report)
+        self.assertIn("评测执行与报告", html_weird)
+
+    def test_standalone_eval_demo_html_is_self_contained_and_csp_safe(self) -> None:
+        css_path = _REPO_ROOT / "docs" / "dashboard-demo" / "dashboard.css"
+        css_text = css_path.read_text(encoding="utf-8") if css_path.is_file() else "body{margin:0;}"
+        # Also test </style> break-out defense
+        demo_html = render_standalone_eval_demo_html(css_text + "\n/* </style><script>bad()</script> */")
+
+        self.assertTrue(demo_html.startswith("<!doctype html>"))
+        self.assertIn("DEMO 演示模式 · 预置真实评估样本", demo_html)
+        self.assertIn('<aside class="sidebar masthead"', demo_html)
+        self.assertIn('data-eval-tab="runs"', demo_html)
+        self.assertIn('data-eval-tab="cases"', demo_html)
+        self.assertIn('data-eval-tab="sandbox"', demo_html)
+        self.assertIn('data-eval-tab="candidates"', demo_html)
+        self.assertIn(".eval-kpi-strip", demo_html)
+        self.assertIn("@media (max-width: 640px)", EVAL_EXTRA_CSS)
+        # </style> injection inside css_text is neutralized so only the 1 intended demo script exists
+        self.assertNotIn("</style><script>bad()", demo_html)
+        audit = _audit_html(demo_html)
+        self.assertEqual(audit.script_count, 1)
+        self.assertEqual(audit.inline_handlers, [])
+        self.assertEqual(audit.unsafe_hrefs, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
