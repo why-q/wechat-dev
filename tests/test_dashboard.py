@@ -778,6 +778,48 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn("需要人工查看的未自动回复私信", filtered_res.text)
         self.assertNotIn("o_route_", filtered_res.text)
 
+        # Smooth partial fragment endpoint for zero-reload filter switching
+        self.assertIn("/dashboard/librarian/inbox-fragment", all_res.text)
+        self.assertIn('data-inbox-filter="unreplied"', all_res.text)
+
+        unauth_frag = self.client.request("GET", "/dashboard/librarian/inbox-fragment")
+        self.assertIn(unauth_frag.status_code, (303, 401))
+
+        frag_all = self.client.request(
+            "GET",
+            "/dashboard/librarian/inbox-fragment?view=inbox",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(frag_all.status_code, 200)
+        self.assertEqual(frag_all.headers.get("cache-control"), "no-store")
+        self.assertNotIn("<!doctype html>", frag_all.text.lower())
+        self.assertIn('data-inbox-count="50"', frag_all.text)
+        self.assertIn('data-auto-replied="1"', frag_all.text)
+        self.assertIn('data-auto-replied="0"', frag_all.text)
+        self.assertIn("自习室几点开门？", frag_all.text)
+        self.assertIn("需要人工查看的未自动回复私信", frag_all.text)
+
+        frag_unreplied = self.client.request(
+            "GET",
+            "/dashboard/librarian/inbox-fragment?view=inbox&inbox_filter=unreplied",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(frag_unreplied.status_code, 200)
+        self.assertNotIn("<!doctype html>", frag_unreplied.text.lower())
+        self.assertIn('data-inbox-count="50"', frag_unreplied.text)
+        self.assertNotIn('data-auto-replied="1"', frag_unreplied.text)
+        self.assertNotIn("自习室几点开门？", frag_unreplied.text)
+        self.assertIn("需要人工查看的未自动回复私信", frag_unreplied.text)
+        self.assertIn('data-inbox-filter="unreplied" aria-current="true"', frag_unreplied.text)
+        self.assertNotIn("o_route_", frag_unreplied.text)
+
+        bad_cursor = self.client.request(
+            "GET",
+            "/dashboard/librarian/inbox-fragment?before=notanint",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(bad_cursor.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
