@@ -6,6 +6,7 @@ import asyncio
 import base64
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode, urlsplit
@@ -13,6 +14,7 @@ from urllib.parse import urlencode, urlsplit
 from fastapi import FastAPI
 
 from support_backend import SupportPipeline, SupportStore
+from support_backend import dashboard as dashboard_module
 from support_backend.dashboard import create_dashboard_router, _overview_panels
 from support_backend.filters import FilterDecision
 
@@ -77,7 +79,8 @@ class _ASGIClient:
         return SimpleNamespace(
             status_code=response_start["status"],
             headers=response_headers,
-            text=response_body.decode("utf-8"),
+            text=response_body.decode("utf-8", errors="replace"),
+            content=bytes(response_body),
         )
 
 
@@ -271,6 +274,72 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertFalse(self.store.is_allowlisted("account-b", "openid-a"))
         self.assertFalse(self.store.is_allowlisted("account-b", "openid-b"))
         self.assertTrue(self.store.is_allowlisted("account-c", "openid-c"))
+
+    def test_self_hosted_font_route_and_preload(self):
+        font_name = "noto-serif-sc-600-subset.woff2"
+        font_bytes = b"wOF2\x00\x01\x00\x00fake-font-bytes"
+        font_dir = Path(self.tempdir.name) / "fonts"
+        font_dir.mkdir()
+        (font_dir / font_name).write_bytes(font_bytes)
+
+        def fake_candidates(name: str) -> tuple[Path, ...]:
+            return (font_dir / name,)
+
+        with mock.patch.object(dashboard_module, "_font_candidates", fake_candidates):
+            font = self.client.request("GET", f"/dashboard/static/fonts/{font_name}")
+            self.assertEqual(font.status_code, 200)
+            self.assertEqual(font.content, font_bytes)
+            self.assertEqual(font.headers["content-type"], "font/woff2")
+            self.assertEqual(font.headers["cache-control"], "public, max-age=2592000, immutable")
+            self.assertEqual(font.headers["x-content-type-options"], "nosniff")
+
+            # Plain HTTP / wrong origin stays gated like the stylesheet route.
+            insecure = self.client.request("GET", f"/dashboard/static/fonts/{font_name}", scheme="http")
+            self.assertEqual(insecure.status_code, 404)
+
+            for bad in (
+                "/dashboard/static/fonts/other.woff2",
+                "/dashboard/static/fonts/..%2Fdashboard.css",
+                "/dashboard/static/fonts/..%2F..%2Fsupport_backend%2Fdashboard.py",
+                f"/dashboard/static/fonts/{font_name}.bak",
+                "/dashboard/static/fonts/../dashboard.css",
+            ):
+                response = self.client.request("GET", bad)
+                self.assertEqual(response.status_code, 404, bad)
+                self.assertNotIn("immutable", response.headers.get("cache-control", ""), bad)
+
+            preload = (
+                f'<link rel="preload" href="/dashboard/static/fonts/{font_name}" '
+                'as="font" type="font/woff2" crossorigin>'
+            )
+            login = self.client.request("GET", "/dashboard/login")
+            self.assertEqual(login.status_code, 200)
+            self.assertIn(preload, login.text)
+            self.assertIn("default-src 'self'", login.headers["content-security-policy"])
+            librarian = self.client.request(
+                "GET",
+                "/dashboard/librarian",
+                headers=self._request_headers("librarian", "librarian-test-password"),
+            )
+            self.assertEqual(librarian.status_code, 200)
+            self.assertIn(preload, librarian.text)
+            head = librarian.text.split("</head>", 1)[0]
+            self.assertIn(preload, head)
+
+        missing_dir = Path(self.tempdir.name) / "no-fonts"
+        with mock.patch.object(
+            dashboard_module, "_font_candidates", lambda name: (missing_dir / name,)
+        ):
+            missing = self.client.request("GET", f"/dashboard/static/fonts/{font_name}")
+            self.assertEqual(missing.status_code, 404)
+            login = self.client.request("GET", "/dashboard/login")
+            self.assertNotIn('rel="preload"', login.text)
+            librarian = self.client.request(
+                "GET",
+                "/dashboard/librarian",
+                headers=self._request_headers("librarian", "librarian-test-password"),
+            )
+            self.assertNotIn('rel="preload"', librarian.text)
 
     def test_missing_credentials_fail_closed(self):
         app = FastAPI()

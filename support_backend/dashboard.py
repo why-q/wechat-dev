@@ -251,6 +251,51 @@ def _inline_css_tag() -> str:
     return f"<style>{minified}</style>"
 
 
+_DASHBOARD_SERIF_FONT = "noto-serif-sc-600-subset.woff2"
+# Exact-filename whitelist for /dashboard/static/fonts/{name} -> media type.
+_DASHBOARD_FONT_FILES: dict[str, str] = {_DASHBOARD_SERIF_FONT: "font/woff2"}
+_FONT_HEADERS = {
+    "Cache-Control": "public, max-age=2592000, immutable",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def _font_candidates(name: str) -> tuple[Path, ...]:
+    root = Path(__file__).resolve().parents[1]
+    return (
+        root / "fonts" / name,
+        root / "docs" / "dashboard-demo" / "fonts" / name,
+        Path(__file__).with_name("fonts") / name,
+    )
+
+
+def _find_font_path(name: str) -> Path | None:
+    if name not in _DASHBOARD_FONT_FILES:
+        return None
+    for candidate in _font_candidates(name):
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+@lru_cache(maxsize=4)
+def _load_font_cached(path_str: str, mtime_ns: int, size: int) -> bytes:
+    del mtime_ns, size
+    return Path(path_str).read_bytes()
+
+
+def _font_preload_tag() -> str:
+    if _find_font_path(_DASHBOARD_SERIF_FONT) is None:
+        return ""
+    return (
+        f'<link rel="preload" href="/dashboard/static/fonts/{_DASHBOARD_SERIF_FONT}" '
+        'as="font" type="font/woff2" crossorigin>'
+    )
+
+
 def _format_origin(host: str, port: int | None) -> str:
     normalized_host = host.lower()
     if ":" in normalized_host and not normalized_host.startswith("["):
@@ -591,6 +636,8 @@ def _page_frame(
     navigation = "".join(links)
     home_href = "/dashboard/librarian" if principal.has_permission(PERM_VIEW_WORKBENCH) else "/dashboard/admin"
     style_tag = _inline_css_tag()
+    font_preload = _font_preload_tag()
+    font_preload_line = f"\n  {font_preload}" if font_preload else ""
     script_tag = f"<script>{script}</script>" if script else ""
     user_label = principal.display_name or principal.username
     avatar_char = (user_label or "馆")[:1].upper()
@@ -602,7 +649,7 @@ def _page_frame(
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="theme-color" content="#163024">
-  <meta name="referrer" content="strict-origin">
+  <meta name="referrer" content="strict-origin">{font_preload_line}
   <title>图书馆智能客服 · {_escape(footer)}</title>
   <link rel="icon" href="{_FAVICON_DATA_URI}">
   {style_tag}
@@ -1247,6 +1294,23 @@ def create_dashboard_router(
             return _plain_error(404, "not found")
         return Response(content=content, media_type="text/css; charset=utf-8", headers=_SECURITY_HEADERS)
 
+    @router.get("/dashboard/static/fonts/{name}")
+    async def dashboard_font(request: Request, name: str) -> Response:
+        if not _secure_public_request(request, settings):
+            return _plain_error(404, "not found")
+        media_type = _DASHBOARD_FONT_FILES.get(name)
+        if media_type is None:
+            return _plain_error(404, "not found")
+        font_path = _find_font_path(name)
+        if font_path is None:
+            return _plain_error(404, "not found")
+        try:
+            stat = font_path.stat()
+            content = _load_font_cached(str(font_path), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return _plain_error(404, "not found")
+        return Response(content=content, media_type=media_type, headers=_FONT_HEADERS)
+
     @router.get("/dashboard/login")
     async def login_page(request: Request) -> Response:
         if not _secure_public_request(request, settings):
@@ -1268,6 +1332,7 @@ def create_dashboard_router(
                 error=err_map.get(err_code, ""),
                 style_tag=_inline_css_tag(),
                 favicon_uri=_FAVICON_DATA_URI,
+                font_preload_tag=_font_preload_tag(),
             )
         )
 
@@ -1295,6 +1360,7 @@ def create_dashboard_router(
                     error="账号或密码错误，或该账号已被停用。",
                     style_tag=_inline_css_tag(),
                     favicon_uri=_FAVICON_DATA_URI,
+                    font_preload_tag=_font_preload_tag(),
                 ),
                 status_code=401,
             )

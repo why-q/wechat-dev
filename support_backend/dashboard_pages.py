@@ -88,6 +88,7 @@ def render_login_page(
     error: str = "",
     style_tag: str = "",
     favicon_uri: str = "",
+    font_preload_tag: str = "",
 ) -> str:
     """Render a standalone, zero-JS responsive HTML login page for dashboard operators."""
     safe_next = str(next_path or "/dashboard/librarian")
@@ -99,6 +100,7 @@ def render_login_page(
     )
     favicon_html = f'<link rel="icon" href="{_esc(favicon_uri)}">\n  ' if favicon_uri else ""
     style_html = f"{style_tag}\n" if style_tag else ""
+    preload_html = f"  {font_preload_tag}\n" if font_preload_tag else ""
     return (
         "<!doctype html>\n"
         '<html lang="zh-CN">\n'
@@ -108,6 +110,7 @@ def render_login_page(
         '  <meta name="color-scheme" content="light">\n'
         '  <meta name="theme-color" content="#163024">\n'
         '  <meta name="referrer" content="strict-origin">\n'
+        f"{preload_html}"
         "  <title>图书馆智能客服 · 登录工作台</title>\n"
         f"  {favicon_html}{style_html}"
         "</head>\n"
