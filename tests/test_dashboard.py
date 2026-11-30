@@ -889,6 +889,42 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn('data-inbox-total="51"', frag.text)
         self.assertIn("第 3 / 3 页（共 51 条）", frag.text)
 
+        # 6) Smooth lists-fragment JSON endpoint updates both queue and inbox + persists cookie
+        unauth_lists = self.client.request("GET", "/dashboard/librarian/lists-fragment")
+        self.assertIn(unauth_lists.status_code, (303, 401))
+
+        import json as _json
+
+        lists_20 = self.client.request(
+            "GET",
+            "/dashboard/librarian/lists-fragment?page_size=20",
+            headers=self._request_headers("admin", "admin-test-password"),
+        )
+        self.assertEqual(lists_20.status_code, 200)
+        self.assertIn("library_dashboard_page_size=20", lists_20.headers.get("set-cookie", ""))
+        self.assertEqual(lists_20.headers.get("cache-control"), "no-store")
+        payload_20 = _json.loads(lists_20.text)
+        self.assertEqual(payload_20["page_size"], 20)
+        self.assertIn("普通未结案队列", payload_20["queue_html"])
+        self.assertIn("工单分页测试 #01", payload_20["queue_html"])
+        self.assertIn('data-inbox-count="20"', payload_20["inbox_html"])
+        self.assertIn("第 1 / 3 页（共 51 条）", payload_20["inbox_html"])
+
+        # 7) only=queue skips inbox rendering for fast cases pagination
+        lists_q2 = self.client.request(
+            "GET",
+            "/dashboard/librarian/lists-fragment?only=queue&page_size=10&cases_page=2",
+            headers=self._request_headers("admin", "admin-test-password"),
+        )
+        self.assertEqual(lists_q2.status_code, 200)
+        payload_q2 = _json.loads(lists_q2.text)
+        self.assertEqual(payload_q2["inbox_html"], "")
+        self.assertIn("第 2 / 2 页（共 15 条）", payload_q2["queue_html"])
+        self.assertIn("工单分页测试 #11", payload_q2["queue_html"])
+        self.assertNotIn("工单分页测试 #02", payload_q2["queue_html"])
+        self.assertIn('data-page-size="20"', res_20.text)
+        self.assertIn("/dashboard/librarian/lists-fragment", res_20.text)
+
 
 if __name__ == "__main__":
     unittest.main()

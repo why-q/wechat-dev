@@ -400,7 +400,7 @@ def _render_page_size_control(
             explicit_page_size=True,
         )
         curr = ' aria-current="true"' if page_size == preset else ""
-        preset_links.append(f'<a href="{href}"{curr}>{preset}</a>')
+        preset_links.append(f'<a href="{href}" data-page-size="{preset}"{curr}>{preset}</a>')
     hidden_inputs: list[str] = []
     if active_view != "all":
         hidden_inputs.append(f'<input type="hidden" name="view" value="{_esc(active_view)}">')
@@ -1074,6 +1074,51 @@ def _render_open_todo_panel(
         f'<section class="{panel_cls}" aria-labelledby="queue-title">'
         f'{header}<ol class="queue-list">{"".join(rows)}</ol>{paging_html}{closed_html}'
         "</section>"
+    )
+
+
+def render_librarian_queue_panel(
+    analytics: Mapping[str, Any],
+    *,
+    active_view: str = "all",
+    show_closed: bool = False,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
+    can_reply: bool = True,
+    can_close: bool = True,
+    can_draft_preset: bool = False,
+) -> str:
+    """Render only the main open/closed cases queue panel for partial fragment updates."""
+    view = active_view if active_view in _VALID_VIEWS else "all"
+    data = analytics if isinstance(analytics, Mapping) else {}
+    raw_todo = data.get("open_todo")
+    open_todo = (
+        [item for item in raw_todo if isinstance(item, Mapping)]
+        if isinstance(raw_todo, Sequence) and not isinstance(raw_todo, (str, bytes))
+        else []
+    )
+    raw_closed = data.get("closed_cases")
+    closed_cases = (
+        [item for item in raw_closed if isinstance(item, Mapping)]
+        if isinstance(raw_closed, Sequence) and not isinstance(raw_closed, (str, bytes))
+        else []
+    )
+    return _render_open_todo_panel(
+        open_todo,
+        active_view=view,
+        show_closed=show_closed,
+        closed_cases=closed_cases,
+        can_reply=can_reply,
+        can_close=can_close,
+        can_draft_preset=can_draft_preset,
+        hide_auto_replied=hide_auto_replied,
+        page_size=normalize_page_size(page_size),
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
     )
 
 

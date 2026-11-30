@@ -1662,12 +1662,18 @@ textarea.form-control {
 }
 
 #inbox .case-list,
-#inbox > .queue-panel > .panel-note {
+#inbox > .queue-panel > .panel-note,
+.panel--queue-main .queue-list,
+.panel--queue-main > .panel-note,
+.panel--queue-main .closed-cases-section {
   transition: opacity 140ms var(--ease);
 }
 
 #inbox.is-loading .case-list,
-#inbox.is-loading > .queue-panel > .panel-note {
+#inbox.is-loading > .queue-panel > .panel-note,
+.panel--queue-main.is-loading .queue-list,
+.panel--queue-main.is-loading > .panel-note,
+.panel--queue-main.is-loading .closed-cases-section {
   opacity: 0.58;
 }
 
@@ -1683,17 +1689,26 @@ textarea.form-control {
 }
 
 #inbox.inbox-enter .case-list,
-#inbox.inbox-enter > .queue-panel > .panel-note {
+#inbox.inbox-enter > .queue-panel > .panel-note,
+.panel--queue-main.inbox-enter .queue-list,
+.panel--queue-main.inbox-enter > .panel-note,
+.panel--queue-main.inbox-enter .closed-cases-section {
   animation: inbox-fade-in 160ms var(--ease);
 }
 
 @media (prefers-reduced-motion: reduce) {
   #inbox .case-list,
-  #inbox > .queue-panel > .panel-note {
+  #inbox > .queue-panel > .panel-note,
+  .panel--queue-main .queue-list,
+  .panel--queue-main > .panel-note,
+  .panel--queue-main .closed-cases-section {
     transition: none;
   }
   #inbox.inbox-enter .case-list,
-  #inbox.inbox-enter > .queue-panel > .panel-note {
+  #inbox.inbox-enter > .queue-panel > .panel-note,
+  .panel--queue-main.inbox-enter .queue-list,
+  .panel--queue-main.inbox-enter > .panel-note,
+  .panel--queue-main.inbox-enter .closed-cases-section {
     animation: none;
   }
 }
