@@ -35,6 +35,9 @@ htmlcov/
 .gemini/
 data/*
 !data/Questions.md
+!data/eval/
+data/eval/*
+!data/eval/eval_cases.*.jsonl
 rag-poc/index/
 rag-poc/index_v2/
 *.log

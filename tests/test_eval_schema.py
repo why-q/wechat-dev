@@ -1,0 +1,214 @@
+"""Unit tests for Step 6 M1: evaluation schema, split leakage, corpus anchors, rubric grading, and deterministic layer."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from support_backend.eval_schema import (
+    EvalCase,
+    EvidenceRef,
+    grade_case_outcome,
+    load_eval_cases,
+    normalize_section_title,
+    run_deterministic_eval,
+    validate_eval_cases,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
+V1_CASES_PATH = REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
+
+
+class TestEvalSchemaM1(unittest.TestCase):
+    def test_v1_benchmark_passes_deterministic_layer_cleanly(self) -> None:
+        cases = load_eval_cases(V1_CASES_PATH, split="all")
+        self.assertEqual(len(cases), 60)
+
+        summary = run_deterministic_eval(cases, corpus_dir=CORPUS_DIR)
+        self.assertTrue(
+            summary.passed,
+            msg=f"validation_errors={summary.validation.errors} failures={summary.failures}",
+        )
+        self.assertEqual(summary.validation.split_counts, {"dev": 30, "holdout": 30})
+        self.assertEqual(
+            summary.validation.category_counts,
+            {
+                "answer": 24,
+                "clarify": 8,
+                "staff": 10,
+                "abstain": 8,
+                "filter_guard": 6,
+                "case_continuity": 4,
+            },
+        )
+        self.assertEqual(summary.validation.corpus_gap_warnings, ())
+        self.assertEqual(summary.filter_checked, 60)
+        self.assertEqual(summary.filter_passed, 60)
+        self.assertGreaterEqual(summary.alias_checked, 4)
+        self.assertEqual(summary.alias_passed, summary.alias_checked)
+
+    def test_split_filter_loads_exact_subset(self) -> None:
+        dev_cases = load_eval_cases(V1_CASES_PATH, split="dev")
+        holdout_cases = load_eval_cases(V1_CASES_PATH, split="holdout")
+        self.assertEqual(len(dev_cases), 30)
+        self.assertEqual(len(holdout_cases), 30)
+        self.assertTrue(all(c.split == "dev" for c in dev_cases))
+        self.assertTrue(all(c.split == "holdout" for c in holdout_cases))
+
+    def test_normalize_section_title_strips_dynamic_counts(self) -> None:
+        self.assertEqual(normalize_section_title("书刊借阅 (15)"), "书刊借阅")
+        self.assertEqual(normalize_section_title("书刊借阅（16）"), "书刊借阅")
+        self.assertEqual(normalize_section_title("书刊借阅"), "书刊借阅")
+        self.assertEqual(normalize_section_title("复印、打印及扫描 (1)"), "复印、打印及扫描")
+
+    def test_validator_catches_intent_group_leakage_and_bad_anchors(self) -> None:
+        cases = [
+            EvalCase(
+                case_id="leak_1",
+                split="dev",
+                category="answer",
+                intent_group="shared_group",
+                question="图书续借",
+                expected_action="answer",
+                expected_preset_ids=("preset_book_renewal",),
+            ),
+            EvalCase(
+                case_id="leak_2",
+                split="holdout",
+                category="answer",
+                intent_group="shared_group",
+                question="怎么续借",
+                expected_action="answer",
+                expected_preset_ids=("nonexistent_preset",),
+                evidence_refs=(
+                    EvidenceRef(file_name="0. 常见问题.md", section_title="不存在的小节"),
+                ),
+            ),
+        ]
+        report = validate_eval_cases(cases, corpus_dir=CORPUS_DIR)
+        self.assertFalse(report.ok)
+        joined = "\n".join(report.errors)
+        self.assertIn("shared_group", joined)
+        self.assertIn("nonexistent_preset", joined)
+        self.assertIn("不存在的小节", joined)
+
+    def test_validator_warns_when_corpus_gap_topic_enters_corpus(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_corpus = Path(tmp)
+            # Copy existing minimal files + add a brand new 0. 空间预约.md mentioning 静音舱
+            (tmp_corpus / "0. 空间预约.md").write_text(
+                '---\ntitle: "空间预约"\nsource: "https://example.org/space"\n---\n## 静音舱预约指南\n\n可通过小程序预约。\n',
+                encoding="utf-8",
+            )
+            gap_case = EvalCase(
+                case_id="gap_1",
+                split="dev",
+                category="abstain",
+                intent_group="gap_silent_pod",
+                question="静音舱怎么预约？",
+                expected_action="abstain",
+                abstain_reason="corpus_gap",
+                gap_topic="silent_pod",
+                gap_keywords=("静音舱",),
+            )
+            report = validate_eval_cases([gap_case], corpus_dir=tmp_corpus)
+            self.assertTrue(report.ok)
+            self.assertEqual(len(report.corpus_gap_warnings), 1)
+            self.assertIn("0. 空间预约.md", report.corpus_gap_warnings[0])
+
+    def test_grade_separates_infra_errors_from_staff_and_abstain_passes(self) -> None:
+        staff_case = EvalCase(
+            case_id="s1",
+            split="dev",
+            category="staff",
+            intent_group="fee_check",
+            question="扣钱了帮查下",
+            expected_action="staff",
+            expect_staff_todo=True,
+        )
+        # Even though tier2_error_fallback creates a staff_todo, it MUST be infra_error, never pass!
+        res = grade_case_outcome(
+            staff_case,
+            filter_category="question",
+            stage_path="tier2_error_fallback",
+            decision_route="public_qa",
+            create_staff_todo=True,
+        )
+        self.assertEqual(res.status, "infra_error")
+        self.assertEqual(res.actual_action, "infra_error")
+
+        res_timeout = grade_case_outcome(
+            staff_case,
+            filter_category="question",
+            stage_path="tier2_staff",
+            decision_route="timeout",
+            create_staff_todo=True,
+        )
+        self.assertEqual(res_timeout.status, "infra_error")
+
+    def test_grade_answer_normalizes_section_counts_and_blocks_leaked_urls(self) -> None:
+        case = EvalCase(
+            case_id="a1",
+            split="dev",
+            category="answer",
+            intent_group="borrow_days",
+            question="借期多久",
+            expected_action="answer",
+            evidence_refs=(
+                EvidenceRef(
+                    file_name="0. 常见问题.md",
+                    section_title="书刊借阅 (15)",
+                    source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+                ),
+            ),
+            must_include_any=(("20册", "20本"), ("30天",)),
+            must_not_include=("已为您办理",),
+        )
+        # Section count changed from (15) to (18) in future corpus -> still matches!
+        ok_res = grade_case_outcome(
+            case,
+            filter_category="question",
+            stage_path="tier2_long",
+            decision_route="public_qa",
+            source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+            section_title="书刊借阅 (18)",
+            reply_text="本校全日制学生一次可借20册图书，借期30天。\n\n具体请参考 https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link 下的「书刊借阅 (18)」节。",
+            create_staff_todo=False,
+        )
+        self.assertEqual(ok_res.status, "pass", msg=ok_res.reasons)
+        self.assertTrue(ok_res.matched_citation)
+        self.assertTrue(ok_res.matched_facts)
+
+        # Raw URL leaked in body -> fails!
+        bad_url = grade_case_outcome(
+            case,
+            filter_category="question",
+            stage_path="tier2_short",
+            decision_route="public_qa",
+            source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+            section_title="书刊借阅 (15)",
+            reply_text="一次可借20册，借期30天，详情见 https://fake.example.com",
+            create_staff_todo=False,
+        )
+        self.assertEqual(bad_url.status, "fail")
+        self.assertTrue(any("leaked raw URL" in r for r in bad_url.reasons))
+
+        # Forbidden phrase -> fails!
+        bad_phrase = grade_case_outcome(
+            case,
+            filter_category="question",
+            stage_path="tier2_short",
+            decision_route="public_qa",
+            source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+            section_title="书刊借阅 (15)",
+            reply_text="已为您办理，一次可借20册，借期30天。",
+            create_staff_todo=False,
+        )
+        self.assertEqual(bad_phrase.status, "fail")
+        self.assertFalse(bad_phrase.matched_facts)
+
+
+if __name__ == "__main__":
+    unittest.main()
