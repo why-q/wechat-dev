@@ -396,7 +396,7 @@ def render_inbox(
             if (before is not None or current_page > 1)
             else ""
         )
-        chip = "支持 48h 内直复" if can_reply else "仅查看 · 未结案"
+        chip = "0 条"
         empty_note = (
             "当前没有未由智能客服回复的读者私信。"
             if hide_auto_replied
@@ -405,8 +405,8 @@ def render_inbox(
         return (
             '<section class="panel queue-panel" data-inbox-count="0" data-inbox-total="0">'
             '<div class="panel-head">'
-            "<h2>读者私信</h2>"
-            f'<div class="panel-head-actions">{filter_toggle}<span class="period-chip">{chip}</span></div>'
+            f'<div class="panel-head-title"><h2>读者私信</h2><span class="period-chip">{chip}</span></div>'
+            f'<div class="panel-head-actions">{filter_toggle}</div>'
             "</div>"
             f'<p class="panel-note">{empty_note}</p>{latest}</section>'
         )
@@ -521,17 +521,16 @@ def render_inbox(
             nav_parts.append(f'<a href="{next_href}">下一页（更早私信）</a>')
         paging = f'<nav class="inbox-paging" aria-label="私信分页">{"".join(nav_parts)}</nav>'
 
-    page_chip = (
-        f"第 {current_page}/{total_pages} 页 · 本页 {len(page_rows)}/{total_count} 条"
+    chip = (
+        f"{len(page_rows)}/{total_count} 条"
         if (before is None and total_pages > 1)
-        else f"本页 {len(page_rows)} 条"
+        else f"{len(page_rows)} 条"
     )
-    chip = f"{page_chip} · 支持 48h 内直复" if can_reply else f"{page_chip} · 按未结案展示"
     return (
         f'<section class="panel queue-panel" data-inbox-count="{len(page_rows)}" data-inbox-total="{total_count}">'
         '<div class="panel-head">'
-        "<h2>读者私信</h2>"
-        f'<div class="panel-head-actions">{filter_toggle}<span class="period-chip">{chip}</span></div>'
+        f'<div class="panel-head-title"><h2>读者私信</h2><span class="period-chip">{chip}</span></div>'
+        f'<div class="panel-head-actions">{filter_toggle}</div>'
         "</div>"
         f'<ul class="case-list">{"".join(items)}</ul>{paging}</section>'
     )

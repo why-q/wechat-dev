@@ -1339,6 +1339,13 @@ textarea:focus-visible {
   line-height: 1.35;
 }
 
+.panel-head-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
 .panel-head-actions {
   display: flex;
   flex-wrap: wrap;
