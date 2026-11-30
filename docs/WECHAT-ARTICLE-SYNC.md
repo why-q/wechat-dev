@@ -1,5 +1,7 @@
 # 微信公众号文章同步与 Markdown 清洗归档
 
+> **当前策略（2026-11-30）**：由于微信官方 `freepublish/batchget` 不含「群发通知」文章且服务端直爬公开链接易触发反爬，现已切换为 **Obsidian Web Clipper 手动精选剪藏 + `clean-obsidian` 本地清洗**（见第 5 节）；下文云托管 `/sync/articles` 与后端 `/relay/articles/ingest` 链路保留备用。
+
 ## 1. 目标与边界
 
 通过「微信云托管拉取 → 自建后端清洗落盘」链路，将自有微信公众号已发布文章批量转换为纯文本 Markdown（含 YAML frontmatter），独立归档在 `/var/lib/private/wechat-relay/articles/`，为后续 RAG 语料筛选与入库做准备。
@@ -80,3 +82,23 @@ curl -sS -X POST "https://<云托管域名>/sync/articles" \
 curl -sS "https://wechat-dev.997881.xyz/relay/articles?limit=20" \
   -H "Authorization: Bearer <RELAY_AUTH_TOKEN>"
 ```
+
+## 5. Obsidian Web Clipper `.md` 清洗工具（当前主用）
+
+使用浏览器 Obsidian Web Clipper 剪藏公众号文章后，运行：
+
+```bash
+/root/Work/wechat_dev_test/rag-poc/.venv/bin/python -m support_backend clean-obsidian \
+  /root/Work/wechat_dev_test/examples \
+  --out /root/Work/wechat_dev_test/data/cleaned-articles
+```
+
+可选参数：
+- `--keep-name`：保留原始文件名（默认规范化为 `{YYYY-MM-DD}_{hash8}_{title}.md`）。
+- `--dry-run`：仅输出清洗统计 JSON，不写文件。
+
+清洗内容：
+1. 自动从正文首行（如 `汕头大学图书馆 *Nov 12, 2026, 2:57 PM*`）提取并回填 frontmatter 的 `author` 与 `published`（ISO `YYYY-MM-DD`），并归一化 `http://mp.weixin.qq.com/` 为 HTTPS。
+2. 剔除所有 Markdown 图片（`![...](...)`）、重复/带前缀的顶部标题（如 `## 通知 | ...`）、文末编审名单（`文案|`、`排版|`、`初审|`、`复审|`、`终审|`）、`汕头大学图书馆宗旨`、`点击阅读原文` 与 `Read more`。
+3. 修复 Obsidian Clipper 转义瑕疵（如邮箱 `o\_refslib@stu.edu.cn` → `o_refslib@stu.edu.cn`、有序列表 `1\.` → `1.`、`** ：` → `**：`）。
+4. 自动将 `**活动 亮点**`、`**参与方式** （超简单！）`、`温馨提示` 与拆行的 `**01**`+`**平台登录**` 规范为 `##` / `###` 标题层级，便于后续接入 `MarkdownNodeParser`。

@@ -1,0 +1,491 @@
+"""Cleaner and CLI for Obsidian Web Clipper Markdown exports of WeChat articles.
+
+Normalizes Obsidian Web Clipper frontmatter, backfills ``author`` and
+``published`` from WeChat bylines, removes images/editorial credits/UI chrome,
+repairs Clipper escape artifacts (e.g. ``\\_`` in emails), and promotes clear
+WeChat section headers to ``##`` headings ready for future RAG chunking.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import date, datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+from typing import Any
+
+import yaml
+
+from .articles import (
+    _ADJACENT_BOLD_RE,
+    _COLLAPSE_DASH_RE,
+    _EMPTY_EMPHASIS_LINE_RE,
+    _EMPTY_MD_LINK_RE,
+    _ESCAPED_ORDERED_LIST_RE,
+    _MD_IMAGE_RE,
+    _MULTI_BLANK_LINES_RE,
+    _SAFE_SLUG_STRIP_RE,
+    _SPLIT_BOLD_SPACE_RE,
+    _ZERO_WIDTH_RE,
+    _extract_whole_line_bold,
+    _is_promotable_pseudo_heading,
+    _is_wechat_chrome_text,
+    _normalize_article_url,
+    _normalize_title_compare,
+)
+
+
+_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+
+# Obsidian Web Clipper WeChat byline: "汕头大学图书馆 *Nov 12, 2026, 2:57 PM*"
+_WECHAT_BYLINE_EN_RE = re.compile(
+    r"^(?P<author>[^*\n]{1,40}?)\s+\*(?P<dt>[A-Z][a-z]{2,8}\s+\d{1,2},\s+\d{4}(?:,\s+\d{1,2}:\d{2}\s*[AP]M)?)\*\s*$"
+)
+_WECHAT_BYLINE_ISO_RE = re.compile(
+    r"^(?P<author>[^*\n]{1,40}?)\s+\*(?P<dt>\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{2})?)\*\s*$"
+)
+_CN_DATE_RE = re.compile(r"^(?P<y>20\d{2})年(?P<m>\d{1,2})月(?P<d>\d{1,2})日$")
+
+# Broken Clipper escapes inside emails/identifiers/URLs: o\_refslib@stu.edu.cn
+_ESCAPED_UNDERSCORE_TOKEN_RE = re.compile(r"(?<=[\w./-])\\_(?=[\w./-])")
+_BOLD_COLON_SPACE_RE = re.compile(r"\*\*\s+([：:])")
+_CJK_INTER_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
+
+# Editorial credits footer & Clipper chrome
+_EDITORIAL_CREDIT_RE = re.compile(
+    r"^(?:文案|排版|编辑|责编|美编|摄影|图源|图片|素材|来源|审校|校对|初审|复审|终审|审核|供稿|撰稿|统筹|监制)\s*[|｜:：].*$"
+)
+_CLIPPER_CHROME_PATTERNS = (
+    re.compile(r"^Read\s+more\.?$", re.IGNORECASE),
+    re.compile(r"^阅读原文$"),
+    re.compile(r"^点击[“\"']?阅读原文[”\"']?.*$"),
+    re.compile(r"^汕头大学图书馆宗旨$"),
+)
+
+# Split bold step number like "**01**" followed by "**平台登录**"
+_STEP_NUMBER_RE = re.compile(r"^(?:0?\d{1,2}|[一二三四五六七八九十]+)$")
+# Bold heading with casual parenthetical suffix: "**参与方式** （超简单！）"
+_BOLD_HEADING_WITH_PAREN_RE = re.compile(r"^\*\*([^*]{2,18})\*\*\s*[（(][^）)]{1,12}[）)]$")
+# Plain standalone short section labels immediately preceding a list
+_PLAIN_LIST_HEADINGS = frozenset(
+    {"温馨提示", "注意事项", "相关要求", "活动亮点", "参与方式", "预约方式", "签到规则", "联系方式"}
+)
+_LIST_LINE_RE = re.compile(r"^(?:[-*+]\s+|\d+[.、]\s*)")
+
+
+@dataclass(frozen=True)
+class CleanedObsidianArticle:
+    """Result of cleaning one Obsidian Web Clipper Markdown file."""
+
+    title: str
+    source: str
+    author: str
+    published: str
+    description: str
+    content_sha256: str
+    empty_content: bool
+    body_markdown: str
+    markdown_text: str
+    removed_images: int
+    removed_chrome_lines: int
+
+
+def _stringify_yaml_scalar(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, list):
+        parts = [_stringify_yaml_scalar(item) for item in value]
+        return ", ".join(p for p in parts if p)
+    return " ".join(_ZERO_WIDTH_RE.sub("", str(value)).replace("\xa0", " ").split()).strip()
+
+
+def _parse_en_or_iso_date(raw: str) -> str:
+    cleaned = raw.strip()
+    for fmt in (
+        "%b %d, %Y, %I:%M %p",
+        "%B %d, %Y, %I:%M %p",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d",
+        "%Y/%m/%d %H:%M",
+        "%Y/%m/%d",
+        "%Y.%m.%d",
+    ):
+        try:
+            return datetime.strptime(cleaned, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def _split_obsidian_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
+    normalized = raw_md.lstrip("\ufeff")
+    match = _FRONTMATTER_RE.match(normalized)
+    if not match:
+        return {}, normalized
+    fm_text = match.group(1)
+    body = normalized[match.end() :]
+    try:
+        parsed = yaml.safe_load(fm_text)
+    except yaml.YAMLError:
+        parsed = {}
+    return (parsed if isinstance(parsed, dict) else {}), body
+
+
+def _is_clipper_chrome(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if _is_wechat_chrome_text(stripped):
+        return True
+    if _EDITORIAL_CREDIT_RE.match(stripped):
+        return True
+    plain = stripped.strip("*_~` ")
+    return any(pattern.match(plain) for pattern in _CLIPPER_CHROME_PATTERNS)
+
+
+def _matches_title_or_prefixed_title(line: str, target_title: str) -> bool:
+    if not target_title:
+        return False
+    norm = _normalize_title_compare(line)
+    if norm == target_title:
+        return True
+    # Handle prefixed headings like "## 通知 | 图书馆开放24小时阅览区"
+    raw = re.sub(r"^#{1,6}\s+", "", line.strip()).strip("*_~` ")
+    for sep in ("|", "｜"):
+        if sep in raw:
+            suffix = raw.split(sep, 1)[1]
+            if _normalize_title_compare(suffix) == target_title:
+                return True
+    return False
+
+
+def clean_obsidian_clipper_markdown(
+    raw_md: str,
+    *,
+    fallback_title: str = "",
+) -> CleanedObsidianArticle:
+    """Clean an Obsidian Web Clipper Markdown file exported from WeChat."""
+    fm, raw_body = _split_obsidian_frontmatter(raw_md)
+
+    title = _stringify_yaml_scalar(fm.get("title")) or _stringify_yaml_scalar(fallback_title)
+    source = _normalize_article_url(fm.get("source"))
+    author = _stringify_yaml_scalar(fm.get("author"))
+    published = _stringify_yaml_scalar(fm.get("published"))
+    created = _stringify_yaml_scalar(fm.get("created"))
+    description = _stringify_yaml_scalar(fm.get("description"))
+
+    text = raw_body.replace("\r\n", "\n").replace("\r", "\n")
+    text = _ZERO_WIDTH_RE.sub("", text).replace("\xa0", " ")
+
+    removed_images = len(_MD_IMAGE_RE.findall(text))
+    text = _MD_IMAGE_RE.sub("", text)
+    text = _EMPTY_MD_LINK_RE.sub("", text)
+
+    lines = [line.rstrip() for line in text.split("\n")]
+
+    # Pass 1: extract WeChat byline (author + publish date) near the top and strip noise lines.
+    non_empty_seen = 0
+    removed_chrome_lines = 0
+    cleaned_lines: list[str] = []
+    for line in lines:
+        line = _ADJACENT_BOLD_RE.sub("", line)
+        line = _SPLIT_BOLD_SPACE_RE.sub(r"\1", line)
+        line = _ESCAPED_ORDERED_LIST_RE.sub(r"\1.\2", line)
+        line = _ESCAPED_UNDERSCORE_TOKEN_RE.sub("_", line)
+        line = _BOLD_COLON_SPACE_RE.sub(r"**\1", line)
+        stripped = line.strip()
+        if not stripped:
+            cleaned_lines.append("")
+            continue
+
+        non_empty_seen += 1
+        if non_empty_seen <= 3:
+            byline_match = _WECHAT_BYLINE_EN_RE.match(stripped) or _WECHAT_BYLINE_ISO_RE.match(stripped)
+            if byline_match:
+                if not author:
+                    author = byline_match.group("author").strip()
+                parsed_dt = _parse_en_or_iso_date(byline_match.group("dt"))
+                if parsed_dt and not published:
+                    published = parsed_dt
+                removed_chrome_lines += 1
+                continue
+
+        if _is_clipper_chrome(stripped):
+            removed_chrome_lines += 1
+            continue
+        if _EMPTY_EMPHASIS_LINE_RE.match(stripped) and stripped not in {"---", "***", "___"}:
+            removed_chrome_lines += 1
+            continue
+        cleaned_lines.append(line)
+
+    # Pass 2: drop duplicate or prefixed leading title across first 1-2 non-empty lines.
+    target_title = _normalize_title_compare(title)
+    if target_title:
+        non_empty_indices = [idx for idx, line in enumerate(cleaned_lines) if line.strip()]
+        if non_empty_indices:
+            first_idx = non_empty_indices[0]
+            if _matches_title_or_prefixed_title(cleaned_lines[first_idx], target_title):
+                cleaned_lines[first_idx] = ""
+            elif len(non_empty_indices) >= 2:
+                second_idx = non_empty_indices[1]
+                combined = _normalize_title_compare(cleaned_lines[first_idx]) + _normalize_title_compare(
+                    cleaned_lines[second_idx]
+                )
+                if combined == target_title:
+                    cleaned_lines[first_idx] = ""
+                    cleaned_lines[second_idx] = ""
+
+    # Fallback: infer published date from trailing Chinese signature date (e.g. "2026年11月12日").
+    if not published:
+        tail_non_empty = [line.strip() for line in cleaned_lines if line.strip()][-4:]
+        for tail_line in reversed(tail_non_empty):
+            m = _CN_DATE_RE.match(tail_line)
+            if m:
+                published = f"{int(m.group('y')):04d}-{int(m.group('m')):02d}-{int(m.group('d')):02d}"
+                break
+
+    # Detect template-wide bold
+    non_empty_lines = [line for line in cleaned_lines if line.strip()]
+    whole_bold_count = sum(1 for line in non_empty_lines if _extract_whole_line_bold(line) is not None)
+    global_bold = len(non_empty_lines) >= 6 and (whole_bold_count / len(non_empty_lines)) >= 0.65
+
+    # Pass 3: merge split bold step headers & promote section headings for MarkdownNodeParser.
+    final_lines: list[str] = []
+    seen_h2 = False
+    idx = 0
+    total_lines = len(cleaned_lines)
+    while idx < total_lines:
+        line = cleaned_lines[idx]
+        stripped = line.strip()
+        if not stripped:
+            final_lines.append("")
+            idx += 1
+            continue
+
+        if stripped.startswith("## "):
+            seen_h2 = True
+
+        # Find next non-empty line index
+        next_idx = idx + 1
+        while next_idx < total_lines and not cleaned_lines[next_idx].strip():
+            next_idx += 1
+        next_line = cleaned_lines[next_idx].strip() if next_idx < total_lines else ""
+
+        # Case A: "**01**" followed by "**平台登录**" -> "### 01 平台登录" (under H2) or "## 01 平台登录"
+        inner_bold = _extract_whole_line_bold(stripped)
+        if inner_bold is not None and _STEP_NUMBER_RE.match(inner_bold) and next_line:
+            next_bold = _extract_whole_line_bold(next_line)
+            if next_bold and 2 <= len(next_bold) <= 20 and not any(ch in next_bold for ch in "。？！?!；;"):
+                merged_label = _CJK_INTER_SPACE_RE.sub("", next_bold)
+                prefix = "###" if seen_h2 else "##"
+                final_lines.append(f"{prefix} {inner_bold} {merged_label}")
+                if not seen_h2:
+                    seen_h2 = True
+                idx = next_idx + 1
+                continue
+
+        # Case B: "**参与方式** （超简单！）" -> "## 参与方式"
+        paren_match = _BOLD_HEADING_WITH_PAREN_RE.match(stripped)
+        if paren_match and next_line:
+            heading_text = _CJK_INTER_SPACE_RE.sub("", paren_match.group(1).strip())
+            if _is_promotable_pseudo_heading(heading_text, global_bold=global_bold):
+                final_lines.append(f"## {heading_text}")
+                seen_h2 = True
+                idx += 1
+                continue
+
+        # Case C: standalone whole-line bold heading or long bold paragraph
+        if inner_bold is not None:
+            compact_inner = _CJK_INTER_SPACE_RE.sub("", inner_bold)
+            if next_line and _is_promotable_pseudo_heading(compact_inner, global_bold=global_bold):
+                final_lines.append(f"## {compact_inner}")
+                seen_h2 = True
+                idx += 1
+                continue
+            if global_bold or len(inner_bold) > 50:
+                final_lines.append(inner_bold)
+                idx += 1
+                continue
+
+        # Case D: plain standalone section label right before a list (e.g. "温馨提示\n\n- ...")
+        if stripped in _PLAIN_LIST_HEADINGS and next_line and _LIST_LINE_RE.match(next_line):
+            final_lines.append(f"## {stripped}")
+            seen_h2 = True
+            idx += 1
+            continue
+
+        final_lines.append(line)
+        idx += 1
+
+    body_markdown = _MULTI_BLANK_LINES_RE.sub("\n\n", "\n".join(final_lines)).strip()
+    empty_content = not bool(body_markdown)
+    resolved_title = title or "未命名文章"
+    resolved_published = published or created
+
+    fingerprint_payload = json.dumps(
+        {
+            "title": resolved_title,
+            "source": source,
+            "author": author,
+            "published": resolved_published,
+            "description": description,
+            "body_markdown": body_markdown,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    content_sha256 = hashlib.sha256(fingerprint_payload.encode("utf-8")).hexdigest()
+
+    frontmatter_data: dict[str, Any] = {
+        "title": resolved_title,
+        "source": source,
+        "author": author,
+        "published": resolved_published,
+        "description": description,
+        "origin_source": "obsidian_clipper",
+        "content_sha256": content_sha256,
+        "empty_content": empty_content,
+    }
+    frontmatter_yaml = yaml.safe_dump(
+        frontmatter_data,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    ).strip()
+
+    if body_markdown:
+        markdown_text = f"---\n{frontmatter_yaml}\n---\n\n# {resolved_title}\n\n{body_markdown}\n"
+    else:
+        markdown_text = f"---\n{frontmatter_yaml}\n---\n\n# {resolved_title}\n"
+
+    return CleanedObsidianArticle(
+        title=resolved_title,
+        source=source,
+        author=author,
+        published=resolved_published,
+        description=description,
+        content_sha256=content_sha256,
+        empty_content=empty_content,
+        body_markdown=body_markdown,
+        markdown_text=markdown_text,
+        removed_images=removed_images,
+        removed_chrome_lines=removed_chrome_lines,
+    )
+
+
+def safe_obsidian_output_filename(article: CleanedObsidianArticle) -> str:
+    """Build a deterministic, traversal-safe output filename for a cleaned article."""
+    date_prefix = article.published[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", article.published) else "undated"
+    seed = article.source or article.title or article.content_sha256
+    key_hash = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
+    slug = _SAFE_SLUG_STRIP_RE.sub("-", article.title).strip("-_")
+    slug = _COLLAPSE_DASH_RE.sub("-", slug)[:48].rstrip("-_") or "article"
+    return f"{date_prefix}_{key_hash}_{slug}.md"
+
+
+def _atomic_write(path: Path, content: str, *, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def clean_obsidian_path(
+    input_path: Path,
+    output_dir: Path,
+    *,
+    keep_name: bool = False,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Clean a single Obsidian Markdown file or all ``*.md`` files in a directory."""
+    source_path = Path(input_path)
+    if source_path.is_file():
+        files = [source_path]
+    elif source_path.is_dir():
+        files = sorted(
+            p for p in source_path.glob("*.md") if p.is_file() and not p.name.startswith(".")
+        )
+    else:
+        raise FileNotFoundError(f"input path does not exist: {source_path}")
+
+    results: list[dict[str, Any]] = []
+    for md_file in files:
+        raw_text = md_file.read_text(encoding="utf-8")
+        cleaned = clean_obsidian_clipper_markdown(raw_text, fallback_title=md_file.stem)
+        out_name = md_file.name if keep_name else safe_obsidian_output_filename(cleaned)
+        out_path = Path(output_dir) / out_name
+        if not dry_run:
+            _atomic_write(out_path, cleaned.markdown_text, mode=0o644)
+        results.append(
+            {
+                "input": str(md_file),
+                "output": str(out_path),
+                "title": cleaned.title,
+                "author": cleaned.author,
+                "published": cleaned.published,
+                "source": cleaned.source,
+                "char_count": len(cleaned.body_markdown),
+                "empty_content": cleaned.empty_content,
+                "removed_images": cleaned.removed_images,
+                "removed_chrome_lines": cleaned.removed_chrome_lines,
+                "dry_run": dry_run,
+            }
+        )
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Clean Obsidian Web Clipper WeChat Markdown files for RAG."
+    )
+    parser.add_argument("input", help="Path to a .md file or directory of .md files")
+    parser.add_argument(
+        "--out",
+        required=True,
+        help="Output directory for cleaned Markdown files",
+    )
+    parser.add_argument(
+        "--keep-name",
+        action="store_true",
+        help="Keep original filenames instead of date_hash_title.md",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Analyze and print summary without writing files",
+    )
+    args = parser.parse_args(argv)
+    results = clean_obsidian_path(
+        Path(args.input),
+        Path(args.out),
+        keep_name=args.keep_name,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps({"count": len(results), "files": results}, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
