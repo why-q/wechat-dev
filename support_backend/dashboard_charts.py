@@ -907,6 +907,36 @@ _TRIAGE_FEEDBACK_OPTIONS = (
 )
 _TRIAGE_FEEDBACK_LABELS = dict(_TRIAGE_FEEDBACK_OPTIONS)
 
+# Decision-model route codes shown in the triage audit "决策模型" column.
+_DECISION_ROUTE_LABELS = {
+    "public_qa": "公开咨询",
+    "clarify": "需澄清",
+    "staff_action": "人工跟进",
+    "staff": "人工跟进",
+    "unknown": "超范围",
+    "skipped": "未调用",
+}
+
+
+def _localize_stage(stage_label: str, stage_path: str, severity: str) -> tuple[str, str]:
+    """Never leak a raw stage code as the chip label; bucket unmapped codes into the 问答分流路径 terms."""
+    if stage_label and not all(ch.isascii() and (ch.isalnum() or ch == "_") for ch in stage_label):
+        return stage_label, severity
+    code = (stage_path or stage_label).strip().lower()
+    if not code:
+        return "未知路径", severity
+    if "fallback" in code or "staff" in code:
+        return "馆员兜底", "ochre"
+    if "clarify" in code:
+        return "单次澄清", "ochre"
+    if "alias" in code:
+        return "Tier 1 精确别名", "good"
+    if code.startswith("tier1") or "preset" in code:
+        return "Tier 1 预设", "good"
+    if code.startswith("tier2"):
+        return "Tier 2 检索", "good"
+    return "其他处理", "muted"
+
 
 def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -> str:
     """Render aligned triage routing audit table with inline diagnostic & correction drawers."""
@@ -963,6 +993,7 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
         severity = str(row.get("severity") or "muted").strip().lower()
         if severity not in ("good", "ochre", "urgent", "muted"):
             severity = "muted"
+        stage_label, severity = _localize_stage(stage_label, stage_path, severity)
         is_abnormal = severity in ("urgent", "ochre") or "fallback" in stage_path.lower()
 
         preset_id = str(row.get("preset_id") or "").strip()
@@ -988,15 +1019,18 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
             meta_parts.append(stage_path)
 
         decision_cell = "—"
+        decision_code = "—"
         if decision_route:
+            route_label = _DECISION_ROUTE_LABELS.get(decision_route.lower(), decision_route)
             conf = row.get("decision_confidence")
+            decision_cell = route_label
+            decision_code = decision_route
             if conf is not None:
                 try:
-                    decision_cell = f"{decision_route} · {float(conf):.2f}"
+                    decision_cell = f"{route_label} · {float(conf):.2f}"
+                    decision_code = f"{decision_route} · {float(conf):.2f}"
                 except (TypeError, ValueError):
-                    decision_cell = decision_route
-            else:
-                decision_cell = decision_route
+                    pass
 
         dur_ms = row.get("decision_duration_ms")
         dur_text = "—"
@@ -1022,7 +1056,7 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
         # Expanded diagnostic details
         diag_facts: list[str] = [f"<span>路径码：<code>{_escape(stage_path or '—')}</code></span>"]
         if decision_route:
-            diag_facts.append(f"<span>决策路由：<code>{_escape(decision_cell)}</code></span>")
+            diag_facts.append(f"<span>决策路由：<code>{_escape(decision_code)}</code></span>")
         if decision_preset_id:
             diag_facts.append(f"<span>模型建议预设：<code>{_escape(decision_preset_id)}</code></span>")
         if preset_id:

@@ -40,7 +40,7 @@ from .dashboard_charts import (
     render_sparkline,
     render_stack_hbar_list,
 )
-from .dashboard_inbox import render_inbox
+from .dashboard_inbox import format_utc8_short, render_inbox
 from .dashboard_librarian import render_librarian_workbench
 from .dashboard_pages import (
     render_admin_users_page,
@@ -741,13 +741,26 @@ def _overview_panels(metrics: dict[str, object]) -> str:
     )
 
 
+_ALLOWLIST_SOURCE_LABELS = {
+    "keyword": "关键词入组",
+    "admin": "管理员添加",
+}
+
+
 def _dynamic_allowlist_rows(entries: list[dict[str, object]]) -> str:
     rows: list[str] = []
     for entry in entries:
         account_id = str(entry.get("account_id", ""))
         reader_id = str(entry.get("reader_id", ""))
-        source = str(entry.get("source", ""))
-        updated = str(entry.get("updated_at_utc", ""))
+        raw_source = str(entry.get("source", ""))
+        source = _ALLOWLIST_SOURCE_LABELS.get(raw_source, raw_source)
+        updated_raw = str(entry.get("updated_at_utc", ""))
+        updated_short = format_utc8_short(updated_raw)
+        updated_html = (
+            f'<time datetime="{_escape(updated_raw)}" title="{_escape(updated_raw)}">{_escape(updated_short)}</time>'
+            if updated_raw
+            else ""
+        )
         item_value = f"{account_id}\t{reader_id}"
         rows.append(
             "<tr>"
@@ -756,7 +769,7 @@ def _dynamic_allowlist_rows(entries: list[dict[str, object]]) -> str:
             f'<td data-label="账户 ID"><code>{_escape(account_id)}</code></td>'
             f'<td class="allowlist-reader" data-label="读者 OpenID"><code>{_escape(reader_id)}</code></td>'
             f'<td data-label="来源">{_escape(source)}</td>'
-            f'<td data-label="最近更新">{_escape(updated)}</td>'
+            f'<td data-label="最近更新">{updated_html}</td>'
             '<td class="allowlist-cell-action"><details class="trash-confirm">'
             f'<summary class="icon-btn icon-btn--danger" aria-label="移出 {_escape(reader_id)}" title="移出">'
             f"{_TRASH_ICON_SVG}</summary>"

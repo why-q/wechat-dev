@@ -57,6 +57,20 @@ def _format_reply_hm(raw_stamp: object) -> str:
     return parsed.astimezone(_SHANGHAI).strftime("%H:%M")
 
 
+def format_utc8_short(raw_stamp: object) -> str:
+    """Render an ISO timestamp (UTC if naive) as UTC+8 ``MM-DD HH:MM``; unparsable input is returned as-is."""
+    text = str(raw_stamp or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(_SHANGHAI).strftime("%m-%d %H:%M")
+
+
 def _inbox_paging_href(*, before: int | None, active_view: str, show_closed: bool) -> str:
     params: list[str] = []
     if before is not None:
