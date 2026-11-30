@@ -53,6 +53,31 @@ _NOTICE_CLASS_BY_KIND: dict[str, tuple[str, str]] = {
     "success": ("form-notice", "status"),
 }
 
+RAG_DRAWER_SCRIPT: str = (
+    "(function(){"
+    "document.addEventListener('click',function(e){"
+    "var btn=e.target&&e.target.closest?e.target.closest('.rag-drawer-btn'):null;"
+    "if(!btn)return;"
+    "var box=btn.closest('[data-rag-doc]');"
+    "if(!box)return;"
+    "var target=btn.getAttribute('data-rag-target');"
+    "var wasOpen=btn.getAttribute('aria-expanded')==='true';"
+    "var btns=box.querySelectorAll('.rag-drawer-btn');"
+    "var panes=box.querySelectorAll('.rag-drawer-pane');"
+    "for(var i=0;i<btns.length;i++){"
+    "var b=btns[i];"
+    "var open=!wasOpen&&b.getAttribute('data-rag-target')===target;"
+    "b.setAttribute('aria-expanded',open?'true':'false');"
+    "}"
+    "for(var j=0;j<panes.length;j++){"
+    "var p=panes[j];"
+    "var show=!wasOpen&&p.getAttribute('data-rag-pane')===target;"
+    "p.hidden=!show;"
+    "}"
+    "});"
+    "})();"
+)
+
 RAG_DOCS_EXTRA_CSS: str = """
 /* ============================================================
    Admin RAG Document Library (.rag-*)
@@ -369,40 +394,44 @@ RAG_DOCS_EXTRA_CSS: str = """
   color: var(--muted);
 }
 
-.rag-drawers {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 6px 18px;
+.rag-doc-tabs {
   margin-top: 5px;
 }
 
-.rag-drawer {
-  flex: 0 1 auto;
+.rag-tab-triggers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
 }
 
-.rag-drawer[open] {
-  flex: 1 0 100%;
-  order: 2;
-}
-
-.rag-drawer > summary {
-  list-style: none;
+.rag-drawer-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  font-family: var(--font-sans);
   font-size: 12.5px;
   font-weight: 500;
   color: var(--green);
   user-select: none;
 }
 
-.rag-drawer > summary::-webkit-details-marker {
-  display: none;
+.rag-drawer-btn:hover {
+  color: var(--green-hover);
 }
 
-.rag-drawer > summary::before {
+.rag-drawer-btn:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.rag-drawer-btn::before {
   content: "";
   width: 6px;
   height: 6px;
@@ -412,8 +441,22 @@ RAG_DOCS_EXTRA_CSS: str = """
   transition: transform 0.15s var(--ease);
 }
 
-.rag-drawer[open] > summary::before {
+.rag-drawer-btn[aria-expanded="true"] {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.rag-drawer-btn[aria-expanded="true"]::before {
+  color: var(--green);
   transform: rotate(45deg);
+}
+
+.rag-drawer-pane {
+  margin-top: 8px;
+}
+
+.rag-drawer-pane[hidden] {
+  display: none;
 }
 
 .rag-chunk-grid {
@@ -1112,6 +1155,25 @@ def _render_notice(notice: str, notice_kind: str = "info") -> str:
     return f'<p class="{css_class}" role="{role}">{_esc(clean)}</p>'
 
 
+def _render_exclusive_drawers(panes: Sequence[tuple[str, str, str]]) -> str:
+    """Render fixed-position, mutually exclusive drawer buttons and panels below."""
+    triggers = "".join(
+        f'<button type="button" class="rag-drawer-btn" data-rag-target="{_esc(key)}" aria-expanded="false">'
+        f"{_esc(label)}</button>"
+        for key, label, _ in panes
+    )
+    bodies = "".join(
+        f'<div class="rag-drawer-pane" data-rag-pane="{_esc(key)}" hidden>{body_html}</div>'
+        for key, _, body_html in panes
+    )
+    return (
+        '<div class="rag-doc-tabs" data-rag-doc>'
+        f'<div class="rag-tab-triggers">{triggers}</div>'
+        f"{bodies}"
+        "</div>"
+    )
+
+
 def _render_chunk_cards(chunks: Sequence[RagChunkCard]) -> str:
     if not chunks:
         return '<p class="rag-empty">暂无切块内容。</p>'
@@ -1299,17 +1361,13 @@ def render_admin_rag_page(
                 + "</div>"
                 f'<span class="rag-tab-count">{_esc(idx_badge)} · {len(doc.chunks)} 块 · {doc.char_count:,} 字</span>'
                 "</div>"
-                '<div class="rag-drawers">'
-                '<details class="rag-drawer">'
-                f"<summary>查看分块卡片（{len(doc.chunks)} 张）</summary>"
-                f"{_render_chunk_cards(doc.chunks)}"
-                "</details>"
-                '<details class="rag-drawer">'
-                "<summary>查看原始 Markdown 文档</summary>"
-                f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'
-                "</details>"
-                "</div>"
-                "</article>"
+                + _render_exclusive_drawers(
+                    (
+                        ("chunks", f"查看分块卡片（{len(doc.chunks)} 张）", _render_chunk_cards(doc.chunks)),
+                        ("md", "查看原始 Markdown 文档", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),
+                    )
+                )
+                + "</article>"
             )
         body_html = f'<div class="rag-doc-list">{"".join(rows)}</div>' if rows else '<p class="rag-empty">没有匹配的 0. 向量检索文档。</p>'
         sections.append(
@@ -1344,13 +1402,10 @@ def render_admin_rag_page(
                 "</div>"
                 + (f'<p class="rag-applicability">适用条件：{_esc(card.applicability)}</p>' if card.applicability else "")
                 + (f'<div class="rag-alias-row" aria-label="触发别名">{alias_chips}</div>' if alias_chips else "")
-                + '<div class="rag-drawers">'
-                '<details class="rag-drawer">'
-                "<summary>查看直返正文与原始 Markdown</summary>"
-                f'<pre class="rag-md-pre">{_esc(card.raw_markdown)}</pre>'
-                "</details>"
-                "</div>"
-                "</article>"
+                + _render_exclusive_drawers(
+                    (("md", "查看直返正文与原始 Markdown", f'<pre class="rag-md-pre">{_esc(card.raw_markdown)}</pre>'),)
+                )
+                + "</article>"
             )
         body_html = f'<div class="rag-doc-list">{"".join(rows)}</div>' if rows else '<p class="rag-empty">没有匹配的 1. 固定答案卡片。</p>'
         sections.append(
@@ -1380,13 +1435,10 @@ def render_admin_rag_page(
                 "</div>"
                 f'<span class="rag-tab-count">不入向量库 · {doc.char_count:,} 字</span>'
                 "</div>"
-                '<div class="rag-drawers">'
-                '<details class="rag-drawer">'
-                "<summary>查看原始 Markdown 文档</summary>"
-                f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'
-                "</details>"
-                "</div>"
-                "</article>"
+                + _render_exclusive_drawers(
+                    (("md", "查看原始 Markdown 文档", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),)
+                )
+                + "</article>"
             )
         body_html = f'<div class="rag-doc-list">{"".join(rows)}</div>' if rows else '<p class="rag-empty">没有匹配的 9. 背景资料。</p>'
         sections.append(
@@ -1433,17 +1485,13 @@ def render_admin_rag_page(
                 f"{delete_form}"
                 "</div>"
                 "</div>"
-                '<div class="rag-drawers">'
-                '<details class="rag-drawer">'
-                f"<summary>查看模拟切块卡片（{len(doc.preview_chunks)} 张）</summary>"
-                f"{_render_chunk_cards(doc.preview_chunks)}"
-                "</details>"
-                '<details class="rag-drawer">'
-                "<summary>查看 Markdown 文档内容</summary>"
-                f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'
-                "</details>"
-                "</div>"
-                "</article>"
+                + _render_exclusive_drawers(
+                    (
+                        ("chunks", f"查看模拟切块卡片（{len(doc.preview_chunks)} 张）", _render_chunk_cards(doc.preview_chunks)),
+                        ("md", "查看 Markdown 文档内容", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),
+                    )
+                )
+                + "</article>"
             )
         body_html = f'<div class="rag-doc-list">{"".join(rows)}</div>' if rows else '<p class="rag-empty">暂存区暂无文档，可通过上方表单上传 .md 文件。</p>'
         sections.append(
