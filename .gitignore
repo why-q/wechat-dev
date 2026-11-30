@@ -32,6 +32,7 @@ htmlcov/
 # Local tools and generated artifacts
 .cache/
 .tmp/
+.gemini/
 data/*
 !data/Questions.md
 rag-poc/index/
