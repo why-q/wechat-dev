@@ -205,6 +205,269 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_auto_reply_badge_record_and_filter(self):
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "auto_inbox.db", clock=lambda: now[0])
+            try:
+                # 1) Tier 2 RAG sent reply (batch_id ref)
+                res_rag = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "auto-rag",
+                        "from_user": "o_secret_rag_reader",
+                        "to_user": "library",
+                        "content": "图书可以续借几次？",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="图书可以续借几次？"),
+                    client_ip="",
+                )
+                assert res_rag.batch is not None
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_rag_reader",
+                    trigger_kind="tier2_short",
+                    trigger_ref_id=res_rag.batch.batch_id,
+                    content="普通图书可续借 1 次。<script>bad()</script>",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    now_epoch=now[0] + 5,
+                )
+
+                # 2) Fallback-to-staff sent reply (staff_case_id ref)
+                now[0] += 10
+                res_handoff = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "auto-handoff",
+                        "from_user": "o_secret_handoff_reader",
+                        "to_user": "library",
+                        "content": "请帮我核实我的借阅异常记录",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="请帮我核实我的借阅异常记录"),
+                    client_ip="",
+                )
+                assert res_handoff.batch is not None
+                case = store.create_staff_case(
+                    account_id="library",
+                    reader_id="o_secret_handoff_reader",
+                    summary="核实借阅异常",
+                    latest_message="请帮我核实我的借阅异常记录",
+                    source_batch_id=res_handoff.batch.batch_id,
+                    source_event_seq=res_handoff.seq,
+                )
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_handoff_reader",
+                    trigger_kind="fallback_staff",
+                    trigger_ref_id=case.case_id,
+                    content="已为您转交馆员人工处理。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    now_epoch=now[0] + 5,
+                )
+
+                # 3) Shadow reply (NOT sent -> must NOT be marked replied or filtered out)
+                now[0] += 10
+                res_shadow = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "auto-shadow",
+                        "from_user": "o_secret_shadow_reader",
+                        "to_user": "library",
+                        "content": "影子模式下提问闭馆时间",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="影子模式下提问闭馆时间"),
+                    client_ip="",
+                )
+                assert res_shadow.batch is not None
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_shadow_reader",
+                    trigger_kind="preset_exact",
+                    trigger_ref_id=res_shadow.batch.batch_id,
+                    content="闭馆时间为 22:00（影子拟回复）。",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=now[0] + 5,
+                )
+
+                # 4) Failed auto reply (NOT sent -> must remain when filtering)
+                now[0] += 10
+                res_failed = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "auto-failed",
+                        "from_user": "o_secret_failed_reader",
+                        "to_user": "library",
+                        "content": "发送失败的提问内容",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="发送失败的提问内容"),
+                    client_ip="",
+                )
+                assert res_failed.batch is not None
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_failed_reader",
+                    trigger_kind="tier2_long",
+                    trigger_ref_id=res_failed.batch.batch_id,
+                    content="发送失败的正文记录。",
+                    delivery_mode="direct_https",
+                    status="failed",
+                    now_epoch=now[0] + 5,
+                )
+
+                # 5) Unreplied reader message
+                now[0] += 10
+                store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "auto-unreplied",
+                        "from_user": "o_secret_plain_reader",
+                        "to_user": "library",
+                        "content": "这条消息还没有智能客服回复",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="这条消息还没有智能客服回复"),
+                    client_ip="",
+                )
+
+                # 6) Feedback auto ack (feedback_id ref)
+                now[0] += 10
+                res_fb = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "auto-feedback",
+                        "from_user": "o_secret_fb_reader",
+                        "to_user": "library",
+                        "content": "建议三楼增加饮水机",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="建议三楼增加饮水机"),
+                    client_ip="",
+                )
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_fb_reader",
+                    trigger_kind="feedback",
+                    trigger_ref_id=res_fb.feedback_id,
+                    content="感谢您的建议，已记录反馈。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    now_epoch=now[0] + 5,
+                )
+
+                # All view shows badges, records, and filter toggle
+                rendered_all = render_inbox(store, can_reply=False, active_view="inbox")
+                self.assertIn("全部私信", rendered_all)
+                self.assertIn("隐藏智能客服已回复", rendered_all)
+                self.assertIn("inbox_filter=unreplied", rendered_all)
+                self.assertIn('<span class="badge good case-state">智能客服已回复</span>', rendered_all)
+                self.assertIn('<span class="badge ochre case-state">智能客服已回复·转人工</span>', rendered_all)
+                self.assertIn("智能客服 · 大模型回答", rendered_all)
+                self.assertIn("普通图书可续借 1 次。&lt;script&gt;bad()&lt;/script&gt;", rendered_all)
+                self.assertIn("已为您转交馆员人工处理。", rendered_all)
+                self.assertIn("智能客服（影子未发送） · 标准预设", rendered_all)
+                self.assertIn("闭馆时间为 22:00（影子拟回复）。", rendered_all)
+                self.assertIn("智能客服（发送失败） · 大模型引文回答", rendered_all)
+                self.assertIn("感谢您的建议，已记录反馈。", rendered_all)
+                self.assertNotIn("<script>bad()</script>", rendered_all)
+                self.assertNotIn("o_secret_", rendered_all)
+
+                # Filtered view hides sent auto-replied messages, keeps shadow / failed / unreplied
+                rendered_unreplied = render_inbox(
+                    store,
+                    can_reply=True,
+                    active_view="inbox",
+                    hide_auto_replied=True,
+                )
+                self.assertNotIn("图书可以续借几次？", rendered_unreplied)
+                self.assertNotIn("请帮我核实我的借阅异常记录", rendered_unreplied)
+                self.assertNotIn("建议三楼增加饮水机", rendered_unreplied)
+                self.assertIn("影子模式下提问闭馆时间", rendered_unreplied)
+                self.assertIn("发送失败的提问内容", rendered_unreplied)
+                self.assertIn("这条消息还没有智能客服回复", rendered_unreplied)
+                self.assertIn('<input type="hidden" name="inbox_filter" value="unreplied">', rendered_unreplied)
+                self.assertNotIn("o_secret_", rendered_unreplied)
+            finally:
+                store.close()
+
+    def test_hide_auto_replied_filters_in_sql_before_page_limit(self):
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "sql_filter.db", clock=lambda: now[0])
+            try:
+                # 3 older unreplied messages
+                for idx in range(3):
+                    now[0] += 1
+                    store.ingest_event(
+                        {
+                            "transport": "cloud",
+                            "msg_type": "text",
+                            "event": "",
+                            "msg_id": f"unrep-{idx}",
+                            "from_user": f"reader-unrep-{idx}",
+                            "to_user": "library",
+                            "content": f"未回复私信 #{idx}",
+                            "create_time": str(int(now[0])),
+                        },
+                        classify_message(msg_type="text", content=f"未回复私信 #{idx}"),
+                        client_ip="",
+                    )
+                # 52 newer AI-replied messages (exceeds PAGE_SIZE=50)
+                for idx in range(52):
+                    now[0] += 1
+                    res = store.ingest_event(
+                        {
+                            "transport": "cloud",
+                            "msg_type": "text",
+                            "event": "",
+                            "msg_id": f"rep-{idx}",
+                            "from_user": f"reader-rep-{idx}",
+                            "to_user": "library",
+                            "content": f"已回复私信 #{idx}",
+                            "create_time": str(int(now[0])),
+                        },
+                        classify_message(msg_type="text", content=f"已回复私信 #{idx}"),
+                        client_ip="",
+                    )
+                    assert res.batch is not None
+                    store.record_outbound_reply(
+                        account_id="library",
+                        reader_id=f"reader-rep-{idx}",
+                        trigger_kind="preset_exact",
+                        trigger_ref_id=res.batch.batch_id,
+                        content="标准回答正文",
+                        delivery_mode="direct_https",
+                        status="sent",
+                        now_epoch=now[0] + 1,
+                    )
+
+                filtered = store.list_librarian_inbox(limit=50, hide_auto_replied=True)
+                self.assertEqual(len(filtered), 3)
+                self.assertEqual(
+                    [row["content"] for row in filtered],
+                    ["未回复私信 #2", "未回复私信 #1", "未回复私信 #0"],
+                )
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

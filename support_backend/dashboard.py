@@ -1357,6 +1357,7 @@ def _librarian_dashboard(
     before: int | None = None,
     active_view: str = "all",
     show_closed: bool = False,
+    hide_auto_replied: bool = False,
     result: str = "",
     theme: str = "system",
     current_path: str = "/dashboard/librarian",
@@ -1377,6 +1378,7 @@ def _librarian_dashboard(
             can_draft_preset=can_draft,
             active_view=view,
             show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
         )
         if view in ("all", "inbox")
         else ""
@@ -1396,6 +1398,7 @@ def _librarian_dashboard(
         inbox_html=inbox_html,
         active_view=view,
         show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
         can_reply=can_reply,
         can_close=can_close,
         can_draft_preset=can_draft,
@@ -1516,12 +1519,20 @@ def _redirect_users(result: str) -> RedirectResponse:
     )
 
 
-def _redirect_librarian(result: str, *, view: str = "all", show_closed: bool = False) -> RedirectResponse:
+def _redirect_librarian(
+    result: str,
+    *,
+    view: str = "all",
+    show_closed: bool = False,
+    hide_auto_replied: bool = False,
+) -> RedirectResponse:
     params: list[str] = []
     if view in ("cases", "inbox", "feedback"):
         params.append(f"view={view}")
     if show_closed:
         params.append("show=all")
+    if hide_auto_replied:
+        params.append("inbox_filter=unreplied")
     params.append(f"result={result}")
     return RedirectResponse(
         f"/dashboard/librarian?{'&'.join(params)}",
@@ -1964,6 +1975,7 @@ def create_dashboard_router(
         if before is not None and active_view not in ("all", "inbox"):
             active_view = "inbox"
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
+        hide_auto_replied = request.query_params.get("inbox_filter", "").strip().lower() == "unreplied"
         result = request.query_params.get("result", "").strip().lower()
         return _response(
             _librarian_dashboard(
@@ -1973,6 +1985,7 @@ def create_dashboard_router(
                 before=before,
                 active_view=active_view,
                 show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
                 result=result,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/librarian"),
@@ -2205,20 +2218,41 @@ def create_dashboard_router(
         if view not in _VALID_LIBRARIAN_VIEWS:
             view = "all"
         show_closed = form.get("show", "").strip().lower() == "all"
+        hide_auto_replied = form.get("inbox_filter", "").strip().lower() == "unreplied"
         if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
-            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
+            return _redirect_librarian(
+                "invalid",
+                view=view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+            )
 
         reply_text = form.get("reply_text", "").strip()
         if not _valid_reply_text(reply_text):
-            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
+            return _redirect_librarian(
+                "invalid",
+                view=view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+            )
 
         target = store.get_inbox_event_target(event_seq)
         if target is None:
-            return _redirect_librarian("not-found", view=view, show_closed=show_closed)
+            return _redirect_librarian(
+                "not-found",
+                view=view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+            )
 
         quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
         if not quota.get("can_reply"):
-            return _redirect_librarian("quota-blocked", view=view, show_closed=show_closed)
+            return _redirect_librarian(
+                "quota-blocked",
+                view=view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+            )
 
         delivery = await pipeline.deliver_staff_reply(
             account_id=target["account_id"],
@@ -2228,7 +2262,12 @@ def create_dashboard_router(
             operator_username=principal.username,
         )
         if not delivery.get("ok"):
-            return _redirect_librarian("send-failed", view=view, show_closed=show_closed)
+            return _redirect_librarian(
+                "send-failed",
+                view=view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+            )
 
         linked_case_id: int | None = (
             int(target["staff_case_id"]) if target.get("staff_case_id") else None
@@ -2259,7 +2298,12 @@ def create_dashboard_router(
             source_event_seq=event_seq,
             llm_fn=preset_generator_llm_fn,
         )
-        return _redirect_librarian("replied", view=view, show_closed=show_closed)
+        return _redirect_librarian(
+            "replied",
+            view=view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+        )
 
     @router.post("/dashboard/librarian/cases/{case_id}/close")
     async def close_case_from_dashboard(request: Request, case_id: int) -> Response:

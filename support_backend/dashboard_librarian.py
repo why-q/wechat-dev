@@ -322,12 +322,19 @@ def _default_hbar(
     return f'{stack_html}<ol class="hbar-list"{aria_attr}>{"".join(rows)}</ol>'
 
 
-def _librarian_url(*, view: str = "all", show_closed: bool = False) -> str:
+def _librarian_url(
+    *,
+    view: str = "all",
+    show_closed: bool = False,
+    hide_auto_replied: bool = False,
+) -> str:
     params: list[str] = []
     if view in _VALID_VIEWS and view != "all":
         params.append(f"view={view}")
     if show_closed:
         params.append("show=all")
+    if hide_auto_replied:
+        params.append("inbox_filter=unreplied")
     return f"/dashboard/librarian?{'&'.join(params)}" if params else "/dashboard/librarian"
 
 
@@ -338,12 +345,13 @@ def _render_view_tabs(
     feedback_count: int,
     inbox_count: int | None,
     show_closed: bool = False,
+    hide_auto_replied: bool = False,
 ) -> str:
     tabs: list[tuple[str, str, str, int | None]] = [
-        ("all", _librarian_url(view="all", show_closed=show_closed), "全部视图", None),
-        ("cases", _librarian_url(view="cases", show_closed=show_closed), "待办工单", open_total),
-        ("inbox", _librarian_url(view="inbox", show_closed=show_closed), "读者私信", inbox_count),
-        ("feedback", _librarian_url(view="feedback", show_closed=show_closed), "意见反馈", feedback_count),
+        ("all", _librarian_url(view="all", show_closed=show_closed, hide_auto_replied=hide_auto_replied), "全部视图", None),
+        ("cases", _librarian_url(view="cases", show_closed=show_closed, hide_auto_replied=hide_auto_replied), "待办工单", open_total),
+        ("inbox", _librarian_url(view="inbox", show_closed=show_closed, hide_auto_replied=hide_auto_replied), "读者私信", inbox_count),
+        ("feedback", _librarian_url(view="feedback", show_closed=show_closed, hide_auto_replied=hide_auto_replied), "意见反馈", feedback_count),
     ]
     links: list[str] = []
     for key, href, label, count in tabs:
@@ -353,9 +361,14 @@ def _render_view_tabs(
     return f'<nav class="view-tabs" aria-label="视图筛选">{"".join(links)}</nav>'
 
 
-def _render_case_filter_toggle(*, active_view: str, show_closed: bool) -> str:
-    open_href = _librarian_url(view=active_view, show_closed=False)
-    all_href = _librarian_url(view=active_view, show_closed=True)
+def _render_case_filter_toggle(
+    *,
+    active_view: str,
+    show_closed: bool,
+    hide_auto_replied: bool = False,
+) -> str:
+    open_href = _librarian_url(view=active_view, show_closed=False, hide_auto_replied=hide_auto_replied)
+    all_href = _librarian_url(view=active_view, show_closed=True, hide_auto_replied=hide_auto_replied)
     open_curr = ' aria-current="true"' if not show_closed else ""
     all_curr = ' aria-current="true"' if show_closed else ""
     return (
@@ -795,9 +808,14 @@ def _render_open_todo_panel(
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
+    hide_auto_replied: bool = False,
 ) -> str:
     count = len(open_todo)
-    toggle_html = _render_case_filter_toggle(active_view=active_view, show_closed=show_closed)
+    toggle_html = _render_case_filter_toggle(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+    )
     header = (
         '<div class="panel-head">'
         '<h2 id="queue-title">普通未结案队列</h2>'
@@ -1110,6 +1128,7 @@ def render_librarian_workbench(
     notice: str = "",
     notice_kind: str = "info",
     show_closed: bool = False,
+    hide_auto_replied: bool = False,
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
@@ -1259,6 +1278,7 @@ def render_librarian_workbench(
             feedback_count=len(recent_feedbacks),
             inbox_count=inbox_count,
             show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
         )
     )
 
@@ -1274,6 +1294,7 @@ def render_librarian_workbench(
                 can_reply=can_reply,
                 can_close=can_close,
                 can_draft_preset=can_draft_preset,
+                hide_auto_replied=hide_auto_replied,
             )
         )
     if show_inbox:

@@ -77,6 +77,31 @@ _ROUTING_STAFF_FALLBACK = frozenset(
         "reopened_closed_case_followup",
     }
 )
+_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL = (
+    "'preset_exact', 'preset_decision', 'tier2_short', 'tier2_long', "
+    "'clarify', 'fallback_unknown', 'triage_reply'"
+)
+_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL = (
+    "'emergency', 'fallback_staff', 'fallback_clarify_limit', "
+    "'fallback_tier2_unavailable', 'fallback_tier2_error', "
+    "'fallback_unsupported', 'case_ack_close', 'staff_case_reopened'"
+)
+_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL = (
+    "'fallback_staff', 'fallback_clarify_limit', "
+    "'fallback_tier2_unavailable', 'fallback_tier2_error', 'fallback_unsupported'"
+)
+_INBOX_AUTO_REPLY_MATCH_SQL = (
+    "o.account_id = ie.account_id "
+    "AND o.reader_id = ie.reader_id "
+    "AND o.trigger_kind <> 'staff_dashboard_reply' "
+    "AND ("
+    f"(ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id) "
+    f"OR (ie.staff_case_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.staff_case_id AND o.created_at_epoch >= ie.received_at_epoch) "
+    f"OR (ie.staff_case_id IS NULL AND ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id) "
+    "OR (ie.feedback_id IS NOT NULL AND o.trigger_kind = 'feedback' AND o.trigger_ref_id = ie.feedback_id) "
+    "OR (o.trigger_kind = 'gray_enroll' AND o.trigger_ref_id = ie.seq)"
+    ")"
+)
 
 
 def _epoch_to_utc8(epoch_seconds: float) -> datetime:
@@ -1871,29 +1896,45 @@ class SupportStore:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def list_librarian_inbox(self, *, before: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    def list_librarian_inbox(
+        self,
+        *,
+        before: int | None = None,
+        limit: int = 50,
+        hide_auto_replied: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return retained reader messages for librarian inbox pages without exposing reader_id."""
         bounded = max(1, min(limit, 200))
         with self._lock:
             now = float(self._clock())
             clauses = [
-                "reader_id <> ''",
-                "msg_type <> 'event'",
-                "event = ''",
-                "received_at_epoch >= ?",
-                "(expires_at_epoch IS NULL OR expires_at_epoch > ?)",
+                "ie.reader_id <> ''",
+                "ie.msg_type <> 'event'",
+                "ie.event = ''",
+                "ie.received_at_epoch >= ?",
+                "(ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)",
             ]
             params: list[Any] = [now - DEFAULT_RETENTION_SECONDS, now]
             if before is not None:
-                clauses.append("seq < ?")
+                clauses.append("ie.seq < ?")
                 params.append(int(before))
+            if hide_auto_replied:
+                clauses.append(
+                    f"""NOT EXISTS (
+                        SELECT 1
+                        FROM outbound_replies AS o
+                        WHERE o.status = 'sent'
+                          AND {_INBOX_AUTO_REPLY_MATCH_SQL}
+                    )"""
+                )
             params.append(bounded)
             rows = self._conn.execute(
                 f"""
-                SELECT seq, received_at_utc, msg_type, content, filter_category, account_id, reader_id
-                FROM inbound_events
+                SELECT ie.seq, ie.received_at_utc, ie.msg_type, ie.content,
+                       ie.filter_category, ie.account_id, ie.reader_id
+                FROM inbound_events AS ie
                 WHERE {' AND '.join(clauses)}
-                ORDER BY seq DESC
+                ORDER BY ie.seq DESC
                 LIMIT ?
                 """,
                 tuple(params),
@@ -1925,6 +1966,35 @@ class SupportStore:
                     }
                 )
 
+            auto_reply_rows = self._conn.execute(
+                f"""
+                SELECT ie.seq AS event_seq,
+                       o.trigger_kind,
+                       o.content,
+                       o.delivery_mode,
+                       o.status,
+                       o.created_at_utc
+                FROM inbound_events AS ie
+                JOIN outbound_replies AS o
+                  ON {_INBOX_AUTO_REPLY_MATCH_SQL}
+                WHERE ie.seq IN ({placeholders})
+                ORDER BY o.reply_id ASC
+                """,
+                seqs,
+            ).fetchall()
+            auto_replies_by_seq: dict[int, list[dict[str, str]]] = {}
+            for arow in auto_reply_rows:
+                event_seq = int(arow["event_seq"])
+                auto_replies_by_seq.setdefault(event_seq, []).append(
+                    {
+                        "trigger_kind": str(arow["trigger_kind"] or ""),
+                        "content": str(arow["content"] or ""),
+                        "delivery_mode": str(arow["delivery_mode"] or ""),
+                        "status": str(arow["status"] or ""),
+                        "created_at_utc": str(arow["created_at_utc"] or ""),
+                    }
+                )
+
             quota_cache: dict[tuple[str, str], dict[str, Any]] = {}
             results: list[dict[str, Any]] = []
             for row in rows:
@@ -1934,6 +2004,7 @@ class SupportStore:
                     quota_cache[key] = self._reader_reply_quota_locked(
                         key[0], key[1], now_epoch=now
                     )
+                auto_list = list(auto_replies_by_seq.get(seq, []))
                 results.append(
                     {
                         "seq": seq,
@@ -1943,6 +2014,8 @@ class SupportStore:
                         "filter_category": str(row["filter_category"]),
                         "reply_quota": dict(quota_cache[key]),
                         "staff_replies": list(replies_by_seq.get(seq, [])),
+                        "auto_replies": auto_list,
+                        "auto_replied": any(rep["status"] == "sent" for rep in auto_list),
                     }
                 )
             return results
