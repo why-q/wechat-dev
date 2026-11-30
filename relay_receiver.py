@@ -22,6 +22,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from support_backend import (
+    ArticleArchiveStore,
     DEFAULT_CASE_RELATION_MIN_CONFIDENCE,
     DEFAULT_DECISION_MODEL,
     DEFAULT_DECISION_TIMEOUT_SECONDS,
@@ -73,6 +74,7 @@ _SUPPORT_GRAY_ENROLL_KEYWORD = os.environ.get(
     "SUPPORT_GRAY_ENROLL_KEYWORD", DEFAULT_GRAY_ENROLL_KEYWORD
 ).strip()
 _SUPPORT_CORPUS_DIR_RAW = os.environ.get("SUPPORT_CORPUS_DIR", "rag-poc/corpus").strip()
+_SUPPORT_ARTICLES_DIR_RAW = os.environ.get("SUPPORT_ARTICLES_DIR", "").strip()
 _SUPPORT_INDEX_DIR_RAW = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
 _SUPPORT_DECISION_BASE_URL = os.environ.get("SUPPORT_DECISION_BASE_URL", "").strip()
 _SUPPORT_DECISION_API_KEY = os.environ.get("SUPPORT_DECISION_API_KEY", "").strip()
@@ -105,6 +107,7 @@ _DIRECT_ECHO_TEXT = os.environ.get("RELAY_DIRECT_ECHO_TEXT", "").strip()
 _CLOUD_ECHO_TEXT = os.environ.get("RELAY_CLOUD_ECHO_TEXT", "").strip()
 
 MAX_BODY_BYTES = 512 * 1024
+MAX_ARTICLES_BODY_BYTES = 8 * 1024 * 1024
 MAX_CUSTOMER_MESSAGE_BYTES = 1800
 MAX_TEST_REPLY_CHARS = 2000
 _MAX_RECENT_EVENTS = 200
@@ -360,6 +363,25 @@ def _get_store(application: FastAPI) -> RelayEventStore:
     return store
 
 
+def _resolve_articles_dir(db_path: Path | None = None) -> Path:
+    if _SUPPORT_ARTICLES_DIR_RAW:
+        return Path(_SUPPORT_ARTICLES_DIR_RAW)
+    if db_path is not None:
+        return db_path.parent / "articles"
+    if _SUPPORT_DB_PATH_RAW:
+        return Path(_SUPPORT_DB_PATH_RAW).parent / "articles"
+    return _LOG_PATH.parent / "articles"
+
+
+def _get_article_store(application: FastAPI) -> ArticleArchiveStore:
+    store = getattr(application.state, "article_store", None)
+    if isinstance(store, ArticleArchiveStore):
+        return store
+    store = ArticleArchiveStore(_resolve_articles_dir())
+    application.state.article_store = store
+    return store
+
+
 def _get_support_pipeline(application: FastAPI) -> SupportPipeline | None:
     pipeline = getattr(application.state, "support_pipeline", None)
     return pipeline if isinstance(pipeline, SupportPipeline) else None
@@ -396,11 +418,17 @@ async def _run_direct_echo(seq: int, to_user: str, text: str) -> None:
     )
 
 
-async def _read_json_object(request: Request, *, allow_empty: bool = False) -> dict[str, Any]:
+async def _read_json_object(
+    request: Request,
+    *,
+    allow_empty: bool = False,
+    max_bytes: int = MAX_BODY_BYTES,
+) -> dict[str, Any]:
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_BODY_BYTES:
-            raise HTTPException(413, "message exceeds 512 KiB")
+        if len(body) + len(chunk) > max_bytes:
+            limit_kib = max(1, max_bytes // 1024)
+            raise HTTPException(413, f"message exceeds {limit_kib} KiB")
         body.extend(chunk)
     if allow_empty and not body.strip():
         return {}
@@ -497,11 +525,14 @@ async def _lifespan(application: FastAPI):
     )
     application.state.support_responder = responder
     application.state.support_pipeline = pipeline
+    articles_dir = _resolve_articles_dir(db_path)
+    application.state.article_store = ArticleArchiveStore(articles_dir)
     await pipeline.start()
     _LOGGER.info(
-        "Relay receiver ready: log_path=%s db_path=%s merge_enabled=%s max_preempts=%d presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
+        "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%d presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
         _LOG_PATH,
         db_path,
+        articles_dir,
         str(_SUPPORT_MERGE_ENABLED).lower(),
         _SUPPORT_IMMEDIATE_MAX_PREEMPTS,
         len(preset_catalog.presets),
@@ -849,6 +880,46 @@ async def list_support_triage_runs(
     pipeline = _require_authed_pipeline(request)
     runs = pipeline.store.list_triage_runs(limit=limit)
     return JSONResponse({"count": len(runs), "runs": runs}, headers=_HEADERS)
+
+
+@app.post("/relay/articles/ingest", response_class=JSONResponse)
+async def ingest_wechat_articles(request: Request) -> JSONResponse:
+    _verify_bearer_token(request)
+    payload = await _read_json_object(request, max_bytes=MAX_ARTICLES_BODY_BYTES)
+    if "wx_headers" in payload:
+        _verify_cloud_headers(payload)
+    items = payload.get("items")
+    articles = payload.get("articles")
+    if not isinstance(items, list) and not isinstance(articles, list):
+        raise HTTPException(422, "either items or articles must be a JSON list")
+
+    store = _get_article_store(request.app)
+    summary = await asyncio.to_thread(store.ingest_payload, payload)
+    _LOGGER.info(
+        "Relay articles ingest finished: created=%d updated=%d unchanged=%d skipped=%d total_stored=%d",
+        summary.created,
+        summary.updated,
+        summary.unchanged,
+        summary.skipped,
+        summary.total_stored,
+    )
+    return JSONResponse(summary.to_dict(), headers=_HEADERS)
+
+
+@app.get("/relay/articles", response_class=JSONResponse)
+async def list_archived_articles(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=500),
+    include_empty: bool = Query(default=True),
+) -> JSONResponse:
+    _verify_bearer_token(request)
+    store = _get_article_store(request.app)
+    result = await asyncio.to_thread(
+        store.list_articles,
+        limit=limit,
+        include_empty=include_empty,
+    )
+    return JSONResponse(result, headers=_HEADERS)
 
 
 @app.get("/relay/support/presets", response_class=JSONResponse)

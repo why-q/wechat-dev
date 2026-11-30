@@ -1,5 +1,15 @@
 """Self-hosted backend package for library WeChat support pipeline."""
 
+from .articles import (
+    ArticleArchiveStore,
+    ArticleIngestSummary,
+    CleanedArticle,
+    RawWeChatArticle,
+    clean_wechat_html_to_markdown,
+    normalize_wechat_article_items,
+    render_article_markdown,
+    safe_article_filename,
+)
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEFAULT_LIBRARIAN_PERMISSIONS,
@@ -99,8 +109,11 @@ from .responder import (
 
 __all__ = [
     "ALL_LIBRARIAN_PERMISSIONS",
+    "ArticleArchiveStore",
+    "ArticleIngestSummary",
     "BatchSnapshot",
     "ClarificationSnapshot",
+    "CleanedArticle",
     "DEFAULT_CLARIFICATION_TTL_SECONDS",
     "DEFAULT_CLARIFY_QUESTION",
     "DEFAULT_DECISION_MODEL",
@@ -138,6 +151,7 @@ __all__ = [
     "PresetCatalog",
     "PresetDocument",
     "PresetDraftProposal",
+    "RawWeChatArticle",
     "SCHEMA_VERSION",
     "StaffCaseSnapshot",
     "SupportPipeline",
@@ -153,6 +167,7 @@ __all__ = [
     "build_chunks_from_corpus",
     "build_systemone_url",
     "build_tier2_index",
+    "clean_wechat_html_to_markdown",
     "classify_message",
     "compute_preset_diff",
     "default_same_case_matcher",
@@ -165,7 +180,10 @@ __all__ = [
     "hash_session_token",
     "normalize_alias_text",
     "normalize_permissions",
+    "normalize_wechat_article_items",
+    "render_article_markdown",
     "render_preset_markdown",
+    "safe_article_filename",
     "safe_preset_filename",
     "split_frontmatter",
     "valid_username",
