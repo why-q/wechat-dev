@@ -232,7 +232,7 @@ RAG_DOCS_EXTRA_CSS: str = """
 .rag-doc-title-group {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   min-width: 0;
 }
@@ -302,6 +302,30 @@ RAG_DOCS_EXTRA_CSS: str = """
 
 .rag-doc-meta a:hover {
   text-decoration: underline;
+}
+
+.rag-source-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  color: var(--muted);
+  text-decoration: none;
+  vertical-align: middle;
+  transition: color 0.15s var(--ease), background-color 0.15s var(--ease);
+}
+
+.rag-source-link:hover,
+.rag-source-link:focus-visible {
+  color: var(--green);
+  background: var(--green-soft);
+}
+
+.rag-source-link:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
 }
 
 .rag-alias-row {
@@ -1029,6 +1053,26 @@ def delete_staged_markdown_file(staged_dir: Path, filename: str) -> bool:
     return True
 
 
+_LINK_ICON_SVG = (
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+    'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<path d="M6.8 9.2a3.2 3.2 0 0 0 4.5 0l1.9-1.9a3.2 3.2 0 0 0-4.5-4.5L7.6 3.9"/>'
+    '<path d="M9.2 6.8a3.2 3.2 0 0 0-4.5 0L2.8 8.7a3.2 3.2 0 0 0 4.5 4.5l1.1-1.1"/>'
+    "</svg>"
+)
+
+
+def _render_source_link_icon(url: str) -> str:
+    safe_url = _safe_http_url(url)
+    if not safe_url:
+        return ""
+    return (
+        f'<a class="rag-source-link" href="{_esc(safe_url)}" target="_blank" '
+        f'rel="noopener noreferrer" aria-label="打开原文链接" title="打开原文链接">'
+        f"{_LINK_ICON_SVG}</a>"
+    )
+
+
 def _render_notice(notice: str, notice_kind: str = "info") -> str:
     clean = str(notice or "").strip()
     if not clean:
@@ -1210,12 +1254,8 @@ def render_admin_rag_page(
     if tab in {"all", "tier2"}:
         rows: list[str] = []
         for doc in tier2_filtered:
-            safe_url = _safe_http_url(doc.source_url)
-            url_html = (
-                f'<a href="{_esc(safe_url)}" target="_blank" rel="noopener noreferrer">{_esc(safe_url)}</a>'
-                if safe_url
-                else "<span>未配置引用 URL</span>"
-            )
+            link_icon = _render_source_link_icon(doc.source_url)
+            missing_url_note = "" if link_icon else "<span>未配置原文链接</span>"
             idx_badge = "已建索引" if doc.indexed else "模拟切块"
             rows.append(
                 '<article class="rag-doc-row">'
@@ -1223,12 +1263,13 @@ def render_admin_rag_page(
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag rag-tier-tag--tier2">0. 向量库</span>'
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
+                f"{link_icon}"
                 "</div>"
                 f'<span class="rag-tab-count">{_esc(idx_badge)} · {len(doc.chunks)} 块 · {doc.char_count:,} 字</span>'
                 "</div>"
                 '<div class="rag-doc-meta">'
                 f"<code>{_esc(doc.file_name)}</code>"
-                f"{url_html}"
+                f"{missing_url_note}"
                 + (f"<span>更新 {_esc(doc.updated_at)}</span>" if doc.updated_at else "")
                 + "</div>"
                 '<div class="rag-drawers">'
@@ -1302,24 +1343,19 @@ def render_admin_rag_page(
     if tab in {"all", "background"}:
         rows = []
         for doc in bg_filtered:
-            safe_url = _safe_http_url(doc.source_url)
-            url_html = (
-                f'<a href="{_esc(safe_url)}" target="_blank" rel="noopener noreferrer">{_esc(safe_url)}</a>'
-                if safe_url
-                else ""
-            )
+            link_icon = _render_source_link_icon(doc.source_url)
             rows.append(
                 '<article class="rag-doc-row">'
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag">9. 背景资料</span>'
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
+                f"{link_icon}"
                 "</div>"
                 f'<span class="rag-tab-count">不入向量库 · {doc.char_count:,} 字</span>'
                 "</div>"
                 '<div class="rag-doc-meta">'
                 f"<code>{_esc(doc.file_name)}</code>"
-                f"{url_html}"
                 "</div>"
                 '<div class="rag-drawers">'
                 '<details class="rag-drawer">'
@@ -1345,12 +1381,7 @@ def render_admin_rag_page(
     if tab in {"all", "staged"}:
         rows = []
         for doc in staged_filtered:
-            safe_url = _safe_http_url(doc.source_url)
-            url_html = (
-                f'<a href="{_esc(safe_url)}" target="_blank" rel="noopener noreferrer">{_esc(safe_url)}</a>'
-                if safe_url
-                else ""
-            )
+            link_icon = _render_source_link_icon(doc.source_url)
             origin_label = _ORIGIN_LABELS.get(doc.origin_source, doc.origin_source or "暂存")
             empty_suffix = " · 纯图/空正文" if doc.empty_content else ""
             delete_form = (
@@ -1369,6 +1400,7 @@ def render_admin_rag_page(
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag rag-tier-tag--staged">暂存文档</span>'
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
+                f"{link_icon}"
                 "</div>"
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(origin_label)} · {len(doc.preview_chunks)} 模拟块 · {doc.char_count:,} 字{_esc(empty_suffix)}</span>'
@@ -1379,8 +1411,7 @@ def render_admin_rag_page(
                 f"<code>{_esc(doc.file_name)}</code>"
                 + (f"<span>发布 {_esc(doc.published)}</span>" if doc.published else "")
                 + (f"<span>作者 {_esc(doc.author)}</span>" if doc.author else "")
-                + f"{url_html}"
-                "</div>"
+                + "</div>"
                 '<div class="rag-drawers">'
                 '<details class="rag-drawer">'
                 f"<summary>查看模拟切块卡片（{len(doc.preview_chunks)} 张）</summary>"
