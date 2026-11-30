@@ -109,6 +109,7 @@ class EvalWorkspace:
         self._env_override = dict(env_map) if env_map is not None else None
         self._lock = threading.RLock()
         self._running_job: dict[str, Any] | None = None
+        self._last_finished_report_id: str = ""
 
     @property
     def custom_cases_path(self) -> Path:
@@ -279,7 +280,28 @@ class EvalWorkspace:
 
     def get_running_job(self) -> dict[str, Any] | None:
         with self._lock:
-            return dict(self._running_job) if self._running_job is not None else None
+            if self._running_job is None:
+                return None
+            copy = dict(self._running_job)
+            if "recent_events" in copy and isinstance(copy["recent_events"], list):
+                copy["recent_events"] = [dict(ev) for ev in copy["recent_events"]]
+            return copy
+
+    def get_job_status_snapshot(self) -> dict[str, Any]:
+        """Return JSON-safe live progress snapshot for `/dashboard/eval/status` polling."""
+        with self._lock:
+            job = self.get_running_job()
+            running = bool(job is not None and job.get("status") == "running")
+            latest_id = self._last_finished_report_id
+        if not latest_id:
+            reports = self.list_reports(limit=1)
+            if reports:
+                latest_id = str(reports[0].get("report_id") or "")
+        return {
+            "running": running,
+            "job": job,
+            "latest_report_id": latest_id,
+        }
 
     def _save_report_with_meta(self, report: dict[str, Any], *, layer: str, split: str) -> str:
         self._ensure_dirs()
@@ -317,23 +339,92 @@ class EvalWorkspace:
             )
             report = summary.to_dict()
             report_id = self._save_report_with_meta(report, layer=layer, split=split)
+            with self._lock:
+                self._last_finished_report_id = report_id
             return report_id, None
+
+        expected_total = (
+            sum(1 for c in cases if c.expected_action == "answer" and c.evidence_refs)
+            if layer == "retrieval"
+            else len(cases)
+        )
 
         with self._lock:
             if self._running_job is not None and self._running_job.get("status") == "running":
                 raise RuntimeError("已有评测任务正在运行，请等待完成后再发起新任务。")
             now_utc8 = datetime.now(_UTC8)
             job_id = f"job-{now_utc8.strftime('%H%M%S')}"
-            job_info = {
+            job_info: dict[str, Any] = {
                 "job_id": job_id,
                 "layer": layer,
                 "split": split,
-                "total_cases": len(cases),
+                "total_cases": expected_total,
+                "completed": 0,
+                "pct": 0.0,
+                "passed": 0,
+                "failed": 0,
+                "infra_errors": 0,
+                "elapsed_seconds": 0.0,
+                "eta_seconds": None,
+                "current_case_id": "",
+                "current_question": "",
+                "last_status": "",
+                "last_stage_path": "",
+                "last_duration_ms": None,
+                "recent_events": [],
                 "started_at_utc8": now_utc8.strftime("%Y-%m-%d %H:%M:%S"),
                 "status": "running",
                 "error": "",
             }
             self._running_job = job_info
+
+        def _on_progress(prog: Mapping[str, Any]) -> None:
+            completed = int(prog.get("completed") or 0)
+            total = max(0, int(prog.get("total") or expected_total))
+            elapsed = float(prog.get("elapsed_seconds") or 0.0)
+            pct = round((completed / total) * 100.0, 1) if total > 0 else 0.0
+            eta: float | None = None
+            if completed > 0 and total > completed and elapsed > 0:
+                eta = round((elapsed / completed) * (total - completed), 1)
+            cid = str(prog.get("current_case_id") or "")
+            cq = str(prog.get("current_question") or "")
+            lstatus = str(prog.get("last_status") or "")
+            lstage = str(prog.get("last_stage_path") or "")
+            lms = prog.get("last_duration_ms")
+            with self._lock:
+                if self._running_job is None or self._running_job.get("job_id") != job_id:
+                    return
+                recent = list(self._running_job.get("recent_events") or [])
+                if cid:
+                    recent.insert(
+                        0,
+                        {
+                            "case_id": cid,
+                            "question": cq,
+                            "status": lstatus,
+                            "stage_path": lstage,
+                            "duration_ms": lms,
+                        },
+                    )
+                    recent = recent[:8]
+                self._running_job.update(
+                    {
+                        "total_cases": total,
+                        "completed": completed,
+                        "pct": pct,
+                        "passed": int(prog.get("passed") or 0),
+                        "failed": int(prog.get("failed") or 0),
+                        "infra_errors": int(prog.get("infra_errors") or 0),
+                        "elapsed_seconds": round(elapsed, 1),
+                        "eta_seconds": eta,
+                        "current_case_id": cid,
+                        "current_question": cq,
+                        "last_status": lstatus,
+                        "last_stage_path": lstage,
+                        "last_duration_ms": lms,
+                        "recent_events": recent,
+                    }
+                )
 
         def _worker() -> None:
             try:
@@ -343,6 +434,7 @@ class EvalWorkspace:
                         cases,
                         index_dir=self.index_dir,
                         env=env_map,
+                        on_progress=_on_progress,
                     )
                 else:
                     report = run_e2e_eval(
@@ -354,9 +446,11 @@ class EvalWorkspace:
                         concurrency=max(1, min(4, int(concurrency))),
                         retry_errors=max(0, min(2, int(retry_errors))),
                         use_judge=bool(use_judge),
+                        on_progress=_on_progress,
                     )
-                self._save_report_with_meta(report, layer=layer, split=split)
+                report_id = self._save_report_with_meta(report, layer=layer, split=split)
                 with self._lock:
+                    self._last_finished_report_id = report_id
                     self._running_job = None
             except Exception as exc:
                 with self._lock:

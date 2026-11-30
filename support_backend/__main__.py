@@ -133,6 +133,25 @@ def _eval_cli(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     cases = load_eval_cases(args.cases, split=args.split)
 
+    def _cli_progress(prog: dict[str, object]) -> None:
+        comp = int(prog.get("completed") or 0)
+        tot = int(prog.get("total") or 0)
+        if comp == 0:
+            print(f"[eval {args.layer}] starting {tot} case(s)...", file=sys.stderr, flush=True)
+            return
+        pct = (comp / tot * 100.0) if tot > 0 else 0.0
+        cid = prog.get("current_case_id") or ""
+        st = prog.get("last_status") or ""
+        stage = prog.get("last_stage_path") or ""
+        ms = prog.get("last_duration_ms")
+        ms_s = f"{ms:.0f}ms" if isinstance(ms, (int, float)) else "-"
+        el = prog.get("elapsed_seconds") or 0.0
+        print(
+            f"[{comp}/{tot} {pct:5.1f}%] {cid} {st} ({stage}, {ms_s}) elapsed={el}s",
+            file=sys.stderr,
+            flush=True,
+        )
+
     if args.layer == "deterministic":
         summary = run_deterministic_eval(
             cases,
@@ -149,6 +168,7 @@ def _eval_cli(argv: list[str]) -> int:
             env=env_map,
             top_k=args.top_k,
             min_score=args.min_score,
+            on_progress=_cli_progress,
         )
         report["split"] = args.split
     else:
@@ -162,6 +182,7 @@ def _eval_cli(argv: list[str]) -> int:
             concurrency=args.concurrency,
             retry_errors=args.retry_errors,
             use_judge=bool(args.judge),
+            on_progress=_cli_progress,
         )
         report["split"] = args.split
 

@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import parse_qsl, quote, urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
@@ -147,6 +147,66 @@ _LIBRARIAN_TABS_SCRIPT = (
 _LIBRARIAN_SCRIPT_SHA256 = base64.b64encode(
     hashlib.sha256(_LIBRARIAN_TABS_SCRIPT.encode("utf-8")).digest()
 ).decode("ascii")
+_EVAL_PROGRESS_SCRIPT = (
+    "(function(){"
+    "var box=document.getElementById('eval-live-progress');"
+    "if(!box||box.getAttribute('data-running')!=='1')return;"
+    "var bar=document.getElementById('eval-prog-bar');"
+    "var lbl=document.getElementById('eval-prog-label');"
+    "var tm=document.getElementById('eval-prog-time');"
+    "var ps=document.getElementById('eval-prog-pass');"
+    "var fl=document.getElementById('eval-prog-fail');"
+    "var inf=document.getElementById('eval-prog-infra');"
+    "var lst=document.getElementById('eval-prog-last');"
+    "var fd=document.getElementById('eval-prog-feed');"
+    "var timer=null;"
+    "function mk(tag,cls,txt){var el=document.createElement(tag);if(cls)el.className=cls;if(txt!==undefined)el.textContent=String(txt);return el;}"
+    "function badgeCls(st){return st==='pass'?'badge good':(st==='infra_error'?'badge urgent':'badge ochre');}"
+    "function badgeTxt(st){return st==='pass'?'PASS':(st==='infra_error'?'INFRA_ERROR':'FAIL');}"
+    "function render(j){"
+    "var done=Number(j.completed||0),tot=Number(j.total_cases||0),pct=Number(j.pct||0);"
+    "if(bar)bar.style.setProperty('--w',Math.max(0,Math.min(100,pct)).toFixed(1)+'%');"
+    "if(lbl)lbl.textContent='已完成 '+done+' / '+tot+' 题（'+pct.toFixed(1)+'%）';"
+    "var elap=Number(j.elapsed_seconds||0).toFixed(1);"
+    "var eta=(j.eta_seconds!==null&&j.eta_seconds!==undefined)?' · 预计剩余约 '+Math.max(0,Math.round(Number(j.eta_seconds)))+'s':' · 计算预计耗时中…';"
+    "if(tm)tm.textContent='已耗时 '+elap+'s'+eta;"
+    "if(ps)ps.textContent='通过 '+Number(j.passed||0);"
+    "if(fl)fl.textContent='失败 '+Number(j.failed||0);"
+    "if(inf){var ic=Number(j.infra_errors||0);inf.textContent='infra_error '+ic;inf.className=ic>0?'badge urgent':'badge muted';}"
+    "if(lst){lst.textContent=j.current_case_id?('最近完成：'+j.current_case_id+' · '+(j.current_question||'')+'（'+(j.last_stage_path||'完成')+'）'):'正在初始化模型客户端与隔离临时 SQLite…';}"
+    "if(fd&&Array.isArray(j.recent_events)&&j.recent_events.length){"
+    "while(fd.firstChild)fd.removeChild(fd.firstChild);"
+    "j.recent_events.slice(0,8).forEach(function(ev){"
+    "var li=mk('li','eval-progress-feed-item');"
+    "li.appendChild(mk('span',badgeCls(ev.status),badgeTxt(ev.status)));"
+    "li.appendChild(mk('code','eval-code',ev.case_id||''));"
+    "li.appendChild(mk('span','eval-progress-feed-q',ev.question||'（无文本）'));"
+    "li.appendChild(mk('code','eval-code',ev.stage_path||'—'));"
+    "var ms=(ev.duration_ms!==null&&ev.duration_ms!==undefined)?Math.round(Number(ev.duration_ms))+' ms':'—';"
+    "li.appendChild(mk('span','panel-note',ms));"
+    "fd.appendChild(li);"
+    "});"
+    "}"
+    "}"
+    "function poll(){"
+    "fetch('/dashboard/eval/status',{credentials:'same-origin',cache:'no-store'})"
+    ".then(function(r){return r.ok?r.json():null;})"
+    ".then(function(d){"
+    "if(!d)return;"
+    "if(d.running&&d.job){render(d.job);return;}"
+    "if(timer)clearInterval(timer);"
+    "if(d.job&&d.job.status==='failed'){location.href='/dashboard/eval?tab=runs';return;}"
+    "var rid=d.latest_report_id?('&report_id='+encodeURIComponent(d.latest_report_id)):'';"
+    "location.href='/dashboard/eval?tab=runs'+rid;"
+    "}).catch(function(){});"
+    "}"
+    "poll();"
+    "timer=setInterval(poll,1500);"
+    "})();"
+)
+_EVAL_SCRIPT_SHA256 = base64.b64encode(
+    hashlib.sha256(_EVAL_PROGRESS_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -172,6 +232,14 @@ _LIBRARIAN_SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; style-src 'self' 'unsafe-inline'; "
         f"img-src 'self' data:; script-src 'sha256-{_LIBRARIAN_SCRIPT_SHA256}'; "
+        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    ),
+}
+_EVAL_SECURITY_HEADERS = {
+    **_SECURITY_HEADERS,
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data:; script-src 'sha256-{_EVAL_SCRIPT_SHA256}'; "
         "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
     ),
 }
@@ -2820,17 +2888,33 @@ def create_dashboard_router(
             notice_kind=notice_kind,
             current_username=principal.username,
         )
+        is_eval_running = bool(
+            tab == "runs"
+            and isinstance(running_job, Mapping)
+            and str(running_job.get("status") or "").lower() == "running"
+        )
         return _response(
             _page_frame(
                 principal=principal,
                 active="eval",
                 main=main_html,
                 footer="评测工作台",
+                script=_EVAL_PROGRESS_SCRIPT if is_eval_running else "",
                 extra_css=EVAL_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/eval"),
-            )
+            ),
+            headers=_EVAL_SECURITY_HEADERS if is_eval_running else _SECURITY_HEADERS,
         )
+
+    @router.get("/dashboard/eval/status")
+    async def eval_status_json(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        ws = _eval_workspace_from_request(request)
+        snapshot = await asyncio.to_thread(ws.get_job_status_snapshot)
+        return JSONResponse(snapshot, headers=_SECURITY_HEADERS)
 
     @router.post("/dashboard/eval/run")
     async def eval_run_action(request: Request) -> Response:
@@ -3010,7 +3094,7 @@ def create_dashboard_router(
                 footer="评测工作台",
                 extra_css=EVAL_EXTRA_CSS,
                 theme=_theme_from_request(request),
-                current_path=_current_path_from_request(request, default="/dashboard/eval"),
+                current_path=_current_path_from_request(request, default="/dashboard/eval?tab=sandbox"),
             )
         )
 

@@ -169,6 +169,61 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         self.assertNotIn("13900139000", cand_page.text)
         self.assertNotIn("oSecretOpenId123456789012345", cand_page.text)
 
+    def test_eval_live_progress_card_and_status_json_endpoint(self) -> None:
+        # Librarian blocked on status JSON endpoint
+        resp_lib = self.client.get("/dashboard/eval/status", headers=self.lib_headers)
+        self.assertEqual(resp_lib.status_code, 403)
+
+        # Simulate an active running E2E job with partial progress
+        self.workspace._running_job = {
+            "job_id": "job-144500",
+            "layer": "e2e",
+            "split": "dev",
+            "total_cases": 30,
+            "completed": 9,
+            "pct": 30.0,
+            "passed": 8,
+            "failed": 1,
+            "infra_errors": 0,
+            "elapsed_seconds": 18.0,
+            "eta_seconds": 42.0,
+            "current_case_id": "eval_009",
+            "current_question": "每位同学一次最多可以借几本书？",
+            "last_status": "pass",
+            "last_stage_path": "tier2_short",
+            "last_duration_ms": 1420.0,
+            "recent_events": [
+                {
+                    "case_id": "eval_009",
+                    "question": "每位同学一次最多可以借几本书？",
+                    "status": "pass",
+                    "stage_path": "tier2_short",
+                    "duration_ms": 1420.0,
+                }
+            ],
+            "started_at_utc8": "2026-11-30 14:45:00",
+            "status": "running",
+            "error": "",
+        }
+
+        status_resp = self.client.get("/dashboard/eval/status", headers=self.admin_headers)
+        self.assertEqual(status_resp.status_code, 200)
+        self.assertEqual(status_resp.headers.get("cache-control"), "no-store")
+        data = status_resp.json()
+        self.assertTrue(data["running"])
+        self.assertEqual(data["job"]["completed"], 9)
+        self.assertEqual(data["job"]["total_cases"], 30)
+        self.assertEqual(data["job"]["eta_seconds"], 42.0)
+
+        page = self.client.get("/dashboard/eval?tab=runs", headers=self.admin_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('id="eval-live-progress"', page.text)
+        self.assertIn("已完成 9 / 30 题（30.0%）", page.text)
+        self.assertIn("预计剩余约 42s", page.text)
+        self.assertIn("eval_009", page.text)
+        self.assertIn("fetch('/dashboard/eval/status'", page.text)
+        self.assertIn("sha256-", page.headers.get("content-security-policy", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

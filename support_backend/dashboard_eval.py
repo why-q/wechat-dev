@@ -915,6 +915,97 @@ EVAL_EXTRA_CSS: str = """
   }
 }
 
+.eval-progress-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--ochre-border);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, var(--ochre-soft) 0%, var(--surface) 55%);
+  display: grid;
+  gap: 10px;
+}
+
+.eval-progress-card--failed {
+  border-color: var(--rust-border);
+  background: linear-gradient(180deg, var(--rust-soft) 0%, var(--surface) 55%);
+}
+
+.eval-progress-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.eval-progress-bar-wrap {
+  display: grid;
+  gap: 5px;
+}
+
+.eval-progress-bar-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.eval-progress-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.eval-progress-fill {
+  display: block;
+  height: 100%;
+  width: var(--w, 0%);
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--green) 0%, var(--teal) 100%);
+  transition: width 0.35s ease;
+}
+
+.eval-progress-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--body-ink);
+}
+
+.eval-progress-feed {
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  border-top: 1px dashed var(--rule-strong);
+  background: var(--surface-tint);
+  border-radius: var(--radius-small);
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.eval-progress-feed-item {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.eval-progress-feed-q {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+}
+
 @media (max-width: 640px) {
   .eval-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -937,6 +1028,9 @@ EVAL_EXTRA_CSS: str = """
   }
   .eval-bubble-row {
     max-width: 100%;
+  }
+  .eval-progress-feed-item {
+    grid-template-columns: auto auto minmax(0, 1fr);
   }
 }
 """
@@ -1743,27 +1837,109 @@ def _render_runs_tab(
     cases: Sequence[EvalCase] = (),
 ) -> str:
     summary = _summarize_report(active_report, cases=cases)
-    is_running = isinstance(running_job, Mapping) and bool(running_job)
+    is_running = (
+        isinstance(running_job, Mapping)
+        and bool(running_job)
+        and str(running_job.get("status") or "running").strip().lower() == "running"
+    )
+    has_job_banner = isinstance(running_job, Mapping) and bool(running_job)
     disabled_attr = " disabled" if is_running else ""
 
     running_banner = ""
-    if is_running:
+    if has_job_banner:
         job_id = str(running_job.get("job_id") or "").strip()
         job_layer = str(running_job.get("layer") or "").strip()
         job_split = str(running_job.get("split") or "").strip()
         job_started = str(running_job.get("started_at_utc8") or "").strip()
-        job_status = str(running_job.get("status") or "running").strip()
+        job_status = str(running_job.get("status") or "running").strip().lower()
+        job_error = str(running_job.get("error") or "").strip()
+        job_total = max(0, _safe_int(running_job.get("total_cases"), 0))
+        job_done = max(0, _safe_int(running_job.get("completed"), 0))
+        job_pct = max(0.0, min(100.0, _safe_float(running_job.get("pct"), 0.0)))
+        if job_pct == 0.0 and job_total > 0 and job_done > 0:
+            job_pct = min(100.0, (job_done / job_total) * 100.0)
+        job_pass = max(0, _safe_int(running_job.get("passed"), 0))
+        job_fail = max(0, _safe_int(running_job.get("failed"), 0))
+        job_infra = max(0, _safe_int(running_job.get("infra_errors"), 0))
+        job_elapsed = max(0.0, _safe_float(running_job.get("elapsed_seconds"), 0.0))
+        job_eta_raw = running_job.get("eta_seconds")
+        eta_text = (
+            f"预计剩余约 {max(0.0, _safe_float(job_eta_raw)):.0f}s"
+            if job_eta_raw is not None
+            else ("计算预计耗时中…" if is_running else "")
+        )
+        cur_cid = str(running_job.get("current_case_id") or "").strip()
+        cur_q = str(running_job.get("current_question") or "").strip()
+        last_stage = str(running_job.get("last_stage_path") or "").strip()
+        last_text = (
+            f"{cur_cid} · {cur_q}（{last_stage or '处理中'}）"
+            if cur_cid
+            else "正在初始化模型客户端与隔离临时 SQLite…"
+        )
+
+        recent_raw = running_job.get("recent_events")
+        feed_lis: list[str] = []
+        if isinstance(recent_raw, Sequence) and not isinstance(recent_raw, (str, bytes)):
+            for ev in recent_raw[:8]:
+                if not isinstance(ev, Mapping):
+                    continue
+                ev_st = str(ev.get("status") or "").strip().lower()
+                ev_cid = str(ev.get("case_id") or "").strip()
+                ev_q = str(ev.get("question") or "（无文本）").strip()
+                ev_stage = str(ev.get("stage_path") or "—").strip()
+                ev_ms = _fmt_ms(ev.get("duration_ms"))
+                feed_lis.append(
+                    '<li class="eval-progress-feed-item">'
+                    f"{_status_badge_html(ev_st)}"
+                    f'<code class="eval-code">{_esc(ev_cid)}</code>'
+                    f'<span class="eval-progress-feed-q">{_esc(ev_q)}</span>'
+                    f'<code class="eval-code">{_esc(ev_stage)}</code>'
+                    f'<span class="panel-note">{_esc(ev_ms)}</span>'
+                    "</li>"
+                )
+        feed_html = (
+            f'<ul class="eval-progress-feed" id="eval-prog-feed">{"".join(feed_lis)}</ul>'
+            if feed_lis
+            else '<ul class="eval-progress-feed" id="eval-prog-feed"><li class="panel-note">等待首道题目完成…</li></ul>'
+        )
+        card_cls = "eval-progress-card eval-progress-card--failed" if job_status == "failed" else "eval-progress-card"
+        head_title = "后台评测任务异常中断" if job_status == "failed" else "后台评测任务运行中"
+        spinner_html = "" if job_status == "failed" else '<span class="eval-spinner" aria-hidden="true"></span>'
+        err_html = (
+            f'<p class="form-notice form-notice--error" role="alert">执行异常：{_esc(job_error)}</p>'
+            if job_error
+            else ""
+        )
         running_banner = (
-            '<div class="eval-running-banner" role="status">'
+            f'<div class="{card_cls}" id="eval-live-progress" data-running="{"1" if is_running else "0"}" role="status">'
+            '<div class="eval-progress-head">'
             '<div class="eval-running-info">'
-            '<span class="eval-spinner" aria-hidden="true"></span>'
-            f'<strong>后台评测任务运行中</strong>'
+            f"{spinner_html}"
+            f"<strong>{_esc(head_title)}</strong>"
             f'<code class="eval-code">{_esc(job_id or "job")}</code>'
             f'<span>{_esc(_LAYER_LABELS.get(job_layer, job_layer))} · {_esc(_SPLIT_LABELS.get(job_split, job_split))}</span>'
-            f'<span class="badge ochre">{_esc(job_status)}</span>'
+            f'<span class="badge {"urgent" if job_status == "failed" else "ochre"}" id="eval-prog-status">{_esc(job_status)}</span>'
             f'{f"<span>开始于 {_esc(job_started)}</span>" if job_started else ""}'
             "</div>"
             '<a class="button button--quiet button--xs" href="/dashboard/eval?tab=runs">刷新进度</a>'
+            "</div>"
+            f"{err_html}"
+            '<div class="eval-progress-bar-wrap">'
+            '<div class="eval-progress-bar-meta">'
+            f'<strong id="eval-prog-label">已完成 {job_done} / {job_total} 题（{job_pct:.1f}%）</strong>'
+            f'<span class="panel-note" id="eval-prog-time">已耗时 {job_elapsed:.1f}s{f" · {eta_text}" if eta_text else ""}</span>'
+            "</div>"
+            '<div class="eval-progress-track" aria-hidden="true">'
+            f'<span class="eval-progress-fill" id="eval-prog-bar" style="--w: {job_pct:.1f}%"></span>'
+            "</div>"
+            "</div>"
+            '<div class="eval-progress-stats">'
+            f'<span class="badge good" id="eval-prog-pass">通过 {job_pass}</span>'
+            f'<span class="badge urgent" id="eval-prog-fail">失败 {job_fail}</span>'
+            f'<span class="badge {"urgent" if job_infra > 0 else "muted"}" id="eval-prog-infra">infra_error {job_infra}</span>'
+            f'<span class="panel-note" id="eval-prog-last">最近完成：{_esc(last_text)}</span>'
+            "</div>"
+            f"{feed_html}"
             "</div>"
         )
 

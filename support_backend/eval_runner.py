@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .db import BatchSnapshot, FlushOutcome, SupportStore
 from .decision_client import (
@@ -142,6 +142,7 @@ def run_retrieval_eval(
     top_k: int = DEFAULT_TOP_K,
     min_score: float = DEFAULT_MIN_SCORE,
     retriever: Any | None = None,
+    on_progress: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Layer 2: Evaluate pure vector retrieval Hit@K & MRR@K against ``evidence_refs``."""
     eligible = [c for c in cases if c.expected_action == "answer" and c.evidence_refs]
@@ -161,8 +162,41 @@ def run_retrieval_eval(
     rr_sum = 0.0
     durations_ms: list[float] = []
     case_records: list[dict[str, Any]] = []
+    run_started = time.monotonic()
 
-    for case in eligible:
+    def _emit_progress(
+        *,
+        completed: int,
+        case_id: str = "",
+        question: str = "",
+        last_status: str = "",
+        last_stage: str = "",
+        last_ms: float | None = None,
+    ) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(
+                {
+                    "completed": completed,
+                    "total": len(eligible),
+                    "passed": hits,
+                    "failed": misses,
+                    "infra_errors": infra_errors,
+                    "current_case_id": case_id,
+                    "current_question": question[:60],
+                    "last_status": last_status,
+                    "last_stage_path": last_stage,
+                    "last_duration_ms": last_ms,
+                    "elapsed_seconds": round(time.monotonic() - run_started, 1),
+                }
+            )
+        except Exception:
+            pass
+
+    _emit_progress(completed=0)
+
+    for idx_case, case in enumerate(eligible, start=1):
         query_text = (
             f"{case.fixture.original_question}\n补充说明：{case.question}"
             if case.fixture.kind == "active_clarification"
@@ -199,6 +233,14 @@ def run_retrieval_eval(
                     "reasons": [f"retrieval error: {err_tag}"],
                     "error": err_tag,
                 }
+            )
+            _emit_progress(
+                completed=idx_case,
+                case_id=case.case_id,
+                question=case.question,
+                last_status="infra_error",
+                last_stage="retrieval_infra_error",
+                last_ms=duration_ms,
             )
             continue
 
@@ -287,6 +329,14 @@ def run_retrieval_eval(
                 "retrieved": retrieved_summary,
                 "reasons": miss_reasons,
             }
+        )
+        _emit_progress(
+            completed=idx_case,
+            case_id=case.case_id,
+            question=case.question,
+            last_status="pass" if hit else "fail",
+            last_stage=f"retrieval_hit@{matched_rank}" if hit else "retrieval_miss",
+            last_ms=duration_ms,
         )
 
     hit_rate = (hits / evaluated) if evaluated > 0 else 0.0
@@ -467,6 +517,7 @@ def run_e2e_eval(
     knowledge_responder: Any | None = None,
     judge_llm: Any | None = None,
     require_decision_model: bool = True,
+    on_progress: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Layer 3: End-to-end Filter + SupportResponder evaluation in isolated temporary SQLite stores."""
     env_map: Mapping[str, str] = dict(os.environ) if env is None else dict(env)
@@ -497,9 +548,61 @@ def run_e2e_eval(
 
     max_attempts = 1 + max(0, int(retry_errors))
     max_concurrency = max(1, int(concurrency))
+    run_started = time.monotonic()
+    total_count = len(cases)
+    progress_state = {"completed": 0, "passed": 0, "failed": 0, "infra_errors": 0}
+
+    def _emit_e2e_progress(
+        *,
+        case_id: str = "",
+        question: str = "",
+        last_status: str = "",
+        last_stage: str = "",
+        last_ms: float | None = None,
+    ) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(
+                {
+                    "completed": progress_state["completed"],
+                    "total": total_count,
+                    "passed": progress_state["passed"],
+                    "failed": progress_state["failed"],
+                    "infra_errors": progress_state["infra_errors"],
+                    "current_case_id": case_id,
+                    "current_question": question[:60],
+                    "last_status": last_status,
+                    "last_stage_path": last_stage,
+                    "last_duration_ms": last_ms,
+                    "elapsed_seconds": round(time.monotonic() - run_started, 1),
+                }
+            )
+        except Exception:
+            pass
+
+    _emit_e2e_progress()
 
     async def _run_all() -> list[dict[str, Any]]:
         sem = asyncio.Semaphore(max_concurrency)
+
+        def _record_done(case: EvalCase, rec: Mapping[str, Any]) -> None:
+            progress_state["completed"] += 1
+            st = str(rec.get("status") or "")
+            if st == "pass":
+                progress_state["passed"] += 1
+            elif st == "infra_error":
+                progress_state["infra_errors"] += 1
+            else:
+                progress_state["failed"] += 1
+            ms_val = rec.get("triage_duration_ms")
+            _emit_e2e_progress(
+                case_id=case.case_id,
+                question=case.question,
+                last_status=st,
+                last_stage=str(rec.get("stage_path") or ""),
+                last_ms=float(ms_val) if isinstance(ms_val, (int, float)) else None,
+            )
 
         async def _eval_one(idx: int, case: EvalCase) -> dict[str, Any]:
             async with sem:
@@ -515,21 +618,25 @@ def run_e2e_eval(
                     record = grading.to_dict()
                     record.update(
                         {
+                            "question": case.question,
                             "filter_category": decision.category,
                             "decision_route": "",
                             "decision_preset_id": "",
                             "decision_confidence": None,
                             "decision_duration_ms": None,
-                            "triage_duration_ms": None,
+                            "triage_duration_ms": 0.0,
+                            "total_ms": 0.0,
                             "preset_id": "",
                             "source_url": "",
                             "section_title": "",
-                            "create_staff_todo": False,
+                            "create_staff_todo": decision.category == "emergency",
                             "reply_preview": "",
                             "attempts": 1,
                             "abstain_reason": case.abstain_reason,
+                            "gap_topic": case.gap_topic,
                         }
                     )
+                    _record_done(case, record)
                     return record
 
                 final_record: dict[str, Any] = {}
@@ -589,6 +696,7 @@ def run_e2e_eval(
                                     "case_id": case.case_id,
                                     "split": case.split,
                                     "category": case.category,
+                                    "question": case.question,
                                     "status": "infra_error",
                                     "expected_action": case.expected_action,
                                     "actual_action": "infra_error",
@@ -602,6 +710,7 @@ def run_e2e_eval(
                                     "decision_confidence": None,
                                     "decision_duration_ms": None,
                                     "triage_duration_ms": triage_duration_ms,
+                                    "total_ms": triage_duration_ms,
                                     "preset_id": "",
                                     "source_url": "",
                                     "section_title": "",
@@ -609,6 +718,7 @@ def run_e2e_eval(
                                     "reply_preview": "",
                                     "attempts": attempt,
                                     "abstain_reason": case.abstain_reason,
+                                    "gap_topic": case.gap_topic,
                                 }
                                 continue
                         finally:
@@ -630,12 +740,14 @@ def run_e2e_eval(
                     final_record = grading.to_dict()
                     final_record.update(
                         {
+                            "question": case.question,
                             "filter_category": decision.category,
                             "decision_route": plan.decision_route,
                             "decision_preset_id": plan.decision_preset_id,
                             "decision_confidence": plan.decision_confidence,
                             "decision_duration_ms": plan.decision_duration_ms,
                             "triage_duration_ms": triage_duration_ms,
+                            "total_ms": triage_duration_ms,
                             "preset_id": plan.preset_id,
                             "source_url": plan.source_url,
                             "section_title": plan.section_title,
@@ -643,6 +755,7 @@ def run_e2e_eval(
                             "reply_preview": final_reply_text[:240],
                             "attempts": attempt,
                             "abstain_reason": case.abstain_reason,
+                            "gap_topic": case.gap_topic,
                         }
                     )
                     if grading.status != "infra_error":
@@ -661,6 +774,7 @@ def run_e2e_eval(
                     final_record["judge_verdict"] = verdict
                     final_record["judge_reason"] = reason
 
+                _record_done(case, final_record)
                 return final_record
 
         tasks = [_eval_one(idx, case) for idx, case in enumerate(cases, start=1)]
