@@ -45,6 +45,7 @@ from .dashboard_charts import (
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
 from .dashboard_librarian import render_librarian_queue_panel, render_librarian_workbench
+from .dashboard_models import MODELS_EXTRA_CSS, render_models_config_page
 from .dashboard_monitor import (
     MONITOR_EXTRA_CSS,
     MONITOR_SCRIPT,
@@ -76,6 +77,8 @@ from .dashboard_rag import (
 from .db import SupportStore
 from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
 from .eval_workspace import EvalWorkspace
+from .llm_client import UnifiedModelRouter
+from .model_config import CANONICAL_SLOTS, ModelRegistry
 from .monitor import (
     AI_DEEP_SERVICE_KEYS,
     BUILTIN_SERVICE_KEYS,
@@ -92,6 +95,7 @@ from .preset_workflow import (
     audit_preset_for_publish,
     evaluate_and_generate_preset_proposal,
     generate_preset_proposal,
+    make_preset_llm_fn,
 )
 from .presets import PresetCatalog, write_dynamic_preset
 from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
@@ -1138,6 +1142,13 @@ _NAV_ICONS = {
         '<polyline points="1.5 8.5 4.2 8.5 6.1 3.2 9.4 12.8 11.4 8.5 14.5 8.5"/>'
         "</svg>"
     ),
+    "models": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<rect x="4.5" y="4.5" width="7" height="7" rx="1.2"/>'
+        '<path d="M6.5 2v2.5M9.5 2v2.5M6.5 11.5V14M9.5 11.5V14M2 6.5h2.5M2 9.5h2.5M11.5 6.5H14M11.5 9.5H14"/>'
+        "</svg>"
+    ),
 }
 
 _SIDEBAR_COLLAPSE_ICON_SVG = (
@@ -1250,6 +1261,8 @@ def _page_frame(
         nav_items.append(("rag", "/dashboard/admin/rag", "RAG 文档"))
     if principal.is_admin:
         nav_items.append(("eval", "/dashboard/eval", "评测工作台"))
+    if principal.is_admin:
+        nav_items.append(("models", "/dashboard/admin/models", "模型配置"))
     if principal.is_admin:
         nav_items.append(("users", "/dashboard/admin/users", "账号权限"))
 
@@ -3871,6 +3884,11 @@ def create_dashboard_router(
             return _redirect_presets("invalid", tab="draft")
 
         catalog = _active_preset_catalog(request)
+        effective_auditor_fn = preset_auditor_llm_fn
+        if effective_auditor_fn is None:
+            app_router = getattr(request.app.state, "model_router", None)
+            if isinstance(app_router, UnifiedModelRouter) and app_router.is_slot_ready("preset_workflow"):
+                effective_auditor_fn = make_preset_llm_fn(app_router)
         audit = await asyncio.to_thread(
             audit_preset_for_publish,
             mode=mode,
@@ -3881,7 +3899,7 @@ def create_dashboard_router(
             applicability=applicability,
             body=body,
             catalog=catalog,
-            llm_fn=preset_auditor_llm_fn,
+            llm_fn=effective_auditor_fn,
         )
         store.set_preset_draft_review(
             draft_id,
@@ -3984,6 +4002,30 @@ def create_dashboard_router(
             removed_total += store.remove_allowlist(reader_id, account_id=account_id)
         return _redirect_admin("batch-removed" if removed_total > 0 else "not-found")
 
+    def _model_registry_and_router_from_request(
+        request: Request,
+    ) -> tuple[ModelRegistry, UnifiedModelRouter]:
+        reg = getattr(request.app.state, "model_registry", None)
+        router_obj = getattr(request.app.state, "model_router", None)
+        if isinstance(reg, ModelRegistry) and isinstance(router_obj, UnifiedModelRouter):
+            return reg, router_obj
+        root = Path(__file__).resolve().parents[1]
+        store = _store_from_request(request)
+        cfg_raw = os.environ.get("SUPPORT_MODELS_CONFIG_PATH", "").strip()
+        if cfg_raw:
+            cfg_path = Path(cfg_raw)
+        elif store is not None and getattr(store, "db_path", None):
+            cfg_path = Path(store.db_path).parent / "models.json"
+        else:
+            cfg_path = root / "data" / "models.json"
+        if not isinstance(reg, ModelRegistry):
+            reg = ModelRegistry(cfg_path)
+            request.app.state.model_registry = reg
+        if not isinstance(router_obj, UnifiedModelRouter):
+            router_obj = UnifiedModelRouter(reg)
+            request.app.state.model_router = router_obj
+        return reg, router_obj
+
     def _eval_workspace_from_request(request: Request) -> EvalWorkspace:
         existing = getattr(request.app.state, "eval_workspace", None)
         if isinstance(existing, EvalWorkspace):
@@ -3991,6 +4033,7 @@ def create_dashboard_router(
         root = Path(__file__).resolve().parents[1]
         store = _store_from_request(request)
         responder = _responder_from_request(request)
+        _, model_router = _model_registry_and_router_from_request(request)
         static_cases_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
         static_cases_path = (
             Path(static_cases_raw)
@@ -4021,6 +4064,7 @@ def create_dashboard_router(
             index_dir=index_dir,
             dynamic_presets_dir=dyn_presets,
             db_path=db_path,
+            model_router=model_router,
         )
         request.app.state.eval_workspace = ws
         return ws
@@ -4424,6 +4468,225 @@ def create_dashboard_router(
             "scanned",
             tab="candidates",
             msg=f"共提取 {summary.get('exported_count', 0)} 条去重脱敏样本",
+        )
+
+    def _redirect_models(result: str, *, msg: str = "") -> RedirectResponse:
+        params = [f"result={quote(result, safe='-_')}"]
+        if msg:
+            params.append(f"msg={quote(msg[:200], safe='')}")
+        return RedirectResponse(
+            "/dashboard/admin/models?" + "&".join(params),
+            status_code=303,
+            headers=_SECURITY_HEADERS,
+        )
+
+    def _models_notice(result: str, msg: str = "") -> tuple[str, str]:
+        mapping: dict[str, tuple[str, str]] = {
+            "slots-saved": ("业务槽位主备组合已写入 models.json 并立即热生效。", "success"),
+            "model-saved": ("模型配置已保存至 models.json 并立即热生效。", "success"),
+            "model-deleted": ("模型已删除，关联槽位已自动清理。", "success"),
+            "provider-saved": ("提供商配置已保存（密钥以 0600 权限受限落盘，永不明文回显）。", "success"),
+            "provider-deleted": ("提供商已删除。", "success"),
+            "error": (msg or "保存失败，请检查表单字段与引用关系。", "error"),
+        }
+        if result in mapping:
+            text, kind = mapping[result]
+            if msg and result != "error":
+                return f"{text}（{msg}）", kind
+            return text, kind
+        return "", "info"
+
+    @router.get("/dashboard/admin/models", response_class=HTMLResponse)
+    async def admin_models_page(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        reg, _ = _model_registry_and_router_from_request(request)
+        cfg = await asyncio.to_thread(reg.get_config)
+        edit_provider = (request.query_params.get("edit_provider") or "").strip()
+        edit_model = (request.query_params.get("edit_model") or "").strip()
+        result_code = (request.query_params.get("result") or "").strip()
+        result_msg = (request.query_params.get("msg") or "").strip()
+        notice, notice_kind = _models_notice(result_code, result_msg)
+        main_html = render_models_config_page(
+            config=cfg,
+            config_path=str(reg.config_path),
+            edit_provider_id=edit_provider,
+            edit_model_id=edit_model,
+            notice=notice,
+            notice_kind=notice_kind,
+            current_username=principal.username,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="models",
+                main=main_html,
+                footer="模型配置",
+                extra_css=MODELS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/models"),
+                open_case_counts=_open_case_counts(_store_from_request(request)),
+            ),
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/models/slots")
+    async def admin_models_save_slots(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=64)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        reg, _ = _model_registry_and_router_from_request(request)
+        raw_slots: dict[str, dict[str, Any]] = {}
+        for slot_name in CANONICAL_SLOTS:
+            primary = form.get(f"slot_{slot_name}_primary", "").strip()
+            fb1 = form.get(f"slot_{slot_name}_fallback1", "").strip()
+            fb2 = form.get(f"slot_{slot_name}_fallback2", "").strip()
+            fallbacks = [x for x in (fb1, fb2) if x and x != primary]
+            raw_slots[slot_name] = {"primary": primary, "fallbacks": fallbacks}
+        try:
+            await asyncio.to_thread(reg.update_slots, raw_slots)
+        except Exception as exc:
+            return _redirect_models("error", msg=str(exc))
+        return _redirect_models("slots-saved")
+
+    @router.post("/dashboard/admin/models/model/save")
+    async def admin_models_save_model(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form_multidict(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=32)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        reg, _ = _model_registry_and_router_from_request(request)
+
+        def _first(key: str, default: str = "") -> str:
+            vals = form.get(key)
+            return vals[0].strip() if vals else default
+
+        caps = [c.strip().lower() for c in form.get("cap", []) if c.strip()]
+        enabled = _first("enabled", "") in ("1", "true", "on", "yes")
+        raw_model = {
+            "id": _first("id"),
+            "name": _first("name") or _first("id"),
+            "provider_id": _first("provider_id"),
+            "model_name": _first("model_name"),
+            "capabilities": caps or ["chat"],
+            "reasoning_effort": _first("reasoning_effort", "default") or "default",
+            "reasoning_style": _first("reasoning_style", "openai_reasoning_effort") or "openai_reasoning_effort",
+            "timeout_seconds": _first("timeout_seconds") or None,
+            "temperature": _first("temperature") or None,
+            "enabled": enabled,
+        }
+        try:
+            await asyncio.to_thread(reg.upsert_model, raw_model)
+        except Exception as exc:
+            return _redirect_models("error", msg=str(exc))
+        return _redirect_models("model-saved")
+
+    @router.post("/dashboard/admin/models/model/delete")
+    async def admin_models_delete_model(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_FORM_BYTES, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        reg, _ = _model_registry_and_router_from_request(request)
+        try:
+            await asyncio.to_thread(reg.delete_model, form.get("model_id", "").strip())
+        except Exception as exc:
+            return _redirect_models("error", msg=str(exc))
+        return _redirect_models("model-deleted")
+
+    @router.post("/dashboard/admin/models/provider/save")
+    async def admin_models_save_provider(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        reg, _ = _model_registry_and_router_from_request(request)
+        try:
+            timeout_raw = form.get("default_timeout_seconds", "").strip()
+            protocol = form.get("protocol", "openai_chat").strip().lower()
+            default_timeout = float(timeout_raw) if timeout_raw else (3.0 if protocol == "systemone" else 20.0)
+            enabled = form.get("enabled", "").strip().lower() in ("1", "true", "on", "yes")
+            await asyncio.to_thread(
+                reg.upsert_provider,
+                provider_id=form.get("id", "").strip(),
+                name=form.get("name", "").strip() or form.get("id", "").strip(),
+                protocol=protocol,
+                base_url=form.get("base_url", "").strip(),
+                api_key=form.get("api_key", "").strip(),
+                default_timeout_seconds=default_timeout,
+                enabled=enabled,
+            )
+        except Exception as exc:
+            return _redirect_models("error", msg=str(exc))
+        return _redirect_models("provider-saved")
+
+    @router.post("/dashboard/admin/models/provider/delete")
+    async def admin_models_delete_provider(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_FORM_BYTES, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        reg, _ = _model_registry_and_router_from_request(request)
+        try:
+            await asyncio.to_thread(reg.delete_provider, form.get("provider_id", "").strip())
+        except Exception as exc:
+            return _redirect_models("error", msg=str(exc))
+        return _redirect_models("provider-deleted")
+
+    @router.post("/dashboard/admin/models/probe", response_class=HTMLResponse)
+    async def admin_models_probe(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_FORM_BYTES, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        reg, router_obj = _model_registry_and_router_from_request(request)
+        model_id = form.get("model_id", "").strip()
+        probe_res = await asyncio.to_thread(router_obj.probe_model, model_id)
+        cfg = await asyncio.to_thread(reg.get_config)
+        main_html = render_models_config_page(
+            config=cfg,
+            config_path=str(reg.config_path),
+            probe_result=probe_res,
+            current_username=principal.username,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="models",
+                main=main_html,
+                footer="模型配置",
+                extra_css=MODELS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/models"),
+                open_case_counts=_open_case_counts(_store_from_request(request)),
+            ),
+            headers=_PAGE_SECURITY_HEADERS,
         )
 
     return router
