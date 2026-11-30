@@ -70,6 +70,9 @@ from .presets import PresetCatalog, write_dynamic_preset
 
 _SESSION_COOKIE_NAME = "library_dashboard_session"
 _SESSION_TTL_SECONDS = 12 * 3600
+_THEME_COOKIE_NAME = "library_dashboard_theme"
+_THEME_TTL_SECONDS = 365 * 24 * 3600
+_VALID_THEMES = frozenset({"system", "light", "dark"})
 _MAX_REPLY_UTF8_BYTES = 1800
 
 _ADMIN_ALLOWLIST_SCRIPT = (
@@ -181,12 +184,9 @@ _TRASH_ICON_SVG = (
     '<path d="M6.6 7v4.2M9.4 7v4.2"/>'
     "</svg>"
 )
-_FAVICON_DATA_URI = (
-    "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E"
-    "%3Crect width=%2732%27 height=%2732%27 rx=%275%27 fill=%27%231e4334%27/%3E"
-    "%3Ctext x=%2716%27 y=%2722%27 text-anchor=%27middle%27 font-size=%2718%27 "
-    "font-family=%27sans-serif%27 fill=%27%23fcfbf7%27%3E%E9%A6%86%3C/text%3E%3C/svg%3E"
-)
+_STU_LOGO_COLOR_URL = "/dashboard/static/assets/stu-logo-color.png"
+_STU_LOGO_WHITE_URL = "/dashboard/static/assets/stu-logo-white.png"
+_FAVICON_DATA_URI = _STU_LOGO_COLOR_URL
 _MAX_FORM_BYTES = 4096
 _MAX_RICH_FORM_BYTES = 65536
 _MAX_UPLOAD_REQUEST_BYTES = 4 * 1024 * 1024
@@ -202,7 +202,7 @@ _COLOR_CLASS_TO_STROKE = {
     "c-rust": "var(--rust)",
     "c-ink": "var(--ink)",
     "c-slate": "var(--slate)",
-    "c-muted": "oklch(0.76 0.015 110)",
+    "c-muted": "var(--c-muted-bg)",
 }
 
 PresetLlmFn = Callable[[str, str], dict[str, Any]]
@@ -272,10 +272,77 @@ def _inline_css_tag(*, extra_css: str = "") -> str:
 _DASHBOARD_SERIF_FONT = "noto-serif-sc-600-subset.woff2"
 # Exact-filename whitelist for /dashboard/static/fonts/{name} -> media type.
 _DASHBOARD_FONT_FILES: dict[str, str] = {_DASHBOARD_SERIF_FONT: "font/woff2"}
+# Exact-filename whitelist for /dashboard/static/assets/{name} -> media type.
+_DASHBOARD_ASSET_FILES: dict[str, str] = {
+    "stu-logo-color.png": "image/png",
+    "stu-logo-white.png": "image/png",
+}
 _FONT_HEADERS = {
     "Cache-Control": "public, max-age=2592000, immutable",
     "X-Content-Type-Options": "nosniff",
 }
+
+
+def _find_asset_path(name: str) -> Path | None:
+    if name not in _DASHBOARD_ASSET_FILES:
+        return None
+    candidate = Path(__file__).with_name("assets") / name
+    try:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
+@lru_cache(maxsize=8)
+def _load_asset_cached(path_str: str, mtime_ns: int, size: int) -> bytes:
+    del mtime_ns, size
+    return Path(path_str).read_bytes()
+
+
+def _normalize_theme(value: str | None) -> str:
+    cleaned = (value or "").strip().lower()
+    return cleaned if cleaned in _VALID_THEMES else "system"
+
+
+def _theme_from_request(request: Request) -> str:
+    return _normalize_theme(request.cookies.get(_THEME_COOKIE_NAME))
+
+
+def _current_path_from_request(request: Request, *, default: str = "/dashboard/librarian") -> str:
+    raw = request.url.path
+    if request.url.query:
+        raw = f"{raw}?{request.url.query}"
+    return _safe_next_path(raw, default=default)
+
+
+def _theme_meta_tags(theme: str) -> str:
+    safe_theme = _normalize_theme(theme)
+    if safe_theme == "dark":
+        return (
+            '  <meta name="color-scheme" content="dark">\n'
+            '  <meta name="theme-color" content="#1a1917">'
+        )
+    if safe_theme == "light":
+        return (
+            '  <meta name="color-scheme" content="light">\n'
+            '  <meta name="theme-color" content="#f1ede3">'
+        )
+    return (
+        '  <meta name="color-scheme" content="light dark">\n'
+        '  <meta name="theme-color" content="#f1ede3" media="(prefers-color-scheme: light)">\n'
+        '  <meta name="theme-color" content="#1a1917" media="(prefers-color-scheme: dark)">'
+    )
+
+
+def _render_brand_logo(size: int = 32) -> str:
+    return (
+        '<span class="brand-mark" aria-hidden="true">'
+        f'<img class="brand-logo brand-logo--light" src="{_STU_LOGO_COLOR_URL}" alt="" width="{size}" height="{size}">'
+        f'<img class="brand-logo brand-logo--dark" src="{_STU_LOGO_WHITE_URL}" alt="" width="{size}" height="{size}">'
+        "</span>"
+    )
 
 
 def _font_candidates(name: str) -> tuple[Path, ...]:
@@ -675,6 +742,52 @@ _SIDEBAR_CLOSE_ICON_SVG = (
     '<path d="M4 4l8 8M12 4l-8 8"/>'
     "</svg>"
 )
+_THEME_ICONS = {
+    "light": (
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<circle cx="8" cy="8" r="3"/>'
+        '<path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>'
+        "</svg>"
+    ),
+    "dark": (
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.6 5.6 0 1 0 7.3 7.3Z"/>'
+        "</svg>"
+    ),
+    "system": (
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<rect x="2" y="2.5" width="12" height="8.5" rx="1.2"/>'
+        '<path d="M5.5 13.5h5M8 11v2.5"/>'
+        "</svg>"
+    ),
+}
+
+
+def _render_theme_switcher(*, theme: str, next_path: str) -> str:
+    active = _normalize_theme(theme)
+    safe_next = _safe_next_path(next_path, default="/dashboard/librarian")
+    options = (
+        ("light", "白天", "切换到白天模式"),
+        ("dark", "黑夜", "切换到黑夜模式"),
+        ("system", "系统", "跟随系统外观"),
+    )
+    buttons = []
+    for value, label, title in options:
+        pressed = "true" if active == value else "false"
+        buttons.append(
+            f'<button class="theme-opt" type="submit" name="theme" value="{value}" '
+            f'aria-pressed="{pressed}" title="{title}">'
+            f'{_THEME_ICONS[value]}<span>{label}</span></button>'
+        )
+    return (
+        '<form class="theme-switcher" method="post" action="/dashboard/theme" aria-label="外观模式切换">'
+        f'<input type="hidden" name="next" value="{_escape(safe_next)}">'
+        f'{"".join(buttons)}'
+        "</form>"
+    )
 
 
 def _page_frame(
@@ -685,6 +798,8 @@ def _page_frame(
     footer: str,
     script: str = "",
     extra_css: str = "",
+    theme: str = "system",
+    current_path: str = "/dashboard/librarian",
 ) -> str:
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -717,16 +832,20 @@ def _page_frame(
     user_label = principal.display_name or principal.username
     avatar_char = (user_label or "馆")[:1].upper()
     role_text = "管理员" if principal.is_admin else "馆员"
+    safe_theme = _normalize_theme(theme)
+    theme_meta = _theme_meta_tags(safe_theme)
+    brand_logo_sidebar = _render_brand_logo(32)
+    brand_logo_mobile = _render_brand_logo(26)
+    theme_switcher = _render_theme_switcher(theme=safe_theme, next_path=current_path)
     return f"""<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="{safe_theme}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#163024">
+{theme_meta}
   <meta name="referrer" content="strict-origin">{font_preload_line}
   <title>图书馆智能客服 · {_escape(footer)}</title>
-  <link rel="icon" href="{_FAVICON_DATA_URI}">
+  <link rel="icon" type="image/png" href="{_FAVICON_DATA_URI}">
   {style_tag}
 </head>
 <body>
@@ -738,7 +857,7 @@ def _page_frame(
       <div class="sidebar-top">
         <div class="sidebar-brand-row">
           <a class="brand" href="{home_href}" aria-label="图书馆智能客服，工作台">
-            <span class="brand-mark" aria-hidden="true">馆</span>
+            {brand_logo_sidebar}
             <span class="brand-copy">
               <span class="brand-name">图书馆智能客服</span>
               <span class="brand-sub">汕头大学图书馆</span>
@@ -752,6 +871,7 @@ def _page_frame(
         <nav class="role-switch" aria-label="工作视图">{navigation}</nav>
       </div>
       <div class="masthead-right sidebar-footer">
+        {theme_switcher}
         <div class="nav-user">
           <span class="nav-avatar" aria-hidden="true">{_escape(avatar_char)}</span>
           <div class="nav-user-meta">
@@ -773,7 +893,7 @@ def _page_frame(
             <span class="sidebar-open-label">展开侧边栏</span>
           </label>
           <a class="mobile-brand" href="{home_href}" aria-label="图书馆智能客服，工作台">
-            <span class="brand-mark" aria-hidden="true">馆</span>
+            {brand_logo_mobile}
             <span class="brand-name">图书馆智能客服</span>
           </a>
           <span class="mobile-page-label">{_escape(active_label)}</span>
@@ -1043,6 +1163,8 @@ def _admin_dashboard(
     *,
     principal: DashboardPrincipal,
     result: str = "",
+    theme: str = "system",
+    current_path: str = "/dashboard/admin",
 ) -> str:
     metrics = store.overview_metrics()
     analytics = store.dashboard_admin_analytics()
@@ -1066,6 +1188,8 @@ def _admin_dashboard(
         main=main,
         footer="管理员工作视图",
         script=_ADMIN_ALLOWLIST_SCRIPT,
+        theme=theme,
+        current_path=current_path,
     )
 
 
@@ -1113,6 +1237,8 @@ def _librarian_dashboard(
     active_view: str = "all",
     show_closed: bool = False,
     result: str = "",
+    theme: str = "system",
+    current_path: str = "/dashboard/librarian",
 ) -> str:
     view = active_view if active_view in _VALID_LIBRARIAN_VIEWS else "all"
     can_reply = principal.has_permission(PERM_REPLY_READER)
@@ -1176,6 +1302,8 @@ def _librarian_dashboard(
         main=main,
         footer="馆员工作视图",
         script=_LIBRARIAN_TABS_SCRIPT,
+        theme=theme,
+        current_path=current_path,
     )
 
 
@@ -1525,6 +1653,46 @@ def create_dashboard_router(
             return _plain_error(404, "not found")
         return Response(content=content, media_type=media_type, headers=_FONT_HEADERS)
 
+    @router.get("/dashboard/static/assets/{name}")
+    async def dashboard_asset(request: Request, name: str) -> Response:
+        if not _secure_public_request(request, settings):
+            return _plain_error(404, "not found")
+        media_type = _DASHBOARD_ASSET_FILES.get(name)
+        if media_type is None:
+            return _plain_error(404, "not found")
+        asset_path = _find_asset_path(name)
+        if asset_path is None:
+            return _plain_error(404, "not found")
+        try:
+            stat = asset_path.stat()
+            content = _load_asset_cached(str(asset_path), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return _plain_error(404, "not found")
+        return Response(content=content, media_type=media_type, headers=_FONT_HEADERS)
+
+    @router.post("/dashboard/theme")
+    async def switch_theme(request: Request) -> Response:
+        if not _secure_public_request(request, settings):
+            return _plain_error(404, "not found")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=2048, max_fields=6)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        theme = _normalize_theme(form.get("theme"))
+        dest = _safe_next_path(form.get("next", ""), default="/dashboard/librarian")
+        resp = RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
+        resp.set_cookie(
+            key=_THEME_COOKIE_NAME,
+            value=theme,
+            max_age=_THEME_TTL_SECONDS,
+            path="/dashboard/",
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+        return resp
+
     @router.get("/dashboard/login")
     async def login_page(request: Request) -> Response:
         if not _secure_public_request(request, settings):
@@ -1540,6 +1708,8 @@ def create_dashboard_router(
             "invalid": "账号或密码错误，或该账号已被停用。",
             "disabled": "该账号已被停用，请联系管理员。",
         }
+        theme = _theme_from_request(request)
+        current_path = _current_path_from_request(request, default="/dashboard/login")
         return _response(
             render_login_page(
                 next_path=next_path,
@@ -1547,6 +1717,9 @@ def create_dashboard_router(
                 style_tag=_inline_css_tag(),
                 favicon_uri=_FAVICON_DATA_URI,
                 font_preload_tag=_font_preload_tag(),
+                theme=theme,
+                brand_logo_html=_render_brand_logo(40),
+                theme_switcher_html=_render_theme_switcher(theme=theme, next_path=current_path),
             )
         )
 
@@ -1568,6 +1741,7 @@ def create_dashboard_router(
         next_path = _safe_next_path(form.get("next", ""), default="")
         principal = _verify_credentials(username, password, settings=settings, store=store)
         if principal is None:
+            theme = _theme_from_request(request)
             return _response(
                 render_login_page(
                     next_path=next_path or "/dashboard/librarian",
@@ -1575,6 +1749,9 @@ def create_dashboard_router(
                     style_tag=_inline_css_tag(),
                     favicon_uri=_FAVICON_DATA_URI,
                     font_preload_tag=_font_preload_tag(),
+                    theme=theme,
+                    brand_logo_html=_render_brand_logo(40),
+                    theme_switcher_html=_render_theme_switcher(theme=theme, next_path="/dashboard/login"),
                 ),
                 status_code=401,
             )
@@ -1653,6 +1830,8 @@ def create_dashboard_router(
                 active_view=active_view,
                 show_closed=show_closed,
                 result=result,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/librarian"),
             ),
             headers=_LIBRARIAN_SECURITY_HEADERS,
         )
@@ -1995,6 +2174,8 @@ def create_dashboard_router(
                 store,
                 principal=principal,
                 result=request.query_params.get("result", ""),
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin"),
             ),
             headers=_ADMIN_SECURITY_HEADERS,
         )
@@ -2039,6 +2220,8 @@ def create_dashboard_router(
                 main=main,
                 footer="RAG 文档库",
                 extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
             )
         )
 
@@ -2116,7 +2299,16 @@ def create_dashboard_router(
                 notice_kind=notice_kind,
             )
         )
-        return _response(_page_frame(principal=principal, active="users", main=main, footer="账号权限管理"))
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="users",
+                main=main,
+                footer="账号权限管理",
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/users"),
+            )
+        )
 
     @router.post("/dashboard/admin/users/create")
     async def admin_create_user(request: Request) -> Response:
@@ -2243,7 +2435,16 @@ def create_dashboard_router(
                 notice_kind=notice_kind,
             )
         )
-        return _response(_page_frame(principal=principal, active="presets", main=main, footer="标准模板审核"))
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="presets",
+                main=main,
+                footer="标准模板审核",
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/presets"),
+            )
+        )
 
     @router.post("/dashboard/presets/drafts/{draft_id}/save")
     async def mutate_preset_draft(request: Request, draft_id: int) -> Response:
@@ -2626,6 +2827,8 @@ def create_dashboard_router(
                 main=main_html,
                 footer="评测工作台",
                 extra_css=EVAL_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/eval"),
             )
         )
 
@@ -2806,6 +3009,8 @@ def create_dashboard_router(
                 main=main_html,
                 footer="评测工作台",
                 extra_css=EVAL_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/eval"),
             )
         )
 

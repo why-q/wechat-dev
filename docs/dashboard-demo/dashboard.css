@@ -16,20 +16,26 @@
 
 :root {
   color-scheme: light;
-  /* Shell: bookcloth green with gilt lettering (Reading Room) */
-  --sidebar-bg: oklch(0.285 0.040 163);
-  --sidebar-surface: oklch(0.345 0.042 163);
-  --sidebar-hover: oklch(0.318 0.040 163);
-  --sidebar-border: oklch(0.355 0.034 163);
-  --sidebar-ink: oklch(0.955 0.018 88);
-  --sidebar-muted: oklch(0.81 0.026 120);
-  --sidebar-accent: oklch(0.83 0.085 84);
+  /* Shell: Warm Linen Light (Reading Room — matches STU VI light-surface crest) */
+  --sidebar-bg: oklch(0.946 0.011 85);
+  --sidebar-surface: oklch(0.992 0.005 88);
+  --sidebar-hover: oklch(0.916 0.013 84);
+  --sidebar-border: oklch(0.872 0.015 82);
+  --sidebar-active-border: oklch(0.855 0.015 82);
+  --sidebar-ink: oklch(0.24 0.016 62);
+  --sidebar-muted: oklch(0.47 0.015 66);
+  --sidebar-accent: oklch(0.45 0.125 24);
+  --sidebar-btn-border: oklch(0.82 0.016 80);
+  --sidebar-switcher-bg: oklch(0.908 0.013 84);
+  --sidebar-active-shadow: 0 1px 2px oklch(0.30 0.02 70 / 0.07);
 
   /* Paper surfaces */
   --canvas: oklch(0.968 0.009 86);
   --surface: oklch(0.994 0.004 88);
   --surface-tint: oklch(0.978 0.008 86);
   --surface-hover: oklch(0.962 0.011 86);
+  --topbar-bg: oklch(0.968 0.009 86 / 0.92);
+  --backdrop-bg: oklch(0.16 0.015 70 / 0.42);
 
   /* Ink & rules */
   --ink: oklch(0.24 0.016 62);
@@ -43,21 +49,41 @@
   --green-hover: oklch(0.37 0.075 163);
   --green-soft: oklch(0.955 0.020 150);
   --green-border: oklch(0.84 0.040 155);
+  --green-ink: oklch(0.32 0.065 163);
 
   --teal: oklch(0.47 0.060 235);
   --teal-soft: oklch(0.955 0.016 235);
+  --teal-border: oklch(0.83 0.036 235);
 
   --ochre: oklch(0.60 0.115 72);
   --ochre-soft: oklch(0.962 0.030 82);
   --ochre-border: oklch(0.86 0.060 78);
+  --ochre-ink: oklch(0.40 0.105 68);
 
   --rust: oklch(0.50 0.150 32);
   --rust-hover: oklch(0.44 0.150 32);
   --rust-soft: oklch(0.962 0.020 40);
   --rust-border: oklch(0.84 0.070 36);
+  --rust-ink: oklch(0.36 0.125 28);
+  --rust-sub: oklch(0.44 0.08 32);
 
   --slate: oklch(0.54 0.012 66);
   --track: oklch(0.928 0.011 84);
+  --c-muted-bg: oklch(0.80 0.014 80);
+
+  /* Button & chart surfaces */
+  --btn-primary-bg: var(--green);
+  --btn-primary-hover: var(--green-hover);
+  --btn-danger-bg: var(--rust);
+  --btn-danger-hover: var(--rust-hover);
+  --focus-ring: oklch(0.43 0.075 163 / 0.16);
+  --chart-area-fill: oklch(0.43 0.075 163 / 0.12);
+  --chart-bar-fill: oklch(0.43 0.075 163 / 0.78);
+  --chart-secondary-fill: oklch(0.47 0.060 235 / 0.48);
+  --diff-add-bg: oklch(0.94 0.045 158);
+  --diff-add-ink: oklch(0.30 0.09 158);
+  --diff-del-bg: oklch(0.95 0.035 25);
+  --diff-del-ink: oklch(0.40 0.14 25);
 
   /* Type: system serif for titles (falls back to the sans stack, never SimSun) */
   --font-sans: -apple-system, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
@@ -72,6 +98,152 @@
   --shadow-md: 0 8px 24px oklch(0.30 0.02 70 / 0.09), 0 2px 6px oklch(0.30 0.02 70 / 0.05);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --sidebar-w: 236px;
+}
+
+/* Evening Reading Room — explicit Dark Mode */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --sidebar-bg: oklch(0.195 0.009 70);
+  --sidebar-surface: oklch(0.265 0.011 72);
+  --sidebar-hover: oklch(0.232 0.010 72);
+  --sidebar-border: oklch(0.290 0.010 72);
+  --sidebar-active-border: oklch(0.345 0.012 74);
+  --sidebar-ink: oklch(0.935 0.012 84);
+  --sidebar-muted: oklch(0.71 0.012 78);
+  --sidebar-accent: oklch(0.80 0.095 82);
+  --sidebar-btn-border: oklch(0.35 0.012 74);
+  --sidebar-switcher-bg: oklch(0.155 0.008 70);
+  --sidebar-active-shadow: 0 1px 2px oklch(0.05 0.01 70 / 0.45);
+
+  --canvas: oklch(0.165 0.008 70);
+  --surface: oklch(0.212 0.009 72);
+  --surface-tint: oklch(0.246 0.010 72);
+  --surface-hover: oklch(0.278 0.011 72);
+  --topbar-bg: oklch(0.165 0.008 70 / 0.92);
+  --backdrop-bg: oklch(0.06 0.01 70 / 0.64);
+
+  --ink: oklch(0.935 0.012 84);
+  --body-ink: oklch(0.84 0.011 80);
+  --muted: oklch(0.67 0.011 76);
+  --rule: oklch(0.285 0.010 72);
+  --rule-strong: oklch(0.365 0.012 74);
+
+  --green: oklch(0.68 0.095 162);
+  --green-hover: oklch(0.74 0.095 162);
+  --green-soft: oklch(0.24 0.032 162);
+  --green-border: oklch(0.39 0.055 162);
+  --green-ink: oklch(0.83 0.075 162);
+
+  --teal: oklch(0.70 0.085 232);
+  --teal-soft: oklch(0.24 0.030 232);
+  --teal-border: oklch(0.39 0.055 232);
+
+  --ochre: oklch(0.76 0.115 76);
+  --ochre-soft: oklch(0.25 0.035 76);
+  --ochre-border: oklch(0.42 0.065 76);
+  --ochre-ink: oklch(0.86 0.090 78);
+
+  --rust: oklch(0.68 0.145 30);
+  --rust-hover: oklch(0.74 0.145 30);
+  --rust-soft: oklch(0.24 0.042 28);
+  --rust-border: oklch(0.42 0.085 28);
+  --rust-ink: oklch(0.86 0.085 32);
+  --rust-sub: oklch(0.76 0.065 32);
+
+  --slate: oklch(0.68 0.012 76);
+  --track: oklch(0.295 0.010 72);
+  --c-muted-bg: oklch(0.43 0.012 74);
+
+  --btn-primary-bg: oklch(0.50 0.088 162);
+  --btn-primary-hover: oklch(0.56 0.088 162);
+  --btn-danger-bg: oklch(0.52 0.145 30);
+  --btn-danger-hover: oklch(0.58 0.145 30);
+  --focus-ring: oklch(0.68 0.095 162 / 0.24);
+  --chart-area-fill: oklch(0.68 0.095 162 / 0.18);
+  --chart-bar-fill: oklch(0.68 0.095 162 / 0.80);
+  --chart-secondary-fill: oklch(0.70 0.085 232 / 0.56);
+  --diff-add-bg: oklch(0.24 0.045 158);
+  --diff-add-ink: oklch(0.82 0.085 158);
+  --diff-del-bg: oklch(0.24 0.048 26);
+  --diff-del-ink: oklch(0.84 0.095 28);
+
+  --shadow-xs: 0 1px 1px oklch(0.04 0.01 70 / 0.35);
+  --shadow-sm: 0 1px 2px oklch(0.04 0.01 70 / 0.40), 0 2px 6px oklch(0.04 0.01 70 / 0.30);
+  --shadow-md: 0 10px 28px oklch(0.04 0.01 70 / 0.55), 0 2px 6px oklch(0.04 0.01 70 / 0.35);
+}
+
+/* Evening Reading Room — Follow System (prefers-color-scheme: dark) */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --sidebar-bg: oklch(0.195 0.009 70);
+    --sidebar-surface: oklch(0.265 0.011 72);
+    --sidebar-hover: oklch(0.232 0.010 72);
+    --sidebar-border: oklch(0.290 0.010 72);
+    --sidebar-active-border: oklch(0.345 0.012 74);
+    --sidebar-ink: oklch(0.935 0.012 84);
+    --sidebar-muted: oklch(0.71 0.012 78);
+    --sidebar-accent: oklch(0.80 0.095 82);
+    --sidebar-btn-border: oklch(0.35 0.012 74);
+    --sidebar-switcher-bg: oklch(0.155 0.008 70);
+    --sidebar-active-shadow: 0 1px 2px oklch(0.05 0.01 70 / 0.45);
+
+    --canvas: oklch(0.165 0.008 70);
+    --surface: oklch(0.212 0.009 72);
+    --surface-tint: oklch(0.246 0.010 72);
+    --surface-hover: oklch(0.278 0.011 72);
+    --topbar-bg: oklch(0.165 0.008 70 / 0.92);
+    --backdrop-bg: oklch(0.06 0.01 70 / 0.64);
+
+    --ink: oklch(0.935 0.012 84);
+    --body-ink: oklch(0.84 0.011 80);
+    --muted: oklch(0.67 0.011 76);
+    --rule: oklch(0.285 0.010 72);
+    --rule-strong: oklch(0.365 0.012 74);
+
+    --green: oklch(0.68 0.095 162);
+    --green-hover: oklch(0.74 0.095 162);
+    --green-soft: oklch(0.24 0.032 162);
+    --green-border: oklch(0.39 0.055 162);
+    --green-ink: oklch(0.83 0.075 162);
+
+    --teal: oklch(0.70 0.085 232);
+    --teal-soft: oklch(0.24 0.030 232);
+    --teal-border: oklch(0.39 0.055 232);
+
+    --ochre: oklch(0.76 0.115 76);
+    --ochre-soft: oklch(0.25 0.035 76);
+    --ochre-border: oklch(0.42 0.065 76);
+    --ochre-ink: oklch(0.86 0.090 78);
+
+    --rust: oklch(0.68 0.145 30);
+    --rust-hover: oklch(0.74 0.145 30);
+    --rust-soft: oklch(0.24 0.042 28);
+    --rust-border: oklch(0.42 0.085 28);
+    --rust-ink: oklch(0.86 0.085 32);
+    --rust-sub: oklch(0.76 0.065 32);
+
+    --slate: oklch(0.68 0.012 76);
+    --track: oklch(0.295 0.010 72);
+    --c-muted-bg: oklch(0.43 0.012 74);
+
+    --btn-primary-bg: oklch(0.50 0.088 162);
+    --btn-primary-hover: oklch(0.56 0.088 162);
+    --btn-danger-bg: oklch(0.52 0.145 30);
+    --btn-danger-hover: oklch(0.58 0.145 30);
+    --focus-ring: oklch(0.68 0.095 162 / 0.24);
+    --chart-area-fill: oklch(0.68 0.095 162 / 0.18);
+    --chart-bar-fill: oklch(0.68 0.095 162 / 0.80);
+    --chart-secondary-fill: oklch(0.70 0.085 232 / 0.56);
+    --diff-add-bg: oklch(0.24 0.045 158);
+    --diff-add-ink: oklch(0.82 0.085 158);
+    --diff-del-bg: oklch(0.24 0.048 26);
+    --diff-del-ink: oklch(0.84 0.095 28);
+
+    --shadow-xs: 0 1px 1px oklch(0.04 0.01 70 / 0.35);
+    --shadow-sm: 0 1px 2px oklch(0.04 0.01 70 / 0.40), 0 2px 6px oklch(0.04 0.01 70 / 0.30);
+    --shadow-md: 0 10px 28px oklch(0.04 0.01 70 / 0.55), 0 2px 6px oklch(0.04 0.01 70 / 0.35);
+  }
 }
 
 * {
@@ -279,19 +451,41 @@ textarea:focus-visible {
 
 .brand-mark {
   display: grid;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   flex-shrink: 0;
   place-items: center;
-  color: var(--sidebar-accent);
   background: transparent;
-  border: 1px solid oklch(0.83 0.085 84 / 0.7);
-  border-radius: 3px;
-  box-shadow: inset 0 0 0 2px var(--sidebar-bg), inset 0 0 0 3px oklch(0.83 0.085 84 / 0.35);
-  font-family: var(--font-serif);
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1;
+  border: 0;
+  border-radius: 0;
+}
+
+.brand-logo {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.brand-logo--dark {
+  display: none;
+}
+
+:root[data-theme="dark"] .brand-logo--light {
+  display: none;
+}
+
+:root[data-theme="dark"] .brand-logo--dark {
+  display: block;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .brand-logo--light {
+    display: none;
+  }
+  :root:not([data-theme="light"]) .brand-logo--dark {
+    display: block;
+  }
 }
 
 .brand-copy {
@@ -346,6 +540,12 @@ textarea:focus-visible {
   background: var(--sidebar-surface);
   color: var(--sidebar-ink);
   font-weight: 600;
+  border: 1px solid var(--sidebar-active-border);
+  box-shadow: var(--sidebar-active-shadow);
+}
+
+.role-switch a:not([aria-current="page"]) {
+  border: 1px solid transparent;
 }
 
 .role-switch a[aria-current="page"] .nav-icon {
@@ -364,9 +564,73 @@ textarea:focus-visible {
 }
 
 .sidebar-footer {
-  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
   border-top: 1px solid var(--sidebar-border);
   min-width: calc(var(--sidebar-w) - 28px);
+}
+
+/* 3-Mode Appearance Switcher (Light / Dark / System) */
+.theme-switcher {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  margin: 0;
+  padding: 3px;
+  border-radius: var(--radius-small);
+  background: var(--sidebar-switcher-bg);
+  border: 1px solid var(--sidebar-border);
+}
+
+.theme-opt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 3px 5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--sidebar-muted);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--ease),
+    color 150ms var(--ease),
+    border-color 150ms var(--ease),
+    box-shadow 150ms var(--ease);
+}
+
+.theme-opt svg {
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.theme-opt[aria-pressed="true"] {
+  background: var(--sidebar-surface);
+  color: var(--sidebar-ink);
+  border-color: var(--sidebar-active-border);
+  box-shadow: var(--sidebar-active-shadow);
+  font-weight: 600;
+}
+
+.theme-opt[aria-pressed="true"] svg {
+  color: var(--sidebar-accent);
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .theme-opt:hover:not([aria-pressed="true"]) {
+    color: var(--sidebar-ink);
+    background: var(--sidebar-hover);
+  }
 }
 
 .nav-user {
@@ -384,7 +648,7 @@ textarea:focus-visible {
   place-items: center;
   border-radius: 999px;
   background: var(--sidebar-surface);
-  border: 1px solid oklch(1 0 0 / 0.12);
+  border: 1px solid var(--sidebar-btn-border);
   color: var(--sidebar-accent);
   font-size: 12px;
   font-weight: 650;
@@ -421,7 +685,7 @@ textarea:focus-visible {
 
 .nav-logout {
   padding: 4px 9px;
-  border: 1px solid oklch(1 0 0 / 0.14);
+  border: 1px solid var(--sidebar-btn-border);
   border-radius: var(--radius-small);
   background: transparent;
   color: var(--sidebar-muted);
@@ -433,9 +697,9 @@ textarea:focus-visible {
 
 @media (hover: hover) {
   .nav-logout:hover {
-    color: #ffffff;
-    border-color: oklch(0.65 0.16 26 / 0.6);
-    background: oklch(0.50 0.150 32 / 0.25);
+    color: var(--rust);
+    border-color: var(--rust-border);
+    background: var(--rust-soft);
   }
 }
 
@@ -512,7 +776,7 @@ textarea:focus-visible {
     top: 0;
     z-index: 25;
     padding: 8px clamp(16px, 2.4vw, 32px);
-    background: oklch(0.968 0.009 86 / 0.92);
+    background: var(--topbar-bg);
     backdrop-filter: blur(8px);
     border-bottom: 1px solid var(--rule);
   }
@@ -618,7 +882,7 @@ textarea:focus-visible {
   border-radius: var(--radius-small);
   border: 1px solid var(--green-border);
   background: var(--green-soft);
-  color: oklch(0.32 0.065 163);
+  color: var(--green-ink);
   font-size: 13px;
   font-weight: 500;
 }
@@ -633,13 +897,13 @@ textarea:focus-visible {
 .form-notice--warn {
   border-color: var(--ochre-border);
   background: var(--ochre-soft);
-  color: oklch(0.38 0.095 68);
+  color: var(--ochre-ink);
 }
 
 .form-notice--error {
   border-color: var(--rust-border);
   background: var(--rust-soft);
-  color: oklch(0.40 0.14 26);
+  color: var(--rust-ink);
 }
 
 /* ============================================================
@@ -680,7 +944,7 @@ textarea:focus-visible {
 
 .urgent-banner h2 {
   margin: 0;
-  color: oklch(0.34 0.11 32);
+  color: var(--rust-ink);
   font-family: var(--font-sans);
   font-size: 16px;
   font-weight: 600;
@@ -688,7 +952,7 @@ textarea:focus-visible {
 }
 
 .urgent-banner-desc {
-  color: oklch(0.44 0.08 32);
+  color: var(--rust-sub);
   font-size: 12.5px;
   font-weight: 500;
 }
@@ -697,7 +961,7 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: oklch(0.44 0.08 32);
+  color: var(--rust-sub);
   font-size: 12px;
   font-weight: 500;
 }
@@ -705,7 +969,7 @@ textarea:focus-visible {
 .urgent-banner .queue-details {
   margin-top: 10px;
   padding-top: 10px;
-  border-top: 1px solid oklch(0.84 0.070 36 / 0.65);
+  border-top: 1px solid var(--rust-border);
 }
 
 /* ============================================================
@@ -1208,7 +1472,7 @@ textarea:focus-visible {
 
 .badge.ochre {
   background: var(--ochre-soft);
-  color: oklch(0.46 0.125 68);
+  color: var(--ochre-ink);
   border: 1px solid var(--ochre-border);
 }
 
@@ -1230,7 +1494,7 @@ textarea:focus-visible {
 .c-rust { background-color: var(--rust); }
 .c-ink { background-color: var(--ink); }
 .c-slate { background-color: var(--slate); }
-.c-muted { background-color: oklch(0.80 0.014 80); }
+.c-muted { background-color: var(--c-muted-bg); }
 
 /* ============================================================
    Buttons & Form Controls (Unified Vocabulary)
@@ -1242,9 +1506,9 @@ textarea:focus-visible {
   gap: 6px;
   min-height: 34px;
   padding: 6px 14px;
-  border: 1px solid var(--green);
+  border: 1px solid var(--btn-primary-bg);
   border-radius: var(--radius-small);
-  background: var(--green);
+  background: var(--btn-primary-bg);
   color: #ffffff;
   font: inherit;
   font-size: 13px;
@@ -1258,8 +1522,8 @@ textarea:focus-visible {
 
 @media (hover: hover) {
   .button:hover:not(:disabled) {
-    background: var(--green-hover);
-    border-color: var(--green-hover);
+    background: var(--btn-primary-hover);
+    border-color: var(--btn-primary-hover);
   }
 }
 
@@ -1289,15 +1553,15 @@ textarea:focus-visible {
 }
 
 .button--danger {
-  background: var(--rust);
-  border-color: var(--rust);
+  background: var(--btn-danger-bg);
+  border-color: var(--btn-danger-bg);
   color: #ffffff;
 }
 
 @media (hover: hover) {
   .button--danger:hover:not(:disabled) {
-    background: var(--rust-hover);
-    border-color: var(--rust-hover);
+    background: var(--btn-danger-hover);
+    border-color: var(--btn-danger-hover);
   }
 }
 
@@ -1335,7 +1599,7 @@ textarea:focus-visible {
 
 .form-control:focus {
   border-color: var(--green);
-  box-shadow: 0 0 0 3px oklch(0.43 0.075 163 / 0.14);
+  box-shadow: 0 0 0 3px var(--focus-ring);
   outline: none;
 }
 
@@ -1805,7 +2069,7 @@ textarea.form-control {
   padding: 1px 7px;
   border-radius: var(--radius-small);
   background: var(--green-soft);
-  color: oklch(0.32 0.08 166);
+  color: var(--green-ink);
   font-size: 11.5px;
   line-height: 1.45;
   white-space: nowrap;
@@ -1894,7 +2158,7 @@ textarea.form-control {
 }
 
 .svg-area {
-  fill: oklch(0.43 0.075 163 / 0.12);
+  fill: var(--chart-area-fill);
 }
 
 .svg-line {
@@ -1906,7 +2170,7 @@ textarea.form-control {
 }
 
 .svg-bar {
-  fill: oklch(0.43 0.075 163 / 0.78);
+  fill: var(--chart-bar-fill);
 }
 
 .svg-bar--solid {
@@ -1914,7 +2178,7 @@ textarea.form-control {
 }
 
 .svg-bar--secondary {
-  fill: oklch(0.47 0.060 235 / 0.48);
+  fill: var(--chart-secondary-fill);
 }
 
 .svg-bar--peak {
@@ -2931,13 +3195,13 @@ textarea.form-control {
 }
 
 .diff-line--add {
-  background: oklch(0.94 0.045 158);
-  color: oklch(0.30 0.09 158);
+  background: var(--diff-add-bg);
+  color: var(--diff-add-ink);
 }
 
 .diff-line--del {
-  background: oklch(0.95 0.035 25);
-  color: oklch(0.40 0.14 25);
+  background: var(--diff-del-bg);
+  color: var(--diff-del-ink);
 }
 
 .diff-line--same {
@@ -3041,8 +3305,13 @@ textarea.form-control {
 }
 
 .login-brand .brand-mark {
-  background: var(--sidebar-bg);
-  color: var(--sidebar-accent);
+  width: 40px;
+  height: 40px;
+  background: transparent;
+}
+
+.login-theme-row {
+  margin-top: 16px;
 }
 
 .login-brand h1 {
@@ -3173,13 +3442,13 @@ textarea.form-control {
     padding: 0;
     justify-content: center;
     flex-shrink: 0;
-    border-color: oklch(1 0 0 / 0.16);
+    border-color: var(--sidebar-btn-border);
     background: var(--sidebar-surface);
     color: var(--sidebar-ink);
   }
   .sidebar-open-btn:hover,
   .sidebar-open-btn:active {
-    border-color: oklch(0.83 0.085 84 / 0.55);
+    border-color: var(--sidebar-active-border);
     background: var(--sidebar-hover);
     color: var(--sidebar-ink);
   }
@@ -3197,7 +3466,6 @@ textarea.form-control {
   .mobile-brand .brand-mark {
     width: 26px;
     height: 26px;
-    font-size: 13px;
   }
   .mobile-brand .brand-name {
     font-size: 14.5px;
@@ -3217,7 +3485,7 @@ textarea.form-control {
     position: fixed;
     inset: 0;
     z-index: 40;
-    background: oklch(0.16 0.02 160 / 0.46);
+    background: var(--backdrop-bg);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;

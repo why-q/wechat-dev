@@ -7,9 +7,11 @@ semantic HTML5, and full reuse of ``docs/dashboard-demo/dashboard.css`` tokens.
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping, Sequence
 import html
 import math
+from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import quote
@@ -461,7 +463,7 @@ EVAL_EXTRA_CSS: str = """
   border-radius: var(--radius-small);
   border: 1px solid var(--rust-border);
   background: var(--rust-soft);
-  color: oklch(0.38 0.13 28);
+  color: var(--rust-ink);
   font-size: 12.5px;
 }
 
@@ -502,7 +504,7 @@ EVAL_EXTRA_CSS: str = """
 .eval-gap-head h2 {
   margin: 0;
   font-size: 15px;
-  color: oklch(0.36 0.10 68);
+  color: var(--ochre-ink);
   font-weight: 650;
 }
 
@@ -853,7 +855,7 @@ EVAL_EXTRA_CSS: str = """
 .eval-badge-teal {
   background: var(--teal-soft);
   color: var(--teal);
-  border: 1px solid oklch(0.82 0.04 235);
+  border: 1px solid var(--teal-border);
 }
 
 .eval-demo-banner {
@@ -3146,6 +3148,22 @@ def _build_demo_sample_data() -> dict[str, Any]:
 
 _DEMO_INTERACTIVE_SCRIPT = (
     "(function(){"
+    "var root=document.documentElement;"
+    "var themeBtns=[].slice.call(document.querySelectorAll('.theme-switcher [data-demo-theme]'));"
+    "function applyTheme(t){"
+    "if(t!=='light'&&t!=='dark'&&t!=='system')t='system';"
+    "root.setAttribute('data-theme',t);"
+    "themeBtns.forEach(function(b){b.setAttribute('aria-pressed',b.getAttribute('data-demo-theme')===t?'true':'false');});"
+    "try{localStorage.setItem('stu-dashboard-demo-theme',t);}catch(e){}"
+    "}"
+    "if(themeBtns.length){"
+    "var saved='system';"
+    "try{saved=localStorage.getItem('stu-dashboard-demo-theme')||'system';}catch(e){}"
+    "applyTheme(saved);"
+    "themeBtns.forEach(function(b){"
+    "b.addEventListener('click',function(){applyTheme(b.getAttribute('data-demo-theme')||'system');});"
+    "});"
+    "}"
     "var tabs=[].slice.call(document.querySelectorAll('.view-tabs a[data-demo-tab]'));"
     "var panels=[].slice.call(document.querySelectorAll('.eval-demo-panel[data-eval-tab]'));"
     "var toast=document.getElementById('eval-demo-toast');"
@@ -3300,17 +3318,69 @@ def render_standalone_eval_demo_html(css_text: str) -> str:
         '<path d="M4 4l8 8M12 4l-8 8"/>'
         "</svg>"
     )
+    sun_icon = (
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<circle cx="8" cy="8" r="3"/>'
+        '<path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>'
+        "</svg>"
+    )
+    moon_icon = (
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.6 5.6 0 1 0 7.3 7.3Z"/>'
+        "</svg>"
+    )
+    sys_icon = (
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<rect x="2" y="2.5" width="12" height="8.5" rx="1.2"/><path d="M5.5 13.5h5M8 11v2.5"/>'
+        "</svg>"
+    )
+    assets_dir = Path(__file__).with_name("assets")
+    def _asset_uri(name: str, fallback: str) -> str:
+        p = assets_dir / name
+        try:
+            if p.is_file():
+                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                return f"data:image/png;base64,{b64}"
+        except OSError:
+            pass
+        return fallback
+
+    color_uri = _asset_uri("stu-logo-color.png", _EVAL_FAVICON_DATA_URI)
+    white_uri = _asset_uri("stu-logo-white.png", color_uri)
+    logo_32 = (
+        '<span class="brand-mark" aria-hidden="true">'
+        f'<img class="brand-logo brand-logo--light" src="{color_uri}" alt="" width="32" height="32">'
+        f'<img class="brand-logo brand-logo--dark" src="{white_uri}" alt="" width="32" height="32">'
+        "</span>"
+    )
+    logo_26 = (
+        '<span class="brand-mark" aria-hidden="true">'
+        f'<img class="brand-logo brand-logo--light" src="{color_uri}" alt="" width="26" height="26">'
+        f'<img class="brand-logo brand-logo--dark" src="{white_uri}" alt="" width="26" height="26">'
+        "</span>"
+    )
+    demo_theme_switcher = (
+        '<div class="theme-switcher" role="group" aria-label="外观模式切换">'
+        f'<button class="theme-opt" type="button" data-demo-theme="light" aria-pressed="false" title="切换到白天模式">{sun_icon}<span>白天</span></button>'
+        f'<button class="theme-opt" type="button" data-demo-theme="dark" aria-pressed="false" title="切换到黑夜模式">{moon_icon}<span>黑夜</span></button>'
+        f'<button class="theme-opt" type="button" data-demo-theme="system" aria-pressed="true" title="跟随系统外观">{sys_icon}<span>系统</span></button>'
+        "</div>"
+    )
 
     return (
         "<!doctype html>\n"
-        '<html lang="zh-CN">\n'
+        '<html lang="zh-CN" data-theme="system">\n'
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        '  <meta name="color-scheme" content="light">\n'
-        '  <meta name="theme-color" content="#163024">\n'
+        '  <meta name="color-scheme" content="light dark">\n'
+        '  <meta name="theme-color" content="#f1ede3" media="(prefers-color-scheme: light)">\n'
+        '  <meta name="theme-color" content="#1a1917" media="(prefers-color-scheme: dark)">\n'
         "  <title>图书馆智能客服 · 评测工作台 DEMO</title>\n"
-        f'  <link rel="icon" href="{_EVAL_FAVICON_DATA_URI}">\n'
+        f'  <link rel="icon" type="image/png" href="{color_uri}">\n'
         f"  <style>{safe_css}\n{safe_extra}</style>\n"
         "</head>\n"
         "<body>\n"
@@ -3322,7 +3392,7 @@ def render_standalone_eval_demo_html(css_text: str) -> str:
         '      <div class="sidebar-top">\n'
         '        <div class="sidebar-brand-row">\n'
         '          <a class="brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">\n'
-        '            <span class="brand-mark" aria-hidden="true">馆</span>\n'
+        f"            {logo_32}\n"
         '            <span class="brand-copy">\n'
         '              <span class="brand-name">图书馆智能客服</span>\n'
         '              <span class="brand-sub">汕头大学图书馆</span>\n'
@@ -3340,6 +3410,7 @@ def render_standalone_eval_demo_html(css_text: str) -> str:
         "        </nav>\n"
         "      </div>\n"
         '      <div class="masthead-right sidebar-footer">\n'
+        f"        {demo_theme_switcher}\n"
         '        <div class="nav-user">\n'
         '          <span class="nav-avatar" aria-hidden="true">A</span>\n'
         '          <div class="nav-user-meta">\n'
@@ -3358,7 +3429,7 @@ def render_standalone_eval_demo_html(css_text: str) -> str:
         '            <span class="sidebar-open-label">展开侧边栏</span>\n'
         "          </label>\n"
         '          <a class="mobile-brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">\n'
-        '            <span class="brand-mark" aria-hidden="true">馆</span>\n'
+        f"            {logo_26}\n"
         '            <span class="brand-name">图书馆智能客服</span>\n'
         "          </a>\n"
         '          <span class="mobile-page-label">评测工作台</span>\n'
