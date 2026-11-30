@@ -14,6 +14,8 @@ from .db import DEFAULT_AUTO_CLOSE_REPLIED_SECONDS, FlushOutcome, SupportStore
 from .decision_client import DecisionClientError, SystemOneClient
 from .filters import default_same_case_matcher
 from .knowledge import KnowledgeError, Tier2KnowledgeResponder, strip_model_urls
+from .llm_client import UnifiedModelRouter
+from .model_config import SLOT_TIER1_DECISION
 from .presets import PresetCatalog
 
 FALLBACK_TEMPLATE_REPLY = (
@@ -77,6 +79,7 @@ class SupportResponder:
         store: SupportStore,
         preset_catalog: PresetCatalog,
         decision_client: SystemOneClient | None = None,
+        model_router: UnifiedModelRouter | None = None,
         knowledge_responder: Tier2KnowledgeResponder | None = None,
         clarify_generator: ClarifyGeneratorFn | None = None,
         preset_min_confidence: float = DEFAULT_PRESET_MIN_CONFIDENCE,
@@ -91,6 +94,7 @@ class SupportResponder:
         self.store = store
         self.preset_catalog = preset_catalog
         self.decision_client = decision_client
+        self.model_router = model_router
         self.knowledge_responder = knowledge_responder
         self.clarify_generator = clarify_generator
         self.preset_min_confidence = float(preset_min_confidence)
@@ -103,6 +107,12 @@ class SupportResponder:
         self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir is not None else None
         self._preset_lock = threading.RLock()
 
+    @property
+    def has_decision_router(self) -> bool:
+        return self.decision_client is not None or (
+            self.model_router is not None and self.model_router.is_slot_ready(SLOT_TIER1_DECISION)
+        )
+
     def reload_knowledge_index(self, index_dir: Path) -> bool:
         """Reload live Tier 2 vector retriever from `index_dir` without restarting service."""
         target = Path(index_dir)
@@ -113,7 +123,7 @@ class SupportResponder:
             self.runtime_index_dir = target
             return True
         try:
-            reloaded = Tier2KnowledgeResponder(index_dir=target)
+            reloaded = Tier2KnowledgeResponder(index_dir=target, model_router=self.model_router)
         except Exception:
             return False
         self.knowledge_responder = reloaded
@@ -218,7 +228,7 @@ class SupportResponder:
         case_relation = ""
         case_relation_confidence: float | None = None
 
-        if self.decision_client is not None:
+        if self.has_decision_router:
             try:
                 answers, duration_ms = await asyncio.to_thread(
                     self._call_decision_model,
@@ -438,7 +448,8 @@ class SupportResponder:
         preset_catalog: PresetCatalog | None = None,
         active_case: dict[str, Any] | None = None,
     ):
-        assert self.decision_client is not None
+        if self.decision_client is None and self.model_router is None:
+            raise DecisionClientError("unconfigured")
         active_catalog = preset_catalog if preset_catalog is not None else self.preset_catalog
         preset_list = [
             {
@@ -506,7 +517,10 @@ class SupportResponder:
                     "new_topic": "最新留言是一个全新的、与该活跃工单无关的独立咨询或问题（例如原工单问静音舱，最新留言问打印/借书/开馆时间/WiFi 等）。",
                 },
             }
-        return self.decision_client.evaluate(state=state, questions=questions)
+        if self.decision_client is not None:
+            return self.decision_client.evaluate(state=state, questions=questions)
+        assert self.model_router is not None
+        return self.model_router.evaluate_decision(state=state, questions=questions)
 
     async def _generate_clarify_question(self, combined_question: str) -> str:
         if self.clarify_generator is None:

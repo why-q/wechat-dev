@@ -26,6 +26,13 @@ from .decision_client import (
     SystemOneClient,
     build_systemone_url,
 )
+from .model_config import (
+    SLOT_RAG_EMBEDDING,
+    SLOT_TIER1_DECISION,
+    SLOT_TIER2_RAG_CHAT,
+    ModelRegistry,
+    ResolvedModel,
+)
 from .schema import utc_iso
 from .shared import safe_errmsg
 
@@ -369,6 +376,7 @@ class ServiceMonitor:
         env: Mapping[str, str] | None = None,
         pipeline: Any | None = None,
         responder: Any | None = None,
+        model_registry: ModelRegistry | None = None,
         index_dir: Path | str | None = None,
         relay_log_path: Path | str | None = None,
         wechat_token_getter: WeChatTokenGetterFn | None = None,
@@ -396,6 +404,7 @@ class ServiceMonitor:
         self._env = dict(env) if env is not None else None
         self.pipeline = pipeline
         self.responder = responder
+        self.model_registry = model_registry
         self.index_dir = Path(index_dir) if index_dir is not None else None
         self.relay_log_path = Path(relay_log_path) if relay_log_path is not None else None
         self._wechat_token_getter = wechat_token_getter
@@ -439,6 +448,15 @@ class ServiceMonitor:
         raw = self._current_env().get(key)
         return raw.strip() if isinstance(raw, str) else default
 
+    def _resolve_slot_primary(self, slot_name: str) -> ResolvedModel | None:
+        if self.model_registry is None:
+            return None
+        try:
+            candidates = self.model_registry.resolve_slot(slot_name)
+        except Exception:
+            return None
+        return candidates[0] if candidates else None
+
     def _known_secrets(self, extra: Sequence[str] = ()) -> list[str]:
         secrets: list[str] = []
         for env_key in (
@@ -450,6 +468,13 @@ class ServiceMonitor:
             val = self._env_str(env_key)
             if val:
                 secrets.append(val)
+        if self.model_registry is not None:
+            try:
+                for prov in self.model_registry.get_config().providers:
+                    if prov.api_key and prov.api_key.strip():
+                        secrets.append(prov.api_key.strip())
+            except Exception:
+                pass
         with self._wechat_token_lock:
             if self._wechat_access_token:
                 secrets.append(self._wechat_access_token)
@@ -683,6 +708,18 @@ class ServiceMonitor:
             return _WECHAT_DOMAIN_IP_URL, "", configured
 
         if key == "decision_api":
+            primary = self._resolve_slot_primary(SLOT_TIER1_DECISION)
+            if primary is not None:
+                base_url = primary.provider.base_url
+                model = primary.model.model_name
+                if primary.protocol == "systemone":
+                    try:
+                        endpoint = sanitize_endpoint_url(build_systemone_url(base_url))
+                    except ValueError:
+                        endpoint = sanitize_endpoint_url(base_url)
+                else:
+                    endpoint = sanitize_endpoint_url(f"{base_url.rstrip('/')}/chat/completions")
+                return endpoint, model, True
             base_url = self._env_str("SUPPORT_DECISION_BASE_URL")
             api_key = self._env_str("SUPPORT_DECISION_API_KEY")
             model = self._env_str("SUPPORT_DECISION_MODEL") or DEFAULT_DECISION_MODEL
@@ -696,6 +733,9 @@ class ServiceMonitor:
             return endpoint, (model if configured else ""), configured
 
         if key == "rag_llm_api":
+            primary = self._resolve_slot_primary(SLOT_TIER2_RAG_CHAT)
+            if primary is not None:
+                return sanitize_endpoint_url(primary.provider.base_url), primary.model.model_name, True
             base_url = self._env_str("RAG_LLM_API_BASE")
             api_key = self._env_str("RAG_LLM_API_KEY")
             model = self._env_str("RAG_LLM_MODEL")
@@ -704,6 +744,9 @@ class ServiceMonitor:
             return endpoint, model, configured
 
         if key == "rag_embedding_api":
+            primary = self._resolve_slot_primary(SLOT_RAG_EMBEDDING)
+            if primary is not None:
+                return sanitize_endpoint_url(primary.provider.base_url), primary.model.model_name, True
             base_url = self._env_str("RAG_EMBEDDING_API_BASE")
             api_key = self._env_str("RAG_EMBEDDING_API_KEY")
             model = self._env_str("RAG_EMBEDDING_MODEL")
@@ -1335,10 +1378,141 @@ class ServiceMonitor:
             detail=detail,
         )
 
+    def _probe_openai_chat_deep(
+        self,
+        *,
+        service_key: str,
+        service_label: str,
+        validated_base: str,
+        api_key: str,
+        model: str,
+        slow_threshold_ms: int = 6000,
+        extra_detail: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        chat_url = f"{validated_base}/chat/completions"
+        safe_endpoint = sanitize_endpoint_url(chat_url)
+        base_detail: dict[str, Any] = {"endpoint": safe_endpoint, "model": model}
+        if extra_detail:
+            base_detail.update(extra_detail)
+        started = time.monotonic()
+        try:
+            resp = self._perform_http(
+                "POST",
+                chat_url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json_body={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 4,
+                    "temperature": 0,
+                },
+                timeout=self.deep_timeout_seconds,
+            )
+        except Exception as exc:
+            latency_ms = round((time.monotonic() - started) * 1000)
+            if _is_timeout_error(exc):
+                return self._make_result(
+                    service_key=service_key,
+                    probe_mode="deep",
+                    status="down",
+                    latency_ms=latency_ms,
+                    error_code="timeout",
+                    summary=f"{service_label} 深度验证请求超时",
+                    detail=base_detail,
+                )
+            return self._make_result(
+                service_key=service_key,
+                probe_mode="deep",
+                status="down",
+                latency_ms=latency_ms,
+                error_code=f"transport_{type(exc).__name__}",
+                summary=f"{service_label} 连接失败（{type(exc).__name__}）",
+                detail=base_detail,
+            )
+
+        latency_ms = resp.latency_ms if resp.latency_ms is not None else round((time.monotonic() - started) * 1000)
+        code = resp.status_code
+        if code in (401, 403):
+            return self._make_result(
+                service_key=service_key,
+                probe_mode="deep",
+                status="down",
+                latency_ms=latency_ms,
+                http_status=code,
+                error_code="auth_failed",
+                summary=f"{service_label} 鉴权失败（HTTP {code}）",
+                detail=base_detail,
+            )
+        if code != 200:
+            return self._make_result(
+                service_key=service_key,
+                probe_mode="deep",
+                status="down",
+                latency_ms=latency_ms,
+                http_status=code,
+                error_code=f"http_{code}",
+                summary=f"{service_label} 深度验证返回 HTTP {code}",
+                detail=base_detail,
+            )
+
+        try:
+            data = _parse_json_body(resp.body)
+        except (UnicodeDecodeError, ValueError):
+            return self._make_result(
+                service_key=service_key,
+                probe_mode="deep",
+                status="down",
+                latency_ms=latency_ms,
+                http_status=code,
+                error_code="invalid_json",
+                summary=f"{service_label} 返回非 JSON 响应",
+                detail=base_detail,
+            )
+
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or len(choices) == 0:
+            return self._make_result(
+                service_key=service_key,
+                probe_mode="deep",
+                status="down",
+                latency_ms=latency_ms,
+                http_status=code,
+                error_code="invalid_llm_response",
+                summary=f"{service_label} 响应缺少有效 choices",
+                detail=base_detail,
+            )
+
+        is_slow = latency_ms > slow_threshold_ms
+        return self._make_result(
+            service_key=service_key,
+            probe_mode="deep",
+            status="degraded" if is_slow else "ok",
+            latency_ms=latency_ms,
+            http_status=code,
+            error_code="high_latency" if is_slow else "",
+            summary=(
+                f"{service_label} 对话推理正常但延迟较高（{latency_ms}ms）"
+                if is_slow
+                else f"{service_label} 深度对话验证通过（{model}）"
+            ),
+            detail={
+                **base_detail,
+                "choice_count": len(choices),
+            },
+        )
+
     def _probe_decision_api(self, mode: str) -> dict[str, Any]:
-        base_url = self._env_str("SUPPORT_DECISION_BASE_URL")
-        api_key = self._env_str("SUPPORT_DECISION_API_KEY")
-        model = self._env_str("SUPPORT_DECISION_MODEL") or DEFAULT_DECISION_MODEL
+        primary = self._resolve_slot_primary(SLOT_TIER1_DECISION)
+        if primary is not None:
+            protocol = primary.protocol
+            base_url = primary.provider.base_url
+            api_key = primary.provider.api_key
+            model = primary.model.model_name
+        else:
+            protocol = "systemone"
+            base_url = self._env_str("SUPPORT_DECISION_BASE_URL")
+            api_key = self._env_str("SUPPORT_DECISION_API_KEY")
+            model = self._env_str("SUPPORT_DECISION_MODEL") or DEFAULT_DECISION_MODEL
 
         if not base_url or not api_key:
             return self._make_result(
@@ -1347,6 +1521,37 @@ class ServiceMonitor:
                 status="unconfigured",
                 summary="未配置 SUPPORT_DECISION_BASE_URL / SUPPORT_DECISION_API_KEY",
                 detail={"model": model},
+            )
+
+        if protocol == "openai_chat":
+            try:
+                validated_base = _validate_http_base_url(base_url).rstrip("/")
+            except ValueError:
+                return self._make_result(
+                    service_key="decision_api",
+                    probe_mode=mode,
+                    status="down",
+                    error_code="invalid_url",
+                    summary="决策模型 OpenAI Chat Base URL 格式无效",
+                    detail={"model": model, "protocol": "openai_chat"},
+                )
+            if mode == "light":
+                return self._probe_models_endpoint(
+                    service_key="decision_api",
+                    models_url=f"{validated_base}/models",
+                    api_key=api_key,
+                    model=model,
+                    timeout=self.probe_timeout_seconds,
+                    unsupported_summary="网关可达但未开放 /models，请用深度验证",
+                )
+            return self._probe_openai_chat_deep(
+                service_key="decision_api",
+                service_label="决策 API (OpenAI Chat)",
+                validated_base=validated_base,
+                api_key=api_key,
+                model=model,
+                slow_threshold_ms=4000,
+                extra_detail={"protocol": "openai_chat"},
             )
 
         try:
@@ -1493,9 +1698,15 @@ class ServiceMonitor:
         )
 
     def _probe_rag_llm_api(self, mode: str) -> dict[str, Any]:
-        base_url = self._env_str("RAG_LLM_API_BASE")
-        api_key = self._env_str("RAG_LLM_API_KEY")
-        model = self._env_str("RAG_LLM_MODEL")
+        primary = self._resolve_slot_primary(SLOT_TIER2_RAG_CHAT)
+        if primary is not None:
+            base_url = primary.provider.base_url
+            api_key = primary.provider.api_key
+            model = primary.model.model_name
+        else:
+            base_url = self._env_str("RAG_LLM_API_BASE")
+            api_key = self._env_str("RAG_LLM_API_KEY")
+            model = self._env_str("RAG_LLM_MODEL")
         if not base_url or not api_key or not model:
             return self._make_result(
                 service_key="rag_llm_api",
@@ -1527,120 +1738,25 @@ class ServiceMonitor:
                 unsupported_summary="网关可达但未开放 /models，请用深度验证",
             )
 
-        chat_url = f"{validated_base}/chat/completions"
-        safe_endpoint = sanitize_endpoint_url(chat_url)
-        started = time.monotonic()
-        try:
-            resp = self._perform_http(
-                "POST",
-                chat_url,
-                headers={"Authorization": f"Bearer {api_key}"},
-                json_body={
-                    "model": model,
-                    "messages": [{"role": "user", "content": "ping"}],
-                    "max_tokens": 4,
-                    "temperature": 0,
-                },
-                timeout=self.deep_timeout_seconds,
-            )
-        except Exception as exc:
-            latency_ms = round((time.monotonic() - started) * 1000)
-            if _is_timeout_error(exc):
-                return self._make_result(
-                    service_key="rag_llm_api",
-                    probe_mode="deep",
-                    status="down",
-                    latency_ms=latency_ms,
-                    error_code="timeout",
-                    summary="RAG LLM 深度验证请求超时",
-                    detail={"endpoint": safe_endpoint, "model": model},
-                )
-            return self._make_result(
-                service_key="rag_llm_api",
-                probe_mode="deep",
-                status="down",
-                latency_ms=latency_ms,
-                error_code=f"transport_{type(exc).__name__}",
-                summary=f"RAG LLM 连接失败（{type(exc).__name__}）",
-                detail={"endpoint": safe_endpoint, "model": model},
-            )
-
-        latency_ms = resp.latency_ms if resp.latency_ms is not None else round((time.monotonic() - started) * 1000)
-        code = resp.status_code
-        if code in (401, 403):
-            return self._make_result(
-                service_key="rag_llm_api",
-                probe_mode="deep",
-                status="down",
-                latency_ms=latency_ms,
-                http_status=code,
-                error_code="auth_failed",
-                summary=f"RAG LLM 鉴权失败（HTTP {code}）",
-                detail={"endpoint": safe_endpoint, "model": model},
-            )
-        if code != 200:
-            return self._make_result(
-                service_key="rag_llm_api",
-                probe_mode="deep",
-                status="down",
-                latency_ms=latency_ms,
-                http_status=code,
-                error_code=f"http_{code}",
-                summary=f"RAG LLM 深度验证返回 HTTP {code}",
-                detail={"endpoint": safe_endpoint, "model": model},
-            )
-
-        try:
-            data = _parse_json_body(resp.body)
-        except (UnicodeDecodeError, ValueError):
-            return self._make_result(
-                service_key="rag_llm_api",
-                probe_mode="deep",
-                status="down",
-                latency_ms=latency_ms,
-                http_status=code,
-                error_code="invalid_json",
-                summary="RAG LLM 返回非 JSON 响应",
-                detail={"endpoint": safe_endpoint, "model": model},
-            )
-
-        choices = data.get("choices") if isinstance(data, dict) else None
-        if not isinstance(choices, list) or len(choices) == 0:
-            return self._make_result(
-                service_key="rag_llm_api",
-                probe_mode="deep",
-                status="down",
-                latency_ms=latency_ms,
-                http_status=code,
-                error_code="invalid_llm_response",
-                summary="RAG LLM 响应缺少有效 choices",
-                detail={"endpoint": safe_endpoint, "model": model},
-            )
-
-        is_slow = latency_ms > 6000
-        return self._make_result(
+        return self._probe_openai_chat_deep(
             service_key="rag_llm_api",
-            probe_mode="deep",
-            status="degraded" if is_slow else "ok",
-            latency_ms=latency_ms,
-            http_status=code,
-            error_code="high_latency" if is_slow else "",
-            summary=(
-                f"RAG LLM 对话推理正常但延迟较高（{latency_ms}ms）"
-                if is_slow
-                else f"RAG LLM 深度对话验证通过（{model}）"
-            ),
-            detail={
-                "endpoint": safe_endpoint,
-                "model": model,
-                "choice_count": len(choices),
-            },
+            service_label="RAG LLM",
+            validated_base=validated_base,
+            api_key=api_key,
+            model=model,
+            slow_threshold_ms=6000,
         )
 
     def _probe_rag_embedding_api(self, mode: str) -> dict[str, Any]:
-        base_url = self._env_str("RAG_EMBEDDING_API_BASE")
-        api_key = self._env_str("RAG_EMBEDDING_API_KEY")
-        model = self._env_str("RAG_EMBEDDING_MODEL")
+        primary = self._resolve_slot_primary(SLOT_RAG_EMBEDDING)
+        if primary is not None:
+            base_url = primary.provider.base_url
+            api_key = primary.provider.api_key
+            model = primary.model.model_name
+        else:
+            base_url = self._env_str("RAG_EMBEDDING_API_BASE")
+            api_key = self._env_str("RAG_EMBEDDING_API_KEY")
+            model = self._env_str("RAG_EMBEDDING_MODEL")
         if not base_url or not api_key or not model:
             return self._make_result(
                 service_key="rag_embedding_api",

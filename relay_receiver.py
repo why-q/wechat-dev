@@ -48,6 +48,8 @@ from support_backend import (
 )
 
 from support_backend.dashboard import router as _dashboard_router
+from support_backend.llm_client import UnifiedModelRouter
+from support_backend.model_config import ModelRegistry
 from support_backend.rag_pipeline import RagPromotionManager
 
 from support_backend.shared import (
@@ -494,17 +496,16 @@ async def _lifespan(application: FastAPI):
     )
     preset_catalog = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
 
-    decision_client: SystemOneClient | None = None
-    if _SUPPORT_DECISION_BASE_URL and _SUPPORT_DECISION_API_KEY:
-        try:
-            decision_client = SystemOneClient(
-                base_url=_SUPPORT_DECISION_BASE_URL,
-                api_key=_SUPPORT_DECISION_API_KEY,
-                model=_SUPPORT_DECISION_MODEL,
-                timeout_seconds=_SUPPORT_DECISION_TIMEOUT_SECONDS,
-            )
-        except ValueError as exc:
-            _LOGGER.warning("Decision router config invalid: reason=%s", str(exc))
+    models_config_raw = os.environ.get("SUPPORT_MODELS_CONFIG_PATH", "").strip()
+    models_config_path = (
+        Path(models_config_raw)
+        if models_config_raw
+        else (db_path.parent / "models.json")
+    )
+    model_registry = ModelRegistry(models_config_path)
+    model_router = UnifiedModelRouter(model_registry)
+    application.state.model_registry = model_registry
+    application.state.model_router = model_router
 
     knowledge_responder: Tier2KnowledgeResponder | None = None
     baseline_index_dir = Path(_SUPPORT_INDEX_DIR_RAW)
@@ -520,6 +521,7 @@ async def _lifespan(application: FastAPI):
                 top_k=_SUPPORT_TIER2_TOP_K,
                 min_score=_SUPPORT_TIER2_MIN_SCORE,
                 long_threshold=_SUPPORT_LONG_ANSWER_CHARS,
+                model_router=model_router,
             )
         except Exception as exc:
             frames = traceback.extract_tb(exc.__traceback__)
@@ -533,7 +535,8 @@ async def _lifespan(application: FastAPI):
     responder = SupportResponder(
         store=support_store,
         preset_catalog=preset_catalog,
-        decision_client=decision_client,
+        decision_client=None,
+        model_router=model_router,
         knowledge_responder=knowledge_responder,
         clarify_generator=knowledge_responder.generate_clarify_question if knowledge_responder is not None else None,
         preset_min_confidence=_SUPPORT_PRESET_MIN_CONFIDENCE,
@@ -570,6 +573,7 @@ async def _lifespan(application: FastAPI):
         support_store,
         pipeline=pipeline,
         responder=responder,
+        model_registry=model_registry,
         index_dir=index_dir,
         relay_log_path=_LOG_PATH,
         wechat_token_getter=(
@@ -592,7 +596,7 @@ async def _lifespan(application: FastAPI):
         str(_SUPPORT_MERGE_ENABLED).lower(),
         _SUPPORT_IMMEDIATE_MAX_PREEMPTS,
         len(preset_catalog.presets),
-        str(decision_client is not None).lower(),
+        str(responder.has_decision_router).lower(),
         str(knowledge_responder is not None).lower(),
         str(bool(_APP_ID and _APP_SECRET)).lower(),
         str(_SUPPORT_AUTO_REPLY_ENABLED).lower(),
@@ -613,6 +617,8 @@ async def _lifespan(application: FastAPI):
         application.state.service_monitor = None
         application.state.support_responder = None
         application.state.support_pipeline = None
+        application.state.model_router = None
+        application.state.model_registry = None
 
 
 app = FastAPI(
@@ -774,7 +780,7 @@ async def support_overview(request: Request) -> JSONResponse:
             "auto_reply_allowlist_count": len(pipeline.auto_reply_allowlist | dynamic_readers),
             "gray_enroll_enabled": bool(pipeline.gray_enroll_keyword),
             "preset_count": len(responder.preset_catalog.presets) if responder is not None else 0,
-            "decision_router_ready": bool(responder is not None and responder.decision_client is not None),
+            "decision_router_ready": bool(responder is not None and responder.has_decision_router),
             "tier2_ready": bool(responder is not None and responder.knowledge_responder is not None),
             **pipeline.store.overview_metrics(),
         },

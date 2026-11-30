@@ -35,7 +35,9 @@ from .eval_schema import (
     validate_eval_cases,
 )
 from .filters import classify_message
-from .knowledge import Tier2KnowledgeResponder
+from .knowledge import KnowledgeError, Tier2KnowledgeResponder
+from .llm_client import UnifiedModelRouter
+from .model_config import SLOT_TIER2_RAG_CHAT
 from .presets import PresetCatalog
 from .responder import SupportResponder
 
@@ -99,6 +101,7 @@ class EvalWorkspace:
         dynamic_presets_dir: Path | None = None,
         db_path: Path | None = None,
         env_map: Mapping[str, str] | None = None,
+        model_router: UnifiedModelRouter | None = None,
     ) -> None:
         self.static_cases_path = Path(static_cases_path)
         self.runtime_dir = Path(runtime_dir)
@@ -107,6 +110,7 @@ class EvalWorkspace:
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir else None
         self.db_path = Path(db_path) if db_path else None
         self._env_override = dict(env_map) if env_map is not None else None
+        self.model_router = model_router
         self._lock = threading.RLock()
         self._running_job: dict[str, Any] | None = None
         self._last_finished_report_id: str = ""
@@ -434,6 +438,7 @@ class EvalWorkspace:
                         cases,
                         index_dir=self.index_dir,
                         env=env_map,
+                        model_router=self.model_router,
                         on_progress=_on_progress,
                     )
                 else:
@@ -446,6 +451,7 @@ class EvalWorkspace:
                         concurrency=max(1, min(4, int(concurrency))),
                         retry_errors=max(0, min(2, int(retry_errors))),
                         use_judge=bool(use_judge),
+                        model_router=self.model_router,
                         on_progress=_on_progress,
                     )
                 report_id = self._save_report_with_meta(report, layer=layer, split=split)
@@ -508,7 +514,7 @@ class EvalWorkspace:
                 self.corpus_dir, self.dynamic_presets_dir
             )
             dc = decision_client
-            if dc is None:
+            if dc is None and self.model_router is None:
                 base_url = env_map.get("SUPPORT_DECISION_BASE_URL", "").strip()
                 api_key = env_map.get("SUPPORT_DECISION_API_KEY", "").strip()
                 if base_url and api_key:
@@ -524,8 +530,19 @@ class EvalWorkspace:
                         timeout_seconds=timeout,
                     )
             kr = knowledge_responder
-            if kr is None and self.index_dir.is_dir():
-                if all(
+            if kr is None and self.index_dir.is_dir() and any(self.index_dir.iterdir()):
+                if self.model_router is not None:
+                    if self.model_router.is_slot_ready(SLOT_TIER2_RAG_CHAT):
+                        try:
+                            kr = Tier2KnowledgeResponder(
+                                index_dir=self.index_dir,
+                                env=env_map,
+                                model_router=self.model_router,
+                            )
+                        except KnowledgeError as exc:
+                            if exc.code != "rag_config_missing":
+                                raise
+                elif all(
                     env_map.get(k, "").strip()
                     for k in (
                         "RAG_EMBEDDING_API_BASE",
@@ -587,6 +604,7 @@ class EvalWorkspace:
                     store=store,
                     preset_catalog=preset_catalog,
                     decision_client=dc,
+                    model_router=self.model_router,
                     knowledge_responder=kr,
                     clarify_generator=(kr.generate_clarify_question if kr is not None else None),
                     corpus_dir=self.corpus_dir,
