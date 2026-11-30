@@ -584,10 +584,18 @@ RAG_DOCS_EXTRA_CSS: str = """
   color: var(--muted);
 }
 
+.rag-batch-bar .rag-check-label {
+  margin: 0;
+  padding: 0;
+  gap: 8px;
+}
+
+#rag-staged-select-all,
 .rag-staged-check {
   width: 15px;
   height: 15px;
   margin: 0;
+  padding: 0;
   cursor: pointer;
   flex: 0 0 auto;
 }
