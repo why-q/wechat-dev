@@ -213,7 +213,11 @@ class DashboardRagTests(unittest.TestCase):
         self.assertIn('href="/dashboard/admin/rag"', html_text)
         self.assertIn('class="rag-source-link" href="https://www.lib.stu.edu.cn/faq"', html_text)
         self.assertNotIn(">https://www.lib.stu.edu.cn/faq</a>", html_text)
-        self.assertIn("script-src 'none'", ok.headers["content-security-policy"])
+        self.assertIn('data-rag-target="chunks"', html_text)
+        self.assertIn('data-rag-target="md"', html_text)
+        self.assertIn('data-rag-pane="chunks" hidden', html_text)
+        self.assertIn('data-rag-pane="md" hidden', html_text)
+        self.assertIn("script-src 'sha256-", ok.headers["content-security-policy"])
 
     def test_upload_markdown_with_obsidian_cleaning_and_delete_staged_file(self):
         sample_md = (

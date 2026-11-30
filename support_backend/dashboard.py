@@ -52,6 +52,7 @@ from .dashboard_pages import (
 )
 from .dashboard_rag import (
     RAG_DOCS_EXTRA_CSS,
+    RAG_DRAWER_SCRIPT,
     VALID_RAG_TABS,
     delete_staged_markdown_file,
     load_rag_document_inventory,
@@ -169,6 +170,17 @@ _LIBRARIAN_SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; style-src 'self' 'unsafe-inline'; "
         f"img-src 'self' data:; script-src 'sha256-{_LIBRARIAN_SCRIPT_SHA256}'; "
+        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    ),
+}
+_RAG_SCRIPT_SHA256 = base64.b64encode(
+    hashlib.sha256(RAG_DRAWER_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
+_RAG_SECURITY_HEADERS = {
+    **_SECURITY_HEADERS,
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data:; script-src 'sha256-{_RAG_SCRIPT_SHA256}'; "
         "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
     ),
 }
@@ -2038,8 +2050,10 @@ def create_dashboard_router(
                 active="rag",
                 main=main,
                 footer="RAG 文档库",
+                script=RAG_DRAWER_SCRIPT,
                 extra_css=RAG_DOCS_EXTRA_CSS,
-            )
+            ),
+            headers=_RAG_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/admin/rag/upload")
