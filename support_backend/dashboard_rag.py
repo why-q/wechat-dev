@@ -212,38 +212,57 @@ RAG_DOCS_EXTRA_CSS: str = """
 }
 
 .rag-doc-row {
-  padding: 14px 0;
+  padding: 9px 0;
   border-top: 1px solid var(--rule);
 }
 
 .rag-doc-row:first-child {
   border-top: 0;
-  padding-top: 4px;
+  padding-top: 2px;
 }
 
 .rag-doc-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 6px 14px;
+  gap: 4px 12px;
 }
 
 .rag-doc-title-group {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   min-width: 0;
 }
 
 .rag-doc-title {
   margin: 0;
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 600;
   color: var(--ink);
   word-break: break-word;
+}
+
+.rag-file-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+  background: var(--surface-tint);
+  padding: 1px 6px;
+  border-radius: 3px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rag-inline-meta {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
 }
 
 .rag-tier-tag {
@@ -331,13 +350,13 @@ RAG_DOCS_EXTRA_CSS: str = """
 .rag-alias-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
+  gap: 5px;
+  margin-top: 5px;
 }
 
 .rag-alias-chip {
-  font-size: 12px;
-  padding: 2px 8px;
+  font-size: 11.5px;
+  padding: 1px 7px;
   border-radius: 3px;
   background: var(--surface-tint);
   border: 1px solid var(--rule);
@@ -345,16 +364,26 @@ RAG_DOCS_EXTRA_CSS: str = """
 }
 
 .rag-applicability {
-  margin: 6px 0 0;
-  font-size: 13px;
-  color: var(--body-ink);
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
 }
 
 .rag-drawers {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 10px;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 18px;
+  margin-top: 5px;
+}
+
+.rag-drawer {
+  flex: 0 1 auto;
+}
+
+.rag-drawer[open] {
+  flex: 1 0 100%;
+  order: 2;
 }
 
 .rag-drawer > summary {
@@ -363,7 +392,7 @@ RAG_DOCS_EXTRA_CSS: str = """
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--green);
   user-select: none;
@@ -1255,7 +1284,7 @@ def render_admin_rag_page(
         rows: list[str] = []
         for doc in tier2_filtered:
             link_icon = _render_source_link_icon(doc.source_url)
-            missing_url_note = "" if link_icon else "<span>未配置原文链接</span>"
+            missing_url_note = "" if link_icon else '<span class="rag-inline-meta">未配置原文链接</span>'
             idx_badge = "已建索引" if doc.indexed else "模拟切块"
             rows.append(
                 '<article class="rag-doc-row">'
@@ -1264,14 +1293,12 @@ def render_admin_rag_page(
                 '<span class="rag-tier-tag rag-tier-tag--tier2">0. 向量库</span>'
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
                 f"{link_icon}"
-                "</div>"
+                f'<code class="rag-file-code" title="{_esc(doc.file_name)}">{_esc(doc.file_name)}</code>'
+                + (f'<span class="rag-inline-meta">更新 {_esc(doc.updated_at)}</span>' if doc.updated_at else "")
+                + f"{missing_url_note}"
+                + "</div>"
                 f'<span class="rag-tab-count">{_esc(idx_badge)} · {len(doc.chunks)} 块 · {doc.char_count:,} 字</span>'
                 "</div>"
-                '<div class="rag-doc-meta">'
-                f"<code>{_esc(doc.file_name)}</code>"
-                f"{missing_url_note}"
-                + (f"<span>更新 {_esc(doc.updated_at)}</span>" if doc.updated_at else "")
-                + "</div>"
                 '<div class="rag-drawers">'
                 '<details class="rag-drawer">'
                 f"<summary>查看分块卡片（{len(doc.chunks)} 张）</summary>"
@@ -1310,12 +1337,10 @@ def render_admin_rag_page(
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag rag-tier-tag--preset">1. 固定卡片</span>'
                 f'<h3 class="rag-doc-title">{_esc(card.title)}</h3>'
+                f'<code class="rag-file-code" title="{_esc(card.preset_id)}">{_esc(card.preset_id)}</code>'
+                f'<code class="rag-file-code" title="{_esc(card.file_name)}">{_esc(card.file_name)}</code>'
                 "</div>"
                 f'<span class="rag-tab-count">{_esc(source_label)} · {len(card.aliases)} 个别名 · {card.char_count:,} 字</span>'
-                "</div>"
-                '<div class="rag-doc-meta">'
-                f"<code>{_esc(card.preset_id)}</code>"
-                f"<code>{_esc(card.file_name)}</code>"
                 "</div>"
                 + (f'<p class="rag-applicability">适用条件：{_esc(card.applicability)}</p>' if card.applicability else "")
                 + (f'<div class="rag-alias-row" aria-label="触发别名">{alias_chips}</div>' if alias_chips else "")
@@ -1351,11 +1376,9 @@ def render_admin_rag_page(
                 '<span class="rag-tier-tag">9. 背景资料</span>'
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
                 f"{link_icon}"
+                f'<code class="rag-file-code" title="{_esc(doc.file_name)}">{_esc(doc.file_name)}</code>'
                 "</div>"
                 f'<span class="rag-tab-count">不入向量库 · {doc.char_count:,} 字</span>'
-                "</div>"
-                '<div class="rag-doc-meta">'
-                f"<code>{_esc(doc.file_name)}</code>"
                 "</div>"
                 '<div class="rag-drawers">'
                 '<details class="rag-drawer">'
@@ -1401,17 +1424,15 @@ def render_admin_rag_page(
                 '<span class="rag-tier-tag rag-tier-tag--staged">暂存文档</span>'
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
                 f"{link_icon}"
-                "</div>"
+                f'<code class="rag-file-code" title="{_esc(doc.file_name)}">{_esc(doc.file_name)}</code>'
+                + (f'<span class="rag-inline-meta">{_esc(doc.published)}</span>' if doc.published else "")
+                + (f'<span class="rag-inline-meta">{_esc(doc.author)}</span>' if doc.author else "")
+                + "</div>"
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(origin_label)} · {len(doc.preview_chunks)} 模拟块 · {doc.char_count:,} 字{_esc(empty_suffix)}</span>'
                 f"{delete_form}"
                 "</div>"
                 "</div>"
-                '<div class="rag-doc-meta">'
-                f"<code>{_esc(doc.file_name)}</code>"
-                + (f"<span>发布 {_esc(doc.published)}</span>" if doc.published else "")
-                + (f"<span>作者 {_esc(doc.author)}</span>" if doc.author else "")
-                + "</div>"
                 '<div class="rag-drawers">'
                 '<details class="rag-drawer">'
                 f"<summary>查看模拟切块卡片（{len(doc.preview_chunks)} 张）</summary>"
