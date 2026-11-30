@@ -16,6 +16,7 @@ from support_backend.dashboard_rag import (
     delete_staged_markdown_file,
     load_rag_document_inventory,
     save_uploaded_markdown_files,
+    validate_staged_markdown,
 )
 from support_backend.db import SupportStore
 from support_backend.pipeline import SupportPipeline
@@ -208,6 +209,9 @@ class DashboardRagTests(unittest.TestCase):
         self.assertIn("本科生最多可借 20 册", html_text)
         self.assertIn("开馆时间", html_text)
         self.assertIn("几点开门", html_text)
+        self.assertNotIn("适用条件：询问常规开馆时间", html_text)
+        self.assertNotIn("查看直返正文与原始 Markdown", html_text)
+        self.assertIn("查看原始 Markdown", html_text)
         self.assertIn("本馆简介", html_text)
         self.assertIn('action="/dashboard/admin/rag/upload"', html_text)
         self.assertIn('href="/dashboard/admin/rag"', html_text)
@@ -392,6 +396,213 @@ class DashboardRagTests(unittest.TestCase):
         self.assertTrue((self.corpus_dir / "0. 常见问题.md").is_file())
         manifest = json.loads((self.staged_dir / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["count"], 1)
+
+    def test_staged_markdown_validation_rules(self):
+        # Missing frontmatter
+        res_no_fm = validate_staged_markdown("## 只有正文没有头部\n\n内容。\n")
+        self.assertFalse(res_no_fm.ok)
+        self.assertTrue(any("Frontmatter" in e for e in res_no_fm.errors))
+
+        # Unclosed frontmatter
+        res_unclosed = validate_staged_markdown("---\ntitle: 测试\n\n没有结束分隔线\n")
+        self.assertFalse(res_unclosed.ok)
+        self.assertTrue(any("结束分隔线" in e for e in res_unclosed.errors))
+
+        # Bad YAML syntax
+        res_bad_yaml = validate_staged_markdown("---\ntitle: [broken\n---\n\n正文内容。\n")
+        self.assertFalse(res_bad_yaml.ok)
+        self.assertTrue(any("YAML" in e for e in res_bad_yaml.errors))
+
+        # Missing title & invalid source URL
+        res_bad_meta = validate_staged_markdown(
+            "---\nsource: javascript:alert(1)\n---\n\n正文内容。\n"
+        )
+        self.assertFalse(res_bad_meta.ok)
+        self.assertTrue(any("title" in e for e in res_bad_meta.errors))
+        self.assertTrue(any("source" in e for e in res_bad_meta.errors))
+
+        # Empty body
+        res_empty_body = validate_staged_markdown("---\ntitle: 仅头部\n---\n\n   \n")
+        self.assertFalse(res_empty_body.ok)
+        self.assertTrue(any("正文为空" in e for e in res_empty_body.errors))
+
+        # Unclosed code fence
+        res_fence = validate_staged_markdown(
+            "---\ntitle: 未闭合代码\n---\n\n## 章节\n\n```python\nprint(1)\n"
+        )
+        self.assertFalse(res_fence.ok)
+        self.assertTrue(any("未闭合" in e for e in res_fence.errors))
+
+        # Valid markdown with warning (no source, heading missing space)
+        res_ok = validate_staged_markdown(
+            "---\ntitle: \"读者指南\"\n---\n\n##入馆须知\n\n请刷一卡通进馆。\n"
+        )
+        self.assertTrue(res_ok.ok)
+        self.assertEqual(res_ok.title, "读者指南")
+        self.assertGreaterEqual(len(res_ok.preview_chunks), 1)
+        self.assertTrue(any("缺少空格" in w for w in res_ok.warnings))
+        self.assertTrue(any("source" in w for w in res_ok.warnings))
+
+    def test_staged_markdown_editor_validate_and_save_flow(self):
+        from urllib.parse import quote, urlencode
+
+        initial_md = "---\ntitle: \"初始标题\"\nsource: \"https://www.lib.stu.edu.cn/init\"\n---\n\n## 初始章节\n\n初始正文内容。\n"
+        outcome = save_uploaded_markdown_files(
+            self.staged_dir,
+            [("guide.md", initial_md.encode("utf-8"))],
+            clean_obsidian=False,
+        )
+        self.assertEqual(outcome["saved"], 1)
+        filename = outcome["files"][0]
+
+        # 1) Staged list shows edit button inside raw Markdown drawer pane
+        list_page = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=staged", headers=self.admin_auth
+        )
+        self.assertEqual(list_page.status_code, 200)
+        self.assertIn("进入编辑页面", list_page.text)
+        self.assertIn(f"/dashboard/admin/rag/staged/edit?filename={quote(filename, safe='')}&tab=staged", list_page.text)
+
+        # 2) Access control & traversal checks
+        denied_get = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag/staged/edit",
+            query=f"filename={quote(filename, safe='')}",
+            headers=self.librarian_auth,
+        )
+        self.assertEqual(denied_get.status_code, 403)
+
+        traversal = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag/staged/edit",
+            query="filename=..%2F0.%20%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98.md",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(traversal.status_code, 303)
+        self.assertIn("result=not-found", traversal.headers["location"])
+
+        # 3) Open editor page
+        edit_page = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag/staged/edit",
+            query=f"filename={quote(filename, safe='')}&tab=staged",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(edit_page.status_code, 200)
+        self.assertIn("编辑暂存 Markdown", edit_page.text)
+        self.assertIn("初始正文内容。", edit_page.text)
+        self.assertIn("校验格式", edit_page.text)
+
+        # 4) CSRF check on POST
+        valid_edited_md = (
+            "---\n"
+            'title: "更新后标题"\n'
+            'source: "https://www.lib.stu.edu.cn/updated"\n'
+            'published: "2026-11-30"\n'
+            "---\n\n"
+            "## 新章节\n\n"
+            "更新后的图书馆服务说明。\n"
+        )
+        validate_body = urlencode(
+            {
+                "filename": filename,
+                "tab": "staged",
+                "action": "validate",
+                "markdown_content": valid_edited_md,
+            }
+        ).encode("utf-8")
+        csrf_fail = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/edit",
+            body=validate_body,
+            headers={**self.admin_auth, "content-type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(csrf_fail.status_code, 403)
+
+        # 5) Validate step passes and previews chunks WITHOUT saving to disk yet
+        val_resp = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/edit",
+            body=validate_body,
+            headers={
+                **self.admin_auth,
+                "origin": _PUBLIC_ORIGIN,
+                "content-type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(val_resp.status_code, 200)
+        self.assertIn("格式校验通过", val_resp.text)
+        self.assertIn("确认保存", val_resp.text)
+        self.assertIn("模拟切块预览", val_resp.text)
+        # Disk still holds initial content!
+        self.assertIn("初始正文内容。", (self.staged_dir / filename).read_text(encoding="utf-8"))
+
+        # 6) Attempting to save invalid Markdown is blocked and preserves user draft
+        invalid_body = urlencode(
+            {
+                "filename": filename,
+                "tab": "staged",
+                "action": "save",
+                "markdown_content": "---\ntitle: \"\"\n---\n\n```python\nunclosed\n",
+            }
+        ).encode("utf-8")
+        bad_save = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/edit",
+            body=invalid_body,
+            headers={
+                **self.admin_auth,
+                "origin": _PUBLIC_ORIGIN,
+                "content-type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(bad_save.status_code, 200)
+        self.assertIn("格式校验未通过，未保存更改", bad_save.text)
+        self.assertIn("title", bad_save.text)
+        self.assertIn("未闭合", bad_save.text)
+        self.assertIn("unclosed", bad_save.text)
+        # Disk STILL holds initial content!
+        self.assertIn("初始正文内容。", (self.staged_dir / filename).read_text(encoding="utf-8"))
+
+        # 7) Saving valid Markdown writes atomically and updates manifest.json
+        save_body = urlencode(
+            {
+                "filename": filename,
+                "tab": "staged",
+                "action": "save",
+                "markdown_content": valid_edited_md,
+            }
+        ).encode("utf-8")
+        ok_save = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/edit",
+            body=save_body,
+            headers={
+                **self.admin_auth,
+                "origin": _PUBLIC_ORIGIN,
+                "content-type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(ok_save.status_code, 303)
+        self.assertIn("result=edited", ok_save.headers["location"])
+        self.assertIn("tab=staged", ok_save.headers["location"])
+
+        saved_disk = (self.staged_dir / filename).read_text(encoding="utf-8")
+        self.assertIn("更新后的图书馆服务说明。", saved_disk)
+        manifest = json.loads((self.staged_dir / "manifest.json").read_text(encoding="utf-8"))
+        article_meta = next(iter(manifest["articles"].values()))
+        self.assertEqual(article_meta["title"], "更新后标题")
+        self.assertEqual(article_meta["source"], "https://www.lib.stu.edu.cn/updated")
+
+        after_page = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag",
+            query="tab=staged&result=edited",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(after_page.status_code, 200)
+        self.assertIn("格式校验通过，已保存暂存 Markdown 文档。", after_page.text)
+        self.assertIn("更新后标题", after_page.text)
 
 
 if __name__ == "__main__":
