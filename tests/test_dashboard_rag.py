@@ -333,6 +333,66 @@ class DashboardRagTests(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", page.text)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page.text)
 
+    def test_batch_delete_staged_files_enforces_csrf_and_ignores_traversal(self):
+        outcome = save_uploaded_markdown_files(
+            self.staged_dir,
+            [
+                ("a.md", b"---\ntitle: \"A\"\n---\n\nbody A\n"),
+                ("b.md", b"---\ntitle: \"B\"\n---\n\nbody B\n"),
+                ("c.md", b"---\ntitle: \"C\"\n---\n\nbody C\n"),
+            ],
+            clean_obsidian=False,
+        )
+        self.assertEqual(outcome["saved"], 3)
+        saved_files = outcome["files"]
+
+        page = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=staged", headers=self.admin_auth
+        )
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('id="rag-staged-select-all"', page.text)
+        self.assertIn('action="/dashboard/admin/rag/staged/delete-batch"', page.text)
+
+        from urllib.parse import urlencode
+
+        form_body = urlencode(
+            [
+                ("tab", "staged"),
+                ("filename", saved_files[0]),
+                ("filename", saved_files[1]),
+                ("filename", "../0. 常见问题.md"),
+            ]
+        ).encode("utf-8")
+
+        csrf_fail = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/delete-batch",
+            body=form_body,
+            headers={**self.admin_auth, "content-type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(csrf_fail.status_code, 403)
+
+        ok = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/delete-batch",
+            body=form_body,
+            headers={
+                **self.admin_auth,
+                "origin": _PUBLIC_ORIGIN,
+                "content-type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(ok.status_code, 303)
+        self.assertIn("result=batch-deleted", ok.headers["location"])
+        self.assertIn("deleted=2", ok.headers["location"])
+
+        remaining = [p.name for p in self.staged_dir.glob("*.md")]
+        self.assertEqual(remaining, [saved_files[2]])
+        # Corpus doc must remain untouched.
+        self.assertTrue((self.corpus_dir / "0. 常见问题.md").is_file())
+        manifest = json.loads((self.staged_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
