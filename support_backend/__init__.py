@@ -44,7 +44,18 @@ from .schema import (
     ClarificationSnapshot,
     FlushOutcome,
     IngestResult,
+    ServiceHealthCheckSnapshot,
     StaffCaseSnapshot,
+)
+from .monitor import (
+    AI_DEEP_SERVICE_KEYS,
+    BUILTIN_SERVICE_KEYS,
+    DEFAULT_MONITOR_INTERVAL_SECONDS,
+    DEFAULT_MONITOR_RETENTION_DAYS,
+    SERVICE_SPECS_BY_KEY,
+    ServiceMonitor,
+    ServiceSpec,
+    sanitize_endpoint_url,
 )
 from .decision_client import (
     DEFAULT_DECISION_MODEL,
@@ -114,9 +125,11 @@ from .responder import (
 )
 
 __all__ = [
+    "AI_DEEP_SERVICE_KEYS",
     "ALL_LIBRARIAN_PERMISSIONS",
     "ArticleArchiveStore",
     "ArticleIngestSummary",
+    "BUILTIN_SERVICE_KEYS",
     "BatchSnapshot",
     "ClarificationSnapshot",
     "CleanedArticle",
@@ -132,6 +145,8 @@ __all__ = [
     "DEFAULT_MAX_WAIT_SECONDS",
     "DEFAULT_MERGE_ENABLED",
     "DEFAULT_MIN_SCORE",
+    "DEFAULT_MONITOR_INTERVAL_SECONDS",
+    "DEFAULT_MONITOR_RETENTION_DAYS",
     "DEFAULT_PRESET_MIN_CONFIDENCE",
     "DEFAULT_QUIET_SECONDS",
     "DEFAULT_TOP_K",
@@ -160,6 +175,10 @@ __all__ = [
     "PresetDraftProposal",
     "RawWeChatArticle",
     "SCHEMA_VERSION",
+    "SERVICE_SPECS_BY_KEY",
+    "ServiceHealthCheckSnapshot",
+    "ServiceMonitor",
+    "ServiceSpec",
     "StaffCaseSnapshot",
     "SupportPipeline",
     "SupportResponder",
@@ -195,6 +214,7 @@ __all__ = [
     "safe_article_filename",
     "safe_obsidian_output_filename",
     "safe_preset_filename",
+    "sanitize_endpoint_url",
     "split_frontmatter",
     "valid_username",
     "verify_password",

@@ -45,6 +45,11 @@ from .dashboard_charts import (
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_inbox import format_utc8_short, render_inbox
 from .dashboard_librarian import render_librarian_workbench
+from .dashboard_monitor import (
+    MONITOR_EXTRA_CSS,
+    MONITOR_SCRIPT,
+    render_admin_monitor_page,
+)
 from .dashboard_pages import (
     render_admin_users_page,
     render_login_page,
@@ -63,6 +68,12 @@ from .dashboard_rag import (
 from .db import SupportStore
 from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
 from .eval_workspace import EvalWorkspace
+from .monitor import (
+    AI_DEEP_SERVICE_KEYS,
+    BUILTIN_SERVICE_KEYS,
+    SERVICE_SPECS_BY_KEY,
+    ServiceMonitor,
+)
 from .preset_workflow import (
     audit_preset_for_publish,
     evaluate_and_generate_preset_proposal,
@@ -264,6 +275,9 @@ _THEME_SCRIPT_SHA256 = base64.b64encode(
 _RAG_SCRIPT_SHA256 = base64.b64encode(
     hashlib.sha256(RAG_DRAWER_SCRIPT.encode("utf-8")).digest()
 ).decode("ascii")
+_MONITOR_SCRIPT_SHA256 = base64.b64encode(
+    hashlib.sha256(MONITOR_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -295,6 +309,7 @@ _ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA25
 _LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
 _EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
 _RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
+_MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
 _TRASH_ICON_SVG = (
     '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
     'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -832,6 +847,12 @@ _NAV_ICONS = {
         '<path d="M5.5 5h5M5.5 8h4"/>'
         "</svg>"
     ),
+    "monitor": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<polyline points="1.5 8.5 4.2 8.5 6.1 3.2 9.4 12.8 11.4 8.5 14.5 8.5"/>'
+        "</svg>"
+    ),
 }
 
 _SIDEBAR_COLLAPSE_ICON_SVG = (
@@ -926,6 +947,8 @@ def _page_frame(
         nav_items.append(("librarian", "/dashboard/librarian", "馆员工作台"))
     if principal.is_admin:
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
+    if principal.is_admin:
+        nav_items.append(("monitor", "/dashboard/admin/monitor", "服务监控"))
     if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
         nav_items.append(("presets", "/dashboard/presets", "标准模板"))
     if principal.is_admin:
@@ -1672,6 +1695,75 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "未勾选任何可删除的暂存文档。", "warn"
     if result == "not-found":
         return "未找到指定的暂存文档或文件名不合法。", "error"
+    return "", "info"
+
+
+def _monitor_from_request(request: Request) -> ServiceMonitor | None:
+    existing = getattr(request.app.state, "service_monitor", None)
+    if isinstance(existing, ServiceMonitor):
+        return existing
+    store = _store_from_request(request)
+    if store is None:
+        return None
+    pipeline = _pipeline_from_request(request)
+    responder = _responder_from_request(request)
+    _, _, index_dir, _ = _rag_paths_from_request(request, store)
+    relay_store = getattr(request.app.state, "relay_store", None)
+    relay_log_path = getattr(relay_store, "log_path", None)
+    monitor = ServiceMonitor(
+        store,
+        pipeline=pipeline,
+        responder=responder,
+        index_dir=index_dir,
+        relay_log_path=relay_log_path,
+        enabled=False,
+    )
+    request.app.state.service_monitor = monitor
+    return monitor
+
+
+def _redirect_monitor(
+    result: str,
+    *,
+    service_key: str = "",
+    mode: str = "",
+    filter_mode: str = "",
+) -> RedirectResponse:
+    params = [f"result={quote(result, safe='-_')}"]
+    if service_key:
+        params.append(f"service={quote(service_key, safe='-_')}")
+    if mode in {"light", "deep"}:
+        params.append(f"mode={mode}")
+    if filter_mode == "abnormal":
+        params.append("filter=abnormal")
+    return RedirectResponse(
+        f"/dashboard/admin/monitor?{'&'.join(params)}",
+        status_code=303,
+        headers=_SECURITY_HEADERS,
+    )
+
+
+def _monitor_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
+    result = (params.get("result") or "").strip().lower()
+    if not result:
+        return "", "info"
+    mode_label = "深度验证" if (params.get("mode") or "").strip().lower() == "deep" else "轻量探活"
+    service_key = (params.get("service") or "").strip()
+    spec = SERVICE_SPECS_BY_KEY.get(service_key)
+    service_name = spec.name if spec is not None else service_key
+    if result == "probed-all":
+        return f"已完成全部内置服务的{mode_label}并写入历史记录。", "success"
+    if result == "probed-ai":
+        return "已完成全部 AI 模型 API 的深度验证（决策模型、RAG LLM、Embedding）。", "success"
+    if result == "probed-one":
+        return f"已完成「{service_name}」的{mode_label}。", "success"
+    if result == "probed-warn":
+        target_label = f"「{service_name}」" if service_name else "内置服务"
+        return f"{target_label}{mode_label}已完成，但检测到异常或降级项，请查看下方诊断详情。", "warn"
+    if result == "invalid-service":
+        return "未识别的监控服务标识。", "error"
+    if result == "probe-failed":
+        return "探活执行失败，请稍后重试或检查服务日志。", "error"
     return "", "info"
 
 
@@ -2484,6 +2576,109 @@ def create_dashboard_router(
         if deleted_count <= 0:
             return _redirect_rag("batch-empty", tab=safe_tab)
         return _redirect_rag("batch-deleted", tab=safe_tab, deleted=deleted_count)
+
+    @router.get("/dashboard/admin/monitor")
+    async def admin_monitor_page(request: Request) -> Response:
+        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        monitor = _monitor_from_request(request)
+        if monitor is None:
+            return _plain_error(503, "dashboard data unavailable")
+        payload = await asyncio.to_thread(monitor.get_dashboard_payload)
+        filter_mode = (
+            "abnormal"
+            if request.query_params.get("filter", "").strip().lower() == "abnormal"
+            else "all"
+        )
+        notice, notice_kind = _monitor_notice_from_params(request.query_params)
+        main = (
+            _compact_page_head(
+                title="API 与服务运行监控",
+                subtitle="内置依赖定时轻量探活、24 小时可用率趋势与按需深度验证",
+                tag="管理员专属",
+            )
+            + render_admin_monitor_page(
+                payload,
+                notice=notice,
+                notice_kind=notice_kind,
+                filter_mode=filter_mode,
+            )
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="monitor",
+                main=main,
+                footer="服务监控",
+                script=MONITOR_SCRIPT,
+                extra_css=MONITOR_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/monitor"),
+            ),
+            headers=_MONITOR_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/monitor/probe")
+    async def admin_monitor_probe(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        monitor = _monitor_from_request(request)
+        if monitor is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        service_key = form.get("service_key", "all").strip()
+        mode = "deep" if form.get("mode", "light").strip().lower() == "deep" else "light"
+        filter_mode = "abnormal" if form.get("filter", "").strip().lower() == "abnormal" else ""
+
+        try:
+            if service_key == "all":
+                results = await monitor.probe_all(mode=mode)
+                has_issue = any(item.get("status") in {"down", "degraded"} for item in results)
+                return _redirect_monitor(
+                    "probed-warn" if has_issue else "probed-all",
+                    mode=mode,
+                    filter_mode=filter_mode,
+                )
+            if service_key == "ai_all":
+                results = await monitor.probe_all(mode="deep", service_keys=AI_DEEP_SERVICE_KEYS)
+                has_issue = any(item.get("status") in {"down", "degraded"} for item in results)
+                return _redirect_monitor(
+                    "probed-warn" if has_issue else "probed-ai",
+                    mode="deep",
+                    filter_mode=filter_mode,
+                )
+            if service_key not in BUILTIN_SERVICE_KEYS:
+                return _redirect_monitor("invalid-service", filter_mode=filter_mode)
+            spec = SERVICE_SPECS_BY_KEY[service_key]
+            effective_mode = mode if spec.supports_deep else "light"
+            item = await monitor.probe_one(service_key, mode=effective_mode)
+            has_issue = item.get("status") in {"down", "degraded"}
+            return _redirect_monitor(
+                "probed-warn" if has_issue else "probed-one",
+                service_key=service_key,
+                mode=effective_mode,
+                filter_mode=filter_mode,
+            )
+        except Exception:
+            return _redirect_monitor("probe-failed", service_key=service_key, mode=mode, filter_mode=filter_mode)
+
+    @router.get("/dashboard/admin/monitor/status")
+    async def admin_monitor_status(request: Request) -> Response:
+        _, error = _authenticate_principal(request, settings, require_admin=True)
+        if error is not None:
+            return error
+        monitor = _monitor_from_request(request)
+        if monitor is None:
+            return _plain_error(503, "dashboard data unavailable")
+        payload = await asyncio.to_thread(monitor.get_dashboard_payload)
+        return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/admin/users")
     async def admin_users_page(request: Request) -> Response:

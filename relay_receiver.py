@@ -32,11 +32,14 @@ from support_backend import (
     DEFAULT_MAX_WAIT_SECONDS,
     DEFAULT_MERGE_ENABLED,
     DEFAULT_MIN_SCORE,
+    DEFAULT_MONITOR_INTERVAL_SECONDS,
+    DEFAULT_MONITOR_RETENTION_DAYS,
     DEFAULT_PRESET_MIN_CONFIDENCE,
     DEFAULT_QUIET_SECONDS,
     DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS,
     DEFAULT_TOP_K,
     PresetCatalog,
+    ServiceMonitor,
     SupportPipeline,
     SupportResponder,
     SupportStore,
@@ -98,6 +101,15 @@ _SUPPORT_LONG_ANSWER_CHARS = _env_int("SUPPORT_LONG_ANSWER_CHARS", DEFAULT_LONG_
 _SUPPORT_TIER2_ENABLED = _env_bool("SUPPORT_TIER2_ENABLED", default=True)
 _SUPPORT_TIER2_TOP_K = _env_int("SUPPORT_TIER2_TOP_K", DEFAULT_TOP_K) or DEFAULT_TOP_K
 _SUPPORT_TIER2_MIN_SCORE = _env_float("SUPPORT_TIER2_MIN_SCORE", DEFAULT_MIN_SCORE)
+_SUPPORT_MONITOR_ENABLED = _env_bool("SUPPORT_MONITOR_ENABLED", default=True)
+_SUPPORT_MONITOR_INTERVAL_SECONDS = max(
+    30.0,
+    _env_float("SUPPORT_MONITOR_INTERVAL_SECONDS", DEFAULT_MONITOR_INTERVAL_SECONDS),
+)
+_SUPPORT_MONITOR_RETENTION_DAYS = max(
+    1,
+    _env_int("SUPPORT_MONITOR_RETENTION_DAYS", DEFAULT_MONITOR_RETENTION_DAYS),
+)
 _APP_ID = os.environ.get("WECHAT_APP_ID", "")
 _APP_SECRET = os.environ.get("WECHAT_APP_SECRET", "")
 _CLOUD_EXPECTED_SOURCE = os.environ.get("WECHAT_CLOUD_EXPECTED_SOURCE", "").strip()
@@ -527,9 +539,26 @@ async def _lifespan(application: FastAPI):
     application.state.support_pipeline = pipeline
     articles_dir = _resolve_articles_dir(db_path)
     application.state.article_store = ArticleArchiveStore(articles_dir)
+    service_monitor = ServiceMonitor(
+        support_store,
+        pipeline=pipeline,
+        responder=responder,
+        index_dir=index_dir,
+        relay_log_path=_LOG_PATH,
+        wechat_token_getter=(
+            (lambda force_refresh=False: _DIRECT_CLIENT._get_access_token(force_refresh=force_refresh))
+            if (_APP_ID and _APP_SECRET)
+            else None
+        ),
+        interval_seconds=_SUPPORT_MONITOR_INTERVAL_SECONDS,
+        retention_days=_SUPPORT_MONITOR_RETENTION_DAYS,
+        enabled=_SUPPORT_MONITOR_ENABLED,
+    )
+    application.state.service_monitor = service_monitor
     await pipeline.start()
+    await service_monitor.start()
     _LOGGER.info(
-        "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%d presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
+        "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%d presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s monitor_enabled=%s monitor_interval=%.0fs cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
         _LOG_PATH,
         db_path,
         articles_dir,
@@ -542,6 +571,8 @@ async def _lifespan(application: FastAPI):
         str(_SUPPORT_AUTO_REPLY_ENABLED).lower(),
         len(pipeline.auto_reply_allowlist | support_store.allowlist_reader_ids()),
         str(bool(pipeline.gray_enroll_keyword)).lower(),
+        str(_SUPPORT_MONITOR_ENABLED).lower(),
+        _SUPPORT_MONITOR_INTERVAL_SECONDS,
         str(bool(_CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID)).lower(),
         str(bool(_DIRECT_ECHO_TEXT)).lower(),
         str(bool(_CLOUD_ECHO_TEXT)).lower(),
@@ -549,8 +580,10 @@ async def _lifespan(application: FastAPI):
     try:
         yield
     finally:
+        await service_monitor.stop()
         await pipeline.stop()
         support_store.close()
+        application.state.service_monitor = None
         application.state.support_responder = None
         application.state.support_pipeline = None
 
