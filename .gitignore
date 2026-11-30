@@ -33,6 +33,7 @@ htmlcov/
 .cache/
 .tmp/
 .gemini/
+examples/
 data/*
 !data/Questions.md
 !data/eval/
