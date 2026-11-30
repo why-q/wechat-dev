@@ -44,7 +44,7 @@ from .dashboard_charts import (
 )
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
-from .dashboard_librarian import render_librarian_workbench
+from .dashboard_librarian import render_librarian_queue_panel, render_librarian_workbench
 from .dashboard_monitor import (
     MONITOR_EXTRA_CSS,
     MONITOR_SCRIPT,
@@ -144,18 +144,17 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var nav=document.querySelector('.view-tabs');"
     "var grid=document.querySelector('.dashboard-grid');"
     "var ib=document.getElementById('inbox');"
-    "if(nav&&grid){"
-    "var q=grid.querySelector('.panel--queue-main');"
+    "var q=grid?grid.querySelector('.panel--queue-main'):null;"
     "var fb=document.getElementById('feedback');"
-    "var cl=grid.querySelector('.panel--recent-closed');"
-    "if(q&&ib&&fb){"
+    "var cl=grid?grid.querySelector('.panel--recent-closed'):null;"
+    "if(nav&&grid&&q&&ib&&fb){"
     "var links=[].slice.call(nav.querySelectorAll('a[href]'));"
     "function getView(href){"
     "try{var u=new URL(href,location.href);return u.searchParams.get('view')||'all';}catch(e){return 'all';}"
     "}"
     "function applyView(v){"
     "var sc=v==='all'||v==='cases',si=v==='all'||v==='inbox',sf=v==='all'||v==='feedback';"
-    "q.hidden=!sc;if(cl)cl.hidden=!sc;ib.hidden=!si;fb.hidden=!sf;"
+    "if(q)q.hidden=!sc;if(cl)cl.hidden=!sc;ib.hidden=!si;fb.hidden=!sf;"
     "grid.classList.toggle('dashboard-grid--workbench',v==='all');"
     "links.forEach(function(a){"
     "if(getView(a.href)===v){a.setAttribute('aria-current','page');}else{a.removeAttribute('aria-current');}"
@@ -172,17 +171,20 @@ _LIBRARIAN_TABS_SCRIPT = (
     "});"
     "});"
     "}"
-    "}"
-    "if(!ib||!window.fetch||!window.DOMParser)return;"
-    "var cache=Object.create(null);"
-    "var reqId=0,ctrl=null,enterTimer=0;"
+    "if(!window.fetch||!window.DOMParser)return;"
+    "var cache=Object.create(null),listsCache=Object.create(null);"
+    "var reqId=0,ctrl=null,enterTimer=0,listReqId=0,listCtrl=null,qEnterTimer=0;"
     "function curSp(){return new URLSearchParams(location.search);}"
     "function curFilter(){return curSp().get('inbox_filter')==='unreplied'?'unreplied':'all';}"
     "function curBefore(){return curSp().get('before')||'';}"
     "function curPage(){return curSp().get('inbox_page')||'';}"
-    "function curSize(){return curSp().get('page_size')||'';}"
+    "function curSize(){"
+    "var qs=curSp().get('page_size');if(qs)return qs;"
+    "var inp=document.querySelector('.page-size-input');return inp&&inp.value?inp.value:'50';"
+    "}"
+    "function clampSize(raw){var n=parseInt(String(raw||''),10);if(!isFinite(n))return 50;return Math.max(5,Math.min(100,n));}"
     "function cacheKey(f,b,pg,sz){return (f==='unreplied'?'unreplied':'all')+'|'+(b||'')+'|'+(pg||'')+'|'+(sz||'');}"
-    "cache[cacheKey(curFilter(),curBefore(),curPage(),curSize())]={html:ib.innerHTML,ts:Date.now()};"
+    "if(ib)cache[cacheKey(curFilter(),curBefore(),curPage(),curSize())]={html:ib.innerHTML,ts:Date.now()};"
     "function buildUrls(f,b,pg,sz){"
     "var sp=curSp(),p=new URLSearchParams();"
     "var v=sp.get('view')||'all',sh=sp.get('show')||'',cp=sp.get('cases_page')||'',clp=sp.get('closed_page')||'';"
@@ -212,14 +214,32 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}catch(e){}"
     "});"
     "}"
+    "function syncPageSizeUi(sz){"
+    "var s=String(sz);"
+    "document.querySelectorAll('.page-size-presets a[data-page-size]').forEach(function(a){"
+    "if(a.getAttribute('data-page-size')===s)a.setAttribute('aria-current','true');else a.removeAttribute('aria-current');"
+    "});"
+    "var inp=document.querySelector('.page-size-input');if(inp)inp.value=s;"
+    "document.querySelectorAll('input[name=\"page_size\"]').forEach(function(el){if(el!==inp)el.value=s;});"
+    "document.querySelectorAll('.view-tabs a[href],.panel--queue-main .case-filter-toggle a[href]').forEach(function(a){"
+    "try{"
+    "var u=new URL(a.href,location.href);"
+    "if(s==='50')u.searchParams.delete('page_size');else u.searchParams.set('page_size',s);"
+    "u.searchParams.delete('cases_page');u.searchParams.delete('closed_page');u.searchParams.delete('inbox_page');u.searchParams.delete('before');"
+    "a.setAttribute('href',u.pathname+(u.search||'')+(u.hash||''));"
+    "}catch(e){}"
+    "});"
+    "}"
     "function syncCount(){"
+    "if(!ib||!nav)return;"
     "var sec=ib.querySelector('section[data-inbox-count]');"
-    "if(!sec||!nav)return;"
+    "if(!sec)return;"
     "var cnt=sec.getAttribute('data-inbox-total')||sec.getAttribute('data-inbox-count');"
     "var tab=nav.querySelector('a[href*=\"view=inbox\"] .view-tab-count, a[href*=\"view=inbox\"] .count');"
     "if(tab&&cnt!==null)tab.textContent=cnt;"
     "}"
     "function swapFragment(html,f){"
+    "if(!ib)return false;"
     "var doc=new DOMParser().parseFromString(html,'text/html');"
     "var node=doc.body&&doc.body.firstElementChild;"
     "if(!node)return false;"
@@ -234,7 +254,114 @@ _LIBRARIAN_TABS_SCRIPT = (
     "enterTimer=setTimeout(function(){ib.classList.remove('inbox-enter');},180);"
     "return true;"
     "}"
-    "ib.addEventListener('click',function(e){"
+    "function swapQueuePanel(html){"
+    "if(!q||!html)return false;"
+    "var doc=new DOMParser().parseFromString(html,'text/html');"
+    "var node=doc.body&&doc.body.firstElementChild;"
+    "if(!node)return false;"
+    "var wasHidden=q.hidden;"
+    "q.className=node.className;"
+    "while(q.firstChild)q.removeChild(q.firstChild);"
+    "while(node.firstChild)q.appendChild(node.firstChild);"
+    "q.hidden=wasHidden;"
+    "q.classList.remove('is-loading');"
+    "q.removeAttribute('aria-busy');"
+    "clearTimeout(qEnterTimer);"
+    "q.classList.add('inbox-enter');"
+    "qEnterTimer=setTimeout(function(){q.classList.remove('inbox-enter');},180);"
+    "return true;"
+    "}"
+    "function loadLists(opts){"
+    "var sz=clampSize(opts.pageSize);"
+    "var onlyQueue=!!opts.onlyQueue;"
+    "var sp=curSp(),p=new URLSearchParams();"
+    "var v=sp.get('view')||'all',sh=sp.get('show')||'',f=curFilter();"
+    "if(v&&v!=='all')p.set('view',v);"
+    "if(sh==='all')p.set('show','all');"
+    "if(f==='unreplied')p.set('inbox_filter','unreplied');"
+    "if(opts.explicitSize||sz!==50)p.set('page_size',String(sz));"
+    "if(opts.casesPage&&opts.casesPage>1)p.set('cases_page',String(opts.casesPage));"
+    "if(opts.closedPage&&opts.closedPage>1)p.set('closed_page',String(opts.closedPage));"
+    "if(onlyQueue){"
+    "var ip=curPage(),bf=curBefore();"
+    "if(bf)p.set('before',bf);else if(ip&&ip!=='1')p.set('inbox_page',ip);"
+    "}"
+    "var pageQs=p.toString();"
+    "var pageUrl='/dashboard/librarian'+(pageQs?'?'+pageQs:'');"
+    "var fp=new URLSearchParams(p);"
+    "if(opts.explicitSize)fp.set('page_size',String(sz));"
+    "if(onlyQueue)fp.set('only','queue');"
+    "var fragUrl='/dashboard/librarian/lists-fragment'+(fp.toString()?'?'+fp.toString():'');"
+    "var key=(onlyQueue?'q|':'all|')+fp.toString();"
+    "if(opts.explicitSize)syncPageSizeUi(sz);"
+    "if(history.replaceState)history.replaceState(null,'',pageUrl);"
+    "var hit=listsCache[key];"
+    "if(hit&&Date.now()-hit.ts<15000&&!opts.explicitSize){"
+    "if(hit.data.queue_html)swapQueuePanel(hit.data.queue_html);"
+    "if(!onlyQueue&&hit.data.inbox_html)swapFragment(hit.data.inbox_html,f);"
+    "return;"
+    "}"
+    "if(q){q.classList.add('is-loading');q.setAttribute('aria-busy','true');}"
+    "if(!onlyQueue&&ib){ib.classList.add('is-loading');ib.setAttribute('aria-busy','true');}"
+    "listReqId+=1;var myId=listReqId;"
+    "if(listCtrl){try{listCtrl.abort();}catch(err){}}"
+    "listCtrl=window.AbortController?new AbortController():null;"
+    "var reqOpts={credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}};"
+    "if(listCtrl)reqOpts.signal=listCtrl.signal;"
+    "fetch(fragUrl,reqOpts).then(function(res){"
+    "if(!res.ok)throw new Error('http '+res.status);"
+    "return res.json();"
+    "}).then(function(data){"
+    "if(myId!==listReqId)return;"
+    "listsCache[key]={data:data,ts:Date.now()};"
+    "if(data.queue_html)swapQueuePanel(data.queue_html);"
+    "if(!onlyQueue&&data.inbox_html){"
+    "cache[cacheKey(f,'','',String(sz))]={html:data.inbox_html,ts:Date.now()};"
+    "swapFragment(data.inbox_html,f);"
+    "}"
+    "syncLinks(f);"
+    "}).catch(function(err){"
+    "if(err&&err.name==='AbortError')return;"
+    "if(myId!==listReqId)return;"
+    "if(q){q.classList.remove('is-loading');q.removeAttribute('aria-busy');}"
+    "if(!onlyQueue&&ib){ib.classList.remove('is-loading');ib.removeAttribute('aria-busy');}"
+    "location.assign(pageUrl);"
+    "});"
+    "}"
+    "var psCtrl=document.querySelector('.page-size-control');"
+    "if(psCtrl){"
+    "psCtrl.addEventListener('click',function(e){"
+    "var a=e.target&&e.target.closest?e.target.closest('a[data-page-size]'):null;"
+    "if(!a)return;"
+    "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
+    "e.preventDefault();"
+    "loadLists({pageSize:a.getAttribute('data-page-size'),explicitSize:true,casesPage:1,closedPage:1});"
+    "});"
+    "var psForm=psCtrl.querySelector('.page-size-form');"
+    "if(psForm){"
+    "psForm.addEventListener('submit',function(e){"
+    "e.preventDefault();"
+    "var inp=psForm.querySelector('input[name=\"page_size\"]');"
+    "loadLists({pageSize:inp?inp.value:'50',explicitSize:true,casesPage:1,closedPage:1});"
+    "});"
+    "}"
+    "}"
+    "if(grid){"
+    "grid.addEventListener('click',function(e){"
+    "var a=e.target&&e.target.closest?e.target.closest('.panel--queue-main .inbox-paging a[href]'):null;"
+    "if(!a)return;"
+    "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
+    "e.preventDefault();"
+    "try{"
+    "var u=new URL(a.href,location.href);"
+    "var cp=parseInt(u.searchParams.get('cases_page')||'1',10)||1;"
+    "var clp=parseInt(u.searchParams.get('closed_page')||'1',10)||1;"
+    "var sz=u.searchParams.get('page_size')||curSize();"
+    "loadLists({pageSize:sz,explicitSize:false,onlyQueue:true,casesPage:cp,closedPage:clp});"
+    "}catch(err){location.assign(a.href);}"
+    "});"
+    "}"
+    "if(ib)ib.addEventListener('click',function(e){"
     "var a=e.target&&e.target.closest?e.target.closest('a[data-inbox-filter],.inbox-paging a[href]'):null;"
     "if(!a||!ib.contains(a))return;"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
@@ -2483,6 +2610,98 @@ def create_dashboard_router(
             hide_auto_replied=hide_auto_replied,
         )
         return _response(fragment, headers=_SECURITY_HEADERS)
+
+    @router.get("/dashboard/librarian/lists-fragment")
+    async def librarian_lists_fragment(request: Request) -> Response:
+        principal, error = _authenticate_principal(
+            request,
+            settings,
+            required_permission=PERM_VIEW_WORKBENCH,
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        before_values = request.query_params.getlist("before")
+        if len(before_values) > 1:
+            return _plain_error(400, "invalid inbox cursor")
+        before = None
+        if before_values:
+            try:
+                before = int(before_values[0])
+            except ValueError:
+                return _plain_error(400, "invalid inbox cursor")
+            if before < 1 or before > _MAX_SQLITE_INTEGER:
+                return _plain_error(400, "invalid inbox cursor")
+
+        active_view = request.query_params.get("view", "all").strip().lower()
+        if active_view not in _VALID_LIBRARIAN_VIEWS:
+            active_view = "all"
+        show_closed = request.query_params.get("show", "").strip().lower() == "all"
+        hide_auto_replied = request.query_params.get("inbox_filter", "").strip().lower() == "unreplied"
+        page_size, explicit_page_size = _page_size_from_request(request)
+        cases_page = _parse_positive_page(request.query_params.get("cases_page"))
+        closed_page = _parse_positive_page(request.query_params.get("closed_page"))
+        inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
+        only = request.query_params.get("only", "").strip().lower()
+
+        can_reply = principal.has_permission(PERM_REPLY_READER)
+        can_close = principal.has_permission(PERM_CLOSE_CASE)
+        can_draft = principal.has_permission(PERM_DRAFT_PRESET)
+
+        def _build_payload() -> dict[str, Any]:
+            queue_html = ""
+            inbox_html = ""
+            if only != "inbox":
+                analytics = store.dashboard_librarian_analytics(include_closed=show_closed)
+                queue_html = render_librarian_queue_panel(
+                    analytics,
+                    active_view=active_view,
+                    show_closed=show_closed,
+                    hide_auto_replied=hide_auto_replied,
+                    page_size=page_size,
+                    cases_page=cases_page,
+                    closed_page=closed_page,
+                    inbox_page=inbox_page,
+                    can_reply=can_reply,
+                    can_close=can_close,
+                    can_draft_preset=can_draft,
+                )
+            if only != "queue":
+                inbox_html = render_inbox(
+                    store,
+                    before=before,
+                    page=inbox_page,
+                    page_size=page_size,
+                    cases_page=cases_page,
+                    closed_page=closed_page,
+                    can_reply=can_reply,
+                    can_draft_preset=can_draft,
+                    active_view=active_view,
+                    show_closed=show_closed,
+                    hide_auto_replied=hide_auto_replied,
+                )
+            return {
+                "page_size": page_size,
+                "queue_html": queue_html,
+                "inbox_html": inbox_html,
+            }
+
+        payload = await asyncio.to_thread(_build_payload)
+        resp = JSONResponse(payload, headers=_SECURITY_HEADERS)
+        if explicit_page_size:
+            resp.set_cookie(
+                _PAGE_SIZE_COOKIE_NAME,
+                str(page_size),
+                max_age=365 * 24 * 3600,
+                httponly=True,
+                secure=True,
+                samesite="lax",
+                path="/dashboard",
+            )
+        return resp
 
     @router.post("/dashboard/librarian/cases/{case_id}/reply")
     async def reply_case_from_dashboard(
