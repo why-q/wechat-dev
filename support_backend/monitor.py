@@ -709,10 +709,10 @@ class ServiceMonitor:
                 saved = await loop.run_in_executor(
                     executor, self.store.record_service_health_checks, list(raw_results)
                 )
-                now_epoch = self.store.now()
-                self._last_cycle_at_epoch = now_epoch
-                self._last_cycle_at_utc = utc_iso(now_epoch)
                 if is_full_cycle:
+                    now_epoch = self.store.now()
+                    self._last_cycle_at_epoch = now_epoch
+                    self._last_cycle_at_utc = utc_iso(now_epoch)
                     await loop.run_in_executor(
                         executor,
                         lambda: self.store.purge_expired_health_checks(
@@ -945,6 +945,21 @@ class ServiceMonitor:
             round(sum(ext_latencies) / len(ext_latencies)) if ext_latencies else None
         )
 
+        last_cycle_at_utc = self._last_cycle_at_utc
+        if last_cycle_at_utc is None:
+            latest_checks = [latest_by_service.get(key) for key in BUILTIN_SERVICE_KEYS]
+            if all(
+                isinstance(item, dict)
+                and isinstance(item.get("checked_at_utc"), str)
+                and bool(item.get("checked_at_utc"))
+                for item in latest_checks
+            ):
+                oldest_latest = min(
+                    latest_checks,
+                    key=lambda item: float(item.get("checked_at_epoch") or 0.0),  # type: ignore[union-attr]
+                )
+                last_cycle_at_utc = str(oldest_latest["checked_at_utc"])  # type: ignore[index]
+
         return {
             "generated_at_epoch": snap["generated_at_epoch"],
             "generated_at_utc": snap["generated_at_utc"],
@@ -952,7 +967,7 @@ class ServiceMonitor:
             "retention_days": self.retention_days,
             "scheduler_running": self.scheduler_running,
             "probe_in_progress": self.probe_in_progress,
-            "last_cycle_at_utc": self._last_cycle_at_utc,
+            "last_cycle_at_utc": last_cycle_at_utc,
             "overall_status": overall_status,
             "summary_counts": {
                 "total": len(services),

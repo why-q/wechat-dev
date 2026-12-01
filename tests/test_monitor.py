@@ -1050,6 +1050,91 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 store.close()
 
+    async def test_last_cycle_at_utc_full_cycle_only_and_persists_across_restart(self) -> None:
+        clock_now = [1_764_610_000.0]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            store = SupportStore(tmp_path / "support.db", clock=lambda: clock_now[0])
+            try:
+                index_dir = tmp_path / "index_v2"
+                _write_sample_index(index_dir)
+                env = {
+                    "WECHAT_APP_ID": "wx_app",
+                    "WECHAT_APP_SECRET": "wx_sec",
+                    "SUPPORT_DECISION_BASE_URL": "https://decision.example.com",
+                    "SUPPORT_DECISION_API_KEY": "dec_key",
+                    "RAG_LLM_API_BASE": "https://llm.example.com/v1",
+                    "RAG_LLM_API_KEY": "llm_key",
+                    "RAG_LLM_MODEL": "qwen-plus",
+                    "RAG_EMBEDDING_API_BASE": "https://embed.example.com/v1",
+                    "RAG_EMBEDDING_API_KEY": "embed_key",
+                    "RAG_EMBEDDING_MODEL": "bge-m3",
+                }
+
+                def ok_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    if "get_api_domain_ip" in url:
+                        return HttpProbeResponse(status_code=200, body=json.dumps({"ip_list": ["10.0.0.1"]}).encode(), latency_ms=20)
+                    if url.endswith("/chat/completions"):
+                        return HttpProbeResponse(status_code=200, body=json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode(), latency_ms=40)
+                    if url.endswith("/embeddings"):
+                        return HttpProbeResponse(status_code=200, body=json.dumps({"data": [{"embedding": [0.1, 0.2]}]}).encode(), latency_ms=30)
+                    if "decision.example.com" in url:
+                        return HttpProbeResponse(status_code=200, body=json.dumps({"data": [{"id": "decision-model-preview"}]}).encode(), latency_ms=25)
+                    if "llm.example.com" in url:
+                        return HttpProbeResponse(status_code=200, body=json.dumps({"data": [{"id": "qwen-plus"}]}).encode(), latency_ms=25)
+                    if "embed.example.com" in url:
+                        return HttpProbeResponse(status_code=200, body=json.dumps({"data": [{"id": "bge-m3"}]}).encode(), latency_ms=25)
+                    raise AssertionError(f"Unexpected URL: {url}")
+
+                def make_monitor() -> ServiceMonitor:
+                    return ServiceMonitor(
+                        store,
+                        env=env,
+                        pipeline=_FakePipeline(running=True),
+                        responder=_FakeResponder(knowledge_responder=object(), presets=["p1"]),
+                        index_dir=index_dir,
+                        wechat_token_getter=lambda force_refresh=False: "tok_ok",
+                        http_request_fn=ok_http,
+                        decision_probe_fn=lambda **kw: ({"route": DecisionAnswer(choice="ok")}, 20),
+                    )
+
+                mon1 = make_monitor()
+                try:
+                    # 1. Empty DB -> last_cycle_at_utc is None
+                    self.assertIsNone(mon1.get_dashboard_payload()["last_cycle_at_utc"])
+
+                    # 2. Partial AI_DEEP_SERVICE_KEYS probe before any full cycle does NOT set last_cycle_at_utc
+                    await mon1.probe_all(mode="deep", service_keys=AI_DEEP_SERVICE_KEYS)
+                    self.assertIsNone(mon1.last_cycle_at_utc)
+                    self.assertIsNone(mon1.get_dashboard_payload()["last_cycle_at_utc"])
+
+                    # 3. Full cycle sets last_cycle_at_utc
+                    clock_now[0] = 1_764_610_300.0
+                    await mon1.probe_all(mode="light")
+                    full_cycle_utc = mon1.last_cycle_at_utc
+                    self.assertIsNotNone(full_cycle_utc)
+                    self.assertEqual(mon1.get_dashboard_payload()["last_cycle_at_utc"], full_cycle_utc)
+
+                    # 4. Subsequent partial AI_DEEP_SERVICE_KEYS probe does NOT overwrite last_cycle_at_utc
+                    clock_now[0] = 1_764_610_900.0
+                    await mon1.probe_all(mode="deep", service_keys=AI_DEEP_SERVICE_KEYS)
+                    self.assertEqual(mon1.last_cycle_at_utc, full_cycle_utc)
+                    self.assertEqual(mon1.get_dashboard_payload()["last_cycle_at_utc"], full_cycle_utc)
+                finally:
+                    await mon1.stop()
+
+                # 5. Restarted ServiceMonitor (fresh instance, in-memory _last_cycle_at_utc=None)
+                # falls back to DB full-cycle timestamp instead of None or the later partial probe.
+                mon2 = make_monitor()
+                try:
+                    self.assertIsNone(mon2.last_cycle_at_utc)
+                    restarted_payload = mon2.get_dashboard_payload()
+                    self.assertEqual(restarted_payload["last_cycle_at_utc"], full_cycle_utc)
+                finally:
+                    await mon2.stop()
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

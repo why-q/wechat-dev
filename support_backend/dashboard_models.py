@@ -9,7 +9,6 @@ layout down to 375px mobile without horizontal overflow.
 from __future__ import annotations
 
 from collections.abc import Mapping
-import html
 import math
 from typing import Any
 from urllib.parse import quote
@@ -26,16 +25,9 @@ from .model_config import (
     SlotConfig,
     mask_api_key,
 )
+from .shared import escape_html, render_notice_html
 
 MODELS_BASE_PATH = "/dashboard/admin/models"
-
-_NOTICE_CLASS_BY_KIND: dict[str, tuple[str, str]] = {
-    "error": ("form-notice form-notice--error", "alert"),
-    "warn": ("form-notice form-notice--warn", "status"),
-    "warning": ("form-notice form-notice--warn", "status"),
-    "info": ("form-notice", "status"),
-    "success": ("form-notice", "status"),
-}
 
 _PROTOCOL_LABELS: dict[str, str] = {
     "openai_chat": "OpenAI 兼容",
@@ -633,21 +625,14 @@ MODELS_EXTRA_CSS: str = """
 """
 
 
-def _esc(value: object) -> str:
-    return html.escape(str(value), quote=True)
+_esc = escape_html
 
 
 def _encode_query_value(value: str) -> str:
     return _esc(quote(str(value or "").strip(), safe=""))
 
 
-def _render_notice(notice: str, notice_kind: str = "info") -> str:
-    clean = str(notice or "").strip()
-    if not clean:
-        return ""
-    kind = str(notice_kind or "info").strip().lower()
-    css_class, role = _NOTICE_CLASS_BY_KIND.get(kind, ("form-notice", "status"))
-    return f'<p class="{css_class}" role="{role}">{_esc(clean)}</p>'
+_render_notice = render_notice_html
 
 
 def _protocol_label(protocol: str) -> str:

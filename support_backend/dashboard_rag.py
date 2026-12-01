@@ -13,7 +13,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
 import hashlib
-import html
 import json
 import logging
 from pathlib import Path
@@ -46,7 +45,7 @@ from .presets import (
     split_frontmatter,
     write_dynamic_preset,
 )
-from .shared import atomic_write_text
+from .shared import atomic_write_text, escape_html, render_notice_html
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -97,13 +96,9 @@ _ORIGIN_LABELS: dict[str, str] = {
     "local_file": "暂存目录文件",
 }
 
-_NOTICE_CLASS_BY_KIND: dict[str, tuple[str, str]] = {
-    "error": ("form-notice form-notice--error", "alert"),
-    "warn": ("form-notice form-notice--warn", "status"),
-    "warning": ("form-notice form-notice--warn", "status"),
-    "info": ("form-notice", "status"),
-    "success": ("form-notice", "status"),
-}
+_DUAL_PANE_MD_FRONTMATTER_MAX_CHARS = 1000
+_DUAL_PANE_MD_BODY_PREVIEW_CHARS = 300
+_SOLO_PANE_MD_PREVIEW_CHARS = 4000
 
 RAG_DRAWER_SCRIPT: str = (
     "(function(){"
@@ -959,8 +954,7 @@ class RagDocumentInventory:
     staged_dir: str
 
 
-def _esc(value: object) -> str:
-    return html.escape(str(value), quote=True)
+_esc = escape_html
 
 
 def _safe_http_url(url: str) -> str:
@@ -2405,14 +2399,68 @@ def _render_source_link_icon(url: str) -> str:
     )
 
 
-def _render_notice(notice: str, notice_kind: str = "info") -> str:
-    clean = str(notice or "").strip()
-    if not clean:
-        return ""
-    css_class, role = _NOTICE_CLASS_BY_KIND.get(
-        str(notice_kind or "info").strip().lower(), ("form-notice", "status")
-    )
-    return f'<p class="{css_class}" role="{role}">{_esc(clean)}</p>'
+_render_notice = render_notice_html
+
+
+def _excerpt_raw_markdown(
+    raw_markdown: str,
+    *,
+    has_chunks_drawer: bool,
+) -> tuple[str, int]:
+    """Bound inline raw-Markdown drawer previews to avoid 2x full-document HTML bloat."""
+    text = str(raw_markdown or "")
+    if not text:
+        return "", 0
+    if has_chunks_drawer:
+        fm_match = _STRICT_FRONTMATTER_RE.match(text)
+        if fm_match is not None:
+            fm_block = text[: fm_match.end()]
+            body = text[fm_match.end() :]
+            if len(fm_block) > _DUAL_PANE_MD_FRONTMATTER_MAX_CHARS:
+                fm_part = fm_block[:_DUAL_PANE_MD_FRONTMATTER_MAX_CHARS]
+                return fm_part + "\n…", len(text) - len(fm_part)
+            if len(body) <= _DUAL_PANE_MD_BODY_PREVIEW_CHARS:
+                return text, 0
+            preview = fm_block + body[:_DUAL_PANE_MD_BODY_PREVIEW_CHARS].rstrip()
+            return preview + "\n…", len(text) - len(preview)
+        if len(text) <= _DUAL_PANE_MD_BODY_PREVIEW_CHARS:
+            return text, 0
+        preview = text[:_DUAL_PANE_MD_BODY_PREVIEW_CHARS].rstrip()
+        return preview + "\n…", len(text) - len(preview)
+
+    if len(text) <= _SOLO_PANE_MD_PREVIEW_CHARS:
+        return text, 0
+    preview = text[:_SOLO_PANE_MD_PREVIEW_CHARS].rstrip()
+    return preview + "\n…", len(text) - len(preview)
+
+
+def _render_raw_markdown_pane(
+    raw_markdown: str,
+    *,
+    has_chunks_drawer: bool,
+    meta_prefix: str = "",
+    action_html: str = "",
+    truncation_hint: str = "",
+) -> str:
+    """Render a bounded read-only raw Markdown preview drawer pane."""
+    preview, omitted = _excerpt_raw_markdown(raw_markdown, has_chunks_drawer=has_chunks_drawer)
+    meta_parts: list[str] = []
+    if meta_prefix:
+        meta_parts.append(meta_prefix)
+    if omitted > 0:
+        trunc_text = f"仅预览前段，已省略 {omitted:,} 字"
+        if truncation_hint:
+            trunc_text += f" · {truncation_hint}"
+        meta_parts.append(trunc_text)
+    bar_html = ""
+    if meta_parts or action_html:
+        meta_span = (
+            f'<span class="rag-inline-meta">{_esc(" · ".join(meta_parts))}</span>'
+            if meta_parts
+            else ""
+        )
+        bar_html = f'<div class="rag-md-pane-bar">{meta_span}{action_html}</div>'
+    return f'{bar_html}<pre class="rag-md-pre">{_esc(preview)}</pre>'
 
 
 def _render_exclusive_drawers(panes: Sequence[tuple[str, str, str]]) -> str:
@@ -2675,7 +2723,15 @@ def render_admin_rag_page(
                 + _render_exclusive_drawers(
                     (
                         ("chunks", f"查看分块卡片（{len(doc.chunks)} 张）", _render_chunk_cards(doc.chunks)),
-                        ("md", "查看原始 Markdown", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),
+                        (
+                            "md",
+                            "查看原始 Markdown",
+                            _render_raw_markdown_pane(
+                                doc.raw_markdown,
+                                has_chunks_drawer=bool(doc.chunks),
+                                truncation_hint="完整正文请查看分块卡片",
+                            ),
+                        ),
                     )
                 )
                 + "</article>"
@@ -2727,11 +2783,13 @@ def render_admin_rag_page(
                         (
                             "md",
                             "查看原始 Markdown",
-                            '<div class="rag-md-pane-bar">'
-                            f'<span class="rag-inline-meta">只读预览 · {_esc(source_label)} · {len(card.raw_markdown.encode("utf-8")):,} 字节</span>'
-                            f"{edit_pane_btn}"
-                            "</div>"
-                            f'<pre class="rag-md-pre">{_esc(card.raw_markdown)}</pre>',
+                            _render_raw_markdown_pane(
+                                card.raw_markdown,
+                                has_chunks_drawer=False,
+                                meta_prefix=f"只读预览 · {source_label} · {len(card.raw_markdown.encode('utf-8')):,} 字节",
+                                action_html=edit_pane_btn,
+                                truncation_hint="点击「编辑此卡片」查看全文",
+                            ),
                         ),
                     )
                 )
@@ -2785,7 +2843,17 @@ def render_admin_rag_page(
                 "</div>"
                 "</div>"
                 + _render_exclusive_drawers(
-                    (("md", "查看原始 Markdown", f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>'),)
+                    (
+                        (
+                            "md",
+                            "查看原始 Markdown",
+                            _render_raw_markdown_pane(
+                                doc.raw_markdown,
+                                has_chunks_drawer=False,
+                                truncation_hint="已截断长文预览",
+                            ),
+                        ),
+                    )
                 )
                 + "</article>"
             )
@@ -2869,11 +2937,13 @@ def render_admin_rag_page(
                         (
                             "md",
                             "查看原始 Markdown",
-                            '<div class="rag-md-pane-bar">'
-                            f'<span class="rag-inline-meta">暂存文件 · {len(doc.raw_markdown.encode("utf-8")):,} 字节</span>'
-                            f"{edit_staged_link}"
-                            "</div>"
-                            f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>',
+                            _render_raw_markdown_pane(
+                                doc.raw_markdown,
+                                has_chunks_drawer=bool(doc.preview_chunks),
+                                meta_prefix=f"暂存文件 · {len(doc.raw_markdown.encode('utf-8')):,} 字节",
+                                action_html=edit_staged_link,
+                                truncation_hint="点击「进入编辑页面」查看或编辑全文",
+                            ),
                         ),
                     )
                 )

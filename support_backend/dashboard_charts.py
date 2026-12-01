@@ -7,9 +7,10 @@ complete zero/empty/extreme-value safety. Reuses the exact CSS classes from
 
 from __future__ import annotations
 
-import html
 import math
 from typing import Any, Mapping, Sequence
+
+from .shared import escape_html
 
 
 _SAFE_BADGE_CLASSES = frozenset({"good", "muted", "ochre", "urgent"})
@@ -23,9 +24,7 @@ _ALERT_KIND_DEFAULTS: dict[str, tuple[str, str]] = {
     "shadow": ("影子模式", "ochre"),
 }
 
-
-def _escape(value: object) -> str:
-    return html.escape(str(value), quote=True)
+_escape = escape_html
 
 
 def _safe_float(value: object, default: float = 0.0) -> float:

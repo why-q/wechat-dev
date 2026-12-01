@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-import html
 import json
 import math
 from typing import Any
+
+from .shared import escape_html, render_notice_html
 
 
 UTC_PLUS_8 = timezone(timedelta(hours=8))
@@ -45,14 +46,6 @@ _OVERALL_HEADINGS: dict[str, str] = {
 _MODE_LABELS: dict[str, str] = {
     "light": "轻量",
     "deep": "深度",
-}
-
-_NOTICE_CLASS_BY_KIND: dict[str, tuple[str, str]] = {
-    "error": ("form-notice form-notice--error", "alert"),
-    "warn": ("form-notice form-notice--warn", "status"),
-    "warning": ("form-notice form-notice--warn", "status"),
-    "info": ("form-notice", "status"),
-    "success": ("form-notice", "status"),
 }
 
 _GROUP_META: tuple[tuple[str, str, str], ...] = (
@@ -832,8 +825,7 @@ MONITOR_EXTRA_CSS: str = """
 """
 
 
-def _escape(value: object) -> str:
-    return html.escape(str(value), quote=True)
+_escape = escape_html
 
 
 def _safe_float(value: object, default: float | None = None) -> float | None:
@@ -1127,15 +1119,7 @@ def _render_probe_form(
     )
 
 
-def _render_notice(notice: str, notice_kind: str) -> str:
-    text = str(notice or "").strip()
-    if not text:
-        return ""
-    cls, role = _NOTICE_CLASS_BY_KIND.get(
-        str(notice_kind or "info").strip().lower(),
-        ("form-notice", "status"),
-    )
-    return f'<p class="{cls}" role="{role}">{_escape(text)}</p>'
+_render_notice = render_notice_html
 
 
 def _render_hero(payload: Mapping[str, Any]) -> str:
