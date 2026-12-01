@@ -13,13 +13,9 @@ import time
 from typing import Any, Mapping
 
 from .db import BatchSnapshot, FlushOutcome, SupportStore
-from .decision_client import (
-    DEFAULT_DECISION_MODEL,
-    DEFAULT_DECISION_TIMEOUT_SECONDS,
-    SystemOneClient,
-)
 from .eval_export import export_eval_candidates
 from .eval_runner import (
+    _maybe_build_decision_client,
     _maybe_build_knowledge_responder,
     _safe_error_tag,
     _seed_case_fixture,
@@ -588,20 +584,7 @@ class EvalWorkspace:
             )
             dc = decision_client
             if dc is None and self.model_router is None:
-                base_url = env_map.get("SUPPORT_DECISION_BASE_URL", "").strip()
-                api_key = env_map.get("SUPPORT_DECISION_API_KEY", "").strip()
-                if base_url and api_key:
-                    model = env_map.get("SUPPORT_DECISION_MODEL", DEFAULT_DECISION_MODEL).strip() or DEFAULT_DECISION_MODEL
-                    try:
-                        timeout = float(env_map.get("SUPPORT_DECISION_TIMEOUT_SECONDS", DEFAULT_DECISION_TIMEOUT_SECONDS))
-                    except ValueError:
-                        timeout = DEFAULT_DECISION_TIMEOUT_SECONDS
-                    dc = SystemOneClient(
-                        base_url=base_url,
-                        api_key=api_key,
-                        model=model,
-                        timeout_seconds=timeout,
-                    )
+                dc = _maybe_build_decision_client(env_map)
             kr = knowledge_responder
             active_idx = self.active_index_dir()
             if kr is None:

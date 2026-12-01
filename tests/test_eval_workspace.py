@@ -473,6 +473,62 @@ class TestEvalWorkspace(unittest.TestCase):
             self.assertEqual(res["error"], "")
             self.assertEqual(res["stage_path"], "tier2_unavailable_fallback")
 
+    def test_sandbox_probe_respects_env_map_allow_private_for_decision_client(self) -> None:
+        import os
+        from support_backend.decision_client import SystemOneClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_allow = {
+                "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true",
+                "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+                "SUPPORT_DECISION_API_KEY": "sk-lan-decision",
+            }
+            seen_urls: list[str] = []
+
+            def fake_evaluate(self_client, *, state, questions, timeout_seconds=None):
+                seen_urls.append(self_client.endpoint_url)
+                return (
+                    {
+                        "route": DecisionAnswer(choice="public_qa", confidence=0.95),
+                        "preset_id": DecisionAnswer(choice="preset_opening_hours", confidence=0.92),
+                    },
+                    25,
+                )
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SUPPORT_ALLOW_PRIVATE_MODEL_URLS", None)
+
+                ws_allow = EvalWorkspace(
+                    static_cases_path=V1_CASES,
+                    runtime_dir=root / "eval_allow",
+                    corpus_dir=CORPUS_DIR,
+                    index_dir=root / "no_index",
+                    env_map=env_allow,
+                    model_router=None,
+                )
+                with patch.object(SystemOneClient, "evaluate", fake_evaluate):
+                    ok_res = ws_allow.run_sandbox_probe(question="晚上什么时候关门呀？")
+                self.assertEqual(ok_res["error"], "")
+                self.assertEqual(ok_res["stage_path"], "decision_preset")
+                self.assertEqual(ok_res["preset_id"], "preset_opening_hours")
+                self.assertEqual(seen_urls, ["http://192.168.1.10:8000/v1/systemone"])
+
+                # Without SUPPORT_ALLOW_PRIVATE_MODEL_URLS in env_map (or os.environ), private LAN URL is rejected.
+                ws_deny = EvalWorkspace(
+                    static_cases_path=V1_CASES,
+                    runtime_dir=root / "eval_deny",
+                    corpus_dir=CORPUS_DIR,
+                    index_dir=root / "no_index",
+                    env_map={
+                        "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+                        "SUPPORT_DECISION_API_KEY": "sk-lan-decision",
+                    },
+                    model_router=None,
+                )
+                deny_res = ws_deny.run_sandbox_probe(question="晚上什么时候关门呀？")
+                self.assertIn("private IP", deny_res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
