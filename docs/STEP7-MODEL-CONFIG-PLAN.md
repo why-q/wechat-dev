@@ -31,3 +31,10 @@
 - **M1**：`support_backend/model_config.py` + `support_backend/llm_client.py` + `tests/test_model_config_and_router.py`（配置核心、env 派生、官方 `openai` SDK 路由、跨协议决策回退与单测）。
 - **M2（worktree 并行）**：将 `knowledge.py`、`responder.py`、`preset_workflow.py`、`eval_runner.py`、`eval_workspace.py`、`monitor.py` 与 `relay_receiver.py` 接入热重载 `ModelRegistry` / `UnifiedModelRouter`。
 - **M3（worktree 并行）**：构建 `support_backend/dashboard_models.py` + `tests/test_dashboard_models.py`，挂载 `/dashboard/admin/models*` 路由与 `wechat-relay.service` 环境变量并上线验收。
+
+## 4. 后续增强（2026-12-01）
+
+- **页面自定义提供商、Base URL 与 API Key 体验升级**：
+  - 将 `/dashboard/admin/models` 调整为「1. 提供商池（API 端点与密钥）→ 2. 模型池与推理强度 → 3. 业务槽位主备组合」，当仍处于环境变量初始派生状态（`source="env_fallback"`）时自动展开新增自定义提供商表单。
+  - 修复纯 HTML `<details>` 下「新增自定义提供商 / 新增模型 / 取消编辑切换新建」按钮仅跳 `#anchor` 不展开表单的问题（新增 `?new_provider=1`、`?new_model=1` 服务端展开参数）。
+  - 支持新增提供商与模型时留空 ID 自动生成合法唯一 slug（`generate_safe_id`），模型表单内新增「`+ 自定义新提供商`」内联选项与原子接口 `ModelRegistry.upsert_model_with_custom_provider`，可在模型页一步填写自定义提供商名称、协议、Base URL 与 API Key 并受限落盘（`0600`），同时保留跨域名/协议改配需重输密钥的防泄漏校验并给出中文提示。

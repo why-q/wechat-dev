@@ -118,6 +118,90 @@ def _seed(store: SupportStore) -> None:
             section_title=title,
             reply_preview="周一至周日 8:00–22:00 开放，法定节假日另行通知。" if title else "",
         )
+    # Seed realistic 4-level operational logs for /dashboard/admin/logs snapshot
+    seed_logs = [
+        (
+            "info", "relay", "wechat.inbound", "微信云托管 → 入站接收",
+            "收到文本消息（transport=json，source=other）",
+            {"msg_type": "text", "transport": "json", "text_len": 14, "reader_hash": "r#7f3a12bc"},
+            1, None, None, None, None, now - 420,
+        ),
+        (
+            "info", "filter", "filter.classified", "Filter → 进入提问队列",
+            "消息归类为普通提问，创建立即抢占批次 #1（第 1 代）",
+            {"category": "question", "reason": "valid_text", "batch_status": "processing", "gen": 1},
+            1, 1, None, None, None, now - 419.8,
+        ),
+        (
+            "debug", "tier1", "tier1a.alias_miss", "",
+            "Tier 1a 精确别名未命中（已校验 3 条固定模板）",
+            {"preset_count": 3, "text_len": 14},
+            1, 1, None, None, 2, now - 419.5,
+        ),
+        (
+            "info", "tier1", "tier1b.decided", "Tier 1b 决策 → Tier 2 RAG",
+            "决策模型判定 public_qa（无匹配固定模板），交由 Tier 2 检索",
+            {"decision_route": "public_qa", "decision_preset_id": "none", "confidence": 0.91},
+            1, 1, None, None, 1180, now - 418.2,
+        ),
+        (
+            "debug", "tier2", "tier2.retrieved", "",
+            "向量检索召回 4 块，3 块通过相似度阈值 0.35",
+            {"top_k": 4, "min_score": 0.35, "candidates": [{"doc_title": "0. 常见问题", "section_title": "研讨室预约规则", "score": 0.88, "passed": True}]},
+            1, 1, None, None, 310, now - 417.8,
+        ),
+        (
+            "info", "tier2", "tier2.completed", "Tier 2 RAG → 简短答复",
+            "命中《0. 常见问题 / 研讨室预约规则》，生成已核对引用答复",
+            {"stage_path": "tier2_short", "section_title": "研讨室预约规则", "reply_len": 64},
+            1, 1, None, None, 890, now - 416.9,
+        ),
+        (
+            "info", "outbound", "outbound.sent", "自动回复 → 微信出站成功",
+            "客服消息实发成功（trigger=tier2_short，errcode=0）",
+            {"trigger_kind": "tier2_short", "errcode": 0, "reply_len": 64},
+            1, 1, None, 1, 142, now - 416.5,
+        ),
+        (
+            "warning", "llm", "llm.candidate_failed", "模型路由 → 候选失败重试",
+            "槽位 tier1_decision 主模型 decision-primary 超时，切换至备选模型（1/2）",
+            {"slot": "tier1_decision", "model_id": "decision-primary", "code": "timeout", "attempt": 1},
+            4, 4, None, None, 3005, now - 240,
+        ),
+        (
+            "info", "llm", "llm.failover_ok", "模型路由 → 备选模型接管",
+            "槽位 tier1_decision 备选模型 deepseek-chat 接管成功（2/2）",
+            {"slot": "tier1_decision", "used_model": "deepseek-chat", "attempt": 2},
+            4, 4, None, None, 780, now - 239,
+        ),
+        (
+            "warning", "outbound", "outbound.rejected", "微信出站 → 接口拒收",
+            "微信客服接口返回非零状态（errcode=45015，超过 48 小时互动窗口）",
+            {"errcode": 45015, "errmsg": "response time out", "trigger_kind": "staff_case_reply"},
+            None, None, 3, 2, 165, now - 120,
+        ),
+        (
+            "error", "monitor", "monitor.service_down", "服务监控 → 依赖不可用",
+            "依赖项 rag_embedding_api 探活失败：上游返回 HTTP 502 Bad Gateway",
+            {"service_key": "rag_embedding_api", "http_status": 502, "error_code": "http_502"},
+            None, None, None, None, 2140, now - 45,
+        ),
+    ]
+    for lv, comp, evt, flow, summ, det, seq, bid, cid, rid, dur, ts in seed_logs:
+        store.record_system_log(
+            level=lv,
+            component=comp,
+            event=evt,
+            flow_stage=flow,
+            summary=summ,
+            detail=det,
+            seq=seq,
+            batch_id=bid,
+            case_id=cid,
+            reply_id=rid,
+            duration_ms=dur,
+            created_at_epoch=ts,
+        )
 
 
 class _Client:
@@ -180,6 +264,7 @@ def main() -> None:
             "librarian-cases": "/dashboard/librarian?view=cases",
             "librarian-inbox": "/dashboard/librarian?view=inbox",
             "admin": "/dashboard/admin",
+            "logs": "/dashboard/admin/logs",
             "users": "/dashboard/admin/users",
             "presets": "/dashboard/presets",
             "login": "/dashboard/login",

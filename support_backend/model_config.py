@@ -10,7 +10,8 @@ import os
 from pathlib import Path
 import re
 import threading
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
+from urllib.parse import urlparse
 
 from .decision_client import DEFAULT_DECISION_MODEL, DEFAULT_DECISION_TIMEOUT_SECONDS, build_systemone_url
 from .shared import (
@@ -61,6 +62,47 @@ SLOT_ALLOWED_CAPABILITIES: dict[str, frozenset[str]] = {
 }
 
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+_NON_SLUG_RE = re.compile(r"[^a-zA-Z0-9]+")
+
+
+def generate_safe_id(
+    prefix: str,
+    hint: str,
+    existing_ids: Collection[str],
+    *,
+    fallback_url: str = "",
+) -> str:
+    """Generate a unique safe ID matching `_SAFE_ID_RE` from a display name, model name, or URL host."""
+    clean_prefix = _NON_SLUG_RE.sub("_", (prefix or "item").strip()).strip("_").lower()
+    if not clean_prefix or not clean_prefix[0].isalnum():
+        clean_prefix = "item"
+
+    slug = _NON_SLUG_RE.sub("_", (hint or "").strip()).strip("_").lower()
+    if not slug and fallback_url:
+        host = urlparse(fallback_url.strip()).hostname or ""
+        slug = _NON_SLUG_RE.sub("_", host).strip("_").lower()
+
+    if slug:
+        if slug == clean_prefix or slug.startswith(f"{clean_prefix}_"):
+            base = slug
+        else:
+            base = f"{clean_prefix}_{slug}"
+    else:
+        base = clean_prefix
+
+    base = base[:54].rstrip("_.-")
+    if not base or not base[0].isalnum():
+        base = clean_prefix[:54]
+
+    taken = {str(item).strip() for item in existing_ids}
+    if slug and base not in taken:
+        return base
+    seq = 2 if slug else 1
+    while True:
+        candidate = f"{base}_{seq}"
+        if candidate not in taken:
+            return candidate
+        seq += 1
 
 
 def mask_api_key(api_key: str) -> str:
@@ -794,7 +836,7 @@ class ModelRegistry:
     def upsert_provider(
         self,
         *,
-        provider_id: str,
+        provider_id: str = "",
         name: str,
         protocol: str,
         base_url: str,
@@ -803,20 +845,30 @@ class ModelRegistry:
         max_concurrency: int | None = None,
         enabled: bool = True,
     ) -> ModelsConfig:
-        """Create or update a provider; blank api_key preserves stored key only when origin & protocol are unchanged."""
+        """Create or update a provider; blank id auto-generates a safe slug, blank api_key preserves key on same origin/protocol."""
         with self._lock:
             cfg = self.get_config()
             allow_priv = self.allow_private_urls()
-            clean_pid = provider_id.strip()
-            existing = cfg.provider_map().get(clean_pid)
+            clean_pid = (provider_id or "").strip()
+            clean_name = (name or "").strip()
             clean_protocol = str(protocol or "openai_chat").strip().lower()
             if clean_protocol not in VALID_PROTOCOLS:
-                raise ValueError(f"提供商 {clean_pid} 协议不支持：{clean_protocol}")
+                raise ValueError(f"提供商 {clean_pid or clean_name or '(新提供商)'} 协议不支持：{clean_protocol}")
             validated_url = validate_http_base_url(
                 str(base_url or ""),
                 protocol=clean_protocol,
                 allow_private=allow_priv,
             )
+            if not clean_pid:
+                if not clean_name:
+                    raise ValueError("请填写提供商名称或提供商 ID")
+                clean_pid = generate_safe_id(
+                    "prov",
+                    clean_name,
+                    cfg.provider_map().keys(),
+                    fallback_url=validated_url,
+                )
+            existing = cfg.provider_map().get(clean_pid)
             raw_key = api_key or ""
             if "\r" in raw_key or "\n" in raw_key:
                 raise ValueError(f"提供商 {clean_pid} 的 api_key 不得包含换行符")
@@ -841,8 +893,8 @@ class ModelRegistry:
             )
             new_prov = ProviderConfig.from_dict(
                 {
-                    "id": provider_id,
-                    "name": name,
+                    "id": clean_pid,
+                    "name": clean_name or clean_pid,
                     "protocol": clean_protocol,
                     "base_url": validated_url,
                     "api_key": effective_key,
@@ -883,12 +935,94 @@ class ModelRegistry:
     def upsert_model(self, raw_model: Mapping[str, Any]) -> ModelsConfig:
         with self._lock:
             cfg = self.get_config()
-            new_model = ModelConfig.from_dict(raw_model)
+            payload = dict(raw_model)
+            if not str(payload.get("id") or "").strip():
+                hint = str(payload.get("model_name") or payload.get("name") or "").strip()
+                payload["id"] = generate_safe_id("model", hint, cfg.model_map().keys())
+            if not str(payload.get("name") or "").strip():
+                payload["name"] = str(payload.get("model_name") or payload["id"]).strip()
+            new_model = ModelConfig.from_dict(payload)
             models = [m for m in cfg.models if m.id != new_model.id]
             models.append(new_model)
             return self.save_config(
                 ModelsConfig(
                     providers=cfg.providers,
+                    models=tuple(models),
+                    slots=dict(cfg.slots),
+                )
+            )
+
+    def upsert_model_with_custom_provider(
+        self,
+        *,
+        provider_raw: Mapping[str, Any],
+        model_raw: Mapping[str, Any],
+    ) -> ModelsConfig:
+        """Atomically create a new custom provider and bind a created/updated model to it in one save."""
+        with self._lock:
+            cfg = self.get_config()
+            allow_priv = self.allow_private_urls()
+            existing_providers = cfg.provider_map()
+
+            clean_pid = str(provider_raw.get("id") or "").strip()
+            clean_pname = str(provider_raw.get("name") or "").strip()
+            clean_protocol = str(provider_raw.get("protocol") or "openai_chat").strip().lower()
+            if clean_protocol not in VALID_PROTOCOLS:
+                raise ValueError(f"自定义提供商协议不支持：{clean_protocol}")
+            validated_url = validate_http_base_url(
+                str(provider_raw.get("base_url") or ""),
+                protocol=clean_protocol,
+                allow_private=allow_priv,
+            )
+            if clean_pid:
+                if clean_pid in existing_providers:
+                    raise ValueError(
+                        f"提供商 ID 已存在：{clean_pid}；如需修改已有提供商请在「提供商池」中编辑"
+                    )
+            else:
+                if not clean_pname:
+                    raise ValueError("请填写自定义提供商名称")
+                clean_pid = generate_safe_id(
+                    "prov",
+                    clean_pname,
+                    existing_providers.keys(),
+                    fallback_url=validated_url,
+                )
+
+            raw_timeout = provider_raw.get("default_timeout_seconds")
+            if raw_timeout is None or str(raw_timeout).strip() == "":
+                eff_timeout: Any = 3.0 if clean_protocol == "systemone" else 20.0
+            else:
+                eff_timeout = raw_timeout
+
+            new_prov = ProviderConfig.from_dict(
+                {
+                    "id": clean_pid,
+                    "name": clean_pname or clean_pid,
+                    "protocol": clean_protocol,
+                    "base_url": validated_url,
+                    "api_key": str(provider_raw.get("api_key") or ""),
+                    "default_timeout_seconds": eff_timeout,
+                    "enabled": bool(provider_raw.get("enabled", True)),
+                },
+                allow_private=allow_priv,
+            )
+
+            model_payload = dict(model_raw)
+            model_payload["provider_id"] = new_prov.id
+            if not str(model_payload.get("id") or "").strip():
+                m_hint = str(model_payload.get("model_name") or model_payload.get("name") or "").strip()
+                model_payload["id"] = generate_safe_id("model", m_hint, cfg.model_map().keys())
+            if not str(model_payload.get("name") or "").strip():
+                model_payload["name"] = str(model_payload.get("model_name") or model_payload["id"]).strip()
+
+            new_model = ModelConfig.from_dict(model_payload)
+            providers = (*cfg.providers, new_prov)
+            models = [m for m in cfg.models if m.id != new_model.id]
+            models.append(new_model)
+            return self.save_config(
+                ModelsConfig(
+                    providers=providers,
                     models=tuple(models),
                     slots=dict(cfg.slots),
                 )

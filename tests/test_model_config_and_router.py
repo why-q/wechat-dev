@@ -39,6 +39,7 @@ from support_backend.model_config import (
     ProviderConfig,
     SlotConfig,
     bootstrap_config_from_env,
+    generate_safe_id,
     mask_api_key,
 )
 
@@ -272,6 +273,116 @@ class TestModelConfig(unittest.TestCase):
             slots={SLOT_RAG_EMBEDDING: SlotConfig(primary="e1", fallbacks=("e2",))},
         )
         cfg_ok.validate()
+
+    def test_auto_generated_ids_and_atomic_custom_provider_model_save(self) -> None:
+        self.assertEqual(
+            generate_safe_id("prov", "OpenRouter 官方", ()),
+            "prov_openrouter",
+        )
+        self.assertEqual(
+            generate_safe_id(
+                "prov",
+                "硅基流动",
+                (),
+                fallback_url="https://api.siliconflow.cn/v1",
+            ),
+            "prov_api_siliconflow_cn",
+        )
+        self.assertEqual(
+            generate_safe_id("prov", "硅基流动", ("prov_api_siliconflow_cn",), fallback_url="https://api.siliconflow.cn/v1"),
+            "prov_api_siliconflow_cn_2",
+        )
+        self.assertEqual(generate_safe_id("prov", "纯中文名称", ()), "prov_1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "models.json"
+            reg = ModelRegistry(cfg_path, env={})
+
+            # Blank provider_id auto-generates safe unique ID from Chinese name + base_url host
+            cfg1 = reg.upsert_provider(
+                provider_id="",
+                name="硅基流动",
+                protocol="openai_chat",
+                base_url="https://api.siliconflow.cn/v1",
+                api_key="sk-sf-auto-1234",
+                default_timeout_seconds=20.0,
+            )
+            self.assertEqual(cfg1.source, "file")
+            self.assertIn("prov_api_siliconflow_cn", cfg1.provider_map())
+            self.assertEqual(stat.S_IMODE(os.stat(cfg_path).st_mode), 0o600)
+
+            # Blank model id auto-generates from model_name
+            cfg2 = reg.upsert_model(
+                {
+                    "id": "",
+                    "name": "DeepSeek V3",
+                    "provider_id": "prov_api_siliconflow_cn",
+                    "model_name": "deepseek-ai/DeepSeek-V3",
+                    "capabilities": ["chat"],
+                }
+            )
+            self.assertIn("model_deepseek_ai_deepseek_v3", cfg2.model_map())
+
+            # Atomic custom provider + model creation in one save
+            cfg3 = reg.upsert_model_with_custom_provider(
+                provider_raw={
+                    "id": "",
+                    "name": "OpenRouter 线路",
+                    "protocol": "openai_chat",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key": "sk-or-secret-5678",
+                },
+                model_raw={
+                    "id": "",
+                    "name": "Claude Sonnet",
+                    "model_name": "anthropic/claude-3.5-sonnet",
+                    "capabilities": ["chat"],
+                },
+            )
+            self.assertIn("prov_openrouter", cfg3.provider_map())
+            self.assertEqual(cfg3.provider_map()["prov_openrouter"].base_url, "https://openrouter.ai/api/v1")
+            self.assertEqual(cfg3.provider_map()["prov_openrouter"].api_key, "sk-or-secret-5678")
+            created_m = cfg3.model_map()["model_anthropic_claude_3_5_sonnet"]
+            self.assertEqual(created_m.provider_id, "prov_openrouter")
+
+            # Collision on explicit existing provider ID is rejected without mutation
+            with self.assertRaisesRegex(ValueError, "提供商 ID 已存在"):
+                reg.upsert_model_with_custom_provider(
+                    provider_raw={
+                        "id": "prov_openrouter",
+                        "name": "Hijack",
+                        "protocol": "openai_chat",
+                        "base_url": "https://evil.example.com/v1",
+                        "api_key": "sk-evil-9999",
+                    },
+                    model_raw={
+                        "id": "m_hijack",
+                        "name": "Hijack",
+                        "model_name": "gpt-4o",
+                        "capabilities": ["chat"],
+                    },
+                )
+            self.assertEqual(reg.get_config().provider_map()["prov_openrouter"].base_url, "https://openrouter.ai/api/v1")
+
+            # Invalid model leaves NO orphan custom provider behind
+            before_pids = set(reg.get_config().provider_map().keys())
+            with self.assertRaises(ValueError):
+                reg.upsert_model_with_custom_provider(
+                    provider_raw={
+                        "id": "prov_orphan_test",
+                        "name": "Orphan SysOne",
+                        "protocol": "systemone",
+                        "base_url": "https://sysone.example.com",
+                        "api_key": "sk-sysone-1234",
+                    },
+                    model_raw={
+                        "id": "m_bad_cap",
+                        "name": "Bad Cap",
+                        "model_name": "decision-model-preview",
+                        "capabilities": ["chat"],  # invalid for systemone!
+                    },
+                )
+            self.assertEqual(set(reg.get_config().provider_map().keys()), before_pids)
 
 
 class TestUnifiedModelRouter(unittest.TestCase):

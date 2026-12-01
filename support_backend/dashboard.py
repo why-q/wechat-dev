@@ -50,7 +50,7 @@ from .dashboard_logs import (
     render_admin_logs_page,
     serialize_log_item,
 )
-from .dashboard_models import MODELS_EXTRA_CSS, render_models_config_page
+from .dashboard_models import CUSTOM_PROVIDER_SENTINEL, MODELS_EXTRA_CSS, render_models_config_page
 from .dashboard_monitor import (
     MONITOR_EXTRA_CSS,
     MONITOR_SCRIPT,
@@ -5321,6 +5321,7 @@ def create_dashboard_router(
         mapping: dict[str, tuple[str, str]] = {
             "slots-saved": ("业务槽位主备组合已写入 models.json 并立即热生效。", "success"),
             "model-saved": ("模型配置已保存至 models.json 并立即热生效。", "success"),
+            "model-provider-saved": ("自定义提供商与模型配置已同时保存至 models.json 并立即热生效。", "success"),
             "model-deleted": ("模型已删除，关联槽位已自动清理。", "success"),
             "provider-saved": ("提供商配置已保存（密钥以 0600 权限受限落盘，永不明文回显）。", "success"),
             "provider-deleted": ("提供商已删除。", "success"),
@@ -5342,6 +5343,8 @@ def create_dashboard_router(
         cfg = await asyncio.to_thread(reg.get_config)
         edit_provider = (request.query_params.get("edit_provider") or "").strip()
         edit_model = (request.query_params.get("edit_model") or "").strip()
+        open_provider_editor = (request.query_params.get("new_provider") or "").strip().lower() in {"1", "true", "yes"}
+        open_model_editor = (request.query_params.get("new_model") or "").strip().lower() in {"1", "true", "yes"}
         result_code = (request.query_params.get("result") or "").strip()
         result_msg = (request.query_params.get("msg") or "").strip()[:200]
         notice, notice_kind = _models_notice(result_code, result_msg)
@@ -5350,6 +5353,8 @@ def create_dashboard_router(
             config_path=str(reg.config_path),
             edit_provider_id=edit_provider,
             edit_model_id=edit_model,
+            open_provider_editor=open_provider_editor,
+            open_model_editor=open_model_editor,
             notice=notice,
             notice_kind=notice_kind,
             current_username=principal.username,
@@ -5432,7 +5437,7 @@ def create_dashboard_router(
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form_multidict(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=32)
+        form = await _read_form_multidict(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=48)
         if form is None:
             return _plain_error(400, "invalid form")
         reg, router_obj = _model_registry_and_router_from_request(request)
@@ -5441,12 +5446,17 @@ def create_dashboard_router(
             vals = form.get(key)
             return vals[0].strip() if vals else default
 
+        def _first_raw(key: str, default: str = "") -> str:
+            vals = form.get(key)
+            return vals[0] if vals else default
+
         caps = [c.strip().lower() for c in form.get("cap", []) if c.strip()]
         enabled = _first("enabled", "") in ("1", "true", "on", "yes")
+        provider_id = _first("provider_id")
         raw_model = {
             "id": _first("id"),
-            "name": _first("name") or _first("id"),
-            "provider_id": _first("provider_id"),
+            "name": _first("name") or _first("id") or _first("model_name"),
+            "provider_id": provider_id,
             "model_name": _first("model_name"),
             "capabilities": caps or ["chat"],
             "reasoning_effort": _first("reasoning_effort", "default") or "default",
@@ -5455,21 +5465,77 @@ def create_dashboard_router(
             "temperature": _first("temperature") or None,
             "enabled": enabled,
         }
+
+        cp_id = _first("custom_provider_id")
+        cp_name = _first("custom_provider_name")
+        cp_protocol = _first("custom_provider_protocol", "openai_chat").lower() or "openai_chat"
+        cp_base_url = _first("custom_provider_base_url")
+        cp_api_key_raw = _first_raw("custom_provider_api_key")
+        cp_timeout = _first("custom_provider_timeout_seconds")
+        has_custom_input = any((cp_id, cp_name, cp_base_url, cp_api_key_raw.strip(), cp_timeout))
+
+        if provider_id == CUSTOM_PROVIDER_SENTINEL or (not provider_id and has_custom_input):
+            provider_raw = {
+                "id": cp_id,
+                "name": cp_name,
+                "protocol": cp_protocol,
+                "base_url": cp_base_url,
+                "api_key": cp_api_key_raw,
+                "default_timeout_seconds": cp_timeout or None,
+                "enabled": True,
+            }
+            try:
+                saved_cfg = await asyncio.to_thread(
+                    reg.upsert_model_with_custom_provider,
+                    provider_raw=provider_raw,
+                    model_raw=raw_model,
+                )
+            except ValueError as exc:
+                return _redirect_models("error", msg=str(exc))
+            except Exception:
+                return _redirect_models("error")
+            await _maybe_activate_tier2_knowledge(request, router_obj)
+            saved_model = saved_cfg.models[-1] if saved_cfg.models else None
+            saved_model_id = saved_model.id if saved_model else raw_model["id"]
+            saved_provider_id = saved_model.provider_id if saved_model else cp_id
+            log_info(
+                "models",
+                "models.updated",
+                f"管理员保存自定义提供商 {saved_provider_id} 与模型 {saved_model_id} 并热生效",
+                flow_stage="模型配置 → 热更新生效",
+                detail={
+                    "target": "model_with_provider",
+                    "model_id": saved_model_id,
+                    "provider_id": saved_provider_id,
+                    "protocol": cp_protocol,
+                    "operator": principal.username,
+                },
+                store=_store_from_request(request),
+            )
+            return _redirect_models("model-provider-saved")
+
+        if has_custom_input:
+            return _redirect_models(
+                "error",
+                msg="若要使用自定义提供商，请将「所属提供商」切换为「+ 自定义新提供商」，或清空下方自定义提供商字段。",
+            )
+
         try:
-            await asyncio.to_thread(reg.upsert_model, raw_model)
+            saved_cfg = await asyncio.to_thread(reg.upsert_model, raw_model)
         except ValueError as exc:
             return _redirect_models("error", msg=str(exc))
         except Exception:
             return _redirect_models("error")
         await _maybe_activate_tier2_knowledge(request, router_obj)
+        saved_model_id = saved_cfg.models[-1].id if saved_cfg.models else raw_model["id"]
         log_info(
             "models",
             "models.updated",
-            f"管理员保存模型配置 {raw_model['id']} 并热生效",
+            f"管理员保存模型配置 {saved_model_id} 并热生效",
             flow_stage="模型配置 → 热更新生效",
             detail={
                 "target": "model",
-                "model_id": raw_model["id"],
+                "model_id": saved_model_id,
                 "provider_id": raw_model["provider_id"],
                 "operator": principal.username,
             },
@@ -5512,33 +5578,52 @@ def create_dashboard_router(
         try:
             timeout_raw = form.get("default_timeout_seconds", "").strip()
             max_conc_raw = form.get("max_concurrency", "").strip()
-            default_timeout = float(timeout_raw) if timeout_raw else (3.0 if protocol == "systemone" else 20.0)
-            max_concurrency = int(max_conc_raw) if max_conc_raw else None
+            if timeout_raw:
+                try:
+                    default_timeout = float(timeout_raw)
+                except ValueError:
+                    raise ValueError("默认超时秒数无效") from None
+            else:
+                default_timeout = 3.0 if protocol == "systemone" else 20.0
+            if max_conc_raw:
+                try:
+                    max_concurrency: int | None = int(max_conc_raw)
+                except ValueError:
+                    raise ValueError("最大并发数必须为整数") from None
+            else:
+                max_concurrency = None
             enabled = form.get("enabled", "").strip().lower() in ("1", "true", "on", "yes")
-            await asyncio.to_thread(
+            saved_cfg = await asyncio.to_thread(
                 reg.upsert_provider,
                 provider_id=provider_id_clean,
-                name=form.get("name", "").strip() or provider_id_clean,
+                name=form.get("name", "").strip(),
                 protocol=protocol,
                 base_url=form.get("base_url", "").strip(),
-                api_key=form.get("api_key", "").strip(),
+                api_key=form.get("api_key", ""),
                 default_timeout_seconds=default_timeout,
                 max_concurrency=max_concurrency,
                 enabled=enabled,
             )
         except ValueError as exc:
-            return _redirect_models("error", msg=str(exc))
+            err_msg = str(exc)
+            if err_msg == "changing provider base_url or protocol requires re-entering api_key":
+                err_msg = "修改提供商的 Base URL 域名/端口或接入协议时，请重新填写 API Key（安全保护：防止原密钥发往新地址）。"
+            return _redirect_models("error", msg=err_msg)
         except Exception:
             return _redirect_models("error")
         await _maybe_activate_tier2_knowledge(request, router_obj)
+        saved_provider_id = (
+            provider_id_clean
+            or (saved_cfg.providers[-1].id if saved_cfg.providers else "")
+        )
         log_info(
             "models",
             "models.updated",
-            f"管理员保存模型服务商 {provider_id_clean} 并热生效",
+            f"管理员保存模型服务商 {saved_provider_id} 并热生效",
             flow_stage="模型配置 → 热更新生效",
             detail={
                 "target": "provider",
-                "provider_id": provider_id_clean,
+                "provider_id": saved_provider_id,
                 "protocol": protocol,
                 "operator": principal.username,
             },
