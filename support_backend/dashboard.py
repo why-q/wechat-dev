@@ -3154,6 +3154,7 @@ def create_dashboard_router(
             content=reply_text,
             operator_username=principal.username,
             trigger_kind="staff_case_reply",
+            case_id=case_id,
         )
         if not delivery.get("ok"):
             return _redirect_librarian("send-failed", **redir_kw)
@@ -3344,16 +3345,6 @@ def create_dashboard_router(
         if not quota.get("can_reply"):
             return _redirect_librarian("quota-blocked", **redir_kw)
 
-        delivery = await pipeline.deliver_staff_reply(
-            account_id=target["account_id"],
-            reader_id=target["reader_id"],
-            trigger_ref_id=event_seq,
-            content=reply_text,
-            operator_username=principal.username,
-        )
-        if not delivery.get("ok"):
-            return _redirect_librarian("send-failed", **redir_kw)
-
         linked_case_id: int | None = (
             int(target["staff_case_id"]) if target.get("staff_case_id") else None
         )
@@ -3363,6 +3354,19 @@ def create_dashboard_router(
             )
             if latest_active is not None and latest_active.get("status") == "open":
                 linked_case_id = int(latest_active["case_id"])
+
+        delivery = await pipeline.deliver_staff_reply(
+            account_id=target["account_id"],
+            reader_id=target["reader_id"],
+            trigger_ref_id=event_seq,
+            content=reply_text,
+            operator_username=principal.username,
+            seq=event_seq,
+            case_id=linked_case_id,
+        )
+        if not delivery.get("ok"):
+            return _redirect_librarian("send-failed", **redir_kw)
+
         if linked_case_id is not None:
             store.mark_staff_case_replied(
                 linked_case_id,

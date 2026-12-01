@@ -47,6 +47,7 @@ async def _async_asgi_request(
     query: str = "",
     body: bytes = b"",
     headers: dict[str, str] | None = None,
+    scheme: str = "http",
 ) -> tuple[int, str, BaseException | None]:
     raw_headers = [
         (key.lower().encode("latin-1"), value.encode("latin-1"))
@@ -57,13 +58,13 @@ async def _async_asgi_request(
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
         "method": method,
-        "scheme": "http",
+        "scheme": scheme,
         "path": path,
         "raw_path": path.encode("ascii"),
         "query_string": query.encode("latin-1"),
         "headers": raw_headers,
         "client": ("127.0.0.1", 12345),
-        "server": ("127.0.0.1", 80),
+        "server": ("127.0.0.1", 443 if scheme == "https" else 80),
         "state": {},
     }
     delivered = False
@@ -1036,6 +1037,334 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                         self.assertEqual([item.event for item in seq1_after], ["historical.marker"])
 
             asyncio.run(run_scenario())
+
+    def test_deliver_staff_reply_correlates_seq_and_case_id_across_all_outcomes(self) -> None:
+        """`deliver_staff_reply` must never map inbox `event_seq` into `case_id` across sent/rejected/failed paths."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            try:
+                # 1) Unlinked inbox direct reply (default trigger_kind="staff_dashboard_reply") -> seq only, case_id=None
+                outcomes = iter(
+                    [
+                        {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 19, "mode": "direct_https"},
+                        {"ok": False, "errcode": 45015, "errmsg": "out of time", "duration_ms": 22, "mode": "direct_https"},
+                        RuntimeError("network_drop"),
+                        {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 17, "mode": "direct_https"},
+                        {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 15, "mode": "direct_https"},
+                    ]
+                )
+
+                def fake_send(to_user: str, text: str) -> dict[str, object]:
+                    nxt = next(outcomes)
+                    if isinstance(nxt, BaseException):
+                        raise nxt
+                    return nxt
+
+                pipeline = SupportPipeline(store, send_text_fn=fake_send)
+                no_client_pipeline = SupportPipeline(store, send_text_fn=None)
+
+                async def run_all() -> dict[str, int]:
+                    r_sent = await pipeline.deliver_staff_reply(
+                        account_id="gh_lib",
+                        reader_id="o_inbox_reader_1",
+                        trigger_ref_id=42,
+                        content="unlinked ok",
+                        operator_username="lib_a",
+                    )
+                    r_rej = await pipeline.deliver_staff_reply(
+                        account_id="gh_lib",
+                        reader_id="o_inbox_reader_1",
+                        trigger_ref_id=42,
+                        content="unlinked rejected",
+                        operator_username="lib_a",
+                    )
+                    r_exc = await pipeline.deliver_staff_reply(
+                        account_id="gh_lib",
+                        reader_id="o_inbox_reader_1",
+                        trigger_ref_id=42,
+                        content="unlinked exception",
+                        operator_username="lib_a",
+                    )
+                    r_unavail = await no_client_pipeline.deliver_staff_reply(
+                        account_id="gh_lib",
+                        reader_id="o_inbox_reader_1",
+                        trigger_ref_id=42,
+                        content="unlinked unavailable",
+                        operator_username="lib_a",
+                    )
+                    r_linked = await pipeline.deliver_staff_reply(
+                        account_id="gh_lib",
+                        reader_id="o_inbox_reader_2",
+                        trigger_ref_id=42,
+                        content="case-linked inbox reply",
+                        operator_username="lib_b",
+                        seq=42,
+                        case_id=7,
+                    )
+                    r_case = await pipeline.deliver_staff_reply(
+                        account_id="gh_lib",
+                        reader_id="o_case_reader_3",
+                        trigger_ref_id=42,
+                        content="case reply",
+                        operator_username="lib_c",
+                        trigger_kind="staff_case_reply",
+                    )
+                    return {
+                        "sent": int(r_sent["reply_id"]),
+                        "rejected": int(r_rej["reply_id"]),
+                        "exc": int(r_exc["reply_id"]),
+                        "unavail": int(r_unavail["reply_id"]),
+                        "linked": int(r_linked["reply_id"]),
+                        "case": int(r_case["reply_id"]),
+                    }
+
+                reply_ids = asyncio.run(run_all())
+
+                # All 4 unlinked inbox replies correlate under seq=42 with case_id=None and trace_id="seq:42".
+                for key, expected_event in (
+                    ("sent", "outbound.sent"),
+                    ("rejected", "outbound.rejected"),
+                    ("exc", "outbound.failed"),
+                    ("unavail", "outbound.failed"),
+                ):
+                    rows = store.query_system_logs(reply_id=reply_ids[key])["items"]
+                    self.assertEqual(len(rows), 1)
+                    row = rows[0]
+                    self.assertEqual(row.event, expected_event)
+                    self.assertEqual(row.seq, 42)
+                    self.assertIsNone(row.case_id)
+                    self.assertEqual(row.trace_id, "seq:42")
+
+                # Case-linked inbox reply correlates under both seq=42 and case_id=7 (never case_id=42).
+                linked_rows = store.query_system_logs(reply_id=reply_ids["linked"])["items"]
+                self.assertEqual(len(linked_rows), 1)
+                self.assertEqual(linked_rows[0].seq, 42)
+                self.assertEqual(linked_rows[0].case_id, 7)
+                self.assertEqual(linked_rows[0].trace_id, "seq:42")
+
+                # Explicit staff_case_reply correlates under case_id=42 with seq=None and trace_id="case:42".
+                case_rows = store.query_system_logs(reply_id=reply_ids["case"])["items"]
+                self.assertEqual(len(case_rows), 1)
+                self.assertIsNone(case_rows[0].seq)
+                self.assertEqual(case_rows[0].case_id, 42)
+                self.assertEqual(case_rows[0].trace_id, "case:42")
+
+                # Querying case_id=42 returns ONLY the true case reply, zero inbox replies.
+                case42_logs = store.query_system_logs(case_id=42)["items"]
+                self.assertEqual([x.reply_id for x in case42_logs], [reply_ids["case"]])
+            finally:
+                store.close()
+
+    def test_dashboard_staff_replies_log_accurate_seq_and_case_id_without_cross_reader_collision(self) -> None:
+        """Dashboard inbox and case replies keep cross-reader logs isolated when event_seq == another reader's case_id."""
+        import base64
+        from urllib.parse import urlencode
+        from fastapi import FastAPI
+        from support_backend.dashboard import create_dashboard_router
+        from support_backend.filters import FilterDecision
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            clock = _FakeClock()
+            store = SupportStore(Path(tmpdir) / "support.db", clock=clock, merge_enabled=False)
+            try:
+                send_results = iter(
+                    [
+                        {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 21, "mode": "direct_https"},
+                        {"ok": False, "errcode": 45015, "errmsg": "out of time", "duration_ms": 14, "mode": "direct_https"},
+                        {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 23, "mode": "direct_https"},
+                        {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 25, "mode": "direct_https"},
+                        {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 27, "mode": "direct_https"},
+                    ]
+                )
+                pipeline = SupportPipeline(store, send_text_fn=lambda to_user, text: next(send_results))
+                public_origin = "https://dashboard.example.test"
+                app = FastAPI()
+                app.state.support_pipeline = pipeline
+                app.include_router(
+                    create_dashboard_router(
+                        public_origin=public_origin,
+                        admin_password="admin-pass-strong-123",
+                        librarian_password="lib-pass-strong-456",
+                    )
+                )
+
+                # Seed colliding IDs:
+                # - Reader C owns case #1 (linked to ev_c, seq=3)
+                # - Reader A owns case #2 (collides with Reader B's unlinked ev_b, seq=2!)
+                # - Reader D owns case #3 (open, not directly on ev_d.staff_case_id; collides with ev_c, seq=3!)
+                q_dec = FilterDecision(category="question", reason="question", normalized_text="问题")
+                ev_a = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_reader_a_secret", "msg_type": "text", "msg_id": "m_a", "content": "A的问题"},
+                    q_dec,
+                    received_at_epoch=clock(),
+                )
+                ev_b_unlinked = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_reader_b_secret", "msg_type": "text", "msg_id": "m_b", "content": "B的未关联消息"},
+                    q_dec,
+                    received_at_epoch=clock(),
+                )
+                ev_c_linked = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_reader_c_secret", "msg_type": "text", "msg_id": "m_c", "content": "C的关联工单消息"},
+                    q_dec,
+                    received_at_epoch=clock(),
+                )
+                ev_d_open_fallback = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_reader_d_secret", "msg_type": "text", "msg_id": "m_d", "content": "D的后续收件箱消息"},
+                    q_dec,
+                    received_at_epoch=clock(),
+                )
+                case_c = store.create_staff_case(
+                    account_id="gh_lib",
+                    reader_id="o_reader_c_secret",
+                    summary="C的工单",
+                    source_event_seq=ev_c_linked.seq,
+                )
+                case_a = store.create_staff_case(
+                    account_id="gh_lib",
+                    reader_id="o_reader_a_secret",
+                    summary="A的工单",
+                    source_event_seq=ev_a.seq,
+                )
+                case_d = store.create_staff_case(
+                    account_id="gh_lib",
+                    reader_id="o_reader_d_secret",
+                    summary="D的待办工单",
+                )
+                # Confirm exact ID collisions matching R2-01.
+                self.assertEqual(ev_b_unlinked.seq, case_a.case_id)
+                self.assertEqual(ev_c_linked.seq, case_d.case_id)
+                self.assertNotEqual(ev_c_linked.seq, case_c.case_id)
+
+                auth_val = "Basic " + base64.b64encode(b"librarian:lib-pass-strong-456").decode("ascii")
+                post_headers = {
+                    "host": "dashboard.example.test",
+                    "authorization": auth_val,
+                    "origin": public_origin,
+                    "sec-fetch-site": "same-origin",
+                    "content-type": "application/x-www-form-urlencoded",
+                }
+
+                async def run_http() -> None:
+                    # 1) Unlinked inbox reply to Reader B (seq == case_a.case_id)
+                    s1, _, e1 = await _async_asgi_request(
+                        app,
+                        "POST",
+                        f"/dashboard/librarian/inbox/{ev_b_unlinked.seq}/reply",
+                        body=urlencode({"reply_text": "回复B的秘密内容"}).encode("utf-8"),
+                        headers=post_headers,
+                        scheme="https",
+                    )
+                    self.assertIsNone(e1)
+                    self.assertEqual(s1, 303)
+
+                    # 2) Rejected then successful case-linked inbox reply to Reader C (seq == case_d.case_id, linked to case_c)
+                    s2_rej, _, e2_rej = await _async_asgi_request(
+                        app,
+                        "POST",
+                        f"/dashboard/librarian/inbox/{ev_c_linked.seq}/reply",
+                        body=urlencode({"reply_text": "回复C失败尝试"}).encode("utf-8"),
+                        headers=post_headers,
+                        scheme="https",
+                    )
+                    self.assertIsNone(e2_rej)
+                    self.assertEqual(s2_rej, 303)
+                    c_after_rej = store.get_staff_case_target(case_c.case_id)
+                    assert c_after_rej is not None
+                    self.assertEqual(c_after_rej["status"], "open")
+                    s2_ok, _, e2_ok = await _async_asgi_request(
+                        app,
+                        "POST",
+                        f"/dashboard/librarian/inbox/{ev_c_linked.seq}/reply",
+                        body=urlencode({"reply_text": "回复C成功内容"}).encode("utf-8"),
+                        headers=post_headers,
+                        scheme="https",
+                    )
+                    self.assertIsNone(e2_ok)
+                    self.assertEqual(s2_ok, 303)
+                    c_after_ok = store.get_staff_case_target(case_c.case_id)
+                    assert c_after_ok is not None
+                    self.assertEqual(c_after_ok["status"], "replied")
+
+                    # 3) Inbox reply to Reader D whose event has staff_case_id=None but reader has open case_d
+                    s3, _, e3 = await _async_asgi_request(
+                        app,
+                        "POST",
+                        f"/dashboard/librarian/inbox/{ev_d_open_fallback.seq}/reply",
+                        body=urlencode({"reply_text": "回复D的开放工单"}).encode("utf-8"),
+                        headers=post_headers,
+                        scheme="https",
+                    )
+                    self.assertIsNone(e3)
+                    self.assertEqual(s3, 303)
+
+                    # 4) Direct case reply to Reader A (case_a)
+                    s4, _, e4 = await _async_asgi_request(
+                        app,
+                        "POST",
+                        f"/dashboard/librarian/cases/{case_a.case_id}/reply",
+                        body=urlencode({"reply_text": "回复A的工单内容"}).encode("utf-8"),
+                        headers=post_headers,
+                        scheme="https",
+                    )
+                    self.assertIsNone(e4)
+                    self.assertEqual(s4, 303)
+
+                asyncio.run(run_http())
+
+                # Unlinked Reader B reply: seq=ev_b.seq, case_id=None, trace_id=f"seq:{ev_b.seq}"
+                b_logs = store.query_system_logs(seq=ev_b_unlinked.seq, component="outbound")["items"]
+                self.assertEqual(len(b_logs), 1)
+                self.assertEqual(b_logs[0].event, "outbound.sent")
+                self.assertEqual(b_logs[0].seq, ev_b_unlinked.seq)
+                self.assertIsNone(b_logs[0].case_id)
+                self.assertEqual(b_logs[0].trace_id, f"seq:{ev_b_unlinked.seq}")
+                self.assertEqual(b_logs[0].detail["reader_hash"], mask_reader_id("o_reader_b_secret"))
+
+                # Reader A's case_id logs contain ONLY Reader A's case reply — never Reader B's inbox reply!
+                a_case_logs = store.query_system_logs(case_id=case_a.case_id, component="outbound")["items"]
+                self.assertEqual(len(a_case_logs), 1)
+                self.assertEqual(a_case_logs[0].event, "outbound.sent")
+                self.assertIsNone(a_case_logs[0].seq)
+                self.assertEqual(a_case_logs[0].case_id, case_a.case_id)
+                self.assertEqual(a_case_logs[0].trace_id, f"case:{case_a.case_id}")
+                self.assertEqual(a_case_logs[0].detail["reader_hash"], mask_reader_id("o_reader_a_secret"))
+
+                # Reader C's linked inbox replies (both rejected and sent) correlate under seq=ev_c.seq AND case_id=case_c.case_id
+                c_case_logs = store.query_system_logs(case_id=case_c.case_id, component="outbound", order="asc")["items"]
+                self.assertEqual([x.event for x in c_case_logs], ["outbound.rejected", "outbound.sent"])
+                for entry in c_case_logs:
+                    self.assertEqual(entry.seq, ev_c_linked.seq)
+                    self.assertEqual(entry.case_id, case_c.case_id)
+                    self.assertNotEqual(entry.case_id, ev_c_linked.seq)
+                    self.assertEqual(entry.trace_id, f"seq:{ev_c_linked.seq}")
+                    self.assertEqual(entry.detail["reader_hash"], mask_reader_id("o_reader_c_secret"))
+                self.assertEqual(
+                    [x.log_id for x in store.query_system_logs(seq=ev_c_linked.seq, component="outbound", order="asc")["items"]],
+                    [x.log_id for x in c_case_logs],
+                )
+
+                # Reader D's case_d logs contain ONLY Reader D's open-case inbox reply — never Reader C's seq=3 replies!
+                d_case_logs = store.query_system_logs(case_id=case_d.case_id, component="outbound")["items"]
+                self.assertEqual(len(d_case_logs), 1)
+                self.assertEqual(d_case_logs[0].seq, ev_d_open_fallback.seq)
+                self.assertEqual(d_case_logs[0].case_id, case_d.case_id)
+                self.assertEqual(d_case_logs[0].trace_id, f"seq:{ev_d_open_fallback.seq}")
+                self.assertEqual(d_case_logs[0].detail["reader_hash"], mask_reader_id("o_reader_d_secret"))
+
+                # Privacy: no raw OpenIDs or reply content leaked in any log row.
+                dumped = _dump_all_logs_text(store.query_system_logs(limit=200)["items"])
+                for forbidden in (
+                    "o_reader_a_secret",
+                    "o_reader_b_secret",
+                    "o_reader_c_secret",
+                    "o_reader_d_secret",
+                    "回复B的秘密内容",
+                    "回复C成功内容",
+                    "回复A的工单内容",
+                ):
+                    self.assertNotIn(forbidden, dumped)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

@@ -1176,9 +1176,28 @@ class SupportPipeline:
         content: str,
         operator_username: str = "",
         trigger_kind: str = "staff_dashboard_reply",
+        seq: int | None = None,
+        case_id: int | None = None,
     ) -> dict[str, Any]:
         """Send an explicit librarian reply directly via custom/send, bypassing auto-reply allowlist gating."""
-        case_id = trigger_ref_id if type(trigger_ref_id) is int else None
+        resolved_case_id = (
+            case_id
+            if type(case_id) is int
+            else (
+                trigger_ref_id
+                if trigger_kind == "staff_case_reply" and type(trigger_ref_id) is int
+                else None
+            )
+        )
+        resolved_seq = (
+            seq
+            if type(seq) is int
+            else (
+                trigger_ref_id
+                if trigger_kind == "staff_dashboard_reply" and type(trigger_ref_id) is int
+                else None
+            )
+        )
         reader_hash = mask_reader_id(reader_id)
         if self.send_text_fn is None:
             reply_id = self.store.record_outbound_reply(
@@ -1197,7 +1216,8 @@ class SupportPipeline:
                 "outbound.failed",
                 "馆员直复发送失败：微信发送客户端未就绪",
                 flow_stage="微信出站 → 发送异常",
-                case_id=case_id,
+                seq=resolved_seq,
+                case_id=resolved_case_id,
                 reply_id=reply_id,
                 detail={
                     "reason": "send_client_unavailable",
@@ -1233,7 +1253,8 @@ class SupportPipeline:
                 "outbound.failed",
                 f"馆员直复微信发送异常：{type(exc).__name__}",
                 flow_stage="微信出站 → 发送异常",
-                case_id=case_id,
+                seq=resolved_seq,
+                case_id=resolved_case_id,
                 reply_id=reply_id,
                 detail={
                     **format_exception_detail(exc),
@@ -1283,7 +1304,8 @@ class SupportPipeline:
                 "outbound.sent",
                 f"馆员直复微信出站成功（reply #{reply_id}）",
                 flow_stage="馆员直复 → 微信出站成功",
-                case_id=case_id,
+                seq=resolved_seq,
+                case_id=resolved_case_id,
                 reply_id=reply_id,
                 duration_ms=duration_ms,
                 detail={
@@ -1303,7 +1325,8 @@ class SupportPipeline:
                 "outbound.rejected",
                 f"馆员直复被微信接口拒收（errcode={errcode if errcode is not None else '-'}）",
                 flow_stage="微信出站 → 接口拒收",
-                case_id=case_id,
+                seq=resolved_seq,
+                case_id=resolved_case_id,
                 reply_id=reply_id,
                 duration_ms=duration_ms,
                 detail={
