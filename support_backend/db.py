@@ -62,6 +62,7 @@ DEFAULT_HEALTH_CHECK_RETENTION_SECONDS = 14 * 24 * 3600.0
 DEFAULT_LOG_RETENTION_SECONDS = 7 * 24 * 3600.0
 DEFAULT_LOG_DEBUG_RETENTION_SECONDS = 3 * 24 * 3600.0
 DEFAULT_LOG_MAX_ROWS = 50_000
+DEFAULT_LOG_EXPORT_LIMIT = 10_000
 WECHAT_INTERACTION_WINDOW_SECONDS = 48 * 3600
 WECHAT_INTERACTION_QUOTA_LIMIT = 5
 VALID_HEALTH_STATUSES = frozenset({"ok", "degraded", "down", "unconfigured"})
@@ -5184,7 +5185,7 @@ class SupportStore:
     def _escape_like(term: str) -> str:
         return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    def query_system_logs(
+    def _build_system_logs_filters(
         self,
         *,
         level: str = "",
@@ -5198,14 +5199,7 @@ class SupportStore:
         since_epoch: float | None = None,
         after_id: int | None = None,
         before_id: int | None = None,
-        limit: int = 50,
-        offset: int = 0,
-        order: str = "desc",
-        now_epoch: float | None = None,
-    ) -> dict[str, Any]:
-        """Query persisted system logs with level/component/search/trace filters and level counts."""
-        clamped_limit = max(1, min(int(limit), 200))
-        clamped_offset = max(0, int(offset))
+    ) -> tuple[list[str], list[Any], list[str], list[Any]]:
         clean_level = str(level or "").strip().lower()
         if clean_level not in VALID_LOG_LEVELS:
             clean_level = ""
@@ -5214,9 +5208,6 @@ class SupportStore:
             clean_component = ""
         clean_q = str(q or "").strip()[:120]
         clean_trace = str(trace_id or "").strip()[:64]
-        sort_dir = "ASC" if str(order or "").strip().lower() == "asc" else "DESC"
-        now_val = float(self._clock() if now_epoch is None else now_epoch)
-        cutoff_24h = now_val - 24 * 3600.0
 
         base_clauses: list[str] = []
         base_params: list[Any] = []
@@ -5261,6 +5252,47 @@ class SupportStore:
         if before_id is not None:
             item_clauses.append("log_id < ?")
             item_params.append(int(before_id))
+        return base_clauses, base_params, item_clauses, item_params
+
+    def query_system_logs(
+        self,
+        *,
+        level: str = "",
+        component: str = "",
+        q: str = "",
+        seq: int | None = None,
+        batch_id: int | None = None,
+        case_id: int | None = None,
+        reply_id: int | None = None,
+        trace_id: str = "",
+        since_epoch: float | None = None,
+        after_id: int | None = None,
+        before_id: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        order: str = "desc",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Query persisted system logs with level/component/search/trace filters and level counts."""
+        clamped_limit = max(1, min(int(limit), 200))
+        clamped_offset = max(0, int(offset))
+        sort_dir = "ASC" if str(order or "").strip().lower() == "asc" else "DESC"
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        cutoff_24h = now_val - 24 * 3600.0
+
+        base_clauses, base_params, item_clauses, item_params = self._build_system_logs_filters(
+            level=level,
+            component=component,
+            q=q,
+            seq=seq,
+            batch_id=batch_id,
+            case_id=case_id,
+            reply_id=reply_id,
+            trace_id=trace_id,
+            since_epoch=since_epoch,
+            after_id=after_id,
+            before_id=before_id,
+        )
 
         base_where = f"WHERE {' AND '.join(base_clauses)}" if base_clauses else ""
         item_where = f"WHERE {' AND '.join(item_clauses)}" if item_clauses else ""
@@ -5340,6 +5372,56 @@ class SupportStore:
             "latest_log_id": latest_log_id,
             "has_more": (clamped_offset + len(items)) < total,
         }
+
+    def export_system_logs(
+        self,
+        *,
+        level: str = "",
+        component: str = "",
+        q: str = "",
+        seq: int | None = None,
+        batch_id: int | None = None,
+        case_id: int | None = None,
+        reply_id: int | None = None,
+        trace_id: str = "",
+        since_epoch: float | None = None,
+        order: str = "desc",
+        limit: int = DEFAULT_LOG_EXPORT_LIMIT,
+    ) -> tuple[list[SystemLogSnapshot], bool]:
+        """Fetch bounded matching system logs for download export; returns `(items, truncated)`."""
+        clamped_limit = max(1, min(int(limit), DEFAULT_LOG_EXPORT_LIMIT))
+        sort_dir = "ASC" if str(order or "").strip().lower() == "asc" else "DESC"
+        _, _, item_clauses, item_params = self._build_system_logs_filters(
+            level=level,
+            component=component,
+            q=q,
+            seq=seq,
+            batch_id=batch_id,
+            case_id=case_id,
+            reply_id=reply_id,
+            trace_id=trace_id,
+            since_epoch=since_epoch,
+        )
+        item_where = f"WHERE {' AND '.join(item_clauses)}" if item_clauses else ""
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    log_id, level, component, event, flow_stage, summary, detail_json,
+                    seq, batch_id, case_id, reply_id, trace_id, duration_ms,
+                    created_at_epoch, created_at_utc
+                FROM system_logs
+                {item_where}
+                ORDER BY log_id {sort_dir}
+                LIMIT ?
+                """,
+                [*item_params, clamped_limit + 1],
+            ).fetchall()
+
+        truncated = len(rows) > clamped_limit
+        items = [self._row_to_system_log(row) for row in rows[:clamped_limit]]
+        return items, truncated
 
     def purge_expired_system_logs(
         self,

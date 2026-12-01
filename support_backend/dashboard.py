@@ -43,10 +43,14 @@ from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
 from .dashboard_librarian import render_librarian_queue_panel, render_librarian_workbench
 from .dashboard_logs import (
+    DEFAULT_LOG_EXPORT_LIMIT,
     LOGS_EXTRA_CSS,
     LOGS_SCRIPT,
     LOG_WINDOW_SECONDS,
+    VALID_LOG_EXPORT_FORMATS,
     VALID_LOG_PAGE_SIZES,
+    build_log_export_filename,
+    format_logs_export,
     render_admin_logs_page,
     serialize_log_item,
 )
@@ -4146,6 +4150,86 @@ def create_dashboard_router(
             },
             headers=_SECURITY_HEADERS,
         )
+
+    @router.get("/dashboard/admin/logs/export")
+    async def admin_logs_export(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        fmt = (request.query_params.get("format") or "jsonl").strip().lower() or "jsonl"
+        if fmt not in VALID_LOG_EXPORT_FORMATS:
+            return _plain_error(400, "invalid export format")
+
+        raw_limit = _parse_optional_log_int(request.query_params.get("limit"))
+        limit = max(1, min(raw_limit if raw_limit is not None else DEFAULT_LOG_EXPORT_LIMIT, DEFAULT_LOG_EXPORT_LIMIT))
+
+        now_epoch = store.now()
+        parsed = _parse_logs_query_params(request.query_params, now_epoch=now_epoch)
+
+        def _fetch_and_format() -> tuple[bytes, str, int, bool]:
+            items, truncated = store.export_system_logs(
+                level=parsed["level"],
+                component=parsed["component"],
+                q=parsed["q"],
+                seq=parsed["seq"],
+                batch_id=parsed["batch_id"],
+                case_id=parsed["case_id"],
+                reply_id=parsed["reply_id"],
+                trace_id=parsed["trace_id"],
+                since_epoch=parsed["since_epoch"],
+                order=parsed["order"],
+                limit=limit,
+            )
+            payload_text, media_type = format_logs_export(items, fmt=fmt)
+            return payload_text.encode("utf-8"), media_type, len(items), truncated
+
+        body_bytes, media_type, exported_count, truncated = await asyncio.to_thread(_fetch_and_format)
+        filename = build_log_export_filename(
+            fmt=fmt,
+            now_epoch=now_epoch,
+            level=parsed["level"],
+            component=parsed["component"],
+            seq=parsed["seq"],
+            batch_id=parsed["batch_id"],
+            case_id=parsed["case_id"],
+            reply_id=parsed["reply_id"],
+            trace_id=parsed["trace_id"],
+        )
+
+        # Record export audit event AFTER fetching so the download snapshot stays clean.
+        log_info(
+            "dashboard",
+            "logs.exported",
+            f"管理员导出运行日志：{exported_count} 条（{fmt.upper()}）",
+            flow_stage="运行日志 → 导出日志",
+            detail={
+                "format": fmt,
+                "count": exported_count,
+                "truncated": truncated,
+                "limit": limit,
+                "level": parsed["level"] or "all",
+                "component": parsed["component"] or "all",
+                "window": parsed["window"],
+                "order": parsed["order"],
+                "operator": principal.username,
+            },
+            store=store,
+        )
+
+        headers = {
+            **_SECURITY_HEADERS,
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Count": str(exported_count),
+            "X-Export-Truncated": "true" if truncated else "false",
+            "X-Export-Limit": str(limit),
+        }
+        return Response(content=body_bytes, media_type=media_type, headers=headers)
 
     @router.post("/dashboard/admin/logs/purge")
     async def admin_logs_purge(request: Request) -> Response:

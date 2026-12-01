@@ -8,9 +8,12 @@ enhancement script using safe DOM APIs only (never innerHTML).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import csv
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import math
+import re
 from typing import Any
 from urllib.parse import urlencode
 
@@ -26,9 +29,38 @@ UTC_PLUS_8 = timezone(timedelta(hours=8))
 
 LOGS_BASE_PATH = "/dashboard/admin/logs"
 LOGS_FEED_PATH = "/dashboard/admin/logs/feed"
+LOGS_EXPORT_PATH = "/dashboard/admin/logs/export"
 LOGS_PURGE_PATH = "/dashboard/admin/logs/purge"
 
 VALID_LOG_PAGE_SIZES: tuple[int, ...] = (50, 100, 200)
+VALID_LOG_EXPORT_FORMATS: tuple[str, ...] = ("jsonl", "csv", "txt")
+DEFAULT_LOG_EXPORT_LIMIT = 10_000
+
+_LOG_EXPORT_MEDIA_TYPES: dict[str, str] = {
+    "jsonl": "application/x-ndjson; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
+    "txt": "text/plain; charset=utf-8",
+}
+_CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n")
+_EXPORT_CSV_FIELDNAMES: tuple[str, ...] = (
+    "log_id",
+    "time_utc8",
+    "created_at_utc",
+    "level",
+    "component",
+    "component_label",
+    "flow_stage",
+    "event",
+    "summary",
+    "duration_ms",
+    "seq",
+    "batch_id",
+    "case_id",
+    "reply_id",
+    "trace_id",
+    "detail_json",
+)
+_SAFE_FILENAME_TOKEN_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 LOG_WINDOW_OPTIONS: tuple[tuple[str, str, float | None], ...] = (
     ("all", "全部保留", None),
@@ -564,21 +596,35 @@ LOGS_EXTRA_CSS: str = """
   background: var(--green);
 }
 
-/* Purge Popover */
-.logs-purge-menu > summary {
+/* Export & Purge Popovers */
+.logs-purge-menu > summary,
+.logs-export-menu > summary {
   list-style: none;
 }
 
-.logs-purge-menu > summary::-webkit-details-marker {
+.logs-purge-menu > summary::-webkit-details-marker,
+.logs-export-menu > summary::-webkit-details-marker {
   display: none;
 }
 
-.logs-purge-popover {
+.logs-purge-popover,
+.logs-export-popover {
   min-width: 256px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   border-color: var(--rule-strong);
+}
+
+.logs-export-links {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.logs-export-links .button {
+  justify-content: flex-start;
+  width: 100%;
 }
 
 .logs-purge-option {
@@ -938,7 +984,8 @@ LOGS_EXTRA_CSS: str = """
     width: 100%;
   }
 
-  .logs-purge-popover {
+  .logs-purge-popover,
+  .logs-export-popover {
     right: 0;
     left: auto;
     min-width: 220px;
@@ -967,8 +1014,8 @@ def _safe_float(value: object, default: float | None = None) -> float | None:
     return num if math.isfinite(num) else default
 
 
-def _format_utc8_ms(utc_str: object = None, epoch: object = None) -> str:
-    """Format timestamp in UTC+8 as `MM-DD HH:MM:SS.mmm`."""
+def _format_utc8_ms(utc_str: object = None, epoch: object = None, *, full_date: bool = False) -> str:
+    """Format timestamp in UTC+8 as `MM-DD HH:MM:SS.mmm` (or `YYYY-MM-DD HH:MM:SS.mmm` when full_date=True)."""
     dt: datetime | None = None
     ep = _safe_float(epoch, None)
     if ep is not None and ep > 0:
@@ -992,7 +1039,8 @@ def _format_utc8_ms(utc_str: object = None, epoch: object = None) -> str:
 
     if dt is None:
         return "—"
-    return f"{dt.strftime('%m-%d %H:%M:%S')}.{dt.microsecond // 1000:03d}"
+    fmt = "%Y-%m-%d %H:%M:%S" if full_date else "%m-%d %H:%M:%S"
+    return f"{dt.strftime(fmt)}.{dt.microsecond // 1000:03d}"
 
 
 def _extract_item_mapping(item: Any) -> Mapping[str, Any]:
@@ -1059,6 +1107,204 @@ def serialize_log_item(item: Any) -> dict[str, Any]:
     }
 
 
+def _sanitize_csv_cell(value: object) -> str:
+    """Neutralize spreadsheet formula injection prefixes in exported CSV cells."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return ""
+    if text.startswith(_CSV_FORMULA_PREFIXES) or text.lstrip(" \t\r\n").startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
+
+def _safe_filename_token(value: str, *, max_len: int = 24) -> str:
+    cleaned = _SAFE_FILENAME_TOKEN_RE.sub("-", str(value or "").strip()).strip("-_").lower()
+    return cleaned[:max_len]
+
+
+def build_log_export_filename(
+    *,
+    fmt: str = "jsonl",
+    now_epoch: float | None = None,
+    level: str = "",
+    component: str = "",
+    seq: int | None = None,
+    batch_id: int | None = None,
+    case_id: int | None = None,
+    reply_id: int | None = None,
+    trace_id: str = "",
+) -> str:
+    """Build a strictly ASCII attachment filename safe for Content-Disposition headers."""
+    ext = fmt if fmt in VALID_LOG_EXPORT_FORMATS else "jsonl"
+    ep = _safe_float(now_epoch, None)
+    try:
+        dt = (
+            datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(UTC_PLUS_8)
+            if ep is not None and ep > 0
+            else datetime.now(UTC_PLUS_8)
+        )
+    except (OverflowError, OSError, ValueError):
+        dt = datetime(1970, 1, 1, tzinfo=UTC_PLUS_8)
+    ts = dt.strftime("%Y%m%d-%H%M%S")
+
+    tags: list[str] = []
+    if seq is not None:
+        tags.append(f"seq{int(seq)}")
+    elif batch_id is not None:
+        tags.append(f"batch{int(batch_id)}")
+    elif case_id is not None:
+        tags.append(f"case{int(case_id)}")
+    elif reply_id is not None:
+        tags.append(f"reply{int(reply_id)}")
+    elif trace_id:
+        tok = _safe_filename_token(trace_id, max_len=24)
+        if tok:
+            tags.append(f"trace-{tok}")
+
+    clean_level = str(level or "").strip().lower()
+    if clean_level in VALID_LOG_LEVELS:
+        tags.append(clean_level)
+    clean_comp = _safe_filename_token(component, max_len=20)
+    if clean_comp:
+        tags.append(clean_comp)
+
+    suffix = ("-" + "-".join(tags)) if tags else ""
+    return f"system-logs-{ts}{suffix}.{ext}"
+
+
+def _collapse_txt_field(value: object) -> str:
+    return " ".join(str(value or "").splitlines()).strip()
+
+
+def format_logs_export(
+    items: Sequence[Any],
+    *,
+    fmt: str = "jsonl",
+) -> tuple[str, str]:
+    """Serialize matching system log items into `jsonl`, `csv`, or `txt` export text and media type."""
+    clean_fmt = str(fmt or "jsonl").strip().lower()
+    media_type = _LOG_EXPORT_MEDIA_TYPES.get(clean_fmt)
+    if media_type is None:
+        raise ValueError(f"unsupported log export format: {clean_fmt}")
+
+    serialized: list[dict[str, Any]] = []
+    for raw_item in items:
+        s = serialize_log_item(raw_item)
+        s["time_utc8_full"] = _format_utc8_ms(
+            s["created_at_utc"],
+            s["created_at_epoch"],
+            full_date=True,
+        )
+        serialized.append(s)
+
+    if clean_fmt == "jsonl":
+        lines = [
+            json.dumps(
+                {
+                    "log_id": s["log_id"],
+                    "time_utc8": s["time_utc8_full"],
+                    "created_at_utc": s["created_at_utc"],
+                    "created_at_epoch": s["created_at_epoch"],
+                    "level": s["level"],
+                    "component": s["component"],
+                    "component_label": s["component_label"],
+                    "flow_stage": s["flow_stage"],
+                    "event": s["event"],
+                    "summary": s["summary"],
+                    "duration_ms": s["duration_ms"],
+                    "seq": s["seq"],
+                    "batch_id": s["batch_id"],
+                    "case_id": s["case_id"],
+                    "reply_id": s["reply_id"],
+                    "trace_id": s["trace_id"],
+                    "detail": s["detail"],
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+            for s in serialized
+        ]
+        return "".join(lines), media_type
+
+    if clean_fmt == "csv":
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        writer = csv.DictWriter(
+            buf,
+            fieldnames=list(_EXPORT_CSV_FIELDNAMES),
+            lineterminator="\n",
+        )
+        writer.writeheader()
+        for s in serialized:
+            compact_detail = (
+                json.dumps(s["detail"], ensure_ascii=False, separators=(",", ":"))
+                if s["detail"]
+                else ""
+            )
+            writer.writerow(
+                {
+                    "log_id": s["log_id"],
+                    "time_utc8": _sanitize_csv_cell(s["time_utc8_full"]),
+                    "created_at_utc": _sanitize_csv_cell(s["created_at_utc"]),
+                    "level": _sanitize_csv_cell(s["level"]),
+                    "component": _sanitize_csv_cell(s["component"]),
+                    "component_label": _sanitize_csv_cell(s["component_label"]),
+                    "flow_stage": _sanitize_csv_cell(s["flow_stage"]),
+                    "event": _sanitize_csv_cell(s["event"]),
+                    "summary": _sanitize_csv_cell(s["summary"]),
+                    "duration_ms": "" if s["duration_ms"] is None else s["duration_ms"],
+                    "seq": "" if s["seq"] is None else s["seq"],
+                    "batch_id": "" if s["batch_id"] is None else s["batch_id"],
+                    "case_id": "" if s["case_id"] is None else s["case_id"],
+                    "reply_id": "" if s["reply_id"] is None else s["reply_id"],
+                    "trace_id": _sanitize_csv_cell(s["trace_id"]),
+                    "detail_json": _sanitize_csv_cell(compact_detail),
+                }
+            )
+        return buf.getvalue(), media_type
+
+    # Plain-text single-line log format (`txt`)
+    txt_lines: list[str] = []
+    for s in serialized:
+        parts = [
+            f"[{_collapse_txt_field(s['time_utc8_full'])}]",
+            f"[{s['level_badge']}]",
+            f"[{_collapse_txt_field(s['component'])}]",
+        ]
+        if s["flow_stage"]:
+            parts.append(f"[{_collapse_txt_field(s['flow_stage'])}]")
+        if s["event"]:
+            parts.append(_collapse_txt_field(s["event"]))
+        if s["duration_ms"] is not None:
+            parts.append(f"({s['duration_ms']}ms)")
+        corr: list[str] = []
+        if s["seq"] is not None:
+            corr.append(f"seq={s['seq']}")
+        if s["batch_id"] is not None:
+            corr.append(f"batch={s['batch_id']}")
+        if s["case_id"] is not None:
+            corr.append(f"case={s['case_id']}")
+        if s["reply_id"] is not None:
+            corr.append(f"reply={s['reply_id']}")
+        if s["trace_id"]:
+            corr.append(f"trace={_collapse_txt_field(s['trace_id'])}")
+        if corr:
+            parts.append("[" + " ".join(corr) + "]")
+        summary_txt = _collapse_txt_field(s["summary"])
+        if summary_txt:
+            parts.append(summary_txt)
+        line = " ".join(parts)
+        if s["detail"]:
+            compact_detail = _collapse_txt_field(
+                json.dumps(s["detail"], ensure_ascii=False, separators=(",", ":"))
+            )
+            line = f"{line} | detail={compact_detail}"
+        txt_lines.append(line + "\n")
+    return "".join(txt_lines), media_type
+
+
 def _build_logs_url(
     base_path: str = LOGS_BASE_PATH,
     *,
@@ -1075,6 +1321,7 @@ def _build_logs_url(
     page: int = 1,
     page_size: int = 50,
     include_paging: bool = True,
+    extra_params: Sequence[tuple[str, str]] = (),
 ) -> str:
     params: list[tuple[str, str]] = []
     if level in VALID_LOG_LEVELS:
@@ -1102,6 +1349,9 @@ def _build_logs_url(
             params.append(("page_size", str(page_size)))
         if page > 1:
             params.append(("page", str(page)))
+    for k, v in extra_params:
+        if k and v:
+            params.append((k, v))
     if not params:
         return base_path
     return f"{base_path}?{urlencode(params)}"
@@ -1237,6 +1487,22 @@ def _render_trace_banner(
         page_size=page_size,
     )
 
+    trace_export_href = _build_logs_url(
+        LOGS_EXPORT_PATH,
+        level=level,
+        component=component,
+        window=window,
+        q=q,
+        seq=seq,
+        batch_id=batch_id,
+        case_id=case_id,
+        reply_id=reply_id,
+        trace_id=trace_id,
+        order="asc",
+        include_paging=False,
+        extra_params=(("format", "jsonl"),),
+    )
+
     return (
         '<section class="logs-trace-banner" role="region" aria-label="链路追踪状态">'
         '<div class="logs-trace-main">'
@@ -1246,6 +1512,7 @@ def _render_trace_banner(
         f'<span class="logs-trace-tip">· {_escape(tip)}</span>'
         "</div>"
         '<div class="logs-trace-actions">'
+        f'<a class="button button--xs button--quiet" href="{_escape(trace_export_href)}" download>导出链路</a>'
         f'<a class="button button--xs button--quiet" href="{_escape(toggle_href)}">{_escape(toggle_label)}</a>'
         f'<a class="button button--xs button--quiet" href="{_escape(clear_href)}">清除追踪</a>'
         "</div>"
@@ -1371,6 +1638,66 @@ def _render_controls_panel(
         include_paging=False,
     )
 
+    export_jsonl_url = _build_logs_url(
+        LOGS_EXPORT_PATH,
+        level=level,
+        component=component,
+        window=window,
+        q=q,
+        seq=seq,
+        batch_id=batch_id,
+        case_id=case_id,
+        reply_id=reply_id,
+        trace_id=trace_id,
+        order=order,
+        include_paging=False,
+        extra_params=(("format", "jsonl"),),
+    )
+    export_csv_url = _build_logs_url(
+        LOGS_EXPORT_PATH,
+        level=level,
+        component=component,
+        window=window,
+        q=q,
+        seq=seq,
+        batch_id=batch_id,
+        case_id=case_id,
+        reply_id=reply_id,
+        trace_id=trace_id,
+        order=order,
+        include_paging=False,
+        extra_params=(("format", "csv"),),
+    )
+    export_txt_url = _build_logs_url(
+        LOGS_EXPORT_PATH,
+        level=level,
+        component=component,
+        window=window,
+        q=q,
+        seq=seq,
+        batch_id=batch_id,
+        case_id=case_id,
+        reply_id=reply_id,
+        trace_id=trace_id,
+        order=order,
+        include_paging=False,
+        extra_params=(("format", "txt"),),
+    )
+
+    export_popover = (
+        '<details class="trash-confirm logs-export-menu">'
+        '<summary class="button button--xs button--quiet">导出日志</summary>'
+        '<div class="trash-confirm-popover logs-export-popover">'
+        f'<p class="logs-purge-desc">按当前筛选结果导出（最多 {DEFAULT_LOG_EXPORT_LIMIT:,} 条，已默认脱敏）：</p>'
+        '<div class="logs-export-links">'
+        f'<a class="button button--xs button--quiet" href="{_escape(export_jsonl_url)}" download>导出 JSONL（结构化完整详情）</a>'
+        f'<a class="button button--xs button--quiet" href="{_escape(export_csv_url)}" download>导出 CSV（Excel 表格）</a>'
+        f'<a class="button button--xs button--quiet" href="{_escape(export_txt_url)}" download>导出 TXT（纯文本易读）</a>'
+        "</div>"
+        "</div>"
+        "</details>"
+    )
+
     purge_popover = (
         '<details class="trash-confirm logs-purge-menu">'
         '<summary class="button button--xs button--danger-quiet">清理日志</summary>'
@@ -1426,6 +1753,7 @@ def _render_controls_panel(
         "</button>"
         '<button type="button" class="button button--xs button--quiet" '
         'id="logs-expand-all" aria-pressed="false">展开全部详情</button>'
+        f"{export_popover}"
         f"{purge_popover}"
         "</div>"
         "</div>"

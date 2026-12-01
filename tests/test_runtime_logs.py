@@ -290,6 +290,45 @@ class RuntimeLogHubAndRedactionTest(unittest.TestCase):
         self.assertNotIn("sk-1234567890", detail["error_msg"])
         self.assertIn("test_runtime_logs.py", detail.get("loc", ""))
 
+    def test_store_export_system_logs_filters_order_and_truncation(self) -> None:
+        now = 1_796_200_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SupportStore(Path(tmp) / "export.db", clock=lambda: now)
+            try:
+                for idx in range(5):
+                    store.record_system_log(
+                        level="error" if idx % 2 == 0 else "info",
+                        component="tier2" if idx < 3 else "outbound",
+                        event=f"evt.{idx}",
+                        flow_stage="流转测试",
+                        summary=f"第 {idx} 条日志",
+                        batch_id=10 if idx < 4 else 20,
+                        created_at_epoch=now - (5 - idx) * 60.0,
+                    )
+
+                # All 5 rows, asc order, truncated when limit=3
+                items, truncated = store.export_system_logs(order="asc", limit=3)
+                self.assertTrue(truncated)
+                self.assertEqual([it.event for it in items], ["evt.0", "evt.1", "evt.2"])
+
+                # Exact fit: not truncated
+                all_items, all_truncated = store.export_system_logs(order="desc", limit=5)
+                self.assertFalse(all_truncated)
+                self.assertEqual([it.event for it in all_items], ["evt.4", "evt.3", "evt.2", "evt.1", "evt.0"])
+
+                # Combined filter parity (level + component + batch_id + search)
+                filtered, filt_trunc = store.export_system_logs(
+                    level="error",
+                    component="tier2",
+                    batch_id=10,
+                    q="第 2 条",
+                )
+                self.assertFalse(filt_trunc)
+                self.assertEqual(len(filtered), 1)
+                self.assertEqual(filtered[0].event, "evt.2")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

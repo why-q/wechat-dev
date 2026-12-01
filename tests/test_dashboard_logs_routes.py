@@ -539,6 +539,100 @@ class DashboardLogsRoutesTest(unittest.TestCase):
         self.assertEqual(by_event["case.manual_closed"].case_id, ing.staff_case_id)
         self.assertEqual(by_event["case.manual_closed"].flow_stage, "馆员面板 → 手动结案")
 
+    def test_export_route_rbac_formats_filters_truncation_and_audit(self) -> None:
+        import csv
+        import io
+
+        self._seed_sample_logs()
+
+        # 1. RBAC & cross-site protection
+        status, _, _ = self.client.https_request("GET", "/dashboard/admin/logs/export")
+        self.assertEqual(status, 401)
+        status, _, _ = self.client.https_request(
+            "GET", "/dashboard/admin/logs/export", headers=self.lib_headers
+        )
+        self.assertEqual(status, 403)
+        status, _, _ = self.client.https_request(
+            "GET",
+            "/dashboard/admin/logs/export",
+            headers={**self.admin_headers, "Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(status, 403)
+
+        # 2. Invalid format -> 400
+        status, _, _ = self.client.https_request(
+            "GET",
+            "/dashboard/admin/logs/export",
+            query="format=xml",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(status, 400)
+
+        # 3. JSONL export with trace filter & asc order (ignores page/page_size)
+        status, headers, body = self.client.https_request(
+            "GET",
+            "/dashboard/admin/logs/export",
+            query="format=jsonl&batch_id=18&order=asc&page=2&page_size=1",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("application/x-ndjson", headers["content-type"])
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        self.assertIn('attachment; filename="system-logs-', headers["content-disposition"])
+        self.assertIn("batch18.jsonl\"", headers["content-disposition"])
+        self.assertEqual(headers["x-export-truncated"], "false")
+        exported_jsonl = [json.loads(line) for line in body.decode("utf-8").splitlines()]
+        self.assertEqual(int(headers["x-export-count"]), len(exported_jsonl))
+        self.assertGreaterEqual(len(exported_jsonl), 2)
+        self.assertTrue(all(item["batch_id"] == 18 for item in exported_jsonl))
+        # Audit log `logs.exported` MUST NOT appear inside the export that triggered it
+        self.assertTrue(all(item["event"] != "logs.exported" for item in exported_jsonl))
+        # Ascending order preserved
+        self.assertEqual(
+            [item["log_id"] for item in exported_jsonl],
+            sorted(item["log_id"] for item in exported_jsonl),
+        )
+
+        # Audit entry WAS written to DB after export
+        audit_res = self.store.query_system_logs(q="logs.exported", limit=10)
+        self.assertGreaterEqual(audit_res["total"], 1)
+        self.assertEqual(audit_res["items"][0].event, "logs.exported")
+        self.assertEqual(audit_res["items"][0].detail["format"], "jsonl")
+
+        # 4. CSV export with level filter + limit truncation
+        status, headers, body = self.client.https_request(
+            "GET",
+            "/dashboard/admin/logs/export",
+            query="format=csv&limit=2",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("text/csv", headers["content-type"])
+        self.assertIn('.csv"', headers["content-disposition"])
+        self.assertEqual(headers["x-export-count"], "2")
+        self.assertEqual(headers["x-export-truncated"], "true")
+        self.assertEqual(headers["x-export-limit"], "2")
+        csv_text = body.decode("utf-8")
+        self.assertTrue(csv_text.startswith("\ufeff"))
+        csv_rows = list(csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff"))))
+        self.assertEqual(len(csv_rows), 2)
+
+        # 5. TXT export filtered to errors only
+        status, headers, body = self.client.https_request(
+            "GET",
+            "/dashboard/admin/logs/export",
+            query="format=txt&level=error",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("text/plain", headers["content-type"])
+        self.assertIn("-error.txt\"", headers["content-disposition"])
+        txt_lines = body.decode("utf-8").splitlines()
+        self.assertEqual(int(headers["x-export-count"]), len(txt_lines))
+        self.assertGreaterEqual(len(txt_lines), 1)
+        self.assertTrue(all("[ERROR]" in line for line in txt_lines))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,10 +9,13 @@ from typing import Any
 
 from support_backend.dashboard_logs import (
     LOGS_BASE_PATH,
+    LOGS_EXPORT_PATH,
     LOGS_EXTRA_CSS,
     LOGS_FEED_PATH,
     LOGS_PURGE_PATH,
     LOGS_SCRIPT,
+    build_log_export_filename,
+    format_logs_export,
     render_admin_logs_page,
     serialize_log_item,
 )
@@ -351,6 +354,99 @@ class DashboardLogsRenderTests(unittest.TestCase):
         self.assertEqual(decoded["time_utc8"], "12-01 12:40:03.456")
         self.assertEqual(decoded["detail_count"], 3)
         self.assertIn('"errcode": -1', decoded["detail_json"])
+
+    def test_export_controls_links_and_formatters_jsonl_csv_txt_and_safety(self) -> None:
+        import csv
+        import io
+
+        html_out = render_admin_logs_page(
+            _sample_rich_query_result(),
+            level="error",
+            component="outbound",
+            window="24h",
+            q="超时",
+            batch_id=18,
+            order="asc",
+            page=2,
+            page_size=100,
+        )
+        # Export popover present with all 3 formats carrying active filters (without page/page_size)
+        self.assertIn("导出日志", html_out)
+        self.assertIn("导出链路", html_out)
+        self.assertIn(f"{LOGS_EXPORT_PATH}?", html_out)
+        self.assertIn("format=jsonl", html_out)
+        self.assertIn("format=csv", html_out)
+        self.assertIn("format=txt", html_out)
+        self.assertIn("level=error", html_out)
+        self.assertIn("component=outbound", html_out)
+        self.assertIn("window=24h", html_out)
+        self.assertIn("batch_id=18", html_out)
+
+        # Filename sanitization strips unsafe chars / quotes / CR/LF
+        fname = build_log_export_filename(
+            fmt="csv",
+            now_epoch=1796100003.456,
+            level="error",
+            component="tier2",
+            trace_id='bad"\r\n../../etc/passwd',
+        )
+        self.assertTrue(fname.startswith("system-logs-20261201-124003-"))
+        self.assertTrue(fname.endswith(".csv"))
+        self.assertNotIn('"', fname)
+        self.assertNotIn("\n", fname)
+        self.assertNotIn("/", fname)
+        self.assertNotIn("..", fname)
+
+        # Formatters: JSONL, CSV (BOM + formula neutralization), TXT (single-line collapse)
+        formula_item = SystemLogSnapshot(
+            log_id=201,
+            level="warning",
+            component="relay",
+            event="+cmd_inject",
+            flow_stage="=1+1",
+            summary="  =HYPERLINK(\"http://evil\")\n第二行",
+            detail={"note": "@SUM(A1:A2)"},
+            seq=9,
+            batch_id=4,
+            trace_id="-trace",
+            duration_ms=25,
+            created_at_epoch=1796100003.456,
+            created_at_utc="2026-12-01T04:40:03+00:00",
+        )
+        items = [_sample_rich_query_result()["items"][0], formula_item]
+
+        jsonl_text, jsonl_ct = format_logs_export(items, fmt="jsonl")
+        self.assertEqual(jsonl_ct, "application/x-ndjson; charset=utf-8")
+        jlines = [json.loads(line) for line in jsonl_text.splitlines()]
+        self.assertEqual(len(jlines), 2)
+        self.assertEqual(jlines[0]["log_id"], 104)
+        self.assertEqual(jlines[0]["time_utc8"], "2026-12-01 12:40:03.456")
+        self.assertEqual(jlines[0]["detail"]["errcode"], -1)
+
+        csv_text, csv_ct = format_logs_export(items, fmt="csv")
+        self.assertEqual(csv_ct, "text/csv; charset=utf-8")
+        self.assertTrue(csv_text.startswith("\ufeff"))
+        rows = list(csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff"))))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["log_id"], "104")
+        self.assertEqual(rows[0]["component_label"], "微信出站")
+        # Formula-injection prefixes neutralized with leading single quote
+        self.assertTrue(rows[1]["event"].startswith("'+cmd_inject"))
+        self.assertTrue(rows[1]["flow_stage"].startswith("'=1+1"))
+        self.assertTrue(rows[1]["summary"].startswith("'=HYPERLINK"))
+        self.assertTrue(rows[1]["trace_id"].startswith("'-trace"))
+
+        txt_text, txt_ct = format_logs_export(items, fmt="txt")
+        self.assertEqual(txt_ct, "text/plain; charset=utf-8")
+        tlines = txt_text.splitlines()
+        self.assertEqual(len(tlines), 2)
+        self.assertIn("[2026-12-01 12:40:03.456] [ERROR] [outbound]", tlines[0])
+        self.assertIn("outbound.send_crashed (5012ms)", tlines[0])
+        self.assertIn("detail=", tlines[0])
+        self.assertIn("第二行", tlines[1])
+
+        with self.assertRaises(ValueError):
+            format_logs_export(items, fmt="xml")
 
 
 if __name__ == "__main__":

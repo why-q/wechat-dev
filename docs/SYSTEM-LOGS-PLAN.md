@@ -27,7 +27,7 @@
 
 - 延续项目隐私红线：日志**永不落盘明文 OpenID、读者私信正文、API Key、AppSecret、Access Token、Bearer Token、Session Cookie 或密码**。
 - `runtime_logs.py` 内置递归字段与文本脱敏器：敏感键名自动替换为 `[REDACTED]`，误传入的 `reader_id` / `from_user` / `openid` 自动转为不可逆短哈希 `r#<8位sha256>`，外部 URL 自动剥离 query string，超长字段自动截断。
-- 路由 `/dashboard/admin/logs`、`/dashboard/admin/logs/feed`、`/dashboard/admin/logs/purge` 均强制管理员鉴权（`require_admin=True`）、HTTPS 公开源校验、`Cache-Control: no-store` 与严格 SHA-256 CSP 哈希脚本策略。
+- 路由 `/dashboard/admin/logs`、`/dashboard/admin/logs/feed`、`/dashboard/admin/logs/export`、`/dashboard/admin/logs/purge` 均强制管理员鉴权（`require_admin=True`）、HTTPS 公开源校验、`Cache-Control: no-store` 与严格 SHA-256 CSP 哈希脚本策略。
 
 ## 4. 阅览室前端交互
 
@@ -35,3 +35,4 @@
 - 顶部 5 张可点击等级概览卡（全部 / INFO / DEBUG / WARNING / ERROR）+ 目录式下划线等级切换标签。
 - 支持按模块、时间范围（1h / 6h / 24h / 7d / 全部）、关键词检索，以及点击任意日志行内的 `seq #` / `batch #` / `case #` 标签一键串联追踪单条消息全链路信息流。
 - 每条日志通过原生 `<details>` 折叠展示完整结构化 JSON 详情，渐进增强脚本提供 5 秒可开关实时增量刷新、一键全部展开/收起及 `/` 快捷键聚焦搜索框。
+- **日志导出（`/dashboard/admin/logs/export`）**：操作栏新增「导出日志」下拉菜单（以及链路追踪横幅内「导出链路」快捷入口），按当前筛选条件（等级、模块、时间窗、关键词、追踪 ID、排序，不受分页限制，单次上限 10,000 条）一键导出 **JSONL**（结构化完整详情）、**CSV**（UTF-8 BOM 适配 Excel + 防公式注入转义）或 **TXT**（单行易读纯文本），附安全 ASCII `Content-Disposition` 文件名、`X-Export-Count` / `X-Export-Truncated` 响应头与事后 `logs.exported` 审计日志，拒绝 `Sec-Fetch-Site: cross-site` 跨站触发。
