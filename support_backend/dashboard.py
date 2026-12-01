@@ -16,6 +16,8 @@ import html
 import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlsplit
 
@@ -34,14 +36,7 @@ from .auth import (
     normalize_permissions,
     valid_username,
 )
-from .dashboard_charts import (
-    render_admin_overview,
-    render_donut,
-    render_grouped_pace_chart,
-    render_micro_bar,
-    render_sparkline,
-    render_stack_hbar_list,
-)
+from .dashboard_charts import render_admin_overview
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
 from .dashboard_librarian import render_librarian_queue_panel, render_librarian_workbench
@@ -78,7 +73,7 @@ from .db import SupportStore
 from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
 from .eval_workspace import EvalWorkspace
 from .llm_client import UnifiedModelRouter
-from .model_config import CANONICAL_SLOTS, ModelRegistry
+from .model_config import CANONICAL_SLOTS, SLOT_PRESET_WORKFLOW, ModelRegistry
 from .monitor import (
     AI_DEEP_SERVICE_KEYS,
     BUILTIN_SERVICE_KEYS,
@@ -601,15 +596,7 @@ _MAX_NOTE_LENGTH = 500
 _MAX_SQLITE_INTEGER = 2**63 - 1
 _VALID_LIBRARIAN_VIEWS = frozenset({"all", "cases", "inbox", "feedback"})
 _VALID_PRESET_TABS = frozenset({"draft", "published", "rejected", "active"})
-_COLOR_CLASS_TO_STROKE = {
-    "c-green": "var(--green)",
-    "c-teal": "var(--teal)",
-    "c-ochre": "var(--ochre)",
-    "c-rust": "var(--rust)",
-    "c-ink": "var(--ink)",
-    "c-slate": "var(--slate)",
-    "c-muted": "var(--c-muted-bg)",
-}
+_RESERVED_BOOTSTRAP_USERNAMES = frozenset({"admin", "librarian"})
 
 PresetLlmFn = Callable[[str, str], dict[str, Any]]
 
@@ -641,6 +628,7 @@ def _find_stylesheet_path() -> Path | None:
     return None
 
 
+@lru_cache(maxsize=64)
 def _minify_css(css_text: str) -> str:
     stripped = re.sub(r"@charset\s+[^;]+;\s*", "", css_text)
     stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.DOTALL)
@@ -883,6 +871,114 @@ def _responder_from_request(request: Request) -> Any:
     return getattr(request.app.state, "support_responder", None)
 
 
+class _LoginRateLimiter:
+    """Per-router in-memory sliding-window failed-login rate limiter (by IP and username)."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = 10,
+        window_seconds: float = 300.0,
+        max_keys: int = 4096,
+    ) -> None:
+        self.max_failures = max(1, int(max_failures))
+        self.window_seconds = float(window_seconds)
+        self.max_keys = max(64, int(max_keys))
+        self._buckets: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def _prune(self, key: str, now: float) -> list[float]:
+        cutoff = now - self.window_seconds
+        hits = [t for t in self._buckets.get(key, ()) if t > cutoff]
+        if hits:
+            self._buckets[key] = hits
+        else:
+            self._buckets.pop(key, None)
+        return hits
+
+    def is_limited(self, *, client_ip: str, username: str, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if client_ip and len(self._prune(f"ip:{client_ip}", ts)) >= self.max_failures:
+                return True
+            clean_user = username.strip().lower()
+            if clean_user and len(self._prune(f"user:{clean_user}", ts)) >= self.max_failures:
+                return True
+            return False
+
+    def record_failure(self, *, client_ip: str, username: str, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if len(self._buckets) >= self.max_keys:
+                cutoff = ts - self.window_seconds
+                stale = [k for k, v in self._buckets.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._buckets.pop(k, None)
+                if len(self._buckets) >= self.max_keys:
+                    self._buckets.clear()
+            if client_ip:
+                hits = self._prune(f"ip:{client_ip}", ts)
+                hits.append(ts)
+                self._buckets[f"ip:{client_ip}"] = hits
+            clean_user = username.strip().lower()
+            if clean_user:
+                hits = self._prune(f"user:{clean_user}", ts)
+                hits.append(ts)
+                self._buckets[f"user:{clean_user}"] = hits
+
+    def record_success(self, *, client_ip: str, username: str) -> None:
+        with self._lock:
+            if client_ip:
+                self._buckets.pop(f"ip:{client_ip}", None)
+            clean_user = username.strip().lower()
+            if clean_user:
+                self._buckets.pop(f"user:{clean_user}", None)
+
+
+def _client_ip_from_request(request: Request) -> str:
+    client = request.client
+    return str(client.host or "").strip() if client is not None else ""
+
+
+def _default_home_for_principal(
+    principal: DashboardPrincipal, *, prefer_admin: bool = False
+) -> str:
+    if prefer_admin and principal.is_admin:
+        return "/dashboard/admin"
+    if principal.has_permission(PERM_VIEW_WORKBENCH):
+        return "/dashboard/librarian"
+    if principal.is_admin:
+        return "/dashboard/admin"
+    if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
+        return "/dashboard/presets"
+    return "/dashboard/librarian"
+
+
+def _is_path_allowed_for_principal(path: str, principal: DashboardPrincipal) -> bool:
+    clean_path = urlsplit(path).path
+    if clean_path in ("/dashboard/login", "/dashboard/logout"):
+        return False
+    if clean_path == "/dashboard/admin" or clean_path.startswith("/dashboard/admin/"):
+        return principal.is_admin
+    if clean_path == "/dashboard/eval" or clean_path.startswith("/dashboard/eval/"):
+        return principal.is_admin
+    if clean_path == "/dashboard/librarian" or clean_path.startswith("/dashboard/librarian/"):
+        return principal.has_permission(PERM_VIEW_WORKBENCH)
+    if clean_path == "/dashboard/presets" or clean_path.startswith("/dashboard/presets/"):
+        return principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET)
+    if clean_path == "/dashboard/notifications/poll":
+        return principal.has_permission(PERM_VIEW_WORKBENCH)
+    return True
+
+
+def _clamp_destination_for_principal(raw_next: str, principal: DashboardPrincipal) -> str:
+    default_dest = _default_home_for_principal(principal, prefer_admin=True)
+    dest = _safe_next_path(raw_next, default="")
+    if not dest or not _is_path_allowed_for_principal(dest, principal):
+        return default_dest
+    return dest
+
+
 def _verify_credentials(
     username: str,
     password: str,
@@ -951,6 +1047,14 @@ def _principal_from_session(
     db_user = store.get_dashboard_user(username)
     if db_user is not None:
         if not db_user.get("is_active"):
+            if username == "admin" and sess_role == "admin" and settings.admin_password:
+                return DashboardPrincipal(
+                    username="admin",
+                    display_name="超级管理员",
+                    role="admin",
+                    permissions=frozenset(ALL_LIBRARIAN_PERMISSIONS),
+                    source="env_admin",
+                )
             store.delete_dashboard_session(token)
             return None
         role = str(db_user.get("role") or "librarian")
@@ -992,13 +1096,14 @@ def _wants_html_login_redirect(request: Request) -> bool:
     return "text/html" in accept
 
 
-def _authenticate_principal(
+async def _authenticate_principal(
     request: Request,
     settings: _DashboardSettings,
     *,
     require_admin: bool = False,
     required_permission: str | None = None,
     any_permissions: tuple[str, ...] = (),
+    rate_limiter: _LoginRateLimiter | None = None,
 ) -> tuple[DashboardPrincipal | None, Response | None]:
     if not settings.enabled:
         return None, _plain_error(404, "not found")
@@ -1030,9 +1135,22 @@ def _authenticate_principal(
         username, separator, supplied_password = decoded.partition(":")
         if not separator:
             return None, _plain_error(401, "invalid credentials", challenge=challenge)
-        principal = _verify_credentials(username, supplied_password, settings=settings, store=store)
+        client_ip = _client_ip_from_request(request)
+        if rate_limiter is not None and rate_limiter.is_limited(client_ip=client_ip, username=username):
+            return None, _plain_error(429, "too many failed login attempts")
+        principal = await asyncio.to_thread(
+            _verify_credentials,
+            username,
+            supplied_password,
+            settings=settings,
+            store=store,
+        )
         if principal is None:
+            if rate_limiter is not None:
+                rate_limiter.record_failure(client_ip=client_ip, username=username)
             return None, _plain_error(401, "invalid credentials", challenge=challenge)
+        if rate_limiter is not None:
+            rate_limiter.record_success(client_ip=client_ip, username=principal.username)
     else:
         principal = _principal_from_session(request, settings=settings, store=store)
 
@@ -1041,7 +1159,7 @@ def _authenticate_principal(
             target = request.url.path
             if request.url.query:
                 target = f"{target}?{request.url.query}"
-            login_url = f"/dashboard/login?next={quote(_safe_next_path(target), safe='/?=&')}"
+            login_url = f"/dashboard/login?next={quote(_safe_next_path(target), safe='/')}"
             return None, RedirectResponse(login_url, status_code=303, headers=_SECURITY_HEADERS)
         return None, _plain_error(401, "authentication required", challenge=challenge)
 
@@ -1286,7 +1404,7 @@ def _page_frame(
             badge_html = f'<span class="{badge_cls}" data-notif-open-badge{hidden_attr}>{badge_text}</span>'
         links.append(f'<a href="{href}"{current}>{icon}<span>{label}</span>{badge_html}</a>')
     navigation = "".join(links)
-    home_href = "/dashboard/librarian" if principal.has_permission(PERM_VIEW_WORKBENCH) else "/dashboard/admin"
+    home_href = _default_home_for_principal(principal)
     style_tag = _inline_css_tag(extra_css=extra_css)
     font_preload = _font_preload_tag()
     font_preload_line = f"\n  {font_preload}" if font_preload else ""
@@ -1396,87 +1514,6 @@ def _compact_page_head(*, title: str, subtitle: str, tag: str, snapshot: str = "
         f"{snap_html}"
         "</div>"
         "</section>"
-    )
-
-
-_CATEGORY_LABELS = {
-    "question": "普通问答",
-    "feedback": "意见反馈",
-    "emergency": "紧急事项",
-    "staff_action": "人工跟进",
-    "gray_enroll": "白名单入组",
-    "invalid": "无效消息",
-    "unsupported": "不支持类型",
-}
-_REPLY_LABELS = {
-    "sent": ("微信接口已受理", "不代表读者已读"),
-    "shadow": ("影子模式", "仅记录，未调用发送接口"),
-    "failed": ("发送失败", "接口或传输失败"),
-}
-
-
-def _data_table(title: str, headers: tuple[str, str], rows: list[tuple[str, object, str]]) -> str:
-    body = "".join(
-        "<tr>"
-        f'<th scope="row">{_escape(label)}<span class="row-note">{_escape(note)}</span></th>'
-        f'<td class="number-cell">{_count(value)}</td>'
-        "</tr>"
-        for label, value, note in rows
-    )
-    if not body:
-        body = '<tr><td colspan="2">暂无记录</td></tr>'
-    return (
-        '<div class="table-wrap"><table class="data-table">'
-        f'<caption class="sr-only">{_escape(title)}</caption>'
-        f'<thead><tr><th scope="col">{_escape(headers[0])}</th>'
-        f'<th scope="col" class="number-cell">{_escape(headers[1])}</th></tr></thead>'
-        f"<tbody>{body}</tbody></table></div>"
-    )
-
-
-def _overview_panels(metrics: dict[str, object]) -> str:
-    """Legacy tabular summary panels retained for compatibility and diagnostics."""
-    raw_categories = metrics.get("inbound_categories", {})
-    categories = raw_categories if isinstance(raw_categories, dict) else {}
-    category_rows = [
-        (_CATEGORY_LABELS.get(str(key), str(key)), value, "Filter 分类累计")
-        for key, value in sorted(categories.items(), key=lambda item: str(item[0]))
-    ]
-
-    raw_replies = metrics.get("outbound_replies", {})
-    replies = raw_replies if isinstance(raw_replies, dict) else {}
-    reply_rows = []
-    for key, value in sorted(replies.items(), key=lambda item: str(item[0])):
-        status = str(key)
-        label, note = _REPLY_LABELS.get(status, (status, "实际记录状态"))
-        reply_rows.append((label, value, note))
-
-    batch_rows = [
-        ("待处理", metrics.get("open_batches", 0), "open"),
-        ("处理中", metrics.get("processing_batches", 0), "processing"),
-        ("已排队", metrics.get("queued_batches", 0), "queued"),
-        ("已冲刷", metrics.get("flushed_batches", 0), "flushed"),
-    ]
-    return (
-        '<div class="dashboard-grid" aria-label="服务运营详情">'
-        '<section class="panel panel--traffic" aria-labelledby="category-title">'
-        '<div class="panel-head"><div>'
-        '<h2 id="category-title">Filter 分类</h2>'
-        '<p class="panel-note">按实际入库记录累计</p></div></div>'
-        f'{_data_table("Filter 分类累计", ("类别", "记录数"), category_rows)}'
-        "</section>"
-        '<section class="panel panel--outcomes" aria-labelledby="reply-title">'
-        '<div class="panel-head"><div>'
-        '<h2 id="reply-title">回复状态</h2>'
-        '<p class="panel-note">实际状态计数，不代表读者已读</p></div></div>'
-        f'{_data_table("回复状态", ("状态", "记录数"), reply_rows)}'
-        "</section>"
-        '<section class="panel panel--operations" aria-labelledby="batch-title">'
-        '<div class="panel-head"><div>'
-        '<h2 id="batch-title">问答批次</h2>'
-        '<p class="panel-note">按 SQLite 中当前批次状态统计</p></div></div>'
-        f'{_data_table("问答批次状态", ("批次状态", "批次数"), batch_rows)}'
-        "</section></div>"
     )
 
 
@@ -1608,6 +1645,9 @@ _USER_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "not-found": ("未找到该账号。", "error"),
     "invalid": ("操作未执行，请检查用户名（2–32位字母数字下划线）和密码（至少 6 位）。", "error"),
     "duplicate": ("该用户名已存在。", "error"),
+    "reserved": ("admin 与 librarian 为系统保留内置账号名，请使用其他用户名。", "error"),
+    "self-protected": ("不能停用当前登录的管理员账号或取消自身的管理员角色。", "error"),
+    "last-admin": ("未配置环境变量管理员密码时，不能停用或降级最后一个启用的管理员账号。", "error"),
 }
 _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "closed": ("工单已标记结案。", "info"),
@@ -1626,6 +1666,7 @@ _PRESET_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "published": ("已通过确定性护栏与 AI 终审！1. 标准模板已写入动态目录并热重载生效。", "info"),
     "ai-rejected": ("发布被驳回：未通过隐私/个案/分类重合双审校验，请根据下方审核意见修改后重试。", "error"),
     "rejected": ("已将该模板草稿标记为驳回。", "info"),
+    "conflict": ("草稿在审核期间已被修改或处理，已中止发布，请刷新页面核对最新内容。", "error"),
     "not-found": ("未找到该模板草稿。", "error"),
     "invalid": ("草稿字段格式无效，请检查后重试。", "error"),
     "no-dir": ("运行时动态模板目录未配置，无法写入发布。", "error"),
@@ -1669,41 +1710,6 @@ def _admin_dashboard(
     )
 
 
-def _librarian_donut_adapter(
-    segments: Sequence[tuple[str, int, str]],
-    *,
-    center_value: str,
-    center_label: str,
-    aria_label: str = "",
-) -> str:
-    chart_segments = [
-        (name, color_cls, _COLOR_CLASS_TO_STROKE.get(color_cls, "var(--green)"), int(count))
-        for name, count, color_cls in segments
-    ]
-    return render_donut(
-        chart_segments,
-        center_num=center_value,
-        center_sub=center_label,
-        aria_label=aria_label,
-        small=True,
-        stack=False,
-    )
-
-
-def _librarian_hbar_adapter(
-    items: Sequence[tuple[str, int, str]],
-    *,
-    aria_label: str = "",
-    show_stack_bar: bool = True,
-) -> str:
-    chart_items = [(label, color_cls, int(count)) for label, count, color_cls in items]
-    return render_stack_hbar_list(
-        chart_items,
-        show_stack_bar=show_stack_bar,
-        aria_label=aria_label,
-    )
-
-
 def _librarian_dashboard(
     pipeline: object,
     store: SupportStore,
@@ -1727,10 +1733,8 @@ def _librarian_dashboard(
     can_close = principal.has_permission(PERM_CLOSE_CASE)
     can_draft = principal.has_permission(PERM_DRAFT_PRESET)
     analytics = store.dashboard_librarian_analytics(include_closed=show_closed)
-    analytics["inbox_count"] = store.count_librarian_inbox(hide_auto_replied=hide_auto_replied)
-    today_stats = analytics.get("today_stats") if isinstance(analytics.get("today_stats"), Mapping) else {}
-    total_created = int(today_stats.get("created", 0) or 0)
-    total_closed = int(today_stats.get("closed", 0) or 0)
+    inbox_total = store.count_librarian_inbox(hide_auto_replied=hide_auto_replied)
+    analytics["inbox_count"] = inbox_total
     inbox_html = (
         render_inbox(
             store,
@@ -1744,19 +1748,13 @@ def _librarian_dashboard(
             active_view=view,
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
+            total_count=inbox_total,
         )
         if view in ("all", "inbox")
         else ""
     )
     notice, notice_kind = _LIBRARIAN_RESULT_NOTICES.get(result, ("", "info"))
     snapshot = str(analytics.get("snapshot_at_utc8") or "")
-
-    def _pace_adapter(hourly_pace: Sequence[Mapping[str, Any]]) -> str:
-        return render_grouped_pace_chart(
-            list(hourly_pace),
-            total_created=total_created,
-            total_closed=total_closed,
-        )
 
     workbench = render_librarian_workbench(
         analytics,
@@ -1773,11 +1771,6 @@ def _librarian_dashboard(
         can_draft_preset=can_draft,
         notice=notice,
         notice_kind=notice_kind,
-        render_sparkline_fn=lambda vals: render_sparkline(list(vals)),
-        render_micro_bar_fn=lambda segs: render_micro_bar(list(segs)),
-        render_donut_fn=_librarian_donut_adapter,
-        render_pace_fn=_pace_adapter,
-        render_hbar_fn=_librarian_hbar_adapter,
     )
     main = (
         _compact_page_head(
@@ -2136,15 +2129,17 @@ def _monitor_from_request(request: Request) -> ServiceMonitor | None:
     store = _store_from_request(request)
     if store is None:
         return None
-    pipeline = _pipeline_from_request(request)
+    pipeline = getattr(request.app.state, "support_pipeline", None)
     responder = _responder_from_request(request)
-    _, _, index_dir, _ = _rag_paths_from_request(request, store)
+    _, _, _, index_dir, _, _ = _rag_paths_from_request(request, store)
     relay_store = getattr(request.app.state, "relay_store", None)
     relay_log_path = getattr(relay_store, "log_path", None)
+    model_registry = getattr(request.app.state, "model_registry", None)
     monitor = ServiceMonitor(
         store,
         pipeline=pipeline,
         responder=responder,
+        model_registry=model_registry,
         index_dir=index_dir,
         relay_log_path=relay_log_path,
         enabled=False,
@@ -2225,6 +2220,45 @@ def _dynamic_presets_dir(request: Request, store: SupportStore | None) -> Path |
     return None
 
 
+def _resolve_preset_llm_fn(
+    request: Request,
+    explicit_fn: PresetLlmFn | None,
+) -> PresetLlmFn | None:
+    if explicit_fn is not None:
+        return explicit_fn
+    app_router = getattr(request.app.state, "model_router", None)
+    if isinstance(app_router, UnifiedModelRouter) and app_router.is_slot_ready(SLOT_PRESET_WORKFLOW):
+        return make_preset_llm_fn(app_router)
+    return None
+
+
+def _preset_draft_unchanged(
+    current: Mapping[str, Any] | None,
+    expected: Mapping[str, Any],
+) -> bool:
+    if current is None or current.get("status") != "draft":
+        return False
+    if current.get("updated_at_epoch") != expected.get("updated_at_epoch"):
+        return False
+    return (
+        current.get("mode"),
+        current.get("target_preset_id"),
+        current.get("preset_id"),
+        current.get("title"),
+        tuple(current.get("aliases") or ()),
+        current.get("applicability"),
+        current.get("body"),
+    ) == (
+        expected.get("mode"),
+        expected.get("target_preset_id"),
+        expected.get("preset_id"),
+        expected.get("title"),
+        tuple(expected.get("aliases") or ()),
+        expected.get("applicability"),
+        expected.get("body"),
+    )
+
+
 def _auto_scan_preset_draft_sync(
     *,
     store: SupportStore,
@@ -2284,7 +2318,24 @@ def create_dashboard_router(
         admin_password=admin_password,
         librarian_password=librarian_password,
     )
+    login_rate_limiter = _LoginRateLimiter()
     router = APIRouter()
+
+    async def _auth(
+        request: Request,
+        *,
+        require_admin: bool = False,
+        required_permission: str | None = None,
+        any_permissions: tuple[str, ...] = (),
+    ) -> tuple[DashboardPrincipal | None, Response | None]:
+        return await _authenticate_principal(
+            request,
+            settings,
+            require_admin=require_admin,
+            required_permission=required_permission,
+            any_permissions=any_permissions,
+            rate_limiter=login_rate_limiter,
+        )
 
     @router.get("/dashboard/static/dashboard.css")
     async def dashboard_stylesheet(request: Request) -> Response:
@@ -2372,15 +2423,17 @@ def create_dashboard_router(
         if not _secure_public_request(request, settings):
             return _plain_error(404, "not found")
         store = _store_from_request(request)
-        next_path = _safe_next_path(request.query_params.get("next", ""), default="/dashboard/librarian")
+        raw_next = _safe_next_path(request.query_params.get("next", ""), default="")
+        next_path = raw_next or "/dashboard/librarian"
         principal = _principal_from_session(request, settings=settings, store=store)
         if principal is not None:
-            dest = next_path if next_path != "/dashboard/librarian" else ("/dashboard/admin" if principal.is_admin else "/dashboard/librarian")
+            dest = _clamp_destination_for_principal(raw_next, principal)
             return RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
         err_code = request.query_params.get("err", "").strip()
         err_map = {
             "invalid": "账号或密码错误，或该账号已被停用。",
             "disabled": "该账号已被停用，请联系管理员。",
+            "rate-limited": "登录失败次数过多，请 5 分钟后再试。",
         }
         theme = _theme_from_request(request)
         current_path = _current_path_from_request(request, default="/dashboard/login")
@@ -2415,8 +2468,33 @@ def create_dashboard_router(
         username = form.get("username", "").strip()
         password = form.get("password", "")
         next_path = _safe_next_path(form.get("next", ""), default="")
-        principal = _verify_credentials(username, password, settings=settings, store=store)
+        client_ip = _client_ip_from_request(request)
+        if login_rate_limiter.is_limited(client_ip=client_ip, username=username):
+            theme = _theme_from_request(request)
+            return _response(
+                render_login_page(
+                    next_path=next_path or "/dashboard/librarian",
+                    error="登录失败次数过多，请 5 分钟后再试。",
+                    style_tag=_inline_css_tag(),
+                    favicon_uri=_FAVICON_DATA_URI,
+                    font_preload_tag=_font_preload_tag(),
+                    theme=theme,
+                    brand_logo_html=_render_brand_logo(40),
+                    theme_switcher_html=_render_theme_switcher(theme=theme, next_path="/dashboard/login"),
+                    script=_THEME_SWITCH_SCRIPT,
+                ),
+                status_code=429,
+                headers=_THEME_SECURITY_HEADERS,
+            )
+        principal = await asyncio.to_thread(
+            _verify_credentials,
+            username,
+            password,
+            settings=settings,
+            store=store,
+        )
         if principal is None:
+            login_rate_limiter.record_failure(client_ip=client_ip, username=username)
             theme = _theme_from_request(request)
             return _response(
                 render_login_page(
@@ -2433,15 +2511,13 @@ def create_dashboard_router(
                 status_code=401,
                 headers=_THEME_SECURITY_HEADERS,
             )
+        login_rate_limiter.record_success(client_ip=client_ip, username=principal.username)
         token = store.create_dashboard_session(
             principal.username,
             principal.role,
             ttl_seconds=_SESSION_TTL_SECONDS,
         )
-        default_dest = "/dashboard/admin" if principal.is_admin else "/dashboard/librarian"
-        dest = next_path or default_dest
-        if dest.startswith("/dashboard/admin") and not principal.is_admin:
-            dest = "/dashboard/librarian"
+        dest = _clamp_destination_for_principal(next_path, principal)
         resp = RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
         resp.set_cookie(
             key=_SESSION_COOKIE_NAME,
@@ -2470,9 +2546,8 @@ def create_dashboard_router(
 
     @router.get("/dashboard/notifications/poll")
     async def poll_dashboard_notifications(request: Request) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             any_permissions=(PERM_VIEW_WORKBENCH,),
         )
         if error is not None or principal is None:
@@ -2509,9 +2584,8 @@ def create_dashboard_router(
 
     @router.get("/dashboard/librarian")
     async def librarian_dashboard(request: Request) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             required_permission=PERM_VIEW_WORKBENCH,
         )
         if error is not None or principal is None:
@@ -2576,9 +2650,8 @@ def create_dashboard_router(
 
     @router.get("/dashboard/librarian/inbox-fragment")
     async def librarian_inbox_fragment(request: Request) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             required_permission=PERM_VIEW_WORKBENCH,
         )
         if error is not None or principal is None:
@@ -2626,9 +2699,8 @@ def create_dashboard_router(
 
     @router.get("/dashboard/librarian/lists-fragment")
     async def librarian_lists_fragment(request: Request) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             required_permission=PERM_VIEW_WORKBENCH,
         )
         if error is not None or principal is None:
@@ -2722,9 +2794,8 @@ def create_dashboard_router(
         case_id: int,
         background_tasks: BackgroundTasks,
     ) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             required_permission=PERM_REPLY_READER,
         )
         if error is not None or principal is None:
@@ -2764,6 +2835,7 @@ def create_dashboard_router(
             trigger_ref_id=case_id,
             content=reply_text,
             operator_username=principal.username,
+            trigger_kind="staff_case_reply",
         )
         if not delivery.get("ok"):
             return _redirect_librarian("send-failed", view=view, show_closed=show_closed)
@@ -2780,15 +2852,14 @@ def create_dashboard_router(
             staff_reply=reply_text,
             created_by=principal.username,
             source_case_id=case_id,
-            llm_fn=preset_generator_llm_fn,
+            llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
         )
         return _redirect_librarian("replied", view=view, show_closed=show_closed)
 
     @router.post("/dashboard/librarian/cases/{case_id}/draft-preset")
     async def draft_preset_from_case(request: Request, case_id: int) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             required_permission=PERM_DRAFT_PRESET,
         )
         if error is not None or principal is None:
@@ -2806,6 +2877,8 @@ def create_dashboard_router(
         if view not in _VALID_LIBRARIAN_VIEWS:
             view = "all"
         show_closed = form.get("show", "").strip().lower() == "all"
+        if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
+            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
         target = store.get_staff_case_target(case_id)
         if target is None:
             return _redirect_librarian("not-found", view=view, show_closed=show_closed)
@@ -2826,7 +2899,7 @@ def create_dashboard_router(
             question=question,
             staff_reply=staff_reply,
             catalog=catalog,
-            llm_fn=preset_generator_llm_fn,
+            llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
         )
         store.create_preset_draft(
             source_case_id=case_id,
@@ -2846,17 +2919,19 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/triage/{run_id}/feedback")
     async def save_triage_feedback(request: Request, run_id: int) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request)
+        form = await _read_form(request, max_bytes=8192)
         if form is None:
             return _plain_error(400, "invalid form")
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
+        if run_id < 1 or run_id > _MAX_SQLITE_INTEGER:
+            return _redirect_admin("invalid")
 
         expected_route = form.get("expected_route", "").strip()
         note = form.get("note", "").strip()
@@ -2874,7 +2949,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/triage/{run_id}/draft-preset")
     async def draft_preset_from_triage(request: Request, run_id: int) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
         if not _csrf_valid(request, settings):
@@ -2882,6 +2957,8 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
+        if run_id < 1 or run_id > _MAX_SQLITE_INTEGER:
+            return _redirect_admin("invalid")
 
         run = store.get_triage_run(run_id)
         if run is None:
@@ -2896,7 +2973,7 @@ def create_dashboard_router(
             question=question,
             staff_reply=staff_reply,
             catalog=catalog,
-            llm_fn=preset_generator_llm_fn,
+            llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
         )
         store.create_preset_draft(
             source_case_id=run.get("staff_case_id"),
@@ -2920,9 +2997,8 @@ def create_dashboard_router(
         event_seq: int,
         background_tasks: BackgroundTasks,
     ) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             required_permission=PERM_REPLY_READER,
         )
         if error is not None or principal is None:
@@ -3007,22 +3083,21 @@ def create_dashboard_router(
             created_by=principal.username,
             source_case_id=linked_case_id,
             source_event_seq=event_seq,
-            llm_fn=preset_generator_llm_fn,
+            llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
         )
         return _redirect_librarian("replied", **redir_kw)
 
     @router.post("/dashboard/librarian/cases/{case_id}/close")
     async def close_case_from_dashboard(request: Request, case_id: int) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             required_permission=PERM_CLOSE_CASE,
         )
         if error is not None or principal is None:
             return error or _plain_error(403, "permission denied")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request)
+        form = await _read_form(request, max_bytes=8192)
         if form is None:
             return _plain_error(400, "invalid form")
         store = _store_from_request(request)
@@ -3055,7 +3130,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin")
     async def admin_dashboard(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         pipeline = getattr(request.app.state, "support_pipeline", None)
@@ -3076,7 +3151,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin/rag")
     async def admin_rag_docs_page(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         store = _store_from_request(request)
@@ -3129,7 +3204,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/upload")
     async def admin_rag_upload_markdown(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -3160,7 +3235,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/staged/delete")
     async def admin_rag_delete_staged(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -3177,7 +3252,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/staged/delete-batch")
     async def admin_rag_delete_staged_batch(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -3199,7 +3274,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/staged/promote")
     async def admin_rag_promote_staged(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
@@ -3223,7 +3298,7 @@ def create_dashboard_router(
             actor=principal.username,
             store=store,
             preset_catalog=catalog,
-            preset_llm_fn=preset_generator_llm_fn,
+            preset_llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
         )
         if not outcome.ok:
             return _redirect_rag("promote-empty", tab=safe_tab)
@@ -3232,7 +3307,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/staged/promote-batch")
     async def admin_rag_promote_staged_batch(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
@@ -3256,7 +3331,7 @@ def create_dashboard_router(
             actor=principal.username,
             store=store,
             preset_catalog=catalog,
-            preset_llm_fn=preset_generator_llm_fn,
+            preset_llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
         )
         if not outcome.ok:
             return _redirect_rag("promote-empty", tab=safe_tab)
@@ -3265,7 +3340,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/dynamic/delete")
     async def admin_rag_delete_dynamic(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
@@ -3287,7 +3362,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/index/rebuild")
     async def admin_rag_rebuild_index(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
@@ -3302,7 +3377,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin/rag/staged/edit")
     async def admin_rag_edit_staged_page(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         filename = request.query_params.get("filename", "").strip()
@@ -3342,7 +3417,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/staged/edit")
     async def admin_rag_edit_staged_submit(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
@@ -3413,7 +3488,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin/rag/presets/edit")
     async def admin_rag_edit_preset_page(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         preset_id = request.query_params.get("preset_id", "").strip()
@@ -3458,7 +3533,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/presets/edit")
     async def admin_rag_edit_preset_submit(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
@@ -3544,7 +3619,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin/monitor")
     async def admin_monitor_page(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         monitor = _monitor_from_request(request)
@@ -3587,7 +3662,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/monitor/probe")
     async def admin_monitor_probe(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -3637,7 +3712,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin/monitor/status")
     async def admin_monitor_status(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         monitor = _monitor_from_request(request)
@@ -3648,7 +3723,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin/users")
     async def admin_users_page(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         store = _store_from_request(request)
@@ -3687,7 +3762,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/users/create")
     async def admin_create_user(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -3706,10 +3781,13 @@ def create_dashboard_router(
         perms = normalize_permissions(form.get("perm") or ())
         if not valid_username(username) or len(password) < 6 or role not in ("admin", "librarian"):
             return _redirect_users("invalid")
+        if username.lower() in _RESERVED_BOOTSTRAP_USERNAMES:
+            return _redirect_users("reserved")
         if store.get_dashboard_user(username) is not None:
             return _redirect_users("duplicate")
         try:
-            store.create_dashboard_user(
+            await asyncio.to_thread(
+                store.create_dashboard_user,
                 username=username,
                 password=password,
                 display_name=display_name,
@@ -3723,9 +3801,9 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/users/{username}/update")
     async def admin_update_user(request: Request, username: str) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
-        if error is not None:
-            return error
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         form = await _read_form_multidict(request, max_bytes=8192, max_fields=32)
@@ -3743,6 +3821,24 @@ def create_dashboard_router(
         perms = normalize_permissions(form.get("perm") or ())
         if role not in ("admin", "librarian"):
             return _redirect_users("invalid")
+        if username == principal.username and (not is_active or role != "admin"):
+            return _redirect_users("self-protected")
+        existing_user = store.get_dashboard_user(username)
+        if existing_user is None:
+            return _redirect_users("not-found")
+        if (
+            existing_user.get("role") == "admin"
+            and existing_user.get("is_active")
+            and (role != "admin" or not is_active)
+            and not settings.admin_password
+        ):
+            other_active_admins = sum(
+                1
+                for u in store.list_dashboard_users()
+                if u.get("username") != username and u.get("role") == "admin" and u.get("is_active")
+            )
+            if other_active_admins == 0:
+                return _redirect_users("last-admin")
         updated = store.update_dashboard_user(
             username,
             display_name=display_name,
@@ -3756,7 +3852,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/users/{username}/password")
     async def admin_reset_user_password(request: Request, username: str) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -3770,14 +3866,13 @@ def create_dashboard_router(
         new_password = form.get("new_password", "")
         if not valid_username(username) or len(new_password) < 6:
             return _redirect_users("invalid")
-        ok = store.set_dashboard_user_password(username, new_password)
+        ok = await asyncio.to_thread(store.set_dashboard_user_password, username, new_password)
         return _redirect_users("pw-updated" if ok else "not-found")
 
     @router.get("/dashboard/presets")
     async def presets_review_page(request: Request) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             any_permissions=(PERM_REVIEW_PRESET, PERM_DRAFT_PRESET),
         )
         if error is not None or principal is None:
@@ -3825,9 +3920,8 @@ def create_dashboard_router(
 
     @router.post("/dashboard/presets/drafts/{draft_id}/save")
     async def mutate_preset_draft(request: Request, draft_id: int) -> Response:
-        principal, error = _authenticate_principal(
+        principal, error = await _auth(
             request,
-            settings,
             any_permissions=(PERM_REVIEW_PRESET, PERM_DRAFT_PRESET),
         )
         if error is not None or principal is None:
@@ -3840,14 +3934,22 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
+        if draft_id < 1 or draft_id > _MAX_SQLITE_INTEGER:
+            return _redirect_presets("invalid", tab="draft")
+
+        intent = form.get("intent", "save").strip().lower()
+        if intent not in ("save", "publish", "reject"):
+            return _redirect_presets("invalid", tab="draft")
+        if intent in ("publish", "reject") and not principal.has_permission(PERM_REVIEW_PRESET):
+            return _plain_error(403, "preset review permission required")
 
         existing = store.get_preset_draft(draft_id)
         if existing is None or existing.get("status") != "draft":
             return _redirect_presets("not-found", tab="draft")
 
-        intent = form.get("intent", "save").strip().lower()
-        if intent in ("publish", "reject") and not principal.has_permission(PERM_REVIEW_PRESET):
-            return _plain_error(403, "preset review permission required")
+        if intent == "reject":
+            store.reject_preset_draft(draft_id, reviewed_by=principal.username)
+            return _redirect_presets("rejected", tab="rejected")
 
         mode = form.get("mode", "create").strip().lower()
         if mode not in ("create", "merge"):
@@ -3862,7 +3964,7 @@ def create_dashboard_router(
         applicability = form.get("applicability", "").strip()
         body = form.get("body", "").strip()
 
-        store.update_preset_draft(
+        updated = store.update_preset_draft(
             draft_id,
             mode=mode,
             target_preset_id=target_preset_id if mode == "merge" else "",
@@ -3872,23 +3974,14 @@ def create_dashboard_router(
             applicability=applicability,
             body=body,
         )
-
-        if intent == "reject":
-            store.reject_preset_draft(draft_id, reviewed_by=principal.username)
-            return _redirect_presets("rejected", tab="rejected")
+        if updated is None:
+            return _redirect_presets("not-found", tab="draft")
 
         if intent == "save":
             return _redirect_presets("saved", tab="draft")
 
-        if intent != "publish":
-            return _redirect_presets("invalid", tab="draft")
-
         catalog = _active_preset_catalog(request)
-        effective_auditor_fn = preset_auditor_llm_fn
-        if effective_auditor_fn is None:
-            app_router = getattr(request.app.state, "model_router", None)
-            if isinstance(app_router, UnifiedModelRouter) and app_router.is_slot_ready("preset_workflow"):
-                effective_auditor_fn = make_preset_llm_fn(app_router)
+        effective_auditor_fn = _resolve_preset_llm_fn(request, preset_auditor_llm_fn)
         audit = await asyncio.to_thread(
             audit_preset_for_publish,
             mode=mode,
@@ -3901,7 +3994,13 @@ def create_dashboard_router(
             catalog=catalog,
             llm_fn=effective_auditor_fn,
         )
-        store.set_preset_draft_review(
+        current = store.get_preset_draft(draft_id)
+        if current is None:
+            return _redirect_presets("not-found", tab="draft")
+        if not _preset_draft_unchanged(current, updated):
+            return _redirect_presets("conflict", tab="draft")
+
+        reviewed = store.set_preset_draft_review(
             draft_id,
             ai_review_status="passed" if audit.passed else "rejected",
             reasons=audit.reasons,
@@ -3914,6 +4013,12 @@ def create_dashboard_router(
         dynamic_dir = _dynamic_presets_dir(request, store)
         if dynamic_dir is None:
             return _redirect_presets("no-dir", tab="draft")
+
+        latest = store.get_preset_draft(draft_id)
+        if latest is None:
+            return _redirect_presets("not-found", tab="draft")
+        if reviewed is None or not _preset_draft_unchanged(latest, reviewed):
+            return _redirect_presets("conflict", tab="draft")
 
         await asyncio.to_thread(
             write_dynamic_preset,
@@ -3931,7 +4036,7 @@ def create_dashboard_router(
         return _redirect_presets("published", tab="published")
 
     async def mutate_allowlist(request: Request, *, operation: str) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -3969,7 +4074,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/allowlist/remove-batch")
     async def remove_allowlist_batch(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4027,12 +4132,30 @@ def create_dashboard_router(
         return reg, router_obj
 
     def _eval_workspace_from_request(request: Request) -> EvalWorkspace:
-        existing = getattr(request.app.state, "eval_workspace", None)
-        if isinstance(existing, EvalWorkspace):
-            return existing
         root = Path(__file__).resolve().parents[1]
         store = _store_from_request(request)
         responder = _responder_from_request(request)
+        corpus_dir, dynamic_corpus_dir, dyn_presets, active_index_dir, runtime_index_dir, _ = (
+            _rag_paths_from_request(request, store)
+        )
+        resolved_index_dir = (
+            active_index_dir
+            if active_index_dir is not None
+            else (root / "rag-poc" / "index_v2")
+        )
+        if not resolved_index_dir.is_absolute() and not resolved_index_dir.exists():
+            candidate_idx = root / resolved_index_dir
+            if candidate_idx.exists():
+                resolved_index_dir = candidate_idx
+
+        existing = getattr(request.app.state, "eval_workspace", None)
+        if isinstance(existing, EvalWorkspace):
+            if store is not None or responder is not None or (runtime_index_dir / "docstore.json").is_file():
+                existing.index_dir = resolved_index_dir
+                if hasattr(existing, "dynamic_corpus_dir"):
+                    existing.dynamic_corpus_dir = dynamic_corpus_dir
+            return existing
+
         _, model_router = _model_registry_and_router_from_request(request)
         static_cases_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
         static_cases_path = (
@@ -4047,21 +4170,17 @@ def create_dashboard_router(
             runtime_dir = Path(store.db_path).parent / "eval"
         else:
             runtime_dir = root / "data" / "eval" / "runtime"
-        corpus_raw = os.environ.get("SUPPORT_CORPUS_DIR", "").strip()
-        corpus_dir = (
-            Path(responder.corpus_dir)
-            if responder is not None and getattr(responder, "corpus_dir", None)
-            else (Path(corpus_raw) if corpus_raw else root / "rag-poc" / "corpus")
-        )
-        index_raw = os.environ.get("SUPPORT_INDEX_DIR", "").strip()
-        index_dir = Path(index_raw) if index_raw else root / "rag-poc" / "index_v2"
-        dyn_presets = _dynamic_presets_dir(request, store)
+        resolved_corpus_dir = corpus_dir
+        if not resolved_corpus_dir.is_absolute() and not resolved_corpus_dir.exists():
+            candidate_corpus = root / resolved_corpus_dir
+            if candidate_corpus.exists():
+                resolved_corpus_dir = candidate_corpus
         db_path = Path(store.db_path) if store is not None and getattr(store, "db_path", None) else None
         ws = EvalWorkspace(
             static_cases_path=static_cases_path,
             runtime_dir=runtime_dir,
-            corpus_dir=corpus_dir,
-            index_dir=index_dir,
+            corpus_dir=resolved_corpus_dir,
+            index_dir=resolved_index_dir,
             dynamic_presets_dir=dyn_presets,
             db_path=db_path,
             model_router=model_router,
@@ -4138,7 +4257,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/eval", response_class=HTMLResponse)
     async def eval_workbench_page(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
 
@@ -4152,16 +4271,19 @@ def create_dashboard_router(
         status_filter = (request.query_params.get("status") or "all").strip().lower()
         query_filter = (request.query_params.get("q") or "").strip()
         result_code = (request.query_params.get("result") or "").strip()
-        result_msg = (request.query_params.get("msg") or "").strip()
+        result_msg = (request.query_params.get("msg") or "").strip()[:200]
         notice, notice_kind = _eval_notice(result_code, result_msg)
 
         cases, custom_ids = await asyncio.to_thread(ws.load_merged_cases, split="all")
-        validation = await asyncio.to_thread(
-            validate_eval_cases,
-            cases,
-            corpus_dir=ws.corpus_dir,
-            dynamic_presets_dir=ws.dynamic_presets_dir,
-        )
+        corpus_gap_warnings: Sequence[str] = ()
+        if tab == "cases":
+            validation = await asyncio.to_thread(
+                validate_eval_cases,
+                cases,
+                corpus_dir=ws.corpus_dir,
+                dynamic_presets_dir=ws.dynamic_presets_dir,
+            )
+            corpus_gap_warnings = validation.corpus_gap_warnings
         history_reports = await asyncio.to_thread(ws.list_reports, limit=20)
         active_report = await asyncio.to_thread(ws.load_report, report_id or None)
         running_job = ws.get_running_job()
@@ -4210,6 +4332,7 @@ def create_dashboard_router(
                 "expected_action": prefill_action or "staff",
             }
 
+        sandbox_defaults = {"question": query_filter} if (tab == "sandbox" and query_filter) else None
         main_html = render_eval_workbench(
             active_tab=tab,
             active_report=active_report,
@@ -4217,7 +4340,8 @@ def create_dashboard_router(
             running_job=running_job,
             cases=cases,
             custom_case_ids=custom_ids,
-            corpus_gap_warnings=validation.corpus_gap_warnings,
+            corpus_gap_warnings=corpus_gap_warnings,
+            sandbox_form_defaults=sandbox_defaults,
             candidates=candidates,
             prefill_case=prefill_case,
             split_filter=split_filter,
@@ -4250,7 +4374,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/eval/status")
     async def eval_status_json(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         ws = _eval_workspace_from_request(request)
@@ -4259,7 +4383,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/eval/run")
     async def eval_run_action(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4283,10 +4407,12 @@ def create_dashboard_router(
                 retry_errors=retry_errors,
                 use_judge=use_judge,
             )
-        except RuntimeError as exc:
-            return _redirect_eval("busy", tab="runs", msg=str(exc))
-        except Exception as exc:
+        except RuntimeError:
+            return _redirect_eval("busy", tab="runs")
+        except ValueError as exc:
             return _redirect_eval("error", tab="runs", msg=str(exc))
+        except Exception:
+            return _redirect_eval("error", tab="runs")
 
         if report_id is not None:
             loaded = await asyncio.to_thread(ws.load_report, report_id)
@@ -4296,7 +4422,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/eval/cases/save")
     async def eval_save_case_action(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4362,13 +4488,15 @@ def create_dashboard_router(
             if not case.case_id or not case.intent_group or not case.question:
                 raise ValueError("case_id、intent_group 与问题内容均为必填项")
             await asyncio.to_thread(ws.save_custom_case, case)
-        except Exception as exc:
+        except ValueError as exc:
             return _redirect_eval("error", tab="cases", msg=str(exc))
+        except Exception:
+            return _redirect_eval("error", tab="cases")
         return _redirect_eval("saved", tab="cases")
 
     @router.post("/dashboard/eval/cases/delete")
     async def eval_delete_case_action(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4383,7 +4511,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/eval/sandbox", response_class=HTMLResponse)
     async def eval_sandbox_action(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
@@ -4410,17 +4538,11 @@ def create_dashboard_router(
             knowledge_responder=kr,
         )
         cases, custom_ids = await asyncio.to_thread(ws.load_merged_cases, split="all")
-        validation = await asyncio.to_thread(
-            validate_eval_cases,
-            cases,
-            corpus_dir=ws.corpus_dir,
-            dynamic_presets_dir=ws.dynamic_presets_dir,
-        )
         main_html = render_eval_workbench(
             active_tab="sandbox",
             cases=cases,
             custom_case_ids=custom_ids,
-            corpus_gap_warnings=validation.corpus_gap_warnings,
+            corpus_gap_warnings=(),
             sandbox_result=sandbox_result,
             sandbox_form_defaults=dict(form),
             notice="沙盒试跑已完成（全流程隔离临时库，未写入生产库且未向微信发信）。",
@@ -4443,7 +4565,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/eval/candidates/scan")
     async def eval_scan_candidates_action(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4462,8 +4584,10 @@ def create_dashboard_router(
                 limit=limit,
                 min_confidence=min_conf,
             )
-        except Exception as exc:
+        except ValueError as exc:
             return _redirect_eval("error", tab="candidates", msg=str(exc))
+        except Exception:
+            return _redirect_eval("error", tab="candidates")
         return _redirect_eval(
             "scanned",
             tab="candidates",
@@ -4498,7 +4622,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin/models", response_class=HTMLResponse)
     async def admin_models_page(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         reg, _ = _model_registry_and_router_from_request(request)
@@ -4506,7 +4630,7 @@ def create_dashboard_router(
         edit_provider = (request.query_params.get("edit_provider") or "").strip()
         edit_model = (request.query_params.get("edit_model") or "").strip()
         result_code = (request.query_params.get("result") or "").strip()
-        result_msg = (request.query_params.get("msg") or "").strip()
+        result_msg = (request.query_params.get("msg") or "").strip()[:200]
         notice, notice_kind = _models_notice(result_code, result_msg)
         main_html = render_models_config_page(
             config=cfg,
@@ -4533,7 +4657,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/models/slots")
     async def admin_models_save_slots(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4551,13 +4675,15 @@ def create_dashboard_router(
             raw_slots[slot_name] = {"primary": primary, "fallbacks": fallbacks}
         try:
             await asyncio.to_thread(reg.update_slots, raw_slots)
-        except Exception as exc:
+        except ValueError as exc:
             return _redirect_models("error", msg=str(exc))
+        except Exception:
+            return _redirect_models("error")
         return _redirect_models("slots-saved")
 
     @router.post("/dashboard/admin/models/model/save")
     async def admin_models_save_model(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4587,13 +4713,15 @@ def create_dashboard_router(
         }
         try:
             await asyncio.to_thread(reg.upsert_model, raw_model)
-        except Exception as exc:
+        except ValueError as exc:
             return _redirect_models("error", msg=str(exc))
+        except Exception:
+            return _redirect_models("error")
         return _redirect_models("model-saved")
 
     @router.post("/dashboard/admin/models/model/delete")
     async def admin_models_delete_model(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4604,13 +4732,15 @@ def create_dashboard_router(
         reg, _ = _model_registry_and_router_from_request(request)
         try:
             await asyncio.to_thread(reg.delete_model, form.get("model_id", "").strip())
-        except Exception as exc:
+        except ValueError as exc:
             return _redirect_models("error", msg=str(exc))
+        except Exception:
+            return _redirect_models("error")
         return _redirect_models("model-deleted")
 
     @router.post("/dashboard/admin/models/provider/save")
     async def admin_models_save_provider(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4634,13 +4764,15 @@ def create_dashboard_router(
                 default_timeout_seconds=default_timeout,
                 enabled=enabled,
             )
-        except Exception as exc:
+        except ValueError as exc:
             return _redirect_models("error", msg=str(exc))
+        except Exception:
+            return _redirect_models("error")
         return _redirect_models("provider-saved")
 
     @router.post("/dashboard/admin/models/provider/delete")
     async def admin_models_delete_provider(request: Request) -> Response:
-        _, error = _authenticate_principal(request, settings, require_admin=True)
+        _, error = await _auth(request, require_admin=True)
         if error is not None:
             return error
         if not _csrf_valid(request, settings):
@@ -4651,13 +4783,15 @@ def create_dashboard_router(
         reg, _ = _model_registry_and_router_from_request(request)
         try:
             await asyncio.to_thread(reg.delete_provider, form.get("provider_id", "").strip())
-        except Exception as exc:
+        except ValueError as exc:
             return _redirect_models("error", msg=str(exc))
+        except Exception:
+            return _redirect_models("error")
         return _redirect_models("provider-deleted")
 
     @router.post("/dashboard/admin/models/probe", response_class=HTMLResponse)
     async def admin_models_probe(request: Request) -> Response:
-        principal, error = _authenticate_principal(request, settings, require_admin=True)
+        principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):

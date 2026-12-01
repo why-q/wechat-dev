@@ -208,6 +208,48 @@ class TestDashboardModelsRoutes(unittest.TestCase):
         self.assertIn("result=model-deleted", r_del.headers["location"])
         self.assertEqual([m.id for m in self.registry.resolve_slot(SLOT_TIER1_DECISION)], ["m_chat_high"])
 
+    def test_unexpected_exception_sanitized_and_get_msg_truncated(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            self.registry,
+            "update_slots",
+            side_effect=OSError("/var/lib/secret/models.json permission denied"),
+        ):
+            r_err = self.client.post(
+                "/dashboard/admin/models/slots",
+                headers=self.admin_headers,
+                data={"slot_tier1_decision_primary": ""},
+                follow_redirects=False,
+            )
+        self.assertEqual(r_err.status_code, 303)
+        self.assertEqual(r_err.headers["location"], "/dashboard/admin/models?result=error")
+
+        # ValueError validation detail IS still surfaced
+        with mock.patch.object(
+            self.registry,
+            "update_slots",
+            side_effect=ValueError("槽位配置无效"),
+        ):
+            r_val = self.client.post(
+                "/dashboard/admin/models/slots",
+                headers=self.admin_headers,
+                data={"slot_tier1_decision_primary": ""},
+                follow_redirects=False,
+            )
+        self.assertEqual(r_val.status_code, 303)
+        self.assertIn("msg=", r_val.headers["location"])
+
+        # GET ?msg= truncated to 200 chars
+        long_msg = "M" * 260
+        page = self.client.get(
+            f"/dashboard/admin/models?result=error&msg={long_msg}",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(f'role="alert">{"M" * 200}</p>', page.text)
+        self.assertNotIn(f'role="alert">{"M" * 201}', page.text)
+
 
 if __name__ == "__main__":
     unittest.main()

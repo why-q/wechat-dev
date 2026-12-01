@@ -315,7 +315,7 @@ def _render_inbox_reply_control(
             f'<input type="hidden" name="show" value="{show_val}">'
             f'<input type="hidden" name="inbox_filter" value="{filter_val}">'
             f"{extra_hidden}"
-            '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="900" '
+            '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
             'required placeholder="输入要直接发送给读者的微信回复（≤1800字节）"></textarea>'
             '<div class="reply-form-actions">'
             '<span class="panel-note">后台自动扫描是否可沉淀为 1. 标准模板</span>'
@@ -347,12 +347,17 @@ def render_inbox(
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    total_count: int | None = None,
 ) -> str:
     """Render retained reader DMs compactly on one line, with pagination and optional 48h direct reply controls."""
     view = active_view if active_view in _VALID_VIEWS else "all"
     safe_size = normalize_page_size(page_size)
-    total_count = store.count_librarian_inbox(hide_auto_replied=hide_auto_replied)
-    total_pages = max(1, (total_count + safe_size - 1) // safe_size)
+    resolved_total = (
+        max(0, int(total_count))
+        if total_count is not None
+        else store.count_librarian_inbox(hide_auto_replied=hide_auto_replied)
+    )
+    total_pages = max(1, (resolved_total + safe_size - 1) // safe_size)
 
     if before is not None:
         rows = store.list_librarian_inbox(
@@ -432,18 +437,25 @@ def render_inbox(
         elif not content:
             content = "[空消息]"
 
-        stamp = datetime.fromisoformat(str(row["received_at_utc"]).replace("Z", "+00:00"))
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=timezone.utc)
-        local = stamp.astimezone(_SHANGHAI)
-        short_time = local.strftime("%m-%d %H:%M")
-        full_time = local.strftime("%Y-%m-%d %H:%M UTC+8")
-        iso_time = local.isoformat(timespec="minutes")
+        raw_received = str(row.get("received_at_utc") or "").strip()
+        try:
+            stamp = datetime.fromisoformat(raw_received.replace("Z", "+00:00"))
+        except ValueError:
+            short_time = raw_received or "--:--"
+            full_time = raw_received
+            iso_time = ""
+        else:
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            local = stamp.astimezone(_SHANGHAI)
+            short_time = local.strftime("%m-%d %H:%M")
+            full_time = local.strftime("%Y-%m-%d %H:%M UTC+8")
+            iso_time = local.isoformat(timespec="minutes")
 
         is_auto_replied, _ = _row_auto_reply_info(row)
         state_html = _render_inbox_state(row)
         auto_replies_html = _render_auto_replies(row)
-        reply_logs_html = _render_staff_replies(row) if can_reply else ""
+        reply_logs_html = _render_staff_replies(row)
         reply_control_html = (
             _render_inbox_reply_control(
                 row,
@@ -493,7 +505,7 @@ def render_inbox(
         else:
             paging = f'<nav class="inbox-paging" aria-label="私信分页"><a href="{latest_href}">返回最新</a></nav>'
     elif total_pages > 1:
-        nav_parts = [f'<span class="paging-meta">第 {current_page} / {total_pages} 页（共 {total_count} 条）</span>']
+        nav_parts = [f'<span class="paging-meta">第 {current_page} / {total_pages} 页（共 {resolved_total} 条）</span>']
         if current_page > 1:
             prev_href = _inbox_paging_href(
                 before=None,
@@ -522,12 +534,12 @@ def render_inbox(
         paging = f'<nav class="inbox-paging" aria-label="私信分页">{"".join(nav_parts)}</nav>'
 
     chip = (
-        f"{len(page_rows)}/{total_count} 条"
+        f"{len(page_rows)}/{resolved_total} 条"
         if (before is None and total_pages > 1)
         else f"{len(page_rows)} 条"
     )
     return (
-        f'<section class="panel queue-panel" data-inbox-count="{len(page_rows)}" data-inbox-total="{total_count}">'
+        f'<section class="panel queue-panel" data-inbox-count="{len(page_rows)}" data-inbox-total="{resolved_total}">'
         '<div class="panel-head">'
         f'<div class="panel-head-title"><h2>读者私信</h2><span class="period-chip">{chip}</span></div>'
         f'<div class="panel-head-actions">{filter_toggle}</div>'

@@ -338,6 +338,51 @@ class DashboardMonitorRoutesTest(unittest.TestCase):
         self.assertIn("微信云托管转发服务", html_text)
         self.assertIn("420 ms", html_text)
 
+    def test_lazy_monitor_init_without_preconfigured_app_state(self) -> None:
+        from support_backend.model_config import ModelRegistry
+
+        reg = ModelRegistry(self.tmp / "lazy_models.json", env={})
+        responder = SimpleNamespace(
+            corpus_dir=self.tmp / "corpus",
+            dynamic_corpus_dir=self.tmp / "dyn_corpus",
+            dynamic_presets_dir=self.tmp / "dyn_presets",
+            runtime_index_dir=self.tmp / "rt_index",
+            knowledge_responder=SimpleNamespace(index_dir=self.index_dir),
+            preset_catalog=SimpleNamespace(presets=[]),
+        )
+        lazy_app = FastAPI()
+        lazy_app.state.support_pipeline = self.pipeline
+        lazy_app.state.support_responder = responder
+        lazy_app.state.model_registry = reg
+        # Deliberately omit lazy_app.state.service_monitor to test lazy init path.
+        lazy_app.include_router(
+            create_dashboard_router(
+                public_origin=_PUBLIC_ORIGIN,
+                admin_password="admin-pass-strong-123",
+                librarian_password="lib-pass-strong-456",
+            )
+        )
+        lazy_client = _HttpsASGIClient(lazy_app)
+
+        status, _, body = lazy_client.https_request(
+            "GET", "/dashboard/admin/monitor", headers=self.admin_headers
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("API 与服务运行监控", body.decode("utf-8"))
+
+        created_monitor = getattr(lazy_app.state, "service_monitor", None)
+        self.assertIsInstance(created_monitor, ServiceMonitor)
+        self.assertIs(created_monitor.pipeline, self.pipeline)
+        self.assertIs(created_monitor.model_registry, reg)
+        self.assertEqual(created_monitor.index_dir, self.index_dir)
+
+        st_code, _, raw_json = lazy_client.https_request(
+            "GET", "/dashboard/admin/monitor/status", headers=self.admin_headers
+        )
+        self.assertEqual(st_code, 200)
+        payload = json.loads(raw_json.decode("utf-8"))
+        self.assertEqual(len(payload["services"]), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

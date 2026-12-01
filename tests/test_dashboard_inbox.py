@@ -531,6 +531,65 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_readonly_shows_staff_replies_maxlength_600_malformed_timestamp_and_total_count_reuse(self):
+        from unittest import mock
+
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "inbox_edge.db", clock=lambda: now[0])
+            try:
+                res = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "edge-1",
+                        "from_user": "o_secret_edge_reader",
+                        "to_user": "library",
+                        "content": "请问借书卡密码怎么改？",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="请问借书卡密码怎么改？"),
+                    client_ip="",
+                )
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_edge_reader",
+                    trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=res.seq,
+                    content="请携带证件到总服务台重置。",
+                    delivery_mode="live",
+                    status="sent",
+                    operator_username="alice",
+                    now_epoch=now[0] + 60,
+                )
+
+                # can_reply=False still renders staff reply history; can_reply=True uses maxlength="600"
+                readonly_html = render_inbox(store, can_reply=False)
+                self.assertIn("已回复（alice", readonly_html)
+                self.assertIn("请携带证件到总服务台重置。", readonly_html)
+                self.assertNotIn('class="reply-form"', readonly_html)
+
+                writable_html = render_inbox(store, can_reply=True)
+                self.assertIn('maxlength="600"', writable_html)
+                self.assertNotIn('maxlength="900"', writable_html)
+
+                # Passing total_count skips duplicate count_librarian_inbox() query
+                with mock.patch.object(
+                    store, "count_librarian_inbox", side_effect=AssertionError("should not be called")
+                ):
+                    reused = render_inbox(store, can_reply=False, total_count=1)
+                self.assertIn('data-inbox-total="1"', reused)
+
+                # Malformed received_at_utc falls back cleanly instead of raising ValueError
+                bad_rows = store.list_librarian_inbox(limit=10)
+                bad_rows[0]["received_at_utc"] = "not-a-timestamp"
+                with mock.patch.object(store, "list_librarian_inbox", return_value=bad_rows):
+                    safe_html = render_inbox(store, can_reply=False, total_count=1)
+                self.assertIn("not-a-timestamp", safe_html)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

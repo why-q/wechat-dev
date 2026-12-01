@@ -608,7 +608,7 @@ def render_presets_review_page(
             if can_review:
                 review_buttons = (
                     '<button class="button" type="submit" name="intent" value="publish">AI 终审并发布生效</button>'
-                    '<button class="button button--danger-quiet" type="submit" name="intent" value="reject">驳回草稿</button>'
+                    '<button class="button button--danger-quiet" type="submit" formnovalidate name="intent" value="reject">驳回草稿</button>'
                 )
 
             aliases_text = "\n".join(aliases)

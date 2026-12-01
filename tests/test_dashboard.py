@@ -15,7 +15,7 @@ from fastapi import FastAPI
 
 from support_backend import SupportPipeline, SupportStore
 from support_backend import dashboard as dashboard_module
-from support_backend.dashboard import create_dashboard_router, _overview_panels
+from support_backend.dashboard import create_dashboard_router
 from support_backend.filters import FilterDecision, classify_message
 
 
@@ -183,7 +183,6 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn("自动回复已关闭", admin.text)
         self.assertIn('href="/dashboard/librarian"', admin.text)
         self.assertIn("实际发送", admin.text)
-        self.assertIn("1,234", _overview_panels({"inbound_categories": {"question": 1234}}))
 
         insecure = self.client.request(
             "GET",
@@ -924,6 +923,109 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertNotIn("工单分页测试 #02", payload_q2["queue_html"])
         self.assertIn('data-page-size="20"', res_20.text)
         self.assertIn("/dashboard/librarian/lists-fragment", res_20.text)
+
+    def test_cjk_500_char_notes_and_sqlite_int_overflow_guards_and_next_encoding(self) -> None:
+        base_headers = {
+            "content-type": "application/x-www-form-urlencoded",
+            "origin": "https://dashboard.example",
+            "sec-fetch-site": "same-origin",
+        }
+        admin_post = {**base_headers, **self._request_headers("admin", "admin-test-password")}
+        lib_post = {**base_headers, **self._request_headers("librarian", "librarian-test-password")}
+
+        # 1) 500 CJK chars (~4500 URL-encoded bytes > 4096) succeed in close_case & triage feedback
+        cjk_500 = "测" * 500
+        case = self.store.create_staff_case(
+            account_id="official-account",
+            reader_id="openid-cjk-close",
+            summary="超长备注结案测试",
+            latest_message="请问借阅规则详情？",
+        )
+        close_resp = self.client.request(
+            "POST",
+            f"/dashboard/librarian/cases/{case.case_id}/close",
+            body=urlencode({"confirm": "yes", "resolution_note": cjk_500, "view": "cases"}).encode(),
+            headers=lib_post,
+        )
+        self.assertEqual(close_resp.status_code, 303)
+        self.assertEqual(close_resp.headers["location"], "/dashboard/librarian?view=cases&result=closed")
+
+        run_id = self.store.record_triage_run(
+            batch_id=1,
+            account_id="official-account",
+            reader_id="reader-0",
+            generation=1,
+            clarified_already=False,
+            stage_path="tier2_short",
+            decision_route="public_qa",
+            decision_confidence=0.9,
+            decision_duration_ms=200,
+            reply_preview="回复摘要",
+        )
+        fb_resp = self.client.request(
+            "POST",
+            f"/dashboard/admin/triage/{run_id}/feedback",
+            body=urlencode({"expected_route": "ok", "note": cjk_500}).encode(),
+            headers=admin_post,
+        )
+        self.assertEqual(fb_resp.status_code, 303)
+        self.assertEqual(fb_resp.headers["location"], "/dashboard/admin?result=triage-saved")
+
+        # 2) Oversized IDs (> 2**63 - 1) return clean 303 invalid instead of OverflowError 500
+        huge_id = 2**63
+        r1 = self.client.request(
+            "POST",
+            f"/dashboard/librarian/cases/{huge_id}/draft-preset",
+            body=urlencode({"view": "cases"}).encode(),
+            headers=lib_post,
+        )
+        self.assertEqual(r1.status_code, 303)
+        self.assertIn("result=invalid", r1.headers["location"])
+
+        r2 = self.client.request(
+            "POST",
+            f"/dashboard/admin/triage/{huge_id}/feedback",
+            body=urlencode({"expected_route": "ok", "note": "x"}).encode(),
+            headers=admin_post,
+        )
+        self.assertEqual(r2.status_code, 303)
+        self.assertIn("result=invalid", r2.headers["location"])
+
+        r3 = self.client.request(
+            "POST",
+            f"/dashboard/admin/triage/{huge_id}/draft-preset",
+            headers=admin_post,
+        )
+        self.assertEqual(r3.status_code, 303)
+        self.assertIn("result=invalid", r3.headers["location"])
+
+        r4 = self.client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{huge_id}/save",
+            body=urlencode({"intent": "save", "title": "x"}).encode(),
+            headers=admin_post,
+        )
+        self.assertEqual(r4.status_code, 303)
+        self.assertIn("result=invalid", r4.headers["location"])
+
+        # 3) Multi-param `next` redirect encodes `?`, `=`, `&` so login form retains all params
+        redir = self.client.request(
+            "GET",
+            "/dashboard/librarian?view=cases&show=all",
+            headers={"accept": "text/html"},
+        )
+        self.assertEqual(redir.status_code, 303)
+        loc = redir.headers["location"]
+        self.assertEqual(
+            loc,
+            "/dashboard/login?next=/dashboard/librarian%3Fview%3Dcases%26show%3Dall",
+        )
+        login_page = self.client.request("GET", loc)
+        self.assertEqual(login_page.status_code, 200)
+        self.assertIn(
+            'name="next" value="/dashboard/librarian?view=cases&amp;show=all"',
+            login_page.text,
+        )
 
 
 if __name__ == "__main__":
