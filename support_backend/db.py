@@ -14,12 +14,14 @@ from typing import Any, Callable, Iterable, Sequence
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEFAULT_LIBRARIAN_PERMISSIONS,
+    DUMMY_PASSWORD_HASH,
     VALID_ROLES,
     DashboardPrincipal,
     generate_session_token,
     hash_password,
     hash_session_token,
     normalize_permissions,
+    valid_password,
     valid_username,
     verify_password,
 )
@@ -56,7 +58,6 @@ VALID_PROBE_MODES = frozenset({"light", "deep"})
 _RUNTIME_INFRA_STAGE_PATHS = (
     "tier2_unavailable_fallback",
     "tier2_error_fallback",
-    "decision_unknown_fallback",
 )
 
 _UTC8 = timezone(timedelta(hours=8))
@@ -75,6 +76,8 @@ _ROUTING_STAFF_FALLBACK = frozenset(
         "tier2_fallback",
         "decision_unknown_fallback",
         "staff_case_appended",
+        "decision_case_followup",
+        "fallback_case_followup",
         "reopened_closed_case_followup",
     }
 )
@@ -94,11 +97,11 @@ _AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL = (
 _INBOX_AUTO_REPLY_MATCH_SQL = (
     "o.account_id = ie.account_id "
     "AND o.reader_id = ie.reader_id "
-    "AND o.trigger_kind <> 'staff_dashboard_reply' "
+    "AND o.trigger_kind NOT IN ('staff_dashboard_reply', 'staff_case_reply') "
     "AND ("
     f"(ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id) "
     f"OR (ie.staff_case_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.staff_case_id AND o.created_at_epoch >= ie.received_at_epoch) "
-    f"OR (ie.staff_case_id IS NULL AND ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id) "
+    f"OR (ie.staff_case_id IS NULL AND ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id AND NOT EXISTS (SELECT 1 FROM staff_cases sc WHERE sc.case_id = o.trigger_ref_id AND sc.account_id = o.account_id AND sc.reader_id = o.reader_id)) "
     "OR (ie.feedback_id IS NOT NULL AND o.trigger_kind = 'feedback' AND o.trigger_ref_id = ie.feedback_id) "
     "OR (o.trigger_kind = 'gray_enroll' AND o.trigger_ref_id = ie.seq)"
     ")"
@@ -159,8 +162,12 @@ class SupportStore:
         self._same_case_matcher = same_case_matcher
         self._lock = threading.RLock()
         self._conn = self._open_connection()
-        self._init_schema()
-        self._enforce_permissions()
+        try:
+            self._init_schema()
+            self._enforce_permissions()
+        except BaseException:
+            self._conn.close()
+            raise
 
     def _open_connection(self) -> sqlite3.Connection:
         parent = self.db_path.parent
@@ -168,15 +175,37 @@ class SupportStore:
             parent.mkdir(parents=True, exist_ok=True)
             os.chmod(parent, 0o700)
         conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _init_schema(self) -> None:
         with self._lock:
+            meta_table = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+            ).fetchone()
+            if meta_table is not None:
+                ver_row = self._conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                if ver_row is not None:
+                    try:
+                        existing_version = int(str(ver_row["value"]).strip())
+                    except ValueError as exc:
+                        raise RuntimeError(
+                            f"invalid schema_version in database: {ver_row['value']!r}"
+                        ) from exc
+                    if existing_version > SCHEMA_VERSION:
+                        raise RuntimeError(
+                            f"database schema version {existing_version} is newer than supported version {SCHEMA_VERSION}"
+                        )
             self._conn.executescript(_SCHEMA_SQL)
             existing_cols = {
                 str(row["name"])
@@ -249,6 +278,12 @@ class SupportStore:
         with self._lock:
             self._conn.close()
 
+    def __enter__(self) -> SupportStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     def now(self) -> float:
         return float(self._clock())
 
@@ -303,7 +338,7 @@ class SupportStore:
         """Persist an inbound event atomically, deduplicate by (account, MsgId), and route by Filter."""
         account_id = _coerce_str(payload.get("to_user")).strip() or "default"
         reader_id = _coerce_str(payload.get("from_user")).strip()
-        msg_type = _coerce_str(payload.get("msg_type")).strip()
+        msg_type = _coerce_str(payload.get("msg_type")).strip().lower()
         event_name = _coerce_str(payload.get("event")).strip()
         msg_id = _coerce_msg_id(payload.get("msg_id"))
         dedup_key = f"msg:{account_id}:{msg_id}" if msg_id else None
@@ -390,6 +425,16 @@ class SupportStore:
                     ),
                 )
                 seq = int(cursor.lastrowid)
+                if msg_type != "event" and not event_name:
+                    day_utc8 = _epoch_to_utc8(now_epoch).strftime("%Y-%m-%d")
+                    self._conn.execute(
+                        """
+                        INSERT INTO daily_inbound_stats(day_utc8, total_count)
+                        VALUES (?, 1)
+                        ON CONFLICT(day_utc8) DO UPDATE SET total_count = total_count + 1
+                        """,
+                        (day_utc8,),
+                    )
 
                 batch_snapshot: BatchSnapshot | None = None
                 feedback_id: int | None = None
@@ -1279,7 +1324,7 @@ class SupportStore:
                           SELECT 1 FROM merge_batches AS active
                           WHERE active.account_id = q.account_id
                             AND active.reader_id = q.reader_id
-                            AND active.status = 'processing'
+                            AND active.status IN ('open', 'processing')
                       )
                     """
                 ).fetchall()
@@ -1903,12 +1948,14 @@ class SupportStore:
             now = float(self._clock())
             clauses = [
                 "ie.reader_id <> ''",
-                "ie.msg_type <> 'event'",
+                "LOWER(ie.msg_type) <> 'event'",
                 "ie.event = ''",
-                "ie.received_at_epoch >= ?",
                 "(ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)",
             ]
-            params: list[Any] = [now - DEFAULT_RETENTION_SECONDS, now]
+            params: list[Any] = [now]
+            if self.retention_seconds > 0:
+                clauses.append("ie.received_at_epoch >= ?")
+                params.append(now - self.retention_seconds)
             if hide_auto_replied:
                 clauses.append(
                     f"""NOT EXISTS (
@@ -1943,12 +1990,14 @@ class SupportStore:
             now = float(self._clock())
             clauses = [
                 "ie.reader_id <> ''",
-                "ie.msg_type <> 'event'",
+                "LOWER(ie.msg_type) <> 'event'",
                 "ie.event = ''",
-                "ie.received_at_epoch >= ?",
                 "(ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)",
             ]
-            params: list[Any] = [now - DEFAULT_RETENTION_SECONDS, now]
+            params: list[Any] = [now]
+            if self.retention_seconds > 0:
+                clauses.append("ie.received_at_epoch >= ?")
+                params.append(now - self.retention_seconds)
             if before is not None:
                 clauses.append("ie.seq < ?")
                 params.append(int(before))
@@ -1980,17 +2029,32 @@ class SupportStore:
             placeholders = ",".join("?" for _ in seqs)
             reply_rows = self._conn.execute(
                 f"""
-                SELECT trigger_ref_id, content, created_at_utc, operator_username, status
-                FROM outbound_replies
-                WHERE trigger_kind = 'staff_dashboard_reply'
-                  AND trigger_ref_id IN ({placeholders})
-                ORDER BY reply_id ASC
+                SELECT ie.seq AS event_seq,
+                       o.content,
+                       o.created_at_utc,
+                       o.operator_username,
+                       o.status
+                FROM inbound_events AS ie
+                JOIN outbound_replies AS o
+                  ON o.account_id = ie.account_id
+                 AND o.reader_id = ie.reader_id
+                 AND (
+                     (o.trigger_kind = 'staff_dashboard_reply' AND o.trigger_ref_id = ie.seq)
+                     OR (
+                         o.trigger_kind = 'staff_case_reply'
+                         AND ie.staff_case_id IS NOT NULL
+                         AND o.trigger_ref_id = ie.staff_case_id
+                         AND o.created_at_epoch >= ie.received_at_epoch
+                     )
+                 )
+                WHERE ie.seq IN ({placeholders})
+                ORDER BY o.reply_id ASC
                 """,
                 seqs,
             ).fetchall()
             replies_by_seq: dict[int, list[dict[str, str]]] = {}
             for rrow in reply_rows:
-                ref_id = int(rrow["trigger_ref_id"])
+                ref_id = int(rrow["event_seq"])
                 replies_by_seq.setdefault(ref_id, []).append(
                     {
                         "content": str(rrow["content"]),
@@ -2094,18 +2158,58 @@ class SupportStore:
                 params,
             ).fetchall()
             cases = [self._row_to_case(row).to_dict() for row in rows]
+            if not cases:
+                return cases
+            case_ids = [int(item["case_id"]) for item in cases]
+            placeholders = ",".join("?" for _ in case_ids)
+            msgs_by_case: dict[int, list[dict[str, Any]]] = {cid: [] for cid in case_ids}
+            msg_rows = self._conn.execute(
+                f"""
+                SELECT case_id, item_id, batch_id, event_seq, sender_role, content, operator_username, created_at_utc
+                FROM staff_case_messages
+                WHERE case_id IN ({placeholders})
+                ORDER BY item_id ASC
+                """,
+                case_ids,
+            ).fetchall()
+            for mrow in msg_rows:
+                cid = int(mrow["case_id"])
+                msgs_by_case[cid].append(
+                    {
+                        "item_id": mrow["item_id"],
+                        "batch_id": mrow["batch_id"],
+                        "event_seq": mrow["event_seq"],
+                        "sender_role": mrow["sender_role"],
+                        "content": mrow["content"],
+                        "operator_username": mrow["operator_username"],
+                        "created_at_utc": mrow["created_at_utc"],
+                    }
+                )
             for item in cases:
-                msgs = self._conn.execute(
-                    """
-                    SELECT item_id, batch_id, event_seq, sender_role, content, operator_username, created_at_utc
-                    FROM staff_case_messages
-                    WHERE case_id = ?
-                    ORDER BY item_id ASC
-                    """,
-                    (item["case_id"],),
-                ).fetchall()
-                item["messages"] = [dict(m) for m in msgs]
+                item["messages"] = msgs_by_case.get(int(item["case_id"]), [])
             return cases
+
+    def get_staff_case_with_messages(self, case_id: int) -> dict[str, Any] | None:
+        """Fetch a single staff case with its full chronological message thread in 2 queries."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM staff_cases WHERE case_id = ?",
+                (int(case_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            item = self._row_to_case(row).to_dict()
+            msgs = self._conn.execute(
+                """
+                SELECT item_id, batch_id, event_seq, sender_role, content, operator_username, created_at_utc
+                FROM staff_case_messages
+                WHERE case_id = ?
+                ORDER BY item_id ASC
+                """,
+                (int(case_id),),
+            ).fetchall()
+            item["messages"] = [dict(m) for m in msgs]
+            return item
 
     def get_active_clarification(
         self, account_id: str, reader_id: str, *, now_epoch: float | None = None
@@ -2409,7 +2513,9 @@ class SupportStore:
                     deleted_total += int(cursor.rowcount)
             return deleted_total
 
-    def dashboard_admin_analytics(self, *, now_epoch: float | None = None) -> dict[str, Any]:
+    def dashboard_admin_analytics(
+        self, *, now_epoch: float | None = None, include_triage_content: bool = False
+    ) -> dict[str, Any]:
         """Return UTC+8 operational analytics for the admin dashboard without exposing reader content or OpenIDs."""
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
@@ -2421,9 +2527,13 @@ class SupportStore:
             day_dts = [today_start_dt - timedelta(days=offset) for offset in range(6, -1, -1)]
             day0_dt = day_dts[0]
             day0_epoch = day0_dt.timestamp()
-            prior_7d_start_epoch = (day0_dt - timedelta(days=7)).timestamp()
+            prior_7d_start_dt = day0_dt - timedelta(days=7)
+            prior_7d_start_epoch = prior_7d_start_dt.timestamp()
+            day_keys = [dt.strftime("%Y-%m-%d") for dt in day_dts]
+            prior_start_day = prior_7d_start_dt.strftime("%Y-%m-%d")
+            prior_end_day = (day0_dt - timedelta(days=1)).strftime("%Y-%m-%d")
 
-            day_counts: dict[str, int] = {dt.strftime("%Y-%m-%d"): 0 for dt in day_dts}
+            day_counts: dict[str, int] = {dk: 0 for dk in day_keys}
             hour_counts: dict[int, int] = {}
             filter_counts: dict[str, int] = {
                 "question": 0,
@@ -2466,6 +2576,18 @@ class SupportStore:
                 if cat != "gray_enroll":
                     total_non_gray += 1
 
+            for srow in self._conn.execute(
+                """
+                SELECT day_utc8, total_count
+                FROM daily_inbound_stats
+                WHERE day_utc8 >= ? AND day_utc8 <= ?
+                """,
+                (day_keys[0], day_keys[-1]),
+            ).fetchall():
+                dk = str(srow["day_utc8"])
+                if dk in day_counts:
+                    day_counts[dk] = max(day_counts[dk], int(srow["total_count"]))
+
             daily_inbound = [
                 {
                     "date": dt.strftime("%Y-%m-%d"),
@@ -2477,22 +2599,39 @@ class SupportStore:
             inbound_7d_total = sum(item["count"] for item in daily_inbound)
             inbound_7d_avg = round(inbound_7d_total / 7.0, 1)
             inbound_today_total = daily_inbound[-1]["count"]
-            inbound_all_total = int(
+            live_inbound_all_total = int(
                 self._conn.execute(
-                    "SELECT COUNT(*) FROM inbound_events WHERE msg_type <> 'event' AND event = ''"
+                    "SELECT COUNT(*) FROM inbound_events WHERE LOWER(msg_type) <> 'event' AND event = ''"
                 ).fetchone()[0]
             )
+            stats_inbound_all_total = int(
+                self._conn.execute(
+                    "SELECT COALESCE(SUM(total_count), 0) FROM daily_inbound_stats"
+                ).fetchone()[0]
+            )
+            inbound_all_total = max(live_inbound_all_total, stats_inbound_all_total)
 
-            prior_7d_total = int(
+            live_prior_7d_total = int(
                 self._conn.execute(
                     """
                     SELECT COUNT(*) FROM inbound_events
-                    WHERE msg_type <> 'event' AND event = ''
+                    WHERE LOWER(msg_type) <> 'event' AND event = ''
                       AND received_at_epoch >= ? AND received_at_epoch < ?
                     """,
                     (prior_7d_start_epoch, day0_epoch),
                 ).fetchone()[0]
             )
+            stats_prior_7d_total = int(
+                self._conn.execute(
+                    """
+                    SELECT COALESCE(SUM(total_count), 0)
+                    FROM daily_inbound_stats
+                    WHERE day_utc8 >= ? AND day_utc8 <= ?
+                    """,
+                    (prior_start_day, prior_end_day),
+                ).fetchone()[0]
+            )
+            prior_7d_total = max(live_prior_7d_total, stats_prior_7d_total)
             inbound_delta_pct = (
                 round((inbound_7d_total - prior_7d_total) / prior_7d_total * 100.0, 1)
                 if prior_7d_total > 0
@@ -2727,7 +2866,7 @@ class SupportStore:
 
             triage_batch_ids = list({int(r["batch_id"]) for r in triage_rows if r["batch_id"] is not None})
             reader_text_by_batch: dict[int, str] = {}
-            if triage_batch_ids:
+            if include_triage_content and triage_batch_ids:
                 placeholders = ",".join("?" for _ in triage_batch_ids)
                 msg_groups: dict[int, list[str]] = {bid: [] for bid in triage_batch_ids}
                 for mrow in self._conn.execute(
@@ -2744,7 +2883,22 @@ class SupportStore:
                     if txt and bid in msg_groups:
                         msg_groups[bid].append(txt)
                 for bid, texts in msg_groups.items():
-                    reader_text_by_batch[bid] = "\n".join(texts)
+                    if texts:
+                        reader_text_by_batch[bid] = "\n".join(texts)
+                missing_bids = [bid for bid in triage_batch_ids if not reader_text_by_batch.get(bid)]
+                if missing_bids:
+                    m_placeholders = ",".join("?" for _ in missing_bids)
+                    for brow in self._conn.execute(
+                        f"""
+                        SELECT batch_id, merged_text
+                        FROM merge_batches
+                        WHERE batch_id IN ({m_placeholders})
+                        """,
+                        missing_bids,
+                    ).fetchall():
+                        merged = str(brow["merged_text"] or "").strip()
+                        if merged:
+                            reader_text_by_batch[int(brow["batch_id"])] = merged
 
             triage_run_ids = [int(r["run_id"]) for r in triage_rows]
             feedback_by_run: dict[int, dict[str, Any]] = {}
@@ -2774,28 +2928,28 @@ class SupportStore:
                 ep = float(row["created_at_epoch"])
                 conf_val = row["decision_confidence"]
                 dur_val = row["decision_duration_ms"]
-                recent_triage_runs.append(
-                    {
-                        "run_id": rid,
-                        "batch_id": bid,
-                        "time_utc8": _epoch_to_utc8(ep).strftime("%m-%d %H:%M"),
-                        "stage_path": stage,
-                        "stage_label": label,
-                        "severity": severity,
-                        "decision_route": str(row["decision_route"] or ""),
-                        "decision_preset_id": str(row["decision_preset_id"] or ""),
-                        "decision_confidence": round(float(conf_val), 2) if conf_val is not None else None,
-                        "decision_duration_ms": int(dur_val) if dur_val is not None else None,
-                        "preset_id": str(row["preset_id"] or ""),
-                        "source_url": str(row["source_url"] or ""),
-                        "section_title": str(row["section_title"] or ""),
-                        "reply_preview": str(row["reply_preview"] or ""),
-                        "reader_text": reader_text_by_batch.get(bid, ""),
-                        "clarified_already": bool(row["clarified_already"]),
-                        "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
-                        "audit_feedback": feedback_by_run.get(rid),
-                    }
-                )
+                triage_item: dict[str, Any] = {
+                    "run_id": rid,
+                    "batch_id": bid,
+                    "time_utc8": _epoch_to_utc8(ep).strftime("%m-%d %H:%M"),
+                    "stage_path": stage,
+                    "stage_label": label,
+                    "severity": severity,
+                    "decision_route": str(row["decision_route"] or ""),
+                    "decision_preset_id": str(row["decision_preset_id"] or ""),
+                    "decision_confidence": round(float(conf_val), 2) if conf_val is not None else None,
+                    "decision_duration_ms": int(dur_val) if dur_val is not None else None,
+                    "preset_id": str(row["preset_id"] or ""),
+                    "source_url": str(row["source_url"] or ""),
+                    "section_title": str(row["section_title"] or ""),
+                    "clarified_already": bool(row["clarified_already"]),
+                    "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
+                    "audit_feedback": feedback_by_run.get(rid),
+                }
+                if include_triage_content:
+                    triage_item["reply_preview"] = str(row["reply_preview"] or "")
+                    triage_item["reader_text"] = reader_text_by_batch.get(bid, "")
+                recent_triage_runs.append(triage_item)
 
             return {
                 "snapshot_at_utc8": now_dt.strftime("%Y-%m-%d %H:%M"),
@@ -2845,6 +2999,13 @@ class SupportStore:
             reader_text = "\n".join(
                 str(m["text_content"] or "").strip() for m in msg_rows if str(m["text_content"] or "").strip()
             )
+            if not reader_text:
+                mb_row = self._conn.execute(
+                    "SELECT merged_text FROM merge_batches WHERE batch_id = ?",
+                    (bid,),
+                ).fetchone()
+                if mb_row is not None and mb_row["merged_text"]:
+                    reader_text = str(mb_row["merged_text"]).strip()
             fb_row = self._conn.execute(
                 """
                 SELECT expected_route, note, operator_username, updated_at_utc
@@ -2969,14 +3130,17 @@ class SupportStore:
                 """
             ).fetchall()
 
-            all_closed_rows = self._conn.execute(
+            closed_display_limit = 500 if include_closed else 20
+            recent_closed_rows = self._conn.execute(
                 """
                 SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
                        created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by
                 FROM staff_cases
                 WHERE status = 'closed'
                 ORDER BY updated_at_epoch DESC, case_id DESC
-                """
+                LIMIT ?
+                """,
+                (closed_display_limit,),
             ).fetchall()
 
             replied_rows = self._conn.execute(
@@ -2990,7 +3154,7 @@ class SupportStore:
                 """
             ).fetchall()
 
-            closed_detail_rows = (list(replied_rows) + list(all_closed_rows))[:500] if include_closed else []
+            closed_detail_rows = (list(replied_rows) + list(recent_closed_rows))[:500] if include_closed else []
             msg_case_ids = (
                 [int(r["case_id"]) for r in open_emerg_rows]
                 + [int(r["case_id"]) for r in open_todo_rows]
@@ -3107,8 +3271,16 @@ class SupportStore:
             for row in created_today_rows:
                 created_by_hour[_epoch_to_utc8(float(row["created_at_epoch"])).hour] += 1
 
+            closed_today_candidates = self._conn.execute(
+                """
+                SELECT case_id, created_at_epoch, updated_at_epoch, closed_at_utc
+                FROM staff_cases
+                WHERE status = 'closed' AND updated_at_epoch >= ?
+                """,
+                (today_start_epoch,),
+            ).fetchall()
             closed_today_samples: list[tuple[float, int, int]] = []
-            for row in all_closed_rows:
+            for row in closed_today_candidates:
                 closed_epoch = _parse_closed_epoch(row["closed_at_utc"], float(row["updated_at_epoch"]))
                 if today_start_epoch <= closed_epoch < tomorrow_start_epoch:
                     closed_dt = _epoch_to_utc8(closed_epoch)
@@ -3136,7 +3308,7 @@ class SupportStore:
             else:
                 sample_scope = "recent"
                 recent_20: list[tuple[float, int, int]] = []
-                for row in all_closed_rows[:20]:
+                for row in recent_closed_rows[:20]:
                     closed_epoch = _parse_closed_epoch(
                         row["closed_at_utc"], float(row["updated_at_epoch"])
                     )
@@ -3196,7 +3368,7 @@ class SupportStore:
             hourly_range_label = f"{start_h:02d}–{end_h:02d}h"
 
             recent_closed = []
-            for row in all_closed_rows[:15]:
+            for row in recent_closed_rows[:15]:
                 closed_epoch = _parse_closed_epoch(row["closed_at_utc"], float(row["updated_at_epoch"]))
                 closed_dt = _epoch_to_utc8(closed_epoch)
                 duration_min = max(
@@ -3330,8 +3502,8 @@ class SupportStore:
         clean_user = username.strip() if isinstance(username, str) else ""
         if not valid_username(clean_user):
             raise ValueError(f"invalid username: {username!r}")
-        if not isinstance(password, str) or len(password) < 6:
-            raise ValueError("password must be at least 6 characters")
+        if not valid_password(password):
+            raise ValueError("password must be 6..256 UTF-8 bytes and not whitespace-only")
         clean_role = role.strip() if isinstance(role, str) else ""
         if clean_role not in VALID_ROLES:
             raise ValueError(f"invalid role: {role!r}")
@@ -3477,7 +3649,7 @@ class SupportStore:
                     """,
                     (new_display, new_role, new_perms_json, new_active, now_val, now_utc, clean_user),
                 )
-                if is_active is False:
+                if is_active is False or new_role != str(existing["role"]):
                     self._delete_user_sessions_locked(clean_user)
 
             row = self._conn.execute(
@@ -3499,8 +3671,8 @@ class SupportStore:
         now_epoch: float | None = None,
     ) -> bool:
         """Reset a dashboard user's password and invalidate all active sessions for that user."""
-        if not isinstance(new_password, str) or len(new_password) < 6:
-            raise ValueError("password must be at least 6 characters")
+        if not valid_password(new_password):
+            raise ValueError("password must be 6..256 UTF-8 bytes and not whitespace-only")
         clean_user = username.strip() if isinstance(username, str) else ""
         if not clean_user:
             return False
@@ -3529,7 +3701,7 @@ class SupportStore:
         *,
         now_epoch: float | None = None,
     ) -> DashboardPrincipal | None:
-        """Authenticate an active DB dashboard user and record last_login_utc on success."""
+        """Authenticate an active DB dashboard user without holding the DB lock during PBKDF2."""
         clean_user = username.strip() if isinstance(username, str) else ""
         if not clean_user or not isinstance(password, str):
             return None
@@ -3542,31 +3714,54 @@ class SupportStore:
                 """,
                 (clean_user,),
             ).fetchone()
-            if row is None or not bool(row["is_active"]):
-                return None
-            if not verify_password(password, str(row["password_hash"])):
-                return None
+            snapshot = (
+                (
+                    int(row["user_id"]),
+                    str(row["username"]),
+                    str(row["display_name"]),
+                    str(row["password_hash"]),
+                    str(row["role"]),
+                    str(row["permissions_json"]),
+                    bool(row["is_active"]),
+                )
+                if row is not None
+                else None
+            )
 
+        if snapshot is None:
+            verify_password(password, DUMMY_PASSWORD_HASH)
+            return None
+
+        user_id, db_username, display_name, password_hash, role, perms_json, is_active = snapshot
+        if not is_active:
+            verify_password(password, DUMMY_PASSWORD_HASH)
+            return None
+        if not verify_password(password, password_hash):
+            return None
+
+        with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             with self._conn:
-                self._conn.execute(
-                    "UPDATE dashboard_users SET last_login_utc = ? WHERE user_id = ?",
-                    (now_utc, int(row["user_id"])),
+                cursor = self._conn.execute(
+                    "UPDATE dashboard_users SET last_login_utc = ? WHERE user_id = ? AND is_active = 1",
+                    (now_utc, user_id),
                 )
-            role = str(row["role"])
-            perms = (
-                frozenset(ALL_LIBRARIAN_PERMISSIONS)
-                if role == "admin"
-                else frozenset(normalize_permissions(self._parse_json_str_list(row["permissions_json"])))
-            )
-            return DashboardPrincipal(
-                username=str(row["username"]),
-                display_name=str(row["display_name"]),
-                role=role,
-                permissions=perms,
-                source="db",
-            )
+                if cursor.rowcount == 0:
+                    return None
+
+        perms = (
+            frozenset(ALL_LIBRARIAN_PERMISSIONS)
+            if role == "admin"
+            else frozenset(normalize_permissions(self._parse_json_str_list(perms_json)))
+        )
+        return DashboardPrincipal(
+            username=db_username,
+            display_name=display_name,
+            role=role,
+            permissions=perms,
+            source="db",
+        )
 
     def create_dashboard_session(
         self,
@@ -3629,11 +3824,6 @@ class SupportStore:
                         (token_hash,),
                     )
                 return None
-            with self._conn:
-                self._conn.execute(
-                    "UPDATE dashboard_sessions SET last_seen_epoch = ? WHERE token_hash = ?",
-                    (now_val, token_hash),
-                )
             return {
                 "username": str(row["username"]),
                 "role": str(row["role"]),
@@ -3651,15 +3841,6 @@ class SupportStore:
                     "DELETE FROM dashboard_sessions WHERE token_hash = ?",
                     (token_hash,),
                 )
-
-    def delete_user_sessions(self, username: str) -> int:
-        """Delete all sessions belonging to a username and return deleted row count."""
-        clean_user = username.strip() if isinstance(username, str) else ""
-        if not clean_user:
-            return 0
-        with self._lock:
-            with self._conn:
-                return self._delete_user_sessions_locked(clean_user)
 
     def purge_expired_sessions(self, now_epoch: float | None = None) -> int:
         """Delete all expired sessions and return deleted row count."""
@@ -3995,6 +4176,7 @@ class SupportStore:
         aliases: Sequence[str] | None = None,
         applicability: str | None = None,
         body: str | None = None,
+        expected_updated_at_epoch: float | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Edit preset draft fields and reset ai_review_status to 'pending' whenever content changes."""
@@ -4010,7 +4192,7 @@ class SupportStore:
                 "SELECT * FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
             ).fetchone()
-            if existing is None:
+            if existing is None or str(existing["status"]) != "draft":
                 return None
 
             new_mode = clean_mode if clean_mode is not None else str(existing["mode"])
@@ -4044,9 +4226,28 @@ class SupportStore:
 
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
+            where_sql = "WHERE draft_id = ? AND status = 'draft'"
+            params: list[Any] = [
+                new_mode,
+                new_target,
+                new_preset_id,
+                new_title,
+                new_aliases_json,
+                new_applicability,
+                new_body,
+                new_review_status,
+                new_review_reasons,
+                new_review_suggestion,
+                now_val,
+                now_utc,
+                int(draft_id),
+            ]
+            if expected_updated_at_epoch is not None:
+                where_sql += " AND updated_at_epoch = ?"
+                params.append(float(expected_updated_at_epoch))
             with self._conn:
-                self._conn.execute(
-                    """
+                cursor = self._conn.execute(
+                    f"""
                     UPDATE preset_drafts
                     SET mode = ?,
                         target_preset_id = ?,
@@ -4060,24 +4261,12 @@ class SupportStore:
                         ai_review_suggestion = ?,
                         updated_at_epoch = ?,
                         updated_at_utc = ?
-                    WHERE draft_id = ?
+                    {where_sql}
                     """,
-                    (
-                        new_mode,
-                        new_target,
-                        new_preset_id,
-                        new_title,
-                        new_aliases_json,
-                        new_applicability,
-                        new_body,
-                        new_review_status,
-                        new_review_reasons,
-                        new_review_suggestion,
-                        now_val,
-                        now_utc,
-                        int(draft_id),
-                    ),
+                    tuple(params),
                 )
+            if cursor.rowcount == 0:
+                return None
             row = self._conn.execute(
                 "SELECT * FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
@@ -4092,6 +4281,7 @@ class SupportStore:
         reasons: Sequence[str],
         suggestion: str,
         reviewed_by: str = "",
+        expected_updated_at_epoch: float | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Persist deterministic/AI review outcome on a preset draft."""
@@ -4105,17 +4295,30 @@ class SupportStore:
         clean_reviewer = reviewed_by.strip() if isinstance(reviewed_by, str) else ""
         with self._lock:
             existing = self._conn.execute(
-                "SELECT reviewed_by FROM preset_drafts WHERE draft_id = ?",
+                "SELECT status, reviewed_by FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
             ).fetchone()
-            if existing is None:
+            if existing is None or str(existing["status"]) != "draft":
                 return None
             final_reviewer = clean_reviewer or str(existing["reviewed_by"])
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
+            where_sql = "WHERE draft_id = ? AND status = 'draft'"
+            params: list[Any] = [
+                clean_status,
+                reasons_json,
+                clean_suggestion,
+                final_reviewer,
+                now_val,
+                now_utc,
+                int(draft_id),
+            ]
+            if expected_updated_at_epoch is not None:
+                where_sql += " AND updated_at_epoch = ?"
+                params.append(float(expected_updated_at_epoch))
             with self._conn:
-                self._conn.execute(
-                    """
+                cursor = self._conn.execute(
+                    f"""
                     UPDATE preset_drafts
                     SET ai_review_status = ?,
                         ai_review_reasons_json = ?,
@@ -4123,18 +4326,12 @@ class SupportStore:
                         reviewed_by = ?,
                         updated_at_epoch = ?,
                         updated_at_utc = ?
-                    WHERE draft_id = ?
+                    {where_sql}
                     """,
-                    (
-                        clean_status,
-                        reasons_json,
-                        clean_suggestion,
-                        final_reviewer,
-                        now_val,
-                        now_utc,
-                        int(draft_id),
-                    ),
+                    tuple(params),
                 )
+            if cursor.rowcount == 0:
+                return None
             row = self._conn.execute(
                 "SELECT * FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
@@ -4146,33 +4343,41 @@ class SupportStore:
         draft_id: int,
         *,
         reviewed_by: str = "",
+        expected_updated_at_epoch: float | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Mark a preset draft as published and record published_at_utc."""
         clean_reviewer = reviewed_by.strip() if isinstance(reviewed_by, str) else ""
         with self._lock:
             existing = self._conn.execute(
-                "SELECT reviewed_by FROM preset_drafts WHERE draft_id = ?",
+                "SELECT status, reviewed_by FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
             ).fetchone()
-            if existing is None:
+            if existing is None or str(existing["status"]) != "draft":
                 return None
             final_reviewer = clean_reviewer or str(existing["reviewed_by"])
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
+            where_sql = "WHERE draft_id = ? AND status = 'draft'"
+            params: list[Any] = [final_reviewer, now_utc, now_val, now_utc, int(draft_id)]
+            if expected_updated_at_epoch is not None:
+                where_sql += " AND updated_at_epoch = ?"
+                params.append(float(expected_updated_at_epoch))
             with self._conn:
-                self._conn.execute(
-                    """
+                cursor = self._conn.execute(
+                    f"""
                     UPDATE preset_drafts
                     SET status = 'published',
                         reviewed_by = ?,
                         published_at_utc = ?,
                         updated_at_epoch = ?,
                         updated_at_utc = ?
-                    WHERE draft_id = ?
+                    {where_sql}
                     """,
-                    (final_reviewer, now_utc, now_val, now_utc, int(draft_id)),
+                    tuple(params),
                 )
+            if cursor.rowcount == 0:
+                return None
             row = self._conn.execute(
                 "SELECT * FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
@@ -4185,6 +4390,7 @@ class SupportStore:
         *,
         reviewed_by: str = "",
         reason: str = "",
+        expected_updated_at_epoch: float | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Mark a preset draft as rejected and optionally append a rejection reason."""
@@ -4192,10 +4398,10 @@ class SupportStore:
         clean_reason = reason.strip() if isinstance(reason, str) else ""
         with self._lock:
             existing = self._conn.execute(
-                "SELECT reviewed_by, ai_review_reasons_json FROM preset_drafts WHERE draft_id = ?",
+                "SELECT status, reviewed_by, ai_review_reasons_json FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
             ).fetchone()
-            if existing is None:
+            if existing is None or str(existing["status"]) != "draft":
                 return None
             final_reviewer = clean_reviewer or str(existing["reviewed_by"])
             reasons = self._parse_json_str_list(existing["ai_review_reasons_json"])
@@ -4204,19 +4410,26 @@ class SupportStore:
             reasons_json = json.dumps(reasons, ensure_ascii=False, separators=(",", ":"))
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
+            where_sql = "WHERE draft_id = ? AND status = 'draft'"
+            params: list[Any] = [final_reviewer, reasons_json, now_val, now_utc, int(draft_id)]
+            if expected_updated_at_epoch is not None:
+                where_sql += " AND updated_at_epoch = ?"
+                params.append(float(expected_updated_at_epoch))
             with self._conn:
-                self._conn.execute(
-                    """
+                cursor = self._conn.execute(
+                    f"""
                     UPDATE preset_drafts
                     SET status = 'rejected',
                         reviewed_by = ?,
                         ai_review_reasons_json = ?,
                         updated_at_epoch = ?,
                         updated_at_utc = ?
-                    WHERE draft_id = ?
+                    {where_sql}
                     """,
-                    (final_reviewer, reasons_json, now_val, now_utc, int(draft_id)),
+                    tuple(params),
                 )
+            if cursor.rowcount == 0:
+                return None
             row = self._conn.execute(
                 "SELECT * FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
@@ -4253,67 +4466,6 @@ class SupportStore:
             checked_at_epoch=float(row["checked_at_epoch"]),
             checked_at_utc=str(row["checked_at_utc"]),
         )
-
-    def record_service_health_check(
-        self,
-        *,
-        service_key: str,
-        status: str,
-        probe_mode: str = "light",
-        latency_ms: int | None = None,
-        http_status: int | None = None,
-        error_code: str = "",
-        summary: str = "",
-        detail: dict[str, Any] | None = None,
-        checked_at_epoch: float | None = None,
-    ) -> ServiceHealthCheckSnapshot:
-        """Persist a single built-in service health probe outcome."""
-        clean_key = service_key.strip()
-        if not clean_key:
-            raise ValueError("service_key must be non-empty")
-        clean_status = status.strip().lower()
-        if clean_status not in VALID_HEALTH_STATUSES:
-            raise ValueError(f"unsupported health status: {status!r}")
-        clean_mode = probe_mode.strip().lower()
-        if clean_mode not in VALID_PROBE_MODES:
-            raise ValueError(f"unsupported probe mode: {probe_mode!r}")
-        now_val = float(self._clock() if checked_at_epoch is None else checked_at_epoch)
-        now_utc = _utc_iso(now_val)
-        safe_latency = max(0, int(latency_ms)) if latency_ms is not None else None
-        safe_http = int(http_status) if http_status is not None else None
-        clean_err = (error_code or "").strip()[:120]
-        clean_summary = (summary or "").strip()[:500]
-        detail_dict = detail if isinstance(detail, dict) else {}
-        detail_json = json.dumps(detail_dict, ensure_ascii=False, separators=(",", ":"))
-        with self._lock:
-            with self._conn:
-                cur = self._conn.execute(
-                    """
-                    INSERT INTO service_health_checks (
-                        service_key, probe_mode, status, latency_ms, http_status,
-                        error_code, summary, detail_json, checked_at_epoch, checked_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        clean_key,
-                        clean_mode,
-                        clean_status,
-                        safe_latency,
-                        safe_http,
-                        clean_err,
-                        clean_summary,
-                        detail_json,
-                        now_val,
-                        now_utc,
-                    ),
-                )
-                check_id = int(cur.lastrowid)
-            row = self._conn.execute(
-                "SELECT * FROM service_health_checks WHERE check_id = ?",
-                (check_id,),
-            ).fetchone()
-            assert row is not None
-            return self._row_to_health_check(row)
 
     def record_service_health_checks(
         self,
@@ -4383,36 +4535,6 @@ class SupportStore:
                         )
                     )
         return saved
-
-    def list_recent_service_health_checks(
-        self,
-        *,
-        service_key: str | None = None,
-        only_abnormal: bool = False,
-        limit: int = 50,
-    ) -> list[dict[str, Any]]:
-        """Return newest-first recorded health checks with optional service/abnormal filter."""
-        bounded = max(1, min(int(limit), 500))
-        clauses: list[str] = []
-        params: list[Any] = []
-        if isinstance(service_key, str) and service_key.strip():
-            clauses.append("service_key = ?")
-            params.append(service_key.strip())
-        if only_abnormal:
-            clauses.append("status IN ('down', 'degraded')")
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(bounded)
-        with self._lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT * FROM service_health_checks
-                {where_sql}
-                ORDER BY checked_at_epoch DESC, check_id DESC
-                LIMIT ?
-                """,
-                tuple(params),
-            ).fetchall()
-        return [self._row_to_health_check(row).to_dict() for row in rows]
 
     def purge_expired_health_checks(
         self,
@@ -4570,24 +4692,33 @@ class SupportStore:
                 ).fetchone()[0]
             )
             placeholders = ",".join("?" for _ in _RUNTIME_INFRA_STAGE_PATHS)
-            triage_infra_24h = int(
-                self._conn.execute(
-                    f"""
-                    SELECT COUNT(*) FROM triage_runs
-                    WHERE stage_path IN ({placeholders}) AND created_at_epoch >= ?
-                    """,
-                    (*_RUNTIME_INFRA_STAGE_PATHS, cutoff),
-                ).fetchone()[0]
-            )
-            decision_error_24h = int(
-                self._conn.execute(
-                    """
-                    SELECT COUNT(*) FROM triage_runs
-                    WHERE decision_route LIKE 'error:%' AND created_at_epoch >= ?
-                    """,
-                    (cutoff,),
-                ).fetchone()[0]
-            )
+            triage_err_row = self._conn.execute(
+                f"""
+                SELECT
+                    COALESCE(SUM(CASE WHEN stage_path IN ({placeholders}) THEN 1 ELSE 0 END), 0) AS triage_infra,
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN decision_route IN ('error', 'timeout') OR decision_route LIKE 'error:%' THEN 1
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS decision_err,
+                    COUNT(*) AS combined_err
+                FROM triage_runs
+                WHERE created_at_epoch >= ?
+                  AND (
+                      stage_path IN ({placeholders})
+                      OR decision_route IN ('error', 'timeout')
+                      OR decision_route LIKE 'error:%'
+                  )
+                """,
+                (*_RUNTIME_INFRA_STAGE_PATHS, cutoff, *_RUNTIME_INFRA_STAGE_PATHS),
+            ).fetchone()
+            triage_infra_24h = int(triage_err_row["triage_infra"]) if triage_err_row is not None else 0
+            decision_error_24h = int(triage_err_row["decision_err"]) if triage_err_row is not None else 0
+            triage_combined_24h = int(triage_err_row["combined_err"]) if triage_err_row is not None else 0
 
         return {
             "generated_at_epoch": now_val,
@@ -4602,7 +4733,7 @@ class SupportStore:
                 "outbound_failed_24h": outbound_failed_24h,
                 "triage_infra_fallback_24h": triage_infra_24h,
                 "decision_errors_24h": decision_error_24h,
-                "total_runtime_errors_24h": outbound_failed_24h + triage_infra_24h + decision_error_24h,
+                "total_runtime_errors_24h": outbound_failed_24h + triage_combined_24h,
             },
         }
 
@@ -4667,6 +4798,7 @@ class SupportStore:
             latest_id = int(latest_row["latest_id"]) if latest_row is not None else 0
 
             items: list[dict[str, Any]] = []
+            has_more = False
             if after_id is not None:
                 cursor_val = max(0, int(after_id))
                 rows = self._conn.execute(
@@ -4712,8 +4844,10 @@ class SupportStore:
                     ORDER BY scm.item_id ASC
                     LIMIT ?
                     """,
-                    (cursor_val, clamped_limit),
+                    (cursor_val, clamped_limit + 1),
                 ).fetchall()
+                has_more = len(rows) > clamped_limit
+                rows = rows[:clamped_limit]
                 for row in rows:
                     case_id = int(row["case_id"])
                     case_kind = str(row["case_kind"] or "staff_todo")
@@ -4744,9 +4878,12 @@ class SupportStore:
                             "target_url": f"/dashboard/librarian?view=cases#case-{case_id}",
                         }
                     )
+                if has_more and items:
+                    latest_id = items[-1]["notification_id"]
 
         return {
             "latest_id": latest_id,
+            "has_more": has_more,
             "open_count": open_count,
             "emergency_count": emergency_count,
             "todo_count": todo_count,

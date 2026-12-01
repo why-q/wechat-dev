@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import logging
+import math
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .decision_client import DecisionAnswer, DecisionClientError, SystemOneClient
 from .model_config import (
@@ -68,28 +70,31 @@ def build_reasoning_kwargs(resolved: ResolvedModel) -> dict[str, Any]:
     return {}
 
 
+_PARAM_COMPAT_KEYWORDS = (
+    "reasoning_effort",
+    "enable_thinking",
+    "thinking",
+    "response_format",
+    "json_object",
+    "max_completion_tokens",
+    "max_tokens",
+    "extra_body",
+    "temperature",
+    "unknown parameter",
+    "unrecognized",
+    "unexpected keyword",
+    "extra_forbidden",
+    "unsupported",
+)
+
+
 def _is_param_compatibility_error(exc: BaseException) -> bool:
-    """Return True when an upstream API rejected optional kwargs like response_format or reasoning_effort."""
-    if isinstance(exc, TypeError):
-        return True
+    """Return True only when a TypeError or HTTP 400/422 explicitly signals an unsupported parameter."""
     status = getattr(exc, "status_code", None)
-    if status in (400, 422):
-        return True
+    if not (isinstance(exc, TypeError) or status in (400, 422)):
+        return False
     text = str(exc).lower()
-    return any(
-        tok in text
-        for tok in (
-            "reasoning_effort",
-            "enable_thinking",
-            "thinking",
-            "response_format",
-            "json_object",
-            "unknown parameter",
-            "unrecognized request argument",
-            "extra_forbidden",
-            "unsupported",
-        )
-    )
+    return any(tok in text for tok in _PARAM_COMPAT_KEYWORDS)
 
 
 def _safe_exc_code(exc: BaseException) -> str:
@@ -103,6 +108,28 @@ def _safe_exc_code(exc: BaseException) -> str:
     return name
 
 
+@contextmanager
+def _open_openai_client(resolved: ResolvedModel, timeout_seconds: float) -> Iterator[Any]:
+    """Build a non-redirecting OpenAI SDK client and guarantee both SDK and httpx pools close."""
+    import httpx
+    from openai import OpenAI
+
+    with httpx.Client(follow_redirects=False, timeout=timeout_seconds) as http_client:
+        client = OpenAI(
+            api_key=resolved.provider.api_key,
+            base_url=resolved.provider.base_url,
+            timeout=timeout_seconds,
+            max_retries=0,
+            http_client=http_client,
+        )
+        try:
+            yield client
+        finally:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+
 def _default_openai_chat_caller(
     resolved: ResolvedModel,
     messages: Sequence[Mapping[str, str]],
@@ -112,14 +139,6 @@ def _default_openai_chat_caller(
     timeout_seconds: float,
 ) -> str:
     """Invoke an OpenAI-compatible chat endpoint using the official `openai` Python SDK."""
-    from openai import OpenAI
-
-    client = OpenAI(
-        api_key=resolved.provider.api_key,
-        base_url=resolved.provider.base_url,
-        timeout=timeout_seconds,
-        max_retries=0,
-    )
     base_kwargs: dict[str, Any] = {
         "model": resolved.model.model_name,
         "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
@@ -133,6 +152,7 @@ def _default_openai_chat_caller(
 
     # Progressive parameter degradation on 400/422 compatibility rejections (same model, no failover yet):
     # 1) Full (reasoning + json_mode) -> 2) Drop reasoning -> 3) Drop json_mode -> 4) Bare base_kwargs
+    # Plus dropping `temperature` immediately if a 400/422 error mentions `temperature`.
     candidate_variants: list[dict[str, Any]] = []
     if reasoning_kwargs and json_kwargs:
         candidate_variants.append({**base_kwargs, **reasoning_kwargs, **json_kwargs})
@@ -148,25 +168,36 @@ def _default_openai_chat_caller(
     else:
         candidate_variants.append(dict(base_kwargs))
 
-    last_exc: BaseException | None = None
-    for idx, kwargs in enumerate(candidate_variants):
-        try:
-            resp = client.chat.completions.create(**kwargs)
-            choices = getattr(resp, "choices", None) or []
-            if not choices:
-                raise RuntimeError("empty_choices")
-            msg = getattr(choices[0], "message", None)
-            content = getattr(msg, "content", None)
-            if content is None:
-                raise RuntimeError("empty_content")
-            return str(content)
-        except Exception as exc:
-            last_exc = exc
-            if idx + 1 < len(candidate_variants) and _is_param_compatibility_error(exc):
-                continue
-            raise
-    assert last_exc is not None
-    raise last_exc
+    with _open_openai_client(resolved, timeout_seconds) as client:
+        last_exc: BaseException | None = None
+        idx = 0
+        while idx < len(candidate_variants):
+            kwargs = candidate_variants[idx]
+            try:
+                resp = client.chat.completions.create(**kwargs)
+                choices = getattr(resp, "choices", None) or []
+                if not choices:
+                    raise RuntimeError("empty_choices")
+                msg = getattr(choices[0], "message", None)
+                content = getattr(msg, "content", None)
+                if not isinstance(content, str) or not content.strip():
+                    raise RuntimeError("empty_content")
+                return content
+            except Exception as exc:
+                last_exc = exc
+                if _is_param_compatibility_error(exc):
+                    if "temperature" in str(exc).lower() and "temperature" in kwargs:
+                        for j in range(idx, len(candidate_variants)):
+                            candidate_variants[j] = {
+                                k: v for k, v in candidate_variants[j].items() if k != "temperature"
+                            }
+                        continue
+                    if idx + 1 < len(candidate_variants):
+                        idx += 1
+                        continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
 
 def _default_systemone_caller(
@@ -232,7 +263,16 @@ def _parse_chat_decision_json(
                 choice_val = raw_c.strip()
             raw_conf = entry.get("confidence")
             if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
-                conf_val = max(0.0, min(1.0, float(raw_conf)))
+                parsed_conf = float(raw_conf)
+                if math.isfinite(parsed_conf):
+                    conf_val = max(0.0, min(1.0, parsed_conf))
+            elif isinstance(raw_conf, str) and raw_conf.strip():
+                try:
+                    parsed_conf = float(raw_conf.strip())
+                except ValueError:
+                    parsed_conf = math.nan
+                if math.isfinite(parsed_conf):
+                    conf_val = max(0.0, min(1.0, parsed_conf))
         if allowed and choice_val not in allowed:
             raise ValueError(f"invalid choice for {qid}: {choice_val!r}")
         answers[qid] = DecisionAnswer(choice=choice_val, confidence=conf_val)
@@ -258,7 +298,10 @@ class UnifiedModelRouter:
         self._systemone_caller = systemone_caller or _default_systemone_caller
 
     def is_slot_ready(self, slot_name: str) -> bool:
-        return bool(self.registry.resolve_slot(slot_name))
+        resolved = self.registry.resolve_slot(slot_name)
+        if slot_name == SLOT_TIER1_DECISION:
+            return any(rm.protocol in {"systemone", "openai_chat"} for rm in resolved)
+        return any(rm.protocol == "openai_chat" for rm in resolved)
 
     def chat_text(
         self,
@@ -267,18 +310,13 @@ class UnifiedModelRouter:
         *,
         json_mode: bool = False,
         temperature: float | None = None,
-        model_id_override: str | None = None,
     ) -> ChatCallResult:
         """Execute chat completion across a slot's ordered primary -> fallbacks chain."""
-        if model_id_override:
-            single = self.registry.resolve_model(model_id_override)
-            candidates = [single] if single is not None else []
-        else:
-            candidates = [
-                rm
-                for rm in self.registry.resolve_slot(slot_name)
-                if rm.protocol == "openai_chat"
-            ]
+        candidates = [
+            rm
+            for rm in self.registry.resolve_slot(slot_name)
+            if rm.protocol == "openai_chat"
+        ]
         if not candidates:
             raise ModelRouterError("slot_unconfigured", f"槽位 {slot_name} 未配置可用对话模型")
 
@@ -294,6 +332,8 @@ class UnifiedModelRouter:
                     temperature=temperature,
                     timeout_seconds=resolved.effective_timeout_seconds,
                 )
+                if not isinstance(content, str) or not content.strip():
+                    raise RuntimeError("empty_content")
                 dur_ms = int(round((time.monotonic() - t0) * 1000))
                 if json_mode:
                     # Validate JSON immediately so malformed output triggers failover to fallback model!
@@ -492,18 +532,11 @@ class UnifiedModelRouter:
                 }
 
             if "embedding" in resolved.model.capabilities and "chat" not in resolved.model.capabilities:
-                from openai import OpenAI
-
-                client = OpenAI(
-                    api_key=resolved.provider.api_key,
-                    base_url=resolved.provider.base_url,
-                    timeout=min(15.0, resolved.effective_timeout_seconds),
-                    max_retries=0,
-                )
-                resp = client.embeddings.create(
-                    model=resolved.model.model_name,
-                    input="图书馆开馆时间测试",
-                )
+                with _open_openai_client(resolved, min(15.0, resolved.effective_timeout_seconds)) as client:
+                    resp = client.embeddings.create(
+                        model=resolved.model.model_name,
+                        input="图书馆开馆时间测试",
+                    )
                 dim = len(resp.data[0].embedding) if resp.data else 0
                 dur = int(round((time.monotonic() - t0) * 1000))
                 return {

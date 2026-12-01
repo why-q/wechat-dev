@@ -4,15 +4,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import Request as URLRequest, urlopen
+from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener
+
+from .shared import validate_http_base_url
 
 
 DEFAULT_DECISION_MODEL = "decision-model-preview"
 DEFAULT_DECISION_TIMEOUT_SECONDS = 3.0
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so Authorization bearer tokens are never forwarded elsewhere."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise HTTPError(req.full_url, code, "redirect_not_allowed", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
 
 
 class DecisionClientError(RuntimeError):
@@ -37,17 +52,10 @@ class DecisionAnswer:
 
 def build_systemone_url(base_url: str) -> str:
     """Normalize a site root (or /v1 URL) into a validated `.../v1/systemone` URL."""
-    cleaned = base_url.strip()
-    if not cleaned:
-        raise ValueError("Decision base URL must not be empty")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise ValueError("Decision base URL contains invalid whitespace or control characters")
+    cleaned = validate_http_base_url(base_url, field_name="SUPPORT_DECISION_BASE_URL")
     parsed = urlsplit(cleaned)
-    _ = parsed.port
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("Decision base URL must use http or https with a valid host")
-    if parsed.username or parsed.password or "@" in parsed.netloc or parsed.query or parsed.fragment:
-        raise ValueError("Decision base URL must not contain credentials, query, or fragment")
+    if parsed.query or parsed.fragment:
+        raise ValueError("SUPPORT_DECISION_BASE_URL must not contain query or fragment")
 
     path = parsed.path.rstrip("/")
     if path.endswith("/v1/systemone"):
@@ -63,7 +71,8 @@ def build_systemone_url(base_url: str) -> str:
 
 def _coerce_float(raw: object) -> float | None:
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return float(raw)
+        val = float(raw)
+        return val if math.isfinite(val) else None
     return None
 
 
@@ -110,8 +119,13 @@ class SystemOneClient:
     ) -> None:
         if not api_key.strip():
             raise ValueError("Decision API key must not be empty")
-        if timeout_seconds <= 0:
-            raise ValueError("Decision timeout must be positive")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("Decision timeout must be positive and finite")
         self.endpoint_url = build_systemone_url(base_url)
         self.api_key = api_key.strip()
         self.model = model.strip() or DEFAULT_DECISION_MODEL
@@ -145,9 +159,13 @@ class SystemOneClient:
         effective_timeout = self.timeout_seconds if timeout_seconds is None else float(timeout_seconds)
         started_at = time.monotonic()
         try:
-            with urlopen(req, timeout=effective_timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
                 raw_text = resp.read().decode("utf-8")
         except HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:
+                pass
             raise DecisionClientError(f"http_{exc.code}", status_code=exc.code) from None
         except (TimeoutError, OSError, URLError) as exc:
             reason = getattr(exc, "reason", None)

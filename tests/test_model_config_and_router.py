@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
+import json
 import os
 from pathlib import Path
 import stat
 import tempfile
+import threading
 import unittest
+from unittest.mock import MagicMock, patch
 
-from support_backend.decision_client import DecisionAnswer, DecisionClientError
+from support_backend.decision_client import (
+    DecisionAnswer,
+    DecisionClientError,
+    SystemOneClient,
+    build_systemone_url,
+)
 from support_backend.llm_client import (
     ModelRouterError,
     UnifiedModelRouter,
+    _default_openai_chat_caller,
+    _is_param_compatibility_error,
+    _parse_chat_decision_json,
     build_reasoning_kwargs,
 )
 from support_backend.model_config import (
@@ -67,22 +80,169 @@ class TestModelConfig(unittest.TestCase):
             mode = stat.S_IMODE(os.stat(cfg_path).st_mode)
             self.assertEqual(mode, 0o600)
 
-            # Update provider without re-entering api_key preserves original key
+            # Updating name/timeout/path under the SAME origin with blank api_key preserves original key
             reg.upsert_provider(
                 provider_id="p1",
                 name="Provider 1 Renamed",
                 protocol="openai_chat",
-                base_url="https://api2.example.com/v1",
+                base_url="https://api.example.com/v2",
                 api_key="",
                 default_timeout_seconds=18.0,
             )
             loaded = reg.get_config()
             p1 = loaded.provider_map()["p1"]
             self.assertEqual(p1.name, "Provider 1 Renamed")
+            self.assertEqual(p1.base_url, "https://api.example.com/v2")
             self.assertEqual(p1.api_key, "sk-secret-value-9999")
             masked_dict = loaded.to_dict(mask_secrets=True)
             self.assertNotIn("api_key", masked_dict["providers"][0])
             self.assertEqual(masked_dict["providers"][0]["api_key_masked"], "sk-s••••9999")
+
+            # Changing base_url origin (host, scheme, or port) with blank api_key MUST be rejected!
+            for changed_url in (
+                "https://api2.example.com/v1",
+                "http://api.example.com/v2",
+                "https://api.example.com:8443/v2",
+            ):
+                with self.assertRaisesRegex(ValueError, "changing provider base_url or protocol requires re-entering api_key"):
+                    reg.upsert_provider(
+                        provider_id="p1",
+                        name="Provider 1 Hijack",
+                        protocol="openai_chat",
+                        base_url=changed_url,
+                        api_key="",
+                        default_timeout_seconds=18.0,
+                    )
+
+            # Changing protocol with blank api_key MUST also be rejected!
+            with self.assertRaisesRegex(ValueError, "changing provider base_url or protocol requires re-entering api_key"):
+                reg.upsert_provider(
+                    provider_id="p1",
+                    name="Provider 1 Proto",
+                    protocol="systemone",
+                    base_url="https://api.example.com/v2",
+                    api_key="",
+                    default_timeout_seconds=18.0,
+                )
+
+            # Re-entering a new api_key when changing origin IS allowed
+            reg.upsert_provider(
+                provider_id="p1",
+                name="Provider 1 Migrated",
+                protocol="openai_chat",
+                base_url="https://api2.example.com/v1",
+                api_key="sk-new-secret-7777",
+                default_timeout_seconds=18.0,
+            )
+            p1_new = reg.get_config().provider_map()["p1"]
+            self.assertEqual(p1_new.base_url, "https://api2.example.com/v1")
+            self.assertEqual(p1_new.api_key, "sk-new-secret-7777")
+
+    def test_ssrf_and_finite_number_and_systemone_capability_validation(self) -> None:
+        # SSRF / metadata / credential URLs rejected by both model_config and decision_client
+        for bad_url in (
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.100.100.200/latest",
+            "http://metadata.google.internal/v1",
+            "http://127.0.0.1:8000/v1",
+            "http://localhost:11434/v1",
+            "http://10.0.0.5:8000/v1",
+            "https://user:pass@api.example.com/v1",
+            "https://api.example.com/v1?foo=bar",
+        ):
+            with self.assertRaises(ValueError, msg=f"ProviderConfig accepted {bad_url}"):
+                ProviderConfig.from_dict(
+                    {
+                        "id": "p_bad",
+                        "name": "Bad",
+                        "protocol": "openai_chat",
+                        "base_url": bad_url,
+                        "api_key": "sk-test-1234",
+                    }
+                )
+            with self.assertRaises(ValueError, msg=f"build_systemone_url accepted {bad_url}"):
+                build_systemone_url(bad_url)
+
+        # Non-finite / bool numeric values rejected
+        for bad_val in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                ProviderConfig.from_dict(
+                    {
+                        "id": "p1",
+                        "name": "P1",
+                        "protocol": "openai_chat",
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "sk-test-1234",
+                        "default_timeout_seconds": bad_val,
+                    }
+                )
+            with self.assertRaises(ValueError):
+                ModelConfig.from_dict(
+                    {
+                        "id": "m1",
+                        "name": "M1",
+                        "provider_id": "p1",
+                        "model_name": "gpt-4o",
+                        "timeout_seconds": bad_val,
+                    }
+                )
+            with self.assertRaises(ValueError):
+                ModelConfig.from_dict(
+                    {
+                        "id": "m1",
+                        "name": "M1",
+                        "provider_id": "p1",
+                        "model_name": "gpt-4o",
+                        "temperature": bad_val,
+                    }
+                )
+
+        # SystemOne models MUST ONLY have {"decision"} capability
+        p_sys1 = ProviderConfig(
+            id="s1",
+            name="S1",
+            protocol="systemone",
+            base_url="https://sys1.example.com",
+            api_key="sk-sys1-1234",
+        )
+        m_mixed = ModelConfig(
+            id="m_bad_sys1",
+            name="Bad Sys1",
+            provider_id="s1",
+            model_name="decision-model-preview",
+            capabilities=("decision", "chat"),
+        )
+        with self.assertRaises(ValueError):
+            ModelsConfig(providers=(p_sys1,), models=(m_mixed,)).validate()
+
+    def test_registry_stat_signature_reload_and_safe_warning_on_corrupt_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "models.json"
+            reg = ModelRegistry(cfg_path, env={})
+            reg.upsert_provider(
+                provider_id="p1",
+                name="Original",
+                protocol="openai_chat",
+                base_url="https://api.example.com/v1",
+                api_key="sk-top-secret-9999",
+            )
+            orig_stat = cfg_path.stat()
+
+            # Write different-sized valid JSON and force same mtime_ns -> size/ino change still triggers reload!
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw["providers"][0]["name"] = "Updated Name With Extra Length"
+            cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+            os.utime(cfg_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            self.assertEqual(reg.get_config().provider_map()["p1"].name, "Updated Name With Extra Length")
+
+            # Corrupt file on disk -> keeps last known good config and logs safe warning without leaking secret
+            cfg_path.write_text("{corrupt json sk-top-secret-9999", encoding="utf-8")
+            with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+                kept = reg.get_config()
+            self.assertEqual(kept.provider_map()["p1"].name, "Updated Name With Extra Length")
+            joined = "\n".join(logs.output)
+            self.assertIn("ModelRegistry reload failed", joined)
+            self.assertNotIn("sk-top-secret-9999", joined)
 
     def test_embedding_slot_rejects_cross_model_name_fallback(self) -> None:
         p = ProviderConfig(
@@ -270,6 +430,202 @@ class TestUnifiedModelRouter(unittest.TestCase):
             p_chat = router.probe_model("m_chat_2")
             self.assertTrue(p_chat["ok"])
             self.assertEqual(p_chat["preview"], "ok")
+
+    def test_param_compat_error_temperature_fallback_empty_content_and_httpx_no_redirect(self) -> None:
+        class _StatusErr(Exception):
+            def __init__(self, msg: str, status_code: int) -> None:
+                super().__init__(msg)
+                self.status_code = status_code
+
+        # Tightened _is_param_compatibility_error checks BOTH status/TypeError AND param keyword
+        self.assertFalse(_is_param_compatibility_error(_StatusErr("context_length_exceeded", 400)))
+        self.assertFalse(_is_param_compatibility_error(_StatusErr("thinking internal crash", 500)))
+        self.assertFalse(_is_param_compatibility_error(TypeError("'NoneType' object is not subscriptable")))
+        self.assertTrue(_is_param_compatibility_error(_StatusErr("Unsupported parameter: temperature", 400)))
+        self.assertTrue(_is_param_compatibility_error(_StatusErr("unknown parameter response_format", 422)))
+        self.assertTrue(_is_param_compatibility_error(TypeError("unexpected keyword argument 'reasoning_effort'")))
+
+        # _default_openai_chat_caller strips temperature on 400 mentioning temperature, passes follow_redirects=False, closes client
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = self._make_registry(tmp)
+            resolved = reg.resolve_model("m_chat_2")
+            assert resolved is not None
+
+            seen_kwargs: list[dict] = []
+            captured_http_clients: list[object] = []
+
+            class _FakeCompletions:
+                def create(self, **kwargs):
+                    seen_kwargs.append(dict(kwargs))
+                    if "temperature" in kwargs:
+                        raise _StatusErr("Unsupported value: 'temperature' does not support 0.1", 400)
+                    msg = MagicMock(content='{"ok": true}')
+                    return MagicMock(choices=[MagicMock(message=msg)])
+
+            fake_client = MagicMock()
+            fake_client.chat.completions = _FakeCompletions()
+
+            def _fake_openai(**kwargs):
+                captured_http_clients.append(kwargs["http_client"])
+                return fake_client
+
+            with patch("openai.OpenAI", side_effect=_fake_openai):
+                out = _default_openai_chat_caller(
+                    resolved,
+                    [{"role": "user", "content": "hi"}],
+                    json_mode=True,
+                    temperature=0.1,
+                    timeout_seconds=5.0,
+                )
+            self.assertEqual(out, '{"ok": true}')
+            self.assertEqual(len(seen_kwargs), 2)
+            self.assertIn("temperature", seen_kwargs[0])
+            self.assertNotIn("temperature", seen_kwargs[1])
+            # Preserved response_format and reasoning_effort when only temperature was rejected!
+            self.assertIn("response_format", seen_kwargs[1])
+            self.assertIn("reasoning_effort", seen_kwargs[1])
+            self.assertEqual(len(captured_http_clients), 1)
+            hc = captured_http_clients[0]
+            self.assertFalse(hc.follow_redirects)
+            self.assertTrue(hc.is_closed)
+            fake_client.close.assert_called_once()
+
+            # Blank / whitespace content raises RuntimeError("empty_content") and closes http_client
+            blank_client = MagicMock()
+            blank_client.chat.completions.create.return_value = MagicMock(
+                choices=[MagicMock(message=MagicMock(content="   \n\t  "))]
+            )
+            blank_hcs: list[object] = []
+
+            def _fake_openai_blank(**kwargs):
+                blank_hcs.append(kwargs["http_client"])
+                return blank_client
+
+            with patch("openai.OpenAI", side_effect=_fake_openai_blank):
+                with self.assertRaisesRegex(RuntimeError, "empty_content"):
+                    _default_openai_chat_caller(
+                        resolved,
+                        [{"role": "user", "content": "hi"}],
+                        json_mode=False,
+                        temperature=None,
+                        timeout_seconds=5.0,
+                    )
+            self.assertTrue(blank_hcs[0].is_closed)
+            blank_client.close.assert_called_once()
+
+            # chat_text fails over on whitespace content and no longer accepts model_id_override
+            self.assertNotIn("model_id_override", inspect.signature(UnifiedModelRouter.chat_text).parameters)
+            calls: list[str] = []
+
+            def _blank_then_ok(res, msgs, *, json_mode, temperature, timeout_seconds):
+                calls.append(res.id)
+                return "   " if res.id == "m_chat_1" else "valid reply"
+
+            router = UnifiedModelRouter(reg, chat_caller=_blank_then_ok)
+            result = router.chat_text(SLOT_TIER2_RAG_CHAT, [{"role": "user", "content": "hi"}])
+            self.assertEqual(calls, ["m_chat_1", "m_chat_2"])
+            self.assertEqual(result.content, "valid reply")
+            self.assertTrue(result.fallback_used)
+
+    def test_parse_chat_decision_json_confidence_and_slot_ready_protocol_guard(self) -> None:
+        questions = {
+            "r1": {"criteria": {"yes": "y", "no": "n"}},
+            "r2": {"criteria": {"yes": "y", "no": "n"}},
+            "r3": {"criteria": {"yes": "y", "no": "n"}},
+            "r4": {"criteria": {"yes": "y", "no": "n"}},
+        }
+        parsed = _parse_chat_decision_json(
+            {
+                "r1": {"choice": "yes", "confidence": "0.87"},
+                "r2": {"choice": "no", "confidence": float("nan")},
+                "r3": {"choice": "yes", "confidence": "inf"},
+                "r4": {"choice": "no", "confidence": 1.5},
+            },
+            questions,
+        )
+        self.assertAlmostEqual(parsed["r1"].confidence or 0.0, 0.87)
+        self.assertIsNone(parsed["r2"].confidence)
+        self.assertIsNone(parsed["r3"].confidence)
+        self.assertEqual(parsed["r4"].confidence, 1.0)
+
+        # is_slot_ready enforces protocol compatibility per slot
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = self._make_registry(tmp)
+            router = UnifiedModelRouter(reg)
+            self.assertTrue(router.is_slot_ready(SLOT_TIER1_DECISION))
+            self.assertTrue(router.is_slot_ready(SLOT_TIER2_RAG_CHAT))
+
+            # Construct a registry whose tier2 chat slot only holds a systemone model (bypassing validate)
+            bad_cfg = ModelsConfig(
+                providers=(
+                    ProviderConfig(
+                        id="s1",
+                        name="S1",
+                        protocol="systemone",
+                        base_url="https://sys1.example.com",
+                        api_key="sk-sys1-1234",
+                    ),
+                ),
+                models=(
+                    ModelConfig(
+                        id="m_s1",
+                        name="Sys1",
+                        provider_id="s1",
+                        model_name="decision-model-preview",
+                        capabilities=("decision",),
+                    ),
+                ),
+                slots={SLOT_TIER2_RAG_CHAT: SlotConfig(primary="m_s1")},
+            )
+            fake_reg = MagicMock()
+            fake_reg.resolve_slot.side_effect = bad_cfg.resolve_slot
+            self.assertFalse(UnifiedModelRouter(fake_reg).is_slot_ready(SLOT_TIER2_RAG_CHAT))
+
+    def test_systemone_client_refuses_http_redirects(self) -> None:
+        redirected_hits: list[str] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                if self.path == "/v1/systemone":
+                    self.send_response(307)
+                    self.send_header("Location", "/exfiltrate")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                redirected_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                redirected_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true"}):
+                client = SystemOneClient(
+                    base_url=f"http://127.0.0.1:{port}",
+                    api_key="sk-secret-bearer",
+                    timeout_seconds=2.0,
+                )
+                with self.assertRaises(DecisionClientError) as ctx:
+                    client.evaluate(
+                        state="test",
+                        questions={"route": {"type": "choice", "criteria": {"public_qa": "qa"}}},
+                    )
+                self.assertEqual(ctx.exception.reason_code, "http_307")
+                self.assertEqual(ctx.exception.status_code, 307)
+                self.assertEqual(redirected_hits, [])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

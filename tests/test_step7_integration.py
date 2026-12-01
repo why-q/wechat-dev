@@ -640,6 +640,8 @@ class TestRelayReceiverLifespanWiring(unittest.TestCase):
                         self.assertEqual(status, 200)
                         ov = json.loads(body)
                         self.assertTrue(ov["decision_router_ready"])
+                        self.assertTrue(router.is_slot_ready(SLOT_TIER1_DECISION))
+                        self.assertTrue(router.is_slot_ready(SLOT_TIER2_RAG_CHAT))
 
             asyncio.run(run_lifespan())
 
