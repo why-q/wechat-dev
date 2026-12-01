@@ -1398,24 +1398,77 @@ class SupportStore:
             ).fetchall()
             return [self._row_to_batch(r) for r in rows]
 
+    def recover_uncommitted_flushed_batches(
+        self,
+        *,
+        max_age_seconds: float | None = WECHAT_INTERACTION_WINDOW_SECONDS,
+        now_epoch: float | None = None,
+    ) -> list[FlushOutcome]:
+        """Return recent flushed ready-for-triage batches that never recorded a triage run or staff case."""
+        with self._lock:
+            effective_window: float | None = None
+            if max_age_seconds is not None:
+                effective_window = max(0.0, float(max_age_seconds))
+                if self.retention_seconds > 0:
+                    effective_window = min(effective_window, self.retention_seconds)
+
+            sql = """
+                SELECT mb.*
+                FROM merge_batches AS mb
+                WHERE mb.status = 'flushed'
+                  AND mb.route_stage = 'ready_for_triage'
+                  AND mb.staff_case_id IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM triage_runs AS tr
+                      WHERE tr.batch_id = mb.batch_id
+                  )
+            """
+            params: list[Any] = []
+            if effective_window is not None:
+                now_val = float(self._clock() if now_epoch is None else now_epoch)
+                sql += " AND COALESCE(mb.flushed_at_epoch, mb.last_received_at_epoch) >= ?"
+                params.append(now_val - effective_window)
+            sql += " ORDER BY mb.batch_id ASC"
+            rows = self._conn.execute(sql, params).fetchall()
+            outcomes: list[FlushOutcome] = []
+            for row in rows:
+                batch = self._row_to_batch(row)
+                event_seqs, _ = self._ordered_batch_texts_locked(batch.batch_id)
+                outcomes.append(
+                    FlushOutcome(
+                        batch=batch,
+                        event_seqs=event_seqs,
+                        route_stage=batch.route_stage,
+                        staff_case_id=batch.staff_case_id,
+                        same_case_reason="recovered_uncommitted_flush",
+                    )
+                )
+            return outcomes
+
     def flush_batch(self, batch_id: int, *, now_epoch: float | None = None) -> FlushOutcome | None:
         """Flush a single open batch immediately regardless of deadline."""
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             return self._flush_batch_locked(batch_id, now_epoch=now_val)
 
-    def flush_due_batches(self, *, now_epoch: float | None = None) -> list[FlushOutcome]:
-        """Flush all open batches whose flush_at_epoch <= now, returning their outcomes."""
+    def flush_due_batches(
+        self, *, now_epoch: float | None = None, limit: int | None = None
+    ) -> list[FlushOutcome]:
+        """Flush open batches whose flush_at_epoch <= now, returning their outcomes."""
         with self._lock:
+            if limit is not None and int(limit) <= 0:
+                return []
             now_val = float(self._clock() if now_epoch is None else now_epoch)
-            due_rows = self._conn.execute(
-                """
+            sql = """
                 SELECT batch_id FROM merge_batches
                 WHERE status = 'open' AND flush_at_epoch <= ?
                 ORDER BY flush_at_epoch ASC, batch_id ASC
-                """,
-                (now_val,),
-            ).fetchall()
+            """
+            params: list[Any] = [now_val]
+            if limit is not None:
+                sql += " LIMIT ?"
+                params.append(int(limit))
+            due_rows = self._conn.execute(sql, params).fetchall()
             outcomes: list[FlushOutcome] = []
             for row in due_rows:
                 outcome = self._flush_batch_locked(int(row["batch_id"]), now_epoch=now_val)

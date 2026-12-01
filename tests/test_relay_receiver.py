@@ -942,6 +942,41 @@ class RelayReceiverTests(unittest.TestCase):
         self.assertIsNone(getattr(relay_receiver.app.state, "service_monitor", None))
         self.assertIsNone(getattr(relay_receiver.app.state, "relay_store", None))
 
+    def test_lifespan_retains_baseline_index_dir_and_tier2_enabled_after_cold_start_skip(self):
+        root = Path(self.tmpdir.name) / "cold-tier2"
+        db_path = root / "support.db"
+        baseline_dir = root / "bundled-index"
+        baseline_dir.mkdir(parents=True, exist_ok=True)
+        (baseline_dir / "docstore.json").write_text("{}", encoding="utf-8")
+        models_path = root / "models.json"
+        models_path.write_text('{"version": 1, "providers": [], "models": [], "slots": {}}', encoding="utf-8")
+        captured: dict[str, object] = {}
+
+        async def run_cold_start():
+            with (
+                patch.dict(os.environ, {"SUPPORT_MODELS_CONFIG_PATH": str(models_path)}),
+                patch.object(relay_receiver, "_AUTH_TOKEN", "lifespan-token"),
+                patch.object(relay_receiver, "_INGEST_TOKEN", ""),
+                patch.object(relay_receiver, "_ADMIN_TOKEN", ""),
+                patch.object(relay_receiver, "_LOG_PATH", self.log_path),
+                patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(db_path)),
+                patch.object(relay_receiver, "_SUPPORT_INDEX_DIR_RAW", str(baseline_dir)),
+                patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", True),
+                patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+            ):
+                async with relay_receiver._lifespan(relay_receiver.app):
+                    resp = relay_receiver.app.state.support_responder
+                    captured["knowledge_responder"] = resp.knowledge_responder
+                    captured["baseline_index_dir"] = resp.baseline_index_dir
+                    captured["runtime_index_dir"] = resp.runtime_index_dir
+                    captured["tier2_enabled"] = resp.tier2_enabled
+
+        asyncio.run(run_cold_start())
+        self.assertIsNone(captured["knowledge_responder"])
+        self.assertEqual(captured["baseline_index_dir"], baseline_dir)
+        self.assertEqual(captured["runtime_index_dir"], db_path.parent / "index_v2")
+        self.assertTrue(captured["tier2_enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

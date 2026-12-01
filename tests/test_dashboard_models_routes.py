@@ -250,6 +250,184 @@ class TestDashboardModelsRoutes(unittest.TestCase):
         self.assertIn(f'role="alert">{"M" * 200}</p>', page.text)
         self.assertNotIn(f'role="alert">{"M" * 201}', page.text)
 
+    def test_saving_rag_embedding_hot_activates_cold_started_tier2_responder(self) -> None:
+        import asyncio
+        from unittest import mock
+        from support_backend.filters import classify_message
+        from support_backend.knowledge import Tier2Result
+        from support_backend.presets import PresetCatalog
+        from support_backend.responder import SupportResponder
+
+        tmp_path = Path(self._tmp.name)
+        baseline_index = tmp_path / "bundled_index_v2"
+        baseline_index.mkdir()
+        (baseline_index / "docstore.json").write_text("{}", encoding="utf-8")
+        runtime_index = tmp_path / "runtime_index_v2"  # Not yet built on disk
+
+        responder = SupportResponder(
+            store=self.store,
+            preset_catalog=PresetCatalog(presets=()),
+            model_router=self.router,
+            knowledge_responder=None,
+            clarify_generator=None,
+            runtime_index_dir=runtime_index,
+            baseline_index_dir=baseline_index,
+            tier2_enabled=True,
+        )
+        self.client.app.state.support_responder = responder
+
+        # Prepare a sample flushed question batch to test live Tier 2 triage before vs after save.
+        ing = self.store.ingest_event(
+            {"to_user": "gh_lib", "from_user": "o_hot", "msg_type": "text", "msg_id": "hot-1", "content": "静音舱怎么预约"},
+            classify_message("text", "静音舱怎么预约"),
+        )
+        outcome = self.store.prepare_immediate_generation(ing.batch.batch_id, ing.batch.generation)
+        assert outcome is not None
+
+        # Cold-start: knowledge_responder is None -> returns tier2_unavailable_fallback.
+        before_plan = asyncio.run(responder.triage(outcome))
+        self.assertEqual(before_plan.stage_path, "tier2_unavailable_fallback")
+
+        init_calls: list[dict[str, object]] = []
+
+        def fake_t2_ctor(**kwargs):
+            init_calls.append(kwargs)
+            obj = mock.MagicMock()
+            obj.index_dir = Path(kwargs["index_dir"])
+            obj.generate_clarify_question = lambda q, p: "请问您咨询哪个校区？"
+            obj.query.return_value = Tier2Result(
+                outcome="answered",
+                reply_text="静音舱可通过图书馆小程序提前预约。",
+                source_url="https://www.lib.stu.edu.cn/cabin",
+                section_title="静音舱预约",
+            )
+            return obj
+
+        with mock.patch("support_backend.responder.Tier2KnowledgeResponder", side_effect=fake_t2_ctor):
+            # 1) Save provider + embedding model before slot binding -> not ready yet.
+            r_prov = self.client.post(
+                "/dashboard/admin/models/provider/save",
+                headers=self.admin_headers,
+                data={
+                    "id": "p_emb",
+                    "name": "Embedding Gateway",
+                    "protocol": "openai_chat",
+                    "base_url": "https://emb.example.com/v1",
+                    "api_key": "sk-emb-secret-9999",
+                    "default_timeout_seconds": "20",
+                    "enabled": "1",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(r_prov.status_code, 303)
+            r_mod = self.client.post(
+                "/dashboard/admin/models/model/save",
+                headers=self.admin_headers,
+                data={
+                    "id": "m_emb",
+                    "name": "BGE M3",
+                    "provider_id": "p_emb",
+                    "model_name": "BAAI/bge-m3",
+                    "cap": ["embedding"],
+                    "enabled": "1",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(r_mod.status_code, 303)
+            self.assertIsNone(responder.knowledge_responder)
+            self.assertEqual(init_calls, [])
+
+            # 2) Bind rag_embedding slot -> immediately hot-activates against baseline_index_dir
+            # without clobbering runtime_index_dir.
+            r_slot = self.client.post(
+                "/dashboard/admin/models/slots",
+                headers=self.admin_headers,
+                data={"slot_rag_embedding_primary": "m_emb"},
+                follow_redirects=False,
+            )
+            self.assertEqual(r_slot.status_code, 303)
+            self.assertIn("result=slots-saved", r_slot.headers["location"])
+            self.assertIsNotNone(responder.knowledge_responder)
+            self.assertIsNotNone(responder.clarify_generator)
+            self.assertEqual(len(init_calls), 1)
+            self.assertEqual(Path(init_calls[0]["index_dir"]), baseline_index)
+            self.assertEqual(responder.runtime_index_dir, runtime_index)
+
+            after_plan = asyncio.run(responder.triage(outcome))
+            self.assertEqual(after_plan.stage_path, "tier2_short")
+            self.assertIn("静音舱", after_plan.reply_text)
+
+            # 3) Re-enabling a previously disabled embedding model via /model/save hot-activates too.
+            responder.knowledge_responder = None
+            responder.clarify_generator = None
+            self.registry.upsert_model(
+                {
+                    "id": "m_emb",
+                    "name": "BGE M3",
+                    "provider_id": "p_emb",
+                    "model_name": "BAAI/bge-m3",
+                    "capabilities": ["embedding"],
+                    "enabled": False,
+                }
+            )
+            r_reenable_m = self.client.post(
+                "/dashboard/admin/models/model/save",
+                headers=self.admin_headers,
+                data={
+                    "id": "m_emb",
+                    "name": "BGE M3",
+                    "provider_id": "p_emb",
+                    "model_name": "BAAI/bge-m3",
+                    "cap": ["embedding"],
+                    "enabled": "1",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(r_reenable_m.status_code, 303)
+            self.assertIsNotNone(responder.knowledge_responder)
+
+            # 4) Re-enabling a previously disabled provider via /provider/save hot-activates too.
+            responder.knowledge_responder = None
+            responder.clarify_generator = None
+            self.registry.upsert_provider(
+                provider_id="p_emb",
+                name="Embedding Gateway",
+                protocol="openai_chat",
+                base_url="https://emb.example.com/v1",
+                api_key="sk-emb-secret-9999",
+                enabled=False,
+            )
+            r_reenable_p = self.client.post(
+                "/dashboard/admin/models/provider/save",
+                headers=self.admin_headers,
+                data={
+                    "id": "p_emb",
+                    "name": "Embedding Gateway",
+                    "protocol": "openai_chat",
+                    "base_url": "https://emb.example.com/v1",
+                    "api_key": "",
+                    "default_timeout_seconds": "20",
+                    "enabled": "1",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(r_reenable_p.status_code, 303)
+            self.assertIsNotNone(responder.knowledge_responder)
+
+            # 5) Respect tier2_enabled=False: saving slots must NOT initialize Tier 2.
+            responder.knowledge_responder = None
+            responder.tier2_enabled = False
+            calls_before = len(init_calls)
+            r_disabled = self.client.post(
+                "/dashboard/admin/models/slots",
+                headers=self.admin_headers,
+                data={"slot_rag_embedding_primary": "m_emb"},
+                follow_redirects=False,
+            )
+            self.assertEqual(r_disabled.status_code, 303)
+            self.assertIsNone(responder.knowledge_responder)
+            self.assertEqual(len(init_calls), calls_before)
+
 
 if __name__ == "__main__":
     unittest.main()

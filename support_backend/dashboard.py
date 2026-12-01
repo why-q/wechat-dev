@@ -12,6 +12,7 @@ from email.policy import default as email_default_policy
 from functools import lru_cache
 import hashlib
 import hmac
+import logging
 import os
 from pathlib import Path
 import re
@@ -75,7 +76,7 @@ from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
 from .eval_workspace import EvalWorkspace
 from .knowledge import _is_explicit_file_config_active
 from .llm_client import UnifiedModelRouter
-from .model_config import CANONICAL_SLOTS, SLOT_PRESET_WORKFLOW, ModelRegistry
+from .model_config import CANONICAL_SLOTS, SLOT_PRESET_WORKFLOW, SLOT_RAG_EMBEDDING, ModelRegistry
 from .monitor import (
     AI_DEEP_SERVICE_KEYS,
     BUILTIN_SERVICE_KEYS,
@@ -112,6 +113,7 @@ _PAGE_SIZE_COOKIE_NAME = "library_dashboard_page_size"
 _THEME_TTL_SECONDS = 365 * 24 * 3600
 _VALID_THEMES = frozenset({"system", "light", "dark"})
 _MAX_REPLY_UTF8_BYTES = 1800
+_LOGGER = logging.getLogger("uvicorn.error")
 
 _ADMIN_ALLOWLIST_SCRIPT = (
     "(function(){"
@@ -2102,8 +2104,12 @@ def _rag_paths_from_request(
         if (runtime_index_dir / "docstore.json").is_file():
             active_index_dir = runtime_index_dir
         else:
-            index_raw = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
-            active_index_dir = Path(index_raw) if index_raw else None
+            baseline_index_dir = getattr(responder, "baseline_index_dir", None)
+            if isinstance(baseline_index_dir, Path):
+                active_index_dir = baseline_index_dir
+            else:
+                index_raw = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
+                active_index_dir = Path(index_raw) if index_raw else None
     elif (runtime_index_dir / "docstore.json").is_file() and active_index_dir != runtime_index_dir:
         active_index_dir = runtime_index_dir
 
@@ -5004,6 +5010,28 @@ def create_dashboard_router(
             headers=_PAGE_SECURITY_HEADERS,
         )
 
+    async def _maybe_activate_tier2_knowledge(
+        request: Request, router_obj: UnifiedModelRouter
+    ) -> None:
+        responder = _responder_from_request(request)
+        if responder is None or getattr(responder, "knowledge_responder", None) is not None:
+            return
+        if not getattr(responder, "tier2_enabled", True):
+            return
+        reload_fn = getattr(responder, "reload_knowledge_index", None)
+        if not callable(reload_fn):
+            return
+        if not await asyncio.to_thread(router_obj.is_slot_ready, SLOT_RAG_EMBEDDING):
+            return
+        store = _store_from_request(request)
+        _, _, _, active_index_dir, _, _ = _rag_paths_from_request(request, store)
+        if active_index_dir is None or not (active_index_dir / "docstore.json").is_file():
+            return
+        try:
+            await asyncio.to_thread(reload_fn, active_index_dir)
+        except Exception as exc:
+            _LOGGER.warning("Tier 2 knowledge hot-activation failed: reason=%s", type(exc).__name__)
+
     @router.post("/dashboard/admin/models/slots")
     async def admin_models_save_slots(request: Request) -> Response:
         _, error = await _auth(request, require_admin=True)
@@ -5014,7 +5042,7 @@ def create_dashboard_router(
         form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=64)
         if form is None:
             return _plain_error(400, "invalid form")
-        reg, _ = _model_registry_and_router_from_request(request)
+        reg, router_obj = _model_registry_and_router_from_request(request)
         raw_slots: dict[str, dict[str, Any]] = {}
         for slot_name in CANONICAL_SLOTS:
             primary = form.get(f"slot_{slot_name}_primary", "").strip()
@@ -5028,6 +5056,7 @@ def create_dashboard_router(
             return _redirect_models("error", msg=str(exc))
         except Exception:
             return _redirect_models("error")
+        await _maybe_activate_tier2_knowledge(request, router_obj)
         return _redirect_models("slots-saved")
 
     @router.post("/dashboard/admin/models/model/save")
@@ -5040,7 +5069,7 @@ def create_dashboard_router(
         form = await _read_form_multidict(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=32)
         if form is None:
             return _plain_error(400, "invalid form")
-        reg, _ = _model_registry_and_router_from_request(request)
+        reg, router_obj = _model_registry_and_router_from_request(request)
 
         def _first(key: str, default: str = "") -> str:
             vals = form.get(key)
@@ -5066,6 +5095,7 @@ def create_dashboard_router(
             return _redirect_models("error", msg=str(exc))
         except Exception:
             return _redirect_models("error")
+        await _maybe_activate_tier2_knowledge(request, router_obj)
         return _redirect_models("model-saved")
 
     @router.post("/dashboard/admin/models/model/delete")
@@ -5097,7 +5127,7 @@ def create_dashboard_router(
         form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=16)
         if form is None:
             return _plain_error(400, "invalid form")
-        reg, _ = _model_registry_and_router_from_request(request)
+        reg, router_obj = _model_registry_and_router_from_request(request)
         try:
             timeout_raw = form.get("default_timeout_seconds", "").strip()
             protocol = form.get("protocol", "openai_chat").strip().lower()
@@ -5117,6 +5147,7 @@ def create_dashboard_router(
             return _redirect_models("error", msg=str(exc))
         except Exception:
             return _redirect_models("error")
+        await _maybe_activate_tier2_knowledge(request, router_obj)
         return _redirect_models("provider-saved")
 
     @router.post("/dashboard/admin/models/provider/delete")
