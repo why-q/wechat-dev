@@ -944,9 +944,14 @@ async def receive_forwarded_wechat(
 
     client_ip = request.client.host if request.client else ""
     store = _get_store(request.app)
-    duplicate, seq = await asyncio.to_thread(store.record_event, payload, client_ip=client_ip)
+    duplicate, relay_seq = await asyncio.to_thread(store.record_event, payload, client_ip=client_ip)
     pipeline = _get_support_pipeline(request.app)
     support_store_ref = pipeline.store if pipeline is not None else None
+    ingest_result = None
+    if pipeline is not None:
+        ingest_result = await asyncio.to_thread(pipeline.ingest_sync, payload, client_ip=client_ip)
+        background_tasks.add_task(pipeline.process_ingest_side_effects, ingest_result, payload)
+    log_seq = ingest_result.seq if ingest_result is not None else relay_seq
 
     wx_headers = payload.get("wx_headers")
     wx_source = ""
@@ -965,13 +970,14 @@ async def receive_forwarded_wechat(
     log_info(
         "relay",
         "wechat.inbound",
-        f"接收微信回调（seq={seq}，type={safe_msg_type}，duplicate={str(duplicate).lower()}）",
+        f"接收微信回调（seq={log_seq}，type={safe_msg_type}，duplicate={str(duplicate).lower()}）",
         flow_stage="微信云托管 → 入站接收",
-        seq=seq,
+        seq=log_seq,
         detail={
             "msg_type": safe_msg_type,
             "transport": safe_transport,
             "duplicate": duplicate,
+            "relay_seq": relay_seq,
             "wx_source": wx_source or "-",
             "reader_hash": mask_reader_id(from_user),
             "text_len": len(content_raw),
@@ -982,9 +988,10 @@ async def receive_forwarded_wechat(
     log_debug(
         "relay",
         "wechat.inbound.detail",
-        f"微信回调元信息详情（seq={seq}）",
-        seq=seq,
+        f"微信回调元信息详情（seq={log_seq}）",
+        seq=log_seq,
         detail={
+            "relay_seq": relay_seq,
             "event": _safe_token(event_raw),
             "has_msg_id": has_msg_id,
             "wx_header_keys": wx_header_keys,
@@ -993,8 +1000,9 @@ async def receive_forwarded_wechat(
         store=support_store_ref,
     )
     _LOGGER.info(
-        "Relay event accepted: seq=%d msg_type=%s transport=%s duplicate=%s wx_source=%s",
-        seq,
+        "Relay event accepted: seq=%d relay_seq=%d msg_type=%s transport=%s duplicate=%s wx_source=%s",
+        log_seq,
+        relay_seq,
         safe_msg_type,
         safe_transport,
         str(duplicate).lower(),
@@ -1002,18 +1010,14 @@ async def receive_forwarded_wechat(
         extra={"_runtime_log_recorded": True},
     )
 
-    if pipeline is not None:
-        ingest_result = await asyncio.to_thread(pipeline.ingest_sync, payload, client_ip=client_ip)
-        background_tasks.add_task(pipeline.process_ingest_side_effects, ingest_result, payload)
-
     if not duplicate and msg_type == "text" and _DIRECT_ECHO_TEXT and from_user:
-        background_tasks.add_task(_run_direct_echo, seq, from_user, _DIRECT_ECHO_TEXT)
+        background_tasks.add_task(_run_direct_echo, log_seq, from_user, _DIRECT_ECHO_TEXT)
 
     response_payload: dict[str, Any] = {
         "ok": True,
         "accepted": True,
         "duplicate": duplicate,
-        "seq": seq,
+        "seq": relay_seq,
     }
     if not duplicate and msg_type == "text" and _CLOUD_ECHO_TEXT:
         response_payload["cloud_test_reply"] = _CLOUD_ECHO_TEXT
