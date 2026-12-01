@@ -17,6 +17,11 @@ import re
 from typing import Any
 from urllib.parse import urlencode
 
+from .db import (
+    DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
+    DEFAULT_LOG_MAX_ROWS,
+    DEFAULT_LOG_RETENTION_SECONDS,
+)
 from .runtime_logs import (
     LOG_COMPONENT_LABELS,
     VALID_LOG_LEVELS,
@@ -215,12 +220,13 @@ LOGS_SCRIPT: str = (
     "if(!on&&statusEl)statusEl.textContent='';"
     "}"
     "function clearTimer(){if(timer){clearTimeout(timer);timer=null;}}"
-    "function scheduleNext(){clearTimer();if(liveOn&&!document.hidden){timer=setTimeout(poll,5000);}}"
+    "function scheduleNext(delay){clearTimer();if(liveOn&&!document.hidden){timer=setTimeout(poll,delay||5000);}}"
     "function poll(){"
     "if(!liveOn||!liveBtn||document.hidden||inFlight||!window.fetch)return;"
     "var baseUrl=liveBtn.getAttribute('data-feed-url')||'/dashboard/admin/logs/feed';"
     "var sep=baseUrl.indexOf('?')>=0?'&':'?';"
     "var url=baseUrl+sep+'after_id='+encodeURIComponent(String(latestId));"
+    "var nextDelay=5000;"
     "inFlight=true;"
     "fetch(url,{credentials:'same-origin',cache:'no-store'})"
     ".then(function(res){"
@@ -233,12 +239,20 @@ LOGS_SCRIPT: str = (
     "})"
     ".then(function(data){"
     "if(!data)return;"
-    "var nextId=parseInt(String(data.latest_log_id||0),10)||0;"
+    "var items=Array.isArray(data.items)?data.items:[];"
+    "var maxItemId=0;"
+    "items.forEach(function(it){var lid=parseInt(String((it&&it.log_id)||0),10)||0;if(lid>maxItemId)maxItemId=lid;});"
+    "var hasMore=data.has_more===true;"
+    "var serverLatestId=parseInt(String(data.latest_log_id||0),10)||0;"
+    "var prevId=latestId;"
+    "var nextId=hasMore?maxItemId:(serverLatestId>maxItemId?serverLatestId:maxItemId);"
     "if(nextId>latestId){latestId=nextId;liveBtn.setAttribute('data-latest-id',String(latestId));}"
+    "if(hasMore&&latestId>prevId){nextDelay=250;}"
     "updateCounts(data.counts_by_level,data.counts_24h);"
     "var added=0;"
-    "if(list&&Array.isArray(data.items)&&data.items.length){"
-    "data.items.forEach(function(it){"
+    "if(list&&items.length){"
+    "items.forEach(function(it){"
+    "if(!it)return;"
     "var lidNum=parseInt(String(it.log_id||'0'),10)||0;"
     "if(lidNum&&list.querySelector('[data-log-id=\"'+lidNum+'\"]'))return;"
     "var node=buildEntry(it);"
@@ -259,7 +273,7 @@ LOGS_SCRIPT: str = (
     "})"
     ".finally(function(){"
     "inFlight=false;"
-    "scheduleNext();"
+    "scheduleNext(nextDelay);"
     "});"
     "}"
     "if(liveBtn){"
@@ -1520,6 +1534,23 @@ def _render_trace_banner(
     )
 
 
+def _format_retention_duration(seconds: float, *, default: float) -> str:
+    parsed = _safe_float(seconds, default)
+    secs = max(60.0, default if parsed is None else parsed)
+    if secs >= 86400.0:
+        days = secs / 86400.0
+        if abs(days - round(days)) < 1e-6:
+            return f"{int(round(days))} 天"
+        return f"{days:.1f} 天"
+    if secs >= 3600.0:
+        hours = secs / 3600.0
+        if abs(hours - round(hours)) < 1e-6:
+            return f"{int(round(hours))} 小时"
+        return f"{hours:.1f} 小时"
+    mins = max(1, int(round(secs / 60.0)))
+    return f"{mins} 分钟"
+
+
 def _render_controls_panel(
     *,
     level: str,
@@ -1538,6 +1569,9 @@ def _render_controls_panel(
     total_pages: int,
     latest_log_id: int,
     component_counts: Mapping[str, int],
+    retention_seconds: float = DEFAULT_LOG_RETENTION_SECONDS,
+    debug_retention_seconds: float = DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
+    max_rows: int = DEFAULT_LOG_MAX_ROWS,
 ) -> str:
     hidden_inputs: list[str] = [
         f'<input type="hidden" name="level" value="{_escape(level)}" />'
@@ -1698,13 +1732,22 @@ def _render_controls_panel(
         "</details>"
     )
 
+    retention_label = _format_retention_duration(
+        retention_seconds, default=DEFAULT_LOG_RETENTION_SECONDS
+    )
+    debug_retention_label = _format_retention_duration(
+        debug_retention_seconds, default=DEFAULT_LOG_DEBUG_RETENTION_SECONDS
+    )
+    parsed_max_rows = _safe_int(max_rows, DEFAULT_LOG_MAX_ROWS)
+    clean_max_rows = max(100, DEFAULT_LOG_MAX_ROWS if parsed_max_rows is None else parsed_max_rows)
+
     purge_popover = (
         '<details class="trash-confirm logs-purge-menu">'
         '<summary class="button button--xs button--danger-quiet">清理日志</summary>'
         '<div class="trash-confirm-popover logs-purge-popover">'
         f'<form class="logs-purge-option" method="post" action="{LOGS_PURGE_PATH}">'
         '<input type="hidden" name="action" value="expired" />'
-        '<p class="logs-purge-desc">按留存策略清理超期记录（常规 7 天 / DEBUG 3 天）及超上限旧日志。</p>'
+        f'<p class="logs-purge-desc">按留存策略清理超期记录（常规 {_escape(retention_label)} / DEBUG {_escape(debug_retention_label)}）及超过 {clean_max_rows:,} 条上限的旧日志。</p>'
         '<button type="submit" class="button button--xs button--quiet">清理过期日志</button>'
         "</form>"
         f'<form class="logs-purge-option" method="post" action="{LOGS_PURGE_PATH}">'
@@ -1909,6 +1952,9 @@ def render_admin_logs_page(
     order: str = "desc",
     page: int = 1,
     page_size: int = 50,
+    retention_seconds: float = DEFAULT_LOG_RETENTION_SECONDS,
+    debug_retention_seconds: float = DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
+    max_rows: int = DEFAULT_LOG_MAX_ROWS,
     notice: str = "",
     notice_kind: str = "info",
 ) -> str:
@@ -2008,6 +2054,9 @@ def render_admin_logs_page(
         total_pages=total_pages,
         latest_log_id=latest_log_id,
         component_counts=component_counts,
+        retention_seconds=retention_seconds,
+        debug_retention_seconds=debug_retention_seconds,
+        max_rows=max_rows,
     )
 
     if serialized_items:
