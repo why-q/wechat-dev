@@ -87,6 +87,7 @@ class TriagePlan:
     target_staff_case_id: int | None = None
     append_to_staff_case: bool = False
     close_case_on_ack: bool = False
+    allow_closed_case_reopen: bool = True
 
 
 class SupportResponder:
@@ -208,6 +209,7 @@ class SupportResponder:
         create_staff_todo: bool = True,
         reply_text: str | None = None,
         consume_clarification: bool | None = None,
+        allow_closed_case_reopen: bool = True,
     ) -> TriagePlan:
         effective_reply = (
             reply_text
@@ -229,6 +231,7 @@ class SupportResponder:
             ),
             create_staff_todo=create_staff_todo,
             staff_summary=combined_question[:120] if create_staff_todo else "",
+            allow_closed_case_reopen=allow_closed_case_reopen,
         )
 
     async def triage(self, outcome: FlushOutcome) -> TriagePlan:
@@ -360,9 +363,25 @@ class SupportResponder:
                 staff_case_kind="emergency",
             )
 
+        active_status = (
+            str(active_case.get("status") or "").strip().lower()
+            if active_case is not None
+            else ""
+        )
+        allow_closed_case_reopen = not (
+            active_case is not None
+            and (
+                active_status in ("open", "replied")
+                or (
+                    active_status == "closed"
+                    and case_relation == "new_topic"
+                    and rel_conf_ok
+                )
+            )
+        )
+
         if active_case is not None and case_relation:
             active_case_id = int(active_case["case_id"])
-            active_status = str(active_case.get("status") or "").strip().lower()
             if case_relation == "same_case_ack" and rel_conf_ok and active_status in ("replied", "closed"):
                 return TriagePlan(
                     stage_path="decision_case_ack_close",
@@ -398,7 +417,6 @@ class SupportResponder:
         elif active_case is not None and decision_route in ("timeout", "error", "unconfigured"):
             # Layer 2 conservative fallback when decision model is unavailable:
             # only explicit follow-up markers or clear keyword overlap attach to the active case.
-            active_status = str(active_case.get("status") or "").strip().lower()
             continuation_window = (
                 0.0
                 if active_status == "open"
@@ -432,6 +450,8 @@ class SupportResponder:
                     target_staff_case_id=active_case_id,
                     append_to_staff_case=True,
                 )
+            if active_status == "closed":
+                allow_closed_case_reopen = False
 
         if decision_route == "staff_action":
             return self._fallback_plan(
@@ -444,6 +464,7 @@ class SupportResponder:
                 decision_confidence=decision_confidence,
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=True,
+                allow_closed_case_reopen=allow_closed_case_reopen,
             )
 
         if decision_route == "unknown":
@@ -471,8 +492,9 @@ class SupportResponder:
                     decision_confidence=decision_confidence,
                     decision_duration_ms=decision_duration_ms,
                     create_staff_todo=True,
+                    allow_closed_case_reopen=allow_closed_case_reopen,
                 )
-            if reader_id:
+            if reader_id and allow_closed_case_reopen:
                 recent_match = await asyncio.to_thread(
                     self.store.find_recent_closed_matching_case,
                     account_id=account_id,
@@ -504,6 +526,7 @@ class SupportResponder:
                 decision_confidence=decision_confidence,
                 decision_duration_ms=decision_duration_ms,
                 set_clarification_prompt=clarify_q,
+                allow_closed_case_reopen=allow_closed_case_reopen,
             )
 
         if decision_route == "public_qa" and decision_preset_id and decision_preset_id != "none":
@@ -540,6 +563,7 @@ class SupportResponder:
             decision_preset_id=decision_preset_id,
             decision_confidence=decision_confidence,
             decision_duration_ms=decision_duration_ms,
+            allow_closed_case_reopen=allow_closed_case_reopen,
         )
 
     def _call_decision_model(
@@ -656,6 +680,7 @@ class SupportResponder:
         decision_preset_id: str,
         decision_confidence: float | None,
         decision_duration_ms: int | None,
+        allow_closed_case_reopen: bool = True,
     ) -> TriagePlan:
         fallback_kwargs: dict[str, Any] = {
             "clarified_already": clarified_already,
@@ -664,6 +689,7 @@ class SupportResponder:
             "decision_preset_id": decision_preset_id,
             "decision_confidence": decision_confidence,
             "decision_duration_ms": decision_duration_ms,
+            "allow_closed_case_reopen": allow_closed_case_reopen,
         }
         if self.knowledge_responder is None:
             return self._fallback_plan(
@@ -805,16 +831,34 @@ class SupportResponder:
         elif plan.create_staff_todo and reader_id:
             # Prefer reopening a recently closed matching case to preserve continuous conversation context.
             reopened = None
-            if plan.staff_case_kind == "staff_todo":
-                reopened = await asyncio.to_thread(
-                    self.store.reopen_recent_closed_staff_case_if_matching,
-                    account_id=account_id,
-                    reader_id=reader_id,
-                    merged_text=plan.combined_question,
-                    source_batch_id=batch_id,
-                    source_event_seq=source_event_seq,
-                    reopen_window_seconds=self.closed_reopen_window_seconds,
-                )
+            if plan.staff_case_kind == "staff_todo" and plan.allow_closed_case_reopen:
+                match_text = (outcome.batch.merged_text or "").strip() or plan.combined_question
+                if match_text != plan.combined_question:
+                    matched = await asyncio.to_thread(
+                        self.store.find_recent_closed_matching_case,
+                        account_id=account_id,
+                        reader_id=reader_id,
+                        merged_text=match_text,
+                        reopen_window_seconds=self.closed_reopen_window_seconds,
+                    )
+                    if matched is not None:
+                        reopened = await asyncio.to_thread(
+                            self.store.append_followup_to_staff_case,
+                            matched[0],
+                            merged_text=plan.combined_question,
+                            source_batch_id=batch_id,
+                            source_event_seq=source_event_seq,
+                        )
+                else:
+                    reopened = await asyncio.to_thread(
+                        self.store.reopen_recent_closed_staff_case_if_matching,
+                        account_id=account_id,
+                        reader_id=reader_id,
+                        merged_text=plan.combined_question,
+                        source_batch_id=batch_id,
+                        source_event_seq=source_event_seq,
+                        reopen_window_seconds=self.closed_reopen_window_seconds,
+                    )
             if reopened is not None:
                 created_case_id = reopened.case_id
                 reopened_existing = True
