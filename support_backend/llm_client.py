@@ -17,6 +17,7 @@ from .model_config import (
     ModelRegistry,
     ResolvedModel,
 )
+from .runtime_logs import log_debug, log_error, log_info, log_warning
 from .shared import extract_json_object
 
 _LOGGER = logging.getLogger("uvicorn.error")
@@ -438,7 +439,38 @@ class UnifiedModelRouter:
                         "duration_ms": dur_ms,
                     }
                 )
+                log_debug(
+                    "llm",
+                    "llm.call_ok",
+                    f"模型对话调用成功：{resolved.id}（slot={slot_name}）",
+                    duration_ms=dur_ms,
+                    detail={
+                        "slot": slot_name,
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "protocol": resolved.protocol,
+                        "attempt": idx + 1,
+                        "total_candidates": len(candidates),
+                        "json_mode": json_mode,
+                    },
+                )
                 if idx > 0:
+                    log_info(
+                        "llm",
+                        "llm.failover_ok",
+                        f"模型路由备选接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
+                        flow_stage="模型路由 → 备选模型接管",
+                        duration_ms=dur_ms,
+                        detail={
+                            "slot": slot_name,
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "attempt": idx + 1,
+                            "total_candidates": len(candidates),
+                        },
+                        also_stdlib=False,
+                    )
                     _LOGGER.info(
                         "Model failover succeeded: slot=%s used_model=%s attempt=%d/%d duration_ms=%d",
                         slot_name,
@@ -446,6 +478,7 @@ class UnifiedModelRouter:
                         idx + 1,
                         len(candidates),
                         dur_ms,
+                        extra={"_runtime_log_recorded": True},
                     )
                 return ChatCallResult(
                     content=content,
@@ -470,6 +503,23 @@ class UnifiedModelRouter:
                         "duration_ms": dur_ms,
                     }
                 )
+                log_warning(
+                    "llm",
+                    "llm.candidate_failed",
+                    f"模型候选调用失败：{resolved.id}（slot={slot_name}，code={code}，第 {idx + 1}/{len(candidates)}）",
+                    flow_stage="模型路由 → 候选失败",
+                    duration_ms=dur_ms,
+                    detail={
+                        "slot": slot_name,
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "protocol": resolved.protocol,
+                        "attempt": idx + 1,
+                        "total_candidates": len(candidates),
+                        "code": code,
+                    },
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Model call failed: slot=%s model=%s attempt=%d/%d code=%s duration_ms=%d",
                     slot_name,
@@ -478,8 +528,21 @@ class UnifiedModelRouter:
                     len(candidates),
                     code,
                     dur_ms,
+                    extra={"_runtime_log_recorded": True},
                 )
 
+        log_error(
+            "llm",
+            "llm.all_failed",
+            f"槽位 {slot_name} 全部 {len(candidates)} 个对话候选模型失败（last={last_code}）",
+            flow_stage="模型路由 → 全部候选失败",
+            detail={
+                "slot": slot_name,
+                "total_candidates": len(candidates),
+                "last_code": last_code,
+                "attempts": attempts,
+            },
+        )
         raise ModelRouterError(
             last_code,
             f"槽位 {slot_name} 全部 {len(candidates)} 个候选模型调用失败（last={last_code}）",
@@ -547,7 +610,38 @@ class UnifiedModelRouter:
                         "duration_ms": dur_ms,
                     }
                 )
+                log_debug(
+                    "llm",
+                    "llm.call_ok",
+                    f"模型向量调用成功：{resolved.id}（slot={slot_name}，batch={len(text_list)}）",
+                    duration_ms=dur_ms,
+                    detail={
+                        "slot": slot_name,
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "protocol": resolved.protocol,
+                        "attempt": idx + 1,
+                        "total_candidates": len(candidates),
+                        "batch_size": len(text_list),
+                    },
+                )
                 if idx > 0:
+                    log_info(
+                        "llm",
+                        "llm.failover_ok",
+                        f"向量模型备选接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
+                        flow_stage="模型路由 → 备选模型接管",
+                        duration_ms=dur_ms,
+                        detail={
+                            "slot": slot_name,
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "attempt": idx + 1,
+                            "total_candidates": len(candidates),
+                        },
+                        also_stdlib=False,
+                    )
                     _LOGGER.info(
                         "Model failover succeeded: slot=%s used_model=%s attempt=%d/%d duration_ms=%d",
                         slot_name,
@@ -555,6 +649,7 @@ class UnifiedModelRouter:
                         idx + 1,
                         len(candidates),
                         dur_ms,
+                        extra={"_runtime_log_recorded": True},
                     )
                 return vectors
             except Exception as exc:
@@ -571,6 +666,23 @@ class UnifiedModelRouter:
                         "duration_ms": dur_ms,
                     }
                 )
+                log_warning(
+                    "llm",
+                    "llm.candidate_failed",
+                    f"向量候选模型失败：{resolved.id}（slot={slot_name}，code={code}，第 {idx + 1}/{len(candidates)}）",
+                    flow_stage="模型路由 → 候选失败",
+                    duration_ms=dur_ms,
+                    detail={
+                        "slot": slot_name,
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "protocol": resolved.protocol,
+                        "attempt": idx + 1,
+                        "total_candidates": len(candidates),
+                        "code": code,
+                    },
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Model call failed: slot=%s model=%s attempt=%d/%d code=%s duration_ms=%d",
                     slot_name,
@@ -579,8 +691,21 @@ class UnifiedModelRouter:
                     len(candidates),
                     code,
                     dur_ms,
+                    extra={"_runtime_log_recorded": True},
                 )
 
+        log_error(
+            "llm",
+            "llm.all_failed",
+            f"槽位 {slot_name} 全部 {len(candidates)} 个向量候选模型失败（last={last_code}）",
+            flow_stage="模型路由 → 全部候选失败",
+            detail={
+                "slot": slot_name,
+                "total_candidates": len(candidates),
+                "last_code": last_code,
+                "attempts": attempts,
+            },
+        )
         raise ModelRouterError(
             last_code,
             f"槽位 {slot_name} 全部 {len(candidates)} 个候选模型调用失败（last={last_code}）",
@@ -599,6 +724,7 @@ class UnifiedModelRouter:
         if not candidates:
             raise DecisionClientError("unconfigured")
 
+        attempts: list[dict[str, Any]] = []
         last_reason = "error"
         for idx, resolved in enumerate(candidates):
             t0 = time.monotonic()
@@ -609,7 +735,38 @@ class UnifiedModelRouter:
                         state=state,
                         questions=questions,
                     )
-                    return answers, int(duration_ms)
+                    dur_ms = int(duration_ms)
+                    log_debug(
+                        "llm",
+                        "llm.call_ok",
+                        f"决策模型调用成功：{resolved.id}（protocol=systemone）",
+                        duration_ms=dur_ms,
+                        detail={
+                            "slot": slot_name,
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "attempt": idx + 1,
+                            "total_candidates": len(candidates),
+                        },
+                    )
+                    if idx > 0:
+                        log_info(
+                            "llm",
+                            "llm.failover_ok",
+                            f"决策备选模型接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
+                            flow_stage="模型路由 → 备选模型接管",
+                            duration_ms=dur_ms,
+                            detail={
+                                "slot": slot_name,
+                                "model_id": resolved.id,
+                                "provider_id": resolved.provider.id,
+                                "protocol": resolved.protocol,
+                                "attempt": idx + 1,
+                                "total_candidates": len(candidates),
+                            },
+                        )
+                    return answers, dur_ms
 
                 # Fallback or primary ordinary OpenAI Chat model doing strict JSON routing!
                 sys_prompt, usr_prompt = _build_chat_decision_prompts(
@@ -629,17 +786,76 @@ class UnifiedModelRouter:
                 parsed = extract_json_object(raw)
                 answers = _parse_chat_decision_json(parsed, questions)
                 duration_ms = int(round((time.monotonic() - t0) * 1000))
+                log_debug(
+                    "llm",
+                    "llm.call_ok",
+                    f"决策模型调用成功：{resolved.id}（protocol={resolved.protocol}）",
+                    duration_ms=duration_ms,
+                    detail={
+                        "slot": slot_name,
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "protocol": resolved.protocol,
+                        "attempt": idx + 1,
+                        "total_candidates": len(candidates),
+                    },
+                )
                 if idx > 0:
+                    log_info(
+                        "llm",
+                        "llm.failover_ok",
+                        f"决策备选模型接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
+                        flow_stage="模型路由 → 备选模型接管",
+                        duration_ms=duration_ms,
+                        detail={
+                            "slot": slot_name,
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "attempt": idx + 1,
+                            "total_candidates": len(candidates),
+                        },
+                        also_stdlib=False,
+                    )
                     _LOGGER.info(
                         "Tier 1b decision failover succeeded via OpenAI chat: model=%s attempt=%d/%d duration_ms=%d",
                         resolved.id,
                         idx + 1,
                         len(candidates),
                         duration_ms,
+                        extra={"_runtime_log_recorded": True},
                     )
                 return answers, duration_ms
             except DecisionClientError as exc:
+                dur_ms = int(round((time.monotonic() - t0) * 1000))
                 last_reason = exc.reason_code
+                attempts.append(
+                    {
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "protocol": resolved.protocol,
+                        "ok": False,
+                        "error": exc.reason_code,
+                        "duration_ms": dur_ms,
+                    }
+                )
+                log_warning(
+                    "llm",
+                    "llm.candidate_failed",
+                    f"决策候选模型失败：{resolved.id}（protocol={resolved.protocol}，code={exc.reason_code}，第 {idx + 1}/{len(candidates)}）",
+                    flow_stage="模型路由 → 候选失败",
+                    duration_ms=dur_ms,
+                    detail={
+                        "slot": slot_name,
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "protocol": resolved.protocol,
+                        "attempt": idx + 1,
+                        "total_candidates": len(candidates),
+                        "code": exc.reason_code,
+                    },
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Decision candidate failed: model=%s protocol=%s attempt=%d/%d reason=%s",
                     resolved.id,
@@ -647,9 +863,38 @@ class UnifiedModelRouter:
                     idx + 1,
                     len(candidates),
                     exc.reason_code,
+                    extra={"_runtime_log_recorded": True},
                 )
             except Exception as exc:
+                dur_ms = int(round((time.monotonic() - t0) * 1000))
                 last_reason = _safe_exc_code(exc)
+                attempts.append(
+                    {
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "protocol": resolved.protocol,
+                        "ok": False,
+                        "error": last_reason,
+                        "duration_ms": dur_ms,
+                    }
+                )
+                log_warning(
+                    "llm",
+                    "llm.candidate_failed",
+                    f"决策候选模型失败：{resolved.id}（protocol={resolved.protocol}，code={last_reason}，第 {idx + 1}/{len(candidates)}）",
+                    flow_stage="模型路由 → 候选失败",
+                    duration_ms=dur_ms,
+                    detail={
+                        "slot": slot_name,
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "protocol": resolved.protocol,
+                        "attempt": idx + 1,
+                        "total_candidates": len(candidates),
+                        "code": last_reason,
+                    },
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Decision candidate failed: model=%s protocol=%s attempt=%d/%d reason=%s",
                     resolved.id,
@@ -657,8 +902,21 @@ class UnifiedModelRouter:
                     idx + 1,
                     len(candidates),
                     last_reason,
+                    extra={"_runtime_log_recorded": True},
                 )
 
+        log_error(
+            "llm",
+            "llm.all_failed",
+            f"槽位 {slot_name} 全部 {len(candidates)} 个决策候选模型失败（last={last_reason}）",
+            flow_stage="模型路由 → 全部候选失败",
+            detail={
+                "slot": slot_name,
+                "total_candidates": len(candidates),
+                "last_code": last_reason,
+                "attempts": attempts,
+            },
+        )
         raise DecisionClientError(last_reason)
 
     def probe_model(self, model_id: str) -> dict[str, Any]:

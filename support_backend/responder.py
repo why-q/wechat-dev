@@ -24,6 +24,14 @@ from .knowledge import (
 from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_TIER1_DECISION
 from .presets import PresetCatalog
+from .runtime_logs import (
+    format_exception_detail,
+    log_debug,
+    log_error,
+    log_info,
+    log_warning,
+    mask_reader_id,
+)
 
 FALLBACK_TEMPLATE_REPLY = (
     "抱歉，当前自动客服暂无法准确确认您的具体情况。我们已为您登记至馆员待办队列，"
@@ -174,7 +182,20 @@ class SupportResponder:
                 try:
                     self.knowledge_responder.reload_from_dir(target)
                 except Exception as exc:
-                    _LOGGER.warning("Tier 2 knowledge reload failed: reason=%s", type(exc).__name__)
+                    log_warning(
+                        "tier2",
+                        "tier2.reload_failed",
+                        f"Tier 2 知识库热重载失败：{type(exc).__name__}",
+                        flow_stage="知识库 → 索引热重载失败",
+                        detail=format_exception_detail(exc),
+                        store=self.store,
+                        also_stdlib=False,
+                    )
+                    _LOGGER.warning(
+                        "Tier 2 knowledge reload failed: reason=%s",
+                        type(exc).__name__,
+                        extra={"_runtime_log_recorded": True},
+                    )
                     return False
                 if not preserve_runtime_dir:
                     self.runtime_index_dir = target
@@ -188,9 +209,20 @@ class SupportResponder:
                     model_router=self.model_router,
                 )
             except Exception as exc:
+                reason = getattr(exc, "code", type(exc).__name__)
+                log_warning(
+                    "tier2",
+                    "tier2.reload_failed",
+                    f"Tier 2 知识库冷启动加载失败：{reason}",
+                    flow_stage="知识库 → 索引热重载失败",
+                    detail={**format_exception_detail(exc), "reason": reason},
+                    store=self.store,
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Tier 2 knowledge cold-init reload failed: reason=%s",
-                    getattr(exc, "code", type(exc).__name__),
+                    reason,
+                    extra={"_runtime_log_recorded": True},
                 )
                 return False
             if self.clarify_generator is None:
@@ -250,7 +282,18 @@ class SupportResponder:
 
     async def triage(self, outcome: FlushOutcome) -> TriagePlan:
         """Determine the exact answer/clarify/fallback plan without mutating durable state."""
+        batch_id = outcome.batch.batch_id
+        source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
         if outcome.route_stage == "staff_case_appended":
+            log_debug(
+                "responder",
+                "triage.skipped_appended",
+                f"批次 #{batch_id} 已直追工单 #{outcome.staff_case_id}，跳过智能分诊",
+                seq=source_seq,
+                batch_id=batch_id,
+                case_id=outcome.staff_case_id,
+                store=self.store,
+            )
             return TriagePlan(
                 stage_path="staff_case_appended",
                 clarified_already=False,
@@ -274,9 +317,40 @@ class SupportResponder:
         with self._preset_lock:
             preset_catalog = self.preset_catalog
 
+        log_debug(
+            "responder",
+            "triage.start",
+            f"开始分诊批次 #{batch_id}（text_len={len(merged_text)}，clarified={clarified_already}）",
+            seq=source_seq,
+            batch_id=batch_id,
+            detail={
+                "text_len": len(merged_text),
+                "clarified_already": clarified_already,
+                "preset_count": len(preset_catalog.presets),
+                "has_decision_router": self.has_decision_router,
+                "has_tier2": self.knowledge_responder is not None,
+                "reader_hash": mask_reader_id(reader_id),
+            },
+            store=self.store,
+        )
+
         # Tier 1a: Exact symmetric alias match against `1.` presets.
         exact_hit = preset_catalog.match_exact(merged_text)
         if exact_hit is not None:
+            log_info(
+                "tier1",
+                "tier1a.exact_alias",
+                f"Tier 1a 精确别名命中固定答案：{exact_hit.preset_id}",
+                flow_stage="Tier 1a 别名 → 固定答案直返",
+                seq=source_seq,
+                batch_id=batch_id,
+                detail={
+                    "preset_id": exact_hit.preset_id,
+                    "title": exact_hit.title,
+                    "clarified_already": clarified_already,
+                },
+                store=self.store,
+            )
             return TriagePlan(
                 stage_path="exact_alias",
                 clarified_already=clarified_already,
@@ -287,6 +361,16 @@ class SupportResponder:
                 preset_id=exact_hit.preset_id,
                 consume_clarification=clarified_already,
             )
+
+        log_debug(
+            "tier1",
+            "tier1a.alias_miss",
+            f"Tier 1a 精确别名未命中（batch #{batch_id}）",
+            seq=source_seq,
+            batch_id=batch_id,
+            detail={"preset_count": len(preset_catalog.presets), "text_len": len(merged_text)},
+            store=self.store,
+        )
 
         # Tier 1b: `/v1/systemone` multi-question `Choice` decision (default 3.0s bounded).
         # When the reader has an active (`open`, recent `replied`, or recently `closed`) staff case,
@@ -299,6 +383,20 @@ class SupportResponder:
                 reader_id,
                 replied_window_seconds=self.replied_continuity_window_seconds,
                 closed_window_seconds=self.closed_reopen_window_seconds,
+            )
+        if active_case is not None:
+            log_debug(
+                "case",
+                "case.context_loaded",
+                f"加载关联工单上下文（case #{int(active_case['case_id'])}，status={active_case.get('status') or '-'}）",
+                seq=source_seq,
+                batch_id=batch_id,
+                case_id=int(active_case["case_id"]),
+                detail={
+                    "status": str(active_case.get("status") or ""),
+                    "recent_msg_count": len(list(active_case.get("recent_messages") or [])),
+                },
+                store=self.store,
             )
 
         decision_route = "unconfigured"
@@ -334,19 +432,104 @@ class SupportResponder:
                 if case_rel_ans is not None and isinstance(case_rel_ans.choice, str) and case_rel_ans.choice.strip():
                     case_relation = case_rel_ans.choice.strip()
                     case_relation_confidence = case_rel_ans.confidence
+
+                if decision_route == "emergency":
+                    dest = "紧急求助"
+                elif active_case is not None and case_relation == "same_case_ack":
+                    dest = "工单致谢结案"
+                elif active_case is not None and case_relation == "same_case_followup":
+                    dest = "工单追问跟进"
+                elif decision_route == "staff_action":
+                    dest = "人工待办"
+                elif decision_route == "clarify":
+                    dest = "单轮澄清"
+                elif decision_route == "unknown":
+                    dest = "超出范围"
+                elif decision_route == "public_qa" and decision_preset_id and decision_preset_id != "none":
+                    dest = f"固定答案({decision_preset_id})"
+                elif decision_route == "public_qa":
+                    dest = "Tier 2 RAG"
+                else:
+                    dest = decision_route
+
+                active_case_id_opt = int(active_case["case_id"]) if active_case is not None else None
+                log_info(
+                    "tier1",
+                    "tier1b.decided",
+                    f"Tier 1b 决策完成：route={decision_route}，preset={decision_preset_id}，case_relation={case_relation or '-'}",
+                    flow_stage=f"Tier 1b 决策 → {dest}",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    case_id=active_case_id_opt,
+                    duration_ms=decision_duration_ms,
+                    detail={
+                        "route": decision_route,
+                        "preset_id": decision_preset_id,
+                        "case_relation": case_relation,
+                        "route_confidence": route_confidence,
+                        "preset_confidence": decision_confidence,
+                        "case_relation_confidence": case_relation_confidence,
+                    },
+                    store=self.store,
+                )
+                log_debug(
+                    "tier1",
+                    "tier1b.detail",
+                    f"Tier 1b 决策详情（batch #{batch_id}）",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    case_id=active_case_id_opt,
+                    duration_ms=decision_duration_ms,
+                    detail={
+                        "raw_route": raw_route,
+                        "raw_preset": raw_preset,
+                        "route_confidence": route_confidence,
+                        "preset_confidence": decision_confidence,
+                        "case_relation": case_relation,
+                        "case_relation_confidence": case_relation_confidence,
+                        "preset_min_confidence": self.preset_min_confidence,
+                        "case_relation_min_confidence": self.case_relation_min_confidence,
+                        "has_active_case": active_case is not None,
+                    },
+                    store=self.store,
+                )
             except DecisionClientError as exc:
                 decision_route = "timeout" if exc.reason_code == "timeout" else "error"
+                log_warning(
+                    "tier1",
+                    "tier1b.degraded",
+                    f"Tier 1b 决策异常（{exc.reason_code}），降级至 Tier 2",
+                    flow_stage="Tier 1b 异常 → 降级 Tier 2",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail={"reason_code": exc.reason_code},
+                    store=self.store,
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Decision router failed, degrading to Tier 2: batch_id=%d reason=%s",
-                    outcome.batch.batch_id,
+                    batch_id,
                     exc.reason_code,
+                    extra={"_runtime_log_recorded": True},
                 )
             except Exception as exc:
                 decision_route = "error"
+                log_error(
+                    "tier1",
+                    "tier1b.unexpected_error",
+                    f"Tier 1b 决策发生未预期崩溃（{type(exc).__name__}），降级至 Tier 2",
+                    flow_stage="Tier 1b 崩溃 → 降级 Tier 2",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Decision router unexpected failure, degrading to Tier 2: batch_id=%d reason=%s",
-                    outcome.batch.batch_id,
+                    batch_id,
                     type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
                 )
 
         rel_conf_ok = (
@@ -359,6 +542,16 @@ class SupportResponder:
             and rel_conf_ok
         )
         if decision_route == "emergency" and not is_same_case_ack:
+            log_info(
+                "responder",
+                "triage.routed",
+                f"智能分诊判定紧急求助，准备建单并下发应急联系方式（batch #{batch_id}）",
+                flow_stage="智能分诊 → 紧急求助升级",
+                seq=source_seq,
+                batch_id=batch_id,
+                detail={"stage_path": "decision_emergency", "decision_route": decision_route},
+                store=self.store,
+            )
             return TriagePlan(
                 stage_path="decision_emergency",
                 clarified_already=clarified_already,
@@ -397,6 +590,17 @@ class SupportResponder:
         if active_case is not None and case_relation:
             active_case_id = int(active_case["case_id"])
             if case_relation == "same_case_ack" and rel_conf_ok and active_status in ("replied", "closed"):
+                log_info(
+                    "responder",
+                    "triage.routed",
+                    f"读者致谢确认已解决，关联工单 #{active_case_id} 自动结案",
+                    flow_stage="智能分诊 → 工单致谢结案",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    case_id=active_case_id,
+                    detail={"stage_path": "decision_case_ack_close", "active_status": active_status},
+                    store=self.store,
+                )
                 return TriagePlan(
                     stage_path="decision_case_ack_close",
                     clarified_already=clarified_already,
@@ -412,6 +616,17 @@ class SupportResponder:
                     close_case_on_ack=(active_status == "replied"),
                 )
             if case_relation == "same_case_followup" and rel_conf_ok:
+                log_info(
+                    "responder",
+                    "triage.routed",
+                    f"识别为原工单 #{active_case_id} 追问，继续提交馆员跟进",
+                    flow_stage="智能分诊 → 原工单追问跟进",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    case_id=active_case_id,
+                    detail={"stage_path": "decision_case_followup", "active_status": active_status},
+                    store=self.store,
+                )
                 return TriagePlan(
                     stage_path="decision_case_followup",
                     clarified_already=clarified_already,
@@ -448,6 +663,17 @@ class SupportResponder:
             )
             if is_same:
                 active_case_id = int(active_case["case_id"])
+                log_info(
+                    "responder",
+                    "triage.routed",
+                    f"决策降级下保守规则命中原工单 #{active_case_id} 追问",
+                    flow_stage="保守规则 → 原工单追问跟进",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    case_id=active_case_id,
+                    detail={"stage_path": "fallback_case_followup", "active_status": active_status},
+                    store=self.store,
+                )
                 return TriagePlan(
                     stage_path="fallback_case_followup",
                     clarified_already=clarified_already,
@@ -468,6 +694,16 @@ class SupportResponder:
                 allow_closed_case_reopen = False
 
         if decision_route == "staff_action":
+            log_info(
+                "responder",
+                "triage.routed",
+                f"智能分诊判定需人工介入，转入馆员待办（batch #{batch_id}）",
+                flow_stage="智能分诊 → 登记馆员待办",
+                seq=source_seq,
+                batch_id=batch_id,
+                detail={"stage_path": "decision_staff", "decision_route": decision_route},
+                store=self.store,
+            )
             return self._fallback_plan(
                 stage_path="decision_staff",
                 trigger_kind="fallback_staff",
@@ -482,6 +718,16 @@ class SupportResponder:
             )
 
         if decision_route == "unknown":
+            log_info(
+                "responder",
+                "triage.routed",
+                f"智能分诊判定超出馆内咨询范围，下发引导模板（batch #{batch_id}）",
+                flow_stage="智能分诊 → 超出服务范围回复",
+                seq=source_seq,
+                batch_id=batch_id,
+                detail={"stage_path": "decision_unknown_fallback", "decision_route": decision_route},
+                store=self.store,
+            )
             return self._fallback_plan(
                 stage_path="decision_unknown_fallback",
                 trigger_kind="fallback_unknown",
@@ -496,6 +742,16 @@ class SupportResponder:
 
         if decision_route == "clarify":
             if clarified_already:
+                log_info(
+                    "responder",
+                    "triage.routed",
+                    f"已达单轮澄清上限，升级转入馆员待办（batch #{batch_id}）",
+                    flow_stage="澄清上限 → 升级馆员待办",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail={"stage_path": "clarify_limit_fallback"},
+                    store=self.store,
+                )
                 return self._fallback_plan(
                     stage_path="clarify_limit_fallback",
                     trigger_kind="fallback_clarify_limit",
@@ -517,6 +773,17 @@ class SupportResponder:
                     reopen_window_seconds=self.closed_reopen_window_seconds,
                 )
                 if recent_match is not None:
+                    log_info(
+                        "responder",
+                        "triage.routed",
+                        f"匹配近期已结案工单 #{recent_match[0]}，准备重开跟进",
+                        flow_stage="智能分诊 → 重开近期结案工单",
+                        seq=source_seq,
+                        batch_id=batch_id,
+                        case_id=recent_match[0],
+                        detail={"stage_path": "reopened_closed_case_followup"},
+                        store=self.store,
+                    )
                     return self._fallback_plan(
                         stage_path="reopened_closed_case_followup",
                         trigger_kind="staff_case_reopened",
@@ -529,6 +796,16 @@ class SupportResponder:
                         create_staff_todo=True,
                     )
             clarify_q = await self._generate_clarify_question(combined_question)
+            log_info(
+                "responder",
+                "triage.routed",
+                f"智能分诊发起单轮澄清引导（batch #{batch_id}）",
+                flow_stage="智能分诊 → 发起单轮澄清",
+                seq=source_seq,
+                batch_id=batch_id,
+                detail={"stage_path": "decision_clarify", "clarify_len": len(clarify_q)},
+                store=self.store,
+            )
             return TriagePlan(
                 stage_path="decision_clarify",
                 clarified_already=False,
@@ -549,6 +826,20 @@ class SupportResponder:
                 decision_confidence is None or decision_confidence >= self.preset_min_confidence
             )
             if chosen_preset is not None and confidence_ok:
+                log_info(
+                    "responder",
+                    "triage.routed",
+                    f"Tier 1b 命中固定答案模板：{chosen_preset.preset_id}（batch #{batch_id}）",
+                    flow_stage="Tier 1b 决策 → 固定答案直返",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail={
+                        "stage_path": "decision_preset",
+                        "preset_id": chosen_preset.preset_id,
+                        "confidence": decision_confidence,
+                    },
+                    store=self.store,
+                )
                 return TriagePlan(
                     stage_path="decision_preset",
                     clarified_already=clarified_already,
@@ -565,7 +856,8 @@ class SupportResponder:
 
         # Tier 2: Public `0.` corpus RAG (also catches Tier 1 timeout/error/none).
         return await self._run_tier2(
-            batch_id=outcome.batch.batch_id,
+            batch_id=batch_id,
+            seq=source_seq,
             combined_question=combined_question,
             clarification_context=(
                 f"原问题：{active_clarify.original_question}\n追问：{active_clarify.clarify_prompt}"
@@ -680,7 +972,20 @@ class SupportResponder:
             cleaned = strip_model_urls(str(raw or ""))
             return cleaned[:120] if cleaned else DEFAULT_CLARIFY_QUESTION
         except Exception as exc:
-            _LOGGER.warning("Clarify question generation failed: reason=%s", type(exc).__name__)
+            log_warning(
+                "responder",
+                "clarify.fallback_default",
+                f"澄清提问生成失败（{type(exc).__name__}），回退默认话术",
+                flow_stage="澄清生成 → 回退默认话术",
+                detail=format_exception_detail(exc),
+                store=self.store,
+                also_stdlib=False,
+            )
+            _LOGGER.warning(
+                "Clarify question generation failed: reason=%s",
+                type(exc).__name__,
+                extra={"_runtime_log_recorded": True},
+            )
             return DEFAULT_CLARIFY_QUESTION
 
     async def _run_tier2(
@@ -695,6 +1000,7 @@ class SupportResponder:
         decision_confidence: float | None,
         decision_duration_ms: int | None,
         allow_closed_case_reopen: bool = True,
+        seq: int | None = None,
     ) -> TriagePlan:
         fallback_kwargs: dict[str, Any] = {
             "clarified_already": clarified_already,
@@ -705,7 +1011,31 @@ class SupportResponder:
             "decision_duration_ms": decision_duration_ms,
             "allow_closed_case_reopen": allow_closed_case_reopen,
         }
+        log_debug(
+            "tier2",
+            "tier2.start",
+            f"进入 Tier 2 RAG 检索阶段（batch #{batch_id}）",
+            seq=seq,
+            batch_id=batch_id,
+            detail={
+                "has_clarify_ctx": bool(clarification_context),
+                "allow_clarify": not clarified_already,
+                "top_k": self.tier2_top_k,
+                "min_score": self.tier2_min_score,
+            },
+            store=self.store,
+        )
         if self.knowledge_responder is None:
+            log_warning(
+                "tier2",
+                "tier2.unavailable",
+                f"Tier 2 知识库未就绪（batch #{batch_id}），降级人工兜底",
+                flow_stage="Tier 2 未就绪 → 降级人工兜底",
+                seq=seq,
+                batch_id=batch_id,
+                detail={"decision_route": decision_route},
+                store=self.store,
+            )
             return self._fallback_plan(
                 stage_path="tier2_unavailable_fallback",
                 trigger_kind="fallback_tier2_unavailable",
@@ -720,9 +1050,41 @@ class SupportResponder:
             )
         except Exception as exc:
             if isinstance(exc, KnowledgeError):
-                _LOGGER.warning("Tier 2 RAG failed: batch_id=%d code=%s", batch_id, exc.code)
+                log_warning(
+                    "tier2",
+                    "tier2.failed",
+                    f"Tier 2 RAG 失败（code={exc.code}），降级人工兜底",
+                    flow_stage="Tier 2 异常 → 降级人工兜底",
+                    seq=seq,
+                    batch_id=batch_id,
+                    detail={"code": exc.code},
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Tier 2 RAG failed: batch_id=%d code=%s",
+                    batch_id,
+                    exc.code,
+                    extra={"_runtime_log_recorded": True},
+                )
             else:
-                _LOGGER.warning("Tier 2 RAG unexpected error: batch_id=%d reason=%s", batch_id, type(exc).__name__)
+                log_error(
+                    "tier2",
+                    "tier2.unexpected_error",
+                    f"Tier 2 RAG 发生未预期崩溃（{type(exc).__name__}），降级人工兜底",
+                    flow_stage="Tier 2 崩溃 → 降级人工兜底",
+                    seq=seq,
+                    batch_id=batch_id,
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Tier 2 RAG unexpected error: batch_id=%d reason=%s",
+                    batch_id,
+                    type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
+                )
             return self._fallback_plan(
                 stage_path="tier2_error_fallback",
                 trigger_kind="fallback_tier2_error",
@@ -731,6 +1093,22 @@ class SupportResponder:
 
         if result.outcome == "answered":
             stage = "tier2_long" if result.is_long_formatted else "tier2_short"
+            log_info(
+                "tier2",
+                "tier2.completed",
+                f"Tier 2 RAG 检索答复完成（stage={stage}）",
+                flow_stage="Tier 2 RAG → 知识库作答",
+                seq=seq,
+                batch_id=batch_id,
+                detail={
+                    "outcome": result.outcome,
+                    "stage_path": stage,
+                    "section_title": result.section_title,
+                    "source_url": result.source_url,
+                    "is_long_formatted": result.is_long_formatted,
+                },
+                store=self.store,
+            )
             return TriagePlan(
                 stage_path=stage,
                 clarified_already=clarified_already,
@@ -747,6 +1125,21 @@ class SupportResponder:
             )
 
         if result.outcome == "need_clarify" and not clarified_already and result.clarify_question:
+            log_info(
+                "tier2",
+                "tier2.completed",
+                "Tier 2 RAG 判定需补充细节，发起澄清提问",
+                flow_stage="Tier 2 RAG → 发起单轮澄清",
+                seq=seq,
+                batch_id=batch_id,
+                detail={
+                    "outcome": result.outcome,
+                    "stage_path": "tier2_clarify",
+                    "section_title": result.section_title,
+                    "source_url": result.source_url,
+                },
+                store=self.store,
+            )
             return TriagePlan(
                 stage_path="tier2_clarify",
                 clarified_already=False,
@@ -761,12 +1154,42 @@ class SupportResponder:
             )
 
         if result.outcome == "staff_action":
+            log_info(
+                "tier2",
+                "tier2.completed",
+                "Tier 2 RAG 判定需人工核实，升级馆员待办",
+                flow_stage="Tier 2 RAG → 登记馆员待办",
+                seq=seq,
+                batch_id=batch_id,
+                detail={
+                    "outcome": result.outcome,
+                    "stage_path": "tier2_staff",
+                    "section_title": result.section_title,
+                    "source_url": result.source_url,
+                },
+                store=self.store,
+            )
             return self._fallback_plan(
                 stage_path="tier2_staff",
                 trigger_kind="fallback_staff",
                 **fallback_kwargs,
             )
 
+        log_info(
+            "tier2",
+            "tier2.completed",
+            f"Tier 2 RAG 无足够依据（outcome={result.outcome}），降级人工待办",
+            flow_stage="Tier 2 RAG → 兜底人工待办",
+            seq=seq,
+            batch_id=batch_id,
+            detail={
+                "outcome": result.outcome,
+                "stage_path": "tier2_fallback",
+                "section_title": result.section_title,
+                "source_url": result.source_url,
+            },
+            store=self.store,
+        )
         return self._fallback_plan(
             stage_path="tier2_fallback",
             trigger_kind="fallback_unsupported",
@@ -781,13 +1204,25 @@ class SupportResponder:
         deliver_reply_fn: DeliverReplyFn,
     ) -> None:
         """Apply durable DB side effects (clarification/staff todo/triage audit) and deliver reply."""
+        source_event_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
         if plan is None:
             if outcome.route_stage != "ready_for_triage":
                 return
             merged_text = (outcome.batch.merged_text or "").strip()
+            log_warning(
+                "responder",
+                "triage.plan_missing",
+                f"提交阶段缺失分诊计划（batch #{outcome.batch.batch_id}），自动降级人工兜底",
+                flow_stage="提交阶段 → 缺失计划转兜底",
+                seq=source_event_seq,
+                batch_id=outcome.batch.batch_id,
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.warning(
                 "Support triage plan missing on commit, escalating to staff fallback: batch_id=%d",
                 outcome.batch.batch_id,
+                extra={"_runtime_log_recorded": True},
             )
             plan = self._fallback_plan(
                 stage_path="tier2_error_fallback",
@@ -821,7 +1256,6 @@ class SupportResponder:
 
         created_case_id: int | None = outcome.staff_case_id
         reopened_existing = False
-        source_event_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
 
         if plan.close_case_on_ack and plan.target_staff_case_id is not None and reader_id:
             closed_case = await asyncio.to_thread(
@@ -832,6 +1266,17 @@ class SupportResponder:
                 source_event_seq=source_event_seq,
             )
             created_case_id = closed_case.case_id if closed_case is not None else plan.target_staff_case_id
+            log_info(
+                "case",
+                "case.transition",
+                f"工单 #{created_case_id} 因读者确认致谢自动结案",
+                flow_stage="工单流转 → 致谢自动结案",
+                seq=source_event_seq,
+                batch_id=batch_id,
+                case_id=created_case_id,
+                detail={"action": "auto_close_on_ack", "stage_path": plan.stage_path},
+                store=self.store,
+            )
         elif plan.append_to_staff_case and plan.target_staff_case_id is not None and reader_id:
             appended_case = await asyncio.to_thread(
                 self.store.append_followup_to_staff_case,
@@ -842,6 +1287,20 @@ class SupportResponder:
             )
             created_case_id = appended_case.case_id if appended_case is not None else plan.target_staff_case_id
             reopened_existing = bool(plan.reply_text)
+            log_info(
+                "case",
+                "case.transition",
+                f"工单 #{created_case_id} 已{'重开并' if reopened_existing else ''}追加读者追问",
+                flow_stage="工单流转 → 追问重开工单" if reopened_existing else "工单流转 → 追加追问记录",
+                seq=source_event_seq,
+                batch_id=batch_id,
+                case_id=created_case_id,
+                detail={
+                    "action": "reopen_followup" if reopened_existing else "append_followup",
+                    "stage_path": plan.stage_path,
+                },
+                store=self.store,
+            )
         elif plan.create_staff_todo and reader_id:
             # Prefer reopening a recently closed matching case to preserve continuous conversation context.
             reopened = None
@@ -876,6 +1335,21 @@ class SupportResponder:
             if reopened is not None:
                 created_case_id = reopened.case_id
                 reopened_existing = True
+                log_info(
+                    "case",
+                    "case.transition",
+                    f"匹配近期已结案工单 #{created_case_id} 并重开跟进",
+                    flow_stage="工单流转 → 重开近期结案工单",
+                    seq=source_event_seq,
+                    batch_id=batch_id,
+                    case_id=created_case_id,
+                    detail={
+                        "action": "reopen_closed",
+                        "case_kind": plan.staff_case_kind,
+                        "stage_path": plan.stage_path,
+                    },
+                    store=self.store,
+                )
             else:
                 # Always create staff to-do BEFORE outbound send so delivery failure never loses follow-up.
                 case = await asyncio.to_thread(
@@ -889,6 +1363,25 @@ class SupportResponder:
                     case_kind=plan.staff_case_kind,
                 )
                 created_case_id = case.case_id
+                log_info(
+                    "case",
+                    "case.transition",
+                    f"创建人工工单 #{created_case_id}（kind={plan.staff_case_kind}）",
+                    flow_stage=(
+                        "工单流转 → 创建紧急工单"
+                        if plan.staff_case_kind == "emergency"
+                        else "工单流转 → 创建馆员待办"
+                    ),
+                    seq=source_event_seq,
+                    batch_id=batch_id,
+                    case_id=created_case_id,
+                    detail={
+                        "action": "created",
+                        "case_kind": plan.staff_case_kind,
+                        "stage_path": plan.stage_path,
+                    },
+                    store=self.store,
+                )
         elif plan.target_staff_case_id is not None:
             created_case_id = plan.target_staff_case_id
 
@@ -922,11 +1415,41 @@ class SupportResponder:
             staff_case_id=created_case_id,
         )
 
+        log_debug(
+            "responder",
+            "triage.committed",
+            f"分诊结果已提交落库（batch #{batch_id}，stage={stage_to_record}）",
+            seq=source_event_seq,
+            batch_id=batch_id,
+            case_id=created_case_id,
+            detail={
+                "stage_path": stage_to_record,
+                "decision_route": plan.decision_route,
+                "preset_id": plan.preset_id,
+                "clarify_consumed": bool(plan.consume_clarification and reader_id),
+                "clarify_set": bool(plan.set_clarification_prompt and reader_id),
+                "reply_len": len(reply_to_send),
+                "reopened_existing": reopened_existing,
+            },
+            store=self.store,
+        )
+
         if reply_to_send and reader_id:
-            await deliver_reply_fn(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind="staff_case_reopened" if reopened_existing else plan.trigger_kind,
-                trigger_ref_id=created_case_id if created_case_id is not None else batch_id,
-                content=reply_to_send,
-            )
+            deliver_kwargs: dict[str, Any] = {
+                "account_id": account_id,
+                "reader_id": reader_id,
+                "trigger_kind": "staff_case_reopened" if reopened_existing else plan.trigger_kind,
+                "trigger_ref_id": created_case_id if created_case_id is not None else batch_id,
+                "content": reply_to_send,
+            }
+            try:
+                deliver_params = inspect.signature(deliver_reply_fn).parameters
+            except (TypeError, ValueError):
+                deliver_params = {}
+            if "batch_id" in deliver_params:
+                deliver_kwargs["batch_id"] = batch_id
+            if "case_id" in deliver_params:
+                deliver_kwargs["case_id"] = created_case_id
+            if "seq" in deliver_params:
+                deliver_kwargs["seq"] = source_event_seq
+            await deliver_reply_fn(**deliver_kwargs)

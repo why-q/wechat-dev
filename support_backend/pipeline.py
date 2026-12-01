@@ -9,7 +9,14 @@ import logging
 import sqlite3
 from typing import Any, Awaitable, Callable
 
-from .db import FlushOutcome, IngestResult, SupportStore
+from .db import (
+    DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
+    DEFAULT_LOG_MAX_ROWS,
+    DEFAULT_LOG_RETENTION_SECONDS,
+    FlushOutcome,
+    IngestResult,
+    SupportStore,
+)
 from .filters import (
     DEFAULT_GRAY_ENROLL_KEYWORD,
     EMERGENCY_CONTACT_REPLY,
@@ -17,6 +24,14 @@ from .filters import (
     GRAY_ENROLL_ADDED_REPLY,
     GRAY_ENROLL_ALREADY_REPLY,
     classify_message,
+)
+from .runtime_logs import (
+    format_exception_detail,
+    log_debug,
+    log_error,
+    log_info,
+    log_warning,
+    mask_reader_id,
 )
 from .shared import safe_errmsg as _safe_errmsg, safe_token
 
@@ -51,6 +66,9 @@ class SupportPipeline:
         poll_interval_seconds: float = 0.25,
         stale_recovery_interval_seconds: float = 30.0,
         stale_processing_grace_seconds: float = 5.0,
+        log_retention_seconds: float = DEFAULT_LOG_RETENTION_SECONDS,
+        log_debug_retention_seconds: float = DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
+        log_max_rows: int = DEFAULT_LOG_MAX_ROWS,
     ) -> None:
         self.store = store
         self.send_text_fn = send_text_fn
@@ -69,6 +87,9 @@ class SupportPipeline:
         self.poll_interval_seconds = max(0.01, float(poll_interval_seconds))
         self.stale_recovery_interval_seconds = max(0.0, float(stale_recovery_interval_seconds))
         self.stale_processing_grace_seconds = max(0.0, float(stale_processing_grace_seconds))
+        self.log_retention_seconds = max(60.0, float(log_retention_seconds))
+        self.log_debug_retention_seconds = max(60.0, float(log_debug_retention_seconds))
+        self.log_max_rows = max(100, int(log_max_rows))
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wakeup: asyncio.Event | None = None
@@ -81,7 +102,7 @@ class SupportPipeline:
         self._last_stale_recovery_epoch: float = 0.0
 
     async def purge_expired_now(self) -> int:
-        """Purge expired inbound events, expired sessions, and auto-close stale `replied` cases."""
+        """Purge expired inbound events, sessions, system logs, and auto-close stale `replied` cases."""
         deleted = await asyncio.to_thread(self.store.purge_expired_events)
         auto_closed = await asyncio.to_thread(self.store.auto_close_stale_replied_cases)
         expired_sessions = 0
@@ -90,20 +111,96 @@ class SupportPipeline:
             try:
                 expired_sessions = int(await asyncio.to_thread(purge_sessions) or 0)
             except Exception as exc:
-                _LOGGER.warning("Support expired session purge failed: reason=%s", type(exc).__name__)
+                log_warning(
+                    "system",
+                    "maintenance.session_purge_failed",
+                    f"清理过期会话失败：{type(exc).__name__}",
+                    flow_stage="定期维护 → 会话清理异常",
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Support expired session purge failed: reason=%s",
+                    type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
+                )
+        purged_logs = 0
+        purge_logs = getattr(self.store, "purge_expired_system_logs", None)
+        if callable(purge_logs):
+            try:
+                purged_logs = int(
+                    await asyncio.to_thread(
+                        purge_logs,
+                        retention_seconds=self.log_retention_seconds,
+                        debug_retention_seconds=self.log_debug_retention_seconds,
+                        max_rows=self.log_max_rows,
+                    )
+                    or 0
+                )
+            except Exception as exc:
+                log_warning(
+                    "system",
+                    "maintenance.log_purge_failed",
+                    f"清理过期运行日志失败：{type(exc).__name__}",
+                    flow_stage="定期维护 → 日志清理异常",
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Support expired system log purge failed: reason=%s",
+                    type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
+                )
         if self.on_purge is not None:
             try:
                 hook_result = self.on_purge()
                 if inspect.isawaitable(hook_result):
                     await hook_result
             except Exception as exc:
-                _LOGGER.warning("Support on_purge hook failed: reason=%s", type(exc).__name__)
-        if deleted > 0 or auto_closed > 0 or expired_sessions > 0:
+                log_warning(
+                    "system",
+                    "maintenance.on_purge_failed",
+                    f"维护清理回调异常：{type(exc).__name__}",
+                    flow_stage="定期维护 → 回调异常",
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Support on_purge hook failed: reason=%s",
+                    type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
+                )
+        if deleted > 0 or auto_closed > 0 or expired_sessions > 0 or purged_logs > 0:
+            log_info(
+                "system",
+                "maintenance.purged",
+                f"定期维护清理完成（events={deleted}，replied_closed={auto_closed}，sessions={expired_sessions}，logs={purged_logs}）",
+                flow_stage="定期维护 → 过期数据清理",
+                detail={
+                    "deleted_events": deleted,
+                    "auto_closed_replied": auto_closed,
+                    "expired_sessions": expired_sessions,
+                    "purged_logs": purged_logs,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.info(
                 "Support maintenance finished: deleted_events=%d auto_closed_replied=%d expired_sessions=%d",
                 deleted,
                 auto_closed,
                 expired_sessions,
+                extra={"_runtime_log_recorded": True},
+            )
+        else:
+            log_debug(
+                "system",
+                "maintenance.noop",
+                "定期维护巡检完成，无待清理过期记录",
+                store=self.store,
             )
         return deleted
 
@@ -129,7 +226,20 @@ class SupportPipeline:
         try:
             await self.purge_expired_now()
         except Exception as exc:
-            _LOGGER.warning("Support startup expiry purge failed: reason=%s", type(exc).__name__)
+            log_warning(
+                "system",
+                "maintenance.startup_purge_failed",
+                f"启动阶段过期数据清理失败：{type(exc).__name__}",
+                flow_stage="系统启动 → 清理异常",
+                detail=format_exception_detail(exc),
+                store=self.store,
+                also_stdlib=False,
+            )
+            _LOGGER.warning(
+                "Support startup expiry purge failed: reason=%s",
+                type(exc).__name__,
+                extra={"_runtime_log_recorded": True},
+            )
         now_epoch = self.store.now()
         self._last_purge_epoch = now_epoch
         self._last_stale_recovery_epoch = now_epoch
@@ -140,6 +250,23 @@ class SupportPipeline:
             self._spawn_immediate_task(batch.batch_id, batch.generation)
 
         next_deadline = self.store.next_open_deadline()
+        log_info(
+            "pipeline",
+            "pipeline.started",
+            f"消息合批调度管道已启动（mode={'debounce' if self.store.merge_enabled else 'immediate'}，恢复批次={len(recovered_flushed) + len(recovered_open) + len(pending_immediate)}）",
+            flow_stage="系统启动 → 调度管道就绪",
+            detail={
+                "merge_enabled": self.store.merge_enabled,
+                "max_preempts": self.store.max_preempts,
+                "recovered_flushed": len(recovered_flushed),
+                "recovered_open": len(recovered_open),
+                "recovered_immediate": len(pending_immediate),
+                "auto_reply": self.auto_reply_enabled,
+                "gray_enroll": bool(self.gray_enroll_keyword),
+            },
+            store=self.store,
+            also_stdlib=False,
+        )
         _LOGGER.info(
             "Support pipeline started: merge_enabled=%s max_preempts=%d recovered_flushed=%d recovered_open=%d recovered_immediate=%d pending_open_deadline=%s auto_reply=%s gray_enroll=%s",
             str(self.store.merge_enabled).lower(),
@@ -150,6 +277,7 @@ class SupportPipeline:
             f"{next_deadline:.3f}" if next_deadline is not None else "-",
             str(self.auto_reply_enabled).lower(),
             str(bool(self.gray_enroll_keyword)).lower(),
+            extra={"_runtime_log_recorded": True},
         )
         return [*recovered_flushed, *recovered_open]
 
@@ -203,6 +331,7 @@ class SupportPipeline:
         msg_type = payload.get("msg_type") if isinstance(payload.get("msg_type"), str) else ""
         content = payload.get("content") if isinstance(payload.get("content"), str) else ""
         event = payload.get("event") if isinstance(payload.get("event"), str) else ""
+        reader_id = payload.get("from_user") if isinstance(payload.get("from_user"), str) else ""
         decision = classify_message(
             msg_type=msg_type,
             content=content,
@@ -210,15 +339,131 @@ class SupportPipeline:
             gray_enroll_keyword=self.gray_enroll_keyword,
         )
         result = self.store.ingest_event(payload, decision, client_ip=client_ip)
+        safe_reason = _safe_token(result.filter_decision.reason) or "-"
+        batch_id = result.batch.batch_id if result.batch is not None else None
+        reader_hash = mask_reader_id(reader_id)
+
+        if result.duplicate:
+            log_debug(
+                "filter",
+                "filter.duplicate",
+                f"检测到重复消息并跳过处理（seq={result.seq}）",
+                flow_stage="入站 → 重复消息去重",
+                seq=result.seq,
+                batch_id=batch_id,
+                case_id=result.staff_case_id,
+                detail={
+                    "category": result.filter_decision.category,
+                    "reason": safe_reason,
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+            )
+        else:
+            category = result.filter_decision.category
+            if category == "question":
+                flow_stage = "Filter → 进入提问队列"
+                summary = (
+                    f"Filter 判定为提问并入队（batch #{batch_id}，累计 {result.batch.message_count} 条，状态 {result.batch.status}）"
+                    if result.batch is not None
+                    else f"Filter 判定为提问（seq={result.seq}）"
+                )
+                detail: dict[str, Any] = {
+                    "category": category,
+                    "reason": safe_reason,
+                    "batch_id": batch_id,
+                    "count": result.batch.message_count if result.batch is not None else None,
+                    "gen": result.batch.generation if result.batch is not None else None,
+                    "batch_status": result.batch.status if result.batch is not None else "",
+                    "reader_hash": reader_hash,
+                    "text_len": len(content),
+                }
+            elif category == "emergency":
+                flow_stage = "Filter → 紧急求助直通"
+                summary = (
+                    f"Filter 命中紧急求助规则，已直通创建紧急工单 #{result.staff_case_id}"
+                    if result.staff_case_id is not None
+                    else f"Filter 命中紧急求助规则（seq={result.seq}）"
+                )
+                detail = {
+                    "category": category,
+                    "reason": safe_reason,
+                    "case_id": result.staff_case_id,
+                    "reader_hash": reader_hash,
+                    "text_len": len(content),
+                }
+            elif category == "feedback":
+                flow_stage = "Filter → 意见反馈登记"
+                summary = f"Filter 识别为意见反馈并登记（feedback #{result.feedback_id if result.feedback_id is not None else '-'}）"
+                detail = {
+                    "category": category,
+                    "reason": safe_reason,
+                    "feedback_id": result.feedback_id,
+                    "reader_hash": reader_hash,
+                    "text_len": len(content),
+                }
+            elif category == "gray_enroll":
+                flow_stage = "Filter → 动态灰度入组"
+                summary = f"Filter 命中动态灰度入组口令（enrolled={bool(result.allowlist_enrolled)}）"
+                detail = {
+                    "category": category,
+                    "enrolled": bool(result.allowlist_enrolled),
+                    "reader_hash": reader_hash,
+                }
+            else:
+                flow_stage = "Filter → 过滤忽略"
+                summary = f"Filter 过滤非问答消息（category={category}，reason={safe_reason}）"
+                detail = {
+                    "category": category,
+                    "reason": safe_reason,
+                    "msg_type": _safe_token(msg_type) or "unknown",
+                    "reader_hash": reader_hash,
+                    "text_len": len(content),
+                }
+            log_info(
+                "filter",
+                "filter.classified",
+                summary,
+                flow_stage=flow_stage,
+                seq=result.seq,
+                batch_id=batch_id,
+                case_id=result.staff_case_id,
+                detail=detail,
+                store=self.store,
+                also_stdlib=False,
+            )
+
+        log_debug(
+            "pipeline",
+            "ingest.detail",
+            f"入站持久化详情（seq={result.seq}，category={result.filter_decision.category}）",
+            seq=result.seq,
+            batch_id=batch_id,
+            case_id=result.staff_case_id,
+            detail={
+                "mode": "debounce" if self.store.merge_enabled else "immediate",
+                "duplicate": result.duplicate,
+                "category": result.filter_decision.category,
+                "text_len": len(content),
+                "reason": safe_reason,
+                "preempted_batch_id": result.preempted_batch_id,
+                "queued_behind_batch_id": result.queued_behind_batch_id,
+                "quiet_deadline": result.batch.quiet_deadline_epoch if result.batch is not None else None,
+                "max_deadline": result.batch.max_deadline_epoch if result.batch is not None else None,
+                "reader_hash": reader_hash,
+            },
+            store=self.store,
+        )
         _LOGGER.info(
             "Support ingest persisted: seq=%d duplicate=%s category=%s reason=%s batch_id=%s count=%s gen=%s",
             result.seq,
             str(result.duplicate).lower(),
             result.filter_decision.category,
-            _safe_token(result.filter_decision.reason) or "-",
-            result.batch.batch_id if result.batch is not None else "-",
+            safe_reason,
+            batch_id if batch_id is not None else "-",
             result.batch.message_count if result.batch is not None else "-",
             result.batch.generation if result.batch is not None else "-",
+            extra={"_runtime_log_recorded": True},
         )
         return result
 
@@ -241,6 +486,8 @@ class SupportPipeline:
                 trigger_kind="emergency",
                 trigger_ref_id=result.staff_case_id,
                 content=EMERGENCY_CONTACT_REPLY,
+                case_id=result.staff_case_id,
+                seq=result.seq,
             )
         elif category == "feedback" and reader_id:
             await self._deliver_reply(
@@ -249,14 +496,30 @@ class SupportPipeline:
                 trigger_kind="feedback",
                 trigger_ref_id=result.feedback_id,
                 content=FEEDBACK_RECEIVED_REPLY,
+                seq=result.seq,
             )
         elif category == "gray_enroll" and reader_id:
             already_static = reader_id in self.auto_reply_allowlist
             newly_added = bool(result.allowlist_enrolled) and not already_static
+            log_info(
+                "filter",
+                "gray.allowlist_updated",
+                f"动态灰度白名单处理完成（newly_added={str(newly_added).lower()}）",
+                flow_stage="灰度口令 → 名单更新",
+                seq=result.seq,
+                detail={
+                    "newly_added": newly_added,
+                    "already_static": already_static,
+                    "reader_hash": mask_reader_id(reader_id),
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.info(
                 "Support gray allowlist processed: seq=%d newly_added=%s",
                 result.seq,
                 str(newly_added).lower(),
+                extra={"_runtime_log_recorded": True},
             )
             await self._deliver_reply(
                 account_id=account_id,
@@ -264,17 +527,55 @@ class SupportPipeline:
                 trigger_kind="gray_enroll",
                 trigger_ref_id=result.seq,
                 content=GRAY_ENROLL_ADDED_REPLY if newly_added else GRAY_ENROLL_ALREADY_REPLY,
+                seq=result.seq,
             )
         elif category == "question" and result.batch is not None:
             if result.batch.status == "open":
+                log_debug(
+                    "pipeline",
+                    "scheduler.wakeup",
+                    f"已唤醒合批调度器等待防抖窗口（batch #{result.batch.batch_id}）",
+                    seq=result.seq,
+                    batch_id=result.batch.batch_id,
+                    detail={"flush_at_epoch": result.batch.flush_at_epoch},
+                    store=self.store,
+                )
                 self.notify_scheduler()
             elif result.batch.status == "processing":
                 if (
                     result.preempted_batch_id is not None
                     and result.preempted_batch_id != result.batch.batch_id
                 ):
+                    log_debug(
+                        "pipeline",
+                        "immediate.preempt_cancel",
+                        f"取消被抢占的在途任务（old_batch #{result.preempted_batch_id} -> batch #{result.batch.batch_id}）",
+                        seq=result.seq,
+                        batch_id=result.batch.batch_id,
+                        detail={"preempted_batch_id": result.preempted_batch_id, "gen": result.batch.generation},
+                        store=self.store,
+                    )
                     self._cancel_batch_task(result.preempted_batch_id)
+                log_debug(
+                    "pipeline",
+                    "immediate.spawn",
+                    f"派发立即分诊任务（batch #{result.batch.batch_id} gen={result.batch.generation}）",
+                    seq=result.seq,
+                    batch_id=result.batch.batch_id,
+                    detail={"gen": result.batch.generation, "preempted_batch_id": result.preempted_batch_id},
+                    store=self.store,
+                )
                 self._spawn_immediate_task(result.batch.batch_id, result.batch.generation)
+            elif result.batch.status == "queued":
+                log_debug(
+                    "pipeline",
+                    "immediate.queued_overflow",
+                    f"批次进入排队队列等待前序完成（batch #{result.batch.batch_id}）",
+                    seq=result.seq,
+                    batch_id=result.batch.batch_id,
+                    detail={"queued_behind_batch_id": result.queued_behind_batch_id},
+                    store=self.store,
+                )
 
     async def flush_due_now(self) -> list[FlushOutcome]:
         """Flush all open debounce batches whose deadline has arrived and run downstream hooks."""
@@ -371,11 +672,22 @@ class SupportPipeline:
             age = now_epoch - batch.last_received_at_epoch
             if grace > 0.0 and age < grace:
                 continue
+            log_warning(
+                "pipeline",
+                "batch.stale_recovered",
+                f"恢复滞留处理中批次（batch #{batch.batch_id} gen={batch.generation} age={age:.1f}s）",
+                flow_stage="队列监控 → 恢复滞留批次",
+                batch_id=batch.batch_id,
+                detail={"gen": batch.generation, "age_s": round(age, 1)},
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.warning(
                 "Support recovering stale processing batch: batch_id=%d gen=%d age_s=%.1f",
                 batch.batch_id,
                 batch.generation,
                 age,
+                extra={"_runtime_log_recorded": True},
             )
             self._spawn_immediate_task(batch.batch_id, batch.generation)
             respawned += 1
@@ -425,10 +737,22 @@ class SupportPipeline:
                 case_kind="staff_todo",
             )
         except Exception as exc:
+            log_error(
+                "pipeline",
+                "batch.escalation_failed",
+                f"兜底人工建单失败（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
+                flow_stage="兜底建单 → 执行失败",
+                seq=outcome.event_seqs[-1] if outcome.event_seqs else None,
+                batch_id=outcome.batch.batch_id,
+                detail=format_exception_detail(exc),
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.warning(
                 "Support failed-batch escalation failed: batch_id=%d reason=%s",
                 outcome.batch.batch_id,
                 type(exc).__name__,
+                extra={"_runtime_log_recorded": True},
             )
 
     async def _run_immediate_task(self, batch_id: int, expected_generation: int) -> None:
@@ -447,11 +771,23 @@ class SupportPipeline:
                 raise
             except Exception as exc:
                 triage_failed = True
+                log_error(
+                    "pipeline",
+                    "batch.triage_failed",
+                    f"立即分诊异常，升级人工兜底（batch #{batch_id} gen={expected_generation}：{type(exc).__name__}）",
+                    flow_stage="分诊异常 → 升级人工兜底",
+                    seq=prepared.event_seqs[-1] if prepared.event_seqs else None,
+                    batch_id=batch_id,
+                    detail={**format_exception_detail(exc), "gen": expected_generation, "mode": "immediate"},
+                    store=self.store,
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Support immediate triage failed: batch_id=%d gen=%d reason=%s",
                     batch_id,
                     expected_generation,
                     type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
                 )
 
             committed, promoted = await self._call_store_with_sqlite_retry(
@@ -463,10 +799,19 @@ class SupportPipeline:
                 same_case_reason=prepared.same_case_reason,
             )
             if committed is None:
+                log_debug(
+                    "pipeline",
+                    "batch.stale_discarded",
+                    f"陈旧代次在提交前已作废丢弃（batch #{batch_id} gen={expected_generation}）",
+                    batch_id=batch_id,
+                    detail={"gen": expected_generation},
+                    store=self.store,
+                )
                 _LOGGER.info(
                     "Support stale generation discarded before commit: batch_id=%d gen=%d",
                     batch_id,
                     expected_generation,
+                    extra={"_runtime_log_recorded": True},
                 )
                 return
 
@@ -479,20 +824,51 @@ class SupportPipeline:
                 )
             finally:
                 if promoted is not None:
+                    log_info(
+                        "pipeline",
+                        "batch.queued_promoted",
+                        f"排队批次晋升处理（batch #{promoted.batch_id} gen={promoted.generation}）",
+                        flow_stage="排队队列 → 晋升处理",
+                        batch_id=promoted.batch_id,
+                        detail={"previous_batch_id": batch_id, "gen": promoted.generation},
+                        store=self.store,
+                    )
                     self._spawn_immediate_task(promoted.batch_id, promoted.generation)
         except asyncio.CancelledError:
+            log_info(
+                "pipeline",
+                "batch.preempted",
+                f"在途批次被新消息抢占重跑（batch #{batch_id} gen={expected_generation}）",
+                flow_stage="队列 → 新消息抢占重跑",
+                batch_id=batch_id,
+                detail={"gen": expected_generation},
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.info(
                 "Support in-flight generation preempted: batch_id=%d gen=%d",
                 batch_id,
                 expected_generation,
+                extra={"_runtime_log_recorded": True},
             )
             raise
         except Exception as exc:
+            log_error(
+                "pipeline",
+                "batch.task_failed",
+                f"立即处理任务未预期异常（batch #{batch_id} gen={expected_generation}：{type(exc).__name__}）",
+                flow_stage="立即任务 → 未预期异常",
+                batch_id=batch_id,
+                detail={**format_exception_detail(exc), "gen": expected_generation},
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.warning(
                 "Support immediate task failed: batch_id=%d gen=%d reason=%s",
                 batch_id,
                 expected_generation,
                 type(exc).__name__,
+                extra={"_runtime_log_recorded": True},
             )
         finally:
             tracked = self._active_tasks.get(batch_id)
@@ -510,7 +886,20 @@ class SupportPipeline:
                 made_progress = bool(outcomes)
             except Exception as exc:
                 flush_failed = True
-                _LOGGER.warning("Support scheduler flush failed: reason=%s", type(exc).__name__)
+                log_error(
+                    "pipeline",
+                    "scheduler.flush_failed",
+                    f"调度器刷出到期批次失败：{type(exc).__name__}",
+                    flow_stage="调度循环 → 刷批异常",
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Support scheduler flush failed: reason=%s",
+                    type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
+                )
 
             if self._stop_requested:
                 break
@@ -523,7 +912,20 @@ class SupportPipeline:
                 try:
                     await self.purge_expired_now()
                 except Exception as exc:
-                    _LOGGER.warning("Support scheduler expiry purge failed: reason=%s", type(exc).__name__)
+                    log_error(
+                        "pipeline",
+                        "scheduler.purge_failed",
+                        f"调度器定期清理异常：{type(exc).__name__}",
+                        flow_stage="调度循环 → 清理异常",
+                        detail=format_exception_detail(exc),
+                        store=self.store,
+                        also_stdlib=False,
+                    )
+                    _LOGGER.warning(
+                        "Support scheduler expiry purge failed: reason=%s",
+                        type(exc).__name__,
+                        extra={"_runtime_log_recorded": True},
+                    )
                 self._last_purge_epoch = self.store.now()
                 now_epoch = self._last_purge_epoch
 
@@ -538,9 +940,19 @@ class SupportPipeline:
                 try:
                     await self.recover_stale_processing_now()
                 except Exception as exc:
+                    log_error(
+                        "pipeline",
+                        "scheduler.stale_recovery_failed",
+                        f"调度器恢复滞留批次异常：{type(exc).__name__}",
+                        flow_stage="调度循环 → 恢复异常",
+                        detail=format_exception_detail(exc),
+                        store=self.store,
+                        also_stdlib=False,
+                    )
                     _LOGGER.warning(
                         "Support scheduler stale processing recovery failed: reason=%s",
                         type(exc).__name__,
+                        extra={"_runtime_log_recorded": True},
                     )
                 self._last_stale_recovery_epoch = self.store.now()
                 now_epoch = self._last_stale_recovery_epoch
@@ -554,7 +966,20 @@ class SupportPipeline:
                 next_deadline = await asyncio.to_thread(self.store.next_open_deadline)
             except Exception as exc:
                 deadline_failed = True
-                _LOGGER.warning("Support scheduler deadline check failed: reason=%s", type(exc).__name__)
+                log_error(
+                    "pipeline",
+                    "scheduler.deadline_failed",
+                    f"调度器读取下一次截止时间异常：{type(exc).__name__}",
+                    flow_stage="调度循环 → 截止检查异常",
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Support scheduler deadline check failed: reason=%s",
+                    type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
+                )
 
             delay: float | None = None
             if deadline_failed:
@@ -600,6 +1025,27 @@ class SupportPipeline:
         triage_result: Any = None,
         triage_failed: bool = False,
     ) -> None:
+        source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
+        safe_reason = _safe_token(outcome.same_case_reason) or "-"
+        log_info(
+            "pipeline",
+            "batch.flushed",
+            f"批次提交分诊（batch #{outcome.batch.batch_id}，消息数 {outcome.batch.message_count}，route={outcome.route_stage}）",
+            flow_stage="队列 → 提交分诊",
+            seq=source_seq,
+            batch_id=outcome.batch.batch_id,
+            case_id=outcome.staff_case_id,
+            detail={
+                "count": outcome.batch.message_count,
+                "gen": outcome.batch.generation,
+                "preempts": outcome.batch.preempt_count,
+                "route_stage": outcome.route_stage,
+                "same_case_reason": safe_reason,
+                "event_seqs": list(outcome.event_seqs),
+            },
+            store=self.store,
+            also_stdlib=False,
+        )
         _LOGGER.info(
             "Support batch flushed: batch_id=%d count=%d gen=%d preempts=%d route=%s case_id=%s reason=%s",
             outcome.batch.batch_id,
@@ -608,17 +1054,30 @@ class SupportPipeline:
             outcome.batch.preempt_count,
             outcome.route_stage,
             outcome.staff_case_id if outcome.staff_case_id is not None else "-",
-            _safe_token(outcome.same_case_reason) or "-",
+            safe_reason,
+            extra={"_runtime_log_recorded": True},
         )
         if run_triage:
             try:
                 triage_result = await self._run_triage(outcome)
             except Exception as exc:
                 triage_failed = True
+                log_error(
+                    "pipeline",
+                    "batch.triage_failed",
+                    f"批次分诊异常，升级人工兜底（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
+                    flow_stage="分诊异常 → 升级人工兜底",
+                    seq=source_seq,
+                    batch_id=outcome.batch.batch_id,
+                    detail={**format_exception_detail(exc), "mode": "debounce"},
+                    store=self.store,
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Support batch triage failed: batch_id=%d reason=%s",
                     outcome.batch.batch_id,
                     type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
                 )
         commit_failed = False
         if self.commit_handler is not None:
@@ -628,10 +1087,22 @@ class SupportPipeline:
                     await commit_res
             except Exception as exc:
                 commit_failed = True
+                log_error(
+                    "pipeline",
+                    "batch.commit_failed",
+                    f"分诊结果提交异常，升级人工兜底（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
+                    flow_stage="提交异常 → 升级人工兜底",
+                    seq=source_seq,
+                    batch_id=outcome.batch.batch_id,
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Support batch commit handler failed: batch_id=%d reason=%s",
                     outcome.batch.batch_id,
                     type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
                 )
         if triage_failed or commit_failed:
             await self._escalate_failed_batch(outcome)
@@ -641,10 +1112,22 @@ class SupportPipeline:
                 if inspect.isawaitable(hook_result):
                     await hook_result
             except Exception as exc:
+                log_warning(
+                    "pipeline",
+                    "batch.post_hook_failed",
+                    f"批次后置钩子异常（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
+                    flow_stage="队列 → 后置钩子异常",
+                    seq=source_seq,
+                    batch_id=outcome.batch.batch_id,
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Support batch post-flush hook failed: batch_id=%d reason=%s",
                     outcome.batch.batch_id,
                     type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
                 )
 
     async def deliver_reply(
@@ -655,6 +1138,9 @@ class SupportPipeline:
         trigger_kind: str,
         trigger_ref_id: int | None,
         content: str,
+        batch_id: int | None = None,
+        case_id: int | None = None,
+        seq: int | None = None,
     ) -> int:
         return await self._deliver_reply(
             account_id=account_id,
@@ -662,6 +1148,9 @@ class SupportPipeline:
             trigger_kind=trigger_kind,
             trigger_ref_id=trigger_ref_id,
             content=content,
+            batch_id=batch_id,
+            case_id=case_id,
+            seq=seq,
         )
 
     async def deliver_staff_reply(
@@ -675,6 +1164,8 @@ class SupportPipeline:
         trigger_kind: str = "staff_dashboard_reply",
     ) -> dict[str, Any]:
         """Send an explicit librarian reply directly via custom/send, bypassing auto-reply allowlist gating."""
+        case_id = trigger_ref_id if type(trigger_ref_id) is int else None
+        reader_hash = mask_reader_id(reader_id)
         if self.send_text_fn is None:
             reply_id = self.store.record_outbound_reply(
                 account_id=account_id,
@@ -686,6 +1177,22 @@ class SupportPipeline:
                 status="failed",
                 errmsg="send_client_unavailable",
                 operator_username=operator_username,
+            )
+            log_error(
+                "outbound",
+                "outbound.failed",
+                "馆员直复发送失败：微信发送客户端未就绪",
+                flow_stage="微信出站 → 发送异常",
+                case_id=case_id,
+                reply_id=reply_id,
+                detail={
+                    "reason": "send_client_unavailable",
+                    "trigger_kind": trigger_kind,
+                    "operator": operator_username or "-",
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
             )
             return {
                 "ok": False,
@@ -707,11 +1214,29 @@ class SupportPipeline:
                 errmsg=type(exc).__name__,
                 operator_username=operator_username,
             )
+            log_error(
+                "outbound",
+                "outbound.failed",
+                f"馆员直复微信发送异常：{type(exc).__name__}",
+                flow_stage="微信出站 → 发送异常",
+                case_id=case_id,
+                reply_id=reply_id,
+                detail={
+                    **format_exception_detail(exc),
+                    "trigger_kind": trigger_kind,
+                    "operator": operator_username or "-",
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.warning(
                 "Staff dashboard reply failed: reply_id=%d ref_id=%s reason=%s",
                 reply_id,
                 trigger_ref_id if trigger_ref_id is not None else "-",
                 type(exc).__name__,
+                extra={"_runtime_log_recorded": True},
             )
             return {
                 "ok": False,
@@ -738,6 +1263,47 @@ class SupportPipeline:
             duration_ms=duration_ms,
             operator_username=operator_username,
         )
+        if ok:
+            log_info(
+                "outbound",
+                "outbound.sent",
+                f"馆员直复微信出站成功（reply #{reply_id}）",
+                flow_stage="馆员直复 → 微信出站成功",
+                case_id=case_id,
+                reply_id=reply_id,
+                duration_ms=duration_ms,
+                detail={
+                    "trigger_kind": trigger_kind,
+                    "delivery_mode": delivery_mode,
+                    "errcode": errcode,
+                    "operator": operator_username or "-",
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+        else:
+            log_warning(
+                "outbound",
+                "outbound.rejected",
+                f"馆员直复被微信接口拒收（errcode={errcode if errcode is not None else '-'}）",
+                flow_stage="微信出站 → 接口拒收",
+                case_id=case_id,
+                reply_id=reply_id,
+                duration_ms=duration_ms,
+                detail={
+                    "errcode": errcode,
+                    "errmsg": errmsg or "-",
+                    "trigger_kind": trigger_kind,
+                    "delivery_mode": delivery_mode,
+                    "operator": operator_username or "-",
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
         _LOGGER.info(
             "Staff dashboard reply finished: reply_id=%d ref_id=%s ok=%s errcode=%s duration_ms=%s",
             reply_id,
@@ -745,6 +1311,7 @@ class SupportPipeline:
             str(ok).lower(),
             errcode if errcode is not None else "-",
             duration_ms if duration_ms is not None else "-",
+            extra={"_runtime_log_recorded": True},
         )
         return {
             "ok": ok,
@@ -762,6 +1329,9 @@ class SupportPipeline:
         trigger_kind: str,
         trigger_ref_id: int | None,
         content: str,
+        batch_id: int | None = None,
+        case_id: int | None = None,
+        seq: int | None = None,
     ) -> int:
         shadow_reason: str | None = None
         if not self.auto_reply_enabled or self.send_text_fn is None:
@@ -775,6 +1345,25 @@ class SupportPipeline:
             if not in_dynamic:
                 shadow_reason = "not_in_allowlist"
 
+        reader_hash = mask_reader_id(reader_id)
+        log_debug(
+            "outbound",
+            "outbound.gate",
+            f"自动回复出站门控判定（shadow_reason={shadow_reason or 'allow'}，trigger={trigger_kind}）",
+            seq=seq,
+            batch_id=batch_id,
+            case_id=case_id,
+            detail={
+                "auto_reply_enabled": self.auto_reply_enabled,
+                "shadow_reason": shadow_reason or "",
+                "trigger_kind": trigger_kind,
+                "trigger_ref_id": trigger_ref_id,
+                "reply_len": len(content),
+                "reader_hash": reader_hash,
+            },
+            store=self.store,
+        )
+
         if shadow_reason is not None:
             reply_id = self.store.record_outbound_reply(
                 account_id=account_id,
@@ -785,12 +1374,32 @@ class SupportPipeline:
                 delivery_mode="shadow",
                 status="shadow",
             )
+            log_info(
+                "outbound",
+                "outbound.shadow",
+                f"自动回复影子模式留存（reply #{reply_id}，trigger={trigger_kind}，reason={shadow_reason}）",
+                flow_stage="自动回复 → 影子模式留存",
+                seq=seq,
+                batch_id=batch_id,
+                case_id=case_id,
+                reply_id=reply_id,
+                detail={
+                    "trigger_kind": trigger_kind,
+                    "trigger_ref_id": trigger_ref_id,
+                    "shadow_reason": shadow_reason,
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.info(
                 "Support reply recorded in shadow mode: reply_id=%d trigger=%s ref_id=%s reason=%s",
                 reply_id,
                 trigger_kind,
                 trigger_ref_id if trigger_ref_id is not None else "-",
                 shadow_reason,
+                extra={"_runtime_log_recorded": True},
             )
             return reply_id
 
@@ -807,11 +1416,31 @@ class SupportPipeline:
                 status="failed",
                 errmsg=type(exc).__name__,
             )
+            log_error(
+                "outbound",
+                "outbound.failed",
+                f"自动回复微信发送异常（reply #{reply_id}：{type(exc).__name__}）",
+                flow_stage="微信出站 → 发送异常",
+                seq=seq,
+                batch_id=batch_id,
+                case_id=case_id,
+                reply_id=reply_id,
+                detail={
+                    **format_exception_detail(exc),
+                    "trigger_kind": trigger_kind,
+                    "trigger_ref_id": trigger_ref_id,
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
             _LOGGER.warning(
                 "Support reply failed: reply_id=%d trigger=%s reason=%s",
                 reply_id,
                 trigger_kind,
                 type(exc).__name__,
+                extra={"_runtime_log_recorded": True},
             )
             return reply_id
 
@@ -832,6 +1461,51 @@ class SupportPipeline:
             errmsg=errmsg,
             duration_ms=duration_ms,
         )
+        if ok:
+            log_info(
+                "outbound",
+                "outbound.sent",
+                f"自动回复微信出站成功（reply #{reply_id}，trigger={trigger_kind}）",
+                flow_stage="自动回复 → 微信出站成功",
+                seq=seq,
+                batch_id=batch_id,
+                case_id=case_id,
+                reply_id=reply_id,
+                duration_ms=duration_ms,
+                detail={
+                    "trigger_kind": trigger_kind,
+                    "trigger_ref_id": trigger_ref_id,
+                    "delivery_mode": delivery_mode,
+                    "errcode": errcode,
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+        else:
+            log_warning(
+                "outbound",
+                "outbound.rejected",
+                f"自动回复被微信接口拒收（reply #{reply_id}，errcode={errcode if errcode is not None else '-'}）",
+                flow_stage="微信出站 → 接口拒收",
+                seq=seq,
+                batch_id=batch_id,
+                case_id=case_id,
+                reply_id=reply_id,
+                duration_ms=duration_ms,
+                detail={
+                    "errcode": errcode,
+                    "errmsg": errmsg or "-",
+                    "trigger_kind": trigger_kind,
+                    "trigger_ref_id": trigger_ref_id,
+                    "delivery_mode": delivery_mode,
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
         _LOGGER.info(
             "Support reply finished: reply_id=%d trigger=%s ok=%s errcode=%s duration_ms=%s",
             reply_id,
@@ -839,5 +1513,6 @@ class SupportPipeline:
             str(ok).lower(),
             errcode if errcode is not None else "-",
             duration_ms if duration_ms is not None else "-",
+            extra={"_runtime_log_recorded": True},
         )
         return reply_id

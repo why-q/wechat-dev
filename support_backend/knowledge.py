@@ -17,6 +17,7 @@ from typing import Any, Mapping, Sequence
 from .llm_client import ModelRouterError, UnifiedModelRouter
 from .model_config import SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .presets import split_frontmatter
+from .runtime_logs import log_debug, log_warning
 from .shared import extract_json_object, validate_http_base_url
 
 _LOGGER = logging.getLogger("uvicorn.error")
@@ -899,6 +900,32 @@ class Tier2KnowledgeResponder:
                 for item in retrieved
                 if getattr(item, "score", None) is not None and float(item.score) >= self.min_score
             ]
+            candidates_meta: list[dict[str, Any]] = []
+            for item in retrieved:
+                node = getattr(item, "node", item)
+                meta = getattr(node, "metadata", {}) or {}
+                raw_score = getattr(item, "score", None)
+                score_val = round(float(raw_score), 4) if raw_score is not None else None
+                candidates_meta.append(
+                    {
+                        "doc_title": str(meta.get("doc_title") or meta.get("file_name") or "公开资料"),
+                        "section_title": str(meta.get("section_title") or meta.get("header_path") or "正文"),
+                        "score": score_val,
+                        "passed": score_val is not None and score_val >= self.min_score,
+                    }
+                )
+            log_debug(
+                "tier2",
+                "tier2.retrieved",
+                f"Tier 2 向量检索完成：召回 {len(retrieved)} 条，过阈 {len(selected)} 条",
+                detail={
+                    "retrieved_count": len(retrieved),
+                    "passed_count": len(selected),
+                    "top_k": self.top_k,
+                    "min_score": self.min_score,
+                    "candidates": candidates_meta,
+                },
+            )
             if not selected:
                 return Tier2Result(outcome="unsupported")
 
@@ -950,6 +977,13 @@ class Tier2KnowledgeResponder:
                 )
             except ModelRouterError as exc:
                 if exc.code == "llm_invalid_json":
+                    log_warning(
+                        "tier2",
+                        "tier2.invalid_json",
+                        "Tier 2 生成结果不符合 JSON 结构（via router）",
+                        flow_stage="Tier 2 RAG → 非法 JSON 输出",
+                        detail={"code": exc.code, "via_router": True},
+                    )
                     raise KnowledgeError("llm_invalid_json", "生成结果不符合 JSON 结构") from None
                 raise KnowledgeError("llm_synthesis_failed", "公开资料归纳生成阶段失败") from None
             except Exception:
@@ -959,38 +993,68 @@ class Tier2KnowledgeResponder:
                 parsed = _extract_json_object(str(raw_content))
             except Exception:
                 raw_str = str(raw_content or "")
+                log_warning(
+                    "tier2",
+                    "tier2.invalid_json",
+                    f"Tier 2 LLM 返回非 JSON 结果（len={len(raw_str)}）",
+                    flow_stage="Tier 2 RAG → 非法 JSON 输出",
+                    detail={
+                        "raw_len": len(raw_str),
+                        "has_open": "{" in raw_str,
+                        "has_close": "}" in raw_str,
+                        "via_router": False,
+                    },
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Tier 2 LLM returned non-JSON: len=%d has_open=%s has_close=%s",
                     len(raw_str),
                     str("{" in raw_str).lower(),
                     str("}" in raw_str).lower(),
+                    extra={"_runtime_log_recorded": True},
                 )
                 raise KnowledgeError("llm_invalid_json", "生成结果不符合 JSON 结构") from None
 
+        def _finish_synthesized(res: Tier2Result) -> Tier2Result:
+            log_debug(
+                "tier2",
+                "tier2.synthesized",
+                f"Tier 2 答案合成完成（outcome={res.outcome}）",
+                detail={
+                    "outcome": res.outcome,
+                    "is_long_formatted": res.is_long_formatted,
+                    "section_title": res.section_title,
+                    "reply_len": len(res.reply_text or res.clarify_question),
+                },
+            )
+            return res
+
         outcome = str(parsed.get("outcome") or "").strip().lower()
         if outcome not in {"answered", "need_clarify", "staff_action", "unsupported"}:
-            return Tier2Result(outcome="unsupported")
+            return _finish_synthesized(Tier2Result(outcome="unsupported"))
 
         if outcome == "unsupported":
-            return Tier2Result(outcome="unsupported")
+            return _finish_synthesized(Tier2Result(outcome="unsupported"))
 
         if outcome == "staff_action":
             reason = strip_model_urls(str(parsed.get("staff_reason") or "需馆员核实处理"))
-            return Tier2Result(outcome="staff_action", staff_reason=reason)
+            return _finish_synthesized(Tier2Result(outcome="staff_action", staff_reason=reason))
 
         if outcome == "need_clarify":
             clarify_q = strip_model_urls(str(parsed.get("clarify_question") or ""))
             if not allow_clarify or not clarify_q:
-                return Tier2Result(
-                    outcome="staff_action",
-                    staff_reason="澄清机会已用完或需人工确认" if not allow_clarify else "缺关键检索细节",
+                return _finish_synthesized(
+                    Tier2Result(
+                        outcome="staff_action",
+                        staff_reason="澄清机会已用完或需人工确认" if not allow_clarify else "缺关键检索细节",
+                    )
                 )
-            return Tier2Result(outcome="need_clarify", clarify_question=clarify_q)
+            return _finish_synthesized(Tier2Result(outcome="need_clarify", clarify_question=clarify_q))
 
         # `answered`: verify source_index points strictly to a retrieved node.
         idx_raw = parsed.get("source_index")
         if type(idx_raw) is not int or not (1 <= idx_raw <= len(selected)):
-            return Tier2Result(outcome="unsupported")
+            return _finish_synthesized(Tier2Result(outcome="unsupported"))
 
         chosen_node = getattr(selected[idx_raw - 1], "node", selected[idx_raw - 1])
         chosen_meta = getattr(chosen_node, "metadata", {}) or {}
@@ -1001,7 +1065,7 @@ class Tier2KnowledgeResponder:
         answer_text = str(parsed.get("answer") or "").strip()
         short_conclusion = str(parsed.get("short_conclusion") or "").strip()
         if not answer_text and not short_conclusion:
-            return Tier2Result(outcome="unsupported")
+            return _finish_synthesized(Tier2Result(outcome="unsupported"))
 
         formatted, is_long = format_grounded_answer(
             answer=answer_text or short_conclusion,
@@ -1010,14 +1074,16 @@ class Tier2KnowledgeResponder:
             section_title=section_title,
             long_threshold=self.long_threshold,
         )
-        return Tier2Result(
-            outcome="answered",
-            reply_text=formatted,
-            short_conclusion=strip_model_urls(short_conclusion or answer_text),
-            is_long_formatted=is_long,
-            source_url=source_url,
-            section_title=section_title,
-            header_path=header_path,
+        return _finish_synthesized(
+            Tier2Result(
+                outcome="answered",
+                reply_text=formatted,
+                short_conclusion=strip_model_urls(short_conclusion or answer_text),
+                is_long_formatted=is_long,
+                source_url=source_url,
+                section_title=section_title,
+                header_path=header_path,
+            )
         )
 
     @staticmethod
