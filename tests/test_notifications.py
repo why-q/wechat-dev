@@ -599,7 +599,92 @@ function runScenario(initialCursor, responses) {
     ]},
   ]);
 
-  console.log(JSON.stringify({ burst, hasMore, dbReset }));
+  // Scenario 4: Multi-tab race where another tab advances localStorage cursor to 100 while this tab
+  // receives a truncated (has_more=true) older page with latest_id=25 < 100 -> MUST NOT rewind cursor!
+  const multiTabNoRewind = await (async () => {
+    const store = {
+      library_dashboard_notif_enabled_v1: '1',
+      library_dashboard_notif_cursor_v1: '10',
+    };
+    const fetchedUrls = [];
+    const nativeCalls = [];
+    function mkEl(attrs) {
+      return {
+        attributes: Object.assign({}, attrs || {}),
+        textContent: '',
+        hidden: false,
+        disabled: false,
+        title: '',
+        className: '',
+        classList: { toggle() {}, add() {}, remove() {} },
+        getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+        setAttribute(k, v) { this.attributes[k] = String(v); },
+        addEventListener() {},
+        appendChild(c) { c.parentNode = this; return c; },
+        removeChild() {},
+        querySelector() { return null; },
+      };
+    }
+    const bar = mkEl({
+      'data-poll-url': '/dashboard/notifications/poll',
+      'data-icon-url': '/icon.png',
+      'data-initial-open': '0',
+      'data-initial-emergency': '0',
+    });
+    const elems = {
+      'dashboard-notif-bar': bar,
+      'dashboard-notif-toggle': mkEl(),
+      'dashboard-notif-label': mkEl(),
+      'dashboard-notif-test': mkEl(),
+      'dashboard-notif-toasts': mkEl(),
+    };
+    function FakeNotif(title, opts) { nativeCalls.push({ title, opts }); }
+    FakeNotif.permission = 'granted';
+    global.window = {
+      Notification: FakeNotif,
+      isSecureContext: true,
+      localStorage: {
+        getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+        setItem(k, v) { store[k] = String(v); },
+      },
+      location: { href: 'https://dashboard.example/dashboard/librarian', pathname: '/dashboard/librarian', hash: '' },
+      addEventListener() {},
+      focus() {},
+    };
+    global.document = {
+      title: 'Test',
+      hidden: false,
+      getElementById(id) { return elems[id] || null; },
+      querySelector() { return mkEl(); },
+      createElement() { return mkEl(); },
+      addEventListener() {},
+    };
+    global.setTimeout = () => 1;
+    global.clearTimeout = () => {};
+    global.fetch = (url) => {
+      fetchedUrls.push(url);
+      // Simulate another tab advancing localStorage cursor to 100 while fetch is in flight
+      store.library_dashboard_notif_cursor_v1 = '100';
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({
+          latest_id: 25,
+          has_more: true,
+          open_count: 5,
+          emergency_count: 0,
+          items: [
+            { notification_id: 11, case_id: 11, reason_code: 'fallback', reason_label: '智能客服兜底', message_preview: 'old' },
+          ],
+        }),
+      });
+    };
+    eval(scriptSrc);
+    for (let j = 0; j < 10; j++) await Promise.resolve();
+    return { fetchedUrls, nativeCalls, finalCursor: store.library_dashboard_notif_cursor_v1 };
+  })();
+
+  console.log(JSON.stringify({ burst, hasMore, dbReset, multiTabNoRewind }));
 })();
 """
         proc = subprocess.run(
@@ -647,6 +732,10 @@ function runScenario(initialCursor, responses) {
         self.assertEqual(out["dbReset"]["finalCursor"], "4")
         self.assertEqual(len(out["dbReset"]["nativeCalls"]), 1)
         self.assertIn("紧急事项", out["dbReset"]["nativeCalls"][0]["title"])
+
+        # Multi-tab truncated page: cursor stays at 100 (NOT rewound to 25) and no duplicate alerts fire
+        self.assertEqual(out["multiTabNoRewind"]["finalCursor"], "100")
+        self.assertEqual(out["multiTabNoRewind"]["nativeCalls"], [])
 
     def test_notification_url_helper_and_client_js_focus_case_normalization(self):
         import shutil

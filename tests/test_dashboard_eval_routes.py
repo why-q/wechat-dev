@@ -283,18 +283,81 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         self.assertIn(f'role="alert">{"A" * 200}</p>', trunc_page.text)
         self.assertNotIn(f'role="alert">{"A" * 201}', trunc_page.text)
 
-        # 4) Hot-reloaded runtime_index_dir refreshes EvalWorkspace.index_dir on next request
+        # 4) Externally injected EvalWorkspace is NOT clobbered; router-managed workspace syncs
+        # runtime_index_dir & dynamic_corpus_dir under _lock while keeping static index_dir intact.
         rt_index = Path(self._tmp.name) / "hot_runtime_index"
         rt_index.mkdir(parents=True, exist_ok=True)
         (rt_index / "docstore.json").write_text("{}", encoding="utf-8")
+        dyn_corpus = Path(self._tmp.name) / "hot_dyn_corpus"
+        dyn_corpus.mkdir(parents=True, exist_ok=True)
         self.client.app.state.support_responder = SimpleNamespace(
             corpus_dir=CORPUS_DIR,
+            dynamic_corpus_dir=dyn_corpus,
             runtime_index_dir=rt_index,
             knowledge_responder=SimpleNamespace(index_dir=rt_index),
         )
+        orig_index_dir = self.workspace.index_dir
         resp_refresh = self.client.get("/dashboard/eval?tab=runs", headers=self.admin_headers)
         self.assertEqual(resp_refresh.status_code, 200)
-        self.assertEqual(self.workspace.index_dir, rt_index)
+        self.assertEqual(self.workspace.index_dir, orig_index_dir)
+
+        managed_app = FastAPI()
+        managed_app.state.support_pipeline = SimpleNamespace(store=self.store)
+        managed_app.include_router(
+            create_dashboard_router(
+                admin_password="admin-secret-password",
+                librarian_password="lib-secret-password",
+                public_origin=PUBLIC_ORIGIN,
+            )
+        )
+        managed_client = TestClient(managed_app, base_url=PUBLIC_ORIGIN)
+        r_init = managed_client.get("/dashboard/eval?tab=runs", headers=self.admin_headers)
+        self.assertEqual(r_init.status_code, 200)
+        managed_ws = managed_app.state.eval_workspace
+        static_base_idx = managed_ws.index_dir
+        self.assertTrue(getattr(managed_app.state, "_eval_workspace_managed", False))
+
+        managed_app.state.support_responder = SimpleNamespace(
+            corpus_dir=CORPUS_DIR,
+            dynamic_corpus_dir=dyn_corpus,
+            runtime_index_dir=rt_index,
+            knowledge_responder=SimpleNamespace(index_dir=rt_index),
+        )
+        r_sync = managed_client.get("/dashboard/eval?tab=runs", headers=self.admin_headers)
+        self.assertEqual(r_sync.status_code, 200)
+        self.assertEqual(managed_ws.index_dir, static_base_idx)
+        self.assertEqual(managed_ws.runtime_index_dir, rt_index)
+        self.assertEqual(managed_ws.dynamic_corpus_dir, dyn_corpus)
+        self.assertEqual(managed_ws.active_index_dir(), rt_index)
+
+    def test_post_sandbox_preserves_history_and_candidates_tab_badge_counts(self) -> None:
+        # Seed 1 report via deterministic run and 2 cached candidates
+        run_resp = self.client.post(
+            "/dashboard/eval/run",
+            headers=self.admin_headers,
+            data={"layer": "deterministic", "split": "all", "retry_errors": "0"},
+            follow_redirects=False,
+        )
+        self.assertEqual(run_resp.status_code, 303)
+        self.workspace.candidates_path.parent.mkdir(parents=True, exist_ok=True)
+        self.workspace.candidates_path.write_text(
+            '{"question":"候选1"}\n{"question":"候选2"}\n',
+            encoding="utf-8",
+        )
+
+        get_sb = self.client.get("/dashboard/eval?tab=sandbox", headers=self.admin_headers)
+        self.assertEqual(get_sb.status_code, 200)
+        self.assertIn('评测执行与报告 <span class="view-tab-count">1</span>', get_sb.text)
+        self.assertIn('线上失败样本回流 <span class="view-tab-count">2</span>', get_sb.text)
+
+        post_sb = self.client.post(
+            "/dashboard/eval/sandbox",
+            headers=self.admin_headers,
+            data={"question": "开馆时间", "msg_type": "text", "fixture_kind": "none"},
+        )
+        self.assertEqual(post_sb.status_code, 200)
+        self.assertIn('评测执行与报告 <span class="view-tab-count">1</span>', post_sb.text)
+        self.assertIn('线上失败样本回流 <span class="view-tab-count">2</span>', post_sb.text)
 
 
 if __name__ == "__main__":

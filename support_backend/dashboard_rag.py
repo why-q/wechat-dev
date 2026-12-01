@@ -62,7 +62,7 @@ _FILE_PARSE_ERRORS: tuple[type[BaseException], ...] = (
     ValueError,
 )
 
-_STRICT_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
+_STRICT_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _HEADING_NO_SPACE_RE = re.compile(r"^(?:##{1,5}[^\s#]|#[^\s#\d])")
 _HEADING_TOO_DEEP_RE = re.compile(r"^#{7,}(?:\s|$)")
@@ -74,7 +74,7 @@ _DANGEROUS_HTML_RE = re.compile(r"<\s*/?\s*(script|iframe|style|object|embed)\b"
 _PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
 _TABLE_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 _FM_EMPTY_CONTENT_TRUE_RE = re.compile(
-    r"^([ \t]*empty_content[ \t]*:[ \t]*)(?:true|yes|on)([ \t]*(?:#.*)?)$",
+    r"^([ \t]*empty_content[ \t]*:[ \t]*)(?:true|yes|on)([ \t]*(?:#.*)?\r?)$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -1262,16 +1262,8 @@ def _load_presets_safely(
         doc_norms = {normalize_alias_text(a) for a in doc.aliases if normalize_alias_text(a)}
         if doc_norms & seen_norm_aliases:
             error_cards.append(
-                RagPresetCard(
-                    preset_id=doc.preset_id,
-                    title=doc.title,
-                    aliases=doc.aliases,
-                    applicability=doc.applicability,
-                    source_kind="dynamic" if doc.is_dynamic else "static",
-                    file_name=doc.source_path.name,
-                    char_count=len(doc.body.strip()),
-                    body_text=doc.body,
-                    raw_markdown="",
+                dataclass_replace(
+                    _preset_doc_to_card(doc),
                     parse_error="触发别名与其他卡片冲突",
                 )
             )

@@ -432,10 +432,7 @@ class ServiceMonitor:
         self._wechat_token_expires_at: float = 0.0
 
         self._executor_lock = threading.Lock()
-        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
-            max_workers=4,
-            thread_name_prefix="monitor-probe",
-        )
+        self._executor: ThreadPoolExecutor | None = None
 
     def _get_executor(self) -> ThreadPoolExecutor:
         with self._executor_lock:
@@ -706,18 +703,16 @@ class ServiceMonitor:
                         for key in targets
                     )
                 )
-                saved = await loop.run_in_executor(
-                    executor, self.store.record_service_health_checks, list(raw_results)
+                saved = await asyncio.to_thread(
+                    self.store.record_service_health_checks, list(raw_results)
                 )
                 if is_full_cycle:
                     now_epoch = self.store.now()
                     self._last_cycle_at_epoch = now_epoch
                     self._last_cycle_at_utc = utc_iso(now_epoch)
-                    await loop.run_in_executor(
-                        executor,
-                        lambda: self.store.purge_expired_health_checks(
-                            retention_seconds=self.retention_days * 86400.0,
-                        ),
+                    await asyncio.to_thread(
+                        self.store.purge_expired_health_checks,
+                        retention_seconds=self.retention_days * 86400.0,
                     )
                 return [item.to_dict() for item in saved]
             finally:
@@ -741,8 +736,8 @@ class ServiceMonitor:
                 raw_result = await loop.run_in_executor(
                     executor, self._run_single_probe, clean_key, clean_mode
                 )
-                saved = await loop.run_in_executor(
-                    executor, self.store.record_service_health_checks, [raw_result]
+                saved = await asyncio.to_thread(
+                    self.store.record_service_health_checks, [raw_result]
                 )
                 return saved[0].to_dict()
             finally:

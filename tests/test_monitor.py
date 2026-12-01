@@ -1024,7 +1024,7 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                     probe_res = await mon_reg.probe_one(key, mode="light")
                     self.assertEqual(probe_res["status"], "unconfigured")
 
-                # 4. Dedicated monitor-probe bounded ThreadPoolExecutor used and cleaned up on stop()
+                # 4. Lazy bounded monitor-probe ThreadPoolExecutor created on first probe and cleaned up on stop()
                 probe_threads: list[str] = []
 
                 def track_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
@@ -1036,14 +1036,41 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                     env={"WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com"},
                     http_request_fn=track_http,
                 )
-                self.assertIsNotNone(mon_exec._executor)
+                # Lazy creation: unprobed instance allocates no ThreadPoolExecutor threads
+                self.assertIsNone(mon_exec._executor)
                 await mon_exec.probe_one("cloud_hosting")
+                self.assertIsNotNone(mon_exec._executor)
                 self.assertTrue(
                     probe_threads and probe_threads[0].startswith("monitor-probe"),
                     msg=f"expected monitor-probe thread, got {probe_threads}",
                 )
                 await mon_exec.stop()
                 self.assertIsNone(mon_exec._executor)
+
+                # 5. DB write uses asyncio.to_thread so shutting down probe executor mid-probe does not raise RuntimeError
+                mon_stop_race: list[ServiceMonitor] = []
+
+                def shutdown_during_probe(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    m = mon_stop_race[0]
+                    with m._executor_lock:
+                        ex = m._executor
+                        m._executor = None
+                    if ex is not None:
+                        ex.shutdown(wait=False, cancel_futures=True)
+                    return HttpProbeResponse(status_code=200, body=b'{"ok":true}', latency_ms=12)
+
+                mon_race = ServiceMonitor(
+                    store,
+                    env={"WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com"},
+                    http_request_fn=shutdown_during_probe,
+                )
+                mon_stop_race.append(mon_race)
+                res_one = await mon_race.probe_one("cloud_hosting")
+                self.assertEqual(res_one["status"], "ok")
+                res_all = await mon_race.probe_all(mode="light", service_keys=("cloud_hosting",))
+                self.assertEqual(len(res_all), 1)
+                self.assertEqual(res_all[0]["status"], "ok")
+                await mon_race.stop()
 
                 for m in (mon_no_vec, mon_empty_vec, mon_rt, mon_live, mon_reg):
                     await m.stop()

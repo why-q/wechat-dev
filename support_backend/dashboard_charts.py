@@ -213,12 +213,24 @@ def render_sparkline(
     )
 
 
-def render_micro_bar(segments: list[tuple[str, int | float]]) -> str:
-    """Render a proportional `.micro-bar` track; empty track when total is 0."""
+def render_micro_bar(
+    segments: list[tuple[str, int | float]],
+    *,
+    normalize: bool = True,
+) -> str:
+    """Render a `.micro-bar` track; empty track when total is 0.
+
+    When ``normalize`` is True (default), positive segments are scaled proportionally
+    to fill 100%. When ``normalize`` is False, each segment value is clamped directly
+    to ``0.0..100.0`` so single-segment percentages keep their true bar width.
+    """
     counts = [_nonneg_float(count) for _, count in segments]
     if sum(counts) <= 0:
         return '<div class="micro-bar" aria-hidden="true"></div>'
-    widths = _proportional_widths(counts, min_pct=2.0)
+    if normalize:
+        widths = _proportional_widths(counts, min_pct=2.0)
+    else:
+        widths = [min(100.0, max(0.0, count)) for count in counts]
     spans = [
         f'<span class="{_escape(color_cls)}" style="--w: {w:.1f}%"></span>'
         for (color_cls, _), count, w in zip(segments, counts, widths)

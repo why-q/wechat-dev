@@ -33,6 +33,7 @@ class _CookieASGIClient:
         body: bytes = b"",
         headers: dict[str, str] | None = None,
         scheme: str = "https",
+        client_ip: str = "127.0.0.1",
     ) -> SimpleNamespace:
         parsed = urlsplit(target)
         path = parsed.path or "/"
@@ -52,7 +53,7 @@ class _CookieASGIClient:
             "query_string": parsed.query.encode("ascii"),
             "root_path": "",
             "headers": raw_headers,
-            "client": ("127.0.0.1", 12345),
+            "client": (client_ip, 12345),
             "server": ("dashboard.example", 443 if scheme == "https" else 80),
             "state": {},
         }
@@ -935,14 +936,16 @@ class Step5EndToEndRouteTests(unittest.TestCase):
 
     def test_login_and_basic_auth_rate_limiting_per_router(self):
         import base64
+        from support_backend.dashboard import _LoginRateLimiter
 
-        # 1) 10 failed form logins -> 11th returns 429 even with correct password
+        # 1) 10 failed form logins from IP A -> 11th returns 429 with Retry-After: 300
         for idx in range(10):
             r = self.client.request(
                 "POST",
                 "/dashboard/login",
                 body=urlencode({"username": "admin", "password": f"wrong-{idx}"}).encode(),
                 headers=self.same_origin,
+                client_ip="198.51.100.10",
             )
             self.assertEqual(r.status_code, 401, msg=f"attempt {idx + 1}")
 
@@ -951,53 +954,321 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             "/dashboard/login",
             body=urlencode({"username": "admin", "password": "admin-secret-password"}).encode(),
             headers=self.same_origin,
+            client_ip="198.51.100.10",
         )
         self.assertEqual(blocked.status_code, 429)
+        self.assertEqual(blocked.headers.get("retry-after"), "300")
         self.assertIn("登录失败次数过多", blocked.text)
 
-        # 2) Separate router instance has a clean rate-limiter bucket (zero cross-test collision)
+        # 1b) Cross-IP isolation: external IP A failing 10x as admin CANNOT DoS real admin from IP B
+        real_admin_ok = self.client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode({"username": "admin", "password": "admin-secret-password"}).encode(),
+            headers=self.same_origin,
+            client_ip="203.0.113.20",
+        )
+        self.assertEqual(real_admin_ok.status_code, 303)
+
+        # 2) Separate router instance has clean buckets; Basic Auth enforces 10-failure limit + Retry-After: 300
         fresh_app = FastAPI()
         fresh_app.include_router(
             create_dashboard_router(
                 admin_password="admin-secret-password",
+                librarian_password="lib-secret-password",
                 public_origin="https://dashboard.example",
             )
         )
         fresh_app.state.support_pipeline = self.pipeline
         fresh_client = _CookieASGIClient(fresh_app)
 
-        # 9 failures + 1 success resets the counter so subsequent failures start fresh
+        # record_success clears ip_user:<ip>:<user> ONLY, NEVER clearing ip:<ip> across users!
         for idx in range(9):
             r = fresh_client.request(
                 "POST",
                 "/dashboard/login",
                 body=urlencode({"username": "admin", "password": f"bad-{idx}"}).encode(),
                 headers=self.same_origin,
+                client_ip="198.51.100.30",
             )
             self.assertEqual(r.status_code, 401)
-        ok_reset = fresh_client.request(
+        ok_lib = fresh_client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode({"username": "librarian", "password": "lib-secret-password"}).encode(),
+            headers=self.same_origin,
+            client_ip="198.51.100.30",
+        )
+        self.assertEqual(ok_lib.status_code, 303)
+        # 1 more failure on IP 198.51.100.30 brings ip:198.51.100.30 to 10 -> next attempt gets 429
+        tenth = fresh_client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode({"username": "admin", "password": "bad-10"}).encode(),
+            headers=self.same_origin,
+            client_ip="198.51.100.30",
+        )
+        self.assertEqual(tenth.status_code, 401)
+        blocked_after_lib = fresh_client.request(
             "POST",
             "/dashboard/login",
             body=urlencode({"username": "admin", "password": "admin-secret-password"}).encode(),
             headers=self.same_origin,
+            client_ip="198.51.100.30",
         )
-        self.assertEqual(ok_reset.status_code, 303)
+        self.assertEqual(blocked_after_lib.status_code, 429)
+        self.assertEqual(blocked_after_lib.headers.get("retry-after"), "300")
 
-        # Basic Auth also enforces 10-failure rate limit -> 11th returns 429
+        # Basic Auth on a clean IP also enforces 10-failure rate limit -> 11th returns 429 + Retry-After: 300
         bad_basic = "Basic " + base64.b64encode(b"admin:wrong-pass").decode("ascii")
         for idx in range(10):
             rb = fresh_client.request(
                 "GET",
                 "/dashboard/admin",
                 headers={"authorization": bad_basic},
+                client_ip="198.51.100.40",
             )
             self.assertEqual(rb.status_code, 401, msg=f"basic attempt {idx + 1}")
         blocked_basic = fresh_client.request(
             "GET",
             "/dashboard/admin",
             headers={"authorization": bad_basic},
+            client_ip="198.51.100.40",
         )
         self.assertEqual(blocked_basic.status_code, 429)
+        self.assertEqual(blocked_basic.headers.get("retry-after"), "300")
+
+        # 3) _LoginRateLimiter eviction preserves active bans instead of calling clear() at max_keys
+        lim = _LoginRateLimiter(max_failures=3, window_seconds=300.0, max_keys=64)
+        for step in range(3):
+            lim.record_failure(client_ip="198.51.100.99", username="admin", now=100.0 + step)
+        self.assertTrue(lim.is_limited(client_ip="198.51.100.99", username="admin", now=105.0))
+        # Flood > max_keys distinct non-banned IPs; active ban MUST remain intact!
+        for idx in range(80):
+            lim.record_failure(client_ip=f"192.0.2.{idx}", username=f"u{idx}", now=110.0 + idx)
+        self.assertTrue(lim.is_limited(client_ip="198.51.100.99", username="admin", now=200.0))
+        self.assertFalse(lim.is_limited(client_ip="203.0.113.77", username="admin", now=200.0))
+        self.assertLessEqual(len(lim._buckets), 64)
+        # record_success clears ONLY ip_user bucket, never ip bucket
+        lim2 = _LoginRateLimiter(max_failures=2, window_seconds=300.0)
+        lim2.record_failure(client_ip="", username="admin", now=10.0)
+        lim2.record_failure(client_ip="", username="admin", now=11.0)
+        self.assertTrue(lim2.is_limited(client_ip="", username="admin", now=12.0))
+        lim2.record_success(client_ip="", username="admin")
+        self.assertFalse(lim2.is_limited(client_ip="", username="admin", now=13.0))
+
+    def test_admin_password_validation_and_value_error_redirect_invalid_not_500(self):
+        from unittest import mock
+
+        admin_cookie = self._login("admin", "admin-secret-password")
+        self.store.create_dashboard_user(
+            username="pw_check_user",
+            password="valid-initial-pw",
+            display_name="密码校验测试",
+            role="librarian",
+            permissions=("view_workbench",),
+        )
+
+        # Whitespace-only (>=6 chars) and >256-byte passwords redirect to result=invalid on create & reset
+        for bad_pw in ("      ", "\t  \n  ", "a" * 300, "中" * 90):
+            with self.subTest(bad_pw_len=len(bad_pw)):
+                r_create = self.client.request(
+                    "POST",
+                    "/dashboard/admin/users/create",
+                    body=urlencode(
+                        {
+                            "username": "bad_pw_new_user",
+                            "display_name": "测试",
+                            "password": bad_pw,
+                            "role": "librarian",
+                        }
+                    ).encode(),
+                    headers={**self.same_origin, "cookie": admin_cookie},
+                )
+                self.assertEqual(r_create.status_code, 303)
+                self.assertIn("result=invalid", r_create.headers["location"])
+                self.assertIsNone(self.store.get_dashboard_user("bad_pw_new_user"))
+
+                r_reset = self.client.request(
+                    "POST",
+                    "/dashboard/admin/users/pw_check_user/password",
+                    body=urlencode({"new_password": bad_pw}).encode(),
+                    headers={**self.same_origin, "cookie": admin_cookie},
+                )
+                self.assertEqual(r_reset.status_code, 303)
+                self.assertIn("result=invalid", r_reset.headers["location"])
+
+        # Even if store.set_dashboard_user_password raises ValueError directly, route redirects invalid (not 500)
+        with mock.patch.object(
+            self.store, "set_dashboard_user_password", side_effect=ValueError("bad password")
+        ):
+            r_val_err = self.client.request(
+                "POST",
+                "/dashboard/admin/users/pw_check_user/password",
+                body=urlencode({"new_password": "normal-valid-pass"}).encode(),
+                headers={**self.same_origin, "cookie": admin_cookie},
+            )
+        self.assertEqual(r_val_err.status_code, 303)
+        self.assertIn("result=invalid", r_val_err.headers["location"])
+        self.assertIsNotNone(self.store.verify_dashboard_user("pw_check_user", "valid-initial-pw"))
+
+    def test_preset_publish_write_error_and_concurrent_lock_safety(self):
+        from unittest import mock
+        from support_backend import dashboard as dashboard_module
+
+        admin_cookie = self._login("admin", "admin-secret-password")
+        draft = self.store.create_preset_draft(
+            source_question="写入失败测试问题",
+            staff_reply="静音舱可通过预约系统提前一天预约，每次两小时。",
+            mode="create",
+            preset_id="preset_write_err",
+            title="写入失败测试模板",
+            aliases=("写入失败触发词",),
+            applicability="适用于写入失败测试场景。",
+            body="静音舱可通过预约系统提前一天预约，每次两小时。",
+            created_by="admin",
+        )
+        did = int(draft["draft_id"])
+
+        # 1) OSError in write_dynamic_preset redirects to result=write-error instead of HTTP 500
+        with mock.patch.object(
+            dashboard_module, "write_dynamic_preset", side_effect=OSError("disk full")
+        ):
+            r_err = self.client.request(
+                "POST",
+                f"/dashboard/presets/drafts/{did}/save",
+                body=urlencode(
+                    {
+                        "intent": "publish",
+                        "mode": "create",
+                        "preset_id": "preset_write_err",
+                        "title": "写入失败测试模板",
+                        "aliases": "写入失败触发词",
+                        "applicability": "适用于写入失败测试场景。",
+                        "body": "静音舱可通过预约系统提前一天预约，每次两小时。",
+                    }
+                ).encode(),
+                headers={**self.same_origin, "cookie": admin_cookie},
+            )
+        self.assertEqual(r_err.status_code, 303)
+        self.assertIn("result=write-error", r_err.headers["location"])
+        self.assertEqual(self.store.get_preset_draft(did)["status"], "draft")
+
+        err_page = self.client.request(
+            "GET",
+            "/dashboard/presets?tab=draft&result=write-error",
+            headers={"cookie": admin_cookie},
+        )
+        self.assertEqual(err_page.status_code, 200)
+        self.assertIn("写入动态模板文件失败", err_page.text)
+
+        # 2) Concurrent publish + reject while slow LLM audit runs OUTSIDE preset_publish_lock:
+        # reject completes during audit without deadlocking, and publish aborts with conflict!
+        import threading
+
+        d2 = self.store.create_preset_draft(
+            source_question="并发锁测试问题",
+            staff_reply="静音舱可通过预约系统提前一天预约，每次两小时。",
+            mode="create",
+            preset_id="preset_lock_race",
+            title="并发锁测试模板",
+            aliases=("并发锁触发词",),
+            applicability="适用于并发锁测试场景。",
+            body="静音舱可通过预约系统提前一天预约，每次两小时。",
+            created_by="admin",
+        )
+        d2_id = int(d2["draft_id"])
+        audit_entered = threading.Event()
+        allow_audit_finish = threading.Event()
+
+        def slow_auditor(sys_p: str, user_p: str) -> dict[str, object]:
+            audit_entered.set()
+            allow_audit_finish.wait(timeout=3.0)
+            return {
+                "passed": True,
+                "reasons": [],
+                "suggestion": "",
+                "suggested_mode": "",
+                "suggested_target_id": "",
+            }
+
+        lock_app = FastAPI()
+        lock_app.include_router(
+            create_dashboard_router(
+                admin_password="admin-secret-password",
+                public_origin="https://dashboard.example",
+                preset_auditor_llm_fn=slow_auditor,
+            )
+        )
+        lock_app.state.support_pipeline = self.pipeline
+        lock_app.state.support_responder = self.responder
+
+        async def _send_async(path: str, form_body: bytes) -> tuple[int, dict[str, str]]:
+            raw_headers = [
+                (b"host", b"dashboard.example"),
+                *[(k.lower().encode("ascii"), v.encode("utf-8")) for k, v in {**self.same_origin, "cookie": admin_cookie}.items()],
+            ]
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "https",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": b"",
+                "root_path": "",
+                "headers": raw_headers,
+                "client": ("127.0.0.1", 12345),
+                "server": ("dashboard.example", 443),
+                "state": {},
+            }
+            sent_req = False
+            resp_start: dict[str, object] = {}
+
+            async def receive():
+                nonlocal sent_req
+                if not sent_req:
+                    sent_req = True
+                    return {"type": "http.request", "body": form_body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(msg):
+                if msg["type"] == "http.response.start":
+                    resp_start.update(msg)
+
+            await lock_app(scope, receive, send)
+            hdrs = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in resp_start.get("headers", [])}
+            return int(resp_start["status"]), hdrs
+
+        async def _run_concurrent_race() -> tuple[tuple[int, dict[str, str]], tuple[int, dict[str, str]]]:
+            pub_body = urlencode(
+                {
+                    "intent": "publish",
+                    "mode": "create",
+                    "preset_id": "preset_lock_race",
+                    "title": "并发锁测试模板",
+                    "aliases": "并发锁触发词",
+                    "applicability": "适用于并发锁测试场景。",
+                    "body": "静音舱可通过预约系统提前一天预约，每次两小时。",
+                }
+            ).encode()
+            rej_body = urlencode({"intent": "reject"}).encode()
+            pub_task = asyncio.create_task(_send_async(f"/dashboard/presets/drafts/{d2_id}/save", pub_body))
+            await asyncio.to_thread(audit_entered.wait, 3.0)
+            self.now[0] += 5
+            rej_res = await _send_async(f"/dashboard/presets/drafts/{d2_id}/save", rej_body)
+            allow_audit_finish.set()
+            pub_res = await pub_task
+            return pub_res, rej_res
+
+        pub_res, rej_res = asyncio.run(_run_concurrent_race())
+        self.assertEqual(rej_res[0], 303)
+        self.assertIn("result=rejected", rej_res[1]["location"])
+        self.assertEqual(pub_res[0], 303)
+        self.assertIn("result=conflict", pub_res[1]["location"])
+        self.assertEqual(self.store.get_preset_draft(d2_id)["status"], "rejected")
+        self.assertFalse((self.dynamic_presets / "1. 并发锁测试模板.md").exists())
 
     def test_presets_review_page_with_over_100_published_drafts_still_shows_pending_drafts(self):
         # Seed 2 older pending drafts first, then 105 newer published + 5 rejected drafts

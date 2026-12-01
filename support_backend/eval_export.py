@@ -54,10 +54,10 @@ _LIB_PHONE_RE = re.compile(r"(?<!\d)(?:0754[-—―\s]*)?8650[-—―\s]?\d{4}(?
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _OPENID_RE = re.compile(r"(?<![A-Za-z0-9_-])o[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
 _MOBILE_PHONE_RE = re.compile(
-    r"(?<!\d)1[3-9]\d(?:[ \t]*[-—―][ \t]*|[ \t])?\d{4}(?:[ \t]*[-—―][ \t]*|[ \t])?\d{4}(?!\d)"
+    r"(?<!\d)(?:1[3-9]\d{9}|1[3-9]\d-\d{4}-\d{4}|1[3-9]\d \d{4} \d{4}|1[3-9]\d-\d{8})(?!\d)"
 )
 _LONG_ID_RE = re.compile(r"(?<!\d)(?:\d{17}[Xx](?![A-Za-z0-9])|\d{8,18})(?!\d)")
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 CSV_FIELDNAMES: tuple[str, ...] = (
     "candidate_id",
@@ -199,7 +199,7 @@ def _sanitize_csv_cell(val: object) -> str:
     text = "" if val is None else str(val)
     if not text:
         return ""
-    if text.startswith(_CSV_FORMULA_PREFIXES) or text.lstrip(" \t").startswith(_CSV_FORMULA_PREFIXES):
+    if text.startswith(_CSV_FORMULA_PREFIXES) or text.lstrip(" \t\r\n").startswith(_CSV_FORMULA_PREFIXES):
         return "'" + text
     return text
 

@@ -78,6 +78,16 @@ class RedactEvalTextTests(unittest.TestCase):
         )
         self.assertEqual(tags_mixed, ("mobile_phone",))
 
+        # Non-mobile patterns (mixed separators / room + landline / count + year range) are preserved
+        for benign in (
+            "房间138 86502958",
+            "150 2024-2025学年借阅统计",
+        ):
+            with self.subTest(benign=benign):
+                out_text, out_tags = redact_eval_text(benign)
+                self.assertEqual(out_text, benign)
+                self.assertEqual(out_tags, ())
+
     def test_chinese_id_with_trailing_x_and_empty_input(self) -> None:
         redacted, tags = redact_eval_text("身份证44050120000101123X办证")
         self.assertEqual(redacted, "身份证[REDACTED_ID]办证")
@@ -614,6 +624,8 @@ class ExportEvalCandidatesTests(unittest.TestCase):
                     "-2+3",
                     "@SUM(A1:A2)",
                     "  =HYPERLINK(\"https://evil.example\")",
+                    "\n=CMD()",
+                    " \r\n+SUM(9,9)",
                 ),
                 start=1,
             ):
@@ -633,9 +645,9 @@ class ExportEvalCandidatesTests(unittest.TestCase):
             days=7,
             limit=20,
         )
-        self.assertEqual(summary["exported_count"], 5)
+        self.assertEqual(summary["exported_count"], 7)
         rows = list(csv.DictReader(io.StringIO(out_csv.read_text(encoding="utf-8"))))
-        self.assertEqual(len(rows), 5)
+        self.assertEqual(len(rows), 7)
         for row in rows:
             self.assertTrue(
                 row["question"].startswith("'"),

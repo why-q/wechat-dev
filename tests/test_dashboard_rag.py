@@ -1118,6 +1118,152 @@ class DashboardRagTests(unittest.TestCase):
             ),
         )
 
+    def test_corrupt_manifest_redirects_manifest_corrupt_across_all_6_rag_post_routes(self):
+        from urllib.parse import urlencode
+
+        staged_name = "2026-12-01_corrupt_test.md"
+        staged_md = "---\ntitle: 测试暂存文档\n---\n\n这是暂存正文内容，长度足够通过分流检查。\n"
+        (self.staged_dir / staged_name).write_text(staged_md, encoding="utf-8")
+        # Corrupt manifest.json so ArticleArchiveStore raises ArticleArchiveError
+        (self.staged_dir / "manifest.json").write_text("{corrupt-json", encoding="utf-8")
+
+        post_headers = {
+            **self.admin_auth,
+            "origin": "https://dashboard.example.test",
+            "content-type": "application/x-www-form-urlencoded",
+        }
+
+        # 1) /dashboard/admin/rag/upload
+        mp_body, mp_ct = _multipart_body(
+            fields={"clean_obsidian": "0"},
+            files=[("files", "new_doc.md", b"---\ntitle: New\n---\n\nBody text.\n")],
+        )
+        r_upload = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/upload",
+            body=mp_body,
+            headers={**self.admin_auth, "origin": "https://dashboard.example.test", "content-type": mp_ct},
+        )
+        self.assertEqual(r_upload.status_code, 303)
+        self.assertIn("result=manifest-corrupt", r_upload.headers["location"])
+
+        # 2) /dashboard/admin/rag/staged/delete
+        r_del = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/delete",
+            body=urlencode({"filename": staged_name, "tab": "staged"}).encode(),
+            headers=post_headers,
+        )
+        self.assertEqual(r_del.status_code, 303)
+        self.assertIn("result=manifest-corrupt", r_del.headers["location"])
+
+        # 3) /dashboard/admin/rag/staged/delete-batch
+        r_del_batch = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/delete-batch",
+            body=urlencode({"filename": staged_name, "tab": "staged"}).encode(),
+            headers=post_headers,
+        )
+        self.assertEqual(r_del_batch.status_code, 303)
+        self.assertIn("result=manifest-corrupt", r_del_batch.headers["location"])
+
+        # 4) /dashboard/admin/rag/staged/edit (action=save)
+        r_edit = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/edit",
+            body=urlencode(
+                {
+                    "filename": staged_name,
+                    "tab": "staged",
+                    "action": "save",
+                    "markdown_content": staged_md + "\n补充内容。\n",
+                }
+            ).encode(),
+            headers=post_headers,
+        )
+        self.assertEqual(r_edit.status_code, 303)
+        self.assertIn("result=manifest-corrupt", r_edit.headers["location"])
+
+        # 5) /dashboard/admin/rag/staged/promote
+        r_prom = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/promote",
+            body=urlencode({"filename": staged_name, "target": "background", "tab": "staged"}).encode(),
+            headers=post_headers,
+        )
+        self.assertEqual(r_prom.status_code, 303)
+        self.assertIn("result=manifest-corrupt", r_prom.headers["location"])
+
+        # 6) /dashboard/admin/rag/staged/promote-batch
+        r_prom_batch = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/staged/promote-batch",
+            body=urlencode({"filename": staged_name, "target": "background", "tab": "staged"}).encode(),
+            headers=post_headers,
+        )
+        self.assertEqual(r_prom_batch.status_code, 303)
+        self.assertIn("result=manifest-corrupt", r_prom_batch.headers["location"])
+
+        # Notice page renders clear Chinese error message for result=manifest-corrupt
+        notice_page = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag",
+            query="tab=staged&result=manifest-corrupt",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(notice_page.status_code, 200)
+        self.assertIn("manifest.json", notice_page.text)
+        self.assertIn("损坏", notice_page.text)
+
+    def test_crlf_frontmatter_excerpt_and_alias_conflict_error_card_raw_markdown(self):
+        from support_backend.dashboard_rag import (
+            _clear_empty_content_frontmatter,
+            _excerpt_raw_markdown,
+        )
+
+        # 1) CRLF frontmatter is preserved intact in dual-pane excerpt and empty_content clearing
+        crlf_md = (
+            "---\r\n"
+            'title: "Windows CRLF 制度文档"\r\n'
+            "empty_content: true\r\n"
+            'source: "https://www.lib.stu.edu.cn/crlf"\r\n'
+            "---\r\n\r\n"
+            + ("这是 Windows 换行符正文内容。" * 40)
+            + "\r\nCRLF_TAIL_MARKER\r\n"
+        )
+        preview, omitted = _excerpt_raw_markdown(crlf_md, has_chunks_drawer=True)
+        self.assertIn('source: "https://www.lib.stu.edu.cn/crlf"', preview)
+        self.assertIn("---\r\n\r\n这是 Windows", preview)
+        self.assertGreater(omitted, 0)
+        self.assertNotIn("CRLF_TAIL_MARKER", preview)
+
+        cleared_md, changed = _clear_empty_content_frontmatter(crlf_md, title="Windows CRLF 制度文档")
+        self.assertTrue(changed)
+        self.assertIn("empty_content: false", cleared_md)
+
+        # 2) Alias-conflict preset error card populates raw_markdown from doc.source_path
+        conflict_content = (
+            "---\n"
+            'id: "conflict-hours"\n'
+            'title: "冲突开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            'applicability: "测试别名冲突"\n'
+            "---\n"
+            "这是别名冲突卡片的原始正文内容。\n"
+        )
+        (self.corpus_dir / "1. 冲突开馆时间.md").write_text(conflict_content, encoding="utf-8")
+        inv = load_rag_document_inventory(
+            corpus_dir=self.corpus_dir,
+            dynamic_presets_dir=self.dynamic_presets_dir,
+        )
+        conflict_cards = [p for p in inv.preset_cards if p.parse_error]
+        self.assertEqual(len(conflict_cards), 1)
+        self.assertIn("冲突", conflict_cards[0].parse_error)
+        expected_raw = (self.corpus_dir / conflict_cards[0].file_name).read_text(encoding="utf-8")
+        self.assertTrue(conflict_cards[0].raw_markdown)
+        self.assertEqual(conflict_cards[0].raw_markdown, expected_raw)
+
 
 if __name__ == "__main__":
     unittest.main()
