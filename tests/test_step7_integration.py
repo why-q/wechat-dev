@@ -212,30 +212,62 @@ class TestTier2ModelRouterIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             reg = _build_multi_provider_registry(tmp_path)
-            router = UnifiedModelRouter(reg, chat_caller=lambda *a, **kw: "{}")
+            embed_calls: list[tuple[str, str, str, str, list[str]]] = []
+
+            def fake_embed_caller(resolved, texts, *, timeout_seconds):
+                embed_calls.append(
+                    (
+                        resolved.id,
+                        resolved.model.model_name,
+                        resolved.provider.base_url,
+                        resolved.provider.api_key,
+                        list(texts),
+                    )
+                )
+                return [[0.25, 0.75] for _ in texts]
+
+            router = UnifiedModelRouter(
+                reg,
+                chat_caller=lambda *a, **kw: "{}",
+                embedding_caller=fake_embed_caller,
+            )
             idx_dir = tmp_path / "index_v2"
             idx_dir.mkdir()
             (idx_dir / "docstore.json").write_text("{}", encoding="utf-8")
 
             from llama_index.core.base.embeddings.base import BaseEmbedding
 
-            fake_embed = MagicMock(spec=BaseEmbedding)
             fake_index = MagicMock()
             fake_index.as_retriever.return_value = _FakeRetriever([])
             with (
                 patch("support_backend.knowledge._configure_nltk_if_present"),
-                patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding", return_value=fake_embed) as mock_emb,
+                patch(
+                    "llama_index.embeddings.openai_like.OpenAILikeEmbedding",
+                    side_effect=AssertionError("ModelRouter path must use router BaseEmbedding adapter"),
+                ),
                 patch("llama_index.core.StorageContext.from_defaults") as mock_sc,
-                patch("llama_index.core.load_index_from_storage", return_value=fake_index),
+                patch("llama_index.core.load_index_from_storage", return_value=fake_index) as mock_load,
             ):
                 t2 = Tier2KnowledgeResponder(index_dir=idx_dir, env={}, model_router=router)
                 self.assertIsNone(t2._llm)
-                mock_emb.assert_called_once()
-                emb_kwargs = mock_emb.call_args.kwargs
-                self.assertEqual(emb_kwargs["model_name"], "text-embedding-v3")
-                self.assertEqual(emb_kwargs["api_base"], "https://embed.example.com/v1")
-                self.assertEqual(emb_kwargs["api_key"], "sk-embed-secret-4444")
+                self.assertIsInstance(t2._embed_model, BaseEmbedding)
+                self.assertEqual(t2._embed_model.model_name, "text-embedding-v3")
                 mock_sc.assert_called_once()
+                self.assertIs(mock_load.call_args.kwargs["embed_model"], t2._embed_model)
+                vec = t2._embed_model.get_query_embedding("图书馆\n开馆时间")
+                self.assertEqual(vec, [0.25, 0.75])
+                self.assertEqual(
+                    embed_calls,
+                    [
+                        (
+                            "m_embed_1",
+                            "text-embedding-v3",
+                            "https://embed.example.com/v1",
+                            "sk-embed-secret-4444",
+                            ["图书馆 开馆时间"],
+                        )
+                    ],
+                )
 
     def test_tier2_query_and_clarify_failover_and_error_mapping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

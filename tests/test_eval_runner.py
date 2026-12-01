@@ -887,6 +887,7 @@ class TestE2EEval(unittest.TestCase):
                 api_key="sk-decision",
                 model="custom-decision-v2",
                 timeout_seconds=4.5,
+                allow_private=None,
             )
             mock_t2.assert_called_once()
             self.assertTrue(report["passed"])
@@ -1100,6 +1101,135 @@ class TestScorecardMarkdown(unittest.TestCase):
                     model_router=router,
                 )
             self.assertIsNone(kr)
+
+    def test_retrieval_eval_fails_over_across_rag_embedding_mirrors(self) -> None:
+        from support_backend.knowledge import build_tier2_index
+        from support_backend.llm_client import UnifiedModelRouter
+        from support_backend.model_config import SLOT_RAG_EMBEDDING, ModelRegistry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus_dir = root / "corpus"
+            corpus_dir.mkdir()
+            (corpus_dir / "0. 联系我们.md").write_text(
+                "---\ntitle: 联系我们\nsource: https://www.lib.stu.edu.cn/contact\n---\n\n"
+                "## 联系我们\n\n总服务台电话：0754-86503247。\n",
+                encoding="utf-8",
+            )
+            idx_dir = root / "index_v2"
+
+            reg = ModelRegistry(root / "models.json", env={})
+            reg.upsert_provider(
+                provider_id="emb_a_p",
+                name="Mirror A",
+                protocol="openai_chat",
+                base_url="https://emb-a.example.com/v1",
+                api_key="sk-emb-a",
+            )
+            reg.upsert_provider(
+                provider_id="emb_b_p",
+                name="Mirror B",
+                protocol="openai_chat",
+                base_url="https://emb-b.example.com/v1",
+                api_key="sk-emb-b",
+            )
+            reg.upsert_model(
+                {
+                    "id": "emb_a",
+                    "provider_id": "emb_a_p",
+                    "model_name": "BAAI/bge-m3",
+                    "capabilities": ["embedding"],
+                }
+            )
+            reg.upsert_model(
+                {
+                    "id": "emb_b",
+                    "provider_id": "emb_b_p",
+                    "model_name": "BAAI/bge-m3",
+                    "capabilities": ["embedding"],
+                }
+            )
+            reg.update_slots({SLOT_RAG_EMBEDDING: {"primary": "emb_a", "fallbacks": ["emb_b"]}})
+
+            trace: list[str] = []
+
+            def mirror_embed(resolved, texts, *, timeout_seconds):
+                trace.append(resolved.id)
+                if resolved.id == "emb_a":
+                    raise TimeoutError("mirror a timed out")
+                return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+            router = UnifiedModelRouter(reg, embedding_caller=mirror_embed)
+            build_tier2_index(corpus_dir=corpus_dir, index_dir=idx_dir, env={}, model_router=router)
+            trace.clear()
+
+            case = EvalCase(
+                case_id="r_mirror_failover",
+                split="dev",
+                category="answer",
+                intent_group="g_contact",
+                question="图书馆总服务台电话是多少",
+                expected_action="answer",
+                evidence_refs=(EvidenceRef(file_name="0. 联系我们.md", section_title="联系我们"),),
+            )
+            report = run_retrieval_eval(
+                [case],
+                index_dir=idx_dir,
+                env={},
+                top_k=3,
+                model_router=router,
+            )
+            self.assertEqual(trace, ["emb_a", "emb_b"])
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["hit_rate"], 1.0)
+            self.assertEqual(report["infra_errors"], 0)
+
+    def test_maybe_build_decision_client_respects_env_allow_private_without_os_environ(self) -> None:
+        import os
+        from support_backend.eval_runner import _maybe_build_decision_client
+
+        lan_env = {
+            "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true",
+            "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+            "SUPPORT_DECISION_API_KEY": "sk-lan-key",
+        }
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUPPORT_ALLOW_PRIVATE_MODEL_URLS", None)
+
+            client = _maybe_build_decision_client(lan_env)
+            self.assertIsNotNone(client)
+            assert client is not None
+            self.assertEqual(client.endpoint_url, "http://192.168.1.10:8000/v1/systemone")
+
+            # Without SUPPORT_ALLOW_PRIVATE_MODEL_URLS in env or os.environ, private LAN IP is still rejected.
+            with self.assertRaises(ValueError):
+                _maybe_build_decision_client(
+                    {
+                        "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+                        "SUPPORT_DECISION_API_KEY": "sk-lan-key",
+                    }
+                )
+
+            # Cloud metadata IP remains blocked even when SUPPORT_ALLOW_PRIVATE_MODEL_URLS=true.
+            with self.assertRaises(ValueError):
+                _maybe_build_decision_client(
+                    {
+                        "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true",
+                        "SUPPORT_DECISION_BASE_URL": "http://169.254.169.254",
+                        "SUPPORT_DECISION_API_KEY": "sk-meta-key",
+                    }
+                )
+
+        # Explicit false in env overrides true in os.environ.
+        with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true"}, clear=False):
+            with self.assertRaises(ValueError):
+                _maybe_build_decision_client(
+                    {
+                        "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "false",
+                        "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+                        "SUPPORT_DECISION_API_KEY": "sk-lan-key",
+                    }
+                )
 
 
 if __name__ == "__main__":

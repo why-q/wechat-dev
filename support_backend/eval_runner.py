@@ -31,6 +31,8 @@ from .knowledge import (
     DEFAULT_TOP_K,
     KnowledgeError,
     Tier2KnowledgeResponder,
+    _allow_private_from_env,
+    _build_embed_model,
     _configure_nltk_if_present,
     _is_explicit_file_config_active,
     _resolve_knowledge_config,
@@ -127,16 +129,13 @@ def _build_retrieval_retriever(
 
     try:
         from llama_index.core import StorageContext, load_index_from_storage
-        from llama_index.embeddings.openai_like import OpenAILikeEmbedding
     except ModuleNotFoundError:
         raise KnowledgeError("llamaindex_missing", "缺少 llama_index 依赖") from None
 
-    embed_model = OpenAILikeEmbedding(
-        model_name=config.embedding_model,
-        api_base=config.embedding_api_base,
-        api_key=config.embedding_api_key,
-        timeout=DEFAULT_RAG_TIMEOUT_SECONDS,
-        max_retries=0,
+    embed_model = _build_embed_model(
+        config,
+        model_router=model_router,
+        timeout_seconds=DEFAULT_RAG_TIMEOUT_SECONDS,
     )
     storage_context = StorageContext.from_defaults(persist_dir=str(index_path))
     index = load_index_from_storage(storage_context, embed_model=embed_model)
@@ -444,6 +443,7 @@ def _maybe_build_decision_client(env: Mapping[str, str]) -> SystemOneClient | No
         api_key=api_key,
         model=model,
         timeout_seconds=timeout_s,
+        allow_private=_allow_private_from_env(env),
     )
 
 

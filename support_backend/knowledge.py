@@ -50,6 +50,8 @@ class KnowledgeApiConfig:
     llm_api_base: str | None = None
     llm_api_key: str | None = None
     llm_model: str | None = None
+    use_router_embedding: bool = False
+    embed_signature: tuple[tuple[str, str, str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,13 +329,17 @@ def load_knowledge_api_config(env: Mapping[str, str], *, require_llm: bool) -> K
         if require_llm and env.get("RAG_LLM_API_BASE", "").strip()
         else None
     )
+    api_key = env["RAG_EMBEDDING_API_KEY"].strip()
+    model_name = env["RAG_EMBEDDING_MODEL"].strip()
     return KnowledgeApiConfig(
         embedding_api_base=embed_base,
-        embedding_api_key=env["RAG_EMBEDDING_API_KEY"].strip(),
-        embedding_model=env["RAG_EMBEDDING_MODEL"].strip(),
+        embedding_api_key=api_key,
+        embedding_model=model_name,
         llm_api_base=llm_base,
         llm_api_key=env.get("RAG_LLM_API_KEY", "").strip() or None,
         llm_model=env.get("RAG_LLM_MODEL", "").strip() or None,
+        use_router_embedding=False,
+        embed_signature=(("env", embed_base, api_key, model_name),),
     )
 
 
@@ -358,28 +364,136 @@ def _resolve_knowledge_config(
     require_llm: bool = False,
 ) -> KnowledgeApiConfig:
     if model_router is not None:
-        emb_candidates = model_router.registry.resolve_slot(SLOT_RAG_EMBEDDING)
+        emb_candidates = [
+            rm
+            for rm in model_router.registry.resolve_slot(SLOT_RAG_EMBEDDING)
+            if rm.protocol == "openai_chat" and "embedding" in rm.model.capabilities
+        ]
         if emb_candidates:
-            emb_primary = emb_candidates[0]
             allow_private = _allow_private_from_env(env)
-            embed_base = _validate_api_base(
-                "RAG_EMBEDDING_API_BASE",
-                emb_primary.provider.base_url,
-                allow_private=allow_private,
-            )
-            api_key = emb_primary.provider.api_key.strip()
-            model_name = emb_primary.model.model_name.strip()
-            if not api_key or not model_name:
-                raise KnowledgeError("rag_config_missing", "Embedding 槽位配置缺少 API Key 或模型名称")
+            if allow_private is None and hasattr(model_router.registry, "allow_private_urls"):
+                allow_private = model_router.registry.allow_private_urls()
+            validated_sig: list[tuple[str, str, str, str]] = []
+            for candidate in emb_candidates:
+                embed_base = _validate_api_base(
+                    "RAG_EMBEDDING_API_BASE",
+                    candidate.provider.base_url,
+                    allow_private=allow_private,
+                )
+                api_key = candidate.provider.api_key.strip()
+                model_name = candidate.model.model_name.strip()
+                if not api_key or not model_name:
+                    raise KnowledgeError("rag_config_missing", "Embedding 槽位配置缺少 API Key 或模型名称")
+                validated_sig.append((candidate.id, embed_base, api_key, model_name))
+            _, primary_base, primary_key, primary_model = validated_sig[0]
             return KnowledgeApiConfig(
-                embedding_api_base=embed_base,
-                embedding_api_key=api_key,
-                embedding_model=model_name,
+                embedding_api_base=primary_base,
+                embedding_api_key=primary_key,
+                embedding_model=primary_model,
+                use_router_embedding=True,
+                embed_signature=tuple(validated_sig),
             )
         if _is_explicit_file_config_active(model_router):
             raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用")
         return load_knowledge_api_config(env, require_llm=False)
     return load_knowledge_api_config(env, require_llm=require_llm)
+
+
+_EMBED_CLASS_LOCK = threading.Lock()
+_ROUTER_EMBEDDING_CLASS: type[Any] | None = None
+
+
+def _get_router_embedding_class() -> type[Any]:
+    """Lazily define the LlamaIndex BaseEmbedding adapter backed by UnifiedModelRouter."""
+    global _ROUTER_EMBEDDING_CLASS
+    if _ROUTER_EMBEDDING_CLASS is not None:
+        return _ROUTER_EMBEDDING_CLASS
+    with _EMBED_CLASS_LOCK:
+        if _ROUTER_EMBEDDING_CLASS is not None:
+            return _ROUTER_EMBEDDING_CLASS
+
+        import asyncio
+        from llama_index.core.base.embeddings.base import BaseEmbedding
+        from llama_index.core.bridge.pydantic import PrivateAttr
+
+        class _ModelRouterEmbedding(BaseEmbedding):
+            """LlamaIndex BaseEmbedding adapter delegating to UnifiedModelRouter.embed_texts()."""
+
+            _router: UnifiedModelRouter = PrivateAttr()
+            _slot_name: str = PrivateAttr(default=SLOT_RAG_EMBEDDING)
+
+            def __init__(
+                self,
+                *,
+                model_router: UnifiedModelRouter,
+                model_name: str,
+                slot_name: str = SLOT_RAG_EMBEDDING,
+                **kwargs: Any,
+            ) -> None:
+                super().__init__(model_name=model_name, **kwargs)
+                self._router = model_router
+                self._slot_name = slot_name
+
+            @classmethod
+            def class_name(cls) -> str:
+                return "ModelRouterEmbedding"
+
+            def _embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+                cleaned = [str(text).replace("\n", " ") for text in texts]
+                return self._router.embed_texts(self._slot_name, cleaned)
+
+            def _get_query_embedding(self, query: str) -> list[float]:
+                return self._embed_batch([query])[0]
+
+            async def _aget_query_embedding(self, query: str) -> list[float]:
+                return await asyncio.to_thread(self._get_query_embedding, query)
+
+            def _get_text_embedding(self, text: str) -> list[float]:
+                return self._embed_batch([text])[0]
+
+            async def _aget_text_embedding(self, text: str) -> list[float]:
+                return await asyncio.to_thread(self._get_text_embedding, text)
+
+            def _get_text_embeddings(self, texts: list[str]) -> list[list[float]]:
+                return self._embed_batch(texts)
+
+            async def _aget_text_embeddings(self, texts: list[str]) -> list[list[float]]:
+                return await asyncio.to_thread(self._get_text_embeddings, texts)
+
+        _ROUTER_EMBEDDING_CLASS = _ModelRouterEmbedding
+        return _ROUTER_EMBEDDING_CLASS
+
+
+def _build_embed_model(
+    config: KnowledgeApiConfig,
+    *,
+    model_router: UnifiedModelRouter | None = None,
+    timeout_seconds: float = DEFAULT_RAG_TIMEOUT_SECONDS,
+) -> Any:
+    """Build either a failover-capable router BaseEmbedding or legacy single-endpoint OpenAILikeEmbedding."""
+    if config.use_router_embedding and model_router is not None:
+        try:
+            cls = _get_router_embedding_class()
+        except ModuleNotFoundError:
+            raise KnowledgeError("llamaindex_missing", "缺少 llama_index 依赖") from None
+        return cls(
+            model_router=model_router,
+            model_name=config.embedding_model,
+            slot_name=SLOT_RAG_EMBEDDING,
+        )
+
+    try:
+        from llama_index.embeddings.openai_like import OpenAILikeEmbedding
+    except ModuleNotFoundError:
+        raise KnowledgeError("llamaindex_missing", "缺少 llama_index 依赖") from None
+
+    return OpenAILikeEmbedding(
+        model_name=config.embedding_model,
+        api_base=config.embedding_api_base,
+        api_key=config.embedding_api_key,
+        timeout=timeout_seconds,
+        max_retries=0,
+    )
 
 
 def _prepare_nltk_data_cache(cache_dir: Path | None = None) -> None:
@@ -470,14 +584,11 @@ def build_tier2_index(
     from llama_index.core import StorageContext, VectorStoreIndex
     from llama_index.core.schema import TextNode
     from llama_index.core.vector_stores import SimpleVectorStore
-    from llama_index.embeddings.openai_like import OpenAILikeEmbedding
 
-    embed_model = OpenAILikeEmbedding(
-        model_name=config.embedding_model,
-        api_base=config.embedding_api_base,
-        api_key=config.embedding_api_key,
-        timeout=DEFAULT_RAG_TIMEOUT_SECONDS,
-        max_retries=0,
+    embed_model = _build_embed_model(
+        config,
+        model_router=model_router,
+        timeout_seconds=DEFAULT_RAG_TIMEOUT_SECONDS,
     )
     nodes = [
         TextNode(
@@ -585,18 +696,15 @@ class Tier2KnowledgeResponder:
 
         try:
             from llama_index.core import Settings, StorageContext, load_index_from_storage
-            from llama_index.embeddings.openai_like import OpenAILikeEmbedding
             if model_router is None:
                 from llama_index.llms.openai_like import OpenAILike
         except ModuleNotFoundError:
             raise KnowledgeError("llamaindex_missing", "缺少 llama_index 依赖") from None
 
-        embed_model = OpenAILikeEmbedding(
-            model_name=config.embedding_model,
-            api_base=config.embedding_api_base,
-            api_key=config.embedding_api_key,
-            timeout=timeout_seconds,
-            max_retries=0,
+        embed_model = _build_embed_model(
+            config,
+            model_router=model_router,
+            timeout_seconds=timeout_seconds,
         )
         if model_router is None:
             llm: Any = OpenAILike(
@@ -615,11 +723,7 @@ class Tier2KnowledgeResponder:
         storage_context = StorageContext.from_defaults(persist_dir=str(self.index_dir))
         index = load_index_from_storage(storage_context, embed_model=embed_model)
         self._embed_model = embed_model
-        self._embed_signature: tuple[str, str, str] = (
-            config.embedding_api_base,
-            config.embedding_api_key,
-            config.embedding_model,
-        )
+        self._embed_signature: tuple[tuple[str, str, str, str], ...] | None = config.embed_signature
         self._router_version: int | None = (
             model_router.registry.version
             if model_router is not None and hasattr(model_router, "registry")
@@ -634,7 +738,6 @@ class Tier2KnowledgeResponder:
         if not target.is_dir() or not any(target.iterdir()):
             raise KnowledgeError("index_missing", f"Tier 2 索引目录为空或不存在：{target}")
         from llama_index.core import Settings, StorageContext, load_index_from_storage
-        from llama_index.embeddings.openai_like import OpenAILikeEmbedding
 
         router = getattr(self, "_model_router", None)
         env_map = os.environ if getattr(self, "_env", None) is None else self._env
@@ -656,11 +759,7 @@ class Tier2KnowledgeResponder:
             resolved_cfg = None
 
         if resolved_cfg is not None:
-            candidate_sig = (
-                resolved_cfg.embedding_api_base,
-                resolved_cfg.embedding_api_key,
-                resolved_cfg.embedding_model,
-            )
+            candidate_sig = resolved_cfg.embed_signature
             current_version = (
                 router.registry.version
                 if router is not None and hasattr(router, "registry")
@@ -669,12 +768,10 @@ class Tier2KnowledgeResponder:
             if candidate_sig != new_sig or (
                 current_version is not None and current_version != new_version
             ):
-                embed_model = OpenAILikeEmbedding(
-                    model_name=resolved_cfg.embedding_model,
-                    api_base=resolved_cfg.embedding_api_base,
-                    api_key=resolved_cfg.embedding_api_key,
-                    timeout=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
-                    max_retries=0,
+                embed_model = _build_embed_model(
+                    resolved_cfg,
+                    model_router=router,
+                    timeout_seconds=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
                 )
                 new_sig = candidate_sig
                 new_version = current_version
@@ -750,20 +847,12 @@ class Tier2KnowledgeResponder:
                 raise
             return
 
-        candidate_sig = (
-            resolved_cfg.embedding_api_base,
-            resolved_cfg.embedding_api_key,
-            resolved_cfg.embedding_model,
-        )
+        candidate_sig = resolved_cfg.embed_signature
         if candidate_sig != getattr(self, "_embed_signature", None):
-            from llama_index.embeddings.openai_like import OpenAILikeEmbedding
-
-            new_embed = OpenAILikeEmbedding(
-                model_name=resolved_cfg.embedding_model,
-                api_base=resolved_cfg.embedding_api_base,
-                api_key=resolved_cfg.embedding_api_key,
-                timeout=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
-                max_retries=0,
+            new_embed = _build_embed_model(
+                resolved_cfg,
+                model_router=router,
+                timeout_seconds=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
             )
             try:
                 from llama_index.core import Settings
@@ -797,6 +886,11 @@ class Tier2KnowledgeResponder:
             self._refresh_embed_model_if_needed_locked(router)
             try:
                 retrieved = self._retriever.retrieve(search_query)
+            except ModelRouterError as exc:
+                if exc.code == "slot_unconfigured":
+                    self._clear_embed_model_locked()
+                    raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用") from None
+                raise KnowledgeError("embedding_retrieval_failed", "向量检索阶段失败") from None
             except Exception:
                 raise KnowledgeError("embedding_retrieval_failed", "向量检索阶段失败") from None
 

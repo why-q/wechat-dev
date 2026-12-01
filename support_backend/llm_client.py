@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .decision_client import DecisionAnswer, DecisionClientError, SystemOneClient
 from .model_config import (
+    SLOT_RAG_EMBEDDING,
     SLOT_TIER1_DECISION,
     ModelRegistry,
     ResolvedModel,
@@ -205,6 +206,59 @@ def _default_openai_chat_caller(
         raise last_exc
 
 
+def _validate_embedding_vectors(vectors: Any, expected_count: int) -> list[list[float]]:
+    """Validate embedding batch shape and coerce elements into finite floats."""
+    if not isinstance(vectors, Sequence) or isinstance(vectors, (str, bytes)):
+        raise RuntimeError("invalid_embedding_response")
+    if len(vectors) != expected_count:
+        raise RuntimeError("embedding_count_mismatch")
+    out: list[list[float]] = []
+    expected_dim: int | None = None
+    for vec in vectors:
+        if not isinstance(vec, Sequence) or isinstance(vec, (str, bytes)) or len(vec) == 0:
+            raise RuntimeError("empty_embedding")
+        if expected_dim is None:
+            expected_dim = len(vec)
+        elif len(vec) != expected_dim:
+            raise RuntimeError("embedding_dim_mismatch")
+        floats: list[float] = []
+        for raw_val in vec:
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                raise RuntimeError("invalid_embedding_value")
+            fval = float(raw_val)
+            if not math.isfinite(fval):
+                raise RuntimeError("invalid_embedding_value")
+            floats.append(fval)
+        out.append(floats)
+    return out
+
+
+def _default_openai_embedding_caller(
+    resolved: ResolvedModel,
+    texts: Sequence[str],
+    *,
+    timeout_seconds: float,
+) -> list[list[float]]:
+    """Invoke an OpenAI-compatible embeddings endpoint using the non-redirecting SDK client."""
+    text_list = [str(t) for t in texts]
+    with _open_openai_client(resolved, timeout_seconds) as client:
+        resp = client.embeddings.create(
+            model=resolved.model.model_name,
+            input=text_list,
+        )
+    data = getattr(resp, "data", None) or []
+    if len(data) != len(text_list):
+        raise RuntimeError("embedding_count_mismatch")
+    indexed = [
+        (getattr(item, "index", None), getattr(item, "embedding", None))
+        for item in data
+    ]
+    if all(isinstance(i, int) and not isinstance(i, bool) for i, _ in indexed):
+        if sorted(i for i, _ in indexed) == list(range(len(text_list))):
+            indexed.sort(key=lambda pair: pair[0])
+    return _validate_embedding_vectors([vec for _, vec in indexed], len(text_list))
+
+
 def _default_systemone_caller(
     resolved: ResolvedModel,
     *,
@@ -287,21 +341,24 @@ def _parse_chat_decision_json(
 
 
 ChatCallerFn = Callable[..., str]
+EmbeddingCallerFn = Callable[..., list[list[float]]]
 SystemOneCallerFn = Callable[..., tuple[dict[str, DecisionAnswer], int]]
 
 
 class UnifiedModelRouter:
-    """Slot-based model router with ordered fallback chains, OpenAI SDK chat, and SystemOne->Chat failover."""
+    """Slot-based model router with ordered fallback chains, OpenAI SDK chat/embedding, and SystemOne->Chat failover."""
 
     def __init__(
         self,
         registry: ModelRegistry,
         *,
         chat_caller: ChatCallerFn | None = None,
+        embedding_caller: EmbeddingCallerFn | None = None,
         systemone_caller: SystemOneCallerFn | None = None,
     ) -> None:
         self.registry = registry
         self._chat_caller = chat_caller or _default_openai_chat_caller
+        self._embedding_caller = embedding_caller or _default_openai_embedding_caller
         if systemone_caller is not None:
             self._systemone_caller = systemone_caller
         else:
@@ -329,6 +386,11 @@ class UnifiedModelRouter:
         resolved = self.registry.resolve_slot(slot_name)
         if slot_name == SLOT_TIER1_DECISION:
             return any(rm.protocol in {"systemone", "openai_chat"} for rm in resolved)
+        if slot_name == SLOT_RAG_EMBEDDING:
+            return any(
+                rm.protocol == "openai_chat" and "embedding" in rm.model.capabilities
+                for rm in resolved
+            )
         return any(rm.protocol == "openai_chat" for rm in resolved)
 
     def chat_text(
@@ -444,6 +506,86 @@ class UnifiedModelRouter:
             temperature=temperature,
         )
         return extract_json_object(res.content), res
+
+    def embed_texts(
+        self,
+        slot_name: str,
+        texts: Sequence[str],
+    ) -> list[list[float]]:
+        """Execute embeddings across a slot's ordered same-model mirror failover chain."""
+        candidates = [
+            rm
+            for rm in self.registry.resolve_slot(slot_name)
+            if rm.protocol == "openai_chat" and "embedding" in rm.model.capabilities
+        ]
+        if not candidates:
+            raise ModelRouterError("slot_unconfigured", f"槽位 {slot_name} 未配置可用 Embedding 模型")
+
+        text_list = [str(t) for t in texts]
+        if not text_list:
+            return []
+
+        attempts: list[dict[str, Any]] = []
+        last_code = "all_failed"
+        for idx, resolved in enumerate(candidates):
+            t0 = time.monotonic()
+            try:
+                raw_vectors = self._embedding_caller(
+                    resolved,
+                    text_list,
+                    timeout_seconds=resolved.effective_timeout_seconds,
+                )
+                vectors = _validate_embedding_vectors(raw_vectors, len(text_list))
+                dur_ms = int(round((time.monotonic() - t0) * 1000))
+                attempts.append(
+                    {
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "model_name": resolved.model.model_name,
+                        "ok": True,
+                        "error": "",
+                        "duration_ms": dur_ms,
+                    }
+                )
+                if idx > 0:
+                    _LOGGER.info(
+                        "Model failover succeeded: slot=%s used_model=%s attempt=%d/%d duration_ms=%d",
+                        slot_name,
+                        resolved.id,
+                        idx + 1,
+                        len(candidates),
+                        dur_ms,
+                    )
+                return vectors
+            except Exception as exc:
+                dur_ms = int(round((time.monotonic() - t0) * 1000))
+                code = _safe_exc_code(exc)
+                last_code = code
+                attempts.append(
+                    {
+                        "model_id": resolved.id,
+                        "provider_id": resolved.provider.id,
+                        "model_name": resolved.model.model_name,
+                        "ok": False,
+                        "error": code,
+                        "duration_ms": dur_ms,
+                    }
+                )
+                _LOGGER.warning(
+                    "Model call failed: slot=%s model=%s attempt=%d/%d code=%s duration_ms=%d",
+                    slot_name,
+                    resolved.id,
+                    idx + 1,
+                    len(candidates),
+                    code,
+                    dur_ms,
+                )
+
+        raise ModelRouterError(
+            last_code,
+            f"槽位 {slot_name} 全部 {len(candidates)} 个候选模型调用失败（last={last_code}）",
+            attempts=attempts,
+        )
 
     def evaluate_decision(
         self,

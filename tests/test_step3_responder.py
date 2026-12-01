@@ -1023,17 +1023,24 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             }
         )
         registry.update_slots({SLOT_RAG_EMBEDDING: {"primary": "emb_v1", "fallbacks": []}})
-        router = UnifiedModelRouter(registry)
-
-        from llama_index.core.embeddings import MockEmbedding
 
         embed_calls: list[dict[str, object]] = []
 
-        def fake_embed_ctor(**kwargs):
-            embed_calls.append(kwargs)
-            return MockEmbedding(embed_dim=8)
+        def fake_embed_caller(resolved, texts, *, timeout_seconds):
+            embed_calls.append(
+                {
+                    "model_id": resolved.id,
+                    "model_name": resolved.model.model_name,
+                    "api_key": resolved.provider.api_key,
+                    "texts": list(texts),
+                }
+            )
+            return [[0.1] * 8 for _ in texts]
+
+        router = UnifiedModelRouter(registry, embedding_caller=fake_embed_caller)
 
         def fake_vector_index(nodes, storage_context, embed_model, show_progress=False):
+            embed_model.get_text_embedding_batch([n.get_content() for n in nodes])
             idx = MagicMock()
             def persist(persist_dir):
                 Path(persist_dir).mkdir(parents=True, exist_ok=True)
@@ -1043,7 +1050,6 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
 
         with (
             patch("support_backend.knowledge._configure_nltk_if_present"),
-            patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding", side_effect=fake_embed_ctor),
             patch("llama_index.core.VectorStoreIndex", side_effect=fake_vector_index),
         ):
             docs_n, chunks_n = build_tier2_index(
@@ -1068,11 +1074,12 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
 
         with (
             patch("support_backend.knowledge._configure_nltk_if_present"),
-            patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding", side_effect=fake_embed_ctor),
             patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
             patch("llama_index.core.load_index_from_storage", side_effect=fake_load_index),
         ):
             t2 = Tier2KnowledgeResponder(index_dir=index_dir, env={}, model_router=router)
+            self.assertEqual(t2._embed_model.model_name, "text-embedding-v1")
+            t2._embed_model.get_query_embedding("v1查询")
             self.assertEqual(embed_calls[-1]["model_name"], "text-embedding-v1")
 
             # Switch SLOT_RAG_EMBEDDING to a new model on disk/registry.
@@ -1087,6 +1094,8 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             registry.update_slots({SLOT_RAG_EMBEDDING: {"primary": "emb_v2", "fallbacks": []}})
 
             t2.reload_from_dir(index_dir)
+            self.assertEqual(t2._embed_model.model_name, "text-embedding-v2")
+            t2._embed_model.get_query_embedding("v2查询")
             self.assertEqual(embed_calls[-1]["model_name"], "text-embedding-v2")
             self.assertIsNot(loaded_embeds[0], loaded_embeds[1])
 
@@ -2143,19 +2152,22 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 SLOT_TIER2_RAG_CHAT: {"primary": "chat_m", "fallbacks": []},
             }
         )
-        router = UnifiedModelRouter(registry)
-
         embed_calls: list[dict[str, object]] = []
 
-        def fake_embed_ctor(**kwargs):
-            embed_calls.append(kwargs)
-            emb = MockEmbedding(embed_dim=8)
-            emb._test_api_key = kwargs.get("api_key")
-            return emb
+        def fake_embed_caller(resolved, texts, *, timeout_seconds):
+            embed_calls.append({"api_key": resolved.provider.api_key, "texts": list(texts)})
+            return [[0.1] * 8 for _ in texts]
+
+        router = UnifiedModelRouter(registry, embedding_caller=fake_embed_caller)
 
         fake_retriever = MagicMock()
         fake_retriever._embed_model = None
-        fake_retriever.retrieve.return_value = []
+
+        def _fake_retrieve(q):
+            fake_retriever._embed_model.get_query_embedding(q)
+            return []
+
+        fake_retriever.retrieve.side_effect = _fake_retrieve
 
         def fake_load_index(storage_context, embed_model):
             fake_retriever._embed_model = embed_model
@@ -2165,11 +2177,11 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
 
         with (
             patch("support_backend.knowledge._configure_nltk_if_present"),
-            patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding", side_effect=fake_embed_ctor),
             patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
             patch("llama_index.core.load_index_from_storage", side_effect=fake_load_index),
         ):
             t2 = Tier2KnowledgeResponder(index_dir=index_dir, env={}, model_router=router)
+            t2._embed_model.get_query_embedding("init")
             self.assertEqual(embed_calls[-1]["api_key"], "sk-key-old")
             old_embed = t2._embed_model
 
@@ -2294,18 +2306,22 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 SLOT_TIER2_RAG_CHAT: {"primary": "chat_m", "fallbacks": []},
             }
         )
-        router = UnifiedModelRouter(registry)
-
         embed_calls: list[dict[str, object]] = []
 
-        def fake_embed_ctor(**kwargs):
-            embed_calls.append(kwargs)
-            emb = MockEmbedding(embed_dim=8)
-            return emb
+        def fake_embed_caller(resolved, texts, *, timeout_seconds):
+            embed_calls.append({"api_key": resolved.provider.api_key, "texts": list(texts)})
+            return [[0.1] * 8 for _ in texts]
+
+        router = UnifiedModelRouter(registry, embedding_caller=fake_embed_caller)
 
         fake_retriever = MagicMock()
         fake_retriever._embed_model = None
-        fake_retriever.retrieve.return_value = []
+
+        def _fake_retrieve(q):
+            fake_retriever._embed_model.get_query_embedding(q)
+            return []
+
+        fake_retriever.retrieve.side_effect = _fake_retrieve
 
         def fake_load_index(storage_context, embed_model):
             fake_retriever._embed_model = embed_model
@@ -2315,11 +2331,11 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
 
         with (
             patch("support_backend.knowledge._configure_nltk_if_present"),
-            patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding", side_effect=fake_embed_ctor),
             patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
             patch("llama_index.core.load_index_from_storage", side_effect=fake_load_index),
         ):
             t2 = Tier2KnowledgeResponder(index_dir=index_dir, env=legacy_env, model_router=router)
+            t2._embed_model.get_query_embedding("init")
             self.assertEqual(embed_calls[-1]["api_key"], "sk-key-active")
 
             # Disable provider in models.json while legacy .env still holds RAG_EMBEDDING_*.
@@ -2760,6 +2776,143 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 store_ret.close()
 
         asyncio.run(scenario())
+
+    def test_rag_embedding_mirror_failover_across_index_build_live_query_and_ssrf_guard(self):
+        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder, build_tier2_index
+        from support_backend.llm_client import UnifiedModelRouter
+        from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
+
+        root = Path(self.tmpdir.name)
+        corpus_dir = root / "corpus_failover"
+        corpus_dir.mkdir()
+        (corpus_dir / "0. 借阅规则.md").write_text(
+            "---\ntitle: 借阅规则\nsource: https://www.lib.stu.edu.cn/borrow\n---\n\n"
+            "## 书刊借阅\n\n本科生一次最多可借 20 册图书，借期 30 天。\n",
+            encoding="utf-8",
+        )
+        index_dir = root / "index_failover"
+
+        registry = ModelRegistry(root / "models_failover.json", env={})
+        registry.upsert_provider(
+            provider_id="emb_prov_a",
+            name="Mirror A",
+            protocol="openai_chat",
+            base_url="https://emb-a.example.com/v1",
+            api_key="sk-mirror-a",
+        )
+        registry.upsert_provider(
+            provider_id="emb_prov_b",
+            name="Mirror B",
+            protocol="openai_chat",
+            base_url="https://emb-b.example.com/v1",
+            api_key="sk-mirror-b",
+        )
+        registry.upsert_model(
+            {
+                "id": "emb_mirror_a",
+                "provider_id": "emb_prov_a",
+                "model_name": "BAAI/bge-m3",
+                "capabilities": ["embedding"],
+            }
+        )
+        registry.upsert_model(
+            {
+                "id": "emb_mirror_b",
+                "provider_id": "emb_prov_b",
+                "model_name": "BAAI/bge-m3",
+                "capabilities": ["embedding"],
+            }
+        )
+        registry.upsert_model(
+            {
+                "id": "chat_m",
+                "provider_id": "emb_prov_b",
+                "model_name": "deepseek-chat",
+                "capabilities": ["chat"],
+            }
+        )
+        registry.update_slots(
+            {
+                SLOT_RAG_EMBEDDING: {"primary": "emb_mirror_a", "fallbacks": ["emb_mirror_b"]},
+                SLOT_TIER2_RAG_CHAT: {"primary": "chat_m", "fallbacks": []},
+            }
+        )
+
+        class _StatusErr(Exception):
+            def __init__(self, msg: str, status_code: int) -> None:
+                super().__init__(msg)
+                self.status_code = status_code
+
+        fail_b = {"enabled": False}
+        embed_trace: list[str] = []
+
+        def mirror_embed(resolved, texts, *, timeout_seconds):
+            embed_trace.append(resolved.id)
+            if resolved.id == "emb_mirror_a":
+                raise _StatusErr("502 Bad Gateway", 502)
+            if fail_b["enabled"]:
+                raise TimeoutError("mirror b timed out")
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def fake_chat(resolved, messages, *, json_mode, temperature, timeout_seconds):
+            return json.dumps(
+                {
+                    "outcome": "answered",
+                    "source_index": 1,
+                    "short_conclusion": "本科生一次最多可借 20 册图书，借期 30 天。",
+                    "answer": "本科生一次最多可借 20 册图书，借期 30 天。",
+                },
+                ensure_ascii=False,
+            )
+
+        router = UnifiedModelRouter(
+            registry,
+            chat_caller=fake_chat,
+            embedding_caller=mirror_embed,
+        )
+
+        # 1) build_tier2_index fails over from failing Mirror A (502) to healthy Mirror B and persists real index
+        docs_n, chunks_n = build_tier2_index(
+            corpus_dir=corpus_dir,
+            index_dir=index_dir,
+            env={},
+            model_router=router,
+        )
+        self.assertEqual(docs_n, 1)
+        self.assertGreaterEqual(chunks_n, 1)
+        self.assertEqual(embed_trace[:2], ["emb_mirror_a", "emb_mirror_b"])
+
+        # 2) Live Tier2KnowledgeResponder.query() fails over from Mirror A (502) to Mirror B and answers with citation
+        embed_trace.clear()
+        t2 = Tier2KnowledgeResponder(index_dir=index_dir, env={}, model_router=router)
+        res = t2.query("本科生一次最多可以借几本书？")
+        self.assertEqual(embed_trace, ["emb_mirror_a", "emb_mirror_b"])
+        self.assertEqual(res.outcome, "answered")
+        self.assertIn("20 册", res.reply_text)
+        self.assertEqual(res.source_url, "https://www.lib.stu.edu.cn/borrow")
+
+        # 3) Both mirrors failing raises KnowledgeError("embedding_retrieval_failed")
+        embed_trace.clear()
+        fail_b["enabled"] = True
+        with self.assertRaises(KnowledgeError) as ctx_all:
+            t2.query("借期多久？")
+        self.assertEqual(ctx_all.exception.code, "embedding_retrieval_failed")
+        self.assertEqual(embed_trace, ["emb_mirror_a", "emb_mirror_b"])
+        fail_b["enabled"] = False
+
+        # 4) Invalid SSRF URL on fallback mirror B is rejected on reload_from_dir
+        with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "1"}, clear=False):
+            registry.upsert_provider(
+                provider_id="emb_prov_b",
+                name="Mirror B Private",
+                protocol="openai_chat",
+                base_url="http://127.0.0.1:9999/v1",
+                api_key="sk-mirror-b",
+            )
+        with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "0"}, clear=False):
+            with self.assertRaises(KnowledgeError) as ctx_ssrf:
+                t2.reload_from_dir(index_dir)
+            self.assertEqual(ctx_ssrf.exception.code, "rag_config_invalid")
 
 
 if __name__ == "__main__":
