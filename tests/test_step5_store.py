@@ -7,11 +7,14 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 from support_backend.auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEFAULT_LIBRARIAN_PERMISSIONS,
+    DUMMY_PASSWORD_HASH,
     PERM_CLOSE_CASE,
     PERM_DRAFT_PRESET,
     PERM_REPLY_READER,
@@ -23,6 +26,7 @@ from support_backend.auth import (
     hash_password,
     hash_session_token,
     normalize_permissions,
+    valid_password,
     valid_username,
     verify_password,
 )
@@ -61,8 +65,34 @@ class AuthHelperTests(unittest.TestCase):
         self.assertNotEqual(hashed, hashed2)
         self.assertTrue(verify_password("LibSecret123", hashed2))
         # Malformed inputs fail safely without raising.
-        for bad in ("", "plain", "md5$1$a$b", "pbkdf2_sha256$0$aa$bb", "pbkdf2_sha256$abc$aa$bb", "pbkdf2_sha256$10$!!!$@@@"):
+        for bad in (
+            "",
+            "plain",
+            "md5$1$a$b",
+            "pbkdf2_sha256$0$aa$bb",
+            "pbkdf2_sha256$abc$aa$bb",
+            "pbkdf2_sha256$10$!!!$@@@",
+            "pbkdf2_sha256$2000001$cHfS83PRpGIeCAYJXwztjw==$jt9CEyZ4M/SZ9DG3RC6KiUV+cTkPSqBi1lBvaTqZZ2I=",
+        ):
             self.assertFalse(verify_password("LibSecret123", bad))
+
+        # Password byte cap & iteration validation
+        self.assertFalse(verify_password("a" * 257, hashed))
+        for bad_iter in (True, False, 0, 9_999, 2_000_001):
+            with self.assertRaises(ValueError):
+                hash_password("LibSecret123", iterations=bad_iter)
+        with self.assertRaises(ValueError):
+            hash_password("   ")
+        with self.assertRaises(ValueError):
+            hash_password("a" * 257)
+
+        # valid_password checks
+        self.assertTrue(valid_password("secret123"))
+        self.assertTrue(valid_password("a" * 256))
+        self.assertFalse(valid_password("12345"))
+        self.assertFalse(valid_password("      "))
+        self.assertFalse(valid_password("a" * 257))
+        self.assertFalse(valid_password("密" * 86))  # 258 UTF-8 bytes
 
     def test_principal_permissions_and_helpers(self):
         self.assertEqual(set(PERMISSION_LABELS.keys()), set(ALL_LIBRARIAN_PERMISSIONS))
@@ -71,9 +101,12 @@ class AuthHelperTests(unittest.TestCase):
             (PERM_VIEW_WORKBENCH, PERM_REVIEW_PRESET),
         )
         self.assertTrue(valid_username("lib_01.a-b"))
+        self.assertTrue(valid_username("ab"))
         self.assertFalse(valid_username("a"))
         self.assertFalse(valid_username("bad user"))
         self.assertFalse(valid_username("x" * 33))
+        for bad_user in ("..", "a..b", ".hidden", "-dash", "_under", "alice\n"):
+            self.assertFalse(valid_username(bad_user), f"expected invalid username for {bad_user!r}")
 
         admin = DashboardPrincipal(
             username="root", display_name="管理员", role="admin", permissions=frozenset(), source="env_admin"
@@ -292,8 +325,70 @@ class Step5StoreTests(unittest.TestCase):
             self.assertEqual(purged, 1)
             self.assertIsNone(store.get_dashboard_session(tok_short))
             self.assertIsNotNone(store.get_dashboard_session(tok_long))
+
+            # get_dashboard_session does NOT write last_seen_epoch on read
+            before_row = store._conn.execute(
+                "SELECT last_seen_epoch FROM dashboard_sessions WHERE token_hash = ?",
+                (hash_session_token(tok_long),),
+            ).fetchone()
+            clock.advance(500)
+            self.assertIsNotNone(store.get_dashboard_session(tok_long))
+            after_row = store._conn.execute(
+                "SELECT last_seen_epoch FROM dashboard_sessions WHERE token_hash = ?",
+                (hash_session_token(tok_long),),
+            ).fetchone()
+            self.assertEqual(float(before_row["last_seen_epoch"]), float(after_row["last_seen_epoch"]))
+
+            # Changing role invalidates all active sessions!
+            store.update_dashboard_user("lib_wang", role="admin")
+            self.assertIsNone(store.get_dashboard_session(tok_long))
+            self.assertFalse(hasattr(store, "delete_user_sessions"))
+
+            # Whitespace-only or oversized password rejected by create / reset
+            with self.assertRaises(ValueError):
+                store.create_dashboard_user(username="ws_user", password="      ")
+            with self.assertRaises(ValueError):
+                store.set_dashboard_user_password("lib_wang", "a" * 257)
         finally:
             store.close()
+
+    def test_verify_dashboard_user_releases_lock_and_uses_dummy_hash_timing_oracle_guard(self):
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(self.db_path, clock=clock) as store:
+            store.create_dashboard_user(username="active_u", password="secret123", role="librarian")
+            store.create_dashboard_user(username="disabled_u", password="secret123", role="librarian", is_active=False)
+
+            seen_hashes: list[str] = []
+            lock_acquired_in_other_thread: list[bool] = []
+
+            def spy_verify(pw: str, stored_hash: str) -> bool:
+                seen_hashes.append(stored_hash)
+                result_holder: list[bool] = []
+
+                def probe_lock() -> None:
+                    acquired = store._lock.acquire(blocking=False)
+                    if acquired:
+                        store._lock.release()
+                    result_holder.append(acquired)
+
+                t = threading.Thread(target=probe_lock)
+                t.start()
+                t.join(timeout=2.0)
+                lock_acquired_in_other_thread.append(bool(result_holder and result_holder[0]))
+                return verify_password(pw, stored_hash)
+
+            with patch("support_backend.db.verify_password", side_effect=spy_verify):
+                self.assertIsNone(store.verify_dashboard_user("nonexistent_u", "secret123"))
+                self.assertIsNone(store.verify_dashboard_user("disabled_u", "secret123"))
+                principal = store.verify_dashboard_user("active_u", "secret123")
+                self.assertIsNotNone(principal)
+
+            # Lock was NOT held during verify_password for any of the 3 calls!
+            self.assertEqual(lock_acquired_in_other_thread, [True, True, True])
+            # Unknown and inactive users BOTH ran verify_password against DUMMY_PASSWORD_HASH!
+            self.assertEqual(seen_hashes[0], DUMMY_PASSWORD_HASH)
+            self.assertEqual(seen_hashes[1], DUMMY_PASSWORD_HASH)
+            self.assertNotEqual(seen_hashes[2], DUMMY_PASSWORD_HASH)
 
     def test_reader_reply_quota_window_exhaustion_and_menu_events(self):
         clock = FakeClock(1_800_000_000.0)
@@ -617,6 +712,72 @@ class Step5StoreTests(unittest.TestCase):
             self.assertEqual(len(store.list_preset_drafts(status="rejected")), 1)
             self.assertEqual(store.get_preset_draft(d2["draft_id"])["status"], "rejected")
             self.assertIsNone(store.get_preset_draft(99999))
+
+            # State guard: terminal published/rejected drafts CANNOT be updated, reviewed, re-published, or rejected!
+            for terminal_id in (d1["draft_id"], d2["draft_id"]):
+                self.assertIsNone(store.update_preset_draft(terminal_id, body="tampered"))
+                self.assertIsNone(
+                    store.set_preset_draft_review(
+                        terminal_id, ai_review_status="passed", reasons=[], suggestion="ok"
+                    )
+                )
+                self.assertIsNone(store.mark_preset_draft_published(terminal_id, reviewed_by="admin"))
+                self.assertIsNone(store.reject_preset_draft(terminal_id, reviewed_by="admin", reason="late"))
+
+            # Optimistic concurrency guard: expected_updated_at_epoch mismatch returns None without mutating
+            clock.advance(5)
+            d3 = store.create_preset_draft(
+                mode="create", preset_id="opt_test", title="并发测试", body="初版", created_by="lib_a"
+            )
+            stale_ts = d3["updated_at_epoch"] - 1.0
+            self.assertIsNone(
+                store.update_preset_draft(d3["draft_id"], body="冲突修改", expected_updated_at_epoch=stale_ts)
+            )
+            self.assertIsNone(
+                store.set_preset_draft_review(
+                    d3["draft_id"],
+                    ai_review_status="passed",
+                    reasons=[],
+                    suggestion="ok",
+                    expected_updated_at_epoch=stale_ts,
+                )
+            )
+            self.assertIsNone(
+                store.mark_preset_draft_published(d3["draft_id"], expected_updated_at_epoch=stale_ts)
+            )
+            self.assertIsNone(
+                store.reject_preset_draft(d3["draft_id"], expected_updated_at_epoch=stale_ts)
+            )
+            self.assertEqual(store.get_preset_draft(d3["draft_id"])["body"], "初版")
+
+            # Matching expected_updated_at_epoch succeeds on each transition
+            clock.advance(5)
+            d3_v2 = store.update_preset_draft(
+                d3["draft_id"], body="二版", expected_updated_at_epoch=d3["updated_at_epoch"]
+            )
+            self.assertIsNotNone(d3_v2)
+            assert d3_v2 is not None
+            clock.advance(5)
+            d3_v3 = store.set_preset_draft_review(
+                d3["draft_id"],
+                ai_review_status="passed",
+                reasons=[],
+                suggestion="ok",
+                expected_updated_at_epoch=d3_v2["updated_at_epoch"],
+            )
+            self.assertIsNotNone(d3_v3)
+            assert d3_v3 is not None
+            # Old timestamp from d3_v2 now rejected!
+            self.assertIsNone(
+                store.mark_preset_draft_published(d3["draft_id"], expected_updated_at_epoch=d3_v2["updated_at_epoch"])
+            )
+            clock.advance(5)
+            d3_pub = store.mark_preset_draft_published(
+                d3["draft_id"], expected_updated_at_epoch=d3_v3["updated_at_epoch"]
+            )
+            self.assertIsNotNone(d3_pub)
+            assert d3_pub is not None
+            self.assertEqual(d3_pub["status"], "published")
         finally:
             store.close()
 

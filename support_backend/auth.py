@@ -44,7 +44,14 @@ VALID_ROLES: tuple[str, ...] = ("admin", "librarian")
 
 _PBKDF2_SCHEME = "pbkdf2_sha256"
 _DEFAULT_PBKDF2_ITERATIONS = 200_000
-_USERNAME_RE = re.compile(r"[a-zA-Z0-9_.-]{2,32}")
+_MIN_PBKDF2_ITERATIONS = 10_000
+_MAX_PBKDF2_ITERATIONS = 2_000_000
+_MIN_PASSWORD_LENGTH = 6
+_MAX_PASSWORD_BYTES = 256
+_USERNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,31}$")
+DUMMY_PASSWORD_HASH = (
+    "pbkdf2_sha256$200000$cHfS83PRpGIeCAYJXwztjw==$jt9CEyZ4M/SZ9DG3RC6KiUV+cTkPSqBi1lBvaTqZZ2I="
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,14 +74,30 @@ class DashboardPrincipal:
         return perm in self.permissions
 
 
+def valid_password(password: str, *, min_length: int = _MIN_PASSWORD_LENGTH) -> bool:
+    """Return True iff password is a non-blank string within length and UTF-8 byte bounds."""
+    if not isinstance(password, str) or len(password) < min_length or not password.strip():
+        return False
+    return len(password.encode("utf-8")) <= _MAX_PASSWORD_BYTES
+
+
 def hash_password(password: str, *, iterations: int = _DEFAULT_PBKDF2_ITERATIONS) -> str:
     """Hash a plaintext password using salted PBKDF2-HMAC-SHA256."""
-    if not isinstance(password, str) or not password:
+    if not isinstance(password, str) or not password or not password.strip():
         raise ValueError("password must be a non-empty string")
-    if not isinstance(iterations, int) or iterations < 1:
-        raise ValueError("iterations must be a positive integer")
+    encoded = password.encode("utf-8")
+    if len(encoded) > _MAX_PASSWORD_BYTES:
+        raise ValueError(f"password must not exceed {_MAX_PASSWORD_BYTES} UTF-8 bytes")
+    if (
+        isinstance(iterations, bool)
+        or not isinstance(iterations, int)
+        or not (_MIN_PBKDF2_ITERATIONS <= iterations <= _MAX_PBKDF2_ITERATIONS)
+    ):
+        raise ValueError(
+            f"iterations must be an integer between {_MIN_PBKDF2_ITERATIONS} and {_MAX_PBKDF2_ITERATIONS}"
+        )
     salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    digest = hashlib.pbkdf2_hmac("sha256", encoded, salt, iterations)
     salt_b64 = base64.b64encode(salt).decode("ascii")
     digest_b64 = base64.b64encode(digest).decode("ascii")
     return f"{_PBKDF2_SCHEME}${iterations}${salt_b64}${digest_b64}"
@@ -83,6 +106,9 @@ def hash_password(password: str, *, iterations: int = _DEFAULT_PBKDF2_ITERATIONS
 def verify_password(password: str, stored_hash: str) -> bool:
     """Verify a plaintext password against a stored PBKDF2 hash in constant time."""
     if not isinstance(password, str) or not isinstance(stored_hash, str):
+        return False
+    encoded = password.encode("utf-8")
+    if len(encoded) > _MAX_PASSWORD_BYTES:
         return False
     parts = stored_hash.split("$")
     if len(parts) != 4:
@@ -94,7 +120,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
         iterations = int(iter_raw)
     except ValueError:
         return False
-    if iterations < 1:
+    if iterations < 1 or iterations > _MAX_PBKDF2_ITERATIONS:
         return False
     try:
         salt = base64.b64decode(salt_b64.encode("ascii"), validate=True)
@@ -103,7 +129,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
     if not salt or not expected:
         return False
-    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    actual = hashlib.pbkdf2_hmac("sha256", encoded, salt, iterations)
     return hmac.compare_digest(actual, expected)
 
 
@@ -128,4 +154,4 @@ def normalize_permissions(raw: Iterable[str]) -> tuple[str, ...]:
 
 def valid_username(value: str) -> bool:
     """Return True iff value is a valid dashboard username."""
-    return isinstance(value, str) and _USERNAME_RE.fullmatch(value) is not None
+    return isinstance(value, str) and ".." not in value and _USERNAME_RE.fullmatch(value) is not None

@@ -269,6 +269,12 @@ CREATE TABLE IF NOT EXISTS staff_cases (
 CREATE INDEX IF NOT EXISTS idx_staff_cases_open_reader
     ON staff_cases(account_id, reader_id, status, updated_at_epoch);
 
+CREATE INDEX IF NOT EXISTS idx_staff_cases_status_updated
+    ON staff_cases(status, updated_at_epoch DESC, case_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_staff_cases_created
+    ON staff_cases(created_at_epoch);
+
 CREATE TABLE IF NOT EXISTS merge_batches (
     batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
@@ -322,6 +328,22 @@ CREATE INDEX IF NOT EXISTS idx_inbound_reader_time
 CREATE INDEX IF NOT EXISTS idx_inbound_category
     ON inbound_events(filter_category, seq);
 
+CREATE INDEX IF NOT EXISTS idx_inbound_expires
+    ON inbound_events(expires_at_epoch)
+    WHERE expires_at_epoch IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_inbound_received
+    ON inbound_events(received_at_epoch);
+
+CREATE INDEX IF NOT EXISTS idx_inbound_batch
+    ON inbound_events(batch_id)
+    WHERE batch_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS daily_inbound_stats (
+    day_utc8 TEXT PRIMARY KEY,
+    total_count INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS batch_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id INTEGER NOT NULL REFERENCES merge_batches(batch_id),
@@ -345,6 +367,16 @@ CREATE TABLE IF NOT EXISTS staff_case_messages (
     created_at_utc TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_staff_case_messages_case_item
+    ON staff_case_messages(case_id, item_id);
+
+CREATE INDEX IF NOT EXISTS idx_staff_case_messages_event_seq
+    ON staff_case_messages(event_seq)
+    WHERE event_seq IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_staff_case_messages_sender_item
+    ON staff_case_messages(sender_role, item_id);
+
 CREATE TABLE IF NOT EXISTS outbound_replies (
     reply_id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
@@ -367,6 +399,9 @@ CREATE INDEX IF NOT EXISTS idx_outbound_reader_time
 
 CREATE INDEX IF NOT EXISTS idx_outbound_trigger
     ON outbound_replies(trigger_kind, trigger_ref_id);
+
+CREATE INDEX IF NOT EXISTS idx_outbound_status_created
+    ON outbound_replies(status, created_at_epoch DESC);
 
 CREATE TABLE IF NOT EXISTS clarification_states (
     clarify_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -407,6 +442,16 @@ CREATE TABLE IF NOT EXISTS triage_runs (
     created_at_epoch REAL NOT NULL,
     created_at_utc TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_triage_runs_created
+    ON triage_runs(created_at_epoch DESC);
+
+CREATE INDEX IF NOT EXISTS idx_triage_runs_batch
+    ON triage_runs(batch_id, run_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_triage_runs_case
+    ON triage_runs(staff_case_id, run_id DESC)
+    WHERE staff_case_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS auto_reply_allowlist (
     account_id TEXT NOT NULL,

@@ -966,7 +966,7 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                 patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(self.db_path)),
                 patch.object(relay_receiver, "_SUPPORT_CORPUS_DIR_RAW", "rag-poc/corpus"),
                 patch.object(relay_receiver, "_SUPPORT_INDEX_DIR_RAW", str(Path(self.tmpdir.name) / "no_index")),
-                patch.object(relay_receiver, "_SUPPORT_DECISION_BASE_URL", ""),
+                patch.dict(os.environ, {"SUPPORT_DECISION_BASE_URL": "", "SUPPORT_DECISION_API_KEY": ""}, clear=False),
                 patch.object(relay_receiver, "_SUPPORT_MERGE_ENABLED", False),
                 patch.object(relay_receiver, "_SUPPORT_AUTO_REPLY_ENABLED", True),
                 patch.object(relay_receiver, "_SUPPORT_AUTO_REPLY_ALLOWLIST", frozenset({"o_admin"})),
@@ -989,7 +989,7 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                 patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(self.db_path)),
                 patch.object(relay_receiver, "_SUPPORT_CORPUS_DIR_RAW", "rag-poc/corpus"),
                 patch.object(relay_receiver, "_SUPPORT_INDEX_DIR_RAW", str(Path(self.tmpdir.name) / "no_index")),
-                patch.object(relay_receiver, "_SUPPORT_DECISION_BASE_URL", ""),
+                patch.dict(os.environ, {"SUPPORT_DECISION_BASE_URL": "", "SUPPORT_DECISION_API_KEY": ""}, clear=False),
                 patch.object(relay_receiver, "_SUPPORT_MERGE_ENABLED", False),
                 patch.object(relay_receiver, "_SUPPORT_AUTO_REPLY_ENABLED", True),
                 patch.object(relay_receiver, "_SUPPORT_AUTO_REPLY_ALLOWLIST", frozenset({"o_admin"})),
@@ -1910,6 +1910,333 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
             self.assertNotIn("o_hidden_", serialized)
         finally:
             store.close()
+
+    def test_cross_reader_reply_isolation_and_batch_case_id_collision_guard(self):
+        t0 = self._epoch_utc8(2026, 11, 28, 10, 0)
+        clock = FakeClock(t0)
+        with SupportStore(self.db_path, merge_enabled=True, clock=clock) as store:
+            # Create 4 filler events + 1 target event for Reader A -> Reader A gets seq=5
+            for idx in range(4):
+                store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_filler", "msg_type": "text", "msg_id": f"f{idx}", "content": "你好"},
+                    classify_message("text", "你好"),
+                )
+            ev_a = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_reader_a", "msg_type": "text", "msg_id": "a5", "content": "Reader A 消息"},
+                classify_message("text", "Reader A 消息"),
+            )
+            self.assertEqual(ev_a.seq, 5)
+
+            # Create 5 staff cases so Reader B gets case_id=5!
+            for idx in range(4):
+                store.create_staff_case(
+                    account_id="gh_lib", reader_id=f"o_other_{idx}", summary=f"case {idx}", latest_message="m"
+                )
+            ev_b = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_reader_b", "msg_type": "text", "msg_id": "b6", "content": "Reader B 工单问题"},
+                classify_message("text", "Reader B 工单问题"),
+            )
+            case_b = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_reader_b",
+                summary="Reader B 工单",
+                latest_message="Reader B 工单问题",
+                source_event_seq=ev_b.seq,
+            )
+            self.assertEqual(case_b.case_id, 5)
+
+            # Staff sends BOTH staff_case_reply and staff_dashboard_reply to Reader B with trigger_ref_id=5
+            clock.advance(30)
+            store.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="o_reader_b",
+                trigger_kind="staff_case_reply",
+                trigger_ref_id=case_b.case_id,
+                content="给 Reader B 的工单回复",
+                delivery_mode="live",
+                status="sent",
+                operator_username="lib_b",
+            )
+            store.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="o_reader_b",
+                trigger_kind="staff_dashboard_reply",
+                trigger_ref_id=5,
+                content="Reader B 误撞 ref=5",
+                delivery_mode="live",
+                status="sent",
+                operator_username="lib_b",
+            )
+
+            inbox_all = {item["seq"]: item for item in store.list_librarian_inbox(limit=20)}
+            # Reader A's seq=5 MUST NOT receive Reader B's replies!
+            self.assertEqual(inbox_all[ev_a.seq]["staff_replies"], [])
+            self.assertEqual(inbox_all[ev_a.seq]["auto_replies"], [])
+            self.assertFalse(inbox_all[ev_a.seq]["auto_replied"])
+
+            # Reader B's ev_b (linked to staff_case_id=5) receives staff_case_reply in staff_replies, NOT auto_replies!
+            self.assertEqual(
+                [r["content"] for r in inbox_all[ev_b.seq]["staff_replies"]],
+                ["给 Reader B 的工单回复"],
+            )
+            self.assertEqual(inbox_all[ev_b.seq]["auto_replies"], [])
+            self.assertFalse(inbox_all[ev_b.seq]["auto_replied"])
+            # hide_auto_replied=True must NOT hide ev_b because staff_case_reply is manual staff reply, not auto-reply!
+            unreplied_seqs = {item["seq"] for item in store.list_librarian_inbox(limit=20, hide_auto_replied=True)}
+            self.assertIn(ev_b.seq, unreplied_seqs)
+
+            # Same-reader batch_id vs case_id collision guard in _INBOX_AUTO_REPLY_MATCH_SQL:
+            # Reader C has case_id == batch_id, a separate non-case message with that batch_id must NOT match case fallback reply!
+            ev_c_noncase = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_reader_c", "msg_type": "text", "msg_id": "c1", "content": "普通问题未转工单"},
+                classify_message("text", "普通问题未转工单"),
+            )
+            assert ev_c_noncase.batch is not None
+            target_bid = ev_c_noncase.batch.batch_id
+            # Create cases until Reader C owns a staff_case whose case_id equals target_bid (or test via direct case with same id)
+            # First ensure a fresh store where batch_id=1 and case_id=1 for same reader collide cleanly:
+        with SupportStore(Path(self.tmpdir.name) / "collision.db", merge_enabled=True, clock=clock) as store2:
+            ev_m1 = store2.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_same", "msg_type": "text", "msg_id": "s1", "content": "未建工单批次一"},
+                classify_message("text", "未建工单批次一"),
+            )
+            assert ev_m1.batch is not None and ev_m1.batch.batch_id == 1
+            store2.flush_batch(1)
+            # Separate emergency/todo case for the same reader gets case_id = 1
+            case_1 = store2.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_same",
+                summary="独立工单",
+                latest_message="独立工单消息",
+            )
+            self.assertEqual(case_1.case_id, 1)
+            # Fallback reply referencing case_id=1
+            store2.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="o_same",
+                trigger_kind="fallback_staff",
+                trigger_ref_id=1,
+                content="工单兜底提示",
+                delivery_mode="live",
+                status="sent",
+            )
+            inbox_c = {item["seq"]: item for item in store2.list_librarian_inbox(limit=10)}
+            # ev_m1 has staff_case_id IS NULL and batch_id=1, but staff_cases(case_id=1) exists for same reader -> MUST NOT collide!
+            self.assertEqual(inbox_c[ev_m1.seq]["auto_replies"], [])
+            self.assertFalse(inbox_c[ev_m1.seq]["auto_replied"])
+
+    def test_daily_inbound_stats_survives_7day_purge_and_triage_content_fallback(self):
+        now_ep = self._epoch_utc8(2026, 11, 28, 14, 0)
+        clock = FakeClock(now_ep)
+        with SupportStore(self.db_path, merge_enabled=True, retention_seconds=7 * 24 * 3600, clock=clock) as store:
+            # 2 prior-7d messages (11/19, 11/20) -> older than 7d retention so purge deletes them!
+            for idx, day in enumerate((19, 20), start=1):
+                store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": f"o_p{idx}", "msg_type": "text", "msg_id": f"p{idx}", "content": "你好"},
+                    classify_message("text", "你好"),
+                    received_at_epoch=self._epoch_utc8(2026, 11, day, 10, 0),
+                )
+            # 1 event on 11/20 with uppercase msg_type="EVENT" -> MUST NOT increment daily_inbound_stats!
+            store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_ev", "msg_type": "EVENT", "event": "VIEW", "content": ""},
+                classify_message("event", "", event="VIEW"),
+                received_at_epoch=self._epoch_utc8(2026, 11, 20, 12, 0),
+            )
+            # 4 messages in current 7d window, including a flushed batch whose batch_messages we will purge
+            r_old_q = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_q1", "msg_type": "TEXT", "msg_id": "q1", "content": "已归档批次原文"},
+                classify_message("text", "已归档批次原文"),
+                received_at_epoch=self._epoch_utc8(2026, 11, 20, 15, 0),  # expires before 11/28 14:00
+            )
+            assert r_old_q.batch is not None
+            store.flush_batch(r_old_q.batch.batch_id, now_epoch=self._epoch_utc8(2026, 11, 20, 15, 1))
+            run_id = store.record_triage_run(
+                batch_id=r_old_q.batch.batch_id,
+                account_id="gh_lib",
+                reader_id="o_q1",
+                generation=1,
+                clarified_already=False,
+                stage_path="decision_case_followup",
+                reply_preview="已补充到原工单",
+                now_epoch=self._epoch_utc8(2026, 11, 27, 10, 0),
+            )
+            store.record_triage_run(
+                batch_id=r_old_q.batch.batch_id,
+                account_id="gh_lib",
+                reader_id="o_q1",
+                generation=1,
+                clarified_already=False,
+                stage_path="fallback_case_followup",
+                reply_preview="降级追加",
+                now_epoch=self._epoch_utc8(2026, 11, 28, 10, 0),
+            )
+            for idx in range(6):
+                store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": f"o_cur{idx}", "msg_type": "text", "msg_id": f"c{idx}", "content": "本周消息"},
+                    classify_message("text", "本周消息"),
+                    received_at_epoch=self._epoch_utc8(2026, 11, 26, 10, idx),
+                )
+
+            # Purge expired (>7d) events: wipes prior 3 non-event messages + 1 event + r_old_q's batch_messages!
+            purged = store.purge_expired_events(now_epoch=now_ep)
+            self.assertEqual(purged, 4)
+
+            # Default include_triage_content=False omits reader_text & reply_preview, yet preserves prior_7d delta!
+            # Prior 7d had 3 non-event messages (2 + r_old_q), current 7d has 6 -> delta = (6-3)/3*100 = 100.0%
+            anon = store.dashboard_admin_analytics(now_epoch=now_ep)
+            self.assertEqual(anon["inbound_7d_total"], 6)
+            self.assertEqual(anon["inbound_all_total"], 9)
+            self.assertEqual(anon["inbound_delta_pct"], 100.0)
+            # Both decision_case_followup and fallback_case_followup map to staff_fallback
+            self.assertEqual(anon["routing_7d"]["staff_fallback"], 2)
+            self.assertEqual(anon["routing_7d"]["other"], 0)
+            self.assertNotIn("reader_text", anon["recent_triage_runs"][0])
+            self.assertNotIn("reply_preview", anon["recent_triage_runs"][0])
+
+            # include_triage_content=True AND get_triage_run() fall back to merge_batches.merged_text after batch_messages purge!
+            full = store.dashboard_admin_analytics(now_epoch=now_ep, include_triage_content=True)
+            self.assertEqual(full["recent_triage_runs"][0]["reader_text"], "已归档批次原文")
+            self.assertEqual(full["recent_triage_runs"][0]["reply_preview"], "降级追加")
+            single = store.get_triage_run(run_id)
+            assert single is not None
+            self.assertEqual(single["reader_text"], "已归档批次原文")
+
+    def test_notifications_pagination_cursor_never_skips_overflow_items(self):
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(self.db_path, clock=clock) as store:
+            boot = store.poll_manual_reply_notifications(after_id=None)
+            self.assertFalse(boot["has_more"])
+            cursor = boot["latest_id"]
+
+            created_ids = []
+            for idx in range(5):
+                clock.advance(1)
+                c = store.create_staff_case(
+                    account_id="gh_lib",
+                    reader_id=f"o_notif_{idx}",
+                    summary=f"工单 {idx}",
+                    latest_message=f"内容 {idx}",
+                )
+                created_ids.append(c.case_id)
+
+            seen_case_ids: list[int] = []
+            page1 = store.poll_manual_reply_notifications(after_id=cursor, limit=2)
+            self.assertTrue(page1["has_more"])
+            self.assertEqual(len(page1["items"]), 2)
+            self.assertEqual(page1["latest_id"], page1["items"][-1]["notification_id"])
+            seen_case_ids.extend(item["case_id"] for item in page1["items"])
+
+            page2 = store.poll_manual_reply_notifications(after_id=page1["latest_id"], limit=2)
+            self.assertTrue(page2["has_more"])
+            self.assertEqual(len(page2["items"]), 2)
+            self.assertEqual(page2["latest_id"], page2["items"][-1]["notification_id"])
+            seen_case_ids.extend(item["case_id"] for item in page2["items"])
+
+            page3 = store.poll_manual_reply_notifications(after_id=page2["latest_id"], limit=2)
+            self.assertFalse(page3["has_more"])
+            self.assertEqual(len(page3["items"]), 1)
+            seen_case_ids.extend(item["case_id"] for item in page3["items"])
+
+            self.assertEqual(seen_case_ids, created_ids)
+            page4 = store.poll_manual_reply_notifications(after_id=page3["latest_id"], limit=2)
+            self.assertFalse(page4["has_more"])
+            self.assertEqual(page4["items"], [])
+
+    def test_indexes_case_with_messages_schema_downgrade_recovery_and_inbox_retention(self):
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(self.db_path, merge_enabled=True, retention_seconds=3600.0, clock=clock) as store:
+            # 1. Verify all 12 new indexes exist
+            indexes = {
+                str(r["name"])
+                for r in store._conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+            }
+            for expected_idx in (
+                "idx_staff_case_messages_case_item",
+                "idx_staff_case_messages_event_seq",
+                "idx_staff_case_messages_sender_item",
+                "idx_triage_runs_created",
+                "idx_triage_runs_batch",
+                "idx_triage_runs_case",
+                "idx_staff_cases_status_updated",
+                "idx_staff_cases_created",
+                "idx_inbound_expires",
+                "idx_inbound_received",
+                "idx_inbound_batch",
+                "idx_outbound_status_created",
+            ):
+                self.assertIn(expected_idx, indexes)
+
+            # 2. get_staff_case_with_messages + list_staff_cases batch loading
+            c1 = store.create_staff_case(account_id="gh_lib", reader_id="o_1", summary="s1", latest_message="m1")
+            store.append_staff_case_reply(c1.case_id, "r1", operator_username="op1")
+            fetched = store.get_staff_case_with_messages(c1.case_id)
+            self.assertIsNotNone(fetched)
+            assert fetched is not None
+            self.assertEqual(len(fetched["messages"]), 2)
+            self.assertEqual(fetched["messages"][1]["content"], "r1")
+            self.assertIsNone(store.get_staff_case_with_messages(999999))
+
+            # 3. msg_type normalized to lowercase on ingest
+            ev_upper = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_case", "msg_type": "TEXT", "msg_id": "up1", "content": "大写类型消息"},
+                classify_message("text", "大写类型消息"),
+            )
+            self.assertEqual(store.list_events(limit=1)[0]["msg_type"], "text")
+            self.assertEqual(store.count_librarian_inbox(), 1)
+
+            # 4. Inbox honors custom retention_seconds (3600s) and omits cutoff when <= 0
+            clock.advance(4000.0)
+            self.assertEqual(store.count_librarian_inbox(), 0)
+            self.assertEqual(store.list_librarian_inbox(), [])
+
+            # 5. recover_immediate_batches does NOT promote queued batch when an open batch exists for same reader
+            # Create open batch in debounce mode + manually insert a queued batch for same reader
+            store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_rec", "msg_type": "text", "msg_id": "rec1", "content": "开放批次"},
+                classify_message("text", "开放批次"),
+            )
+            with store._conn:
+                store._conn.execute(
+                    """
+                    INSERT INTO merge_batches(
+                        account_id, reader_id, status,
+                        first_received_at_epoch, last_received_at_epoch,
+                        quiet_deadline_epoch, max_deadline_epoch, flush_at_epoch,
+                        message_count, merged_text, route_stage, generation, preempt_count, preempt_locked
+                    ) VALUES ('gh_lib', 'o_rec', 'queued', ?, ?, ?, ?, ?, 1, '排队批次', 'pending', 1, 0, 0)
+                    """,
+                    (clock.now, clock.now, clock.now, clock.now + 10.0, clock.now),
+                )
+            recovered = store.recover_immediate_batches()
+            self.assertEqual(recovered, [])
+            queued_still = store.list_batches(status="queued")
+            self.assertEqual(len(queued_still), 1)
+            self.assertEqual(ev_upper.seq, 1)
+
+        # 6. retention_seconds <= 0 omits received_at cutoff in inbox
+        with SupportStore(Path(self.tmpdir.name) / "noret.db", retention_seconds=0.0, clock=clock) as store_noret:
+            store_noret.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_forever", "msg_type": "text", "msg_id": "nr1", "content": "永久保留消息"},
+                classify_message("text", "永久保留消息"),
+            )
+            clock.advance(30 * 24 * 3600)
+            self.assertEqual(store_noret.count_librarian_inbox(), 1)
+            self.assertEqual(len(store_noret.list_librarian_inbox()), 1)
+
+        # 7. Schema downgrade guard refuses opening a DB newer than SCHEMA_VERSION
+        future_db = Path(self.tmpdir.name) / "future.db"
+        conn = sqlite3.connect(future_db)
+        conn.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT INTO schema_meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION + 1),))
+        conn.commit()
+        conn.close()
+        with self.assertRaisesRegex(RuntimeError, "newer than supported version"):
+            SupportStore(future_db)
+        # Verify version was NOT overwritten!
+        conn2 = sqlite3.connect(future_db)
+        ver = conn2.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
+        conn2.close()
+        self.assertEqual(int(ver), SCHEMA_VERSION + 1)
 
 
 if __name__ == "__main__":

@@ -4,15 +4,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .decision_client import DEFAULT_DECISION_MODEL, DEFAULT_DECISION_TIMEOUT_SECONDS, build_systemone_url
+from .shared import (
+    atomic_write_text,
+    normalized_url_origin,
+    validate_http_base_url as _shared_validate_http_base_url,
+)
+
+_LOGGER = logging.getLogger("uvicorn.error")
 
 MODELS_CONFIG_SCHEMA_VERSION = 1
 
@@ -67,23 +75,14 @@ def mask_api_key(api_key: str) -> str:
 
 
 def validate_http_base_url(url: str, *, protocol: str = "openai_chat") -> str:
-    """Validate an HTTP(S) base URL without embedded credentials or control characters."""
-    cleaned = (url or "").strip()
-    if not cleaned:
-        raise ValueError("base_url 不能为空")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise ValueError("base_url 包含非法空白或控制字符")
+    """Validate an HTTP(S) base URL using shared SSRF/credential rules without query or fragment."""
+    validated = _shared_validate_http_base_url(url, field_name="base_url")
+    parsed = urlsplit(validated)
+    if parsed.query or parsed.fragment:
+        raise ValueError("base_url 不得包含查询参数或片段")
     if protocol == "systemone":
-        # Validates scheme/host/credentials via existing SystemOne URL validator.
-        build_systemone_url(cleaned)
-        return cleaned.rstrip("/")
-    parsed = urlsplit(cleaned)
-    _ = parsed.port
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("base_url 必须是合法的 http(s) 地址")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ValueError("base_url 不得包含账号密码、查询参数或片段")
-    return cleaned.rstrip("/")
+        build_systemone_url(validated)
+    return validated
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,11 +124,14 @@ class ProviderConfig:
         api_key = str(raw.get("api_key") or "").strip()
         if not api_key:
             raise ValueError(f"提供商 {pid} 缺少 api_key")
+        raw_timeout = raw.get("default_timeout_seconds", 3.0 if protocol == "systemone" else 20.0)
+        if isinstance(raw_timeout, bool):
+            raise ValueError(f"提供商 {pid} 超时秒数无效")
         try:
-            timeout = float(raw.get("default_timeout_seconds", 3.0 if protocol == "systemone" else 20.0))
+            timeout = float(raw_timeout)
         except (TypeError, ValueError):
             raise ValueError(f"提供商 {pid} 超时秒数无效") from None
-        if timeout <= 0 or timeout > 300:
+        if not math.isfinite(timeout) or timeout <= 0 or timeout > 300:
             raise ValueError(f"提供商 {pid} 超时秒数必须在 (0, 300] 之间")
         enabled = bool(raw.get("enabled", True))
         return cls(
@@ -206,22 +208,26 @@ class ModelConfig:
         timeout_raw = raw.get("timeout_seconds")
         timeout_val: float | None = None
         if timeout_raw is not None and str(timeout_raw).strip() != "":
+            if isinstance(timeout_raw, bool):
+                raise ValueError(f"模型 {mid} 超时秒数无效")
             try:
                 timeout_val = float(timeout_raw)
             except (TypeError, ValueError):
                 raise ValueError(f"模型 {mid} 超时秒数无效") from None
-            if timeout_val <= 0 or timeout_val > 300:
+            if not math.isfinite(timeout_val) or timeout_val <= 0 or timeout_val > 300:
                 raise ValueError(f"模型 {mid} 超时秒数必须在 (0, 300] 之间")
             timeout_val = round(timeout_val, 2)
 
         temp_raw = raw.get("temperature")
         temp_val: float | None = None
         if temp_raw is not None and str(temp_raw).strip() != "":
+            if isinstance(temp_raw, bool):
+                raise ValueError(f"模型 {mid} temperature 无效")
             try:
                 temp_val = float(temp_raw)
             except (TypeError, ValueError):
                 raise ValueError(f"模型 {mid} temperature 无效") from None
-            if temp_val < 0.0 or temp_val > 2.0:
+            if not math.isfinite(temp_val) or temp_val < 0.0 or temp_val > 2.0:
                 raise ValueError(f"模型 {mid} temperature 必须在 [0.0, 2.0] 之间")
             temp_val = round(temp_val, 3)
 
@@ -313,6 +319,13 @@ class ModelsConfig:
         for p in self.providers:
             if p.id in prov_ids:
                 raise ValueError(f"重复的提供商 ID：{p.id}")
+            if (
+                isinstance(p.default_timeout_seconds, bool)
+                or not math.isfinite(p.default_timeout_seconds)
+                or p.default_timeout_seconds <= 0
+                or p.default_timeout_seconds > 300
+            ):
+                raise ValueError(f"提供商 {p.id} 超时秒数必须在 (0, 300] 之间且为有限数值")
             prov_ids.add(p.id)
             prov_by_id[p.id] = p
 
@@ -323,9 +336,23 @@ class ModelsConfig:
                 raise ValueError(f"重复的模型 ID：{m.id}")
             if m.provider_id not in prov_by_id:
                 raise ValueError(f"模型 {m.id} 引用了不存在的提供商：{m.provider_id}")
+            if m.timeout_seconds is not None and (
+                isinstance(m.timeout_seconds, bool)
+                or not math.isfinite(m.timeout_seconds)
+                or m.timeout_seconds <= 0
+                or m.timeout_seconds > 300
+            ):
+                raise ValueError(f"模型 {m.id} 超时秒数必须在 (0, 300] 之间且为有限数值")
+            if m.temperature is not None and (
+                isinstance(m.temperature, bool)
+                or not math.isfinite(m.temperature)
+                or m.temperature < 0.0
+                or m.temperature > 2.0
+            ):
+                raise ValueError(f"模型 {m.id} temperature 必须在 [0.0, 2.0] 之间且为有限数值")
             prov = prov_by_id[m.provider_id]
-            if prov.protocol == "systemone" and "decision" not in m.capabilities:
-                raise ValueError(f"SystemOne 提供商下的模型 {m.id} 必须包含 decision 能力")
+            if prov.protocol == "systemone" and set(m.capabilities) != {"decision"}:
+                raise ValueError(f"SystemOne 提供商下的模型 {m.id} 仅支持 decision 能力")
             model_ids.add(m.id)
             model_by_id[m.id] = m
 
@@ -431,7 +458,9 @@ def bootstrap_config_from_env(env: Mapping[str, str] | None = None) -> ModelsCon
     dec_model = env_map.get("SUPPORT_DECISION_MODEL", DEFAULT_DECISION_MODEL).strip() or DEFAULT_DECISION_MODEL
     try:
         dec_timeout = float(env_map.get("SUPPORT_DECISION_TIMEOUT_SECONDS", DEFAULT_DECISION_TIMEOUT_SECONDS))
-    except ValueError:
+    except (TypeError, ValueError):
+        dec_timeout = DEFAULT_DECISION_TIMEOUT_SECONDS
+    if not math.isfinite(dec_timeout) or dec_timeout <= 0:
         dec_timeout = DEFAULT_DECISION_TIMEOUT_SECONDS
     if dec_base and dec_key:
         try:
@@ -558,22 +587,26 @@ class ModelRegistry:
         self.config_path = Path(config_path)
         self._env_override = dict(env) if env is not None else None
         self._lock = threading.RLock()
-        self._cached_mtime_ns: int | None = None
+        self._cached_stat_sig: tuple[int, int, int] | None = None
         self._version: int = 0
         self._config: ModelsConfig = self._load_unlocked()
+
+    @staticmethod
+    def _stat_sig(stat_info: os.stat_result) -> tuple[int, int, int]:
+        return (stat_info.st_mtime_ns, stat_info.st_size, stat_info.st_ino)
 
     def _active_env(self) -> Mapping[str, str]:
         return os.environ if self._env_override is None else self._env_override
 
     def _load_unlocked(self) -> ModelsConfig:
         if self.config_path.is_file():
-            stat = self.config_path.stat()
+            stat_info = self.config_path.stat()
             raw = json.loads(self.config_path.read_text(encoding="utf-8"))
             cfg = ModelsConfig.from_dict(raw, source="file")
-            self._cached_mtime_ns = stat.st_mtime_ns
+            self._cached_stat_sig = self._stat_sig(stat_info)
             self._version += 1
             return cfg
-        self._cached_mtime_ns = None
+        self._cached_stat_sig = None
         self._version += 1
         return bootstrap_config_from_env(self._active_env())
 
@@ -587,14 +620,17 @@ class ModelRegistry:
         with self._lock:
             try:
                 if self.config_path.is_file():
-                    mtime_ns = self.config_path.stat().st_mtime_ns
-                    if mtime_ns != self._cached_mtime_ns:
+                    sig = self._stat_sig(self.config_path.stat())
+                    if sig != self._cached_stat_sig:
                         self._config = self._load_unlocked()
-                elif self._cached_mtime_ns is not None:
+                elif self._cached_stat_sig is not None:
                     self._config = self._load_unlocked()
-            except Exception:
+            except Exception as exc:
                 # Never break live serving if disk file has a transient parse issue; keep last known good.
-                pass
+                _LOGGER.warning(
+                    "ModelRegistry reload failed; keeping last known good config: err=%s",
+                    type(exc).__name__,
+                )
             return self._config
 
     def resolve_slot(self, slot_name: str) -> list[ResolvedModel]:
@@ -615,22 +651,8 @@ class ModelRegistry:
         validated.validate()
         payload = json.dumps(validated.to_dict(mask_secrets=False), ensure_ascii=False, indent=2) + "\n"
         with self._lock:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=".models-", dir=str(self.config_path.parent))
-            try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_name, self.config_path)
-            finally:
-                if os.path.exists(tmp_name):
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
-            self._cached_mtime_ns = self.config_path.stat().st_mtime_ns
+            atomic_write_text(self.config_path, payload, mode=0o600)
+            self._cached_stat_sig = self._stat_sig(self.config_path.stat())
             self._config = validated
             self._version += 1
             return validated
@@ -646,17 +668,31 @@ class ModelRegistry:
         default_timeout_seconds: float = 20.0,
         enabled: bool = True,
     ) -> ModelsConfig:
-        """Create or update a provider; blank api_key preserves the existing stored key."""
+        """Create or update a provider; blank api_key preserves stored key only when origin & protocol are unchanged."""
         with self._lock:
             cfg = self.get_config()
-            existing = cfg.provider_map().get(provider_id.strip())
-            effective_key = api_key.strip() or (existing.api_key if existing is not None else "")
+            clean_pid = provider_id.strip()
+            existing = cfg.provider_map().get(clean_pid)
+            clean_protocol = str(protocol or "openai_chat").strip().lower()
+            if clean_protocol not in VALID_PROTOCOLS:
+                raise ValueError(f"提供商 {clean_pid} 协议不支持：{clean_protocol}")
+            validated_url = validate_http_base_url(str(base_url or ""), protocol=clean_protocol)
+            clean_key = (api_key or "").strip()
+            if existing is not None and not clean_key:
+                if (
+                    normalized_url_origin(existing.base_url) != normalized_url_origin(validated_url)
+                    or existing.protocol != clean_protocol
+                ):
+                    raise ValueError("changing provider base_url or protocol requires re-entering api_key")
+                effective_key = existing.api_key
+            else:
+                effective_key = clean_key
             new_prov = ProviderConfig.from_dict(
                 {
                     "id": provider_id,
                     "name": name,
-                    "protocol": protocol,
-                    "base_url": base_url,
+                    "protocol": clean_protocol,
+                    "base_url": validated_url,
                     "api_key": effective_key,
                     "default_timeout_seconds": default_timeout_seconds,
                     "enabled": enabled,
