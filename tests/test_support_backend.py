@@ -2247,7 +2247,8 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
         db_file = existing_dir / "support.db"
         clock = FakeClock()
         with SupportStore(db_file, clock=clock) as store:
-            self.assertEqual(stat.S_IMODE(existing_dir.stat().st_mode), 0o700)
+            # Pre-existing parent directory permissions must NOT be altered; only DB files get 0600.
+            self.assertEqual(stat.S_IMODE(existing_dir.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE(db_file.stat().st_mode), 0o600)
 
             # Trigger one write so WAL/SHM definitely exist and lazy check completes.
@@ -2277,6 +2278,13 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                         classify_message("text", f"测试消息{idx}"),
                     )
                 self.assertEqual(mock_chmod.call_count, 0)
+
+        # Newly created parent directory DOES receive restrictive 0700 mode.
+        new_dir = Path(self.tmpdir.name) / "brand_new_state_dir"
+        self.assertFalse(new_dir.exists())
+        with SupportStore(new_dir / "support.db", clock=clock):
+            self.assertEqual(stat.S_IMODE(new_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((new_dir / "support.db").stat().st_mode), 0o600)
 
     def test_service_monitor_p50_latency_even_and_odd_counts(self):
         now = 1_764_500_000.0
@@ -2328,6 +2336,200 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
             )
             snap_even4 = store.dashboard_service_monitor_snapshot(["wechat_api"], now_epoch=now)
             self.assertEqual(snap_even4["stats_24h_by_service"]["wechat_api"]["p50_latency_ms"], 350)
+
+    def test_daily_inbound_stats_pre_upgrade_backfill_and_mixed_window_per_day_max(self):
+        now_ep = self._epoch_utc8(2026, 11, 28, 14, 0)
+        clock = FakeClock(now_ep)
+        db_file = Path(self.tmpdir.name) / "backfill_mixed.db"
+
+        # 1) Simulate a pre-upgrade DB: inbound_events exist across days, daily_inbound_stats empty, no backfill flag.
+        with SupportStore(db_file, clock=clock) as store:
+            for idx, (day, hour) in enumerate(((18, 9), (18, 15), (19, 10), (27, 11)), start=1):
+                store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": f"o_bf_{idx}", "msg_type": "text", "msg_id": f"bf{idx}", "content": "历史消息"},
+                    classify_message("text", "历史消息"),
+                    received_at_epoch=self._epoch_utc8(2026, 11, day, hour, 0),
+                )
+            # Event row must NOT be counted during backfill
+            store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_ev", "msg_type": "EVENT", "event": "CLICK", "content": ""},
+                classify_message("event", "", event="CLICK"),
+                received_at_epoch=self._epoch_utc8(2026, 11, 18, 16, 0),
+            )
+            with store._conn:
+                store._conn.execute("DELETE FROM daily_inbound_stats")
+                # Seed a higher historical count on 2026-11-19 to verify MAX() preservation on backfill
+                store._conn.execute(
+                    "INSERT INTO daily_inbound_stats(day_utc8, total_count) VALUES ('2026-11-19', 5)"
+                )
+                store._conn.execute("DELETE FROM schema_meta WHERE key = 'daily_inbound_stats_backfilled'")
+
+        # Reopen -> one-time idempotent backfill runs automatically
+        with SupportStore(db_file, clock=clock) as store2:
+            flag = store2._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'daily_inbound_stats_backfilled'"
+            ).fetchone()
+            self.assertIsNotNone(flag)
+            self.assertEqual(str(flag["value"]), "1")
+            stats_rows = {
+                str(r["day_utc8"]): int(r["total_count"])
+                for r in store2._conn.execute("SELECT day_utc8, total_count FROM daily_inbound_stats").fetchall()
+            }
+            self.assertEqual(stats_rows["2026-11-18"], 2)
+            self.assertEqual(stats_rows["2026-11-19"], 5)  # MAX(5, 1) preserved
+            self.assertEqual(stats_rows["2026-11-27"], 1)
+
+            # 2) Mixed-window per-day max:
+            # Prior 7d window for 2026-11-28 is 2026-11-15..2026-11-21.
+            # Set stats=10 on 11/16 (0 live) and remove stats on 11/20 while inserting 4 live events on 11/20.
+            # Per-day max across prior 7d: 11/16=10, 11/18=2, 11/19=5, 11/20=4 -> 21 (NOT max(live_sum=7, stats_sum=17)=17!)
+            with store2._conn:
+                store2._conn.execute(
+                    "INSERT OR REPLACE INTO daily_inbound_stats(day_utc8, total_count) VALUES ('2026-11-16', 10)"
+                )
+            for idx in range(4):
+                store2.ingest_event(
+                    {"to_user": "gh_lib", "from_user": f"o_mix_{idx}", "msg_type": "text", "msg_id": f"mix{idx}", "content": "混合窗口"},
+                    classify_message("text", "混合窗口"),
+                    received_at_epoch=self._epoch_utc8(2026, 11, 20, 10, idx),
+                )
+            with store2._conn:
+                store2._conn.execute("DELETE FROM daily_inbound_stats WHERE day_utc8 = '2026-11-20'")
+
+            analytics = store2.dashboard_admin_analytics(now_epoch=now_ep)
+            # Current 7d (11/22..11/28): 11/27 has 1
+            self.assertEqual(analytics["inbound_7d_total"], 1)
+            # Prior 7d (11/15..11/21): 10 + 2 + 5 + 4 = 21
+            # inbound_delta_pct = round((1 - 21) / 21 * 100.0, 1) = -95.2
+            self.assertEqual(analytics["inbound_delta_pct"], round((1 - 21) / 21 * 100.0, 1))
+            # All-time total = 21 + 1 = 22
+            self.assertEqual(analytics["inbound_all_total"], 22)
+
+    def test_inbox_older_closed_case_collision_visibility_and_two_turn_reply_scoping(self):
+        t0 = self._epoch_utc8(2026, 11, 28, 10, 0)
+        clock = FakeClock(t0)
+        db_file = Path(self.tmpdir.name) / "inbox_scoping.db"
+        with SupportStore(db_file, merge_enabled=True, clock=clock) as store:
+            # 1) Older closed case has case_id=1 (created t0, closed t0+60).
+            old_case = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_scoping",
+                summary="旧工单",
+                latest_message="旧工单问题",
+            )
+            self.assertEqual(old_case.case_id, 1)
+            clock.advance(60)
+            store.close_staff_case(old_case.case_id, resolution_note="旧工单已结案", closed_by="lib_a")
+            # Old reply tied to old_case before newer message arrives
+            store.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="o_scoping",
+                trigger_kind="fallback_staff",
+                trigger_ref_id=1,
+                content="旧工单历史兜底提示",
+                delivery_mode="live",
+                status="sent",
+            )
+
+            # Later at t0+3600, reader sends a new message that gets batch_id=1 (staff_case_id IS NULL)
+            # and receives a newer legitimate batch-level fallback reply (trigger_ref_id=1).
+            clock.advance(3540)
+            ev_new = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_scoping", "msg_type": "text", "msg_id": "new_b1", "content": "新批次独立消息"},
+                classify_message("text", "新批次独立消息"),
+            )
+            assert ev_new.batch is not None and ev_new.batch.batch_id == 1
+            store.flush_batch(1)
+            clock.advance(5)
+            store.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="o_scoping",
+                trigger_kind="fallback_unsupported",
+                trigger_ref_id=1,
+                content="新批次兜底回复",
+                delivery_mode="live",
+                status="sent",
+            )
+
+            inbox_map = {item["seq"]: item for item in store.list_librarian_inbox(limit=20)}
+            # Newer legitimate batch fallback reply MUST be visible (NOT hidden by older closed case_id=1!),
+            # and older reply created before ev_new MUST NOT leak onto ev_new.
+            self.assertEqual(
+                [r["content"] for r in inbox_map[ev_new.seq]["auto_replies"]],
+                ["新批次兜底回复"],
+            )
+            self.assertTrue(inbox_map[ev_new.seq]["auto_replied"])
+
+            # 2) Two-turn staff_case_reply non-duplication (including 2 merged messages in Turn 1):
+            clock.advance(60)
+            ev_t1a = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_2turn", "msg_type": "text", "msg_id": "t1a", "content": "第一轮消息A"},
+                classify_message("text", "第一轮消息A"),
+            )
+            clock.advance(1)
+            ev_t1b = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_2turn", "msg_type": "text", "msg_id": "t1b", "content": "第一轮消息B"},
+                classify_message("text", "第一轮消息B"),
+            )
+            assert ev_t1a.batch is not None and ev_t1b.batch is not None
+            self.assertEqual(ev_t1a.batch.batch_id, ev_t1b.batch.batch_id)
+            store.flush_batch(ev_t1a.batch.batch_id)
+            case_2t = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_2turn",
+                summary="多轮工单",
+                latest_message="第一轮消息A 第一轮消息B",
+                source_batch_id=ev_t1a.batch.batch_id,
+            )
+
+            # Staff sends Turn-1 reply
+            clock.advance(30)
+            store.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="o_2turn",
+                trigger_kind="staff_case_reply",
+                trigger_ref_id=case_2t.case_id,
+                content="第一轮馆员回复",
+                delivery_mode="live",
+                status="sent",
+                operator_username="lib_1",
+            )
+            store.mark_staff_case_replied(case_2t.case_id, "第一轮馆员回复", operator_username="lib_1")
+
+            # Reader sends Turn-2 follow-up in a distinct batch attached to same case
+            clock.advance(120)
+            ev_t2 = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_2turn", "msg_type": "text", "msg_id": "t2", "content": "还是不行，补充追问"},
+                classify_message("text", "还是不行，补充追问"),
+            )
+            assert ev_t2.batch is not None
+            self.assertNotEqual(ev_t2.batch.batch_id, ev_t1a.batch.batch_id)
+            store.flush_batch(ev_t2.batch.batch_id)
+            store.append_followup_to_staff_case(
+                case_2t.case_id,
+                merged_text="还是不行，补充追问",
+                source_batch_id=ev_t2.batch.batch_id,
+            )
+
+            # Staff sends Turn-2 reply
+            clock.advance(30)
+            store.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="o_2turn",
+                trigger_kind="staff_case_reply",
+                trigger_ref_id=case_2t.case_id,
+                content="第二轮馆员回复",
+                delivery_mode="live",
+                status="sent",
+                operator_username="lib_2",
+            )
+
+            inbox_2t = {item["seq"]: item for item in store.list_librarian_inbox(limit=20)}
+            # Turn-1 merged messages both see ONLY Turn-1 reply (Turn-2 reply must NOT duplicate onto Turn-1!)
+            self.assertEqual([r["content"] for r in inbox_2t[ev_t1a.seq]["staff_replies"]], ["第一轮馆员回复"])
+            self.assertEqual([r["content"] for r in inbox_2t[ev_t1b.seq]["staff_replies"]], ["第一轮馆员回复"])
+            # Turn-2 message sees ONLY Turn-2 reply
+            self.assertEqual([r["content"] for r in inbox_2t[ev_t2.seq]["staff_replies"]], ["第二轮馆员回复"])
 
 
 if __name__ == "__main__":

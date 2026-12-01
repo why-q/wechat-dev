@@ -827,9 +827,33 @@ class Step5StoreTests(unittest.TestCase):
             self.assertGreaterEqual(len(open_cases[0]["messages"]), 3)
             self.assertEqual(open_cases[0]["messages"][-1]["content"], "那个微信小程序叫什么名字呀？")
 
-            # After 2h window expires, closed case is no longer reopened.
+            # After 48h (still inside 72h default reopen window), closed case IS reopened
+            # (proving default_same_case_matcher no longer clips at 1800s).
             store.close_staff_case(case.case_id, resolution_note="已告知小程序名称", closed_by="test_lib")
-            now[0] += 3 * 3600.0
+            now[0] += 48 * 3600.0
+            active_48h = store.get_latest_active_staff_case("gh_lib", "o_reader_cont")
+            self.assertIsNotNone(active_48h)
+            assert active_48h is not None
+            self.assertEqual(active_48h["case_id"], case.case_id)
+            self.assertEqual(active_48h["status"], "closed")
+            self.assertIsNone(
+                store.get_latest_active_staff_case("gh_lib", "o_reader_cont", closed_window_seconds=0.0)
+            )
+
+            reopened_48h = store.reopen_recent_closed_staff_case_if_matching(
+                account_id="gh_lib",
+                reader_id="o_reader_cont",
+                merged_text="那个微信小程序还是找不到",
+            )
+            self.assertIsNotNone(reopened_48h)
+            assert reopened_48h is not None
+            self.assertEqual(reopened_48h.case_id, case.case_id)
+            self.assertEqual(reopened_48h.status, "open")
+
+            # After 73h (outside 72h default window), closed case is neither returned nor reopened.
+            store.close_staff_case(case.case_id, resolution_note="已再次协助", closed_by="test_lib")
+            now[0] += 73 * 3600.0
+            self.assertIsNone(store.get_latest_active_staff_case("gh_lib", "o_reader_cont"))
             too_late = store.reopen_recent_closed_staff_case_if_matching(
                 account_id="gh_lib",
                 reader_id="o_reader_cont",
@@ -1035,7 +1059,7 @@ class Step5StoreTests(unittest.TestCase):
             self.assertEqual(case3_row["closed_by"], "")
             self.assertEqual(case3_row["resolution_note"], "")
 
-    def test_count_preset_drafts_by_status_find_open_case_rank_and_session_default(self):
+    def test_count_preset_drafts_by_status_open_todo_order_and_session_default(self):
         clock = FakeClock(1_800_000_000.0)
         with SupportStore(self.db_path, clock=clock) as store:
             # Empty draft counts
@@ -1062,8 +1086,8 @@ class Step5StoreTests(unittest.TestCase):
                 {"draft": 3, "published": 1, "rejected": 2},
             )
 
-            # Open non-emergency case rank matches dashboard_librarian_analytics ordering (created_at_epoch ASC, case_id ASC)
-            emerg = store.create_staff_case(
+            # Open non-emergency cases follow dashboard_librarian_analytics ordering (created_at_epoch ASC, case_id ASC)
+            store.create_staff_case(
                 account_id="gh_lib",
                 reader_id="o_e",
                 summary="紧急电梯故障",
@@ -1110,14 +1134,7 @@ class Step5StoreTests(unittest.TestCase):
                 now_epoch=clock.now + 200,
             )
 
-            self.assertIsNone(store.find_open_case_rank(emerg.case_id))
-            self.assertIsNone(store.find_open_case_rank(closed_c.case_id))
-            self.assertIsNone(store.find_open_case_rank(replied_c.case_id))
-            self.assertIsNone(store.find_open_case_rank(999_999))
-            self.assertEqual(store.find_open_case_rank(c1.case_id), 0)
-            self.assertEqual(store.find_open_case_rank(c2.case_id), 1)
-            self.assertEqual(store.find_open_case_rank(c3.case_id), 2)
-
+            self.assertFalse(hasattr(store, "find_open_case_rank"))
             analytics = store.dashboard_librarian_analytics(now_epoch=clock.now + 300)
             todo_ids = [item["case_id"] for item in analytics["open_todo"]]
             self.assertEqual(todo_ids, [c1.case_id, c2.case_id, c3.case_id])
@@ -1135,6 +1152,162 @@ class Step5StoreTests(unittest.TestCase):
                 "SELECT last_seen_epoch FROM dashboard_sessions WHERE token_hash = 'tok_default_test'"
             ).fetchone()
             self.assertEqual(float(sess_row["last_seen_epoch"]), 0.0)
+
+    def test_get_latest_active_staff_case_priority_order_and_recent_messages_limit(self):
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(self.db_path, clock=clock) as store:
+            # Create closed case (newest), replied case (middle), open case (oldest) for same reader
+            c_open = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_prio",
+                summary="未回复旧工单",
+                latest_message="问题1",
+            )
+            clock.advance(100)
+            c_replied = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_prio",
+                summary="已回复工单",
+                latest_message="问题2",
+            )
+            store.mark_staff_case_replied(c_replied.case_id, "已回复内容", operator_username="lib_a")
+            clock.advance(100)
+            c_closed = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_prio",
+                summary="最新已结案工单",
+                latest_message="问题3",
+            )
+            for idx in range(4):
+                store.append_staff_case_reply(c_closed.case_id, f"回复{idx}", operator_username="lib_a")
+            store.close_staff_case(c_closed.case_id, closed_by="lib_a")
+
+            # Priority 1: open beats newer replied & closed
+            got = store.get_latest_active_staff_case("gh_lib", "o_prio")
+            assert got is not None
+            self.assertEqual(got["case_id"], c_open.case_id)
+            self.assertEqual(got["status"], "open")
+
+            # Close open case far in the past (80h ago) -> Priority 2: recent replied beats newer closed
+            store.close_staff_case(c_open.case_id, closed_by="lib_a", now_epoch=clock.now - 80 * 3600.0)
+            got2 = store.get_latest_active_staff_case("gh_lib", "o_prio")
+            assert got2 is not None
+            self.assertEqual(got2["case_id"], c_replied.case_id)
+            self.assertEqual(got2["status"], "replied")
+
+            # Advance 30h: replied (>24h) expires, closed (30h < 72h) is returned!
+            clock.advance(30 * 3600.0)
+            got3 = store.get_latest_active_staff_case("gh_lib", "o_prio", recent_messages_limit=2)
+            assert got3 is not None
+            self.assertEqual(got3["case_id"], c_closed.case_id)
+            self.assertEqual(got3["status"], "closed")
+            self.assertEqual(len(got3["recent_messages"]), 2)
+
+            # Advance another 43h (73h total > 72h): returns None
+            clock.advance(43 * 3600.0)
+            self.assertIsNone(store.get_latest_active_staff_case("gh_lib", "o_prio"))
+
+    def test_preset_drafts_same_tick_monotonic_updated_at_epoch_cas(self):
+        # Frozen clock: never advances!
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(self.db_path, clock=clock) as store:
+            d0 = store.create_preset_draft(
+                mode="create", preset_id="same_tick_1", title="同刻度测试", body="v0", created_by="lib_a"
+            )
+            d1 = store.update_preset_draft(
+                d0["draft_id"], body="v1", expected_updated_at_epoch=d0["updated_at_epoch"]
+            )
+            assert d1 is not None
+            self.assertGreater(d1["updated_at_epoch"], d0["updated_at_epoch"])
+            # Stale d0 timestamp MUST fail CAS on the exact same clock tick!
+            self.assertIsNone(
+                store.update_preset_draft(
+                    d0["draft_id"], body="stale_v1", expected_updated_at_epoch=d0["updated_at_epoch"]
+                )
+            )
+
+            d2 = store.set_preset_draft_review(
+                d0["draft_id"],
+                ai_review_status="passed",
+                reasons=[],
+                suggestion="ok",
+                expected_updated_at_epoch=d1["updated_at_epoch"],
+            )
+            assert d2 is not None
+            self.assertGreater(d2["updated_at_epoch"], d1["updated_at_epoch"])
+            self.assertIsNone(
+                store.mark_preset_draft_published(
+                    d0["draft_id"], expected_updated_at_epoch=d1["updated_at_epoch"]
+                )
+            )
+
+            d3 = store.mark_preset_draft_published(
+                d0["draft_id"], reviewed_by="admin_a", expected_updated_at_epoch=d2["updated_at_epoch"]
+            )
+            assert d3 is not None
+            self.assertGreater(d3["updated_at_epoch"], d2["updated_at_epoch"])
+
+            # Also verify reject_preset_draft advances updated_at_epoch on same clock tick
+            r0 = store.create_preset_draft(
+                mode="create", preset_id="same_tick_2", title="同刻度驳回", body="v0", created_by="lib_a"
+            )
+            r1 = store.reject_preset_draft(
+                r0["draft_id"],
+                reviewed_by="admin_a",
+                reason="重复",
+                expected_updated_at_epoch=r0["updated_at_epoch"],
+            )
+            assert r1 is not None
+            self.assertGreater(r1["updated_at_epoch"], r0["updated_at_epoch"])
+
+    def test_verify_dashboard_user_password_change_and_role_demotion_toctou(self):
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(self.db_path, clock=clock) as store:
+            u1 = store.create_dashboard_user(
+                username="toctou_pw",
+                password="OldPassword#123",
+                role="admin",
+                display_name="管理员甲",
+            )
+            u2 = store.create_dashboard_user(
+                username="toctou_role",
+                password="KeepPassword#123",
+                role="admin",
+                display_name="管理员乙",
+            )
+
+            # 1) Password changed mid-PBKDF2 -> verify_dashboard_user MUST return None and not touch last_login_utc
+            def _verify_and_rotate_pw(raw_pw: str, stored_hash: str) -> bool:
+                ok = verify_password(raw_pw, stored_hash)
+                self.assertTrue(store.set_dashboard_user_password("toctou_pw", "NewPassword#999"))
+                return ok
+
+            with patch("support_backend.db.verify_password", side_effect=_verify_and_rotate_pw):
+                res_pw = store.verify_dashboard_user("toctou_pw", "OldPassword#123")
+            self.assertIsNone(res_pw)
+            refreshed_u1 = store.get_dashboard_user("toctou_pw")
+            assert refreshed_u1 is not None
+            self.assertIsNone(refreshed_u1["last_login_utc"])
+
+            # 2) Role demoted & display_name updated mid-PBKDF2 -> returned principal MUST reflect fresh role/permissions
+            def _verify_and_demote_role(raw_pw: str, stored_hash: str) -> bool:
+                ok = verify_password(raw_pw, stored_hash)
+                updated = store.update_dashboard_user(
+                    "toctou_role",
+                    role="librarian",
+                    display_name="降权馆员乙",
+                    permissions=[PERM_VIEW_WORKBENCH],
+                )
+                self.assertIsNotNone(updated)
+                return ok
+
+            with patch("support_backend.db.verify_password", side_effect=_verify_and_demote_role):
+                principal = store.verify_dashboard_user("toctou_role", "KeepPassword#123")
+            self.assertIsNotNone(principal)
+            assert principal is not None
+            self.assertEqual(principal.role, "librarian")
+            self.assertEqual(principal.display_name, "降权馆员乙")
+            self.assertEqual(principal.permissions, frozenset({PERM_VIEW_WORKBENCH}))
 
 
 if __name__ == "__main__":

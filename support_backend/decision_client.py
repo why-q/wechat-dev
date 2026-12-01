@@ -16,6 +16,18 @@ from .shared import validate_http_base_url
 
 DEFAULT_DECISION_MODEL = "decision-model-preview"
 DEFAULT_DECISION_TIMEOUT_SECONDS = 3.0
+_MAX_RESPONSE_BYTES = 1 * 1024 * 1024
+
+
+def _validate_timeout_seconds(timeout_seconds: object) -> float:
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise ValueError("Decision timeout must be positive and finite")
+    return float(timeout_seconds)
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -50,12 +62,14 @@ class DecisionAnswer:
     score: float | None = None
 
 
-def build_systemone_url(base_url: str) -> str:
+def build_systemone_url(base_url: str, *, allow_private: bool | None = None) -> str:
     """Normalize a site root (or /v1 URL) into a validated `.../v1/systemone` URL."""
-    cleaned = validate_http_base_url(base_url, field_name="SUPPORT_DECISION_BASE_URL")
+    cleaned = validate_http_base_url(
+        base_url,
+        field_name="SUPPORT_DECISION_BASE_URL",
+        allow_private=allow_private,
+    )
     parsed = urlsplit(cleaned)
-    if parsed.query or parsed.fragment:
-        raise ValueError("SUPPORT_DECISION_BASE_URL must not contain query or fragment")
 
     path = parsed.path.rstrip("/")
     if path.endswith("/v1/systemone"):
@@ -116,20 +130,17 @@ class SystemOneClient:
         api_key: str,
         model: str = DEFAULT_DECISION_MODEL,
         timeout_seconds: float = DEFAULT_DECISION_TIMEOUT_SECONDS,
+        allow_private: bool | None = None,
     ) -> None:
-        if not api_key.strip():
+        if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("Decision API key must not be empty")
-        if (
-            isinstance(timeout_seconds, bool)
-            or not isinstance(timeout_seconds, (int, float))
-            or not math.isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-        ):
-            raise ValueError("Decision timeout must be positive and finite")
-        self.endpoint_url = build_systemone_url(base_url)
+        if "\r" in api_key or "\n" in api_key:
+            raise ValueError("Decision API key must not contain CR or LF characters")
+        validated_timeout = _validate_timeout_seconds(timeout_seconds)
+        self.endpoint_url = build_systemone_url(base_url, allow_private=allow_private)
         self.api_key = api_key.strip()
         self.model = model.strip() or DEFAULT_DECISION_MODEL
-        self.timeout_seconds = float(timeout_seconds)
+        self.timeout_seconds = validated_timeout
 
     def evaluate(
         self,
@@ -139,6 +150,11 @@ class SystemOneClient:
         timeout_seconds: float | None = None,
     ) -> tuple[dict[str, DecisionAnswer], int]:
         """Call `/v1/systemone` synchronously and return parsed per-question answers and duration_ms."""
+        effective_timeout = (
+            self.timeout_seconds
+            if timeout_seconds is None
+            else _validate_timeout_seconds(timeout_seconds)
+        )
         payload = {
             "model": self.model,
             "state": state,
@@ -156,11 +172,13 @@ class SystemOneClient:
             },
             method="POST",
         )
-        effective_timeout = self.timeout_seconds if timeout_seconds is None else float(timeout_seconds)
         started_at = time.monotonic()
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
-                raw_text = resp.read().decode("utf-8")
+                try:
+                    raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
+                except TypeError:
+                    raw_bytes = resp.read()
         except HTTPError as exc:
             try:
                 exc.close()
@@ -174,7 +192,10 @@ class SystemOneClient:
             raise DecisionClientError(f"transport_{type(exc).__name__}") from None
 
         duration_ms = round((time.monotonic() - started_at) * 1000)
+        if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+            raise DecisionClientError("response_too_large")
         try:
+            raw_text = raw_bytes.decode("utf-8")
             data = json.loads(raw_text)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             raise DecisionClientError("invalid_json") from None
