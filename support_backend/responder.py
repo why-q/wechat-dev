@@ -27,6 +27,16 @@ FALLBACK_TEMPLATE_REPLY = (
     "• 东海岸校区服务台：0754-8650 2999"
 )
 
+UNKNOWN_SCOPE_TEMPLATE_REPLY = (
+    "抱歉，我目前仅支持解答汕头大学图书馆相关业务咨询（如开闭馆时间、图书借还续借预约、空间与电子资源使用等）。\n"
+    "若您咨询的是馆内业务但暂未被识别，欢迎补充具体问题，或致电人工咨询：\n"
+    "• 咨询台：0754-8650 3247（服务时间：8:15–11:45、14:30–17:00，节假日及寒暑假除外）\n"
+    "• 桑浦山校区总服务台：0754-8650 2958\n"
+    "• 东海岸校区服务台：0754-8650 2999"
+)
+
+_VALID_DECISION_ROUTES = frozenset({"public_qa", "clarify", "staff_action", "unknown"})
+
 REOPENED_CASE_FOLLOWUP_REPLY = (
     "已收到您的补充追问，已自动关联至原咨询记录并重新提交馆员跟进，请稍候回复。"
 )
@@ -119,7 +129,11 @@ class SupportResponder:
         if not target.is_dir() or not (target / "docstore.json").is_file():
             return False
         if self.knowledge_responder is not None and hasattr(self.knowledge_responder, "reload_from_dir"):
-            self.knowledge_responder.reload_from_dir(target)
+            try:
+                self.knowledge_responder.reload_from_dir(target)
+            except Exception as exc:
+                _LOGGER.warning("Tier 2 knowledge reload failed: reason=%s", type(exc).__name__)
+                return False
             self.runtime_index_dir = target
             return True
         try:
@@ -153,12 +167,18 @@ class SupportResponder:
         decision_confidence: float | None,
         decision_duration_ms: int | None,
         create_staff_todo: bool = True,
+        reply_text: str | None = None,
     ) -> TriagePlan:
+        effective_reply = (
+            reply_text
+            if reply_text is not None
+            else (FALLBACK_TEMPLATE_REPLY if create_staff_todo else UNKNOWN_SCOPE_TEMPLATE_REPLY)
+        )
         return TriagePlan(
             stage_path=stage_path,
             clarified_already=clarified_already,
             combined_question=combined_question,
-            reply_text=FALLBACK_TEMPLATE_REPLY,
+            reply_text=effective_reply,
             trigger_kind=trigger_kind,
             decision_route=decision_route,
             decision_preset_id=decision_preset_id,
@@ -244,10 +264,12 @@ class SupportResponder:
                 route_ans = answers.get("route")
                 preset_ans = answers.get("preset_id")
                 case_rel_ans = answers.get("case_relation")
-                decision_route = (route_ans.choice if route_ans and route_ans.choice else "unknown").strip()
-                decision_preset_id = (preset_ans.choice if preset_ans and preset_ans.choice else "none").strip()
+                raw_route = (route_ans.choice or "").strip() if route_ans and isinstance(route_ans.choice, str) else ""
+                decision_route = raw_route if raw_route in _VALID_DECISION_ROUTES else "error"
+                raw_preset = (preset_ans.choice or "").strip() if preset_ans and isinstance(preset_ans.choice, str) else ""
+                decision_preset_id = raw_preset or "none"
                 decision_confidence = preset_ans.confidence if preset_ans else None
-                if case_rel_ans is not None and case_rel_ans.choice:
+                if case_rel_ans is not None and isinstance(case_rel_ans.choice, str) and case_rel_ans.choice.strip():
                     case_relation = case_rel_ans.choice.strip()
                     case_relation_confidence = case_rel_ans.confidence
             except DecisionClientError as exc:
@@ -525,13 +547,14 @@ class SupportResponder:
     async def _generate_clarify_question(self, combined_question: str) -> str:
         if self.clarify_generator is None:
             return DEFAULT_CLARIFY_QUESTION
+        prompt = "读者提出了模糊的图书馆咨询，请用一句简短、礼貌的中文提问引导读者补充关键细节（如校区、业务类型或报错提示），不超过45字，禁止输出链接。"
         try:
-            raw = self.clarify_generator(
-                combined_question,
-                "读者提出了模糊的图书馆咨询，请用一句简短、礼貌的中文提问引导读者补充关键细节（如校区、业务类型或报错提示），不超过45字，禁止输出链接。",
-            )
-            if inspect.isawaitable(raw):
-                raw = await raw
+            if inspect.iscoroutinefunction(self.clarify_generator):
+                raw = await self.clarify_generator(combined_question, prompt)
+            else:
+                raw = await asyncio.to_thread(self.clarify_generator, combined_question, prompt)
+                if inspect.isawaitable(raw):
+                    raw = await raw
             cleaned = strip_model_urls(str(raw or ""))
             return cleaned[:120] if cleaned else DEFAULT_CLARIFY_QUESTION
         except Exception as exc:
@@ -635,7 +658,24 @@ class SupportResponder:
     ) -> None:
         """Apply durable DB side effects (clarification/staff todo/triage audit) and deliver reply."""
         if plan is None:
-            return
+            if outcome.route_stage != "ready_for_triage":
+                return
+            merged_text = (outcome.batch.merged_text or "").strip()
+            _LOGGER.warning(
+                "Support triage plan missing on commit, escalating to staff fallback: batch_id=%d",
+                outcome.batch.batch_id,
+            )
+            plan = self._fallback_plan(
+                stage_path="tier2_error_fallback",
+                trigger_kind="fallback_tier2_error",
+                clarified_already=False,
+                combined_question=merged_text,
+                decision_route="error",
+                decision_preset_id="",
+                decision_confidence=None,
+                decision_duration_ms=None,
+                create_staff_todo=True,
+            )
         account_id = outcome.batch.account_id
         reader_id = outcome.batch.reader_id
         batch_id = outcome.batch.batch_id

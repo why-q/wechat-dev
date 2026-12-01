@@ -72,9 +72,19 @@ _INVALID_EXACT_TOKENS = frozenset(
     }
 )
 
-# Non-physical lock/account words must never trip the physical trapped emergency rule.
+# Non-physical lock/account words must never trip the softer physical trapped rule.
 _LOCK_NON_EMERGENCY_CONTEXT_RE = re.compile(
     r"(?:储物柜|存包柜|柜子|账号|账户|密码|借阅卡|借书证|校园卡|读者证|一卡通|门禁卡|系统|电脑|手机)"
+)
+# Explicit human-trapped phrasing overrides mentions of access cards or phones (e.g. "门禁卡刷不开，手机快没电了").
+_EXPLICIT_PHYSICAL_TRAPPED_RE = re.compile(
+    r"(?:(?:被锁在|反锁在)(?!.{0,6}(?:储物柜|存包柜|柜子))|"
+    r"(?:我|人|同学|我们)(?!的).{0,4}锁在(?!.{0,6}(?:储物柜|存包柜|柜子)).{0,8}里面|"
+    r"锁在(?!.{0,6}(?:储物柜|存包柜|柜子)).{0,8}里面.{0,12}(?:出不去|出不来|打不开门|救|帮)|"
+    r"(?:被困在|困在|关在)(?:图书馆|电梯|馆里|馆内|自习室|研讨室|楼里|里面|楼梯|厕所|洗手间)|"
+    r"闭馆.{0,16}(?:还在馆|出不去|出不来|锁在)|"
+    r"(?:打不开门|门(?:反锁|打不开|锁住|锁死)).{0,12}(?:出不去|出不来)|"
+    r"(?:出不去|出不来).{0,12}(?:打不开门|门(?:反锁|打不开|锁住|锁死)|被锁|反锁|闭馆))"
 )
 _PHYSICAL_TRAPPED_RE = re.compile(
     r"(?:被锁在(?:图书馆|馆里|馆内|自习室|研讨室|楼里|楼内|楼梯|里面|洗手间|厕所|馆内了)|"
@@ -90,6 +100,18 @@ _GENERAL_EMERGENCY_RE = re.compile(
     r"大量漏水|爆管|跑水|漏电|触电|"
     r"打架|持刀|袭击|恶意偷拍|正在骚扰)"
 )
+_LIBRARY_LOOKUP_NON_EMERGENCY_RE = re.compile(
+    r"(?:(?:预防|知识|常识|手册|指南|教程|教材|方面|相关|关于|培训|课程|演练|演习|逃生|安全|科普|题材|主题).{0,6}(?:书|书籍|图书(?!馆)|文献|资料|期刊|论文|杂志|小说|视频|讲座)|"
+    r"(?:的书|本书|书籍|图书(?!馆)|书目|馆藏|找书|推荐书|小说|教材|论文|文献|期刊|资料|科普|知识|课程|培训|演练|演习)|"
+    r"《[^》]{1,30}》|"
+    r"(?:急救箱|急救包|医药箱|灭火器).{0,8}(?:在哪|哪里|哪儿|哪楼|几楼|怎么借|能借|可借|外借|借用|借吗|位置)|"
+    r"(?:在哪|哪里|哪儿|哪楼|几楼|怎么借|能借|可借|外借|借用).{0,6}(?:急救箱|急救包|医药箱|灭火器))"
+)
+_LIVE_EMERGENCY_OVERRIDE_RE = re.compile(
+    r"(?:救命|有人.{0,6}(?:晕倒|昏倒|昏迷|受伤|出血|流血|打架|持刀|袭击|骚扰|偷拍|触电)|"
+    r"(?:晕倒|昏倒|昏迷|突发疾病|呼吸困难|大量出血|严重受伤|冒烟|浓烟|爆管|大量漏水|跑水|恶意偷拍|正在骚扰|持刀|袭击)|"
+    r"(?:发生|突然|现在|刚刚|正在|快|紧急|着火了|起火了|失火了|漏电了|触电了|打起来了))"
+)
 
 _PURCHASE_RECOMMENDATION_RE = re.compile(r"(?:荐购|推荐购买|推荐买|增订期刊|购买新书)")
 _ACTIVE_INCIDENT_OR_QUESTION_RE = re.compile(
@@ -102,7 +124,7 @@ _FEEDBACK_POSITIVE_OR_SUGGESTION_RE = re.compile(
     r"表扬(?:一下)?(?:图书馆|工作人员|馆员|阿姨)|建议(?:图书馆|贵馆|你们|二楼|三楼|东海岸|桑浦山)?(?:增加|增设|多加|多放|改进|调整|优化|改善|取消|开通|配备))"
 )
 
-_FOLLOW_UP_MARKERS = (
+_STRONG_FOLLOW_UP_MARKERS = (
     "还是不行",
     "依然不行",
     "依旧不行",
@@ -118,7 +140,6 @@ _FOLLOW_UP_MARKERS = (
     "刚刚",
     "补充一下",
     "补充说明",
-    "还有",
     "我的是",
     "学号",
     "卡号",
@@ -128,12 +149,32 @@ _FOLLOW_UP_MARKERS = (
     "还是那样",
     "现在还是",
     "那这个",
+)
+_GENERIC_FOLLOW_UP_OPENERS = (
+    "还有",
     "那请问",
     "请问一下",
     "另外",
 )
+_FOLLOW_UP_MARKERS = _STRONG_FOLLOW_UP_MARKERS + _GENERIC_FOLLOW_UP_OPENERS
 _DISTINCT_NEW_TOPIC_RE = re.compile(
-    r"(?:几点(?:开馆|关门|闭馆|开门)|开馆时间|闭馆时间|饮水机在哪里|WiFi|校园网|怎么借书|图书怎么预约|怎么荐购|推荐购买)"
+    r"(?:几点(?:开馆|关门|闭馆|开门)|开馆时间|闭馆时间|饮水机在哪里|WiFi|校园网|怎么借书|图书怎么预约|怎么荐购|推荐购买)",
+    re.IGNORECASE,
+)
+_BIGRAM_DOMAIN_STOPWORDS = (
+    "图书馆",
+    "东海岸",
+    "桑浦山",
+    "请问",
+    "老师",
+    "一下",
+    "什么",
+    "怎么",
+    "可以",
+    "哪里",
+)
+_BIGRAM_STOPWORD_RE = re.compile(
+    "|".join(re.escape(word) for word in sorted(_BIGRAM_DOMAIN_STOPWORDS, key=len, reverse=True))
 )
 _READER_ACK_CLOSE_RE = re.compile(
     r"^(?:(?:好的?|好滴|好哒|嗯嗯?|哦哦?|ok|okay|收到|明白(?:了)?|懂了|知道了|了解(?:了)?|没问题(?:了)?|可以了|解决(?:了|啦)|不用了|谢谢(?:您|你|老师|馆员|啦|呀)?|多谢(?:啦)?|感谢(?:您|你|老师)?|非常感谢|太感谢(?:您|你|了)?|thanks|thank\s*you|thx)[，,。.！!~～\s]*){1,3}$",
@@ -187,10 +228,13 @@ def _normalize_keyword(text: str) -> str:
 
 
 def _extract_cjk_bigrams(text: str) -> set[str]:
-    compact = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", text.lower())
-    if len(compact) < 2:
-        return {compact} if compact else set()
-    return {compact[idx : idx + 2] for idx in range(len(compact) - 1)}
+    cleaned = _BIGRAM_STOPWORD_RE.sub(" ", text.lower())
+    bigrams: set[str] = set()
+    for segment in re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", cleaned):
+        if len(segment) >= 2:
+            for idx in range(len(segment) - 1):
+                bigrams.add(segment[idx : idx + 2])
+    return bigrams
 
 
 def classify_message(
@@ -230,8 +274,14 @@ def classify_message(
     if core_token in _INVALID_EXACT_TOKENS or is_reader_closing_ack(without_emoji):
         return FilterDecision(category="invalid", reason="noise_or_greeting", normalized_text=trimmed_text)
 
-    if _GENERAL_EMERGENCY_RE.search(normalized_text):
+    if _GENERAL_EMERGENCY_RE.search(normalized_text) and (
+        _LIVE_EMERGENCY_OVERRIDE_RE.search(normalized_text)
+        or not _LIBRARY_LOOKUP_NON_EMERGENCY_RE.search(normalized_text)
+    ):
         return FilterDecision(category="emergency", reason="safety_or_medical_keyword", normalized_text=trimmed_text)
+
+    if _EXPLICIT_PHYSICAL_TRAPPED_RE.search(normalized_text):
+        return FilterDecision(category="emergency", reason="physical_trapped", normalized_text=trimmed_text)
 
     if _PHYSICAL_TRAPPED_RE.search(normalized_text) and not _LOCK_NON_EMERGENCY_CONTEXT_RE.search(normalized_text):
         return FilterDecision(category="emergency", reason="physical_trapped", normalized_text=trimmed_text)
@@ -254,13 +304,32 @@ def default_same_case_matcher(
     continuation_window_seconds: float = 1800.0,
 ) -> tuple[bool, str]:
     """Conservative rule fallback: only explicit follow-up markers or clear keyword overlap."""
-    _ = (now_epoch, continuation_window_seconds)
     normalized = _normalize_for_match(merged_text)
     if not normalized:
         return False, "empty_text"
 
-    for marker in _FOLLOW_UP_MARKERS:
+    case_ts_raw = open_case.get("updated_at_epoch")
+    if case_ts_raw is None:
+        case_ts_raw = open_case.get("created_at_epoch")
+    if (
+        continuation_window_seconds > 0
+        and isinstance(now_epoch, (int, float))
+        and not isinstance(now_epoch, bool)
+        and isinstance(case_ts_raw, (int, float))
+        and not isinstance(case_ts_raw, bool)
+        and (float(now_epoch) - float(case_ts_raw) > float(continuation_window_seconds))
+    ):
+        return False, "continuation_window_expired"
+
+    for marker in _STRONG_FOLLOW_UP_MARKERS:
         if marker in normalized:
+            return True, "follow_up_marker"
+
+    if _DISTINCT_NEW_TOPIC_RE.search(normalized):
+        return False, "distinct_new_topic"
+
+    for opener in _GENERIC_FOLLOW_UP_OPENERS:
+        if opener in normalized:
             return True, "follow_up_marker"
 
     case_context = " ".join(
@@ -275,7 +344,7 @@ def default_same_case_matcher(
     msg_grams = _extract_cjk_bigrams(normalized)
     case_grams = _extract_cjk_bigrams(case_context)
     overlap = len(msg_grams & case_grams)
-    if overlap >= 2 and not _DISTINCT_NEW_TOPIC_RE.search(normalized):
+    if overlap >= 2:
         return True, "topic_overlap"
 
     return False, "distinct_new_topic"

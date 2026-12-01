@@ -45,6 +45,7 @@ class SupportPipeline:
         commit_handler: CommitHandlerHook | None = None,
         on_batch_flushed: BatchFlushedHook | None = None,
         purge_interval_seconds: float = 3600.0,
+        poll_interval_seconds: float = 0.25,
     ) -> None:
         self.store = store
         self.send_text_fn = send_text_fn
@@ -59,6 +60,7 @@ class SupportPipeline:
         self.commit_handler = commit_handler
         self.on_batch_flushed = on_batch_flushed
         self.purge_interval_seconds = float(purge_interval_seconds)
+        self.poll_interval_seconds = max(0.01, float(poll_interval_seconds))
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wakeup: asyncio.Event | None = None
@@ -69,14 +71,22 @@ class SupportPipeline:
         self._last_purge_epoch: float = 0.0
 
     async def purge_expired_now(self) -> int:
-        """Purge expired inbound events and auto-close stale `replied` cases."""
+        """Purge expired inbound events, expired sessions, and auto-close stale `replied` cases."""
         deleted = await asyncio.to_thread(self.store.purge_expired_events)
         auto_closed = await asyncio.to_thread(self.store.auto_close_stale_replied_cases)
-        if deleted > 0 or auto_closed > 0:
+        expired_sessions = 0
+        purge_sessions = getattr(self.store, "purge_expired_sessions", None)
+        if callable(purge_sessions):
+            try:
+                expired_sessions = int(await asyncio.to_thread(purge_sessions) or 0)
+            except Exception as exc:
+                _LOGGER.warning("Support expired session purge failed: reason=%s", type(exc).__name__)
+        if deleted > 0 or auto_closed > 0 or expired_sessions > 0:
             _LOGGER.info(
-                "Support maintenance finished: deleted_events=%d auto_closed_replied=%d",
+                "Support maintenance finished: deleted_events=%d auto_closed_replied=%d expired_sessions=%d",
                 deleted,
                 auto_closed,
+                expired_sessions,
             )
         return deleted
 
@@ -217,7 +227,10 @@ class SupportPipeline:
             if result.batch.status == "open":
                 self.notify_scheduler()
             elif result.batch.status == "processing":
-                if result.preempted_batch_id is not None:
+                if (
+                    result.preempted_batch_id is not None
+                    and result.preempted_batch_id != result.batch.batch_id
+                ):
                     self._cancel_batch_task(result.preempted_batch_id)
                 self._spawn_immediate_task(result.batch.batch_id, result.batch.generation)
 
@@ -241,17 +254,35 @@ class SupportPipeline:
                 raise asyncio.TimeoutError("Timed out waiting for immediate tasks")
             await asyncio.wait(tasks, timeout=remaining)
 
-    def _cancel_batch_task(self, batch_id: int) -> None:
+    def _cancel_batch_task(
+        self, batch_id: int, *, only_if_generation_lt: int | None = None
+    ) -> None:
         existing = self._active_tasks.get(batch_id)
         if existing is not None:
-            _, task = existing
+            current_gen, task = existing
+            if only_if_generation_lt is not None and current_gen >= only_if_generation_lt:
+                return
             if not task.done():
                 task.cancel()
 
     def _spawn_immediate_task(self, batch_id: int, expected_generation: int) -> None:
         if self._loop is None or self._loop.is_closed() or self._stop_requested:
             return
-        self._cancel_batch_task(batch_id)
+        existing = self._active_tasks.get(batch_id)
+        if existing is not None:
+            current_gen, existing_task = existing
+            if expected_generation < current_gen:
+                _LOGGER.info(
+                    "Support skipping stale immediate spawn: batch_id=%d stale_gen=%d current_gen=%d",
+                    batch_id,
+                    expected_generation,
+                    current_gen,
+                )
+                return
+            if expected_generation == current_gen and not existing_task.done():
+                return
+            if not existing_task.done():
+                existing_task.cancel()
         task = self._loop.create_task(
             self._run_immediate_task(batch_id, expected_generation),
             name=f"support-immediate-{batch_id}-g{expected_generation}",
@@ -266,6 +297,39 @@ class SupportPipeline:
             return res
         return None
 
+    async def _escalate_failed_batch(self, outcome: FlushOutcome) -> None:
+        """Last-resort staff escalation when triage or commit fails so no reader message is silently dropped."""
+        if outcome.route_stage != "ready_for_triage" or not outcome.batch.reader_id:
+            return
+        create_case = getattr(self.store, "create_staff_case", None)
+        if not callable(create_case):
+            return
+        try:
+            get_batch = getattr(self.store, "get_batch", None)
+            if callable(get_batch):
+                latest = await asyncio.to_thread(get_batch, outcome.batch.batch_id)
+                if latest is not None and latest.staff_case_id is not None:
+                    return
+            merged_text = (outcome.batch.merged_text or "").strip()
+            summary = merged_text[:120] or "自动分流异常待人工核查"
+            source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
+            await asyncio.to_thread(
+                create_case,
+                account_id=outcome.batch.account_id,
+                reader_id=outcome.batch.reader_id,
+                summary=summary,
+                latest_message=merged_text or summary,
+                source_batch_id=outcome.batch.batch_id,
+                source_event_seq=source_seq,
+                case_kind="staff_todo",
+            )
+        except Exception as exc:
+            _LOGGER.warning(
+                "Support failed-batch escalation failed: batch_id=%d reason=%s",
+                outcome.batch.batch_id,
+                type(exc).__name__,
+            )
+
     async def _run_immediate_task(self, batch_id: int, expected_generation: int) -> None:
         try:
             prepared = await asyncio.to_thread(
@@ -275,11 +339,13 @@ class SupportPipeline:
                 return
 
             triage_result: Any = None
+            triage_failed = False
             try:
                 triage_result = await self._run_triage(prepared)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                triage_failed = True
                 _LOGGER.warning(
                     "Support immediate triage failed: batch_id=%d gen=%d reason=%s",
                     batch_id,
@@ -304,7 +370,10 @@ class SupportPipeline:
                 return
 
             await self._dispatch_flushed_outcome(
-                committed, run_triage=False, triage_result=triage_result
+                committed,
+                run_triage=False,
+                triage_result=triage_result,
+                triage_failed=triage_failed,
             )
             if promoted is not None:
                 self._spawn_immediate_task(promoted.batch_id, promoted.generation)
@@ -315,6 +384,13 @@ class SupportPipeline:
                 expected_generation,
             )
             raise
+        except Exception as exc:
+            _LOGGER.warning(
+                "Support immediate task failed: batch_id=%d gen=%d reason=%s",
+                batch_id,
+                expected_generation,
+                type(exc).__name__,
+            )
         finally:
             tracked = self._active_tasks.get(batch_id)
             if tracked is not None and tracked[0] == expected_generation:
@@ -322,10 +398,15 @@ class SupportPipeline:
 
     async def _scheduler_loop(self) -> None:
         assert self._wakeup is not None
+        backoff = min(1.0, self.poll_interval_seconds)
         while not self._stop_requested:
+            flush_failed = False
+            made_progress = False
             try:
-                await self.flush_due_now()
+                outcomes = await self.flush_due_now()
+                made_progress = bool(outcomes)
             except Exception as exc:
+                flush_failed = True
                 _LOGGER.warning("Support scheduler flush failed: reason=%s", type(exc).__name__)
 
             if self._stop_requested:
@@ -346,15 +427,25 @@ class SupportPipeline:
             if self._stop_requested:
                 break
 
-            next_deadline = self.store.next_open_deadline()
+            deadline_failed = False
+            next_deadline: float | None = None
+            try:
+                next_deadline = await asyncio.to_thread(self.store.next_open_deadline)
+            except Exception as exc:
+                deadline_failed = True
+                _LOGGER.warning("Support scheduler deadline check failed: reason=%s", type(exc).__name__)
+
             delay: float | None = None
-            if next_deadline is not None:
-                delay = max(0.0, next_deadline - now_epoch)
-            if self.purge_interval_seconds > 0:
-                next_purge_delay = max(
-                    0.0, (self._last_purge_epoch + self.purge_interval_seconds) - now_epoch
-                )
-                delay = next_purge_delay if delay is None else min(delay, next_purge_delay)
+            if deadline_failed:
+                delay = backoff
+            else:
+                if next_deadline is not None:
+                    delay = max(0.0, next_deadline - now_epoch)
+                if self.purge_interval_seconds > 0:
+                    next_purge_delay = max(
+                        0.0, (self._last_purge_epoch + self.purge_interval_seconds) - now_epoch
+                    )
+                    delay = next_purge_delay if delay is None else min(delay, next_purge_delay)
 
             if delay is None:
                 await self._wakeup.wait()
@@ -362,7 +453,11 @@ class SupportPipeline:
                 continue
 
             if delay == 0.0:
-                continue
+                if flush_failed or not made_progress:
+                    delay = backoff
+                else:
+                    await asyncio.sleep(0)
+                    continue
             try:
                 await asyncio.wait_for(self._wakeup.wait(), timeout=delay)
                 self._wakeup.clear()
@@ -370,7 +465,12 @@ class SupportPipeline:
                 pass
 
     async def _dispatch_flushed_outcome(
-        self, outcome: FlushOutcome, *, run_triage: bool, triage_result: Any = None
+        self,
+        outcome: FlushOutcome,
+        *,
+        run_triage: bool,
+        triage_result: Any = None,
+        triage_failed: bool = False,
     ) -> None:
         _LOGGER.info(
             "Support batch flushed: batch_id=%d count=%d gen=%d preempts=%d route=%s case_id=%s reason=%s",
@@ -386,22 +486,27 @@ class SupportPipeline:
             try:
                 triage_result = await self._run_triage(outcome)
             except Exception as exc:
+                triage_failed = True
                 _LOGGER.warning(
                     "Support batch triage failed: batch_id=%d reason=%s",
                     outcome.batch.batch_id,
                     type(exc).__name__,
                 )
+        commit_failed = False
         if self.commit_handler is not None:
             try:
                 commit_res = self.commit_handler(outcome, triage_result)
                 if inspect.isawaitable(commit_res):
                     await commit_res
             except Exception as exc:
+                commit_failed = True
                 _LOGGER.warning(
                     "Support batch commit handler failed: batch_id=%d reason=%s",
                     outcome.batch.batch_id,
                     type(exc).__name__,
                 )
+        if triage_failed or commit_failed:
+            await self._escalate_failed_batch(outcome)
         if self.on_batch_flushed is not None:
             try:
                 hook_result = self.on_batch_flushed(outcome)

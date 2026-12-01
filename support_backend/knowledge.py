@@ -10,16 +10,14 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import tempfile
 import threading
 from typing import Any, Mapping, Sequence
-from urllib.parse import urlsplit
 
 from .llm_client import ModelRouterError, UnifiedModelRouter
 from .model_config import SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .presets import split_frontmatter
-from .shared import extract_json_object
+from .shared import extract_json_object, validate_http_base_url
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -299,15 +297,17 @@ def build_chunks_from_corpus(
     return all_chunks
 
 
-def _validate_api_base(name: str, value: str) -> str:
-    cleaned = value.strip()
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise KnowledgeError("rag_config_invalid", f"{name} URL 格式无效")
-    parsed = urlsplit(cleaned)
-    _ = parsed.port
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
-        raise KnowledgeError("rag_config_invalid", f"{name} URL 格式无效")
-    return cleaned
+def _validate_api_base(name: str, value: str, *, allow_private: bool | None = None) -> str:
+    try:
+        return validate_http_base_url(value, field_name=name, allow_private=allow_private)
+    except ValueError as exc:
+        raise KnowledgeError("rag_config_invalid", f"{name} URL 格式无效：{exc}") from None
+
+
+def _allow_private_from_env(env: Mapping[str, str]) -> bool | None:
+    if "SUPPORT_ALLOW_PRIVATE_MODEL_URLS" not in env:
+        return None
+    return env["SUPPORT_ALLOW_PRIVATE_MODEL_URLS"].strip().lower() in {"1", "true", "yes", "on"}
 
 
 def load_knowledge_api_config(env: Mapping[str, str], *, require_llm: bool) -> KnowledgeApiConfig:
@@ -318,8 +318,15 @@ def load_knowledge_api_config(env: Mapping[str, str], *, require_llm: bool) -> K
     if missing:
         raise KnowledgeError("rag_config_missing", "缺少 Tier 2 配置项：" + ", ".join(missing))
 
-    embed_base = _validate_api_base("RAG_EMBEDDING_API_BASE", env["RAG_EMBEDDING_API_BASE"])
-    llm_base = _validate_api_base("RAG_LLM_API_BASE", env["RAG_LLM_API_BASE"]) if require_llm and env.get("RAG_LLM_API_BASE", "").strip() else None
+    allow_private = _allow_private_from_env(env)
+    embed_base = _validate_api_base(
+        "RAG_EMBEDDING_API_BASE", env["RAG_EMBEDDING_API_BASE"], allow_private=allow_private
+    )
+    llm_base = (
+        _validate_api_base("RAG_LLM_API_BASE", env["RAG_LLM_API_BASE"], allow_private=allow_private)
+        if require_llm and env.get("RAG_LLM_API_BASE", "").strip()
+        else None
+    )
     return KnowledgeApiConfig(
         embedding_api_base=embed_base,
         embedding_api_key=env["RAG_EMBEDDING_API_KEY"].strip(),
@@ -328,6 +335,35 @@ def load_knowledge_api_config(env: Mapping[str, str], *, require_llm: bool) -> K
         llm_api_key=env.get("RAG_LLM_API_KEY", "").strip() or None,
         llm_model=env.get("RAG_LLM_MODEL", "").strip() or None,
     )
+
+
+def _resolve_knowledge_config(
+    env: Mapping[str, str],
+    *,
+    model_router: UnifiedModelRouter | None = None,
+    require_llm: bool = False,
+) -> KnowledgeApiConfig:
+    if model_router is not None:
+        emb_candidates = model_router.registry.resolve_slot(SLOT_RAG_EMBEDDING)
+        if emb_candidates:
+            emb_primary = emb_candidates[0]
+            allow_private = _allow_private_from_env(env)
+            embed_base = _validate_api_base(
+                "RAG_EMBEDDING_API_BASE",
+                emb_primary.provider.base_url,
+                allow_private=allow_private,
+            )
+            api_key = emb_primary.provider.api_key.strip()
+            model_name = emb_primary.model.model_name.strip()
+            if not api_key or not model_name:
+                raise KnowledgeError("rag_config_missing", "Embedding 槽位配置缺少 API Key 或模型名称")
+            return KnowledgeApiConfig(
+                embedding_api_base=embed_base,
+                embedding_api_key=api_key,
+                embedding_model=model_name,
+            )
+        return load_knowledge_api_config(env, require_llm=False)
+    return load_knowledge_api_config(env, require_llm=require_llm)
 
 
 def _prepare_nltk_data_cache(cache_dir: Path | None = None) -> None:
@@ -397,12 +433,13 @@ def build_tier2_index(
     index_dir: Path,
     dynamic_corpus_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    model_router: UnifiedModelRouter | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
 ) -> tuple[int, int]:
     """Build and atomically persist the `0.`-only vector index using section + paragraph chunks."""
     env_map = os.environ if env is None else env
-    config = load_knowledge_api_config(env_map, require_llm=False)
+    config = _resolve_knowledge_config(env_map, model_router=model_router, require_llm=False)
     _configure_nltk_if_present()
     previews = build_chunks_from_corpus(
         corpus_dir,
@@ -512,21 +549,14 @@ class Tier2KnowledgeResponder:
         model_router: UnifiedModelRouter | None = None,
     ) -> None:
         env_map = os.environ if env is None else env
+        self._env: dict[str, str] | None = dict(env) if env is not None else None
+        self._timeout_seconds = float(timeout_seconds)
         self._model_router = model_router
-        if model_router is not None:
-            emb_candidates = model_router.registry.resolve_slot(SLOT_RAG_EMBEDDING)
-            if emb_candidates:
-                emb_primary = emb_candidates[0]
-                embed_base = _validate_api_base("RAG_EMBEDDING_API_BASE", emb_primary.provider.base_url)
-                config = KnowledgeApiConfig(
-                    embedding_api_base=embed_base,
-                    embedding_api_key=emb_primary.provider.api_key.strip(),
-                    embedding_model=emb_primary.model.model_name.strip(),
-                )
-            else:
-                config = load_knowledge_api_config(env_map, require_llm=False)
-        else:
-            config = load_knowledge_api_config(env_map, require_llm=True)
+        config = _resolve_knowledge_config(
+            env_map,
+            model_router=model_router,
+            require_llm=(model_router is None),
+        )
         _configure_nltk_if_present()
         self.index_dir = Path(index_dir)
         self.top_k = top_k
@@ -569,20 +599,74 @@ class Tier2KnowledgeResponder:
         storage_context = StorageContext.from_defaults(persist_dir=str(self.index_dir))
         index = load_index_from_storage(storage_context, embed_model=embed_model)
         self._embed_model = embed_model
+        self._embed_signature: tuple[str, str, str] = (
+            config.embedding_api_base,
+            config.embedding_api_key,
+            config.embedding_model,
+        )
+        self._router_version: int | None = (
+            model_router.registry.version
+            if model_router is not None and hasattr(model_router, "registry")
+            else None
+        )
         self._retriever = index.as_retriever(similarity_top_k=self.top_k)
         self._llm = llm
 
     def reload_from_dir(self, index_dir: Path | None = None) -> None:
-        """Thread-safely reload the vector retriever from an updated index directory."""
+        """Thread-safely reload the vector retriever and refresh embedding config if changed."""
         target = Path(index_dir) if index_dir is not None else self.index_dir
         if not target.is_dir() or not any(target.iterdir()):
             raise KnowledgeError("index_missing", f"Tier 2 索引目录为空或不存在：{target}")
-        from llama_index.core import StorageContext, load_index_from_storage
+        from llama_index.core import Settings, StorageContext, load_index_from_storage
+        from llama_index.embeddings.openai_like import OpenAILikeEmbedding
+
+        router = getattr(self, "_model_router", None)
+        env_map = os.environ if getattr(self, "_env", None) is None else self._env
+        embed_model = self._embed_model
+        new_sig = getattr(self, "_embed_signature", None)
+        new_version = getattr(self, "_router_version", None)
+
+        try:
+            resolved_cfg = _resolve_knowledge_config(
+                env_map,
+                model_router=router,
+                require_llm=False,
+            )
+        except KnowledgeError:
+            resolved_cfg = None
+
+        if resolved_cfg is not None:
+            candidate_sig = (
+                resolved_cfg.embedding_api_base,
+                resolved_cfg.embedding_api_key,
+                resolved_cfg.embedding_model,
+            )
+            current_version = (
+                router.registry.version
+                if router is not None and hasattr(router, "registry")
+                else None
+            )
+            if candidate_sig != new_sig or (
+                current_version is not None and current_version != new_version
+            ):
+                embed_model = OpenAILikeEmbedding(
+                    model_name=resolved_cfg.embedding_model,
+                    api_base=resolved_cfg.embedding_api_base,
+                    api_key=resolved_cfg.embedding_api_key,
+                    timeout=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
+                    max_retries=0,
+                )
+                new_sig = candidate_sig
+                new_version = current_version
 
         storage_context = StorageContext.from_defaults(persist_dir=str(target))
-        index = load_index_from_storage(storage_context, embed_model=self._embed_model)
+        index = load_index_from_storage(storage_context, embed_model=embed_model)
         new_retriever = index.as_retriever(similarity_top_k=self.top_k)
         with self._lock:
+            Settings.embed_model = embed_model
+            self._embed_model = embed_model
+            self._embed_signature = new_sig
+            self._router_version = new_version
             self.index_dir = target
             self._retriever = new_retriever
 

@@ -491,18 +491,28 @@ class GuardrailsAndWorkflowTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            client = OpenAICompatiblePresetLLM(
-                api_base=f"http://127.0.0.1:{port}/v1",
-                api_key="sk-test-123",
-                model="test-chat-model",
-                timeout_seconds=5.0,
-            )
-            self.assertTrue(client.is_configured)
-            parsed = client.complete_json("sys prompt", "user prompt")
-            self.assertTrue(parsed["passed"])
-            self.assertEqual(received[0]["path"], "/v1/chat/completions")
-            self.assertEqual(received[0]["auth"], "Bearer sk-test-123")
-            self.assertEqual(received[0]["body"]["temperature"], 0.1)
+            with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "0"}, clear=False):
+                blocked_client = OpenAICompatiblePresetLLM(
+                    api_base=f"http://127.0.0.1:{port}/v1",
+                    api_key="sk-test-123",
+                    model="test-chat-model",
+                    timeout_seconds=5.0,
+                )
+                self.assertFalse(blocked_client.is_configured)
+
+            with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "1"}, clear=False):
+                client = OpenAICompatiblePresetLLM(
+                    api_base=f"http://127.0.0.1:{port}/v1",
+                    api_key="sk-test-123",
+                    model="test-chat-model",
+                    timeout_seconds=5.0,
+                )
+                self.assertTrue(client.is_configured)
+                parsed = client.complete_json("sys prompt", "user prompt")
+                self.assertTrue(parsed["passed"])
+                self.assertEqual(received[0]["path"], "/v1/chat/completions")
+                self.assertEqual(received[0]["auth"], "Bearer sk-test-123")
+                self.assertEqual(received[0]["body"]["temperature"], 0.1)
         finally:
             server.shutdown()
             server.server_close()
@@ -694,6 +704,118 @@ class ResponderHotReloadTests(unittest.TestCase):
         # 3) Pure non-JSON text raises ValueError cleanly
         with self.assertRaises(ValueError):
             extract_json_object("资料中未提及静音舱预约规则。")
+
+    def test_preset_filename_collision_disambiguates_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dyn_dir = Path(tmp) / "dynamic"
+            p1 = write_dynamic_preset(
+                dyn_dir,
+                preset_id="preset_wifi_campus_a",
+                title="馆内无线网络",
+                aliases=["桑浦山WiFi"],
+                applicability="仅适用于桑浦山校区无线网络常规咨询。",
+                body="桑浦山校区请连接 STU-WLAN 登录。",
+            )
+            p2 = write_dynamic_preset(
+                dyn_dir,
+                preset_id="preset_wifi_campus_b",
+                title="馆内无线网络",
+                aliases=["东海岸WiFi"],
+                applicability="仅适用于东海岸校区无线网络常规咨询。",
+                body="东海岸校区请连接 STU-WLAN 登录。",
+            )
+            self.assertNotEqual(p1, p2)
+            self.assertIn("preset_wifi_campus_b", p2.name)
+            self.assertTrue(p1.is_file())
+            self.assertTrue(p2.is_file())
+            catalog = PresetCatalog.from_corpus_dirs(None, dyn_dir)
+            self.assertEqual(len(catalog.presets), 2)
+            self.assertIsNotNone(catalog.get_by_id("preset_wifi_campus_a"))
+            self.assertIsNotNone(catalog.get_by_id("preset_wifi_campus_b"))
+
+    def test_should_create_draft_rejects_string_false_and_missing_key(self):
+        from support_backend.preset_workflow import evaluate_and_generate_preset_proposal
+
+        catalog = PresetCatalog(())
+        base_kwargs = {
+            "question": "静音舱怎么预约",
+            "staff_reply": "静音舱可以通过图书馆预约小程序提前一天预约，每次最多使用两小时。",
+            "catalog": catalog,
+        }
+        # String "false" MUST NOT evaluate truthy.
+        self.assertIsNone(
+            evaluate_and_generate_preset_proposal(
+                **base_kwargs,
+                llm_fn=lambda _s, _u: {"should_create_draft": "false", "title": "不应创建"},
+            )
+        )
+        # Missing key MUST default to False (do NOT create).
+        self.assertIsNone(
+            evaluate_and_generate_preset_proposal(
+                **base_kwargs,
+                llm_fn=lambda _s, _u: {"title": "缺少标志位不应创建", "body": "正文内容"},
+            )
+        )
+        # Explicit lowercase string "true" is accepted.
+        ok_str = evaluate_and_generate_preset_proposal(
+            **base_kwargs,
+            llm_fn=lambda _s, _u: {
+                "should_create_draft": "true",
+                "mode": "create",
+                "preset_id": "preset_silent_pod_str",
+                "title": "静音舱预约",
+                "aliases": ["静音舱预约"],
+                "applicability": "适用于读者咨询图书馆静音舱预约规则。",
+                "body": "静音舱可通过预约小程序提前 1 天预约。",
+            },
+        )
+        self.assertIsNotNone(ok_str)
+
+    def test_dashed_spaced_mobile_pii_and_official_library_email_allowlist(self):
+        catalog = PresetCatalog.from_corpus_dir(Path("rag-poc/corpus"))
+
+        # Hyphen-separated and space-separated Chinese mobile numbers MUST be caught as PII.
+        for mobile in ("138-1234-5678", "138 1234 5678"):
+            reasons = deterministic_preset_guardrails(
+                mode="create",
+                target_preset_id="",
+                preset_id="preset_mobile_sep",
+                title="联系方式说明",
+                aliases=["联系方式说明"],
+                applicability="仅适用于咨询图书馆公开联系方式。",
+                body=f"如需咨询请联系负责人 {mobile} 办理。",
+                catalog=catalog,
+            )
+            self.assertTrue(any("手机号" in r for r in reasons), f"missed mobile {mobile}: {reasons}")
+
+        # Official library @stu.edu.cn / @lib.stu.edu.cn contact emails MUST pass guardrails.
+        official_ok = deterministic_preset_guardrails(
+            mode="create",
+            target_preset_id="",
+            preset_id="preset_email_consult",
+            title="邮件咨询服务",
+            aliases=["邮件咨询", "图书馆邮箱"],
+            applicability="仅适用于读者查询图书馆官方咨询邮箱与网络中心支持邮箱。",
+            body=(
+                "读者可通过邮件联系学科服务部咨询台 o_refslib@stu.edu.cn，"
+                "WebVPN 账号问题可联系 stunic@stu.edu.cn 或 ref@lib.stu.edu.cn。"
+            ),
+            catalog=catalog,
+        )
+        self.assertEqual(official_ok, [])
+
+        # Personal / third-party emails MUST remain rejected.
+        personal_bad = deterministic_preset_guardrails(
+            mode="create",
+            target_preset_id="",
+            preset_id="preset_personal_mail",
+            title="邮件咨询测试",
+            aliases=["邮件测试"],
+            applicability="仅用于测试非官方邮箱拦截。",
+            body="如需帮助请发邮件到 personal.student@gmail.com 联系。",
+            catalog=catalog,
+        )
+        self.assertTrue(any("邮箱" in r for r in personal_bad))
 
 
 if __name__ == "__main__":

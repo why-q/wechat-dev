@@ -8,8 +8,9 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import unicodedata
+
+from .shared import atomic_write_text
 
 try:
     import yaml as _yaml
@@ -206,23 +207,32 @@ def safe_preset_filename(title: str, preset_id: str) -> str:
     return f"1. {clean_title}.md"
 
 
-def _atomic_write_text(target_path: Path, content: str, *, mode: int | None = None) -> None:
-    fd, tmp_name = tempfile.mkstemp(prefix=".preset-", suffix=".tmp", dir=target_path.parent)
-    tmp_path = Path(tmp_name)
+def _existing_file_belongs_to_other(path: Path, preset_id: str) -> bool:
+    if not path.exists():
+        return False
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, target_path)
+        raw = path.read_text(encoding="utf-8")
+        meta, _ = split_frontmatter(raw)
     except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+        return True
+    return _extract_preset_id(meta, path) != preset_id
+
+
+def _resolve_preset_target_path(directory: Path, filename: str, preset_id: str) -> Path:
+    candidate = directory / filename
+    if not _existing_file_belongs_to_other(candidate, preset_id):
+        return candidate
+    stem = candidate.stem
+    safe_id = _sanitize_filename_segment(preset_id) or "id"
+    disambiguated = directory / f"{stem}-{safe_id}{candidate.suffix}"
+    if not _existing_file_belongs_to_other(disambiguated, preset_id):
+        return disambiguated
+    idx = 2
+    while True:
+        numbered = directory / f"{stem}-{safe_id}-{idx}{candidate.suffix}"
+        if not _existing_file_belongs_to_other(numbered, preset_id):
+            return numbered
+        idx += 1
 
 
 def _remove_stale_preset_files(directory: Path, preset_id: str, keep_path: Path) -> None:
@@ -233,7 +243,7 @@ def _remove_stale_preset_files(directory: Path, preset_id: str, keep_path: Path)
         try:
             raw = existing.read_text(encoding="utf-8")
             meta, _ = split_frontmatter(raw)
-        except OSError:
+        except Exception:
             continue
         if _extract_preset_id(meta, existing) == preset_id:
             existing.unlink(missing_ok=True)
@@ -264,8 +274,8 @@ def write_dynamic_preset(
         body=body,
     )
 
-    target_path = dynamic_path / safe_preset_filename(title, clean_id)
-    _atomic_write_text(target_path, rendered, mode=0o600)
+    target_path = _resolve_preset_target_path(dynamic_path, safe_preset_filename(title, clean_id), clean_id)
+    atomic_write_text(target_path, rendered, mode=0o600, dir_mode=0o700)
 
     # Re-parse written file to verify YAML frontmatter and body integrity.
     parsed_meta, parsed_body = split_frontmatter(target_path.read_text(encoding="utf-8"))
@@ -291,8 +301,8 @@ def export_dynamic_presets(dynamic_dir: Path, target_corpus_dir: Path) -> list[P
         if not body:
             continue
         preset_id = _extract_preset_id(meta, src_path)
-        target_path = dst_dir / src_path.name
-        _atomic_write_text(target_path, raw)
+        target_path = _resolve_preset_target_path(dst_dir, src_path.name, preset_id)
+        atomic_write_text(target_path, raw, mode=0o644, dir_mode=0o755)
         _remove_stale_preset_files(dst_dir, preset_id, target_path)
         written.append(target_path)
     return written
