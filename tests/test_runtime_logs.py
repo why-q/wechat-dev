@@ -1,0 +1,295 @@
+"""Unit tests for SQLite system_logs persistence, redaction, RuntimeLogHub, and stdlib bridge."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from support_backend.db import SupportStore
+from support_backend.runtime_logs import (
+    RuntimeLogHandler,
+    RuntimeLogHub,
+    format_exception_detail,
+    mask_reader_id,
+    sanitize_log_detail,
+    sanitize_log_text,
+)
+from support_backend.schema import SCHEMA_VERSION
+
+
+class SystemLogsStoreTest(unittest.TestCase):
+    def test_schema_v7_and_v6_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy.db"
+            # Seed a minimal schema_meta at version 6
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO schema_meta(key, value) VALUES('schema_version', '6')")
+            conn.commit()
+            conn.close()
+
+            store = SupportStore(db_path)
+            try:
+                self.assertEqual(SCHEMA_VERSION, 7)
+                self.assertEqual(store.overview_metrics()["schema_version"], 7)
+                entry = store.record_system_log(
+                    level="info",
+                    component="relay",
+                    event="wechat.inbound",
+                    flow_stage="微信云托管 → 入站接收",
+                    summary="收到文本消息",
+                    seq=1,
+                )
+                self.assertGreater(entry.log_id, 0)
+                self.assertEqual(entry.level, "info")
+                self.assertEqual(entry.flow_stage, "微信云托管 → 入站接收")
+            finally:
+                store.close()
+
+    def test_query_filters_counts_like_escaping_and_pagination(self) -> None:
+        now = 1_764_600_000.0
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db", clock=lambda: now)
+            try:
+                l1 = store.record_system_log(
+                    level="debug",
+                    component="tier2",
+                    event="tier2.retrieved",
+                    summary="检索命中 100% 匹配 chunk_1",
+                    detail={"top_score": 0.91, "chunks": [{"title": "常见问题"}]},
+                    seq=10,
+                    batch_id=3,
+                    duration_ms=85,
+                    created_at_epoch=now - 3600,
+                )
+                l2 = store.record_system_log(
+                    level="info",
+                    component="responder",
+                    event="triage.plan_ready",
+                    flow_stage="Tier 1b 决策 → Tier 2 RAG",
+                    summary="进入公开文档检索",
+                    seq=10,
+                    batch_id=3,
+                    case_id=2,
+                    duration_ms=420,
+                    created_at_epoch=now - 1800,
+                )
+                l3 = store.record_system_log(
+                    level="warning",
+                    component="llm",
+                    event="llm.candidate_failed",
+                    flow_stage="模型路由 → 候选失败重试",
+                    summary="主模型超时，切换备选",
+                    batch_id=3,
+                    created_at_epoch=now - 600,
+                )
+                l4 = store.record_system_log(
+                    level="error",
+                    component="outbound",
+                    event="outbound.failed",
+                    flow_stage="微信出站 → 发送失败",
+                    summary="微信传输异常",
+                    case_id=2,
+                    reply_id=9,
+                    created_at_epoch=now - 60,
+                )
+                # Older log outside 24h window
+                store.record_system_log(
+                    level="info",
+                    component="system",
+                    event="system.ready",
+                    summary="服务启动完成",
+                    created_at_epoch=now - 48 * 3600,
+                )
+
+                all_res = store.query_system_logs(limit=2, offset=0, now_epoch=now)
+                self.assertEqual(all_res["total"], 5)
+                self.assertEqual(len(all_res["items"]), 2)
+                self.assertTrue(all_res["has_more"])
+                self.assertEqual(all_res["counts_by_level"], {"debug": 1, "info": 2, "warning": 1, "error": 1, "all": 5})
+                self.assertEqual(all_res["counts_24h"], {"debug": 1, "info": 1, "warning": 1, "error": 1, "all": 4})
+
+                # Trace by batch_id in ascending order
+                trace_res = store.query_system_logs(batch_id=3, order="asc", now_epoch=now)
+                self.assertEqual([x.log_id for x in trace_res["items"]], [l1.log_id, l2.log_id, l3.log_id])
+                self.assertEqual(trace_res["counts_by_level"]["debug"], 1)
+                self.assertEqual(trace_res["counts_by_level"]["info"], 1)
+                self.assertEqual(trace_res["counts_by_level"]["warning"], 1)
+                self.assertEqual(trace_res["counts_by_level"]["error"], 0)
+
+                # Filter by level + component
+                err_res = store.query_system_logs(level="error", component="outbound", now_epoch=now)
+                self.assertEqual(err_res["total"], 1)
+                self.assertEqual(err_res["items"][0].log_id, l4.log_id)
+                self.assertEqual(err_res["items"][0].reply_id, 9)
+
+                # Keyword LIKE escaping for literal `%` and `_`
+                pct_res = store.query_system_logs(q="100%", now_epoch=now)
+                self.assertEqual(pct_res["total"], 1)
+                self.assertEqual(pct_res["items"][0].log_id, l1.log_id)
+
+                under_res = store.query_system_logs(q="chunk_1", now_epoch=now)
+                self.assertEqual(under_res["total"], 1)
+                self.assertEqual(under_res["items"][0].log_id, l1.log_id)
+
+                # Incremental polling via after_id
+                feed_res = store.query_system_logs(after_id=l2.log_id, order="asc", now_epoch=now)
+                self.assertEqual([x.log_id for x in feed_res["items"]], [l3.log_id, l4.log_id, 5])
+            finally:
+                store.close()
+
+    def test_purge_and_clear_retention(self) -> None:
+        now = 1_764_600_000.0
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db", clock=lambda: now)
+            try:
+                # Expired debug (4 days old > 3d debug TTL)
+                store.record_system_log(
+                    level="debug", component="tier2", event="d.old", summary="old debug",
+                    created_at_epoch=now - 4 * 86400,
+                )
+                # Fresh debug (1 day old)
+                store.record_system_log(
+                    level="debug", component="tier2", event="d.fresh", summary="fresh debug",
+                    created_at_epoch=now - 1 * 86400,
+                )
+                # Info 4 days old (still within 7d normal TTL)
+                store.record_system_log(
+                    level="info", component="relay", event="i.mid", summary="mid info",
+                    created_at_epoch=now - 4 * 86400,
+                )
+                # Expired info (10 days old > 7d TTL)
+                store.record_system_log(
+                    level="info", component="relay", event="i.old", summary="old info",
+                    created_at_epoch=now - 10 * 86400,
+                )
+
+                deleted = store.purge_expired_system_logs(now_epoch=now)
+                self.assertEqual(deleted, 2)
+                remaining = store.query_system_logs(now_epoch=now)
+                self.assertEqual(remaining["total"], 2)
+                self.assertEqual({x.event for x in remaining["items"]}, {"d.fresh", "i.mid"})
+
+                # Clear only debug logs
+                cleared_debug = store.clear_system_logs(level="debug")
+                self.assertEqual(cleared_debug, 1)
+                after_clear = store.query_system_logs(now_epoch=now)
+                self.assertEqual(after_clear["total"], 1)
+                self.assertEqual(after_clear["items"][0].event, "i.mid")
+
+                # Clear all
+                self.assertEqual(store.clear_system_logs(), 1)
+                self.assertEqual(store.query_system_logs(now_epoch=now)["total"], 0)
+            finally:
+                store.close()
+
+
+class RuntimeLogHubAndRedactionTest(unittest.TestCase):
+    def test_sanitization_redacts_secrets_queries_and_openids(self) -> None:
+        raw_text = (
+            "Failed auth Bearer eyJhbGciOiJIUzI1NiJ9.abc "
+            "key=sk-1234567890abcdef "
+            "url=https://api.weixin.qq.com/cgi-bin/message/custom/send?access_token=SECRET123&foo=bar "
+            "password=hunter2"
+        )
+        cleaned = sanitize_log_text(raw_text)
+        self.assertNotIn("eyJhbGci", cleaned)
+        self.assertNotIn("sk-1234567890abcdef", cleaned)
+        self.assertNotIn("SECRET123", cleaned)
+        self.assertNotIn("hunter2", cleaned)
+        self.assertIn("https://api.weixin.qq.com/cgi-bin/message/custom/send", cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+
+        detail = sanitize_log_detail(
+            {
+                "api_key": "sk-super-secret",
+                "reader_id": "oRealOpenId12345",
+                "from_user": "oRealOpenId12345",
+                "token_count": 128,
+                "nested": {"cookie": "sid=abc", "endpoint": "https://llm.example/v1/chat?key=xyz"},
+            }
+        )
+        self.assertEqual(detail["api_key"], "[REDACTED]")
+        self.assertEqual(detail["reader_id"], mask_reader_id("oRealOpenId12345"))
+        self.assertTrue(detail["reader_id"].startswith("r#"))
+        self.assertEqual(detail["reader_id"], detail["from_user"])
+        self.assertNotIn("oRealOpenId12345", str(detail))
+        self.assertEqual(detail["token_count"], 128)
+        self.assertEqual(detail["nested"]["cookie"], "[REDACTED]")
+        self.assertEqual(detail["nested"]["endpoint"], "https://llm.example/v1/chat")
+
+    def test_hub_and_stdlib_bridge_without_duplication(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            hub = RuntimeLogHub()
+            hub.attach_store(store)
+            logger = logging.getLogger("test.runtime_logs.bridge")
+            logger.setLevel(logging.DEBUG)
+            logger.propagate = False
+            handler = RuntimeLogHandler(hub)
+            logger.addHandler(handler)
+            try:
+                # 1. Direct structured emit with also_stdlib=False
+                snap = hub.emit(
+                    "info",
+                    "filter",
+                    "filter.classified",
+                    "消息分类为提问并进入队列",
+                    flow_stage="Filter → 进入提问队列",
+                    detail={"category": "question", "reader_id": "oSecretOpenId"},
+                    seq=42,
+                    batch_id=7,
+                    also_stdlib=False,
+                )
+                self.assertIsNotNone(snap)
+                assert snap is not None
+                self.assertEqual(snap.trace_id, "batch:7")
+                self.assertTrue(snap.detail["reader_id"].startswith("r#"))
+
+                # 2. Legacy stdlib logging captured once with extracted IDs
+                logger.warning("Support batch triage failed: batch_id=7 seq=42 duration_ms=315 reason=TimeoutError")
+                try:
+                    raise RuntimeError("upstream boom token=abc123456")
+                except RuntimeError:
+                    logger.exception("Unhandled error in worker")
+
+                # 3. Record flagged `_runtime_log_recorded` is skipped by handler (no duplicate)
+                logger.info("Already recorded", extra={"_runtime_log_recorded": True})
+
+                res = store.query_system_logs(order="asc")
+                self.assertEqual(res["total"], 3)
+                self.assertEqual(res["items"][0].event, "filter.classified")
+                self.assertEqual(res["items"][1].level, "warning")
+                self.assertEqual(res["items"][1].batch_id, 7)
+                self.assertEqual(res["items"][1].seq, 42)
+                self.assertEqual(res["items"][1].duration_ms, 315)
+                self.assertEqual(res["items"][2].level, "error")
+                self.assertIn("exception", res["items"][2].detail)
+                self.assertNotIn("abc123456", str(res["items"][2].detail))
+
+                # 4. Closing store gracefully falls back to ring buffer instead of raising
+                store.close()
+                fallback = hub.emit("debug", "system", "after.close", "closed db fallback", also_stdlib=False)
+                self.assertIsNotNone(fallback)
+                assert fallback is not None
+                self.assertLess(fallback.log_id, 0)
+                self.assertEqual(len(hub.buffered_logs()), 1)
+            finally:
+                logger.removeHandler(handler)
+                hub.detach_store(store)
+
+    def test_format_exception_detail(self) -> None:
+        try:
+            raise ValueError("bad api_key=sk-1234567890")
+        except ValueError as exc:
+            detail = format_exception_detail(exc)
+        self.assertEqual(detail["error_type"], "ValueError")
+        self.assertNotIn("sk-1234567890", detail["error_msg"])
+        self.assertIn("test_runtime_logs.py", detail.get("loc", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

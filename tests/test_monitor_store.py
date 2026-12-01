@@ -16,7 +16,7 @@ class ServiceHealthStoreTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = SupportStore(Path(tmpdir) / "support.db", clock=lambda: now)
             try:
-                self.assertEqual(SCHEMA_VERSION, 6)
+                self.assertGreaterEqual(SCHEMA_VERSION, 6)
                 self.assertEqual(store.overview_metrics()["schema_version"], SCHEMA_VERSION)
 
                 first = store.record_service_health_checks(

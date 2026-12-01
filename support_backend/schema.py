@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -226,6 +226,46 @@ class ServiceHealthCheckSnapshot:
             "detail": dict(self.detail),
             "checked_at_epoch": self.checked_at_epoch,
             "checked_at_utc": self.checked_at_utc,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SystemLogSnapshot:
+    """Structured operational log record persisted for the admin logs console."""
+
+    log_id: int
+    level: str
+    component: str
+    event: str
+    flow_stage: str
+    summary: str
+    detail: dict[str, Any]
+    seq: int | None = None
+    batch_id: int | None = None
+    case_id: int | None = None
+    reply_id: int | None = None
+    trace_id: str = ""
+    duration_ms: int | None = None
+    created_at_epoch: float = 0.0
+    created_at_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "log_id": self.log_id,
+            "level": self.level,
+            "component": self.component,
+            "event": self.event,
+            "flow_stage": self.flow_stage,
+            "summary": self.summary,
+            "detail": dict(self.detail),
+            "seq": self.seq,
+            "batch_id": self.batch_id,
+            "case_id": self.case_id,
+            "reply_id": self.reply_id,
+            "trace_id": self.trace_id,
+            "duration_ms": self.duration_ms,
+            "created_at_epoch": self.created_at_epoch,
+            "created_at_utc": self.created_at_utc,
         }
 
 
@@ -555,4 +595,43 @@ CREATE INDEX IF NOT EXISTS idx_health_checks_service_time
 
 CREATE INDEX IF NOT EXISTS idx_health_checks_time
     ON service_health_checks(checked_at_epoch DESC, check_id DESC);
+
+CREATE TABLE IF NOT EXISTS system_logs (
+    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    level TEXT NOT NULL,
+    component TEXT NOT NULL,
+    event TEXT NOT NULL,
+    flow_stage TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    seq INTEGER,
+    batch_id INTEGER,
+    case_id INTEGER,
+    reply_id INTEGER,
+    trace_id TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER,
+    created_at_epoch REAL NOT NULL,
+    created_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_system_logs_created
+    ON system_logs(created_at_epoch DESC, log_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_system_logs_level_id
+    ON system_logs(level, log_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_system_logs_component_id
+    ON system_logs(component, log_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_system_logs_batch_id
+    ON system_logs(batch_id, log_id DESC)
+    WHERE batch_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_system_logs_case_id
+    ON system_logs(case_id, log_id DESC)
+    WHERE case_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_system_logs_seq_id
+    ON system_logs(seq, log_id DESC)
+    WHERE seq IS NOT NULL;
 """
