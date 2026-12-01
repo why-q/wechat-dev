@@ -42,6 +42,14 @@ from .dashboard_charts import render_admin_overview
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
 from .dashboard_librarian import render_librarian_queue_panel, render_librarian_workbench
+from .dashboard_logs import (
+    LOGS_EXTRA_CSS,
+    LOGS_SCRIPT,
+    LOG_WINDOW_SECONDS,
+    VALID_LOG_PAGE_SIZES,
+    render_admin_logs_page,
+    serialize_log_item,
+)
 from .dashboard_models import MODELS_EXTRA_CSS, render_models_config_page
 from .dashboard_monitor import (
     MONITOR_EXTRA_CSS,
@@ -104,6 +112,7 @@ from .presets import (
     write_dynamic_preset,
 )
 from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
+from .runtime_logs import VALID_LOG_LEVELS, log_info, log_warning, normalize_component
 from .shared import escape_html, render_notice_html
 
 _SESSION_COOKIE_NAME = "library_dashboard_session"
@@ -581,6 +590,9 @@ _RAG_SCRIPT_SHA256 = base64.b64encode(
 _MONITOR_SCRIPT_SHA256 = base64.b64encode(
     hashlib.sha256(MONITOR_SCRIPT.encode("utf-8")).digest()
 ).decode("ascii")
+_LOGS_SCRIPT_SHA256 = base64.b64encode(
+    hashlib.sha256(LOGS_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -614,6 +626,7 @@ _LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SC
 _EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
 _RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
 _MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
+_LOGS_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LOGS_SCRIPT_SHA256)
 _TRASH_ICON_SVG = (
     '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
     'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -1321,6 +1334,15 @@ _NAV_ICONS = {
         '<polyline points="1.5 8.5 4.2 8.5 6.1 3.2 9.4 12.8 11.4 8.5 14.5 8.5"/>'
         "</svg>"
     ),
+    "logs": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<rect x="2" y="2.2" width="12" height="11.6" rx="1.6"/>'
+        '<path d="M4.8 5.8 6.8 7.5 4.8 9.2"/>'
+        '<path d="M8.4 9.2h2.8"/>'
+        '<path d="M4.8 11.4h6.4"/>'
+        "</svg>"
+    ),
     "models": (
         '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
         'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -1450,6 +1472,8 @@ def _page_frame(
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
     if principal.is_admin:
         nav_items.append(("monitor", "/dashboard/admin/monitor", "服务监控"))
+    if principal.is_admin:
+        nav_items.append(("logs", "/dashboard/admin/logs", "运行日志"))
     if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
         nav_items.append(("presets", "/dashboard/presets", "标准模板"))
     if principal.is_admin:
@@ -2315,6 +2339,92 @@ def _monitor_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
     return "", "info"
 
 
+def _parse_optional_log_int(raw: str | None, *, allow_zero: bool = False) -> int | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        val = int(text)
+    except ValueError:
+        return None
+    low = 0 if allow_zero else 1
+    if val < low or val > _MAX_SQLITE_INTEGER:
+        return None
+    return val
+
+
+def _parse_logs_query_params(
+    params: Mapping[str, str],
+    *,
+    now_epoch: float,
+) -> dict[str, Any]:
+    raw_level = (params.get("level") or "").strip().lower()
+    level = raw_level if raw_level in VALID_LOG_LEVELS else ""
+    raw_component = (params.get("component") or "").strip().lower()
+    component = "" if raw_component in ("", "all") else normalize_component(raw_component)
+    raw_window = (params.get("window") or "all").strip().lower()
+    window = raw_window if raw_window in LOG_WINDOW_SECONDS else "all"
+    window_seconds = LOG_WINDOW_SECONDS[window]
+    since_epoch = (float(now_epoch) - window_seconds) if window_seconds is not None else None
+    q = (params.get("q") or "").strip()[:120]
+    seq = _parse_optional_log_int(params.get("seq"))
+    batch_id = _parse_optional_log_int(params.get("batch_id"))
+    case_id = _parse_optional_log_int(params.get("case_id"))
+    reply_id = _parse_optional_log_int(params.get("reply_id"))
+    trace_id = (params.get("trace_id") or "").strip()[:64]
+    order = "asc" if (params.get("order") or "").strip().lower() == "asc" else "desc"
+    page = _parse_positive_page(params.get("page"))
+    raw_page_size = _parse_optional_log_int(params.get("page_size"))
+    page_size = raw_page_size if raw_page_size in VALID_LOG_PAGE_SIZES else 50
+    return {
+        "level": level,
+        "component": component,
+        "window": window,
+        "since_epoch": since_epoch,
+        "q": q,
+        "seq": seq,
+        "batch_id": batch_id,
+        "case_id": case_id,
+        "reply_id": reply_id,
+        "trace_id": trace_id,
+        "order": order,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def _redirect_logs(result: str, *, deleted: int | None = None) -> RedirectResponse:
+    params = [f"result={quote(result, safe='-_')}"]
+    if deleted is not None:
+        params.append(f"deleted={max(0, int(deleted))}")
+    return RedirectResponse(
+        f"/dashboard/admin/logs?{'&'.join(params)}",
+        status_code=303,
+        headers=_SECURITY_HEADERS,
+    )
+
+
+def _logs_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
+    result = (params.get("result") or "").strip().lower()
+    if not result:
+        return "", "info"
+    deleted = _parse_optional_log_int(params.get("deleted"), allow_zero=True)
+    deleted_val = deleted if deleted is not None else 0
+    if result == "purged-expired":
+        if deleted_val > 0:
+            return f"已按留存策略清理 {deleted_val:,} 条过期或超限运行日志。", "success"
+        return "当前没有需要清理的过期运行日志。", "info"
+    if result == "purged-debug":
+        if deleted_val > 0:
+            return f"已清空 {deleted_val:,} 条 DEBUG 级别详情日志。", "success"
+        return "当前没有 DEBUG 日志需要清理。", "info"
+    if result == "invalid-action":
+        return "不支持的日志清理操作。", "error"
+    if result == "purge-failed":
+        return "日志清理执行失败，请稍后重试。", "error"
+    return "", "info"
+
+
 def _active_preset_catalog(request: Request) -> PresetCatalog:
     responder = _responder_from_request(request)
     catalog = getattr(responder, "preset_catalog", None)
@@ -2592,6 +2702,14 @@ def create_dashboard_router(
         next_path = _safe_next_path(form.get("next", ""), default="")
         client_ip = _client_ip_from_request(request)
         if login_rate_limiter.is_limited(client_ip=client_ip, username=username):
+            log_warning(
+                "auth",
+                "auth.rate_limited",
+                f"后台登录触发限流：账号 {username or 'unknown'}",
+                flow_stage="后台鉴权 → 触发限流",
+                detail={"username": username or "unknown"},
+                store=store,
+            )
             theme = _theme_from_request(request)
             retry_after = str(max(1, int(login_rate_limiter.window_seconds)))
             return _response(
@@ -2618,6 +2736,14 @@ def create_dashboard_router(
         )
         if principal is None:
             login_rate_limiter.record_failure(client_ip=client_ip, username=username)
+            log_warning(
+                "auth",
+                "auth.login_failed",
+                f"后台登录失败：账号 {username or 'unknown'}",
+                flow_stage="后台鉴权 → 登录失败",
+                detail={"username": username or "unknown"},
+                store=store,
+            )
             theme = _theme_from_request(request)
             return _response(
                 render_login_page(
@@ -2639,6 +2765,14 @@ def create_dashboard_router(
             principal.username,
             principal.role,
             ttl_seconds=_SESSION_TTL_SECONDS,
+        )
+        log_info(
+            "auth",
+            "auth.login_ok",
+            f"后台登录成功：{principal.username}（{principal.role}）",
+            flow_stage="后台鉴权 → 登录成功",
+            detail={"username": principal.username, "role": principal.role},
+            store=store,
         )
         dest = _clamp_destination_for_principal(next_path, principal)
         resp = RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
@@ -3251,6 +3385,15 @@ def create_dashboard_router(
         )
         if closed is None or closed.status != "closed":
             return _redirect_librarian("not-found", **redir_kw)
+        log_info(
+            "case",
+            "case.manual_closed",
+            f"馆员手动结案工单 #{case_id}",
+            flow_stage="馆员面板 → 手动结案",
+            case_id=case_id,
+            detail={"operator": principal.username, "has_note": bool(resolution_note)},
+            store=store,
+        )
         return _redirect_librarian("closed", **redir_kw)
 
     @router.get("/dashboard/admin")
@@ -3898,6 +4041,153 @@ def create_dashboard_router(
         payload = await asyncio.to_thread(monitor.get_dashboard_payload)
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
+    @router.get("/dashboard/admin/logs")
+    async def admin_logs_page(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        parsed = _parse_logs_query_params(request.query_params, now_epoch=store.now())
+        offset = (parsed["page"] - 1) * parsed["page_size"]
+        query_res = await asyncio.to_thread(
+            store.query_system_logs,
+            level=parsed["level"],
+            component=parsed["component"],
+            q=parsed["q"],
+            seq=parsed["seq"],
+            batch_id=parsed["batch_id"],
+            case_id=parsed["case_id"],
+            reply_id=parsed["reply_id"],
+            trace_id=parsed["trace_id"],
+            since_epoch=parsed["since_epoch"],
+            limit=parsed["page_size"],
+            offset=offset,
+            order=parsed["order"],
+        )
+        notice, notice_kind = _logs_notice_from_params(request.query_params)
+        main = (
+            _compact_page_head(
+                title="系统运行日志",
+                subtitle="四级结构化日志（INFO 信息流 · DEBUG 详情 · WARNING 警告 · ERROR 严重错误）· 默认脱敏",
+                tag="管理员专属",
+            )
+            + render_admin_logs_page(
+                query_res,
+                level=parsed["level"],
+                component=parsed["component"],
+                window=parsed["window"],
+                q=parsed["q"],
+                seq=parsed["seq"],
+                batch_id=parsed["batch_id"],
+                case_id=parsed["case_id"],
+                reply_id=parsed["reply_id"],
+                trace_id=parsed["trace_id"],
+                order=parsed["order"],
+                page=parsed["page"],
+                page_size=parsed["page_size"],
+                notice=notice,
+                notice_kind=notice_kind,
+            )
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="logs",
+                main=main,
+                footer="运行日志",
+                script=LOGS_SCRIPT,
+                extra_css=LOGS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/logs"),
+                open_case_counts=_open_case_counts(store),
+            ),
+            headers=_LOGS_SECURITY_HEADERS,
+        )
+
+    @router.get("/dashboard/admin/logs/feed")
+    async def admin_logs_feed(request: Request) -> Response:
+        _, error = await _auth(request, require_admin=True)
+        if error is not None:
+            return error
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        parsed = _parse_logs_query_params(request.query_params, now_epoch=store.now())
+        after_id = _parse_optional_log_int(request.query_params.get("after_id"), allow_zero=True)
+        raw_limit = _parse_optional_log_int(request.query_params.get("limit"))
+        limit = max(1, min(raw_limit if raw_limit is not None else 50, 100))
+        order = "asc" if after_id is not None else parsed["order"]
+        query_res = await asyncio.to_thread(
+            store.query_system_logs,
+            level=parsed["level"],
+            component=parsed["component"],
+            q=parsed["q"],
+            seq=parsed["seq"],
+            batch_id=parsed["batch_id"],
+            case_id=parsed["case_id"],
+            reply_id=parsed["reply_id"],
+            trace_id=parsed["trace_id"],
+            since_epoch=parsed["since_epoch"],
+            after_id=after_id,
+            limit=limit,
+            offset=0,
+            order=order,
+        )
+        return JSONResponse(
+            {
+                "items": [serialize_log_item(item) for item in query_res["items"]],
+                "total": int(query_res["total"]),
+                "latest_log_id": int(query_res["latest_log_id"]),
+                "counts_by_level": dict(query_res["counts_by_level"]),
+                "counts_24h": dict(query_res["counts_24h"]),
+                "has_more": bool(query_res["has_more"]),
+            },
+            headers=_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/logs/purge")
+    async def admin_logs_purge(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        action = form.get("action", "").strip().lower()
+        if action not in {"expired", "debug"}:
+            return _redirect_logs("invalid-action")
+        try:
+            if action == "expired":
+                deleted = await asyncio.to_thread(store.purge_expired_system_logs)
+                log_info(
+                    "dashboard",
+                    "logs.purged",
+                    f"管理员清理过期运行日志：删除 {deleted} 条",
+                    flow_stage="运行日志 → 清理过期日志",
+                    detail={"action": "expired", "deleted": deleted, "operator": principal.username},
+                    store=store,
+                )
+                return _redirect_logs("purged-expired", deleted=deleted)
+            deleted = await asyncio.to_thread(store.clear_system_logs, level="debug")
+            log_info(
+                "dashboard",
+                "logs.purged",
+                f"管理员清空 DEBUG 运行日志：删除 {deleted} 条",
+                flow_stage="运行日志 → 清空 DEBUG 日志",
+                detail={"action": "debug", "deleted": deleted, "operator": principal.username},
+                store=store,
+            )
+            return _redirect_logs("purged-debug", deleted=deleted)
+        except Exception:
+            return _redirect_logs("purge-failed")
+
     @router.get("/dashboard/admin/users")
     async def admin_users_page(request: Request) -> Response:
         principal, error = await _auth(request, require_admin=True)
@@ -4139,6 +4429,18 @@ def create_dashboard_router(
                 if existing is None or existing.get("status") != "draft":
                     return _redirect_presets("not-found", tab="draft")
                 store.reject_preset_draft(draft_id, reviewed_by=principal.username)
+            log_info(
+                "preset",
+                "preset.rejected",
+                f"驳回标准模板草稿 #{draft_id}",
+                flow_stage="标准模板 → 草稿驳回",
+                detail={
+                    "draft_id": draft_id,
+                    "preset_id": str(existing.get("preset_id") or ""),
+                    "operator": principal.username,
+                },
+                store=store,
+            )
             return _redirect_presets("rejected", tab="rejected")
 
         mode = form.get("mode", "create").strip().lower()
@@ -4340,12 +4642,25 @@ def create_dashboard_router(
                     except Exception:
                         pass
                 return _redirect_presets("conflict", tab="draft")
+        log_info(
+            "preset",
+            "preset.published",
+            f"发布标准模板 {preset_id} 并热重载生效",
+            flow_stage="标准模板 → 发布热重载",
+            detail={
+                "draft_id": draft_id,
+                "preset_id": preset_id,
+                "mode": mode,
+                "operator": principal.username,
+            },
+            store=store,
+        )
         return _redirect_presets("published", tab="published")
 
     async def mutate_allowlist(request: Request, *, operation: str) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         form = await _read_form(request)
@@ -4363,11 +4678,39 @@ def create_dashboard_router(
             if form.get("confirm") != "yes":
                 return _redirect_admin("invalid")
             removed = store.remove_allowlist(reader_id, account_id=account_id)
+            log_info(
+                "dashboard",
+                "allowlist.updated",
+                f"管理员移除动态灰度名单读者（移除 {removed} 条）",
+                flow_stage="灰度名单 → 管理员更新",
+                detail={
+                    "operation": "remove",
+                    "account_id": account_id,
+                    "reader_id": reader_id,
+                    "removed": removed,
+                    "operator": principal.username,
+                },
+                store=store,
+            )
             return _redirect_admin("removed" if removed else "not-found")
         added = store.enroll_allowlist(
             account_id=account_id,
             reader_id=reader_id,
             source="admin",
+        )
+        log_info(
+            "dashboard",
+            "allowlist.updated",
+            "管理员添加动态灰度名单读者" if added else "管理员刷新动态灰度名单读者",
+            flow_stage="灰度名单 → 管理员更新",
+            detail={
+                "operation": "add",
+                "account_id": account_id,
+                "reader_id": reader_id,
+                "added": bool(added),
+                "operator": principal.username,
+            },
+            store=store,
         )
         return _redirect_admin("added" if added else "existing")
 
@@ -4381,9 +4724,9 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/allowlist/remove-batch")
     async def remove_allowlist_batch(request: Request) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         form = await _read_form_multidict(request)
@@ -4412,6 +4755,19 @@ def create_dashboard_router(
         removed_total = 0
         for account_id, reader_id in targets:
             removed_total += store.remove_allowlist(reader_id, account_id=account_id)
+        log_info(
+            "dashboard",
+            "allowlist.updated",
+            f"管理员批量移除动态灰度名单（移除 {removed_total} 条）",
+            flow_stage="灰度名单 → 管理员更新",
+            detail={
+                "operation": "remove_batch",
+                "requested": len(targets),
+                "removed": removed_total,
+                "operator": principal.username,
+            },
+            store=store,
+        )
         return _redirect_admin("batch-removed" if removed_total > 0 else "not-found")
 
     def _model_registry_and_router_from_request(
@@ -5034,9 +5390,9 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/models/slots")
     async def admin_models_save_slots(request: Request) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=64)
@@ -5057,13 +5413,21 @@ def create_dashboard_router(
         except Exception:
             return _redirect_models("error")
         await _maybe_activate_tier2_knowledge(request, router_obj)
+        log_info(
+            "models",
+            "models.updated",
+            "管理员更新模型槽位路由配置并热生效",
+            flow_stage="模型配置 → 热更新生效",
+            detail={"target": "slots", "operator": principal.username},
+            store=_store_from_request(request),
+        )
         return _redirect_models("slots-saved")
 
     @router.post("/dashboard/admin/models/model/save")
     async def admin_models_save_model(request: Request) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         form = await _read_form_multidict(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=32)
@@ -5096,6 +5460,19 @@ def create_dashboard_router(
         except Exception:
             return _redirect_models("error")
         await _maybe_activate_tier2_knowledge(request, router_obj)
+        log_info(
+            "models",
+            "models.updated",
+            f"管理员保存模型配置 {raw_model['id']} 并热生效",
+            flow_stage="模型配置 → 热更新生效",
+            detail={
+                "target": "model",
+                "model_id": raw_model["id"],
+                "provider_id": raw_model["provider_id"],
+                "operator": principal.username,
+            },
+            store=_store_from_request(request),
+        )
         return _redirect_models("model-saved")
 
     @router.post("/dashboard/admin/models/model/delete")
@@ -5119,24 +5496,25 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/models/provider/save")
     async def admin_models_save_provider(request: Request) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=16)
         if form is None:
             return _plain_error(400, "invalid form")
         reg, router_obj = _model_registry_and_router_from_request(request)
+        provider_id_clean = form.get("id", "").strip()
+        protocol = form.get("protocol", "openai_chat").strip().lower()
         try:
             timeout_raw = form.get("default_timeout_seconds", "").strip()
-            protocol = form.get("protocol", "openai_chat").strip().lower()
             default_timeout = float(timeout_raw) if timeout_raw else (3.0 if protocol == "systemone" else 20.0)
             enabled = form.get("enabled", "").strip().lower() in ("1", "true", "on", "yes")
             await asyncio.to_thread(
                 reg.upsert_provider,
-                provider_id=form.get("id", "").strip(),
-                name=form.get("name", "").strip() or form.get("id", "").strip(),
+                provider_id=provider_id_clean,
+                name=form.get("name", "").strip() or provider_id_clean,
                 protocol=protocol,
                 base_url=form.get("base_url", "").strip(),
                 api_key=form.get("api_key", "").strip(),
@@ -5148,6 +5526,19 @@ def create_dashboard_router(
         except Exception:
             return _redirect_models("error")
         await _maybe_activate_tier2_knowledge(request, router_obj)
+        log_info(
+            "models",
+            "models.updated",
+            f"管理员保存模型服务商 {provider_id_clean} 并热生效",
+            flow_stage="模型配置 → 热更新生效",
+            detail={
+                "target": "provider",
+                "provider_id": provider_id_clean,
+                "protocol": protocol,
+                "operator": principal.username,
+            },
+            store=_store_from_request(request),
+        )
         return _redirect_models("provider-saved")
 
     @router.post("/dashboard/admin/models/provider/delete")
