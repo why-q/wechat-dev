@@ -1113,6 +1113,10 @@ def _render_model_editor(
         '<input class="form-control" type="number" name="custom_provider_timeout_seconds" '
         'min="0.5" max="300" step="0.5" placeholder="留空默认 20s / SystemOne 3s">'
         "</label>"
+        '<label class="models-field">提供商最大并发数（选填）'
+        '<input class="form-control" type="number" name="custom_provider_max_concurrency" '
+        'min="1" max="64" step="1" placeholder="留空默认 2；易 429 中转建议填 1">'
+        "</label>"
         "</div>"
         "</fieldset>"
         '<div class="models-checkbox-group">'

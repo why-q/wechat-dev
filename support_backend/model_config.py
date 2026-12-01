@@ -1003,6 +1003,7 @@ class ModelRegistry:
                     "base_url": validated_url,
                     "api_key": str(provider_raw.get("api_key") or ""),
                     "default_timeout_seconds": eff_timeout,
+                    "max_concurrency": provider_raw.get("max_concurrency"),
                     "enabled": bool(provider_raw.get("enabled", True)),
                 },
                 allow_private=allow_priv,

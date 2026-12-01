@@ -5556,7 +5556,10 @@ def create_dashboard_router(
         cp_base_url = _first("custom_provider_base_url")
         cp_api_key_raw = _first_raw("custom_provider_api_key")
         cp_timeout = _first("custom_provider_timeout_seconds")
-        has_custom_input = any((cp_id, cp_name, cp_base_url, cp_api_key_raw.strip(), cp_timeout))
+        cp_max_conc = _first("custom_provider_max_concurrency")
+        has_custom_input = any(
+            (cp_id, cp_name, cp_base_url, cp_api_key_raw.strip(), cp_timeout, cp_max_conc)
+        )
 
         if provider_id == CUSTOM_PROVIDER_SENTINEL or (not provider_id and has_custom_input):
             provider_raw = {
@@ -5566,6 +5569,7 @@ def create_dashboard_router(
                 "base_url": cp_base_url,
                 "api_key": cp_api_key_raw,
                 "default_timeout_seconds": cp_timeout or None,
+                "max_concurrency": cp_max_conc or None,
                 "enabled": True,
             }
             try:

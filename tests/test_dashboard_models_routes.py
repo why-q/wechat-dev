@@ -609,6 +609,33 @@ class TestDashboardModelsRoutes(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn('name="max_concurrency" value="1"', page.text)
         self.assertIn("15s · 并发 1", page.text)
+        self.assertIn('name="custom_provider_max_concurrency"', page.text)
+
+        # Inline custom provider creation inside model form also persists per-provider max_concurrency
+        r_inline = self.client.post(
+            "/dashboard/admin/models/model/save",
+            headers=self.admin_headers,
+            data={
+                "id": "m_inline_conc",
+                "name": "High Quota Model",
+                "provider_id": "__custom__",
+                "model_name": "deepseek-chat",
+                "cap": ["chat"],
+                "enabled": "1",
+                "custom_provider_name": "High Quota Provider",
+                "custom_provider_protocol": "openai_chat",
+                "custom_provider_id": "p_high_quota",
+                "custom_provider_base_url": "https://high-quota.example.com/v1",
+                "custom_provider_api_key": "sk-high-quota-5678",
+                "custom_provider_max_concurrency": "8",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_inline.status_code, 303)
+        self.assertIn("result=model-provider-saved", r_inline.headers["location"])
+        provs = self.registry.get_config().provider_map()
+        self.assertEqual(provs["p_limit_1"].max_concurrency, 1)
+        self.assertEqual(provs["p_high_quota"].max_concurrency, 8)
 
 
 if __name__ == "__main__":
