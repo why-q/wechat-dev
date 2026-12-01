@@ -1484,6 +1484,480 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_closed_case_new_topic_does_not_reopen_on_clarify_staff_or_tier2_fallback(self):
+        from support_backend.decision_client import DecisionAnswer
+        from support_backend.filters import classify_message
+        from support_backend.responder import REOPENED_CASE_FOLLOWUP_REPLY
+        from support_backend.schema import FlushOutcome
+
+        now = [1_764_500_000.0]
+        store = SupportStore(
+            self.db_path,
+            merge_enabled=False,
+            defer_case_routing_to_triage=True,
+            clock=lambda: now[0],
+        )
+        try:
+            def seed_closed_case(reader_id: str) -> int:
+                case = store.create_staff_case(
+                    account_id="gh_lib",
+                    reader_id=reader_id,
+                    summary="借阅证刷闸机失败",
+                    latest_message="我的借阅证刷闸机失败进不去",
+                )
+                store.close_staff_case(
+                    case.case_id,
+                    resolution_note="已重置借阅证门禁权限",
+                    closed_by="lib_staff",
+                )
+                return case.case_id
+
+            case_clarify = seed_closed_case("o_nt_clarify")
+            case_staff = seed_closed_case("o_nt_staff")
+            case_tier2 = seed_closed_case("o_nt_tier2")
+            case_low_conf = seed_closed_case("o_nt_lowconf")
+
+            # Advance 12h (inside the 72h closed reopen window).
+            now[0] += 12 * 3600.0
+
+            next_answers: dict[str, DecisionAnswer] = {}
+
+            class ScriptedDecisionClient:
+                def evaluate(self, *, state, questions):
+                    return dict(next_answers), 18
+
+            tier2 = FakeTier2Responder(
+                lambda q, ctx, allow: Tier2Result(outcome="staff_action")
+            )
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                decision_client=ScriptedDecisionClient(),
+                knowledge_responder=tier2,
+                clarify_generator=lambda q, p: "请问您想预约图书还是研习室空间？",
+            )
+            delivered: list[dict[str, object]] = []
+
+            async def fake_deliver(**kwargs):
+                delivered.append(kwargs)
+                return len(delivered)
+
+            def assert_closed_case_untouched(case_id: int) -> None:
+                snap = store.get_staff_case_with_messages(case_id)
+                self.assertIsNotNone(snap)
+                assert snap is not None
+                self.assertEqual(snap["status"], "closed")
+                self.assertEqual(snap["closed_by"], "lib_staff")
+                self.assertEqual(snap["resolution_note"], "已重置借阅证门禁权限")
+                self.assertEqual(
+                    [m["content"] for m in snap["messages"]],
+                    ["我的借阅证刷闸机失败进不去", "已重置借阅证门禁权限"],
+                )
+
+            # 1) clarify route + new_topic with "请问一下..." must clarify, NOT reopen closed case.
+            next_answers.clear()
+            next_answers.update(
+                {
+                    "route": DecisionAnswer(choice="clarify", confidence=0.90),
+                    "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                    "case_relation": DecisionAnswer(choice="new_topic", confidence=0.95),
+                }
+            )
+            res1 = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_nt_clarify", "msg_type": "text", "msg_id": "nt_c1", "content": "请问一下那个预约"},
+                classify_message("text", "请问一下那个预约"),
+            )
+            out1 = FlushOutcome(batch=res1.batch, event_seqs=(res1.seq,), route_stage="ready_for_triage")
+            plan1 = asyncio.run(responder.triage(out1))
+            self.assertEqual(plan1.stage_path, "decision_clarify")
+            self.assertFalse(plan1.create_staff_todo)
+            self.assertFalse(plan1.allow_closed_case_reopen)
+            asyncio.run(responder.apply_committed_plan(out1, plan1, deliver_reply_fn=fake_deliver))
+            self.assertEqual(delivered[-1]["content"], "请问您想预约图书还是研习室空间？")
+            self.assertIsNotNone(store.get_active_clarification("gh_lib", "o_nt_clarify"))
+            assert_closed_case_untouched(case_clarify)
+
+            # 2) clarify_limit_fallback on Turn 2 + new_topic must create a NEW staff case, NOT reopen closed case.
+            res2 = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_nt_clarify", "msg_type": "text", "msg_id": "nt_c2", "content": "就是那个"},
+                classify_message("text", "就是那个"),
+            )
+            out2 = FlushOutcome(batch=res2.batch, event_seqs=(res2.seq,), route_stage="ready_for_triage")
+            plan2 = asyncio.run(responder.triage(out2))
+            self.assertEqual(plan2.stage_path, "clarify_limit_fallback")
+            self.assertTrue(plan2.create_staff_todo)
+            self.assertFalse(plan2.allow_closed_case_reopen)
+            asyncio.run(responder.apply_committed_plan(out2, plan2, deliver_reply_fn=fake_deliver))
+            self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
+            assert_closed_case_untouched(case_clarify)
+            clarify_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_nt_clarify"]
+            self.assertEqual(len(clarify_open), 1)
+            self.assertNotEqual(clarify_open[0]["case_id"], case_clarify)
+
+            # 3) staff_action route + new_topic with "请问一下..." must create a NEW case, NOT hijack closed case.
+            next_answers.clear()
+            next_answers.update(
+                {
+                    "route": DecisionAnswer(choice="staff_action", confidence=0.94),
+                    "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                    "case_relation": DecisionAnswer(choice="new_topic", confidence=0.95),
+                }
+            )
+            res3 = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_nt_staff", "msg_type": "text", "msg_id": "nt_s1", "content": "请问一下我的账号莫名其妙被扣费了怎么退？"},
+                classify_message("text", "请问一下我的账号莫名其妙被扣费了怎么退？"),
+            )
+            out3 = FlushOutcome(batch=res3.batch, event_seqs=(res3.seq,), route_stage="ready_for_triage")
+            plan3 = asyncio.run(responder.triage(out3))
+            self.assertEqual(plan3.stage_path, "decision_staff")
+            self.assertTrue(plan3.create_staff_todo)
+            self.assertFalse(plan3.allow_closed_case_reopen)
+            asyncio.run(responder.apply_committed_plan(out3, plan3, deliver_reply_fn=fake_deliver))
+            self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
+            assert_closed_case_untouched(case_staff)
+            staff_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_nt_staff"]
+            self.assertEqual(len(staff_open), 1)
+            self.assertNotEqual(staff_open[0]["case_id"], case_staff)
+            self.assertIn("扣费", staff_open[0]["summary"])
+            runs_staff = [r for r in store.list_triage_runs(limit=20) if r["reader_id"] == "o_nt_staff"]
+            self.assertEqual(runs_staff[0]["stage_path"], "decision_staff")
+            self.assertEqual(runs_staff[0]["staff_case_id"], staff_open[0]["case_id"])
+
+            # 4) public_qa -> Tier 2 staff_action + new_topic must also create a NEW case, NOT hijack closed case.
+            next_answers.clear()
+            next_answers.update(
+                {
+                    "route": DecisionAnswer(choice="public_qa", confidence=0.88),
+                    "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                    "case_relation": DecisionAnswer(choice="new_topic", confidence=0.93),
+                }
+            )
+            res4 = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_nt_tier2", "msg_type": "text", "msg_id": "nt_t2", "content": "请问一下我的账号莫名其妙被扣费了怎么查？"},
+                classify_message("text", "请问一下我的账号莫名其妙被扣费了怎么查？"),
+            )
+            out4 = FlushOutcome(batch=res4.batch, event_seqs=(res4.seq,), route_stage="ready_for_triage")
+            plan4 = asyncio.run(responder.triage(out4))
+            self.assertEqual(plan4.stage_path, "tier2_staff")
+            self.assertTrue(plan4.create_staff_todo)
+            self.assertFalse(plan4.allow_closed_case_reopen)
+            asyncio.run(responder.apply_committed_plan(out4, plan4, deliver_reply_fn=fake_deliver))
+            self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
+            assert_closed_case_untouched(case_tier2)
+            tier2_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_nt_tier2"]
+            self.assertEqual(len(tier2_open), 1)
+            self.assertNotEqual(tier2_open[0]["case_id"], case_tier2)
+
+            # 5) Low-confidence new_topic (< case_relation_min_confidence) still permits fallback reopen.
+            next_answers.clear()
+            next_answers.update(
+                {
+                    "route": DecisionAnswer(choice="staff_action", confidence=0.85),
+                    "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                    "case_relation": DecisionAnswer(choice="new_topic", confidence=0.40),
+                }
+            )
+            res5 = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_nt_lowconf", "msg_type": "text", "msg_id": "nt_lc", "content": "请问一下门禁还是刷不开"},
+                classify_message("text", "请问一下门禁还是刷不开"),
+            )
+            out5 = FlushOutcome(batch=res5.batch, event_seqs=(res5.seq,), route_stage="ready_for_triage")
+            plan5 = asyncio.run(responder.triage(out5))
+            self.assertTrue(plan5.allow_closed_case_reopen)
+            asyncio.run(responder.apply_committed_plan(out5, plan5, deliver_reply_fn=fake_deliver))
+            self.assertEqual(delivered[-1]["content"], REOPENED_CASE_FOLLOWUP_REPLY)
+            reopened = store.get_staff_case_with_messages(case_low_conf)
+            assert reopened is not None
+            self.assertEqual(reopened["status"], "open")
+        finally:
+            store.close()
+
+    def test_coexisting_open_or_replied_and_closed_case_never_hijacks_older_closed_case(self):
+        from support_backend.decision_client import DecisionAnswer
+        from support_backend.filters import classify_message
+        from support_backend.schema import FlushOutcome
+
+        now = [1_764_500_000.0]
+        store = SupportStore(
+            self.db_path,
+            merge_enabled=False,
+            defer_case_routing_to_triage=True,
+            clock=lambda: now[0],
+        )
+        try:
+            def seed_closed_and_active(reader_id: str, *, active_status: str) -> tuple[int, int]:
+                closed_case = store.create_staff_case(
+                    account_id="gh_lib",
+                    reader_id=reader_id,
+                    summary="借阅证刷闸机失败",
+                    latest_message="我的借阅证刷闸机失败进不去",
+                )
+                store.close_staff_case(
+                    closed_case.case_id,
+                    resolution_note="已重置借阅证门禁权限",
+                    closed_by="lib_staff",
+                )
+                now[0] += 11 * 3600.0
+                active_case = store.create_staff_case(
+                    account_id="gh_lib",
+                    reader_id=reader_id,
+                    summary="账号莫名扣费退费",
+                    latest_message="我的账号被扣费了怎么退",
+                )
+                if active_status == "replied":
+                    store.mark_staff_case_replied(
+                        active_case.case_id,
+                        "正在后台为您核查扣费记录。",
+                        operator_username="lib_staff",
+                    )
+                now[0] += 3600.0
+                return closed_case.case_id, active_case.case_id
+
+            closed_o_c, open_o_c = seed_closed_and_active("o_co_open_c", active_status="open")
+            closed_o_s, open_o_s = seed_closed_and_active("o_co_open_s", active_status="open")
+            closed_r_c, rep_r_c = seed_closed_and_active("o_co_rep_c", active_status="replied")
+            closed_r_s, rep_r_s = seed_closed_and_active("o_co_rep_s", active_status="replied")
+
+            next_answers: dict[str, DecisionAnswer] = {}
+
+            class ScriptedDecisionClient:
+                def evaluate(self, *, state, questions):
+                    return dict(next_answers), 15
+
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                decision_client=ScriptedDecisionClient(),
+                clarify_generator=lambda q, p: "请问您想预约图书还是研习室空间？",
+            )
+            delivered: list[dict[str, object]] = []
+
+            async def fake_deliver(**kwargs):
+                delivered.append(kwargs)
+                return len(delivered)
+
+            def assert_closed_untouched(case_id: int) -> None:
+                snap = store.get_staff_case_with_messages(case_id)
+                assert snap is not None
+                self.assertEqual(snap["status"], "closed")
+                self.assertEqual(snap["closed_by"], "lib_staff")
+                self.assertEqual(snap["resolution_note"], "已重置借阅证门禁权限")
+                self.assertEqual(
+                    [m["content"] for m in snap["messages"]],
+                    ["我的借阅证刷闸机失败进不去", "已重置借阅证门禁权限"],
+                )
+
+            # Clarify with "请问一下..." alongside an open or replied case must clarify, not hijack older closed case.
+            next_answers.update(
+                {
+                    "route": DecisionAnswer(choice="clarify", confidence=0.92),
+                    "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                    "case_relation": DecisionAnswer(choice="new_topic", confidence=0.95),
+                }
+            )
+            for idx, (reader_id, closed_id, active_id, expected_active_status) in enumerate(
+                [
+                    ("o_co_open_c", closed_o_c, open_o_c, "open"),
+                    ("o_co_rep_c", closed_r_c, rep_r_c, "replied"),
+                ],
+                start=1,
+            ):
+                res = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": reader_id, "msg_type": "text", "msg_id": f"co_c_{idx}", "content": "请问一下那个预约"},
+                    classify_message("text", "请问一下那个预约"),
+                )
+                out = FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage")
+                plan = asyncio.run(responder.triage(out))
+                self.assertEqual(plan.stage_path, "decision_clarify")
+                self.assertFalse(plan.create_staff_todo)
+                self.assertFalse(plan.allow_closed_case_reopen)
+                asyncio.run(responder.apply_committed_plan(out, plan, deliver_reply_fn=fake_deliver))
+                self.assertEqual(delivered[-1]["content"], "请问您想预约图书还是研习室空间？")
+                assert_closed_untouched(closed_id)
+                active_snap = store.get_staff_case_with_messages(active_id)
+                assert active_snap is not None
+                self.assertEqual(active_snap["status"], expected_active_status)
+
+            # staff_action with "请问一下..." alongside an open or replied case must create a NEW case, not hijack older closed case.
+            next_answers.clear()
+            next_answers.update(
+                {
+                    "route": DecisionAnswer(choice="staff_action", confidence=0.94),
+                    "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                    "case_relation": DecisionAnswer(choice="new_topic", confidence=0.95),
+                }
+            )
+            for idx, (reader_id, closed_id, active_id) in enumerate(
+                [
+                    ("o_co_open_s", closed_o_s, open_o_s),
+                    ("o_co_rep_s", closed_r_s, rep_r_s),
+                ],
+                start=1,
+            ):
+                res = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": reader_id, "msg_type": "text", "msg_id": f"co_s_{idx}", "content": "请问一下二楼插座坏了"},
+                    classify_message("text", "请问一下二楼插座坏了"),
+                )
+                out = FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage")
+                plan = asyncio.run(responder.triage(out))
+                self.assertEqual(plan.stage_path, "decision_staff")
+                self.assertTrue(plan.create_staff_todo)
+                self.assertFalse(plan.allow_closed_case_reopen)
+                asyncio.run(responder.apply_committed_plan(out, plan, deliver_reply_fn=fake_deliver))
+                self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
+                assert_closed_untouched(closed_id)
+                new_open = [
+                    c for c in store.list_staff_cases(status="open")
+                    if c["reader_id"] == reader_id and c["case_id"] not in (closed_id, active_id)
+                ]
+                self.assertEqual(len(new_open), 1)
+                self.assertIn("插座坏了", new_open[0]["summary"])
+        finally:
+            store.close()
+
+    def test_turn2_clarification_synthetic_prefix_never_hijacks_closed_case_on_timeout_or_low_conf(self):
+        from support_backend.decision_client import DecisionAnswer, DecisionClientError
+        from support_backend.filters import classify_message
+        from support_backend.responder import REOPENED_CASE_FOLLOWUP_REPLY
+        from support_backend.schema import FlushOutcome
+
+        now = [1_764_500_000.0]
+        store = SupportStore(
+            self.db_path,
+            merge_enabled=False,
+            defer_case_routing_to_triage=True,
+            clock=lambda: now[0],
+        )
+        try:
+            def seed_closed_and_clarify(reader_id: str, *, orig_q: str) -> int:
+                closed_case = store.create_staff_case(
+                    account_id="gh_lib",
+                    reader_id=reader_id,
+                    summary="借阅证刷闸机失败",
+                    latest_message="我的借阅证刷闸机失败进不去",
+                )
+                store.close_staff_case(
+                    closed_case.case_id,
+                    resolution_note="已重置借阅证门禁权限",
+                    closed_by="lib_staff",
+                )
+                store.set_active_clarification(
+                    account_id="gh_lib",
+                    reader_id=reader_id,
+                    original_batch_id=None,
+                    original_question=orig_q,
+                    clarify_prompt="请问具体想咨询哪项业务？",
+                    ttl_seconds=1800.0,
+                    now_epoch=now[0] + 12 * 3600.0,
+                )
+                return closed_case.case_id
+
+            case_timeout = seed_closed_and_clarify("o_t2_to", orig_q="预约")
+            case_lowconf_new = seed_closed_and_clarify("o_t2_lc_new", orig_q="预约")
+            case_lowconf_real = seed_closed_and_clarify("o_t2_lc_real", orig_q="那个进不去")
+
+            # Advance 12h (inside 72h closed window; clarification still active).
+            now[0] += 12 * 3600.0 + 30.0
+
+            mode: dict[str, object] = {"kind": "timeout", "answers": {}}
+
+            class ScriptedDecisionClient:
+                def evaluate(self, *, state, questions):
+                    if mode["kind"] == "timeout":
+                        raise DecisionClientError("timeout")
+                    return dict(mode["answers"]), 20
+
+            tier2 = FakeTier2Responder(lambda q, ctx, allow: Tier2Result(outcome="unsupported"))
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                decision_client=ScriptedDecisionClient(),
+                knowledge_responder=tier2,
+            )
+            delivered: list[dict[str, object]] = []
+
+            async def fake_deliver(**kwargs):
+                delivered.append(kwargs)
+                return len(delivered)
+
+            def assert_closed_untouched(case_id: int) -> None:
+                snap = store.get_staff_case_with_messages(case_id)
+                assert snap is not None
+                self.assertEqual(snap["status"], "closed")
+                self.assertEqual(snap["closed_by"], "lib_staff")
+                self.assertEqual(snap["resolution_note"], "已重置借阅证门禁权限")
+                self.assertEqual(
+                    [m["content"] for m in snap["messages"]],
+                    ["我的借阅证刷闸机失败进不去", "已重置借阅证门禁权限"],
+                )
+
+            # 1) Turn-2 clarification + Decision Model timeout -> Layer 2 rejects "研习室座位" against closed case,
+            #    so Tier 2 fallback must NOT hijack closed case via synthetic "补充说明".
+            res1 = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_t2_to", "msg_type": "text", "msg_id": "t2_to_1", "content": "研习室座位"},
+                classify_message("text", "研习室座位"),
+            )
+            out1 = FlushOutcome(batch=res1.batch, event_seqs=(res1.seq,), route_stage="ready_for_triage")
+            plan1 = asyncio.run(responder.triage(out1))
+            self.assertEqual(plan1.stage_path, "tier2_fallback")
+            self.assertTrue(plan1.create_staff_todo)
+            self.assertFalse(plan1.allow_closed_case_reopen)
+            asyncio.run(responder.apply_committed_plan(out1, plan1, deliver_reply_fn=fake_deliver))
+            self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
+            assert_closed_untouched(case_timeout)
+            to_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_t2_to"]
+            self.assertEqual(len(to_open), 1)
+            self.assertNotEqual(to_open[0]["case_id"], case_timeout)
+            self.assertIn("研习室座位", to_open[0]["latest_message"])
+
+            # 2) Turn-2 clarification + low-confidence new_topic (0.55 < 0.65) on clarify_limit_fallback:
+            #    must match on reader's actual text ("研习室座位"), NOT synthetic "补充说明", so closed case stays untouched.
+            mode["kind"] = "ok"
+            mode["answers"] = {
+                "route": DecisionAnswer(choice="clarify", confidence=0.80),
+                "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                "case_relation": DecisionAnswer(choice="new_topic", confidence=0.55),
+            }
+            res2 = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_t2_lc_new", "msg_type": "text", "msg_id": "t2_lc_1", "content": "研习室座位"},
+                classify_message("text", "研习室座位"),
+            )
+            out2 = FlushOutcome(batch=res2.batch, event_seqs=(res2.seq,), route_stage="ready_for_triage")
+            plan2 = asyncio.run(responder.triage(out2))
+            self.assertEqual(plan2.stage_path, "clarify_limit_fallback")
+            self.assertTrue(plan2.create_staff_todo)
+            self.assertTrue(plan2.allow_closed_case_reopen)
+            asyncio.run(responder.apply_committed_plan(out2, plan2, deliver_reply_fn=fake_deliver))
+            self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
+            assert_closed_untouched(case_lowconf_new)
+            lc_new_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_t2_lc_new"]
+            self.assertEqual(len(lc_new_open), 1)
+            self.assertNotEqual(lc_new_open[0]["case_id"], case_lowconf_new)
+            self.assertIn("预约\n补充说明：研习室座位", lc_new_open[0]["latest_message"])
+
+            # 3) Turn-2 clarification + low-confidence new_topic where actual Turn-2 text genuinely matches closed case:
+            #    reopens the closed case and preserves full combined question in staff_case_messages.
+            mode["answers"] = {
+                "route": DecisionAnswer(choice="staff_action", confidence=0.88),
+                "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                "case_relation": DecisionAnswer(choice="new_topic", confidence=0.55),
+            }
+            res3 = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_t2_lc_real", "msg_type": "text", "msg_id": "t2_lc_2", "content": "借阅证刷闸机还是失败"},
+                classify_message("text", "借阅证刷闸机还是失败"),
+            )
+            out3 = FlushOutcome(batch=res3.batch, event_seqs=(res3.seq,), route_stage="ready_for_triage")
+            plan3 = asyncio.run(responder.triage(out3))
+            self.assertTrue(plan3.allow_closed_case_reopen)
+            asyncio.run(responder.apply_committed_plan(out3, plan3, deliver_reply_fn=fake_deliver))
+            self.assertEqual(delivered[-1]["content"], REOPENED_CASE_FOLLOWUP_REPLY)
+            reopened = store.get_staff_case_with_messages(case_lowconf_real)
+            assert reopened is not None
+            self.assertEqual(reopened["status"], "open")
+            self.assertEqual(reopened["messages"][-1]["content"], "那个进不去\n补充说明：借阅证刷闸机还是失败")
+        finally:
+            store.close()
+
     def test_pipeline_bounded_scheduler_drain_draining_tasks_on_purge_and_sqlite_recovery(self):
         import sqlite3
 
