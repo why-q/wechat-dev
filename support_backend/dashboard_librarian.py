@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from html import escape
 import math
 import re
 from typing import Any, Callable, Mapping, Sequence
@@ -22,6 +21,7 @@ from .dashboard_inbox import (
     PAGE_SIZE_PRESETS,
     normalize_page_size,
 )
+from .shared import escape_html, render_notice_html
 
 
 _VALID_VIEWS = frozenset({"all", "cases", "inbox", "feedback"})
@@ -64,10 +64,6 @@ _STROKE_BY_CLASS = {
 }
 
 _HM_PATTERN = re.compile(r"\b(\d{2}:\d{2})\b")
-
-
-def _esc(value: object) -> str:
-    return escape(str(value), quote=True)
 
 
 def _int(value: object, default: int = 0) -> int:
@@ -236,7 +232,7 @@ def _render_view_tabs(
     for key, href, label, count in tabs:
         current = ' aria-current="page"' if active_view == key else ""
         count_html = f' <span class="view-tab-count">{count}</span>' if count is not None else ""
-        links.append(f'<a href="{href}"{current}>{_esc(label)}{count_html}</a>')
+        links.append(f'<a href="{href}"{current}>{escape_html(label)}{count_html}</a>')
     return f'<nav class="view-tabs" aria-label="视图筛选">{"".join(links)}</nav>'
 
 
@@ -260,7 +256,7 @@ def _render_page_size_control(
         preset_links.append(f'<a href="{href}" data-page-size="{preset}"{curr}>{preset}</a>')
     hidden_inputs: list[str] = []
     if active_view != "all":
-        hidden_inputs.append(f'<input type="hidden" name="view" value="{_esc(active_view)}">')
+        hidden_inputs.append(f'<input type="hidden" name="view" value="{escape_html(active_view)}">')
     if show_closed:
         hidden_inputs.append('<input type="hidden" name="show" value="all">')
     if hide_auto_replied:
@@ -295,7 +291,7 @@ def _render_list_paging(
     if current_page < total_pages:
         parts.append(f'<a href="{href_for_page(current_page + 1)}">下一页</a>')
         parts.append(f'<a href="{href_for_page(total_pages)}">末页</a>')
-    return f'<nav class="inbox-paging" aria-label="{_esc(aria_label)}">{"".join(parts)}</nav>'
+    return f'<nav class="inbox-paging" aria-label="{escape_html(aria_label)}">{"".join(parts)}</nav>'
 
 
 def _render_case_filter_toggle(
@@ -335,13 +331,13 @@ def _render_quota_badge(quota: Mapping[str, Any] | None) -> str:
         else:
             rem_text = ""
         detail = f"可直复 · {rem_text} · {sent}/{limit}" if rem_text else f"可直复 · {sent}/{limit}"
-        return f'<span class="badge good quota-badge">{_esc(detail)}</span>'
+        return f'<span class="badge good quota-badge">{escape_html(detail)}</span>'
 
     if blocked_reason == "quota_exhausted" or (window_open and sent >= limit):
-        return f'<span class="badge urgent quota-badge">{_esc(f"额度已满 · {sent}/{limit}")}</span>'
+        return f'<span class="badge urgent quota-badge">{escape_html(f"额度已满 · {sent}/{limit}")}</span>'
     if blocked_reason == "no_inbound":
-        return f'<span class="badge muted quota-badge">{_esc(f"无交互记录 · {sent}/{limit}")}</span>'
-    return f'<span class="badge muted quota-badge">{_esc(f"超48h窗口 · {sent}/{limit}")}</span>'
+        return f'<span class="badge muted quota-badge">{escape_html(f"无交互记录 · {sent}/{limit}")}</span>'
+    return f'<span class="badge muted quota-badge">{escape_html(f"超48h窗口 · {sent}/{limit}")}</span>'
 
 
 def _has_staff_reply_or_note(case: Mapping[str, Any]) -> bool:
@@ -375,17 +371,45 @@ def _render_case_thread(case: Mapping[str, Any]) -> str:
         if not content:
             continue
         prefix = f"{role_label} {hm}" if hm else role_label
-        lines.append(f'<div class="queue-thread"><strong>{_esc(prefix)}：</strong>{_esc(content)}</div>')
+        lines.append(f'<div class="queue-thread"><strong>{escape_html(prefix)}：</strong>{escape_html(content)}</div>')
 
     if not lines:
         fallback_text = str(case.get("latest_message") or case.get("summary") or "").strip()
         if fallback_text:
             hm = _extract_hm(case.get("created_hm") or case.get("created_at_utc8"))
             prefix = f"读者 {hm}" if hm else "读者"
-            lines.append(f'<div class="queue-thread"><strong>{_esc(prefix)}：</strong>{_esc(fallback_text)}</div>')
+            lines.append(f'<div class="queue-thread"><strong>{escape_html(prefix)}：</strong>{escape_html(fallback_text)}</div>')
         else:
             lines.append('<div class="queue-thread">暂无留言记录。</div>')
     return "".join(lines)
+
+
+def _render_librarian_state_inputs(
+    *,
+    active_view: str,
+    show_closed: bool,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
+) -> str:
+    show_val = "all" if show_closed else "open"
+    filter_val = "unreplied" if hide_auto_replied else "all"
+    parts = [
+        f'<input type="hidden" name="view" value="{escape_html(active_view)}">',
+        f'<input type="hidden" name="show" value="{show_val}">',
+        f'<input type="hidden" name="inbox_filter" value="{filter_val}">',
+    ]
+    if page_size != PAGE_SIZE:
+        parts.append(f'<input type="hidden" name="page_size" value="{int(page_size)}">')
+    if cases_page > 1:
+        parts.append(f'<input type="hidden" name="cases_page" value="{int(cases_page)}">')
+    if closed_page > 1:
+        parts.append(f'<input type="hidden" name="closed_page" value="{int(closed_page)}">')
+    if inbox_page > 1:
+        parts.append(f'<input type="hidden" name="inbox_page" value="{int(inbox_page)}">')
+    return "".join(parts)
 
 
 def _render_reply_form(
@@ -394,8 +418,12 @@ def _render_reply_form(
     active_view: str,
     show_closed: bool,
     can_reply: bool,
-    can_close: bool,
     can_draft_preset: bool,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
 ) -> str:
     if not can_reply:
         return ""
@@ -412,7 +440,15 @@ def _render_reply_form(
         )
 
     safe_id = _safe_case_id(case.get("case_id", ""))
-    show_val = "all" if show_closed else "open"
+    state_inputs = _render_librarian_state_inputs(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        page_size=page_size,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+    )
     hint_html = (
         '<span class="panel-note">发送后标记为已处理，后台自动扫描是否可沉淀为 1. 标准模板</span>'
         if can_draft_preset
@@ -421,8 +457,7 @@ def _render_reply_form(
     return (
         f"{badge_wrap}"
         f'<form class="reply-form" method="post" action="/dashboard/librarian/cases/{safe_id}/reply">'
-        f'<input type="hidden" name="view" value="{_esc(active_view)}">'
-        f'<input type="hidden" name="show" value="{show_val}">'
+        f"{state_inputs}"
         '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
         'required placeholder="输入直接发送给读者的微信回复（≤1800字节）"></textarea>'
         '<div class="reply-form-actions">'
@@ -433,15 +468,32 @@ def _render_reply_form(
     )
 
 
-def _render_close_form(case_id: object, *, active_view: str, show_closed: bool = False) -> str:
+def _render_close_form(
+    case_id: object,
+    *,
+    active_view: str,
+    show_closed: bool = False,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
+) -> str:
     safe_id = _safe_case_id(case_id)
-    show_val = "all" if show_closed else "open"
+    state_inputs = _render_librarian_state_inputs(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        page_size=page_size,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+    )
     return (
         '<details class="case-close-details">'
         "<summary>无回复直接结案…</summary>"
         f'<form class="case-close-form" method="post" action="/dashboard/librarian/cases/{safe_id}/close">'
-        f'<input type="hidden" name="view" value="{_esc(active_view)}">'
-        f'<input type="hidden" name="show" value="{show_val}">'
+        f"{state_inputs}"
         '<input type="text" name="resolution_note" class="form-control" maxlength="500" '
         'placeholder="填写处理结果或备注（选填）">'
         '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
@@ -452,13 +504,30 @@ def _render_close_form(case_id: object, *, active_view: str, show_closed: bool =
     )
 
 
-def _render_draft_preset_form(case_id: object, *, active_view: str, show_closed: bool = True) -> str:
+def _render_draft_preset_form(
+    case_id: object,
+    *,
+    active_view: str,
+    show_closed: bool = True,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
+) -> str:
     safe_id = _safe_case_id(case_id)
-    show_val = "all" if show_closed else "open"
+    state_inputs = _render_librarian_state_inputs(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        page_size=page_size,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+    )
     return (
         f'<form class="draft-preset-form" method="post" action="/dashboard/librarian/cases/{safe_id}/draft-preset">'
-        f'<input type="hidden" name="view" value="{_esc(active_view)}">'
-        f'<input type="hidden" name="show" value="{show_val}">'
+        f"{state_inputs}"
         '<button class="button button--quiet button--xs" type="submit">生成模板草稿</button>'
         "</form>"
     )
@@ -550,7 +619,7 @@ def _render_metric_strip(
             resp_delta = '<span class="metric-delta">达标 ≤30m</span>'
         else:
             resp_delta = '<span class="metric-delta metric-delta--warn">超 30m</span>'
-        resp_value = f'<p class="metric-value">{_esc(_format_avg_minutes(avg_min))}<span class="metric-unit">分</span></p>'
+        resp_value = f'<p class="metric-value">{escape_html(_format_avg_minutes(avg_min))}<span class="metric-unit">分</span></p>'
         if scope == "today":
             resp_note = f"今日 {sample_count} 笔已结均值"
         else:
@@ -568,7 +637,7 @@ def _render_metric_strip(
         f'<div class="metric-top"><h2 class="metric-label">最长等待</h2>{wait_delta}</div>'
         f'<div class="metric-mid"><p class="metric-value">{wait_min}<span class="metric-unit">分</span></p></div>'
         f"{wait_bar}"
-        f'<p class="metric-note">{_esc(wait_note)}</p>'
+        f'<p class="metric-note">{escape_html(wait_note)}</p>'
         "</article>"
         '<article class="metric">'
         f'<div class="metric-top"><h2 class="metric-label">今日已结</h2>{today_delta}</div>'
@@ -579,15 +648,13 @@ def _render_metric_strip(
         '<article class="metric">'
         f'<div class="metric-top"><h2 class="metric-label">均响耗时</h2>{resp_delta}</div>'
         f'<div class="metric-mid">{resp_value}{spark_html}</div>'
-        f'<p class="metric-note">{_esc(resp_note)}</p>'
+        f'<p class="metric-note">{escape_html(resp_note)}</p>'
         "</article>"
         "</section>"
     )
 
 
 def _details_summary_label(*, can_reply: bool, can_close: bool, is_open: bool) -> str:
-    if can_reply and can_close and is_open:
-        return "展开留言与回复"
     if can_reply:
         return "展开留言与回复"
     if can_close and is_open:
@@ -600,6 +667,11 @@ def _render_emergency_banners(
     *,
     active_view: str,
     show_closed: bool = False,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
@@ -621,11 +693,24 @@ def _render_emergency_banners(
             active_view=active_view,
             show_closed=show_closed,
             can_reply=can_reply,
-            can_close=can_close,
             can_draft_preset=can_draft_preset,
+            hide_auto_replied=hide_auto_replied,
+            page_size=page_size,
+            cases_page=cases_page,
+            closed_page=closed_page,
+            inbox_page=inbox_page,
         )
         close_html = (
-            _render_close_form(case.get("case_id", ""), active_view=active_view, show_closed=show_closed)
+            _render_close_form(
+                case.get("case_id", ""),
+                active_view=active_view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+                page_size=page_size,
+                cases_page=cases_page,
+                closed_page=closed_page,
+                inbox_page=inbox_page,
+            )
             if can_close
             else ""
         )
@@ -638,8 +723,8 @@ def _render_emergency_banners(
             '<div class="urgent-banner-main">'
             '<span class="urgent-dot" aria-hidden="true"></span>'
             '<span class="badge urgent">紧急</span>'
-            f'<h2 id="{heading_id}">{_esc(summary)}</h2>'
-            f'<span class="urgent-banner-desc">{_esc(" · ".join(desc_parts))}</span>'
+            f'<h2 id="{heading_id}">{escape_html(summary)}</h2>'
+            f'<span class="urgent-banner-desc">{escape_html(" · ".join(desc_parts))}</span>'
             "</div>"
             '<div class="urgent-banner-meta"><span>已发紧急联系方式</span></div>'
             "</div>"
@@ -713,8 +798,8 @@ def _render_closed_cases_section(
                 meta_parts.append(f"结案于 {closed_at}")
             if closed_by:
                 meta_parts.append(f"经办 {closed_by}")
-        meta_html = f'<p class="case-meta"><span>{_esc(" · ".join(meta_parts))}</span></p>' if meta_parts else ""
-        note_html = f'<p class="case-meta"><span>备注：{_esc(resolution_note)}</span></p>' if resolution_note else ""
+        meta_html = f'<p class="case-meta"><span>{escape_html(" · ".join(meta_parts))}</span></p>' if meta_parts else ""
+        note_html = f'<p class="case-meta"><span>备注：{escape_html(resolution_note)}</span></p>' if resolution_note else ""
 
         closed_case_payload = dict(case)
         closed_case_payload["status"] = row_status
@@ -724,11 +809,24 @@ def _render_closed_cases_section(
             active_view=active_view,
             show_closed=True,
             can_reply=can_reply,
-            can_close=False,
             can_draft_preset=can_draft_preset,
+            hide_auto_replied=hide_auto_replied,
+            page_size=safe_size,
+            cases_page=cases_page,
+            closed_page=current_page,
+            inbox_page=inbox_page,
         )
         draft_form_html = (
-            _render_draft_preset_form(case.get("case_id", ""), active_view=active_view, show_closed=True)
+            _render_draft_preset_form(
+                case.get("case_id", ""),
+                active_view=active_view,
+                show_closed=True,
+                hide_auto_replied=hide_auto_replied,
+                page_size=safe_size,
+                cases_page=cases_page,
+                closed_page=current_page,
+                inbox_page=inbox_page,
+            )
             if (can_draft_preset and _has_staff_reply_or_note(closed_case_payload))
             else ""
         )
@@ -738,7 +836,7 @@ def _render_closed_cases_section(
             f'<li{id_attr} class="queue-row queue-row--closed">'
             '<div class="queue-title-line">'
             f"{status_badge}"
-            f"<h3>{_esc(summary)}</h3>"
+            f"<h3>{escape_html(summary)}</h3>"
             "</div>"
             f"{meta_html}"
             f"{note_html}"
@@ -847,7 +945,7 @@ def _render_open_todo_panel(
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "未命名待办"), limit=48)
         latest_raw = str(case.get("latest_message") or "").strip()
         preview_text = _truncate(latest_raw, limit=68) if latest_raw and latest_raw != summary else ""
-        preview_html = f'<p class="queue-preview">{_esc(preview_text)}</p>' if preview_text else ""
+        preview_html = f'<p class="queue-preview">{escape_html(preview_text)}</p>' if preview_text else ""
         raw_kind = str(case.get("case_kind") or "staff_todo").strip().lower()
         kind_label = _CASE_KIND_LABELS.get(raw_kind, raw_kind or "待办")
         created_hm = _extract_hm(case.get("created_hm") or case.get("created_at_utc8"))
@@ -871,18 +969,31 @@ def _render_open_todo_panel(
             bar_cls = "bar-fill c-green"
             priority_badge = '<span class="badge muted queue-action">待跟进</span>'
 
-        time_html = f'<span class="queue-time">{_esc(created_hm)}</span>' if created_hm else ""
+        time_html = f'<span class="queue-time">{escape_html(created_hm)}</span>' if created_hm else ""
         thread_html = _render_case_thread(case)
         reply_html = _render_reply_form(
             case,
             active_view=active_view,
             show_closed=show_closed,
             can_reply=can_reply,
-            can_close=can_close,
             can_draft_preset=can_draft_preset,
+            hide_auto_replied=hide_auto_replied,
+            page_size=safe_size,
+            cases_page=current_page,
+            closed_page=closed_page,
+            inbox_page=inbox_page,
         )
         close_html = (
-            _render_close_form(case.get("case_id", ""), active_view=active_view, show_closed=show_closed)
+            _render_close_form(
+                case.get("case_id", ""),
+                active_view=active_view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+                page_size=safe_size,
+                cases_page=current_page,
+                closed_page=closed_page,
+                inbox_page=inbox_page,
+            )
             if can_close
             else ""
         )
@@ -892,8 +1003,8 @@ def _render_open_todo_panel(
             f'<li{id_attr} class="queue-row">'
             '<div class="queue-row-head">'
             '<div class="queue-title-line">'
-            f"<h3>{_esc(summary)}</h3>"
-            f'<span class="badge muted">{_esc(kind_label)}</span>'
+            f"<h3>{escape_html(summary)}</h3>"
+            f'<span class="badge muted">{escape_html(kind_label)}</span>'
             f"{time_html}"
             "</div>"
             '<div class="queue-row-meta">'
@@ -1035,9 +1146,9 @@ def _render_recent_closed_panel(
             text = f"{summary} · {note}" if note else summary
             items.append(
                 '<li class="alert-row">'
-                f"<time>{_esc(closed_hm)}</time>"
-                f'<span class="badge good">{_esc(dur_badge)}</span>'
-                f'<span class="alert-text">{_esc(text)}</span>'
+                f"<time>{escape_html(closed_hm)}</time>"
+                f'<span class="badge good">{escape_html(dur_badge)}</span>'
+                f'<span class="alert-text">{escape_html(text)}</span>'
                 "</li>"
             )
         closed_body = f'<ul class="alert-list">{"".join(items)}</ul>'
@@ -1076,7 +1187,7 @@ def _render_charts_row(
         '<section class="panel panel--span-7" aria-labelledby="pace-title">'
         '<div class="panel-head">'
         '<h2 id="pace-title">今日入队 vs 已结</h2>'
-        f'<span class="period-chip">{_esc(pace_chip)}</span>'
+        f'<span class="period-chip">{escape_html(pace_chip)}</span>'
         "</div>"
         f"{pace_fn(hourly_pace)}"
         "</section>"
@@ -1095,7 +1206,7 @@ def _render_charts_row(
 
     avg_min = _float_or_none(response_stats.get("avg_minutes"))
     if avg_min is not None:
-        avg_badge = f'<span class="badge good">均 {_esc(_format_avg_minutes(avg_min))}m</span>'
+        avg_badge = f'<span class="badge good">均 {escape_html(_format_avg_minutes(avg_min))}m</span>'
     else:
         avg_badge = '<span class="badge muted">暂无样本</span>'
 
@@ -1120,7 +1231,7 @@ def _render_charts_row(
         f"{avg_badge}"
         "</div>"
         f"{hbar_html}"
-        f'<p class="panel-footnote">{_esc(footnote)}</p>'
+        f'<p class="panel-footnote">{escape_html(footnote)}</p>'
         "</section>"
     )
     return f"{pace_panel}{latency_panel}"
@@ -1154,16 +1265,16 @@ def _render_feedback_panel(
         raw_status = str(fb.get("status") or "open").strip().lower()
         status_label, badge_kind = _FEEDBACK_STATUS_LABELS.get(raw_status, ("已记录", "muted"))
         staff_note = str(fb.get("staff_note") or "").strip()
-        note_html = f'<p class="case-meta"><span>馆员备注：{_esc(staff_note)}</span></p>' if staff_note else ""
-        meta_html = f'<p class="case-meta"><span>{_esc(created_at)}</span></p>' if created_at else ""
+        note_html = f'<p class="case-meta"><span>馆员备注：{escape_html(staff_note)}</span></p>' if staff_note else ""
+        meta_html = f'<p class="case-meta"><span>{escape_html(created_at)}</span></p>' if created_at else ""
         rows.append(
             '<li class="case-row">'
             '<div class="case-main">'
             f"{meta_html}"
-            f'<p class="thread">{_esc(content)}</p>'
+            f'<p class="thread">{escape_html(content)}</p>'
             f"{note_html}"
             "</div>"
-            f'<span class="badge {_esc(badge_kind)} case-state">{_esc(status_label)}</span>'
+            f'<span class="badge {escape_html(badge_kind)} case-state">{escape_html(status_label)}</span>'
             "</li>"
         )
     return (
@@ -1282,6 +1393,7 @@ def render_librarian_workbench(
     show_feedback = view in ("all", "feedback")
     show_inbox = view in ("all", "inbox")
 
+    safe_page_size = normalize_page_size(page_size)
     parts: list[str] = []
 
     if show_cases and open_emergency:
@@ -1290,18 +1402,20 @@ def render_librarian_workbench(
                 open_emergency,
                 active_view=view,
                 show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+                page_size=safe_page_size,
+                cases_page=cases_page,
+                closed_page=closed_page,
+                inbox_page=inbox_page,
                 can_reply=can_reply,
                 can_close=can_close,
                 can_draft_preset=can_draft_preset,
             )
         )
 
-    clean_notice = str(notice or "").strip()
-    if clean_notice:
-        if str(notice_kind or "info").strip().lower() == "error":
-            parts.append(f'<p class="form-notice form-notice--error" role="alert">{_esc(clean_notice)}</p>')
-        else:
-            parts.append(f'<p class="form-notice" role="status">{_esc(clean_notice)}</p>')
+    notice_html = render_notice_html(notice, notice_kind)
+    if notice_html:
+        parts.append(notice_html)
 
     parts.append(
         _render_metric_strip(
@@ -1336,7 +1450,6 @@ def render_librarian_workbench(
         "</details>"
     )
 
-    safe_page_size = normalize_page_size(page_size)
     parts.append(
         '<div class="workbench-bar">'
         + _render_view_tabs(

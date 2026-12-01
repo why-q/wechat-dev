@@ -62,6 +62,7 @@ class AdminUsersPageRenderTests(unittest.TestCase):
         self.assertIn('<p class="form-notice" role="status">账号创建成功</p>', html_out)
         self.assertIn('action="/dashboard/admin/users/create"', html_out)
         self.assertIn("新建馆员/管理员账号", html_out)
+        self.assertIn('pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]{1,31}"', html_out)
         self.assertIn("管理员角色默认拥有全部权限", html_out)
         self.assertIn("创建账号", html_out)
         self.assertIn("当前暂无数据库馆员账号（环境变量超级管理员始终可用）。", html_out)
@@ -331,6 +332,20 @@ class PresetsReviewPageRenderTests(unittest.TestCase):
     def test_empty_state_for_draft_tab(self) -> None:
         html_out = render_presets_review_page([], [], active_tab="draft")
         self.assertIn("当前没有待审核的模板草稿。", html_out)
+
+    def test_status_counts_override_preserves_tab_badges_for_status_scoped_drafts(self) -> None:
+        draft_only = [d for d in self.drafts if d["status"] == "draft"]
+        html_out = render_presets_review_page(
+            draft_only,
+            self.active_presets,
+            active_tab="draft",
+            can_review=True,
+            status_counts={"draft": 2, "published": 130, "rejected": 15},
+        )
+        self.assertIn('待审核草稿 <span class="view-tab-count">2</span>', html_out)
+        self.assertIn('已发布 <span class="view-tab-count">130</span>', html_out)
+        self.assertIn('已驳回 <span class="view-tab-count">15</span>', html_out)
+        self.assertIn('当前生效 1. 模板 <span class="view-tab-count">2</span>', html_out)
 
 
 if __name__ == "__main__":

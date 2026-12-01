@@ -593,6 +593,42 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn('maxlength="600"', p1)
         self.assertNotIn('maxlength="900"', p1)
 
+    def test_case_forms_preserve_filter_and_pagination_hidden_inputs_and_clean_reply_sig(self):
+        import inspect
+        from support_backend.dashboard_librarian import _render_reply_form
+
+        self.assertNotIn("can_close", inspect.signature(_render_reply_form).parameters)
+        analytics = _sample_analytics()
+        analytics["closed_cases"] = [
+            {
+                "case_id": 400 + i,
+                "case_kind": "staff_todo",
+                "status": "closed",
+                "summary": f"结案 #{i}",
+                "closed_at_utc8": "2026-11-30 12:00",
+                "resolution_note": "已回复",
+                "messages": [{"sender_role": "staff", "content": "已回复", "created_hm": "12:00"}],
+            }
+            for i in range(12)
+        ]
+        html_out = render_librarian_workbench(
+            analytics,
+            inbox_html="",
+            active_view="all",
+            show_closed=True,
+            hide_auto_replied=True,
+            page_size=20,
+            cases_page=1,
+            closed_page=1,
+            inbox_page=2,
+            can_reply=True,
+            can_close=True,
+            can_draft_preset=True,
+        )
+        self.assertIn('<input type="hidden" name="inbox_filter" value="unreplied">', html_out)
+        self.assertIn('<input type="hidden" name="page_size" value="20">', html_out)
+        self.assertIn('<input type="hidden" name="inbox_page" value="2">', html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

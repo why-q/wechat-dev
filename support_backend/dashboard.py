@@ -12,7 +12,6 @@ from email.policy import default as email_default_policy
 from functools import lru_cache
 import hashlib
 import hmac
-import html
 import os
 from pathlib import Path
 import re
@@ -83,6 +82,7 @@ from .monitor import (
 from .notifications import (
     NOTIFICATION_SCRIPT,
     NOTIFICATION_SCRIPT_SHA256,
+    build_case_target_url,
     render_notification_sidebar_control,
     render_notification_toast_region,
 )
@@ -94,6 +94,7 @@ from .preset_workflow import (
 )
 from .presets import PresetCatalog, write_dynamic_preset
 from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
+from .shared import escape_html, render_notice_html
 
 _SESSION_COOKIE_NAME = "library_dashboard_session"
 _SESSION_TTL_SECONDS = 12 * 3600
@@ -154,6 +155,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "function applyView(v){"
     "var sc=v==='all'||v==='cases',si=v==='all'||v==='inbox',sf=v==='all'||v==='feedback';"
     "if(q)q.hidden=!sc;if(cl)cl.hidden=!sc;ib.hidden=!si;fb.hidden=!sf;"
+    "document.querySelectorAll('.urgent-banner').forEach(function(ub){ub.hidden=!sc;});"
     "grid.classList.toggle('dashboard-grid--workbench',v==='all');"
     "links.forEach(function(a){"
     "if(getView(a.href)===v){a.setAttribute('aria-current','page');}else{a.removeAttribute('aria-current');}"
@@ -275,6 +277,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var onlyQueue=!!opts.onlyQueue;"
     "var sp=curSp(),p=new URLSearchParams();"
     "var v=sp.get('view')||'all',sh=sp.get('show')||'',f=curFilter();"
+    "var onlyInbox=!onlyQueue&&v==='inbox';"
     "if(v&&v!=='all')p.set('view',v);"
     "if(sh==='all')p.set('show','all');"
     "if(f==='unreplied')p.set('inbox_filter','unreplied');"
@@ -290,17 +293,18 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var fp=new URLSearchParams(p);"
     "if(opts.explicitSize)fp.set('page_size',String(sz));"
     "if(onlyQueue)fp.set('only','queue');"
+    "else if(onlyInbox)fp.set('only','inbox');"
     "var fragUrl='/dashboard/librarian/lists-fragment'+(fp.toString()?'?'+fp.toString():'');"
-    "var key=(onlyQueue?'q|':'all|')+fp.toString();"
+    "var key=(onlyQueue?'q|':(onlyInbox?'i|':'all|'))+fp.toString();"
     "if(opts.explicitSize)syncPageSizeUi(sz);"
     "if(history.replaceState)history.replaceState(null,'',pageUrl);"
     "var hit=listsCache[key];"
     "if(hit&&Date.now()-hit.ts<15000&&!opts.explicitSize){"
-    "if(hit.data.queue_html)swapQueuePanel(hit.data.queue_html);"
+    "if(!onlyInbox&&hit.data.queue_html)swapQueuePanel(hit.data.queue_html);"
     "if(!onlyQueue&&hit.data.inbox_html)swapFragment(hit.data.inbox_html,f);"
     "return;"
     "}"
-    "if(q){q.classList.add('is-loading');q.setAttribute('aria-busy','true');}"
+    "if(!onlyInbox&&q){q.classList.add('is-loading');q.setAttribute('aria-busy','true');}"
     "if(!onlyQueue&&ib){ib.classList.add('is-loading');ib.setAttribute('aria-busy','true');}"
     "listReqId+=1;var myId=listReqId;"
     "if(listCtrl){try{listCtrl.abort();}catch(err){}}"
@@ -313,7 +317,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}).then(function(data){"
     "if(myId!==listReqId)return;"
     "listsCache[key]={data:data,ts:Date.now()};"
-    "if(data.queue_html)swapQueuePanel(data.queue_html);"
+    "if(!onlyInbox&&data.queue_html)swapQueuePanel(data.queue_html);"
     "if(!onlyQueue&&data.inbox_html){"
     "cache[cacheKey(f,'','',String(sz))]={html:data.inbox_html,ts:Date.now()};"
     "swapFragment(data.inbox_html,f);"
@@ -322,7 +326,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}).catch(function(err){"
     "if(err&&err.name==='AbortError')return;"
     "if(myId!==listReqId)return;"
-    "if(q){q.classList.remove('is-loading');q.removeAttribute('aria-busy');}"
+    "if(!onlyInbox&&q){q.classList.remove('is-loading');q.removeAttribute('aria-busy');}"
     "if(!onlyQueue&&ib){ib.classList.remove('is-loading');ib.removeAttribute('aria-busy');}"
     "location.assign(pageUrl);"
     "});"
@@ -437,10 +441,10 @@ _EVAL_PROGRESS_SCRIPT = (
     "var inf=document.getElementById('eval-prog-infra');"
     "var lst=document.getElementById('eval-prog-last');"
     "var fd=document.getElementById('eval-prog-feed');"
-    "var timer=null;"
+    "var timer=null,stopped=false;"
     "function mk(tag,cls,txt){var el=document.createElement(tag);if(cls)el.className=cls;if(txt!==undefined)el.textContent=String(txt);return el;}"
-    "function badgeCls(st){return st==='pass'?'badge good':(st==='infra_error'?'badge urgent':'badge ochre');}"
-    "function badgeTxt(st){return st==='pass'?'PASS':(st==='infra_error'?'INFRA_ERROR':'FAIL');}"
+    "function badgeCls(st){return st==='pass'?'badge good':(st==='infra_error'?'badge ochre':'badge urgent');}"
+    "function badgeTxt(st){return st==='pass'?'PASS':(st==='infra_error'?'INFRA':'FAIL');}"
     "function render(j){"
     "var done=Number(j.completed||0),tot=Number(j.total_cases||0),pct=Number(j.pct||0);"
     "if(bar)bar.style.setProperty('--w',Math.max(0,Math.min(100,pct)).toFixed(1)+'%');"
@@ -466,20 +470,26 @@ _EVAL_PROGRESS_SCRIPT = (
     "});"
     "}"
     "}"
+    "function schedule(){if(!stopped){timer=setTimeout(poll,1500);}}"
     "function poll(){"
+    "if(stopped)return;"
     "fetch('/dashboard/eval/status',{credentials:'same-origin',cache:'no-store'})"
-    ".then(function(r){return r.ok?r.json():null;})"
+    ".then(function(r){"
+    "if(r.status===401||r.status===403||r.status===404){stopped=true;if(timer)clearTimeout(timer);return null;}"
+    "return r.ok?r.json():null;"
+    "})"
     ".then(function(d){"
-    "if(!d)return;"
-    "if(d.running&&d.job){render(d.job);return;}"
-    "if(timer)clearInterval(timer);"
+    "if(stopped)return;"
+    "if(!d){schedule();return;}"
+    "if(d.running&&d.job){render(d.job);schedule();return;}"
+    "stopped=true;"
+    "if(timer)clearTimeout(timer);"
     "if(d.job&&d.job.status==='failed'){location.href='/dashboard/eval?tab=runs';return;}"
     "var rid=d.latest_report_id?('&report_id='+encodeURIComponent(d.latest_report_id)):'';"
     "location.href='/dashboard/eval?tab=runs'+rid;"
-    "}).catch(function(){});"
+    "}).catch(function(){if(!stopped)schedule();});"
     "}"
     "poll();"
-    "timer=setInterval(poll,1500);"
     "})();"
 )
 _EVAL_SCRIPT_SHA256 = base64.b64encode(
@@ -495,10 +505,21 @@ _THEME_SWITCH_SCRIPT = (
     "btns.forEach(function(b){b.addEventListener('click',function(){last=b.value;});});"
     "function updateMeta(t){"
     "var cs=document.querySelector('meta[name=\"color-scheme\"]');"
-    "if(cs)cs.content=t==='system'?'light dark':t;"
-    "var dark=t==='dark'||(t==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);"
-    "var tc=document.querySelector('meta[name=\"theme-color\"]:not([media])');"
-    "if(tc)tc.content=dark?'#1a1917':'#f1ede3';"
+    "if(cs)cs.setAttribute('content',t==='system'?'light dark':t);"
+    "var hd=document.head;"
+    "if(!hd)return;"
+    "var metas=[].slice.call(document.querySelectorAll('meta[name=\"theme-color\"]'));"
+    "if(t==='system'){"
+    "metas.forEach(function(m){if(m.parentNode)m.parentNode.removeChild(m);});"
+    "var ml=document.createElement('meta');ml.setAttribute('name','theme-color');ml.setAttribute('content','#f1ede3');ml.setAttribute('media','(prefers-color-scheme: light)');hd.appendChild(ml);"
+    "var md=document.createElement('meta');md.setAttribute('name','theme-color');md.setAttribute('content','#1a1917');md.setAttribute('media','(prefers-color-scheme: dark)');hd.appendChild(md);"
+    "}else{"
+    "var col=t==='dark'?'#1a1917':'#f1ede3';"
+    "var tc=null;"
+    "metas.forEach(function(m){if(!tc&&!m.getAttribute('media')){tc=m;}else if(m.parentNode){m.parentNode.removeChild(m);}});"
+    "if(!tc){tc=document.createElement('meta');tc.setAttribute('name','theme-color');hd.appendChild(tc);}"
+    "tc.setAttribute('content',col);"
+    "}"
     "}"
     "function apply(t){"
     "if(t!=='light'&&t!=='dark'&&t!=='system')t='system';"
@@ -1176,10 +1197,6 @@ def _response(body: str, *, status_code: int = 200, headers: dict[str, str] | No
     return HTMLResponse(body, status_code=status_code, headers=headers or _SECURITY_HEADERS)
 
 
-def _escape(value: object) -> str:
-    return html.escape(str(value), quote=True)
-
-
 def _count(value: object) -> str:
     try:
         return f"{int(value):,}"
@@ -1198,7 +1215,7 @@ def _reply_mode(pipeline: object) -> str:
 
 
 def _status_banner(text: str) -> str:
-    return f'<p class="status-note" role="status">{_escape(text)}</p>'
+    return f'<p class="status-note" role="status">{escape_html(text)}</p>'
 
 
 _NAV_ICONS = {
@@ -1339,7 +1356,7 @@ def _render_theme_switcher(*, theme: str, next_path: str) -> str:
         )
     return (
         '<form class="theme-switcher" method="post" action="/dashboard/theme" aria-label="外观模式切换">'
-        f'<input type="hidden" name="next" value="{_escape(safe_next)}">'
+        f'<input type="hidden" name="next" value="{escape_html(safe_next)}">'
         f'{"".join(buttons)}'
         "</form>"
     )
@@ -1352,6 +1369,22 @@ def _open_case_counts(store: SupportStore | None) -> dict[str, int]:
         return store.get_open_case_counts()
     except Exception:
         return {"open_count": 0, "emergency_count": 0, "todo_count": 0}
+
+
+def _open_case_counts_from_analytics(
+    raw_counts: object,
+    store: SupportStore | None,
+) -> dict[str, int]:
+    if isinstance(raw_counts, Mapping):
+        total = max(0, int(raw_counts.get("total", 0) or 0))
+        emergency = max(0, int(raw_counts.get("emergency", 0) or 0))
+        todo = max(0, int(raw_counts.get("staff_todo", max(0, total - emergency)) or 0))
+        return {
+            "open_count": total,
+            "emergency_count": emergency,
+            "todo_count": todo,
+        }
+    return _open_case_counts(store)
 
 
 def _page_frame(
@@ -1435,7 +1468,7 @@ def _page_frame(
   <meta name="viewport" content="width=device-width, initial-scale=1">
 {theme_meta}
   <meta name="referrer" content="strict-origin">{font_preload_line}
-  <title>图书馆智能客服 · {_escape(footer)}</title>
+  <title>图书馆智能客服 · {escape_html(footer)}</title>
   <link rel="icon" type="image/png" href="{_FAVICON_DATA_URI}">
   {style_tag}
 </head>
@@ -1465,9 +1498,9 @@ def _page_frame(
         {notif_control_html}
         {theme_switcher}
         <div class="nav-user">
-          <span class="nav-avatar" aria-hidden="true">{_escape(avatar_char)}</span>
+          <span class="nav-avatar" aria-hidden="true">{escape_html(avatar_char)}</span>
           <div class="nav-user-meta">
-            <span class="nav-user-name" title="{_escape(principal.username)}">{_escape(user_label)}</span>
+            <span class="nav-user-name" title="{escape_html(principal.username)}">{escape_html(user_label)}</span>
             <span class="nav-user-role">{role_text}</span>
           </div>
           <form method="post" action="/dashboard/logout">
@@ -1488,11 +1521,11 @@ def _page_frame(
             {brand_logo_mobile}
             <span class="brand-name">图书馆智能客服</span>
           </a>
-          <span class="mobile-page-label">{_escape(active_label)}</span>
+          <span class="mobile-page-label">{escape_html(active_label)}</span>
         </div>
       </header>
       <main id="main-content">{main}</main>
-      <footer class="footer"><span>{_escape(footer)}</span><span>仅授权馆员访问 · 页面不缓存</span></footer>
+      <footer class="footer"><span>{escape_html(footer)}</span><span>仅授权馆员访问 · 页面不缓存</span></footer>
     </div>
   </div>
   {notif_toasts_html}
@@ -1502,15 +1535,15 @@ def _page_frame(
 
 
 def _compact_page_head(*, title: str, subtitle: str, tag: str, snapshot: str = "") -> str:
-    snap_html = f'<span class="updated-at">快照 {_escape(snapshot)}</span>' if snapshot else ""
+    snap_html = f'<span class="updated-at">快照 {escape_html(snapshot)}</span>' if snapshot else ""
     return (
         '<section class="page-head page-head--compact" aria-labelledby="page-title">'
         '<div class="page-title-group">'
-        f'<h1 id="page-title">{_escape(title)}</h1>'
-        f'<span class="updated-at">{_escape(subtitle)}</span>'
+        f'<h1 id="page-title">{escape_html(title)}</h1>'
+        f'<span class="updated-at">{escape_html(subtitle)}</span>'
         "</div>"
         '<div class="page-meta">'
-        f'<span class="demo-tag">{_escape(tag)}</span>'
+        f'<span class="demo-tag">{escape_html(tag)}</span>'
         f"{snap_html}"
         "</div>"
         "</section>"
@@ -1533,7 +1566,7 @@ def _dynamic_allowlist_rows(entries: list[dict[str, object]]) -> str:
         updated_raw = str(entry.get("updated_at_utc", ""))
         updated_short = format_utc8_short(updated_raw)
         updated_html = (
-            f'<time datetime="{_escape(updated_raw)}" title="{_escape(updated_raw)}">{_escape(updated_short)}</time>'
+            f'<time datetime="{escape_html(updated_raw)}" title="{escape_html(updated_raw)}">{escape_html(updated_short)}</time>'
             if updated_raw
             else ""
         )
@@ -1541,17 +1574,17 @@ def _dynamic_allowlist_rows(entries: list[dict[str, object]]) -> str:
         rows.append(
             "<tr>"
             '<td class="allowlist-cell-check"><input class="allowlist-check" type="checkbox" form="allowlist-batch-form" '
-            f'name="item" value="{_escape(item_value)}" aria-label="选择 {_escape(reader_id)}"></td>'
-            f'<td data-label="账户 ID"><code>{_escape(account_id)}</code></td>'
-            f'<td class="allowlist-reader" data-label="读者 OpenID"><code>{_escape(reader_id)}</code></td>'
-            f'<td data-label="来源">{_escape(source)}</td>'
+            f'name="item" value="{escape_html(item_value)}" aria-label="选择 {escape_html(reader_id)}"></td>'
+            f'<td data-label="账户 ID"><code>{escape_html(account_id)}</code></td>'
+            f'<td class="allowlist-reader" data-label="读者 OpenID"><code>{escape_html(reader_id)}</code></td>'
+            f'<td data-label="来源">{escape_html(source)}</td>'
             f'<td data-label="最近更新">{updated_html}</td>'
             '<td class="allowlist-cell-action"><details class="trash-confirm">'
-            f'<summary class="icon-btn icon-btn--danger" aria-label="移出 {_escape(reader_id)}" title="移出">'
+            f'<summary class="icon-btn icon-btn--danger" aria-label="移出 {escape_html(reader_id)}" title="移出">'
             f"{_TRASH_ICON_SVG}</summary>"
             '<form class="trash-confirm-popover" method="post" action="/dashboard/admin/allowlist/remove">'
-            f'<input type="hidden" name="account_id" value="{_escape(account_id)}">'
-            f'<input type="hidden" name="reader_id" value="{_escape(reader_id)}">'
+            f'<input type="hidden" name="account_id" value="{escape_html(account_id)}">'
+            f'<input type="hidden" name="reader_id" value="{escape_html(reader_id)}">'
             '<input type="hidden" name="confirm" value="yes">'
             '<span class="trash-confirm-label">确认移出？</span>'
             '<button class="button button--danger button--xs" type="submit">确认</button>'
@@ -1652,9 +1685,6 @@ _USER_RESULT_NOTICES: dict[str, tuple[str, str]] = {
 _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "closed": ("工单已标记结案。", "info"),
     "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或超 24h 无追问自动结案）；后台正自动扫描可沉淀的 1. 标准模板。", "info"),
-    "replied-closed": ("微信回复已发送，且工单已结案。", "info"),
-    "replied-draft": ("微信回复已发送，并已生成 1. 标准模板草稿，请前往「标准模板」查看审核。", "info"),
-    "replied-closed-draft": ("微信回复已发送、工单已结案，并已生成 1. 标准模板草稿。", "info"),
     "draft-created": ("已生成 1. 标准模板草稿，请前往「标准模板」查看审核。", "info"),
     "quota-blocked": ("已超 48 小时互动窗口或已达 5 条发送上限，无法通过接口发信，请前往微信公众号后台回复。", "error"),
     "send-failed": ("微信客服消息发送失败（工单状态未变更），请检查错误或前往微信公众号后台回复。", "error"),
@@ -1694,7 +1724,7 @@ def _admin_dashboard(
             tag="实时存储数据",
             snapshot=snapshot,
         )
-        + (f'<p class="form-notice" role="status">{_escape(notice)}</p>' if notice else "")
+        + render_notice_html(notice)
         + render_admin_overview(analytics, reply_mode_text=_reply_mode(pipeline))
         + _admin_allowlist_panel(store, pipeline, metrics)
     )
@@ -1706,7 +1736,7 @@ def _admin_dashboard(
         script=_ADMIN_ALLOWLIST_SCRIPT,
         theme=theme,
         current_path=current_path,
-        open_case_counts=_open_case_counts(store),
+        open_case_counts=_open_case_counts_from_analytics(analytics.get("open_cases"), store),
     )
 
 
@@ -1718,6 +1748,8 @@ def _librarian_dashboard(
     before: int | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    explicit_cases_page: bool = False,
+    focus_case: int | None = None,
     closed_page: int = 1,
     inbox_page: int = 1,
     active_view: str = "all",
@@ -1733,6 +1765,17 @@ def _librarian_dashboard(
     can_close = principal.has_permission(PERM_CLOSE_CASE)
     can_draft = principal.has_permission(PERM_DRAFT_PRESET)
     analytics = store.dashboard_librarian_analytics(include_closed=show_closed)
+    if focus_case is not None and not explicit_cases_page:
+        raw_todo = analytics.get("open_todo")
+        if isinstance(raw_todo, Sequence) and not isinstance(raw_todo, (str, bytes)):
+            for idx, item in enumerate(raw_todo):
+                if isinstance(item, Mapping):
+                    try:
+                        if int(item.get("case_id", 0)) == focus_case:
+                            cases_page = (idx // safe_page_size) + 1
+                            break
+                    except (TypeError, ValueError, OverflowError):
+                        continue
     inbox_total = store.count_librarian_inbox(hide_auto_replied=hide_auto_replied)
     analytics["inbox_count"] = inbox_total
     inbox_html = (
@@ -1790,7 +1833,7 @@ def _librarian_dashboard(
         script=_LIBRARIAN_TABS_SCRIPT,
         theme=theme,
         current_path=current_path,
-        open_case_counts=_open_case_counts(store),
+        open_case_counts=_open_case_counts_from_analytics(analytics.get("open_counts"), store),
     )
 
 
@@ -1880,6 +1923,34 @@ def _redirect_users(result: str) -> RedirectResponse:
         status_code=303,
         headers=_SECURITY_HEADERS,
     )
+
+
+def _librarian_redirect_kwargs(
+    form: Mapping[str, str],
+    query_params: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    def _pick(key: str, default: str = "") -> str:
+        raw = form.get(key)
+        if raw is not None and raw.strip():
+            return raw.strip()
+        if query_params is not None:
+            qraw = query_params.get(key)
+            if qraw is not None and qraw.strip():
+                return qraw.strip()
+        return default
+
+    view = _pick("view", "all").lower()
+    if view not in _VALID_LIBRARIAN_VIEWS:
+        view = "all"
+    return {
+        "view": view,
+        "show_closed": _pick("show").lower() == "all",
+        "hide_auto_replied": _pick("inbox_filter").lower() == "unreplied",
+        "page_size": normalize_page_size(_pick("page_size"), default=PAGE_SIZE),
+        "cases_page": _parse_positive_page(_pick("cases_page")),
+        "closed_page": _parse_positive_page(_pick("closed_page")),
+        "inbox_page": _parse_positive_page(_pick("inbox_page")),
+    }
 
 
 def _redirect_librarian(
@@ -2432,7 +2503,6 @@ def create_dashboard_router(
         err_code = request.query_params.get("err", "").strip()
         err_map = {
             "invalid": "账号或密码错误，或该账号已被停用。",
-            "disabled": "该账号已被停用，请联系管理员。",
             "rate-limited": "登录失败次数过多，请 5 分钟后再试。",
         }
         theme = _theme_from_request(request)
@@ -2580,6 +2650,18 @@ def create_dashboard_router(
             after_id=after_id,
             limit=limit,
         )
+        raw_items = payload.get("items")
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                cid = item.get("case_id")
+                target_url = str(item.get("target_url") or "")
+                if cid is not None and "focus_case=" not in target_url:
+                    try:
+                        item["target_url"] = build_case_target_url(int(cid))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian")
@@ -2613,7 +2695,18 @@ def create_dashboard_router(
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
         hide_auto_replied = request.query_params.get("inbox_filter", "").strip().lower() == "unreplied"
         page_size, explicit_page_size = _page_size_from_request(request)
-        cases_page = _parse_positive_page(request.query_params.get("cases_page"))
+        raw_cases_page = request.query_params.get("cases_page")
+        explicit_cases_page = bool(raw_cases_page is not None and raw_cases_page.strip())
+        cases_page = _parse_positive_page(raw_cases_page)
+        focus_case: int | None = None
+        raw_focus_case = (request.query_params.get("focus_case") or "").strip()
+        if raw_focus_case:
+            try:
+                parsed_focus = int(raw_focus_case)
+            except ValueError:
+                parsed_focus = 0
+            if 1 <= parsed_focus <= _MAX_SQLITE_INTEGER:
+                focus_case = parsed_focus
         closed_page = _parse_positive_page(request.query_params.get("closed_page"))
         inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
         result = request.query_params.get("result", "").strip().lower()
@@ -2625,6 +2718,8 @@ def create_dashboard_router(
                 before=before,
                 page_size=page_size,
                 cases_page=cases_page,
+                explicit_cases_page=explicit_cases_page,
+                focus_case=focus_case,
                 closed_page=closed_page,
                 inbox_page=inbox_page,
                 active_view=active_view,
@@ -2644,7 +2739,7 @@ def create_dashboard_router(
                 httponly=True,
                 secure=True,
                 samesite="lax",
-                path="/dashboard",
+                path="/dashboard/",
             )
         return resp
 
@@ -2784,7 +2879,7 @@ def create_dashboard_router(
                 httponly=True,
                 secure=True,
                 samesite="lax",
-                path="/dashboard",
+                path="/dashboard/",
             )
         return resp
 
@@ -2802,7 +2897,7 @@ def create_dashboard_router(
             return error or _plain_error(403, "permission denied")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=16384, max_fields=12)
+        form = await _read_form(request, max_bytes=16384, max_fields=16)
         if form is None:
             return _plain_error(400, "invalid form")
         pipeline = getattr(request.app.state, "support_pipeline", None)
@@ -2810,24 +2905,21 @@ def create_dashboard_router(
         if pipeline is None or store is None:
             return _plain_error(503, "dashboard data unavailable")
 
-        view = form.get("view", "all").strip().lower()
-        if view not in _VALID_LIBRARIAN_VIEWS:
-            view = "all"
-        show_closed = form.get("show", "").strip().lower() == "all"
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
         if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
-            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
+            return _redirect_librarian("invalid", **redir_kw)
 
         reply_text = form.get("reply_text", "").strip()
         if not _valid_reply_text(reply_text):
-            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
+            return _redirect_librarian("invalid", **redir_kw)
 
         target = store.get_staff_case_target(case_id)
         if target is None:
-            return _redirect_librarian("not-found", view=view, show_closed=show_closed)
+            return _redirect_librarian("not-found", **redir_kw)
 
         quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
         if not quota.get("can_reply"):
-            return _redirect_librarian("quota-blocked", view=view, show_closed=show_closed)
+            return _redirect_librarian("quota-blocked", **redir_kw)
 
         delivery = await pipeline.deliver_staff_reply(
             account_id=target["account_id"],
@@ -2838,23 +2930,24 @@ def create_dashboard_router(
             trigger_kind="staff_case_reply",
         )
         if not delivery.get("ok"):
-            return _redirect_librarian("send-failed", view=view, show_closed=show_closed)
+            return _redirect_librarian("send-failed", **redir_kw)
 
         store.mark_staff_case_replied(case_id, reply_text, operator_username=principal.username)
 
-        catalog = _active_preset_catalog(request)
-        question = target["latest_message"] or target["summary"]
-        background_tasks.add_task(
-            _auto_scan_preset_draft_sync,
-            store=store,
-            catalog=catalog,
-            question=question,
-            staff_reply=reply_text,
-            created_by=principal.username,
-            source_case_id=case_id,
-            llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
-        )
-        return _redirect_librarian("replied", view=view, show_closed=show_closed)
+        if principal.has_permission(PERM_DRAFT_PRESET):
+            catalog = _active_preset_catalog(request)
+            question = target["latest_message"] or target["summary"]
+            background_tasks.add_task(
+                _auto_scan_preset_draft_sync,
+                store=store,
+                catalog=catalog,
+                question=question,
+                staff_reply=reply_text,
+                created_by=principal.username,
+                source_case_id=case_id,
+                llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+            )
+        return _redirect_librarian("replied", **redir_kw)
 
     @router.post("/dashboard/librarian/cases/{case_id}/draft-preset")
     async def draft_preset_from_case(request: Request, case_id: int) -> Response:
@@ -2866,22 +2959,19 @@ def create_dashboard_router(
             return error or _plain_error(403, "permission denied")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request)
+        form = await _read_form(request, max_fields=16)
         if form is None:
             return _plain_error(400, "invalid form")
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
 
-        view = form.get("view", "all").strip().lower()
-        if view not in _VALID_LIBRARIAN_VIEWS:
-            view = "all"
-        show_closed = form.get("show", "").strip().lower() == "all"
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
         if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
-            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
+            return _redirect_librarian("invalid", **redir_kw)
         target = store.get_staff_case_target(case_id)
         if target is None:
-            return _redirect_librarian("not-found", view=view, show_closed=show_closed)
+            return _redirect_librarian("not-found", **redir_kw)
 
         matched = await asyncio.to_thread(store.get_staff_case_with_messages, case_id)
         staff_reply = ""
@@ -2889,7 +2979,7 @@ def create_dashboard_router(
             staff_msgs = [str(m.get("content") or "").strip() for m in matched.get("messages", []) if m.get("sender_role") == "staff" and str(m.get("content") or "").strip()]
             staff_reply = staff_msgs[-1] if staff_msgs else str(matched.get("resolution_note") or "").strip()
         if not staff_reply:
-            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
+            return _redirect_librarian("invalid", **redir_kw)
 
         catalog = _active_preset_catalog(request)
         question = target["latest_message"] or target["summary"]
@@ -2914,7 +3004,7 @@ def create_dashboard_router(
             ai_generation_note=proposal.note,
             created_by=principal.username,
         )
-        return _redirect_librarian("draft-created", view=view, show_closed=show_closed)
+        return _redirect_librarian("draft-created", **redir_kw)
 
     @router.post("/dashboard/admin/triage/{run_id}/feedback")
     async def save_triage_feedback(request: Request, run_id: int) -> Response:
@@ -3012,24 +3102,7 @@ def create_dashboard_router(
         if pipeline is None or store is None:
             return _plain_error(503, "dashboard data unavailable")
 
-        view = form.get("view", "all").strip().lower()
-        if view not in _VALID_LIBRARIAN_VIEWS:
-            view = "all"
-        show_closed = form.get("show", "").strip().lower() == "all"
-        hide_auto_replied = form.get("inbox_filter", "").strip().lower() == "unreplied"
-        page_size = normalize_page_size(form.get("page_size"), default=PAGE_SIZE)
-        cases_page = _parse_positive_page(form.get("cases_page"))
-        closed_page = _parse_positive_page(form.get("closed_page"))
-        inbox_page = _parse_positive_page(form.get("inbox_page"))
-        redir_kw: dict[str, Any] = {
-            "view": view,
-            "show_closed": show_closed,
-            "hide_auto_replied": hide_auto_replied,
-            "page_size": page_size,
-            "cases_page": cases_page,
-            "closed_page": closed_page,
-            "inbox_page": inbox_page,
-        }
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
         if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
             return _redirect_librarian("invalid", **redir_kw)
 
@@ -3071,19 +3144,20 @@ def create_dashboard_router(
                 operator_username=principal.username,
             )
 
-        catalog = _active_preset_catalog(request)
-        question = str(target.get("content") or "")
-        background_tasks.add_task(
-            _auto_scan_preset_draft_sync,
-            store=store,
-            catalog=catalog,
-            question=question,
-            staff_reply=reply_text,
-            created_by=principal.username,
-            source_case_id=linked_case_id,
-            source_event_seq=event_seq,
-            llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
-        )
+        if principal.has_permission(PERM_DRAFT_PRESET):
+            catalog = _active_preset_catalog(request)
+            question = str(target.get("content") or "")
+            background_tasks.add_task(
+                _auto_scan_preset_draft_sync,
+                store=store,
+                catalog=catalog,
+                question=question,
+                staff_reply=reply_text,
+                created_by=principal.username,
+                source_case_id=linked_case_id,
+                source_event_seq=event_seq,
+                llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+            )
         return _redirect_librarian("replied", **redir_kw)
 
     @router.post("/dashboard/librarian/cases/{case_id}/close")
@@ -3096,36 +3170,33 @@ def create_dashboard_router(
             return error or _plain_error(403, "permission denied")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=8192)
+        form = await _read_form(request, max_bytes=8192, max_fields=16)
         if form is None:
             return _plain_error(400, "invalid form")
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
 
-        view = form.get("view", "all").strip().lower()
-        if view not in _VALID_LIBRARIAN_VIEWS:
-            view = "all"
-        show_closed = form.get("show", "").strip().lower() == "all"
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
         if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
-            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
+            return _redirect_librarian("invalid", **redir_kw)
         if form.get("confirm") != "yes":
-            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
+            return _redirect_librarian("invalid", **redir_kw)
         resolution_note = form.get("resolution_note", "").strip()
         if not _valid_resolution_note(resolution_note):
-            return _redirect_librarian("invalid", view=view, show_closed=show_closed)
+            return _redirect_librarian("invalid", **redir_kw)
 
         target = store.get_staff_case_target(case_id)
         if target is None or target.get("status") not in ("open", "replied"):
-            return _redirect_librarian("not-found", view=view, show_closed=show_closed)
+            return _redirect_librarian("not-found", **redir_kw)
         closed = store.close_staff_case(
             case_id,
             resolution_note=resolution_note,
             closed_by=principal.username,
         )
         if closed is None or closed.status != "closed":
-            return _redirect_librarian("not-found", view=view, show_closed=show_closed)
-        return _redirect_librarian("closed", view=view, show_closed=show_closed)
+            return _redirect_librarian("not-found", **redir_kw)
+        return _redirect_librarian("closed", **redir_kw)
 
     @router.get("/dashboard/admin")
     async def admin_dashboard(request: Request) -> Response:
@@ -3256,7 +3327,7 @@ def create_dashboard_router(
             return error
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form_multidict(request, max_bytes=32768, max_fields=256)
+        form = await _read_form_multidict(request, max_bytes=131072, max_fields=256)
         if form is None:
             return _plain_error(400, "invalid form")
         filenames = [name.strip() for name in (form.get("filename") or []) if name.strip()]
@@ -3311,7 +3382,7 @@ def create_dashboard_router(
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form_multidict(request, max_bytes=32768, max_fields=256)
+        form = await _read_form_multidict(request, max_bytes=131072, max_fields=256)
         if form is None:
             return _plain_error(400, "invalid form")
         filenames = [name.strip() for name in (form.get("filename") or []) if name.strip()]
@@ -3408,7 +3479,7 @@ def create_dashboard_router(
                 footer="编辑暂存文档",
                 extra_css=RAG_DOCS_EXTRA_CSS,
                 theme=_theme_from_request(request),
-                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                current_path=f"/dashboard/admin/rag/staged/edit?filename={quote(clean_name, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
@@ -3479,7 +3550,7 @@ def create_dashboard_router(
                 footer="编辑暂存文档",
                 extra_css=RAG_DOCS_EXTRA_CSS,
                 theme=_theme_from_request(request),
-                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                current_path=f"/dashboard/admin/rag/staged/edit?filename={quote(clean_name, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
@@ -3609,7 +3680,7 @@ def create_dashboard_router(
                 footer="编辑固定答案卡片",
                 extra_css=RAG_DOCS_EXTRA_CSS,
                 theme=_theme_from_request(request),
-                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                current_path=f"/dashboard/admin/rag/presets/edit?preset_id={quote(preset.preset_id, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
             ),
             status_code=status_code,
@@ -3883,7 +3954,22 @@ def create_dashboard_router(
         tab = request.query_params.get("tab", "draft").strip().lower()
         if tab not in _VALID_PRESET_TABS:
             tab = "draft"
-        drafts = store.list_preset_drafts(limit=100)
+        drafts = (
+            store.list_preset_drafts(status=tab, limit=100)
+            if tab in ("draft", "published", "rejected")
+            else []
+        )
+        if hasattr(store, "count_preset_drafts_by_status"):
+            raw_status_counts = store.count_preset_drafts_by_status()
+            status_counts = {
+                s: max(0, int(raw_status_counts.get(s, 0)))
+                for s in ("draft", "published", "rejected")
+            }
+        else:
+            status_counts = {
+                s: len(store.list_preset_drafts(status=s, limit=1000))
+                for s in ("draft", "published", "rejected")
+            }
         catalog = _active_preset_catalog(request)
         notice, notice_kind = _PRESET_RESULT_NOTICES.get(
             request.query_params.get("result", "").strip().lower(),
@@ -3902,6 +3988,7 @@ def create_dashboard_router(
                 can_review=principal.has_permission(PERM_REVIEW_PRESET),
                 notice=notice,
                 notice_kind=notice_kind,
+                status_counts=status_counts,
             )
         )
         return _response(
@@ -4295,10 +4382,36 @@ def create_dashboard_router(
                 dynamic_presets_dir=ws.dynamic_presets_dir,
             )
             corpus_gap_warnings = validation.corpus_gap_warnings
-        history_reports = await asyncio.to_thread(ws.list_reports, limit=20)
-        active_report = await asyncio.to_thread(ws.load_report, report_id or None)
-        running_job = ws.get_running_job()
-        candidates = await asyncio.to_thread(ws.load_cached_candidates)
+        def _count_report_files() -> int:
+            reports_dir = getattr(ws, "reports_dir", None)
+            if not isinstance(reports_dir, Path) or not reports_dir.is_dir():
+                return 0
+            return min(20, sum(1 for _ in reports_dir.glob("*.json")))
+
+        def _count_cached_candidates() -> int:
+            cand_path = getattr(ws, "candidates_path", None)
+            if not isinstance(cand_path, Path) or not cand_path.is_file():
+                return 0
+            try:
+                return sum(1 for line in cand_path.read_text(encoding="utf-8").splitlines() if line.strip())
+            except OSError:
+                return 0
+
+        if tab == "runs":
+            history_reports = await asyncio.to_thread(ws.list_reports, limit=20)
+            active_report = await asyncio.to_thread(ws.load_report, report_id or None)
+            running_job = ws.get_running_job()
+        else:
+            report_count = await asyncio.to_thread(_count_report_files)
+            history_reports = [{} for _ in range(report_count)]
+            active_report = None
+            running_job = None
+
+        if tab == "candidates":
+            candidates = await asyncio.to_thread(ws.load_cached_candidates)
+        else:
+            cand_count = await asyncio.to_thread(_count_cached_candidates)
+            candidates = [{} for _ in range(cand_count)]
 
         prefill_case: dict[str, Any] | None = None
         prefill_q = (request.query_params.get("prefill_q") or "").strip()
@@ -4568,7 +4681,7 @@ def create_dashboard_router(
                 footer="评测工作台",
                 extra_css=EVAL_EXTRA_CSS,
                 theme=_theme_from_request(request),
-                current_path=_current_path_from_request(request, default="/dashboard/eval?tab=sandbox"),
+                current_path="/dashboard/eval?tab=sandbox",
                 open_case_counts=_open_case_counts(_store_from_request(request)),
             ),
             headers=_PAGE_SECURITY_HEADERS,
@@ -4828,7 +4941,7 @@ def create_dashboard_router(
                 footer="模型配置",
                 extra_css=MODELS_EXTRA_CSS,
                 theme=_theme_from_request(request),
-                current_path=_current_path_from_request(request, default="/dashboard/admin/models"),
+                current_path="/dashboard/admin/models",
                 open_case_counts=_open_case_counts(_store_from_request(request)),
             ),
             headers=_PAGE_SECURITY_HEADERS,

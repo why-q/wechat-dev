@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from html import escape
 
 from .db import SupportStore
+from .shared import escape_html
 
 PAGE_SIZE = 50
 MIN_PAGE_SIZE = 5
@@ -62,10 +62,6 @@ _HANDOFF_TRIGGER_KINDS = frozenset(
         "staff_case_reopened",
     }
 )
-
-
-def _esc(value: object) -> str:
-    return escape(str(value), quote=True)
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -240,8 +236,8 @@ def _render_auto_replies(row: Mapping[str, object]) -> str:
         meta = " · ".join(meta_parts)
         parts.append(
             f'<div class="{cls}">'
-            f'<span class="inbox-auto-reply-meta">{_esc(meta)}</span>'
-            f'<p class="inbox-auto-reply-body">{_esc(content)}</p>'
+            f'<span class="inbox-auto-reply-meta">{escape_html(meta)}</span>'
+            f'<p class="inbox-auto-reply-body">{escape_html(content)}</p>'
             "</div>"
         )
     if not parts:
@@ -265,7 +261,7 @@ def _render_staff_replies(row: Mapping[str, object]) -> str:
         who = f"{operator} {hm}" if hm else operator
         status = str(rep.get("status") or "").strip().lower()
         prefix = "发送失败" if status == "failed" else "已回复"
-        parts.append(f'<p class="inbox-reply-log">{prefix}（{_esc(who)}）：{_esc(content)}</p>')
+        parts.append(f'<p class="inbox-reply-log">{prefix}（{escape_html(who)}）：{escape_html(content)}</p>')
     return "".join(parts)
 
 
@@ -307,18 +303,23 @@ def _render_inbox_reply_control(
             extra_hidden += f'<input type="hidden" name="cases_page" value="{int(cases_page)}">'
         if closed_page > 1:
             extra_hidden += f'<input type="hidden" name="closed_page" value="{int(closed_page)}">'
+        hint_html = (
+            '<span class="panel-note">后台自动扫描是否可沉淀为 1. 标准模板</span>'
+            if can_draft_preset
+            else '<span class="panel-note">直接通过微信客服接口发送给读者</span>'
+        )
         return (
             '<details class="inbox-reply-details">'
-            f"<summary>{_esc(summary_text)}</summary>"
+            f"<summary>{escape_html(summary_text)}</summary>"
             f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply">'
-            f'<input type="hidden" name="view" value="{_esc(active_view)}">'
+            f'<input type="hidden" name="view" value="{escape_html(active_view)}">'
             f'<input type="hidden" name="show" value="{show_val}">'
             f'<input type="hidden" name="inbox_filter" value="{filter_val}">'
             f"{extra_hidden}"
             '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
             'required placeholder="输入要直接发送给读者的微信回复（≤1800字节）"></textarea>'
             '<div class="reply-form-actions">'
-            '<span class="panel-note">后台自动扫描是否可沉淀为 1. 标准模板</span>'
+            f"{hint_html}"
             '<button class="button button--xs" type="submit">发送微信回复</button>'
             "</div>"
             "</form>"
@@ -431,7 +432,7 @@ def render_inbox(
                 content = "[紧急消息]"
         elif msg_type and msg_type != "text":
             type_label = _NON_TEXT_TYPES.get(msg_type, "其他消息")
-            badge_html = f'<span class="badge muted">{_esc(type_label)}</span>'
+            badge_html = f'<span class="badge muted">{escape_html(type_label)}</span>'
             if not content:
                 content = f"[{type_label}]"
         elif not content:
@@ -475,8 +476,8 @@ def render_inbox(
         auto_attr = "1" if is_auto_replied else "0"
         items.append(
             f'<li class="case-row case-row--compact" data-auto-replied="{auto_attr}">'
-            f'<time class="inbox-time" datetime="{_esc(iso_time)}" title="{_esc(full_time)}">{_esc(short_time)}</time>'
-            f'<p class="inbox-text" title="{_esc(content)}">{badge_html}{_esc(content)}</p>'
+            f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">{escape_html(short_time)}</time>'
+            f'<p class="inbox-text" title="{escape_html(content)}">{badge_html}{escape_html(content)}</p>'
             f"{state_html}"
             f"{reply_logs_html}"
             f"{reply_control_html}"
