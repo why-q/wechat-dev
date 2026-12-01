@@ -43,6 +43,7 @@ from .model_config import SLOT_EVAL_JUDGE, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CH
 from .preset_workflow import OpenAICompatiblePresetLLM
 from .presets import PresetCatalog
 from .responder import SupportResponder
+from .runtime_logs import override_log_store
 from .shared import atomic_write_text
 
 RETRIEVAL_HIT_RATE_GATE = 0.90
@@ -167,12 +168,13 @@ def run_retrieval_eval(
     active_retriever = retriever
     if active_retriever is None and eligible:
         env_map = os.environ if env is None else env
-        active_retriever = _build_retrieval_retriever(
-            index_dir=Path(index_dir),
-            env=env_map,
-            top_k=top_k,
-            model_router=model_router,
-        )
+        with override_log_store(None):
+            active_retriever = _build_retrieval_retriever(
+                index_dir=Path(index_dir),
+                env=env_map,
+                top_k=top_k,
+                model_router=model_router,
+            )
 
     evaluated = 0
     hits = 0
@@ -235,7 +237,8 @@ def run_retrieval_eval(
                 sleep_fn(min(15.0, backoff_base * (2 ** (attempt - 2))))
             started = time.monotonic()
             try:
-                raw_items = list(active_retriever.retrieve(query_text))
+                with override_log_store(None):
+                    raw_items = list(active_retriever.retrieve(query_text))
                 duration_ms = round((time.monotonic() - started) * 1000, 1)
                 last_exc = None
                 break
@@ -575,43 +578,44 @@ def run_e2e_eval(
     corpus_path = Path(corpus_dir)
     dynamic_corpus_path = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
     dynamic_path = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
-    preset_catalog = PresetCatalog.from_corpus_dirs(corpus_path, dynamic_path)
+    with override_log_store(None):
+        preset_catalog = PresetCatalog.from_corpus_dirs(corpus_path, dynamic_path)
 
-    if decision_client is not None:
-        active_decision_client = decision_client
-    elif model_router is not None:
-        active_decision_client = None
-    else:
-        active_decision_client = _maybe_build_decision_client(env_map)
+        if decision_client is not None:
+            active_decision_client = decision_client
+        elif model_router is not None:
+            active_decision_client = None
+        else:
+            active_decision_client = _maybe_build_decision_client(env_map)
 
-    active_knowledge_responder = (
-        knowledge_responder
-        if knowledge_responder is not None
-        else _maybe_build_knowledge_responder(
-            index_dir=Path(index_dir),
-            env=env_map,
-            model_router=model_router,
+        active_knowledge_responder = (
+            knowledge_responder
+            if knowledge_responder is not None
+            else _maybe_build_knowledge_responder(
+                index_dir=Path(index_dir),
+                env=env_map,
+                model_router=model_router,
+            )
         )
-    )
-    if judge_llm is not None:
-        active_judge_llm: Any = judge_llm
-    elif use_judge and model_router is not None:
-        active_judge_llm = (
-            lambda sys_p, usr_p: model_router.chat_json(
-                SLOT_EVAL_JUDGE,
-                system_prompt=sys_p,
-                user_prompt=usr_p,
-            )[0]
+        if judge_llm is not None:
+            active_judge_llm: Any = judge_llm
+        elif use_judge and model_router is not None:
+            active_judge_llm = (
+                lambda sys_p, usr_p: model_router.chat_json(
+                    SLOT_EVAL_JUDGE,
+                    system_prompt=sys_p,
+                    user_prompt=usr_p,
+                )[0]
+            )
+        elif use_judge:
+            active_judge_llm = OpenAICompatiblePresetLLM(env=env_map)
+        else:
+            active_judge_llm = None
+        clarify_generator = (
+            getattr(active_knowledge_responder, "generate_clarify_question", None)
+            if active_knowledge_responder is not None
+            else None
         )
-    elif use_judge:
-        active_judge_llm = OpenAICompatiblePresetLLM(env=env_map)
-    else:
-        active_judge_llm = None
-    clarify_generator = (
-        getattr(active_knowledge_responder, "generate_clarify_question", None)
-        if active_knowledge_responder is not None
-        else None
-    )
 
     max_attempts = 1 + max(0, int(retry_errors))
     max_concurrency = max(1, int(concurrency))
@@ -860,7 +864,8 @@ def run_e2e_eval(
         tasks = [_eval_one(idx, case) for idx, case in enumerate(cases, start=1)]
         return list(await asyncio.gather(*tasks))
 
-    case_records = asyncio.run(_run_all())
+    with override_log_store(None):
+        case_records = asyncio.run(_run_all())
 
     evaluated = 0
     passed_cases = 0

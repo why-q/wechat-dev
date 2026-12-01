@@ -14,6 +14,7 @@ from support_backend.runtime_logs import (
     RuntimeLogHub,
     format_exception_detail,
     mask_reader_id,
+    override_log_store,
     sanitize_log_detail,
     sanitize_log_text,
 )
@@ -328,6 +329,61 @@ class RuntimeLogHubAndRedactionTest(unittest.TestCase):
                 self.assertEqual(filtered[0].event, "evt.2")
             finally:
                 store.close()
+
+    def test_override_log_store_isolates_attached_store_and_buffer_across_asyncio_to_thread(self) -> None:
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prod_store = SupportStore(Path(tmp) / "prod.db")
+            alt_store = SupportStore(Path(tmp) / "alt.db")
+            explicit_store = SupportStore(Path(tmp) / "explicit.db")
+            hub = RuntimeLogHub()
+            hub.attach_store(prod_store)
+            logger = logging.getLogger("test.runtime_logs.override")
+            logger.setLevel(logging.DEBUG)
+            logger.propagate = False
+            handler = RuntimeLogHandler(hub)
+            logger.addHandler(handler)
+            try:
+                async def _emit_in_worker() -> None:
+                    await asyncio.to_thread(
+                        hub.emit,
+                        "warning",
+                        "llm",
+                        "llm.candidate_failed",
+                        "sandbox failure",
+                        also_stdlib=False,
+                    )
+                    await asyncio.to_thread(logger.warning, "stdlib warning inside override")
+
+                with override_log_store(None):
+                    snap = hub.emit("error", "tier2", "tier2.invalid_json", "suppressed", also_stdlib=False)
+                    self.assertIsNotNone(snap)
+                    assert snap is not None
+                    self.assertEqual(snap.log_id, 0)
+                    asyncio.run(_emit_in_worker())
+                    # Explicit store=... still writes to that explicit store (e.g. sandbox temp DB).
+                    hub.emit("info", "responder", "triage.ok", "explicit target", store=explicit_store, also_stdlib=False)
+                    # Nested override can redirect to a custom store and restore outer None on exit.
+                    with override_log_store(alt_store):
+                        hub.emit("info", "llm", "llm.redirected", "alt target", also_stdlib=False)
+                    hub.emit("warning", "llm", "llm.after_nested", "still suppressed", also_stdlib=False)
+
+                self.assertEqual(prod_store.query_system_logs()["total"], 0)
+                self.assertEqual(hub.buffered_logs(), [])
+                self.assertEqual(explicit_store.query_system_logs()["total"], 1)
+                self.assertEqual(alt_store.query_system_logs()["total"], 1)
+
+                # Exiting override_log_store restores normal persistence to attached prod_store.
+                hub.emit("info", "llm", "llm.prod_restored", "prod resumes", also_stdlib=False)
+                self.assertEqual(prod_store.query_system_logs()["total"], 1)
+                self.assertEqual(prod_store.query_system_logs()["items"][0].event, "llm.prod_restored")
+            finally:
+                logger.removeHandler(handler)
+                hub.detach_store(prod_store)
+                prod_store.close()
+                alt_store.close()
+                explicit_store.close()
 
 
 if __name__ == "__main__":

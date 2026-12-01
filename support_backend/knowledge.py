@@ -669,6 +669,17 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return extract_json_object(raw_text)
 
 
+def _is_real_index(obj: Any) -> bool:
+    """Return True only for a real LlamaIndex BaseIndex (never MagicMock or test stubs)."""
+    if obj is None:
+        return False
+    try:
+        from llama_index.core.indices.base import BaseIndex
+    except ModuleNotFoundError:
+        return False
+    return isinstance(obj, BaseIndex)
+
+
 class Tier2KnowledgeResponder:
     """Retrieves from `0.`-only index and generates verified citation-grounded answers."""
 
@@ -737,6 +748,7 @@ class Tier2KnowledgeResponder:
             if model_router is not None and hasattr(model_router, "registry")
             else None
         )
+        self._index: Any = index if _is_real_index(index) else None
         self._retriever = index.as_retriever(similarity_top_k=self.top_k)
         self._llm = llm
 
@@ -749,9 +761,10 @@ class Tier2KnowledgeResponder:
 
         router = getattr(self, "_model_router", None)
         env_map = os.environ if getattr(self, "_env", None) is None else self._env
-        embed_model = self._embed_model
-        new_sig = getattr(self, "_embed_signature", None)
-        new_version = getattr(self, "_router_version", None)
+        with self._lock:
+            embed_model = self._embed_model
+            new_sig = getattr(self, "_embed_signature", None)
+            new_version = getattr(self, "_router_version", None)
 
         try:
             resolved_cfg = _resolve_knowledge_config(
@@ -773,7 +786,7 @@ class Tier2KnowledgeResponder:
                 if router is not None and hasattr(router, "registry")
                 else None
             )
-            if candidate_sig != new_sig or (
+            if embed_model is None or candidate_sig != new_sig or (
                 current_version is not None and current_version != new_version
             ):
                 embed_model = _build_embed_model(
@@ -796,6 +809,7 @@ class Tier2KnowledgeResponder:
             self._embed_signature = new_sig
             self._router_version = new_version
             self.index_dir = target
+            self._index = index if _is_real_index(index) else None
             self._retriever = new_retriever
 
     def generate_clarify_question(self, question: str, system_prompt: str) -> str:
@@ -814,18 +828,34 @@ class Tier2KnowledgeResponder:
         from llama_index.core.base.llms.types import ChatMessage, MessageRole
 
         with self._lock:
-            resp = self._llm.chat(
-                [
-                    ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
-                    ChatMessage(role=MessageRole.USER, content=question),
-                ]
-            )
+            llm = self._llm
+        resp = llm.chat(
+            [
+                ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
+                ChatMessage(role=MessageRole.USER, content=question),
+            ]
+        )
         return str(getattr(resp.message, "content", None) or resp)
+
+    def _resolve_real_index_locked(self) -> Any | None:
+        real_index = getattr(self, "_index", None)
+        if _is_real_index(real_index):
+            return real_index
+        retriever = getattr(self, "_retriever", None)
+        cand_index = getattr(retriever, "_index", None) if retriever is not None else None
+        if _is_real_index(cand_index):
+            self._index = cand_index
+            return cand_index
+        return None
 
     def _clear_embed_model_locked(self) -> None:
         self._embed_model = None
         self._embed_signature = None
         self._router_version = None
+        real_index = self._resolve_real_index_locked()
+        if real_index is not None:
+            self._retriever = None
+            return
         retriever = getattr(self, "_retriever", None)
         if retriever is not None and hasattr(retriever, "_embed_model"):
             retriever._embed_model = None
@@ -856,7 +886,7 @@ class Tier2KnowledgeResponder:
             return
 
         candidate_sig = resolved_cfg.embed_signature
-        if candidate_sig != getattr(self, "_embed_signature", None):
+        if candidate_sig != getattr(self, "_embed_signature", None) or getattr(self, "_retriever", None) is None:
             new_embed = _build_embed_model(
                 resolved_cfg,
                 model_router=router,
@@ -870,11 +900,19 @@ class Tier2KnowledgeResponder:
                 pass
             self._embed_model = new_embed
             self._embed_signature = candidate_sig
-            if hasattr(self._retriever, "_embed_model"):
-                self._retriever._embed_model = new_embed
-            retriever_index = getattr(self._retriever, "_index", None)
-            if retriever_index is not None and hasattr(retriever_index, "_embed_model"):
-                retriever_index._embed_model = new_embed
+            real_index = self._resolve_real_index_locked()
+            if real_index is not None:
+                self._retriever = real_index.as_retriever(
+                    similarity_top_k=self.top_k,
+                    embed_model=new_embed,
+                )
+            else:
+                retriever = getattr(self, "_retriever", None)
+                if retriever is not None and hasattr(retriever, "_embed_model"):
+                    retriever._embed_model = new_embed
+                retriever_index = getattr(retriever, "_index", None) if retriever is not None else None
+                if retriever_index is not None and hasattr(retriever_index, "_embed_model"):
+                    retriever_index._embed_model = new_embed
         self._router_version = current_version
 
     def query(
@@ -892,100 +930,107 @@ class Tier2KnowledgeResponder:
         router = getattr(self, "_model_router", None)
         with self._lock:
             self._refresh_embed_model_if_needed_locked(router)
+            retriever = self._retriever
+            llm = self._llm
+            if retriever is None:
+                raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用")
+
+        try:
+            retrieved = retriever.retrieve(search_query)
+        except ModelRouterError as exc:
+            if exc.code == "slot_unconfigured":
+                with self._lock:
+                    if self._retriever is retriever:
+                        self._clear_embed_model_locked()
+                raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用") from None
+            raise KnowledgeError(
+                "embedding_retrieval_failed",
+                "向量检索阶段失败",
+                detail_code=exc.code,
+            ) from None
+        except Exception as exc:
+            raise KnowledgeError(
+                "embedding_retrieval_failed",
+                "向量检索阶段失败",
+                detail_code=_safe_exc_code(exc),
+            ) from None
+
+        selected = [
+            item
+            for item in retrieved
+            if getattr(item, "score", None) is not None and float(item.score) >= self.min_score
+        ]
+        candidates_meta: list[dict[str, Any]] = []
+        for item in retrieved:
+            node = getattr(item, "node", item)
+            meta = getattr(node, "metadata", {}) or {}
+            raw_score = getattr(item, "score", None)
+            score_val = round(float(raw_score), 4) if raw_score is not None else None
+            candidates_meta.append(
+                {
+                    "doc_title": str(meta.get("doc_title") or meta.get("file_name") or "公开资料"),
+                    "section_title": str(meta.get("section_title") or meta.get("header_path") or "正文"),
+                    "score": score_val,
+                    "passed": score_val is not None and score_val >= self.min_score,
+                }
+            )
+        log_debug(
+            "tier2",
+            "tier2.retrieved",
+            f"Tier 2 向量检索完成：召回 {len(retrieved)} 条，过阈 {len(selected)} 条",
+            detail={
+                "retrieved_count": len(retrieved),
+                "passed_count": len(selected),
+                "top_k": self.top_k,
+                "min_score": self.min_score,
+                "candidates": candidates_meta,
+            },
+        )
+        if not selected:
+            return Tier2Result(outcome="unsupported")
+
+        context_blocks: list[str] = []
+        for idx, item in enumerate(selected, start=1):
+            node = getattr(item, "node", item)
+            meta = getattr(node, "metadata", {}) or {}
+            doc_title = str(meta.get("doc_title") or meta.get("file_name") or "公开资料")
+            section = str(meta.get("section_title") or meta.get("header_path") or "正文")
+            body = node.get_content().strip()
+            context_blocks.append(f"Source [{idx}] ({doc_title} / {section}):\n{body}")
+
+        prompt = self._build_synthesis_prompt(
+            question=question.strip(),
+            clarification_context=clarification_context.strip(),
+            context_text="\n\n".join(context_blocks),
+            source_count=len(selected),
+            allow_clarify=allow_clarify,
+        )
+        raw_content: Any = ""
+        if router is None:
             try:
-                retrieved = self._retriever.retrieve(search_query)
-            except ModelRouterError as exc:
-                if exc.code == "slot_unconfigured":
-                    self._clear_embed_model_locked()
-                    raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用") from None
-                raise KnowledgeError(
-                    "embedding_retrieval_failed",
-                    "向量检索阶段失败",
-                    detail_code=exc.code,
-                ) from None
+                from llama_index.core.base.llms.types import ChatMessage, MessageRole
+
+                messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
+                try:
+                    llm_response = llm.chat(
+                        messages,
+                        response_format={"type": "json_object"},
+                    )
+                except Exception as exc:
+                    err_text = str(exc).lower()
+                    if isinstance(exc, TypeError) or any(
+                        tok in err_text for tok in ("response_format", "json_object", "400", "422", "unsupported")
+                    ):
+                        llm_response = llm.chat(messages)
+                    else:
+                        raise
+                raw_content = getattr(llm_response.message, "content", None) or str(llm_response)
             except Exception as exc:
                 raise KnowledgeError(
-                    "embedding_retrieval_failed",
-                    "向量检索阶段失败",
+                    "llm_synthesis_failed",
+                    "公开资料归纳生成阶段失败",
                     detail_code=_safe_exc_code(exc),
                 ) from None
-
-            selected = [
-                item
-                for item in retrieved
-                if getattr(item, "score", None) is not None and float(item.score) >= self.min_score
-            ]
-            candidates_meta: list[dict[str, Any]] = []
-            for item in retrieved:
-                node = getattr(item, "node", item)
-                meta = getattr(node, "metadata", {}) or {}
-                raw_score = getattr(item, "score", None)
-                score_val = round(float(raw_score), 4) if raw_score is not None else None
-                candidates_meta.append(
-                    {
-                        "doc_title": str(meta.get("doc_title") or meta.get("file_name") or "公开资料"),
-                        "section_title": str(meta.get("section_title") or meta.get("header_path") or "正文"),
-                        "score": score_val,
-                        "passed": score_val is not None and score_val >= self.min_score,
-                    }
-                )
-            log_debug(
-                "tier2",
-                "tier2.retrieved",
-                f"Tier 2 向量检索完成：召回 {len(retrieved)} 条，过阈 {len(selected)} 条",
-                detail={
-                    "retrieved_count": len(retrieved),
-                    "passed_count": len(selected),
-                    "top_k": self.top_k,
-                    "min_score": self.min_score,
-                    "candidates": candidates_meta,
-                },
-            )
-            if not selected:
-                return Tier2Result(outcome="unsupported")
-
-            context_blocks: list[str] = []
-            for idx, item in enumerate(selected, start=1):
-                node = getattr(item, "node", item)
-                meta = getattr(node, "metadata", {}) or {}
-                doc_title = str(meta.get("doc_title") or meta.get("file_name") or "公开资料")
-                section = str(meta.get("section_title") or meta.get("header_path") or "正文")
-                body = node.get_content().strip()
-                context_blocks.append(f"Source [{idx}] ({doc_title} / {section}):\n{body}")
-
-            prompt = self._build_synthesis_prompt(
-                question=question.strip(),
-                clarification_context=clarification_context.strip(),
-                context_text="\n\n".join(context_blocks),
-                source_count=len(selected),
-                allow_clarify=allow_clarify,
-            )
-            raw_content: Any = ""
-            if router is None:
-                try:
-                    from llama_index.core.base.llms.types import ChatMessage, MessageRole
-
-                    messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
-                    try:
-                        llm_response = self._llm.chat(
-                            messages,
-                            response_format={"type": "json_object"},
-                        )
-                    except Exception as exc:
-                        err_text = str(exc).lower()
-                        if isinstance(exc, TypeError) or any(
-                            tok in err_text for tok in ("response_format", "json_object", "400", "422", "unsupported")
-                        ):
-                            llm_response = self._llm.chat(messages)
-                        else:
-                            raise
-                    raw_content = getattr(llm_response.message, "content", None) or str(llm_response)
-                except Exception as exc:
-                    raise KnowledgeError(
-                        "llm_synthesis_failed",
-                        "公开资料归纳生成阶段失败",
-                        detail_code=_safe_exc_code(exc),
-                    ) from None
 
         if router is not None:
             try:
