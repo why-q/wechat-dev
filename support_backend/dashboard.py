@@ -13,6 +13,7 @@ from functools import lru_cache
 import hashlib
 import hmac
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -83,7 +84,12 @@ from .dashboard_rag import (
     validate_preset_markdown,
     validate_staged_markdown,
 )
-from .db import SupportStore
+from .db import (
+    DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
+    DEFAULT_LOG_MAX_ROWS,
+    DEFAULT_LOG_RETENTION_SECONDS,
+    SupportStore,
+)
 from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
 from .eval_workspace import EvalWorkspace
 from .knowledge import _is_explicit_file_config_active
@@ -928,6 +934,33 @@ def _store_from_request(request: Request) -> SupportStore | None:
     pipeline = getattr(request.app.state, "support_pipeline", None)
     store = getattr(pipeline, "store", None)
     return store if isinstance(store, SupportStore) else None
+
+
+def _log_retention_policy_from_request(request: Request) -> tuple[float, float, int]:
+    pipeline = getattr(request.app.state, "support_pipeline", None)
+    raw_retention = getattr(pipeline, "log_retention_seconds", None)
+    raw_debug_retention = getattr(pipeline, "log_debug_retention_seconds", None)
+    raw_max_rows = getattr(pipeline, "log_max_rows", None)
+    retention_seconds = (
+        max(60.0, float(raw_retention))
+        if isinstance(raw_retention, (int, float))
+        and not isinstance(raw_retention, bool)
+        and math.isfinite(raw_retention)
+        else DEFAULT_LOG_RETENTION_SECONDS
+    )
+    debug_retention_seconds = (
+        max(60.0, float(raw_debug_retention))
+        if isinstance(raw_debug_retention, (int, float))
+        and not isinstance(raw_debug_retention, bool)
+        and math.isfinite(raw_debug_retention)
+        else DEFAULT_LOG_DEBUG_RETENTION_SECONDS
+    )
+    max_rows = (
+        max(100, int(raw_max_rows))
+        if isinstance(raw_max_rows, int) and not isinstance(raw_max_rows, bool)
+        else DEFAULT_LOG_MAX_ROWS
+    )
+    return retention_seconds, debug_retention_seconds, max_rows
 
 
 def _responder_from_request(request: Request) -> Any:
@@ -4070,6 +4103,9 @@ def create_dashboard_router(
             offset=offset,
             order=parsed["order"],
         )
+        retention_seconds, debug_retention_seconds, max_rows = _log_retention_policy_from_request(
+            request
+        )
         notice, notice_kind = _logs_notice_from_params(request.query_params)
         main = (
             _compact_page_head(
@@ -4091,6 +4127,9 @@ def create_dashboard_router(
                 order=parsed["order"],
                 page=parsed["page"],
                 page_size=parsed["page_size"],
+                retention_seconds=retention_seconds,
+                debug_retention_seconds=debug_retention_seconds,
+                max_rows=max_rows,
                 notice=notice,
                 notice_kind=notice_kind,
             )
@@ -4249,13 +4288,28 @@ def create_dashboard_router(
             return _redirect_logs("invalid-action")
         try:
             if action == "expired":
-                deleted = await asyncio.to_thread(store.purge_expired_system_logs)
+                retention_seconds, debug_retention_seconds, max_rows = (
+                    _log_retention_policy_from_request(request)
+                )
+                deleted = await asyncio.to_thread(
+                    store.purge_expired_system_logs,
+                    retention_seconds=retention_seconds,
+                    debug_retention_seconds=debug_retention_seconds,
+                    max_rows=max_rows,
+                )
                 log_info(
                     "dashboard",
                     "logs.purged",
                     f"管理员清理过期运行日志：删除 {deleted} 条",
                     flow_stage="运行日志 → 清理过期日志",
-                    detail={"action": "expired", "deleted": deleted, "operator": principal.username},
+                    detail={
+                        "action": "expired",
+                        "deleted": deleted,
+                        "retention_seconds": retention_seconds,
+                        "debug_retention_seconds": debug_retention_seconds,
+                        "max_rows": max_rows,
+                        "operator": principal.username,
+                    },
                     store=store,
                 )
                 return _redirect_logs("purged-expired", deleted=deleted)

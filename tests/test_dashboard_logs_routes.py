@@ -633,6 +633,163 @@ class DashboardLogsRoutesTest(unittest.TestCase):
         self.assertGreaterEqual(len(txt_lines), 1)
         self.assertTrue(all("[ERROR]" in line for line in txt_lines))
 
+    def test_feed_burst_over_50_returns_has_more_and_catches_up_without_drops(self) -> None:
+        base = self.store.record_system_log(
+            level="info",
+            component="relay",
+            event="relay.base",
+            summary="baseline log",
+            created_at_epoch=self.now_epoch - 60.0,
+        )
+        expected_ids: list[int] = []
+        for idx in range(80):
+            snap = self.store.record_system_log(
+                level="info",
+                component="relay",
+                event=f"relay.burst_{idx}",
+                summary=f"burst message {idx}",
+                created_at_epoch=self.now_epoch - 30.0 + idx * 0.01,
+            )
+            expected_ids.append(snap.log_id)
+
+        # Page 1: after_id=base -> 50 rows, has_more=True, latest_log_id=expected_ids[-1]
+        status, _, raw1 = self.client.https_request(
+            "GET",
+            "/dashboard/admin/logs/feed",
+            query=f"after_id={base.log_id}",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(status, 200)
+        p1 = json.loads(raw1.decode("utf-8"))
+        self.assertTrue(p1["has_more"])
+        self.assertEqual(p1["total"], 80)
+        self.assertEqual(p1["latest_log_id"], expected_ids[-1])
+        page1_ids = [it["log_id"] for it in p1["items"]]
+        self.assertEqual(page1_ids, expected_ids[:50])
+
+        # Page 2: resume from last received item ID (NOT latest_log_id) -> remaining 30 rows
+        status, _, raw2 = self.client.https_request(
+            "GET",
+            "/dashboard/admin/logs/feed",
+            query=f"after_id={page1_ids[-1]}",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(status, 200)
+        p2 = json.loads(raw2.decode("utf-8"))
+        self.assertFalse(p2["has_more"])
+        self.assertEqual(p2["total"], 30)
+        self.assertEqual(p2["latest_log_id"], expected_ids[-1])
+        page2_ids = [it["log_id"] for it in p2["items"]]
+        self.assertEqual(page2_ids, expected_ids[50:])
+        self.assertEqual(page1_ids + page2_ids, expected_ids)
+
+    def test_purge_expired_respects_configured_pipeline_retention_and_page_copy(self) -> None:
+        from types import SimpleNamespace
+
+        custom_pipeline = SupportPipeline(
+            self.store,
+            auto_reply_enabled=False,
+            log_retention_seconds=30 * 86400.0,
+            log_debug_retention_seconds=14 * 86400.0,
+            log_max_rows=120,
+        )
+        self.app.state.support_pipeline = custom_pipeline
+
+        # Seed logs spanning default (7d/3d) and custom (30d/14d) boundaries
+        self.store.record_system_log(
+            level="info",
+            component="relay",
+            event="info.35d_expired",
+            summary="35 days old info",
+            created_at_epoch=self.now_epoch - 35 * 86400.0,
+        )
+        self.store.record_system_log(
+            level="info",
+            component="relay",
+            event="info.10d_retained",
+            summary="10 days old info (must survive 30d retention)",
+            created_at_epoch=self.now_epoch - 10 * 86400.0,
+        )
+        self.store.record_system_log(
+            level="debug",
+            component="tier2",
+            event="debug.20d_expired",
+            summary="20 days old debug",
+            created_at_epoch=self.now_epoch - 20 * 86400.0,
+        )
+        self.store.record_system_log(
+            level="debug",
+            component="tier2",
+            event="debug.5d_retained",
+            summary="5 days old debug (must survive 14d debug retention)",
+            created_at_epoch=self.now_epoch - 5 * 86400.0,
+        )
+
+        # Page UI must reflect configured retention policy, not hardcoded 7d/3d
+        status, _, body = self.client.https_request(
+            "GET", "/dashboard/admin/logs", headers=self.admin_headers
+        )
+        self.assertEqual(status, 200)
+        html_text = body.decode("utf-8")
+        self.assertIn("常规 30 天 / DEBUG 14 天", html_text)
+        self.assertIn("120 条", html_text)
+        self.assertNotIn("常规 7 天 / DEBUG 3 天", html_text)
+
+        # Manual expired purge must delete ONLY the 35d info and 20d debug (2 rows)
+        status, headers, _ = self.client.https_request(
+            "POST",
+            "/dashboard/admin/logs/purge",
+            body=b"action=expired",
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(status, 303)
+        loc = headers.get("location", "")
+        self.assertIn("result=purged-expired", loc)
+        self.assertIn("deleted=2", loc)
+
+        remaining = self.store.query_system_logs(limit=50)
+        events = [item.event for item in remaining["items"]]
+        self.assertNotIn("info.35d_expired", events)
+        self.assertNotIn("debug.20d_expired", events)
+        self.assertIn("info.10d_retained", events)
+        self.assertIn("debug.5d_retained", events)
+        purge_audit = [item for item in remaining["items"] if item.event == "logs.purged"][0]
+        self.assertEqual(purge_audit.detail["retention_seconds"], 30 * 86400.0)
+        self.assertEqual(purge_audit.detail["debug_retention_seconds"], 14 * 86400.0)
+        self.assertEqual(purge_audit.detail["max_rows"], 120)
+
+        # Custom max_rows=120 must also be enforced by manual purge
+        for idx in range(130):
+            self.store.record_system_log(
+                level="info",
+                component="relay",
+                event=f"fresh.cap_{idx}",
+                summary=f"fresh row {idx}",
+                created_at_epoch=self.now_epoch - 60.0 + idx * 0.01,
+            )
+        before_cap_total = self.store.query_system_logs(limit=1)["total"]
+        self.assertGreater(before_cap_total, 120)
+        status, headers, _ = self.client.https_request(
+            "POST",
+            "/dashboard/admin/logs/purge",
+            body=b"action=expired",
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(status, 303)
+        expected_deleted = before_cap_total - 120
+        self.assertIn(f"deleted={expected_deleted}", headers.get("location", ""))
+        # 120 retained + 1 newly recorded logs.purged audit row = 121
+        self.assertEqual(self.store.query_system_logs(limit=1)["total"], 121)
+
+        # Minimal pipeline wrapper without retention attrs falls back cleanly to store defaults
+        self.app.state.support_pipeline = SimpleNamespace(store=self.store)
+        status, _, fallback_body = self.client.https_request(
+            "GET", "/dashboard/admin/logs", headers=self.admin_headers
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("常规 7 天 / DEBUG 3 天", fallback_body.decode("utf-8"))
+        self.assertIn("50,000 条", fallback_body.decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
