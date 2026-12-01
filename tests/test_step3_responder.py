@@ -2869,6 +2869,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             registry,
             chat_caller=fake_chat,
             embedding_caller=mirror_embed,
+            sleep_fn=lambda _: None,
         )
 
         # 1) build_tier2_index fails over from failing Mirror A (502) to healthy Mirror B and persists real index
@@ -2891,13 +2892,15 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         self.assertIn("20 册", res.reply_text)
         self.assertEqual(res.source_url, "https://www.lib.stu.edu.cn/borrow")
 
-        # 3) Both mirrors failing raises KnowledgeError("embedding_retrieval_failed")
+        # 3) Both mirrors failing retries retryable Mirror A (502) and raises KnowledgeError with detail_code
         embed_trace.clear()
         fail_b["enabled"] = True
         with self.assertRaises(KnowledgeError) as ctx_all:
             t2.query("借期多久？")
         self.assertEqual(ctx_all.exception.code, "embedding_retrieval_failed")
-        self.assertEqual(embed_trace, ["emb_mirror_a", "emb_mirror_b"])
+        self.assertEqual(ctx_all.exception.detail_code, "http_502")
+        self.assertEqual(ctx_all.exception.full_code, "embedding_retrieval_failed:http_502")
+        self.assertEqual(embed_trace, ["emb_mirror_a", "emb_mirror_b", "emb_mirror_a"])
         fail_b["enabled"] = False
 
         # 4) Invalid SSRF URL on fallback mirror B is rejected on reload_from_dir

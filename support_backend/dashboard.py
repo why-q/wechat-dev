@@ -5103,6 +5103,7 @@ def create_dashboard_router(
         split = form.get("split", "all").strip().lower()
         try:
             retry_errors = int(form.get("retry_errors", "0").strip() or "0")
+            concurrency = int(form.get("concurrency", "1").strip() or "1")
         except ValueError:
             return _redirect_eval("invalid", tab="runs")
         use_judge = form.get("use_judge", "").strip().lower() in ("1", "true", "on", "yes")
@@ -5112,6 +5113,7 @@ def create_dashboard_router(
                 layer=layer,
                 split=split,
                 retry_errors=retry_errors,
+                concurrency=concurrency,
                 use_judge=use_judge,
             )
         except RuntimeError:
@@ -5509,7 +5511,9 @@ def create_dashboard_router(
         protocol = form.get("protocol", "openai_chat").strip().lower()
         try:
             timeout_raw = form.get("default_timeout_seconds", "").strip()
+            max_conc_raw = form.get("max_concurrency", "").strip()
             default_timeout = float(timeout_raw) if timeout_raw else (3.0 if protocol == "systemone" else 20.0)
+            max_concurrency = int(max_conc_raw) if max_conc_raw else None
             enabled = form.get("enabled", "").strip().lower() in ("1", "true", "on", "yes")
             await asyncio.to_thread(
                 reg.upsert_provider,
@@ -5519,6 +5523,7 @@ def create_dashboard_router(
                 base_url=form.get("base_url", "").strip(),
                 api_key=form.get("api_key", "").strip(),
                 default_timeout_seconds=default_timeout,
+                max_concurrency=max_concurrency,
                 enabled=enabled,
             )
         except ValueError as exc:

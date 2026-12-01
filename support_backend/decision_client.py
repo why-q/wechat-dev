@@ -42,12 +42,34 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 _NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
 
 
+def _parse_retry_after_header(headers: Any) -> float | None:
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(val) and val > 0:
+        return val
+    return None
+
+
 class DecisionClientError(RuntimeError):
     """Safe error raised when a `/v1/systemone` decision request fails or times out."""
 
-    def __init__(self, reason_code: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        reason_code: str,
+        *,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         self.reason_code = reason_code
         self.status_code = status_code
+        self.retry_after = retry_after
         super().__init__(reason_code)
 
 
@@ -180,11 +202,16 @@ class SystemOneClient:
                 except TypeError:
                     raw_bytes = resp.read()
         except HTTPError as exc:
+            retry_after = _parse_retry_after_header(getattr(exc, "headers", None))
             try:
                 exc.close()
             except Exception:
                 pass
-            raise DecisionClientError(f"http_{exc.code}", status_code=exc.code) from None
+            raise DecisionClientError(
+                f"http_{exc.code}",
+                status_code=exc.code,
+                retry_after=retry_after,
+            ) from None
         except (TimeoutError, OSError, URLError) as exc:
             reason = getattr(exc, "reason", None)
             if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) or "timed out" in str(exc).lower():

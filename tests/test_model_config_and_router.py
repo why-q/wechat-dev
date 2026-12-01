@@ -870,16 +870,21 @@ class TestUnifiedModelRouter(unittest.TestCase):
             self.assertEqual(router_bad.embed_texts(SLOT_RAG_EMBEDDING, ["测试"]), [[1.0, 2.0]])
             self.assertEqual(bad_calls, ["emb_a", "emb_b"])
 
-            # 3) All mirrors failing raises ModelRouterError with attempts
+            # 3) All mirrors failing with transient 429 retries once after backoff, then raises ModelRouterError
             def always_fail(resolved, texts, *, timeout_seconds):
                 raise _StatusErr("rate limited", 429)
 
-            router_fail = UnifiedModelRouter(reg, embedding_caller=always_fail)
+            sleeps: list[float] = []
+            router_fail = UnifiedModelRouter(reg, embedding_caller=always_fail, sleep_fn=sleeps.append)
             with self.assertRaises(ModelRouterError) as ctx_fail:
                 router_fail.embed_texts(SLOT_RAG_EMBEDDING, ["测试"])
             self.assertEqual(ctx_fail.exception.code, "http_429")
-            self.assertEqual(len(ctx_fail.exception.attempts), 2)
-            self.assertEqual([a["model_id"] for a in ctx_fail.exception.attempts], ["emb_a", "emb_b"])
+            self.assertEqual(sleeps, [1.5])
+            self.assertEqual(len(ctx_fail.exception.attempts), 4)
+            self.assertEqual(
+                [a["model_id"] for a in ctx_fail.exception.attempts],
+                ["emb_a", "emb_b", "emb_a", "emb_b"],
+            )
 
             # 4) Default caller uses follow_redirects=False, closes httpx/client, and sorts out-of-order data by index
             resolved_a = reg.resolve_model("emb_a")
@@ -997,6 +1002,249 @@ class TestUnifiedModelRouter(unittest.TestCase):
             with self.assertRaises(ModelRouterError) as ctx_empty:
                 router.embed_texts(SLOT_RAG_EMBEDDING, ["测试"])
             self.assertEqual(ctx_empty.exception.code, "slot_unconfigured")
+
+    def test_provider_max_concurrency_validation_shared_gate_and_hot_reload(self) -> None:
+        import time as _time
+
+        # Validation of max_concurrency bounds & env bootstrap
+        for bad in (0, -1, 65, True, False, "abc"):
+            with self.assertRaises(ValueError):
+                ProviderConfig.from_dict(
+                    {
+                        "id": "p_bad",
+                        "name": "Bad",
+                        "protocol": "openai_chat",
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "sk-test-1234",
+                        "max_concurrency": bad,
+                    }
+                )
+        env_cfg = bootstrap_config_from_env(
+            {
+                "RAG_LLM_API_BASE": "https://chat.example.com/v1",
+                "RAG_LLM_API_KEY": "sk-chat-1234",
+                "RAG_LLM_MODEL": "deepseek-chat",
+                "SUPPORT_LLM_MAX_CONCURRENCY": "1",
+            }
+        )
+        self.assertEqual(env_cfg.providers[0].max_concurrency, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = ModelRegistry(Path(tmp) / "models.json", env={})
+            # Two separate providers pointing to the SAME origin + API key share the concurrency gate
+            reg.upsert_provider(
+                provider_id="p_shared_sys1",
+                name="Shared Sys1",
+                protocol="systemone",
+                base_url="https://shared.example.com",
+                api_key="sk-shared-key-9999",
+                default_timeout_seconds=3.0,
+                max_concurrency=2,
+            )
+            reg.upsert_provider(
+                provider_id="p_shared_chat",
+                name="Shared Chat",
+                protocol="openai_chat",
+                base_url="https://shared.example.com/v1",
+                api_key="sk-shared-key-9999",
+                default_timeout_seconds=20.0,
+                max_concurrency=2,
+            )
+            reg.upsert_model(
+                {
+                    "id": "m_dec",
+                    "provider_id": "p_shared_sys1",
+                    "model_name": "decision-model-preview",
+                    "capabilities": ["decision"],
+                    "reasoning_style": "none",
+                }
+            )
+            reg.upsert_model(
+                {
+                    "id": "m_chat",
+                    "provider_id": "p_shared_chat",
+                    "model_name": "deepseek-chat",
+                    "capabilities": ["chat"],
+                }
+            )
+            reg.update_slots(
+                {
+                    SLOT_TIER1_DECISION: {"primary": "m_dec", "fallbacks": []},
+                    SLOT_TIER2_RAG_CHAT: {"primary": "m_chat", "fallbacks": []},
+                }
+            )
+
+            lock = threading.Lock()
+            state = {"active": 0, "peak": 0}
+
+            def slow_chat(resolved, msgs, *, json_mode, temperature, timeout_seconds):
+                with lock:
+                    state["active"] += 1
+                    state["peak"] = max(state["peak"], state["active"])
+                _time.sleep(0.04)
+                with lock:
+                    state["active"] -= 1
+                return "ok"
+
+            def slow_sys1(resolved, *, state: dict, questions: dict):
+                with lock:
+                    state_ref = state
+                    del state_ref
+                with lock:
+                    nonlocal state_counters
+                    state_counters["active"] += 1
+                    state_counters["peak"] = max(state_counters["peak"], state_counters["active"])
+                _time.sleep(0.04)
+                with lock:
+                    state_counters["active"] -= 1
+                return {"route": DecisionAnswer(choice="public_qa", confidence=0.9)}, 40
+
+            state_counters = state
+            router = UnifiedModelRouter(reg, chat_caller=slow_chat, systemone_caller=slow_sys1)
+
+            errors: list[Exception] = []
+
+            def run_chat() -> None:
+                try:
+                    router.chat_text(SLOT_TIER2_RAG_CHAT, [{"role": "user", "content": "hi"}])
+                except Exception as exc:
+                    errors.append(exc)
+
+            def run_dec() -> None:
+                try:
+                    router.evaluate_decision(
+                        state={"question": "hi"},
+                        questions={"route": {"type": "choice", "criteria": {"public_qa": "qa"}}},
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=run_chat if i % 2 == 0 else run_dec) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertLessEqual(state["peak"], 2)
+
+            # Hot-reloading max_concurrency down to 1 immediately enforces cap=1
+            reg.upsert_provider(
+                provider_id="p_shared_chat",
+                name="Shared Chat",
+                protocol="openai_chat",
+                base_url="https://shared.example.com/v1",
+                api_key="",
+                default_timeout_seconds=20.0,
+                max_concurrency=1,
+            )
+            self.assertEqual(reg.get_config().provider_map()["p_shared_chat"].max_concurrency, 1)
+            state["active"] = 0
+            state["peak"] = 0
+            threads2 = [threading.Thread(target=run_chat) for _ in range(4)]
+            for t in threads2:
+                t.start()
+            for t in threads2:
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(state["peak"], 1)
+
+    def test_transient_429_backoff_respects_retry_after_and_non_retryable_fails_fast(self) -> None:
+        class _StatusErr(Exception):
+            def __init__(self, msg: str, status_code: int, retry_after: str | None = None) -> None:
+                super().__init__(msg)
+                self.status_code = status_code
+                self.response = MagicMock(headers={"Retry-After": retry_after} if retry_after else {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = ModelRegistry(Path(tmp) / "models.json", env={})
+            reg.upsert_provider(
+                provider_id="p1",
+                name="P1",
+                protocol="openai_chat",
+                base_url="https://api.example.com/v1",
+                api_key="sk-p1-1234",
+                max_concurrency=1,
+            )
+            reg.upsert_provider(
+                provider_id="s1",
+                name="S1",
+                protocol="systemone",
+                base_url="https://sys1.example.com",
+                api_key="sk-s1-1234",
+                max_concurrency=1,
+            )
+            reg.upsert_model({"id": "m_chat", "provider_id": "p1", "model_name": "deepseek-chat", "capabilities": ["chat"]})
+            reg.upsert_model({"id": "m_dec", "provider_id": "s1", "model_name": "decision-model-preview", "capabilities": ["decision"], "reasoning_style": "none"})
+            reg.update_slots(
+                {
+                    SLOT_TIER2_RAG_CHAT: {"primary": "m_chat", "fallbacks": []},
+                    SLOT_TIER1_DECISION: {"primary": "m_dec", "fallbacks": []},
+                }
+            )
+
+            # 1) Chat 429 with Retry-After=3.2 sleeps 3.2s and recovers on retry
+            chat_calls = {"n": 0}
+            chat_sleeps: list[float] = []
+
+            def flaky_chat(resolved, msgs, *, json_mode, temperature, timeout_seconds):
+                chat_calls["n"] += 1
+                if chat_calls["n"] == 1:
+                    raise _StatusErr("rate limited", 429, retry_after="3.2")
+                return "recovered"
+
+            router = UnifiedModelRouter(
+                reg,
+                chat_caller=flaky_chat,
+                transient_retries=1,
+                backoff_base_seconds=1.0,
+                backoff_max_seconds=6.0,
+                sleep_fn=chat_sleeps.append,
+            )
+            res = router.chat_text(SLOT_TIER2_RAG_CHAT, [{"role": "user", "content": "hi"}])
+            self.assertEqual(res.content, "recovered")
+            self.assertEqual(chat_sleeps, [3.2])
+
+            # 2) Decision 429 with Retry-After=9.0 is clamped to 4.0s and recovers on retry
+            dec_calls = {"n": 0}
+            dec_sleeps: list[float] = []
+
+            def flaky_dec(resolved, *, state, questions):
+                dec_calls["n"] += 1
+                if dec_calls["n"] == 1:
+                    raise DecisionClientError("http_429", status_code=429, retry_after=9.0)
+                return {"route": DecisionAnswer(choice="public_qa", confidence=0.95)}, 120
+
+            router_dec = UnifiedModelRouter(
+                reg,
+                systemone_caller=flaky_dec,
+                transient_retries=1,
+                backoff_base_seconds=1.0,
+                backoff_max_seconds=6.0,
+                sleep_fn=dec_sleeps.append,
+            )
+            ans, _dur = router_dec.evaluate_decision(
+                state={"question": "hi"},
+                questions={"route": {"type": "choice", "criteria": {"public_qa": "qa"}}},
+            )
+            self.assertEqual(ans["route"].choice, "public_qa")
+            self.assertEqual(dec_sleeps, [4.0])
+
+            # 3) Non-retryable 401 fails immediately with 0 sleeps
+            auth_sleeps: list[float] = []
+
+            def auth_fail(resolved, msgs, *, json_mode, temperature, timeout_seconds):
+                raise _StatusErr("invalid key", 401)
+
+            router_401 = UnifiedModelRouter(
+                reg,
+                chat_caller=auth_fail,
+                transient_retries=2,
+                sleep_fn=auth_sleeps.append,
+            )
+            with self.assertRaises(ModelRouterError) as ctx_401:
+                router_401.chat_text(SLOT_TIER2_RAG_CHAT, [{"role": "user", "content": "hi"}])
+            self.assertEqual(ctx_401.exception.code, "http_401")
+            self.assertEqual(auth_sleeps, [])
 
 
 if __name__ == "__main__":

@@ -2594,6 +2594,50 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
             self.assertEqual(latest_run["stage_label"], "决策紧急上报")
             self.assertEqual(latest_run["severity"], "urgent")
 
+    def test_pipeline_limits_concurrent_live_triage_executions(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = SupportStore(Path(tmp) / "conc.db", merge_enabled=False)
+                active = 0
+                peak = 0
+                completed = 0
+
+                async def slow_triage(outcome):
+                    nonlocal active, peak, completed
+                    active += 1
+                    peak = max(peak, active)
+                    await asyncio.sleep(0.05)
+                    active -= 1
+                    completed += 1
+                    return {"ok": True}
+
+                pipeline = SupportPipeline(
+                    store,
+                    triage_fn=slow_triage,
+                    max_concurrent_triage=2,
+                )
+                await pipeline.start()
+                try:
+                    for i in range(6):
+                        payload = {
+                            "to_user": "gh_lib",
+                            "from_user": f"o_reader_burst_{i}",
+                            "msg_type": "text",
+                            "msg_id": f"m_burst_{i}",
+                            "content": f"请问静音舱怎么预约 {i}",
+                        }
+                        res = pipeline.ingest_sync(payload)
+                        await pipeline.process_ingest_side_effects(res, payload)
+                    await pipeline.wait_for_idle(timeout=5.0)
+                finally:
+                    await pipeline.stop()
+                    store.close()
+
+                self.assertEqual(completed, 6)
+                self.assertLessEqual(peak, 2)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

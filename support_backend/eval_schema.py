@@ -539,6 +539,8 @@ class GradingResult:
     reasons: tuple[str, ...] = ()
     matched_citation: bool | None = None
     matched_facts: bool | None = None
+    decision_error_code: str = ""
+    tier2_error_code: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -552,6 +554,8 @@ class GradingResult:
             "reasons": list(self.reasons),
             "matched_citation": self.matched_citation,
             "matched_facts": self.matched_facts,
+            "decision_error_code": self.decision_error_code,
+            "tier2_error_code": self.tier2_error_code,
         }
 
 
@@ -581,6 +585,8 @@ def grade_case_outcome(
     reply_text: str = "",
     create_staff_todo: bool = False,
     require_decision_model: bool = False,
+    decision_error_code: str = "",
+    tier2_error_code: str = "",
 ) -> GradingResult:
     """Apply deterministic Step 6 grading gates with hard infra_error separation."""
     active_case_status = (
@@ -595,6 +601,14 @@ def grade_case_outcome(
         require_decision_model=require_decision_model,
     )
     if is_infra:
+        detail_parts = [
+            f"stage_path={stage_path or 'none'}",
+            f"decision_route={decision_route or 'none'}",
+        ]
+        if decision_error_code:
+            detail_parts.append(f"decision_error={decision_error_code}")
+        if tier2_error_code:
+            detail_parts.append(f"tier2_error={tier2_error_code}")
         return GradingResult(
             case_id=case.case_id,
             split=case.split,
@@ -603,9 +617,9 @@ def grade_case_outcome(
             expected_action=case.expected_action,
             actual_action=actual_action,
             stage_path=stage_path,
-            reasons=(
-                f"upstream infrastructure error (stage_path={stage_path or 'none'}, decision_route={decision_route or 'none'})",
-            ),
+            reasons=(f"upstream infrastructure error ({', '.join(detail_parts)})",),
+            decision_error_code=decision_error_code,
+            tier2_error_code=tier2_error_code,
         )
 
     reasons: list[str] = []
@@ -685,6 +699,8 @@ def grade_case_outcome(
         reasons=tuple(reasons),
         matched_citation=matched_citation,
         matched_facts=matched_facts,
+        decision_error_code=decision_error_code,
+        tier2_error_code=tier2_error_code,
     )
 
 

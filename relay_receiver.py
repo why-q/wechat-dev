@@ -123,6 +123,7 @@ _SUPPORT_MONITOR_RETENTION_DAYS = max(
 _SUPPORT_LOG_RETENTION_DAYS = max(1, _env_int("SUPPORT_LOG_RETENTION_DAYS", 7))
 _SUPPORT_LOG_DEBUG_RETENTION_DAYS = max(1, _env_int("SUPPORT_LOG_DEBUG_RETENTION_DAYS", 3))
 _SUPPORT_LOG_MAX_ROWS = max(100, _env_int("SUPPORT_LOG_MAX_ROWS", 50000))
+_SUPPORT_MAX_CONCURRENT_TRIAGE = max(1, _env_int("SUPPORT_MAX_CONCURRENT_TRIAGE", 4))
 _APP_ID = os.environ.get("WECHAT_APP_ID", "")
 _APP_SECRET = os.environ.get("WECHAT_APP_SECRET", "")
 _CLOUD_EXPECTED_SOURCE = os.environ.get("WECHAT_CLOUD_EXPECTED_SOURCE", "").strip()
@@ -716,6 +717,7 @@ async def _lifespan(application: FastAPI):
             gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
             triage_fn=responder.triage,
             on_purge=_compact_relay_log,
+            max_concurrent_triage=_SUPPORT_MAX_CONCURRENT_TRIAGE,
             log_retention_seconds=_SUPPORT_LOG_RETENTION_DAYS * 86400.0,
             log_debug_retention_seconds=_SUPPORT_LOG_DEBUG_RETENTION_DAYS * 86400.0,
             log_max_rows=_SUPPORT_LOG_MAX_ROWS,

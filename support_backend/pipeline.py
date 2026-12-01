@@ -41,6 +41,7 @@ CommitHandlerHook = Callable[[FlushOutcome, Any], Awaitable[None] | None]
 OnPurgeHook = Callable[[], Awaitable[Any] | Any]
 
 _LOGGER = logging.getLogger("uvicorn.error")
+DEFAULT_MAX_CONCURRENT_TRIAGE = 4
 
 
 def _safe_token(value: str) -> str:
@@ -66,6 +67,7 @@ class SupportPipeline:
         poll_interval_seconds: float = 0.25,
         stale_recovery_interval_seconds: float = 30.0,
         stale_processing_grace_seconds: float = 5.0,
+        max_concurrent_triage: int = DEFAULT_MAX_CONCURRENT_TRIAGE,
         log_retention_seconds: float = DEFAULT_LOG_RETENTION_SECONDS,
         log_debug_retention_seconds: float = DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
         log_max_rows: int = DEFAULT_LOG_MAX_ROWS,
@@ -87,6 +89,7 @@ class SupportPipeline:
         self.poll_interval_seconds = max(0.01, float(poll_interval_seconds))
         self.stale_recovery_interval_seconds = max(0.0, float(stale_recovery_interval_seconds))
         self.stale_processing_grace_seconds = max(0.0, float(stale_processing_grace_seconds))
+        self.max_concurrent_triage = max(1, int(max_concurrent_triage))
         self.log_retention_seconds = max(60.0, float(log_retention_seconds))
         self.log_debug_retention_seconds = max(60.0, float(log_debug_retention_seconds))
         self.log_max_rows = max(100, int(log_max_rows))
@@ -96,6 +99,8 @@ class SupportPipeline:
         self._stop_requested = False
         self._scheduler_task: asyncio.Task[None] | None = None
         self._flush_lock: asyncio.Lock | None = None
+        self._triage_sem: asyncio.Semaphore | None = None
+        self._triage_sem_loop: asyncio.AbstractEventLoop | None = None
         self._active_tasks: dict[int, tuple[int, asyncio.Task[None]]] = {}
         self._draining_tasks: set[asyncio.Task[None]] = set()
         self._last_purge_epoch: float = 0.0
@@ -702,12 +707,21 @@ class SupportPipeline:
             await asyncio.sleep(0.05)
             return await asyncio.to_thread(fn, *args, **kwargs)
 
+    def _get_triage_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._triage_sem is None or self._triage_sem_loop is not loop:
+            self._triage_sem = asyncio.Semaphore(self.max_concurrent_triage)
+            self._triage_sem_loop = loop
+        return self._triage_sem
+
     async def _run_triage(self, outcome: FlushOutcome) -> Any:
         if outcome.route_stage == "ready_for_triage" and self.triage_fn is not None:
-            res = self.triage_fn(outcome)
-            if inspect.isawaitable(res):
-                return await res
-            return res
+            sem = self._get_triage_semaphore()
+            async with sem:
+                res = self.triage_fn(outcome)
+                if inspect.isawaitable(res):
+                    return await res
+                return res
         return None
 
     async def _escalate_failed_batch(self, outcome: FlushOutcome) -> None:

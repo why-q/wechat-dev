@@ -138,14 +138,20 @@ def _eval_cli(argv: list[str]) -> int:
     parser.add_argument(
         "--concurrency",
         type=int,
-        default=2,
-        help="Bounded concurrency for e2e evaluation (default: 2)",
+        default=1,
+        help="Bounded concurrency for e2e evaluation (default: 1)",
     )
     parser.add_argument(
         "--retry-errors",
         type=int,
         default=0,
-        help="Retries for infra_error cases in e2e layer (default: 0)",
+        help="Retries with backoff for infra_error cases in retrieval/e2e layer (default: 0)",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.0,
+        help="Optional pacing delay in seconds between cases in retrieval/e2e layer (default: 0.0)",
     )
     parser.add_argument(
         "--judge",
@@ -212,6 +218,8 @@ def _eval_cli(argv: list[str]) -> int:
             env=env_map,
             top_k=args.top_k,
             min_score=args.min_score,
+            retry_errors=args.retry_errors,
+            request_delay_seconds=args.delay,
             model_router=model_router,
             on_progress=_cli_progress,
         )
@@ -231,6 +239,7 @@ def _eval_cli(argv: list[str]) -> int:
             dynamic_presets_dir=args.dynamic_presets,
             concurrency=args.concurrency,
             retry_errors=args.retry_errors,
+            request_delay_seconds=args.delay,
             use_judge=bool(args.judge),
             model_router=model_router,
             on_progress=_cli_progress,

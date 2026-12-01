@@ -4,23 +4,96 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import math
+import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .decision_client import DecisionAnswer, DecisionClientError, SystemOneClient
 from .model_config import (
+    DEFAULT_PROVIDER_MAX_CONCURRENCY,
     SLOT_RAG_EMBEDDING,
     SLOT_TIER1_DECISION,
     ModelRegistry,
     ResolvedModel,
 )
 from .runtime_logs import log_debug, log_error, log_info, log_warning
-from .shared import extract_json_object
+from .shared import extract_json_object, normalized_url_origin
 
 _LOGGER = logging.getLogger("uvicorn.error")
+
+RETRYABLE_TRANSIENT_CODES = frozenset({"http_429", "http_502", "http_503", "http_504"})
+DEFAULT_TRANSIENT_RETRIES = 1
+DEFAULT_BACKOFF_BASE_SECONDS = 1.5
+DEFAULT_BACKOFF_MAX_SECONDS = 6.0
+
+
+def _parse_retry_after_seconds(exc: BaseException) -> float | None:
+    """Extract numeric Retry-After seconds from DecisionClientError or OpenAI/httpx response headers."""
+    if isinstance(exc, DecisionClientError):
+        val = exc.retry_after
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0:
+            return float(val)
+        return None
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        parsed = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0 else None
+
+
+def _compute_backoff_delay(
+    retry_round: int,
+    *,
+    base_seconds: float,
+    max_seconds: float,
+    retry_after: float | None = None,
+) -> float:
+    exp_delay = max(0.0, float(base_seconds)) * (2 ** max(0, int(retry_round)))
+    desired = max(exp_delay, float(retry_after or 0.0))
+    return min(max(0.0, float(max_seconds)), desired)
+
+
+def _endpoint_concurrency_key(resolved: ResolvedModel) -> str:
+    """Share concurrency cap across providers pointing at the same upstream origin and API key."""
+    origin = normalized_url_origin(resolved.provider.base_url) or resolved.provider.id
+    key_hash = hashlib.sha256(resolved.provider.api_key.encode("utf-8")).hexdigest()[:16]
+    return f"{origin}#{key_hash}"
+
+
+class _DynamicConcurrencyGate:
+    """Thread-safe per-endpoint concurrency gate that respects hot-reloaded provider caps."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._in_flight: dict[str, int] = {}
+
+    @contextmanager
+    def slot(self, key: str, limit: int) -> Iterator[None]:
+        cap = max(1, int(limit or DEFAULT_PROVIDER_MAX_CONCURRENCY))
+        with self._cond:
+            while self._in_flight.get(key, 0) >= cap:
+                self._cond.wait()
+            self._in_flight[key] = self._in_flight.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                rem = self._in_flight.get(key, 1) - 1
+                if rem <= 0:
+                    self._in_flight.pop(key, None)
+                else:
+                    self._in_flight[key] = rem
+                self._cond.notify_all()
 
 
 class ModelRouterError(RuntimeError):
@@ -356,10 +429,19 @@ class UnifiedModelRouter:
         chat_caller: ChatCallerFn | None = None,
         embedding_caller: EmbeddingCallerFn | None = None,
         systemone_caller: SystemOneCallerFn | None = None,
+        transient_retries: int = DEFAULT_TRANSIENT_RETRIES,
+        backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
+        backoff_max_seconds: float = DEFAULT_BACKOFF_MAX_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.registry = registry
         self._chat_caller = chat_caller or _default_openai_chat_caller
         self._embedding_caller = embedding_caller or _default_openai_embedding_caller
+        self._transient_retries = max(0, int(transient_retries))
+        self._backoff_base_seconds = max(0.0, float(backoff_base_seconds))
+        self._backoff_max_seconds = max(0.0, float(backoff_max_seconds))
+        self._sleep_fn = sleep_fn
+        self._concurrency_gate = _DynamicConcurrencyGate()
         if systemone_caller is not None:
             self._systemone_caller = systemone_caller
         else:
@@ -382,6 +464,43 @@ class UnifiedModelRouter:
                 )
 
             self._systemone_caller = _bound_systemone_caller
+
+    def _sleep_backoff(
+        self,
+        *,
+        slot_name: str,
+        retry_round: int,
+        delay: float,
+        last_code: str,
+        candidate_count: int,
+    ) -> None:
+        if delay <= 0:
+            return
+        log_warning(
+            "llm",
+            "llm.backoff_wait",
+            f"槽位 {slot_name} 遇到瞬态错误（{last_code}），退避等待 {delay:.2f}s 后重试（第 {retry_round + 1}/{self._transient_retries} 轮）",
+            flow_stage="模型路由 → 限流退避等待",
+            detail={
+                "slot": slot_name,
+                "code": last_code,
+                "delay_seconds": round(delay, 3),
+                "retry_round": retry_round + 1,
+                "max_retries": self._transient_retries,
+                "retry_candidates": candidate_count,
+            },
+            also_stdlib=False,
+        )
+        _LOGGER.warning(
+            "Model router backoff wait: slot=%s code=%s delay_s=%.2f retry_round=%d/%d",
+            slot_name,
+            last_code,
+            delay,
+            retry_round + 1,
+            self._transient_retries,
+            extra={"_runtime_log_recorded": True},
+        )
+        self._sleep_fn(delay)
 
     def is_slot_ready(self, slot_name: str) -> bool:
         resolved = self.registry.resolve_slot(slot_name)
@@ -413,53 +532,45 @@ class UnifiedModelRouter:
 
         attempts: list[dict[str, Any]] = []
         last_code = "all_failed"
-        for idx, resolved in enumerate(candidates):
-            t0 = time.monotonic()
-            try:
-                content = self._chat_caller(
-                    resolved,
-                    messages,
-                    json_mode=json_mode,
-                    temperature=temperature,
-                    timeout_seconds=resolved.effective_timeout_seconds,
-                )
-                if not isinstance(content, str) or not content.strip():
-                    raise RuntimeError("empty_content")
-                dur_ms = int(round((time.monotonic() - t0) * 1000))
-                if json_mode:
-                    # Validate JSON immediately so malformed output triggers failover to fallback model!
-                    extract_json_object(content)
-                attempts.append(
-                    {
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "model_name": resolved.model.model_name,
-                        "ok": True,
-                        "error": "",
-                        "duration_ms": dur_ms,
-                    }
-                )
-                log_debug(
-                    "llm",
-                    "llm.call_ok",
-                    f"模型对话调用成功：{resolved.id}（slot={slot_name}）",
-                    duration_ms=dur_ms,
-                    detail={
-                        "slot": slot_name,
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "protocol": resolved.protocol,
-                        "attempt": idx + 1,
-                        "total_candidates": len(candidates),
-                        "json_mode": json_mode,
-                    },
-                )
-                if idx > 0:
-                    log_info(
+        pending: list[tuple[int, ResolvedModel]] = list(enumerate(candidates))
+        for retry_round in range(self._transient_retries + 1):
+            retryable_next: list[tuple[int, ResolvedModel]] = []
+            max_retry_after: float | None = None
+            last_retryable_code = ""
+            for idx, resolved in pending:
+                t0 = time.monotonic()
+                try:
+                    with self._concurrency_gate.slot(
+                        _endpoint_concurrency_key(resolved),
+                        resolved.provider.max_concurrency,
+                    ):
+                        content = self._chat_caller(
+                            resolved,
+                            messages,
+                            json_mode=json_mode,
+                            temperature=temperature,
+                            timeout_seconds=resolved.effective_timeout_seconds,
+                        )
+                    if not isinstance(content, str) or not content.strip():
+                        raise RuntimeError("empty_content")
+                    dur_ms = int(round((time.monotonic() - t0) * 1000))
+                    if json_mode:
+                        # Validate JSON immediately so malformed output triggers failover to fallback model!
+                        extract_json_object(content)
+                    attempts.append(
+                        {
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "model_name": resolved.model.model_name,
+                            "ok": True,
+                            "error": "",
+                            "duration_ms": dur_ms,
+                        }
+                    )
+                    log_debug(
                         "llm",
-                        "llm.failover_ok",
-                        f"模型路由备选接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
-                        flow_stage="模型路由 → 备选模型接管",
+                        "llm.call_ok",
+                        f"模型对话调用成功：{resolved.id}（slot={slot_name}）",
                         duration_ms=dur_ms,
                         detail={
                             "slot": slot_name,
@@ -468,68 +579,110 @@ class UnifiedModelRouter:
                             "protocol": resolved.protocol,
                             "attempt": idx + 1,
                             "total_candidates": len(candidates),
+                            "retry_round": retry_round,
+                            "json_mode": json_mode,
+                        },
+                    )
+                    if idx > 0:
+                        log_info(
+                            "llm",
+                            "llm.failover_ok",
+                            f"模型路由备选接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
+                            flow_stage="模型路由 → 备选模型接管",
+                            duration_ms=dur_ms,
+                            detail={
+                                "slot": slot_name,
+                                "model_id": resolved.id,
+                                "provider_id": resolved.provider.id,
+                                "protocol": resolved.protocol,
+                                "attempt": idx + 1,
+                                "total_candidates": len(candidates),
+                                "retry_round": retry_round,
+                            },
+                            also_stdlib=False,
+                        )
+                        _LOGGER.info(
+                            "Model failover succeeded: slot=%s used_model=%s attempt=%d/%d duration_ms=%d",
+                            slot_name,
+                            resolved.id,
+                            idx + 1,
+                            len(candidates),
+                            dur_ms,
+                            extra={"_runtime_log_recorded": True},
+                        )
+                    return ChatCallResult(
+                        content=content,
+                        model_id=resolved.id,
+                        provider_id=resolved.provider.id,
+                        model_name=resolved.model.model_name,
+                        duration_ms=dur_ms,
+                        attempts=tuple(attempts),
+                        fallback_used=idx > 0,
+                    )
+                except Exception as exc:
+                    dur_ms = int(round((time.monotonic() - t0) * 1000))
+                    code = "llm_invalid_json" if isinstance(exc, ValueError) and json_mode else _safe_exc_code(exc)
+                    last_code = code
+                    if code in RETRYABLE_TRANSIENT_CODES:
+                        retryable_next.append((idx, resolved))
+                        last_retryable_code = code
+                        ra = _parse_retry_after_seconds(exc)
+                        if ra is not None and (max_retry_after is None or ra > max_retry_after):
+                            max_retry_after = ra
+                    attempts.append(
+                        {
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "model_name": resolved.model.model_name,
+                            "ok": False,
+                            "error": code,
+                            "duration_ms": dur_ms,
+                        }
+                    )
+                    log_warning(
+                        "llm",
+                        "llm.candidate_failed",
+                        f"模型候选调用失败：{resolved.id}（slot={slot_name}，code={code}，第 {idx + 1}/{len(candidates)}）",
+                        flow_stage="模型路由 → 候选失败",
+                        duration_ms=dur_ms,
+                        detail={
+                            "slot": slot_name,
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "attempt": idx + 1,
+                            "total_candidates": len(candidates),
+                            "retry_round": retry_round,
+                            "code": code,
                         },
                         also_stdlib=False,
                     )
-                    _LOGGER.info(
-                        "Model failover succeeded: slot=%s used_model=%s attempt=%d/%d duration_ms=%d",
+                    _LOGGER.warning(
+                        "Model call failed: slot=%s model=%s attempt=%d/%d code=%s duration_ms=%d",
                         slot_name,
                         resolved.id,
                         idx + 1,
                         len(candidates),
+                        code,
                         dur_ms,
                         extra={"_runtime_log_recorded": True},
                     )
-                return ChatCallResult(
-                    content=content,
-                    model_id=resolved.id,
-                    provider_id=resolved.provider.id,
-                    model_name=resolved.model.model_name,
-                    duration_ms=dur_ms,
-                    attempts=tuple(attempts),
-                    fallback_used=idx > 0,
-                )
-            except Exception as exc:
-                dur_ms = int(round((time.monotonic() - t0) * 1000))
-                code = "llm_invalid_json" if isinstance(exc, ValueError) and json_mode else _safe_exc_code(exc)
-                last_code = code
-                attempts.append(
-                    {
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "model_name": resolved.model.model_name,
-                        "ok": False,
-                        "error": code,
-                        "duration_ms": dur_ms,
-                    }
-                )
-                log_warning(
-                    "llm",
-                    "llm.candidate_failed",
-                    f"模型候选调用失败：{resolved.id}（slot={slot_name}，code={code}，第 {idx + 1}/{len(candidates)}）",
-                    flow_stage="模型路由 → 候选失败",
-                    duration_ms=dur_ms,
-                    detail={
-                        "slot": slot_name,
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "protocol": resolved.protocol,
-                        "attempt": idx + 1,
-                        "total_candidates": len(candidates),
-                        "code": code,
-                    },
-                    also_stdlib=False,
-                )
-                _LOGGER.warning(
-                    "Model call failed: slot=%s model=%s attempt=%d/%d code=%s duration_ms=%d",
-                    slot_name,
-                    resolved.id,
-                    idx + 1,
-                    len(candidates),
-                    code,
-                    dur_ms,
-                    extra={"_runtime_log_recorded": True},
-                )
+            if not retryable_next or retry_round >= self._transient_retries:
+                break
+            delay = _compute_backoff_delay(
+                retry_round,
+                base_seconds=self._backoff_base_seconds,
+                max_seconds=self._backoff_max_seconds,
+                retry_after=max_retry_after,
+            )
+            self._sleep_backoff(
+                slot_name=slot_name,
+                retry_round=retry_round,
+                delay=delay,
+                last_code=last_retryable_code or last_code,
+                candidate_count=len(retryable_next),
+            )
+            pending = retryable_next
 
         log_error(
             "llm",
@@ -590,47 +743,39 @@ class UnifiedModelRouter:
 
         attempts: list[dict[str, Any]] = []
         last_code = "all_failed"
-        for idx, resolved in enumerate(candidates):
-            t0 = time.monotonic()
-            try:
-                raw_vectors = self._embedding_caller(
-                    resolved,
-                    text_list,
-                    timeout_seconds=resolved.effective_timeout_seconds,
-                )
-                vectors = _validate_embedding_vectors(raw_vectors, len(text_list))
-                dur_ms = int(round((time.monotonic() - t0) * 1000))
-                attempts.append(
-                    {
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "model_name": resolved.model.model_name,
-                        "ok": True,
-                        "error": "",
-                        "duration_ms": dur_ms,
-                    }
-                )
-                log_debug(
-                    "llm",
-                    "llm.call_ok",
-                    f"模型向量调用成功：{resolved.id}（slot={slot_name}，batch={len(text_list)}）",
-                    duration_ms=dur_ms,
-                    detail={
-                        "slot": slot_name,
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "protocol": resolved.protocol,
-                        "attempt": idx + 1,
-                        "total_candidates": len(candidates),
-                        "batch_size": len(text_list),
-                    },
-                )
-                if idx > 0:
-                    log_info(
+        pending: list[tuple[int, ResolvedModel]] = list(enumerate(candidates))
+        for retry_round in range(self._transient_retries + 1):
+            retryable_next: list[tuple[int, ResolvedModel]] = []
+            max_retry_after: float | None = None
+            last_retryable_code = ""
+            for idx, resolved in pending:
+                t0 = time.monotonic()
+                try:
+                    with self._concurrency_gate.slot(
+                        _endpoint_concurrency_key(resolved),
+                        resolved.provider.max_concurrency,
+                    ):
+                        raw_vectors = self._embedding_caller(
+                            resolved,
+                            text_list,
+                            timeout_seconds=resolved.effective_timeout_seconds,
+                        )
+                    vectors = _validate_embedding_vectors(raw_vectors, len(text_list))
+                    dur_ms = int(round((time.monotonic() - t0) * 1000))
+                    attempts.append(
+                        {
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "model_name": resolved.model.model_name,
+                            "ok": True,
+                            "error": "",
+                            "duration_ms": dur_ms,
+                        }
+                    )
+                    log_debug(
                         "llm",
-                        "llm.failover_ok",
-                        f"向量模型备选接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
-                        flow_stage="模型路由 → 备选模型接管",
+                        "llm.call_ok",
+                        f"模型向量调用成功：{resolved.id}（slot={slot_name}，batch={len(text_list)}）",
                         duration_ms=dur_ms,
                         detail={
                             "slot": slot_name,
@@ -639,60 +784,102 @@ class UnifiedModelRouter:
                             "protocol": resolved.protocol,
                             "attempt": idx + 1,
                             "total_candidates": len(candidates),
+                            "retry_round": retry_round,
+                            "batch_size": len(text_list),
+                        },
+                    )
+                    if idx > 0:
+                        log_info(
+                            "llm",
+                            "llm.failover_ok",
+                            f"向量模型备选接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
+                            flow_stage="模型路由 → 备选模型接管",
+                            duration_ms=dur_ms,
+                            detail={
+                                "slot": slot_name,
+                                "model_id": resolved.id,
+                                "provider_id": resolved.provider.id,
+                                "protocol": resolved.protocol,
+                                "attempt": idx + 1,
+                                "total_candidates": len(candidates),
+                                "retry_round": retry_round,
+                            },
+                            also_stdlib=False,
+                        )
+                        _LOGGER.info(
+                            "Model failover succeeded: slot=%s used_model=%s attempt=%d/%d duration_ms=%d",
+                            slot_name,
+                            resolved.id,
+                            idx + 1,
+                            len(candidates),
+                            dur_ms,
+                            extra={"_runtime_log_recorded": True},
+                        )
+                    return vectors
+                except Exception as exc:
+                    dur_ms = int(round((time.monotonic() - t0) * 1000))
+                    code = _safe_exc_code(exc)
+                    last_code = code
+                    if code in RETRYABLE_TRANSIENT_CODES:
+                        retryable_next.append((idx, resolved))
+                        last_retryable_code = code
+                        ra = _parse_retry_after_seconds(exc)
+                        if ra is not None and (max_retry_after is None or ra > max_retry_after):
+                            max_retry_after = ra
+                    attempts.append(
+                        {
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "model_name": resolved.model.model_name,
+                            "ok": False,
+                            "error": code,
+                            "duration_ms": dur_ms,
+                        }
+                    )
+                    log_warning(
+                        "llm",
+                        "llm.candidate_failed",
+                        f"向量候选模型失败：{resolved.id}（slot={slot_name}，code={code}，第 {idx + 1}/{len(candidates)}）",
+                        flow_stage="模型路由 → 候选失败",
+                        duration_ms=dur_ms,
+                        detail={
+                            "slot": slot_name,
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "attempt": idx + 1,
+                            "total_candidates": len(candidates),
+                            "retry_round": retry_round,
+                            "code": code,
                         },
                         also_stdlib=False,
                     )
-                    _LOGGER.info(
-                        "Model failover succeeded: slot=%s used_model=%s attempt=%d/%d duration_ms=%d",
+                    _LOGGER.warning(
+                        "Model call failed: slot=%s model=%s attempt=%d/%d code=%s duration_ms=%d",
                         slot_name,
                         resolved.id,
                         idx + 1,
                         len(candidates),
+                        code,
                         dur_ms,
                         extra={"_runtime_log_recorded": True},
                     )
-                return vectors
-            except Exception as exc:
-                dur_ms = int(round((time.monotonic() - t0) * 1000))
-                code = _safe_exc_code(exc)
-                last_code = code
-                attempts.append(
-                    {
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "model_name": resolved.model.model_name,
-                        "ok": False,
-                        "error": code,
-                        "duration_ms": dur_ms,
-                    }
-                )
-                log_warning(
-                    "llm",
-                    "llm.candidate_failed",
-                    f"向量候选模型失败：{resolved.id}（slot={slot_name}，code={code}，第 {idx + 1}/{len(candidates)}）",
-                    flow_stage="模型路由 → 候选失败",
-                    duration_ms=dur_ms,
-                    detail={
-                        "slot": slot_name,
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "protocol": resolved.protocol,
-                        "attempt": idx + 1,
-                        "total_candidates": len(candidates),
-                        "code": code,
-                    },
-                    also_stdlib=False,
-                )
-                _LOGGER.warning(
-                    "Model call failed: slot=%s model=%s attempt=%d/%d code=%s duration_ms=%d",
-                    slot_name,
-                    resolved.id,
-                    idx + 1,
-                    len(candidates),
-                    code,
-                    dur_ms,
-                    extra={"_runtime_log_recorded": True},
-                )
+            if not retryable_next or retry_round >= self._transient_retries:
+                break
+            delay = _compute_backoff_delay(
+                retry_round,
+                base_seconds=self._backoff_base_seconds,
+                max_seconds=self._backoff_max_seconds,
+                retry_after=max_retry_after,
+            )
+            self._sleep_backoff(
+                slot_name=slot_name,
+                retry_round=retry_round,
+                delay=delay,
+                last_code=last_retryable_code or last_code,
+                candidate_count=len(retryable_next),
+            )
+            pending = retryable_next
 
         log_error(
             "llm",
@@ -726,36 +913,31 @@ class UnifiedModelRouter:
 
         attempts: list[dict[str, Any]] = []
         last_reason = "error"
-        for idx, resolved in enumerate(candidates):
-            t0 = time.monotonic()
-            try:
-                if resolved.protocol == "systemone":
-                    answers, duration_ms = self._systemone_caller(
-                        resolved,
-                        state=state,
-                        questions=questions,
-                    )
-                    dur_ms = int(duration_ms)
-                    log_debug(
-                        "llm",
-                        "llm.call_ok",
-                        f"决策模型调用成功：{resolved.id}（protocol=systemone）",
-                        duration_ms=dur_ms,
-                        detail={
-                            "slot": slot_name,
-                            "model_id": resolved.id,
-                            "provider_id": resolved.provider.id,
-                            "protocol": resolved.protocol,
-                            "attempt": idx + 1,
-                            "total_candidates": len(candidates),
-                        },
-                    )
-                    if idx > 0:
-                        log_info(
+        pending: list[tuple[int, ResolvedModel]] = list(enumerate(candidates))
+        decision_base = min(self._backoff_base_seconds, 1.0)
+        decision_cap = min(self._backoff_max_seconds, 4.0)
+        for retry_round in range(self._transient_retries + 1):
+            retryable_next: list[tuple[int, ResolvedModel]] = []
+            max_retry_after: float | None = None
+            last_retryable_code = ""
+            for idx, resolved in pending:
+                t0 = time.monotonic()
+                try:
+                    if resolved.protocol == "systemone":
+                        with self._concurrency_gate.slot(
+                            _endpoint_concurrency_key(resolved),
+                            resolved.provider.max_concurrency,
+                        ):
+                            answers, duration_ms = self._systemone_caller(
+                                resolved,
+                                state=state,
+                                questions=questions,
+                            )
+                        dur_ms = int(duration_ms)
+                        log_debug(
                             "llm",
-                            "llm.failover_ok",
-                            f"决策备选模型接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
-                            flow_stage="模型路由 → 备选模型接管",
+                            "llm.call_ok",
+                            f"决策模型调用成功：{resolved.id}（protocol=systemone）",
                             duration_ms=dur_ms,
                             detail={
                                 "slot": slot_name,
@@ -764,48 +946,54 @@ class UnifiedModelRouter:
                                 "protocol": resolved.protocol,
                                 "attempt": idx + 1,
                                 "total_candidates": len(candidates),
+                                "retry_round": retry_round,
                             },
                         )
-                    return answers, dur_ms
+                        if idx > 0:
+                            log_info(
+                                "llm",
+                                "llm.failover_ok",
+                                f"决策备选模型接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
+                                flow_stage="模型路由 → 备选模型接管",
+                                duration_ms=dur_ms,
+                                detail={
+                                    "slot": slot_name,
+                                    "model_id": resolved.id,
+                                    "provider_id": resolved.provider.id,
+                                    "protocol": resolved.protocol,
+                                    "attempt": idx + 1,
+                                    "total_candidates": len(candidates),
+                                    "retry_round": retry_round,
+                                },
+                            )
+                        return answers, dur_ms
 
-                # Fallback or primary ordinary OpenAI Chat model doing strict JSON routing!
-                sys_prompt, usr_prompt = _build_chat_decision_prompts(
-                    state=state,
-                    questions=questions,
-                )
-                raw = self._chat_caller(
-                    resolved,
-                    [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": usr_prompt},
-                    ],
-                    json_mode=True,
-                    temperature=0.0,
-                    timeout_seconds=resolved.effective_timeout_seconds,
-                )
-                parsed = extract_json_object(raw)
-                answers = _parse_chat_decision_json(parsed, questions)
-                duration_ms = int(round((time.monotonic() - t0) * 1000))
-                log_debug(
-                    "llm",
-                    "llm.call_ok",
-                    f"决策模型调用成功：{resolved.id}（protocol={resolved.protocol}）",
-                    duration_ms=duration_ms,
-                    detail={
-                        "slot": slot_name,
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "protocol": resolved.protocol,
-                        "attempt": idx + 1,
-                        "total_candidates": len(candidates),
-                    },
-                )
-                if idx > 0:
-                    log_info(
+                    # Fallback or primary ordinary OpenAI Chat model doing strict JSON routing!
+                    sys_prompt, usr_prompt = _build_chat_decision_prompts(
+                        state=state,
+                        questions=questions,
+                    )
+                    with self._concurrency_gate.slot(
+                        _endpoint_concurrency_key(resolved),
+                        resolved.provider.max_concurrency,
+                    ):
+                        raw = self._chat_caller(
+                            resolved,
+                            [
+                                {"role": "system", "content": sys_prompt},
+                                {"role": "user", "content": usr_prompt},
+                            ],
+                            json_mode=True,
+                            temperature=0.0,
+                            timeout_seconds=resolved.effective_timeout_seconds,
+                        )
+                    parsed = extract_json_object(raw)
+                    answers = _parse_chat_decision_json(parsed, questions)
+                    duration_ms = int(round((time.monotonic() - t0) * 1000))
+                    log_debug(
                         "llm",
-                        "llm.failover_ok",
-                        f"决策备选模型接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
-                        flow_stage="模型路由 → 备选模型接管",
+                        "llm.call_ok",
+                        f"决策模型调用成功：{resolved.id}（protocol={resolved.protocol}）",
                         duration_ms=duration_ms,
                         detail={
                             "slot": slot_name,
@@ -814,96 +1002,144 @@ class UnifiedModelRouter:
                             "protocol": resolved.protocol,
                             "attempt": idx + 1,
                             "total_candidates": len(candidates),
+                            "retry_round": retry_round,
+                        },
+                    )
+                    if idx > 0:
+                        log_info(
+                            "llm",
+                            "llm.failover_ok",
+                            f"决策备选模型接管成功：{slot_name} -> {resolved.id}（第 {idx + 1}/{len(candidates)} 候选）",
+                            flow_stage="模型路由 → 备选模型接管",
+                            duration_ms=duration_ms,
+                            detail={
+                                "slot": slot_name,
+                                "model_id": resolved.id,
+                                "provider_id": resolved.provider.id,
+                                "protocol": resolved.protocol,
+                                "attempt": idx + 1,
+                                "total_candidates": len(candidates),
+                                "retry_round": retry_round,
+                            },
+                            also_stdlib=False,
+                        )
+                        _LOGGER.info(
+                            "Tier 1b decision failover succeeded via OpenAI chat: model=%s attempt=%d/%d duration_ms=%d",
+                            resolved.id,
+                            idx + 1,
+                            len(candidates),
+                            duration_ms,
+                            extra={"_runtime_log_recorded": True},
+                        )
+                    return answers, duration_ms
+                except DecisionClientError as exc:
+                    dur_ms = int(round((time.monotonic() - t0) * 1000))
+                    last_reason = exc.reason_code
+                    if last_reason in RETRYABLE_TRANSIENT_CODES:
+                        retryable_next.append((idx, resolved))
+                        last_retryable_code = last_reason
+                        ra = _parse_retry_after_seconds(exc)
+                        if ra is not None and (max_retry_after is None or ra > max_retry_after):
+                            max_retry_after = ra
+                    attempts.append(
+                        {
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "ok": False,
+                            "error": exc.reason_code,
+                            "duration_ms": dur_ms,
+                        }
+                    )
+                    log_warning(
+                        "llm",
+                        "llm.candidate_failed",
+                        f"决策候选模型失败：{resolved.id}（protocol={resolved.protocol}，code={exc.reason_code}，第 {idx + 1}/{len(candidates)}）",
+                        flow_stage="模型路由 → 候选失败",
+                        duration_ms=dur_ms,
+                        detail={
+                            "slot": slot_name,
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "attempt": idx + 1,
+                            "total_candidates": len(candidates),
+                            "retry_round": retry_round,
+                            "code": exc.reason_code,
                         },
                         also_stdlib=False,
                     )
-                    _LOGGER.info(
-                        "Tier 1b decision failover succeeded via OpenAI chat: model=%s attempt=%d/%d duration_ms=%d",
+                    _LOGGER.warning(
+                        "Decision candidate failed: model=%s protocol=%s attempt=%d/%d reason=%s",
                         resolved.id,
+                        resolved.protocol,
                         idx + 1,
                         len(candidates),
-                        duration_ms,
+                        exc.reason_code,
                         extra={"_runtime_log_recorded": True},
                     )
-                return answers, duration_ms
-            except DecisionClientError as exc:
-                dur_ms = int(round((time.monotonic() - t0) * 1000))
-                last_reason = exc.reason_code
-                attempts.append(
-                    {
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "protocol": resolved.protocol,
-                        "ok": False,
-                        "error": exc.reason_code,
-                        "duration_ms": dur_ms,
-                    }
-                )
-                log_warning(
-                    "llm",
-                    "llm.candidate_failed",
-                    f"决策候选模型失败：{resolved.id}（protocol={resolved.protocol}，code={exc.reason_code}，第 {idx + 1}/{len(candidates)}）",
-                    flow_stage="模型路由 → 候选失败",
-                    duration_ms=dur_ms,
-                    detail={
-                        "slot": slot_name,
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "protocol": resolved.protocol,
-                        "attempt": idx + 1,
-                        "total_candidates": len(candidates),
-                        "code": exc.reason_code,
-                    },
-                    also_stdlib=False,
-                )
-                _LOGGER.warning(
-                    "Decision candidate failed: model=%s protocol=%s attempt=%d/%d reason=%s",
-                    resolved.id,
-                    resolved.protocol,
-                    idx + 1,
-                    len(candidates),
-                    exc.reason_code,
-                    extra={"_runtime_log_recorded": True},
-                )
-            except Exception as exc:
-                dur_ms = int(round((time.monotonic() - t0) * 1000))
-                last_reason = _safe_exc_code(exc)
-                attempts.append(
-                    {
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "protocol": resolved.protocol,
-                        "ok": False,
-                        "error": last_reason,
-                        "duration_ms": dur_ms,
-                    }
-                )
-                log_warning(
-                    "llm",
-                    "llm.candidate_failed",
-                    f"决策候选模型失败：{resolved.id}（protocol={resolved.protocol}，code={last_reason}，第 {idx + 1}/{len(candidates)}）",
-                    flow_stage="模型路由 → 候选失败",
-                    duration_ms=dur_ms,
-                    detail={
-                        "slot": slot_name,
-                        "model_id": resolved.id,
-                        "provider_id": resolved.provider.id,
-                        "protocol": resolved.protocol,
-                        "attempt": idx + 1,
-                        "total_candidates": len(candidates),
-                        "code": last_reason,
-                    },
-                    also_stdlib=False,
-                )
-                _LOGGER.warning(
-                    "Decision candidate failed: model=%s protocol=%s attempt=%d/%d reason=%s",
-                    resolved.id,
-                    resolved.protocol,
-                    idx + 1,
-                    len(candidates),
-                    last_reason,
-                    extra={"_runtime_log_recorded": True},
-                )
+                except Exception as exc:
+                    dur_ms = int(round((time.monotonic() - t0) * 1000))
+                    last_reason = _safe_exc_code(exc)
+                    if last_reason in RETRYABLE_TRANSIENT_CODES:
+                        retryable_next.append((idx, resolved))
+                        last_retryable_code = last_reason
+                        ra = _parse_retry_after_seconds(exc)
+                        if ra is not None and (max_retry_after is None or ra > max_retry_after):
+                            max_retry_after = ra
+                    attempts.append(
+                        {
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "ok": False,
+                            "error": last_reason,
+                            "duration_ms": dur_ms,
+                        }
+                    )
+                    log_warning(
+                        "llm",
+                        "llm.candidate_failed",
+                        f"决策候选模型失败：{resolved.id}（protocol={resolved.protocol}，code={last_reason}，第 {idx + 1}/{len(candidates)}）",
+                        flow_stage="模型路由 → 候选失败",
+                        duration_ms=dur_ms,
+                        detail={
+                            "slot": slot_name,
+                            "model_id": resolved.id,
+                            "provider_id": resolved.provider.id,
+                            "protocol": resolved.protocol,
+                            "attempt": idx + 1,
+                            "total_candidates": len(candidates),
+                            "retry_round": retry_round,
+                            "code": last_reason,
+                        },
+                        also_stdlib=False,
+                    )
+                    _LOGGER.warning(
+                        "Decision candidate failed: model=%s protocol=%s attempt=%d/%d reason=%s",
+                        resolved.id,
+                        resolved.protocol,
+                        idx + 1,
+                        len(candidates),
+                        last_reason,
+                        extra={"_runtime_log_recorded": True},
+                    )
+            if not retryable_next or retry_round >= self._transient_retries:
+                break
+            delay = _compute_backoff_delay(
+                retry_round,
+                base_seconds=decision_base,
+                max_seconds=decision_cap,
+                retry_after=max_retry_after,
+            )
+            self._sleep_backoff(
+                slot_name=slot_name,
+                retry_round=retry_round,
+                delay=delay,
+                last_code=last_retryable_code or last_reason,
+                candidate_count=len(retryable_next),
+            )
+            pending = retryable_next
 
         log_error(
             "llm",

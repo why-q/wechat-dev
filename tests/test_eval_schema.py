@@ -149,6 +149,24 @@ class TestEvalSchemaM1(unittest.TestCase):
         )
         self.assertEqual(res_timeout.status, "infra_error")
 
+        # Exact upstream error codes are included in infra_error diagnostic reasons & serialized output
+        res_exact = grade_case_outcome(
+            staff_case,
+            filter_category="question",
+            stage_path="tier2_error_fallback",
+            decision_route="error",
+            decision_error_code="http_429",
+            tier2_error_code="llm_synthesis_failed:http_429",
+            create_staff_todo=True,
+        )
+        self.assertEqual(res_exact.status, "infra_error")
+        self.assertEqual(res_exact.decision_error_code, "http_429")
+        self.assertEqual(res_exact.tier2_error_code, "llm_synthesis_failed:http_429")
+        self.assertIn("decision_error=http_429", res_exact.reasons[0])
+        self.assertIn("tier2_error=llm_synthesis_failed:http_429", res_exact.reasons[0])
+        self.assertEqual(res_exact.to_dict()["decision_error_code"], "http_429")
+        self.assertEqual(res_exact.to_dict()["tier2_error_code"], "llm_synthesis_failed:http_429")
+
     def test_decision_emergency_maps_to_emergency_action_and_passes_grading(self) -> None:
         self.assertEqual(
             map_pipeline_outcome_to_action(

@@ -14,7 +14,7 @@ import tempfile
 import threading
 from typing import Any, Mapping, Sequence
 
-from .llm_client import ModelRouterError, UnifiedModelRouter
+from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
 from .model_config import SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .presets import split_frontmatter
 from .runtime_logs import log_debug, log_warning
@@ -37,10 +37,17 @@ _RAW_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 class KnowledgeError(RuntimeError):
     """Safe domain error for Tier 2 indexing or RAG querying without leaking credentials."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, detail_code: str = "") -> None:
         self.code = code
         self.message = message
-        super().__init__(f"[{code}] {message}")
+        self.detail_code = (detail_code or "").strip()
+        super().__init__(f"[{self.full_code}] {message}")
+
+    @property
+    def full_code(self) -> str:
+        if self.detail_code and self.detail_code != self.code:
+            return f"{self.code}:{self.detail_code}"
+        return self.code
 
 
 @dataclass(frozen=True, slots=True)
@@ -891,9 +898,17 @@ class Tier2KnowledgeResponder:
                 if exc.code == "slot_unconfigured":
                     self._clear_embed_model_locked()
                     raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用") from None
-                raise KnowledgeError("embedding_retrieval_failed", "向量检索阶段失败") from None
-            except Exception:
-                raise KnowledgeError("embedding_retrieval_failed", "向量检索阶段失败") from None
+                raise KnowledgeError(
+                    "embedding_retrieval_failed",
+                    "向量检索阶段失败",
+                    detail_code=exc.code,
+                ) from None
+            except Exception as exc:
+                raise KnowledgeError(
+                    "embedding_retrieval_failed",
+                    "向量检索阶段失败",
+                    detail_code=_safe_exc_code(exc),
+                ) from None
 
             selected = [
                 item
@@ -965,8 +980,12 @@ class Tier2KnowledgeResponder:
                         else:
                             raise
                     raw_content = getattr(llm_response.message, "content", None) or str(llm_response)
-                except Exception:
-                    raise KnowledgeError("llm_synthesis_failed", "公开资料归纳生成阶段失败") from None
+                except Exception as exc:
+                    raise KnowledgeError(
+                        "llm_synthesis_failed",
+                        "公开资料归纳生成阶段失败",
+                        detail_code=_safe_exc_code(exc),
+                    ) from None
 
         if router is not None:
             try:
@@ -985,9 +1004,17 @@ class Tier2KnowledgeResponder:
                         detail={"code": exc.code, "via_router": True},
                     )
                     raise KnowledgeError("llm_invalid_json", "生成结果不符合 JSON 结构") from None
-                raise KnowledgeError("llm_synthesis_failed", "公开资料归纳生成阶段失败") from None
-            except Exception:
-                raise KnowledgeError("llm_synthesis_failed", "公开资料归纳生成阶段失败") from None
+                raise KnowledgeError(
+                    "llm_synthesis_failed",
+                    "公开资料归纳生成阶段失败",
+                    detail_code=exc.code,
+                ) from None
+            except Exception as exc:
+                raise KnowledgeError(
+                    "llm_synthesis_failed",
+                    "公开资料归纳生成阶段失败",
+                    detail_code=_safe_exc_code(exc),
+                ) from None
         else:
             try:
                 parsed = _extract_json_object(str(raw_content))

@@ -281,7 +281,7 @@ class TestRetrievalEval(unittest.TestCase):
         self.assertEqual(report["cases"][0]["top_score"], 0.15)
         self.assertEqual(report["cases"][1]["status"], "infra_error")
         self.assertIsNone(report["cases"][1]["hit_at_k"])
-        self.assertEqual(report["cases"][1]["error"], "RuntimeError")
+        self.assertEqual(report["cases"][1]["error"], "timeout")
 
     def test_retrieval_builds_llamaindex_retriever_when_none_passed(self) -> None:
         case = EvalCase(
@@ -1230,6 +1230,105 @@ class TestScorecardMarkdown(unittest.TestCase):
                         "SUPPORT_DECISION_API_KEY": "sk-lan-key",
                     }
                 )
+
+    def test_e2e_and_retrieval_backoff_retry_and_exact_error_codes(self) -> None:
+        from support_backend.decision_client import DecisionClientError
+        from support_backend.llm_client import ModelRouterError
+
+        case = EvalCase(
+            case_id="err_429_1",
+            split="dev",
+            category="answer",
+            intent_group="g_err_429",
+            question="借期多久",
+            expected_action="answer",
+            evidence_refs=(
+                EvidenceRef(
+                    file_name="0. 常见问题.md",
+                    section_title="书刊借阅 (15)",
+                    source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+                ),
+            ),
+            must_include_any=(("30天",),),
+        )
+
+        # 1) E2E retry_errors=2 sleeps exponential backoff and surfaces exact decision_error & tier2_error codes
+        class _Fail429Decision:
+            def evaluate(self, *, state, questions, timeout_seconds=None):
+                raise DecisionClientError("http_429", status_code=429)
+
+        class _Fail429Knowledge:
+            top_k = 4
+            min_score = 0.2
+            long_threshold = 220
+
+            def query(self, question, *, clarification_context="", allow_clarify=True):
+                raise KnowledgeError(
+                    "llm_synthesis_failed",
+                    "公开资料归纳生成阶段失败",
+                    detail_code="http_429",
+                )
+
+        recorded_sleeps: list[float] = []
+
+        async def _fake_async_sleep(delay: float) -> None:
+            recorded_sleeps.append(delay)
+
+        with patch("support_backend.eval_runner.asyncio.sleep", side_effect=_fake_async_sleep):
+            report = run_e2e_eval(
+                [case],
+                corpus_dir=Path("rag-poc/corpus"),
+                index_dir=Path("rag-poc/index_v2"),
+                concurrency=1,
+                retry_errors=2,
+                retry_backoff_seconds=2.5,
+                decision_client=_Fail429Decision(),
+                knowledge_responder=_Fail429Knowledge(),
+                env={},
+            )
+
+        self.assertEqual(recorded_sleeps, [2.5, 5.0])
+        self.assertEqual(report["concurrency"], 1)
+        self.assertEqual(report["infra_errors"], 1)
+        rec = report["cases"][0]
+        self.assertEqual(rec["attempts"], 3)
+        self.assertEqual(rec["decision_error_code"], "http_429")
+        self.assertEqual(rec["tier2_error_code"], "llm_synthesis_failed:http_429")
+        self.assertIn("decision_error=http_429", rec["reasons"][0])
+        self.assertIn("tier2_error=llm_synthesis_failed:http_429", rec["reasons"][0])
+
+        # 2) Retrieval retry_errors=1 sleeps backoff and recovers from transient ModelRouterError("http_429")
+        ret_calls = {"n": 0}
+        ret_sleeps: list[float] = []
+
+        def _flaky_retrieve(q: str):
+            ret_calls["n"] += 1
+            if ret_calls["n"] == 1:
+                raise ModelRouterError("http_429", "rate limited")
+            return [
+                _StubRetrievedItem(
+                    node=_StubNode(
+                        {
+                            "file_name": "0. 常见问题.md",
+                            "section_title": "书刊借阅 (15)",
+                            "source": "https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+                        }
+                    ),
+                    score=0.88,
+                )
+            ]
+
+        ret_report = run_retrieval_eval(
+            [case],
+            index_dir=Path("rag-poc/index_v2"),
+            retriever=_StubRetriever(_flaky_retrieve),
+            retry_errors=1,
+            retry_backoff_seconds=2.0,
+            sleep_fn=ret_sleeps.append,
+        )
+        self.assertTrue(ret_report["passed"])
+        self.assertEqual(ret_sleeps, [2.0])
+        self.assertEqual(ret_calls["n"], 2)
 
 
 if __name__ == "__main__":

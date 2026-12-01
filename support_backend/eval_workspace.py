@@ -385,7 +385,8 @@ class EvalWorkspace:
         split: str = "all",
         retry_errors: int = 0,
         use_judge: bool = False,
-        concurrency: int = 2,
+        concurrency: int = 1,
+        request_delay_seconds: float = 0.0,
     ) -> tuple[str | None, dict[str, Any] | None]:
         """Run deterministic synchronously; launch retrieval/e2e in a background daemon thread."""
         if layer not in {"deterministic", "retrieval", "e2e"}:
@@ -500,6 +501,8 @@ class EvalWorkspace:
                         index_dir=active_idx,
                         env=env_map,
                         model_router=self.model_router,
+                        retry_errors=max(0, min(2, int(retry_errors))),
+                        request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
                         on_progress=_on_progress,
                     )
                 else:
@@ -512,6 +515,7 @@ class EvalWorkspace:
                         dynamic_presets_dir=self.dynamic_presets_dir,
                         concurrency=max(1, min(4, int(concurrency))),
                         retry_errors=max(0, min(2, int(retry_errors))),
+                        request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
                         use_judge=bool(use_judge),
                         model_router=self.model_router,
                         on_progress=_on_progress,
@@ -563,6 +567,8 @@ class EvalWorkspace:
             "filter_reason": decision.reason,
             "stage_path": f"filter_{decision.category}",
             "decision_route": "skipped",
+            "decision_error_code": "",
+            "tier2_error_code": "",
             "decision_preset_id": "",
             "decision_confidence": None,
             "decision_duration_ms": None,
@@ -647,6 +653,8 @@ class EvalWorkspace:
                     {
                         "stage_path": plan.stage_path,
                         "decision_route": plan.decision_route,
+                        "decision_error_code": plan.decision_error_code,
+                        "tier2_error_code": plan.tier2_error_code,
                         "decision_preset_id": plan.decision_preset_id,
                         "decision_confidence": plan.decision_confidence,
                         "decision_duration_ms": plan.decision_duration_ms,

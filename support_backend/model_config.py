@@ -22,6 +22,8 @@ from .shared import (
 _LOGGER = logging.getLogger("uvicorn.error")
 
 MODELS_CONFIG_SCHEMA_VERSION = 1
+DEFAULT_PROVIDER_MAX_CONCURRENCY = 2
+MAX_PROVIDER_MAX_CONCURRENCY = 64
 
 VALID_PROTOCOLS = frozenset({"openai_chat", "systemone"})
 VALID_CAPABILITIES = frozenset({"chat", "decision", "embedding"})
@@ -102,6 +104,20 @@ def validate_http_base_url(
     return validated
 
 
+def _parse_max_concurrency(raw: object, *, field_label: str) -> int:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_PROVIDER_MAX_CONCURRENCY
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_label}并发上限无效")
+    try:
+        val = int(raw) if isinstance(raw, int) else int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{field_label}并发上限必须为整数") from None
+    if val < 1 or val > MAX_PROVIDER_MAX_CONCURRENCY:
+        raise ValueError(f"{field_label}并发上限必须在 1..{MAX_PROVIDER_MAX_CONCURRENCY} 之间")
+    return val
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderConfig:
     id: str
@@ -110,11 +126,21 @@ class ProviderConfig:
     base_url: str
     api_key: str
     default_timeout_seconds: float = 20.0
+    max_concurrency: int = DEFAULT_PROVIDER_MAX_CONCURRENCY
     enabled: bool = True
 
     def __post_init__(self) -> None:
         if "\r" in self.api_key or "\n" in self.api_key:
             raise ValueError(f"提供商 {self.id} 的 api_key 不得包含换行符")
+        if (
+            isinstance(self.max_concurrency, bool)
+            or not isinstance(self.max_concurrency, int)
+            or self.max_concurrency < 1
+            or self.max_concurrency > MAX_PROVIDER_MAX_CONCURRENCY
+        ):
+            raise ValueError(
+                f"提供商 {self.id} 并发上限必须在 1..{MAX_PROVIDER_MAX_CONCURRENCY} 之间"
+            )
 
     def to_dict(self, *, mask_secret: bool = False) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -123,6 +149,7 @@ class ProviderConfig:
             "protocol": self.protocol,
             "base_url": self.base_url,
             "default_timeout_seconds": self.default_timeout_seconds,
+            "max_concurrency": self.max_concurrency,
             "enabled": self.enabled,
         }
         if mask_secret:
@@ -166,6 +193,10 @@ class ProviderConfig:
             raise ValueError(f"提供商 {pid} 超时秒数无效") from None
         if not math.isfinite(timeout) or timeout <= 0 or timeout > 300:
             raise ValueError(f"提供商 {pid} 超时秒数必须在 (0, 300] 之间")
+        max_concurrency = _parse_max_concurrency(
+            raw.get("max_concurrency"),
+            field_label=f"提供商 {pid} ",
+        )
         enabled = bool(raw.get("enabled", True))
         return cls(
             id=pid,
@@ -174,6 +205,7 @@ class ProviderConfig:
             base_url=base_url,
             api_key=api_key,
             default_timeout_seconds=round(timeout, 2),
+            max_concurrency=max_concurrency,
             enabled=enabled,
         )
 
@@ -359,6 +391,15 @@ class ModelsConfig:
                 or p.default_timeout_seconds > 300
             ):
                 raise ValueError(f"提供商 {p.id} 超时秒数必须在 (0, 300] 之间且为有限数值")
+            if (
+                isinstance(p.max_concurrency, bool)
+                or not isinstance(p.max_concurrency, int)
+                or p.max_concurrency < 1
+                or p.max_concurrency > MAX_PROVIDER_MAX_CONCURRENCY
+            ):
+                raise ValueError(
+                    f"提供商 {p.id} 并发上限必须在 1..{MAX_PROVIDER_MAX_CONCURRENCY} 之间"
+                )
             prov_ids.add(p.id)
             prov_by_id[p.id] = p
 
@@ -495,6 +536,13 @@ def bootstrap_config_from_env(
     providers: list[ProviderConfig] = []
     models: list[ModelConfig] = []
     slots: dict[str, SlotConfig] = {name: SlotConfig() for name in CANONICAL_SLOTS}
+    try:
+        env_max_conc = _parse_max_concurrency(
+            env_map.get("SUPPORT_LLM_MAX_CONCURRENCY"),
+            field_label="环境变量默认",
+        )
+    except ValueError:
+        env_max_conc = DEFAULT_PROVIDER_MAX_CONCURRENCY
 
     # 1. Decision model (/v1/systemone)
     dec_base = env_map.get("SUPPORT_DECISION_BASE_URL", "").strip()
@@ -522,6 +570,7 @@ def bootstrap_config_from_env(
                 ),
                 api_key=dec_key,
                 default_timeout_seconds=max(0.5, min(60.0, dec_timeout)),
+                max_concurrency=env_max_conc,
                 enabled=True,
             )
             m_dec = ModelConfig(
@@ -565,6 +614,7 @@ def bootstrap_config_from_env(
                 ),
                 api_key=llm_key,
                 default_timeout_seconds=25.0,
+                max_concurrency=env_max_conc,
                 enabled=True,
             )
             m_chat = ModelConfig(
@@ -618,6 +668,7 @@ def bootstrap_config_from_env(
                 ),
                 api_key=emb_key,
                 default_timeout_seconds=25.0,
+                max_concurrency=env_max_conc,
                 enabled=True,
             )
             m_emb = ModelConfig(
@@ -749,6 +800,7 @@ class ModelRegistry:
         base_url: str,
         api_key: str = "",
         default_timeout_seconds: float = 20.0,
+        max_concurrency: int | None = None,
         enabled: bool = True,
     ) -> ModelsConfig:
         """Create or update a provider; blank api_key preserves stored key only when origin & protocol are unchanged."""
@@ -778,6 +830,15 @@ class ModelRegistry:
                 effective_key = existing.api_key
             else:
                 effective_key = clean_key
+            effective_max_concurrency = (
+                max_concurrency
+                if max_concurrency is not None
+                else (
+                    existing.max_concurrency
+                    if existing is not None
+                    else DEFAULT_PROVIDER_MAX_CONCURRENCY
+                )
+            )
             new_prov = ProviderConfig.from_dict(
                 {
                     "id": provider_id,
@@ -786,6 +847,7 @@ class ModelRegistry:
                     "base_url": validated_url,
                     "api_key": effective_key,
                     "default_timeout_seconds": default_timeout_seconds,
+                    "max_concurrency": effective_max_concurrency,
                     "enabled": enabled,
                 },
                 allow_private=allow_priv,

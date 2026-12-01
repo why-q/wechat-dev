@@ -1184,6 +1184,8 @@ def _extract_report_rows(
                     "actual_action": actual_action,
                     "stage_path": stage_path,
                     "decision_route": str(item.get("decision_route") or "").strip(),
+                    "decision_error_code": str(item.get("decision_error_code") or "").strip(),
+                    "tier2_error_code": str(item.get("tier2_error_code") or "").strip(),
                     "decision_confidence": item.get("decision_confidence"),
                     "decision_preset_id": str(item.get("decision_preset_id") or "").strip(),
                     "decision_duration_ms": item.get("decision_duration_ms"),
@@ -1920,10 +1922,17 @@ def _render_runs_tab(
         f'<option value="holdout">holdout · 冻结验收集 ({holdout_count} 题)</option>'
         f'<option value="all">all · 全量 {total_case_count} 题</option>'
         "</select></label>"
+        '<label class="eval-field">评测并发数 (concurrency)'
+        '<select class="form-control" name="concurrency">'
+        '<option value="1" selected>1 · 串行防限流（默认）</option>'
+        '<option value="2">2 · 低并发</option>'
+        '<option value="4">4 · 较快（高配额专用）</option>'
+        "</select></label>"
         '<label class="eval-field">异常自动重试 (retry_errors)'
         '<select class="form-control" name="retry_errors">'
         '<option value="0">0 · 不重试</option>'
-        '<option value="1" selected>1 · 上游异常重试 1 次</option>'
+        '<option value="1" selected>1 · 退避重试 1 次</option>'
+        '<option value="2">2 · 退避重试 2 次</option>'
         "</select></label>"
         '<label class="eval-checkbox-label">'
         '<input type="checkbox" name="use_judge" value="1">'
@@ -2145,6 +2154,16 @@ def _render_runs_tab(
             if row["top_score"] is not None:
                 match_badges.append(
                     f'<span class="badge eval-badge-teal">TopScore {_safe_float(row["top_score"]):.3f}</span>'
+                )
+            dec_err_code = str(row.get("decision_error_code") or "").strip()
+            t2_err_code = str(row.get("tier2_error_code") or "").strip()
+            if dec_err_code:
+                match_badges.append(
+                    f'<span class="badge urgent">Decision错误: {_esc(dec_err_code)}</span>'
+                )
+            if t2_err_code:
+                match_badges.append(
+                    f'<span class="badge urgent">Tier2错误: {_esc(t2_err_code)}</span>'
                 )
 
             reasons_html = ""
@@ -2763,6 +2782,8 @@ def _render_sandbox_tab(
     f_reason = str(res.get("filter_reason") or "").strip()
     stage = str(res.get("stage_path") or "").strip()
     dec_route = str(res.get("decision_route") or "").strip()
+    dec_err_code = str(res.get("decision_error_code") or "").strip()
+    t2_err_code = str(res.get("tier2_error_code") or "").strip()
     dec_preset = str(res.get("decision_preset_id") or "").strip()
     dec_conf = res.get("decision_confidence")
     dec_ms = res.get("decision_duration_ms")
@@ -2798,10 +2819,12 @@ def _render_sandbox_tab(
     t1b_meta = (
         f"route={dec_route or '未触发'} · conf={conf_str} · {_fmt_ms(dec_ms)}"
         + (f" · preset={dec_preset}" if dec_preset else "")
+        + (f" · error={dec_err_code}" if dec_err_code else "")
     )
     t2_meta = (
         f"stage={stage or '未进入'}"
         + (f" · 小节「{sec_title}」" if sec_title else "")
+        + (f" · error={t2_err_code}" if t2_err_code else "")
     )
 
     pipeline_html = (

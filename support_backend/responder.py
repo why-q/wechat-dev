@@ -96,6 +96,8 @@ class TriagePlan:
     append_to_staff_case: bool = False
     close_case_on_ack: bool = False
     allow_closed_case_reopen: bool = True
+    decision_error_code: str = ""
+    tier2_error_code: str = ""
 
 
 class SupportResponder:
@@ -256,6 +258,8 @@ class SupportResponder:
         reply_text: str | None = None,
         consume_clarification: bool | None = None,
         allow_closed_case_reopen: bool = True,
+        decision_error_code: str = "",
+        tier2_error_code: str = "",
     ) -> TriagePlan:
         effective_reply = (
             reply_text
@@ -278,6 +282,8 @@ class SupportResponder:
             create_staff_todo=create_staff_todo,
             staff_summary=combined_question[:120] if create_staff_todo else "",
             allow_closed_case_reopen=allow_closed_case_reopen,
+            decision_error_code=decision_error_code,
+            tier2_error_code=tier2_error_code,
         )
 
     async def triage(self, outcome: FlushOutcome) -> TriagePlan:
@@ -400,6 +406,7 @@ class SupportResponder:
             )
 
         decision_route = "unconfigured"
+        decision_error_code = ""
         decision_preset_id = ""
         decision_confidence: float | None = None
         route_confidence: float | None = None
@@ -424,7 +431,11 @@ class SupportResponder:
                 preset_ans = answers.get("preset_id")
                 case_rel_ans = answers.get("case_relation")
                 raw_route = (route_ans.choice or "").strip() if route_ans and isinstance(route_ans.choice, str) else ""
-                decision_route = raw_route if raw_route in _VALID_DECISION_ROUTES else "error"
+                if raw_route in _VALID_DECISION_ROUTES:
+                    decision_route = raw_route
+                else:
+                    decision_route = "error"
+                    decision_error_code = "invalid_route"
                 route_confidence = route_ans.confidence if route_ans else None
                 raw_preset = (preset_ans.choice or "").strip() if preset_ans and isinstance(preset_ans.choice, str) else ""
                 decision_preset_id = raw_preset or "none"
@@ -495,6 +506,7 @@ class SupportResponder:
                 )
             except DecisionClientError as exc:
                 decision_route = "timeout" if exc.reason_code == "timeout" else "error"
+                decision_error_code = exc.reason_code or decision_route
                 log_warning(
                     "tier1",
                     "tier1b.degraded",
@@ -514,6 +526,7 @@ class SupportResponder:
                 )
             except Exception as exc:
                 decision_route = "error"
+                decision_error_code = type(exc).__name__
                 log_error(
                     "tier1",
                     "tier1b.unexpected_error",
@@ -642,6 +655,7 @@ class SupportResponder:
                     consume_clarification=clarified_already,
                     target_staff_case_id=active_case_id,
                     append_to_staff_case=True,
+                    decision_error_code=decision_error_code,
                 )
         elif active_case is not None and decision_route in ("timeout", "error", "unconfigured"):
             # Layer 2 conservative fallback when decision model is unavailable:
@@ -689,6 +703,7 @@ class SupportResponder:
                     consume_clarification=clarified_already,
                     target_staff_case_id=active_case_id,
                     append_to_staff_case=True,
+                    decision_error_code=decision_error_code,
                 )
             if active_status == "closed":
                 allow_closed_case_reopen = False
@@ -866,6 +881,7 @@ class SupportResponder:
             ),
             clarified_already=clarified_already,
             decision_route=decision_route,
+            decision_error_code=decision_error_code,
             decision_preset_id=decision_preset_id,
             decision_confidence=decision_confidence,
             decision_duration_ms=decision_duration_ms,
@@ -999,6 +1015,7 @@ class SupportResponder:
         decision_preset_id: str,
         decision_confidence: float | None,
         decision_duration_ms: int | None,
+        decision_error_code: str = "",
         allow_closed_case_reopen: bool = True,
         seq: int | None = None,
     ) -> TriagePlan:
@@ -1006,6 +1023,7 @@ class SupportResponder:
             "clarified_already": clarified_already,
             "combined_question": combined_question,
             "decision_route": decision_route,
+            "decision_error_code": decision_error_code,
             "decision_preset_id": decision_preset_id,
             "decision_confidence": decision_confidence,
             "decision_duration_ms": decision_duration_ms,
@@ -1039,6 +1057,7 @@ class SupportResponder:
             return self._fallback_plan(
                 stage_path="tier2_unavailable_fallback",
                 trigger_kind="fallback_tier2_unavailable",
+                tier2_error_code="tier2_unavailable",
                 **fallback_kwargs,
             )
         try:
@@ -1050,24 +1069,30 @@ class SupportResponder:
             )
         except Exception as exc:
             if isinstance(exc, KnowledgeError):
+                tier2_error_code = exc.full_code
                 log_warning(
                     "tier2",
                     "tier2.failed",
-                    f"Tier 2 RAG 失败（code={exc.code}），降级人工兜底",
+                    f"Tier 2 RAG 失败（code={exc.full_code}），降级人工兜底",
                     flow_stage="Tier 2 异常 → 降级人工兜底",
                     seq=seq,
                     batch_id=batch_id,
-                    detail={"code": exc.code},
+                    detail={
+                        "code": exc.code,
+                        "detail_code": exc.detail_code,
+                        "full_code": exc.full_code,
+                    },
                     store=self.store,
                     also_stdlib=False,
                 )
                 _LOGGER.warning(
                     "Tier 2 RAG failed: batch_id=%d code=%s",
                     batch_id,
-                    exc.code,
+                    exc.full_code,
                     extra={"_runtime_log_recorded": True},
                 )
             else:
+                tier2_error_code = type(exc).__name__
                 log_error(
                     "tier2",
                     "tier2.unexpected_error",
@@ -1088,6 +1113,7 @@ class SupportResponder:
             return self._fallback_plan(
                 stage_path="tier2_error_fallback",
                 trigger_kind="fallback_tier2_error",
+                tier2_error_code=tier2_error_code,
                 **fallback_kwargs,
             )
 
@@ -1116,6 +1142,7 @@ class SupportResponder:
                 reply_text=result.reply_text,
                 trigger_kind=stage,
                 decision_route=decision_route,
+                decision_error_code=decision_error_code,
                 decision_preset_id=decision_preset_id,
                 decision_confidence=decision_confidence,
                 decision_duration_ms=decision_duration_ms,
@@ -1147,6 +1174,7 @@ class SupportResponder:
                 reply_text=result.clarify_question,
                 trigger_kind="clarify",
                 decision_route=decision_route,
+                decision_error_code=decision_error_code,
                 decision_preset_id=decision_preset_id,
                 decision_confidence=decision_confidence,
                 decision_duration_ms=decision_duration_ms,

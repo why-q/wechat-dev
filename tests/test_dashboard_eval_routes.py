@@ -359,6 +359,85 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         self.assertIn('评测执行与报告 <span class="view-tab-count">1</span>', post_sb.text)
         self.assertIn('线上失败样本回流 <span class="view-tab-count">2</span>', post_sb.text)
 
+    def test_eval_run_form_renders_concurrency_and_forwards_selection_plus_error_badges(self) -> None:
+        import json
+        from unittest import mock
+
+        page = self.client.get("/dashboard/eval?tab=runs", headers=self.admin_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('name="concurrency"', page.text)
+        self.assertIn("串行防限流（默认）", page.text)
+
+        with mock.patch.object(
+            self.workspace,
+            "run_sync_or_start_job",
+            return_value=(None, {"job_id": "job-1"}),
+        ) as spy_run:
+            resp = self.client.post(
+                "/dashboard/eval/run",
+                headers=self.admin_headers,
+                data={
+                    "layer": "e2e",
+                    "split": "dev",
+                    "concurrency": "1",
+                    "retry_errors": "2",
+                },
+                follow_redirects=False,
+            )
+        self.assertEqual(resp.status_code, 303)
+        spy_run.assert_called_once_with(
+            layer="e2e",
+            split="dev",
+            retry_errors=2,
+            concurrency=1,
+            use_judge=False,
+        )
+
+        # Report with exact decision_error_code & tier2_error_code renders badges in HTML
+        self.workspace.reports_dir.mkdir(parents=True, exist_ok=True)
+        (self.workspace.reports_dir / "20261201-163000-dev-e2e.json").write_text(
+            json.dumps(
+                {
+                    "layer": "e2e",
+                    "split": "dev",
+                    "passed": False,
+                    "incomplete": True,
+                    "total_cases": 1,
+                    "evaluated": 0,
+                    "passed_cases": 0,
+                    "failed_cases": 0,
+                    "infra_errors": 1,
+                    "cases": [
+                        {
+                            "case_id": "eval_001",
+                            "split": "dev",
+                            "category": "answer",
+                            "status": "infra_error",
+                            "question": "测试限流",
+                            "expected_action": "answer",
+                            "actual_action": "infra_error",
+                            "stage_path": "tier2_error_fallback",
+                            "decision_route": "error",
+                            "decision_error_code": "http_429",
+                            "tier2_error_code": "llm_synthesis_failed:http_429",
+                            "reasons": [
+                                "upstream infrastructure error (stage_path=tier2_error_fallback, decision_route=error, decision_error=http_429, tier2_error=llm_synthesis_failed:http_429)"
+                            ],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        diag_page = self.client.get(
+            "/dashboard/eval?tab=runs&report=20261201-163000-dev-e2e",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(diag_page.status_code, 200)
+        self.assertIn("Decision错误: http_429", diag_page.text)
+        self.assertIn("Tier2错误: llm_synthesis_failed:http_429", diag_page.text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -428,6 +428,35 @@ class TestDashboardModelsRoutes(unittest.TestCase):
             self.assertIsNone(responder.knowledge_responder)
             self.assertEqual(len(init_calls), calls_before)
 
+    def test_provider_save_persists_max_concurrency_and_renders_in_ui(self) -> None:
+        r_save = self.client.post(
+            "/dashboard/admin/models/provider/save",
+            headers=self.admin_headers,
+            data={
+                "id": "p_limit_1",
+                "name": "Strict Relay",
+                "protocol": "openai_chat",
+                "base_url": "https://strict-relay.example.com/v1",
+                "api_key": "sk-strict-1234",
+                "default_timeout_seconds": "15",
+                "max_concurrency": "1",
+                "enabled": "1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_save.status_code, 303)
+        self.assertIn("result=provider-saved", r_save.headers["location"])
+        saved = self.registry.get_config().provider_map()["p_limit_1"]
+        self.assertEqual(saved.max_concurrency, 1)
+
+        page = self.client.get(
+            "/dashboard/admin/models?edit_provider=p_limit_1",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('name="max_concurrency" value="1"', page.text)
+        self.assertIn("15s · 并发 1", page.text)
+
 
 if __name__ == "__main__":
     unittest.main()

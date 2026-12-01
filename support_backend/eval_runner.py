@@ -16,6 +16,7 @@ from .db import BatchSnapshot, FlushOutcome, SupportStore
 from .decision_client import (
     DEFAULT_DECISION_MODEL,
     DEFAULT_DECISION_TIMEOUT_SECONDS,
+    DecisionClientError,
     SystemOneClient,
 )
 from .eval_schema import (
@@ -37,7 +38,7 @@ from .knowledge import (
     _is_explicit_file_config_active,
     _resolve_knowledge_config,
 )
-from .llm_client import UnifiedModelRouter
+from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
 from .model_config import SLOT_EVAL_JUDGE, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .preset_workflow import OpenAICompatiblePresetLLM
 from .presets import PresetCatalog
@@ -106,8 +107,12 @@ def _percentile(values: Sequence[float | int], pct: float) -> float | None:
 
 def _safe_error_tag(exc: BaseException) -> str:
     if isinstance(exc, KnowledgeError):
+        return exc.full_code
+    if isinstance(exc, ModelRouterError):
         return exc.code
-    return type(exc).__name__
+    if isinstance(exc, DecisionClientError):
+        return exc.reason_code
+    return _safe_exc_code(exc)
 
 
 def _build_retrieval_retriever(
@@ -151,6 +156,10 @@ def run_retrieval_eval(
     min_score: float = DEFAULT_MIN_SCORE,
     retriever: Any | None = None,
     model_router: UnifiedModelRouter | None = None,
+    retry_errors: int = 0,
+    retry_backoff_seconds: float = 2.5,
+    request_delay_seconds: float = 0.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
     on_progress: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Layer 2: Evaluate pure vector retrieval Hit@K & MRR@K against ``evidence_refs``."""
@@ -173,6 +182,9 @@ def run_retrieval_eval(
     durations_ms: list[float] = []
     case_records: list[dict[str, Any]] = []
     run_started = time.monotonic()
+    max_attempts = 1 + max(0, int(retry_errors))
+    backoff_base = max(0.0, float(retry_backoff_seconds))
+    pacing_delay = max(0.0, float(request_delay_seconds))
 
     def _emit_progress(
         *,
@@ -207,19 +219,32 @@ def run_retrieval_eval(
     _emit_progress(completed=0)
 
     for idx_case, case in enumerate(eligible, start=1):
+        if idx_case > 1 and pacing_delay > 0.0:
+            sleep_fn(pacing_delay)
         query_text = (
             f"{case.fixture.original_question}\n补充说明：{case.question}"
             if case.fixture.kind == "active_clarification"
             else case.question
         )
         expected_refs_dicts = [ref.to_dict() for ref in case.evidence_refs]
-        started = time.monotonic()
-        try:
-            raw_items = list(active_retriever.retrieve(query_text))
-        except Exception as exc:
-            duration_ms = round((time.monotonic() - started) * 1000, 1)
+        raw_items: list[Any] | None = None
+        last_exc: Exception | None = None
+        duration_ms = 0.0
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1 and backoff_base > 0.0:
+                sleep_fn(min(15.0, backoff_base * (2 ** (attempt - 2))))
+            started = time.monotonic()
+            try:
+                raw_items = list(active_retriever.retrieve(query_text))
+                duration_ms = round((time.monotonic() - started) * 1000, 1)
+                last_exc = None
+                break
+            except Exception as exc:
+                duration_ms = round((time.monotonic() - started) * 1000, 1)
+                last_exc = exc
+        if last_exc is not None or raw_items is None:
             infra_errors += 1
-            err_tag = _safe_error_tag(exc)
+            err_tag = _safe_error_tag(last_exc) if last_exc is not None else "unknown"
             case_records.append(
                 {
                     "case_id": case.case_id,
@@ -254,7 +279,6 @@ def run_retrieval_eval(
             )
             continue
 
-        duration_ms = round((time.monotonic() - started) * 1000, 1)
         durations_ms.append(duration_ms)
 
         items = raw_items[:top_k] if top_k > 0 else []
@@ -534,8 +558,10 @@ def run_e2e_eval(
     env: Mapping[str, str] | None = None,
     dynamic_corpus_dir: Path | None = None,
     dynamic_presets_dir: Path | None = None,
-    concurrency: int = 2,
+    concurrency: int = 1,
     retry_errors: int = 0,
+    retry_backoff_seconds: float = 2.5,
+    request_delay_seconds: float = 0.0,
     use_judge: bool = False,
     decision_client: Any | None = None,
     knowledge_responder: Any | None = None,
@@ -589,6 +615,8 @@ def run_e2e_eval(
 
     max_attempts = 1 + max(0, int(retry_errors))
     max_concurrency = max(1, int(concurrency))
+    backoff_base = max(0.0, float(retry_backoff_seconds))
+    pacing_delay = max(0.0, float(request_delay_seconds))
     run_started = time.monotonic()
     total_count = len(cases)
     progress_state = {"completed": 0, "passed": 0, "failed": 0, "infra_errors": 0}
@@ -684,6 +712,8 @@ def run_e2e_eval(
                 final_reply_text = ""
 
                 for attempt in range(1, max_attempts + 1):
+                    if attempt > 1 and backoff_base > 0.0:
+                        await asyncio.sleep(min(15.0, backoff_base * (2 ** (attempt - 2))))
                     with tempfile.TemporaryDirectory(prefix="eval-e2e-") as tmp_dir:
                         store = SupportStore(Path(tmp_dir) / "eval.db")
                         try:
@@ -778,6 +808,8 @@ def run_e2e_eval(
                         reply_text=plan.reply_text,
                         create_staff_todo=plan.create_staff_todo,
                         require_decision_model=require_decision_model,
+                        decision_error_code=plan.decision_error_code,
+                        tier2_error_code=plan.tier2_error_code,
                     )
                     final_reply_text = plan.reply_text or ""
                     final_record = grading.to_dict()
@@ -786,6 +818,8 @@ def run_e2e_eval(
                             "question": case.question,
                             "filter_category": decision.category,
                             "decision_route": plan.decision_route,
+                            "decision_error_code": plan.decision_error_code,
+                            "tier2_error_code": plan.tier2_error_code,
                             "decision_preset_id": plan.decision_preset_id,
                             "decision_confidence": plan.decision_confidence,
                             "decision_duration_ms": plan.decision_duration_ms,
@@ -816,6 +850,9 @@ def run_e2e_eval(
                     )
                     final_record["judge_verdict"] = verdict
                     final_record["judge_reason"] = reason
+
+                if pacing_delay > 0.0 and final_record.get("stage_path") != "exact_alias":
+                    await asyncio.sleep(pacing_delay)
 
                 _record_done(case, final_record)
                 return final_record
@@ -968,6 +1005,7 @@ def run_e2e_eval(
         "decision_p95_ms": _percentile(decision_durations, 95),
         "triage_p50_ms": _percentile(triage_durations, 50),
         "triage_p95_ms": _percentile(triage_durations, 95),
+        "concurrency": max_concurrency,
         "use_judge": bool(use_judge),
         "judge_summary": {
             "checked": judge_checked,

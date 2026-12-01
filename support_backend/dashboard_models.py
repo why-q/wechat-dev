@@ -1192,6 +1192,7 @@ def _render_provider_editor(
         if is_editing
         else "20"
     )
+    max_conc_val = str(editing_provider.max_concurrency) if is_editing else "2"
     enabled = editing_provider.enabled if is_editing else True
     masked_hint = mask_api_key(editing_provider.api_key) if is_editing else ""
 
@@ -1250,10 +1251,15 @@ def _render_provider_editor(
         f'<span class="models-field-hint">{key_hint}</span>'
         "</label>"
         "</div>"
-        '<div class="models-editor-grid models-editor-grid--wide">'
+        '<div class="models-editor-grid">'
         '<label class="models-field">默认超时秒数'
         f'<input class="form-control" type="number" name="default_timeout_seconds" value="{_esc(timeout_val)}" '
         'min="0.5" max="300" step="0.5" required>'
+        "</label>"
+        '<label class="models-field">最大并发数 (max_concurrency)'
+        f'<input class="form-control" type="number" name="max_concurrency" value="{_esc(max_conc_val)}" '
+        'min="1" max="64" step="1" required>'
+        '<span class="models-field-hint">线上客服与离线评测共享该上限，中转易 429 时建议设为 1 或 2</span>'
         "</label>"
         '<div class="models-checkbox-group">'
         '<span class="models-checkbox-title">启用状态</span>'
@@ -1317,6 +1323,7 @@ def _render_providers_section(
             )
             prov_timeout_fmt = _format_number(prov.default_timeout_seconds)
             prov_timeout_str = f"{prov_timeout_fmt}s" if prov_timeout_fmt else "—"
+            prov_limit_str = f"{prov_timeout_str} · 并发 {prov.max_concurrency}"
             rows.append(
                 f"<tr{row_cls}>"
                 f'<td data-label="ID"><code>{_esc(prov.id)}</code></td>'
@@ -1324,7 +1331,7 @@ def _render_providers_section(
                 f'<td data-label="协议">{_protocol_badge(prov.protocol)}</td>'
                 f'<td data-label="Base URL"><code class="models-url">{_esc(prov.base_url)}</code></td>'
                 f'<td data-label="掩码密钥"><code>{_esc(masked_key)}</code></td>'
-                f'<td data-label="默认超时">{_esc(prov_timeout_str)}</td>'
+                f'<td data-label="超时 / 并发">{_esc(prov_limit_str)}</td>'
                 f'<td data-label="状态">{status_badge}</td>'
                 f'<td data-label="操作">{actions_html}</td>'
                 "</tr>"
@@ -1339,7 +1346,7 @@ def _render_providers_section(
             "<th>协议</th>"
             "<th>Base URL</th>"
             "<th>掩码密钥</th>"
-            "<th>默认超时</th>"
+            "<th>超时 / 并发</th>"
             "<th>状态</th>"
             "<th>操作</th>"
             "</tr></thead>"
