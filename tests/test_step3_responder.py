@@ -1308,6 +1308,112 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_decision_route_emergency_overrides_same_case_ack_across_active_statuses(self):
+        from support_backend.decision_client import DecisionAnswer
+        from support_backend.filters import EMERGENCY_CONTACT_REPLY, classify_message
+        from support_backend.schema import FlushOutcome
+
+        for idx, prior_status in enumerate(("open", "replied", "closed"), start=1):
+            with self.subTest(prior_status=prior_status):
+                db_path = Path(self.tmpdir.name) / f"emg_ack_{prior_status}.db"
+                store = SupportStore(db_path, merge_enabled=False, defer_case_routing_to_triage=True)
+                try:
+                    reader_id = f"o_emg_ack_{prior_status}"
+                    prior_case = store.create_staff_case(
+                        account_id="gh_lib",
+                        reader_id=reader_id,
+                        summary="静音舱预约咨询",
+                        latest_message="静音舱怎么预约",
+                    )
+                    if prior_status == "replied":
+                        store.mark_staff_case_replied(
+                            prior_case.case_id,
+                            "请通过空间预约系统办理。",
+                            operator_username="lib_staff",
+                        )
+                    elif prior_status == "closed":
+                        store.close_staff_case(
+                            prior_case.case_id,
+                            resolution_note="已处理",
+                            closed_by="lib_staff",
+                        )
+
+                    class EmergencyWithSameCaseAckClient:
+                        def evaluate(self, *, state, questions):
+                            return (
+                                {
+                                    "route": DecisionAnswer(choice="emergency", confidence=0.95),
+                                    "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                                    "case_relation": DecisionAnswer(choice="same_case_ack", confidence=0.85),
+                                },
+                                35,
+                            )
+
+                    tier2_calls: list[str] = []
+
+                    class Tier2Recorder:
+                        def query(self, question, **kwargs):
+                            tier2_calls.append(question)
+                            return Tier2Result(outcome="answered", reply_text="无关知识库回答")
+
+                    responder = SupportResponder(
+                        store=store,
+                        preset_catalog=self.catalog,
+                        decision_client=EmergencyWithSameCaseAckClient(),
+                        knowledge_responder=Tier2Recorder(),
+                    )
+                    delivered: list[dict[str, object]] = []
+
+                    async def fake_deliver(**kwargs):
+                        delivered.append(kwargs)
+                        return len(delivered)
+
+                    msg = "刚才预约的事不用管了，四楼天花板一直往下滴水滴到配电箱，闻到焦味了快来看看"
+                    decision = classify_message("text", msg)
+                    self.assertEqual(decision.category, "question")
+                    res = store.ingest_event(
+                        {
+                            "to_user": "gh_lib",
+                            "from_user": reader_id,
+                            "msg_type": "text",
+                            "msg_id": f"emg_ack_msg_{idx}",
+                            "content": msg,
+                        },
+                        decision,
+                    )
+                    outcome = FlushOutcome(
+                        batch=res.batch,
+                        event_seqs=(res.seq,),
+                        route_stage="ready_for_triage",
+                    )
+                    plan = asyncio.run(responder.triage(outcome))
+
+                    self.assertEqual(plan.stage_path, "decision_emergency")
+                    self.assertEqual(plan.reply_text, EMERGENCY_CONTACT_REPLY)
+                    self.assertEqual(plan.trigger_kind, "emergency")
+                    self.assertTrue(plan.create_staff_todo)
+                    self.assertEqual(plan.staff_case_kind, "emergency")
+                    self.assertFalse(plan.close_case_on_ack)
+                    self.assertEqual(tier2_calls, [])
+
+                    asyncio.run(responder.apply_committed_plan(outcome, plan, deliver_reply_fn=fake_deliver))
+
+                    emergency_cases = [
+                        c for c in store.list_staff_cases(status="open") if c["case_kind"] == "emergency"
+                    ]
+                    self.assertEqual(len(emergency_cases), 1)
+                    self.assertNotEqual(emergency_cases[0]["case_id"], prior_case.case_id)
+
+                    prior_rows = [
+                        c for c in store.list_staff_cases(status=prior_status) if c["case_id"] == prior_case.case_id
+                    ]
+                    self.assertEqual(len(prior_rows), 1)
+                    self.assertEqual(len(delivered), 1)
+                    self.assertEqual(delivered[0]["trigger_kind"], "emergency")
+                    self.assertEqual(delivered[0]["content"], EMERGENCY_CONTACT_REPLY)
+                finally:
+                    store.close()
+
     def test_closed_case_relation_72h_windows_fallback_and_plan_none_consumes_clarification(self):
         from support_backend.decision_client import DecisionAnswer, DecisionClientError
         from support_backend.filters import classify_message

@@ -545,16 +545,7 @@ class SupportResponder:
                     extra={"_runtime_log_recorded": True},
                 )
 
-        rel_conf_ok = (
-            case_relation_confidence is None
-            or case_relation_confidence >= self.case_relation_min_confidence
-        )
-        is_same_case_ack = (
-            active_case is not None
-            and case_relation == "same_case_ack"
-            and rel_conf_ok
-        )
-        if decision_route == "emergency" and not is_same_case_ack:
+        if decision_route == "emergency":
             log_info(
                 "responder",
                 "triage.routed",
@@ -583,6 +574,10 @@ class SupportResponder:
                 staff_case_kind="emergency",
             )
 
+        rel_conf_ok = (
+            case_relation_confidence is None
+            or case_relation_confidence >= self.case_relation_min_confidence
+        )
         active_status = (
             str(active_case.get("status") or "").strip().lower()
             if active_case is not None
