@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app/rag-poc \
     RAG_CORPUS_DIR=/app/rag-poc/corpus \
     RAG_NLTK_DATA_DIR=/app/.cache/nltk_data \
-    PORT=80
+    PORT=8080
 
 WORKDIR /app
 
@@ -25,6 +25,6 @@ COPY rag-poc/corpus /app/rag-poc/corpus
 
 USER app
 
-EXPOSE 80
+EXPOSE 8080
 
-CMD ["/bin/sh", "-c", "exec /app/rag-poc/.venv/bin/python -m uvicorn app:app --app-dir /app --host 0.0.0.0 --port ${PORT:-80} --no-access-log --no-server-header"]
+CMD ["/bin/sh", "-c", "exec /app/rag-poc/.venv/bin/python -m uvicorn app:app --app-dir /app --host 0.0.0.0 --port ${PORT:-8080} --no-access-log --no-server-header"]

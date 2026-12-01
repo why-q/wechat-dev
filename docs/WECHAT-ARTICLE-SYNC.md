@@ -14,9 +14,9 @@
 ### 2.1 云托管侧（`app.py`）
 
 - **触发接口**：`POST /sync/articles`
-  - **鉴权**：`Authorization: Bearer <WECHAT_ARTICLE_SYNC_TOKEN 或 WECHAT_FORWARD_TOKEN>`（复用现有 `WECHAT_FORWARD_TOKEN` 时无需新增云托管环境变量）。
+  - **鉴权**：`Authorization: Bearer <WECHAT_ARTICLE_SYNC_TOKEN>`（需在云托管显式配置 `WECHAT_ARTICLE_SYNC_TOKEN` 后才启用该接口，未配置时返回 `404`，不复用 `WECHAT_FORWARD_TOKEN`）。
   - **调用模式**：云托管纯转发模式下自动优先走免鉴权云调用 `http://api.weixin.qq.com/cgi-bin/freepublish/batchget`（可通过 `WECHAT_OPEN_API_ENABLED` 或请求体 `use_open_api` 显式控制）。
-  - **目标接收端**：默认由 `WECHAT_FORWARD_URL` 自动推导为 `{origin}/relay/articles/ingest`（亦可用 `WECHAT_ARTICLE_INGEST_URL` 覆盖）。
+  - **目标接收端**：默认由 `WECHAT_FORWARD_URL` 自动推导为 `{origin}/relay/articles/ingest`（亦可用 `WECHAT_ARTICLE_INGEST_URL` 覆盖）；推送后端鉴权优先使用可选的 `WECHAT_ARTICLE_INGEST_TOKEN`（后端拆分 `RELAY_INGEST_TOKEN` / `RELAY_ADMIN_TOKEN` 时配置为 `RELAY_ADMIN_TOKEN`），未配置时回退至 `WECHAT_FORWARD_TOKEN`。
   - **请求体参数（全部可选，默认空对象即全量同步 `freepublish`）**：
 
 | 参数 | 默认值 | 说明 |
@@ -68,13 +68,13 @@
 ```bash
 # 1. 先做 1 条 dry-run 核验微信开放接口权限与总文章数
 curl -sS -X POST "https://<云托管域名>/sync/articles" \
-  -H "Authorization: Bearer <WECHAT_FORWARD_TOKEN>" \
+  -H "Authorization: Bearer <WECHAT_ARTICLE_SYNC_TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{"dry_run": true, "page_size": 1, "max_pages": 1}'
 
 # 2. 全量同步已发布文章到自建后端并清洗落盘
 curl -sS -X POST "https://<云托管域名>/sync/articles" \
-  -H "Authorization: Bearer <WECHAT_FORWARD_TOKEN>" \
+  -H "Authorization: Bearer <WECHAT_ARTICLE_SYNC_TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{"source": "freepublish", "page_size": 20, "max_pages": 50}'
 

@@ -60,7 +60,7 @@ flowchart LR
 
 ### 1. 微信云托管（仅保留 2 项）
 
-在微信云托管绑定 GitHub 仓库（分支 `main`、端口 `80`、路径 `/wechat`、消息格式 JSON）后，控制台只需配置：
+在微信云托管绑定 GitHub 仓库（分支 `main`、端口 `8080`、路径 `/wechat`、消息格式 JSON）后，控制台只需配置：
 
 ```ini
 WECHAT_FORWARD_URL=https://wechat-dev.997881.xyz/relay/wechat
@@ -144,9 +144,6 @@ curl -fsS -H "Authorization: Bearer $RELAY_AUTH_TOKEN" \
 ```bash
 # 完整支持层 + 云入口测试（含 llama-index 环境）
 rag-poc/.venv/bin/python -m unittest discover -s tests -v
-
-# 标准依赖环境兼容性回归（验证 stdlib 回退路径）
-rag-poc/.venv/bin/python -m unittest discover -s tests
 
 # rag-poc 离线 PoC CLI 测试
 PYTHONPATH=rag-poc rag-poc/.venv/bin/python -m unittest discover -s rag-poc/tests

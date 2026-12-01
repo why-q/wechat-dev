@@ -887,6 +887,61 @@ class RelayReceiverTests(unittest.TestCase):
         ):
             self.assertIsNone(getattr(relay_receiver.app.state, attr, None), msg=f"{attr} not cleared")
 
+    def test_articles_endpoints_return_503_on_corrupt_manifest(self):
+        articles_dir = Path(self.tmpdir.name) / "corrupt-articles"
+        articles_dir.mkdir(parents=True, exist_ok=True)
+        (articles_dir / "manifest.json").write_text("{not-valid-json", encoding="utf-8")
+        relay_receiver.app.state.article_store = relay_receiver.ArticleArchiveStore(articles_dir)
+        auth = {"authorization": "Bearer admin-tok"}
+        with patch.object(relay_receiver, "_AUTH_TOKEN", "admin-tok"):
+            list_res = self.client.request("GET", "/relay/articles", headers=auth)
+            ingest_res = self.client.request(
+                "POST",
+                "/relay/articles/ingest",
+                body=json.dumps({"articles": [{"title": "x", "content": "<p>ok</p>"}]}).encode("utf-8"),
+                headers=auth,
+            )
+        self.assertEqual(list_res.status_code, 503)
+        self.assertEqual(json.loads(list_res.text), {"detail": "article manifest corrupt"})
+        self.assertEqual(ingest_res.status_code, 503)
+        self.assertEqual(json.loads(ingest_res.text), {"detail": "article manifest corrupt"})
+
+    def test_lifespan_cleans_up_on_partial_startup_failure(self):
+        db_path = Path(self.tmpdir.name) / "relay" / "partial-fail.db"
+        stop_called = False
+        orig_stop = relay_receiver.SupportPipeline.stop
+
+        async def tracked_stop(self_pipeline, *args, **kwargs):
+            nonlocal stop_called
+            stop_called = True
+            return await orig_stop(self_pipeline, *args, **kwargs)
+
+        async def run_partial_fail():
+            with (
+                patch.object(relay_receiver, "_AUTH_TOKEN", "lifespan-token"),
+                patch.object(relay_receiver, "_INGEST_TOKEN", ""),
+                patch.object(relay_receiver, "_ADMIN_TOKEN", ""),
+                patch.object(relay_receiver, "_LOG_PATH", self.log_path),
+                patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(db_path)),
+                patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", False),
+                patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+                patch.object(relay_receiver.SupportPipeline, "stop", tracked_stop),
+                patch.object(
+                    relay_receiver.ServiceMonitor,
+                    "start",
+                    side_effect=RuntimeError("monitor boom"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "monitor boom"):
+                    async with relay_receiver._lifespan(relay_receiver.app):
+                        pass
+
+        asyncio.run(run_partial_fail())
+        self.assertTrue(stop_called)
+        self.assertIsNone(getattr(relay_receiver.app.state, "support_pipeline", None))
+        self.assertIsNone(getattr(relay_receiver.app.state, "service_monitor", None))
+        self.assertIsNone(getattr(relay_receiver.app.state, "relay_store", None))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -365,7 +366,7 @@ class OfflineHelperTests(unittest.TestCase):
         self.assertIsNone(fake_settings.embed_model)
         self.assertIsNone(fake_settings.llm)
 
-    def test_rag_responder_allows_concurrent_model_queries(self):
+    def test_rag_responder_serializes_concurrent_model_queries(self):
         responder = object.__new__(RagResponder)
         responder.query_engine = object()
         responder.min_score = DEFAULT_MIN_SCORE
@@ -373,7 +374,7 @@ class OfflineHelperTests(unittest.TestCase):
         responder._query_lock = threading.Lock()
         first_entered = threading.Event()
         second_entered = threading.Event()
-        release_both = threading.Event()
+        release_first = threading.Event()
         active = 0
         max_active = 0
         calls = 0
@@ -390,9 +391,9 @@ class OfflineHelperTests(unittest.TestCase):
                 max_active = max(max_active, active)
             if call == 1:
                 first_entered.set()
+                release_first.wait(2)
             else:
                 second_entered.set()
-            release_both.wait(2)
             with guard:
                 active -= 1
             return None
@@ -409,15 +410,16 @@ class OfflineHelperTests(unittest.TestCase):
             first.start()
             self.assertTrue(first_entered.wait(1))
             second.start()
+            self.assertFalse(second_entered.wait(0.05))
+            release_first.set()
             self.assertTrue(second_entered.wait(1))
-            release_both.set()
             first.join(2)
             second.join(2)
 
         self.assertFalse(first.is_alive() or second.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(answers, [ABSTENTION_TEXT, ABSTENTION_TEXT])
-        self.assertEqual(max_active, 2)
+        self.assertEqual(max_active, 1)
 
     def test_rag_responder_blank_question_raises_rag_stage_error(self):
         responder = object.__new__(RagResponder)
@@ -763,6 +765,20 @@ class OfflineHelperTests(unittest.TestCase):
             "请访问[外部链接已省略]查看开放时间，或[外部链接已省略]了解详情。",
         )
 
+    def test_strip_model_links_preserves_citations_and_surrounding_parens_or_punctuation(self):
+        self.assertEqual(
+            strip_model_links("详情见 https://lib.stu.edu.cn/guide[1] 与 (https://lib.stu.edu.cn/faq)."),
+            "详情见 [外部链接已省略][1] 与 ([外部链接已省略]).",
+        )
+        self.assertEqual(
+            strip_model_links("见(https://lib.stu.edu.cn/guide)[2]"),
+            "见([外部链接已省略])[2]",
+        )
+        self.assertEqual(
+            strip_model_links("见(https://en.wikipedia.org/wiki/Library_(book)),"),
+            "见([外部链接已省略]),",
+        )
+
     def test_empty_env_paths_fall_back_to_defaults_instead_of_cwd(self):
         with patch.dict(
             os.environ,
@@ -823,6 +839,7 @@ class OfflineHelperTests(unittest.TestCase):
             (corpus / "doc.md").write_text("Library hours", encoding="utf-8")
             index_dir = root / "index"
             index_dir.mkdir()
+            os.chmod(index_dir, 0o750)
             (index_dir / "old.json").write_text("old", encoding="utf-8")
 
             env_values = {
@@ -836,7 +853,14 @@ class OfflineHelperTests(unittest.TestCase):
                 def persist(self, *, persist_dir: str):
                     p = Path(persist_dir)
                     seen_persist_dirs.append(p)
-                    (p / "docstore.json").write_text("new", encoding="utf-8")
+                    sub = p / "nested"
+                    sub.mkdir(mode=0o700)
+                    docstore = p / "docstore.json"
+                    docstore.write_text("new", encoding="utf-8")
+                    os.chmod(docstore, 0o600)
+                    nested_file = sub / "shard.json"
+                    nested_file.write_text("shard", encoding="utf-8")
+                    os.chmod(nested_file, 0o600)
 
             fake_index = SimpleNamespace(storage_context=FakeStorageContext())
             with (
@@ -857,6 +881,97 @@ class OfflineHelperTests(unittest.TestCase):
             self.assertEqual(seen_persist_dirs[0].parent, index_dir.parent)
             self.assertTrue((index_dir / "docstore.json").is_file())
             self.assertFalse((index_dir / "old.json").exists())
+            # Preserves pre-existing index_dir mode and sets readable file/subdir perms.
+            self.assertEqual(stat.S_IMODE(index_dir.stat().st_mode), 0o750)
+            self.assertEqual(stat.S_IMODE((index_dir / "docstore.json").stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE((index_dir / "nested").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((index_dir / "nested" / "shard.json").stat().st_mode), 0o644)
+
+            # Fresh target dir defaults to 0o755 and files to 0o644 (not mkdtemp's 0o700).
+            fresh_dir = root / "fresh_index"
+            with (
+                patch.dict(os.environ, env_values, clear=False),
+                patch("rag_poc.cli.configure_nltk_data_cache"),
+                patch("rag_poc.cli._embedding_model", return_value=object()),
+                patch("llama_index.core.SimpleDirectoryReader") as reader_cls,
+                patch("llama_index.core.node_parser.SentenceSplitter") as splitter_cls,
+                patch("llama_index.core.VectorStoreIndex", return_value=fake_index),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                reader_cls.return_value.load_data.return_value = [object()]
+                splitter_cls.return_value.get_nodes_from_documents.return_value = [object()]
+                build_index(corpus, fresh_dir)
+            self.assertEqual(stat.S_IMODE(fresh_dir.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((fresh_dir / "docstore.json").stat().st_mode), 0o644)
+
+    def test_build_index_rolls_back_on_base_exception_and_unlinks_symlink_backup(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "doc.md").write_text("Library hours", encoding="utf-8")
+            env_values = {
+                "RAG_EMBEDDING_API_BASE": "https://embed.example/v1",
+                "RAG_EMBEDDING_API_KEY": "embed-key",
+                "RAG_EMBEDDING_MODEL": "embed-model",
+            }
+
+            class FakeStorageContext:
+                def persist(self, *, persist_dir: str):
+                    (Path(persist_dir) / "docstore.json").write_text("new", encoding="utf-8")
+
+            fake_index = SimpleNamespace(storage_context=FakeStorageContext())
+
+            # BaseException (KeyboardInterrupt) on swap must restore original target_dir.
+            index_dir = root / "index"
+            index_dir.mkdir()
+            (index_dir / "keep.json").write_text("original", encoding="utf-8")
+            real_replace = os.replace
+            replace_calls = 0
+
+            def interrupting_replace(src, dst):
+                nonlocal replace_calls
+                replace_calls += 1
+                if replace_calls == 2:
+                    raise KeyboardInterrupt("interrupted during swap")
+                return real_replace(src, dst)
+
+            with (
+                patch.dict(os.environ, env_values, clear=False),
+                patch("rag_poc.cli.configure_nltk_data_cache"),
+                patch("rag_poc.cli._embedding_model", return_value=object()),
+                patch("llama_index.core.SimpleDirectoryReader") as reader_cls,
+                patch("llama_index.core.node_parser.SentenceSplitter") as splitter_cls,
+                patch("llama_index.core.VectorStoreIndex", return_value=fake_index),
+                patch("rag_poc.cli.os.replace", side_effect=interrupting_replace),
+            ):
+                reader_cls.return_value.load_data.return_value = [object()]
+                splitter_cls.return_value.get_nodes_from_documents.return_value = [object()]
+                with self.assertRaises(KeyboardInterrupt):
+                    build_index(corpus, index_dir)
+            self.assertEqual((index_dir / "keep.json").read_text(encoding="utf-8"), "original")
+
+            # Replacing a symlink target_dir unlinks the symlink backup without touching its target.
+            link_target = root / "external_dir"
+            link_target.mkdir()
+            (link_target / "untouched.txt").write_text("safe", encoding="utf-8")
+            symlink_index = root / "symlink_index"
+            symlink_index.symlink_to(link_target)
+            with (
+                patch.dict(os.environ, env_values, clear=False),
+                patch("rag_poc.cli.configure_nltk_data_cache"),
+                patch("rag_poc.cli._embedding_model", return_value=object()),
+                patch("llama_index.core.SimpleDirectoryReader") as reader_cls,
+                patch("llama_index.core.node_parser.SentenceSplitter") as splitter_cls,
+                patch("llama_index.core.VectorStoreIndex", return_value=fake_index),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                reader_cls.return_value.load_data.return_value = [object()]
+                splitter_cls.return_value.get_nodes_from_documents.return_value = [object()]
+                build_index(corpus, symlink_index)
+            self.assertFalse(symlink_index.is_symlink())
+            self.assertTrue((symlink_index / "docstore.json").is_file())
+            self.assertEqual((link_target / "untouched.txt").read_text(encoding="utf-8"), "safe")
 
 
 if __name__ == "__main__":

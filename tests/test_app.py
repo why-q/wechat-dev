@@ -1400,6 +1400,47 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertEqual(len(captured_wx_headers), 32)
         self.assertTrue(all(len(val) <= 512 for val in captured_wx_headers.values()))
 
+    def test_forward_article_batch_prefers_article_ingest_token_over_forward_token(self):
+        captured_headers: list[dict[str, str]] = []
+
+        class OkResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size: int = -1):
+                data = b'{"ok":true,"created":1}'
+                return data if size < 0 else data[:size]
+
+        def fake_urlopen(req, timeout=None):
+            captured_headers.append(dict(req.header_items()))
+            return OkResponse()
+
+        with (
+            patch.object(wechat_app, "_FORWARD_TOKEN", "ingest-only-token"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_TOKEN", "admin-article-token"),
+            patch.object(wechat_app, "urlopen", side_effect=fake_urlopen),
+        ):
+            result = wechat_app._forward_article_batch(
+                "https://receiver.invalid/relay/articles/ingest", {"items": []}
+            )
+        self.assertEqual(result, {"ok": True, "created": 1})
+        self.assertEqual(captured_headers[-1].get("Authorization"), "Bearer admin-article-token")
+
+        with (
+            patch.object(wechat_app, "_FORWARD_TOKEN", "shared-forward-token"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_TOKEN", ""),
+            patch.object(wechat_app, "urlopen", side_effect=fake_urlopen),
+        ):
+            wechat_app._forward_article_batch(
+                "https://receiver.invalid/relay/articles/ingest", {"items": []}
+            )
+        self.assertEqual(captured_headers[-1].get("Authorization"), "Bearer shared-forward-token")
+
 
 if __name__ == "__main__":
     unittest.main()

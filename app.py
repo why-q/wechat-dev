@@ -114,6 +114,7 @@ _CLOUD_EXPECTED_ENV = os.environ.get("WECHAT_CLOUD_EXPECTED_ENV", "").strip()
 _CLOUD_EXPECTED_APPID = os.environ.get("WECHAT_CLOUD_EXPECTED_APPID", "").strip()
 _WECHAT_OPEN_API_ENABLED = _env_flag("WECHAT_OPEN_API_ENABLED", False)
 _ARTICLE_SYNC_TOKEN = os.environ.get("WECHAT_ARTICLE_SYNC_TOKEN", "").strip()
+_ARTICLE_INGEST_TOKEN = os.environ.get("WECHAT_ARTICLE_INGEST_TOKEN", "").strip()
 _ARTICLE_INGEST_URL = _validate_forward_url(
     os.environ.get("WECHAT_ARTICLE_INGEST_URL", ""), env_name="WECHAT_ARTICLE_INGEST_URL"
 )
@@ -1004,8 +1005,9 @@ def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[
         "Accept": "application/json",
         "User-Agent": "WeChatRelay/1.0",
     }
-    if _FORWARD_TOKEN:
-        headers["Authorization"] = f"Bearer {_FORWARD_TOKEN}"
+    ingest_token = _ARTICLE_INGEST_TOKEN or _FORWARD_TOKEN
+    if ingest_token:
+        headers["Authorization"] = f"Bearer {ingest_token}"
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     req = URLRequest(target_url, data=data, headers=headers, method="POST")
     try:

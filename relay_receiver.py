@@ -7,7 +7,6 @@ import hmac
 import json
 import logging
 import os
-import tempfile
 import threading
 import time
 import traceback
@@ -45,12 +44,14 @@ from support_backend import (
     Tier2KnowledgeResponder,
 )
 
+from support_backend.articles import ArticleArchiveError
 from support_backend.dashboard import router as _dashboard_router
 from support_backend.llm_client import UnifiedModelRouter
 from support_backend.model_config import ModelRegistry
 from support_backend.rag_pipeline import RagPromotionManager
 
 from support_backend.shared import (
+    atomic_write_text as _atomic_write_text,
     env_bool as _env_bool,
     env_float as _env_float,
     env_int as _env_int,
@@ -90,6 +91,9 @@ _SUPPORT_CASE_RELATION_MIN_CONFIDENCE = _env_float(
 )
 _SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS = _env_float(
     "SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS", DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS
+)
+_SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS = _env_float(
+    "SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS", 259200.0
 )
 _SUPPORT_LONG_ANSWER_CHARS = _env_int("SUPPORT_LONG_ANSWER_CHARS", DEFAULT_LONG_ANSWER_CHARS)
 _SUPPORT_TIER2_ENABLED = _env_bool("SUPPORT_TIER2_ENABLED", default=True)
@@ -430,27 +434,12 @@ class RelayEventStore:
             if purged == 0:
                 return 0
 
-            self._ensure_secure_parent()
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{self.log_path.name}.",
-                suffix=".tmp",
-                dir=self.log_path.parent,
+            _atomic_write_text(
+                self.log_path,
+                "".join(f"{kept_line}\n" for kept_line in kept_lines),
+                mode=0o600,
+                dir_mode=0o700,
             )
-            tmp_path = Path(tmp_name)
-            try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    fd = -1
-                    for kept_line in kept_lines:
-                        handle.write(kept_line + "\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_path, self.log_path)
-            except Exception:
-                if fd >= 0:
-                    os.close(fd)
-                tmp_path.unlink(missing_ok=True)
-                raise
 
             new_seen: dict[str, int] = {}
             for item in kept_items:
@@ -581,178 +570,188 @@ async def _lifespan(application: FastAPI):
         raise RuntimeError(
             "RELAY_AUTH_TOKEN (or RELAY_INGEST_TOKEN / RELAY_ADMIN_TOKEN) must be set before starting the relay receiver"
         )
-    application.state.relay_store = RelayEventStore(_LOG_PATH)
-    db_path = (
-        Path(_SUPPORT_DB_PATH_RAW)
-        if _SUPPORT_DB_PATH_RAW
-        else (_LOG_PATH.parent / "library-support.db")
-    )
-    max_wait_seconds = max(_SUPPORT_MAX_WAIT_SECONDS, _SUPPORT_QUIET_SECONDS)
-    support_store = SupportStore(
-        db_path,
-        quiet_seconds=_SUPPORT_QUIET_SECONDS,
-        max_wait_seconds=max_wait_seconds,
-        merge_enabled=_SUPPORT_MERGE_ENABLED,
-        max_preempts=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
-        defer_case_routing_to_triage=True,
-    )
-    corpus_dir = Path(_SUPPORT_CORPUS_DIR_RAW)
-    dynamic_corpus_raw = os.environ.get("SUPPORT_DYNAMIC_CORPUS_DIR", "").strip()
-    dynamic_corpus_dir = (
-        Path(dynamic_corpus_raw)
-        if dynamic_corpus_raw
-        else (db_path.parent / "corpus")
-    )
-    dynamic_presets_raw = os.environ.get("SUPPORT_DYNAMIC_PRESETS_DIR", "").strip()
-    dynamic_presets_dir = (
-        Path(dynamic_presets_raw)
-        if dynamic_presets_raw
-        else (db_path.parent / "presets")
-    )
-    runtime_index_raw = os.environ.get("SUPPORT_RUNTIME_INDEX_DIR", "").strip()
-    runtime_index_dir = (
-        Path(runtime_index_raw)
-        if runtime_index_raw
-        else (db_path.parent / "index_v2")
-    )
-    preset_catalog = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
-
-    models_config_raw = os.environ.get("SUPPORT_MODELS_CONFIG_PATH", "").strip()
-    models_config_path = (
-        Path(models_config_raw)
-        if models_config_raw
-        else (db_path.parent / "models.json")
-    )
-    model_registry = ModelRegistry(models_config_path)
-    model_router = UnifiedModelRouter(model_registry)
-    application.state.model_registry = model_registry
-    application.state.model_router = model_router
-
-    knowledge_responder: Tier2KnowledgeResponder | None = None
-    baseline_index_dir = Path(_SUPPORT_INDEX_DIR_RAW)
-    index_dir = (
-        runtime_index_dir
-        if (runtime_index_dir / "docstore.json").is_file()
-        else baseline_index_dir
-    )
-    if _SUPPORT_TIER2_ENABLED and index_dir.is_dir() and any(index_dir.iterdir()):
-        try:
-            knowledge_responder = Tier2KnowledgeResponder(
-                index_dir=index_dir,
-                top_k=_SUPPORT_TIER2_TOP_K,
-                min_score=_SUPPORT_TIER2_MIN_SCORE,
-                long_threshold=_SUPPORT_LONG_ANSWER_CHARS,
-                model_router=model_router,
-            )
-        except Exception as exc:
-            frames = traceback.extract_tb(exc.__traceback__)
-            loc = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "-"
-            _LOGGER.warning(
-                "Tier 2 knowledge initialization skipped: reason=%s loc=%s",
-                getattr(exc, "code", type(exc).__name__),
-                loc,
-            )
-
-    responder = SupportResponder(
-        store=support_store,
-        preset_catalog=preset_catalog,
-        decision_client=None,
-        model_router=model_router,
-        knowledge_responder=knowledge_responder,
-        clarify_generator=knowledge_responder.generate_clarify_question if knowledge_responder is not None else None,
-        preset_min_confidence=_SUPPORT_PRESET_MIN_CONFIDENCE,
-        case_relation_min_confidence=_SUPPORT_CASE_RELATION_MIN_CONFIDENCE,
-        replied_continuity_window_seconds=_SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS,
-        corpus_dir=corpus_dir,
-        dynamic_corpus_dir=dynamic_corpus_dir,
-        dynamic_presets_dir=dynamic_presets_dir,
-        runtime_index_dir=runtime_index_dir,
-    )
-    pipeline = SupportPipeline(
-        support_store,
-        send_text_fn=_DIRECT_CLIENT.send_text,
-        auto_reply_enabled=_SUPPORT_AUTO_REPLY_ENABLED,
-        auto_reply_allowlist=_SUPPORT_AUTO_REPLY_ALLOWLIST,
-        gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
-        triage_fn=responder.triage,
-    )
-    pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
-        outcome, plan, deliver_reply_fn=pipeline.deliver_reply
-    )
-    _orig_purge_expired_now = pipeline.purge_expired_now
-
-    async def _purge_expired_with_relay_log() -> int:
-        deleted = await _orig_purge_expired_now()
-        try:
-            purged_relay = await asyncio.to_thread(
-                _get_store(application).purge_expired,
-                support_store.retention_seconds,
-                now_epoch=support_store.now(),
-            )
-            if purged_relay > 0:
-                _LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
-        except Exception as exc:
-            _LOGGER.warning("Relay event log compaction failed: reason=%s", type(exc).__name__)
-        return deleted
-
-    pipeline.purge_expired_now = _purge_expired_with_relay_log  # type: ignore[method-assign]
-    pipeline._compacts_relay_store = True  # type: ignore[attr-defined]
-    application.state.support_responder = responder
-    application.state.support_pipeline = pipeline
-    articles_dir = _resolve_articles_dir(db_path)
-    application.state.article_store = ArticleArchiveStore(articles_dir)
-    application.state.rag_promotion_manager = RagPromotionManager(
-        corpus_dir=corpus_dir,
-        dynamic_corpus_dir=dynamic_corpus_dir,
-        runtime_index_dir=runtime_index_dir,
-        staged_dir=articles_dir,
-        reload_index_fn=responder.reload_knowledge_index,
-    )
-    service_monitor = ServiceMonitor(
-        support_store,
-        pipeline=pipeline,
-        responder=responder,
-        model_registry=model_registry,
-        index_dir=index_dir,
-        relay_log_path=_LOG_PATH,
-        wechat_token_getter=(
-            (lambda force_refresh=False: _DIRECT_CLIENT._get_access_token(force_refresh=force_refresh))
-            if (_APP_ID and _APP_SECRET)
-            else None
-        ),
-        interval_seconds=_SUPPORT_MONITOR_INTERVAL_SECONDS,
-        retention_days=_SUPPORT_MONITOR_RETENTION_DAYS,
-        enabled=_SUPPORT_MONITOR_ENABLED,
-    )
-    application.state.service_monitor = service_monitor
-    await pipeline.start()
-    await service_monitor.start()
-    _LOGGER.info(
-        "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%d presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s monitor_enabled=%s monitor_interval=%.0fs cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
-        _LOG_PATH,
-        db_path,
-        articles_dir,
-        str(_SUPPORT_MERGE_ENABLED).lower(),
-        _SUPPORT_IMMEDIATE_MAX_PREEMPTS,
-        len(preset_catalog.presets),
-        str(responder.has_decision_router).lower(),
-        str(knowledge_responder is not None).lower(),
-        str(bool(_APP_ID and _APP_SECRET)).lower(),
-        str(_SUPPORT_AUTO_REPLY_ENABLED).lower(),
-        len(pipeline.auto_reply_allowlist | support_store.allowlist_reader_ids()),
-        str(bool(pipeline.gray_enroll_keyword)).lower(),
-        str(_SUPPORT_MONITOR_ENABLED).lower(),
-        _SUPPORT_MONITOR_INTERVAL_SECONDS,
-        str(bool(_CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID)).lower(),
-        str(bool(_DIRECT_ECHO_TEXT)).lower(),
-        str(bool(_CLOUD_ECHO_TEXT)).lower(),
-    )
+    support_store: SupportStore | None = None
+    pipeline: SupportPipeline | None = None
+    service_monitor: ServiceMonitor | None = None
     try:
+        application.state.relay_store = RelayEventStore(_LOG_PATH)
+        db_path = (
+            Path(_SUPPORT_DB_PATH_RAW)
+            if _SUPPORT_DB_PATH_RAW
+            else (_LOG_PATH.parent / "library-support.db")
+        )
+        max_wait_seconds = max(_SUPPORT_MAX_WAIT_SECONDS, _SUPPORT_QUIET_SECONDS)
+        support_store = SupportStore(
+            db_path,
+            quiet_seconds=_SUPPORT_QUIET_SECONDS,
+            max_wait_seconds=max_wait_seconds,
+            merge_enabled=_SUPPORT_MERGE_ENABLED,
+            max_preempts=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+            defer_case_routing_to_triage=True,
+        )
+        corpus_dir = Path(_SUPPORT_CORPUS_DIR_RAW)
+        dynamic_corpus_raw = os.environ.get("SUPPORT_DYNAMIC_CORPUS_DIR", "").strip()
+        dynamic_corpus_dir = (
+            Path(dynamic_corpus_raw)
+            if dynamic_corpus_raw
+            else (db_path.parent / "corpus")
+        )
+        dynamic_presets_raw = os.environ.get("SUPPORT_DYNAMIC_PRESETS_DIR", "").strip()
+        dynamic_presets_dir = (
+            Path(dynamic_presets_raw)
+            if dynamic_presets_raw
+            else (db_path.parent / "presets")
+        )
+        runtime_index_raw = os.environ.get("SUPPORT_RUNTIME_INDEX_DIR", "").strip()
+        runtime_index_dir = (
+            Path(runtime_index_raw)
+            if runtime_index_raw
+            else (db_path.parent / "index_v2")
+        )
+        preset_catalog = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
+
+        models_config_raw = os.environ.get("SUPPORT_MODELS_CONFIG_PATH", "").strip()
+        models_config_path = (
+            Path(models_config_raw)
+            if models_config_raw
+            else (db_path.parent / "models.json")
+        )
+        model_registry = ModelRegistry(models_config_path)
+        model_router = UnifiedModelRouter(model_registry)
+        application.state.model_registry = model_registry
+        application.state.model_router = model_router
+
+        knowledge_responder: Tier2KnowledgeResponder | None = None
+        baseline_index_dir = Path(_SUPPORT_INDEX_DIR_RAW)
+        index_dir = (
+            runtime_index_dir
+            if (runtime_index_dir / "docstore.json").is_file()
+            else baseline_index_dir
+        )
+        if _SUPPORT_TIER2_ENABLED and index_dir.is_dir() and any(index_dir.iterdir()):
+            try:
+                knowledge_responder = Tier2KnowledgeResponder(
+                    index_dir=index_dir,
+                    top_k=_SUPPORT_TIER2_TOP_K,
+                    min_score=_SUPPORT_TIER2_MIN_SCORE,
+                    long_threshold=_SUPPORT_LONG_ANSWER_CHARS,
+                    model_router=model_router,
+                )
+            except Exception as exc:
+                frames = traceback.extract_tb(exc.__traceback__)
+                loc = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "-"
+                _LOGGER.warning(
+                    "Tier 2 knowledge initialization skipped: reason=%s loc=%s",
+                    getattr(exc, "code", type(exc).__name__),
+                    loc,
+                )
+
+        responder = SupportResponder(
+            store=support_store,
+            preset_catalog=preset_catalog,
+            decision_client=None,
+            model_router=model_router,
+            knowledge_responder=knowledge_responder,
+            clarify_generator=knowledge_responder.generate_clarify_question if knowledge_responder is not None else None,
+            preset_min_confidence=_SUPPORT_PRESET_MIN_CONFIDENCE,
+            case_relation_min_confidence=_SUPPORT_CASE_RELATION_MIN_CONFIDENCE,
+            replied_continuity_window_seconds=_SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS,
+            corpus_dir=corpus_dir,
+            dynamic_corpus_dir=dynamic_corpus_dir,
+            dynamic_presets_dir=dynamic_presets_dir,
+            runtime_index_dir=runtime_index_dir,
+        )
+
+        async def _compact_relay_log() -> None:
+            try:
+                purged_relay = await asyncio.to_thread(
+                    _get_store(application).purge_expired,
+                    support_store.retention_seconds,
+                    now_epoch=support_store.now(),
+                )
+                if purged_relay > 0:
+                    _LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
+            except Exception as exc:
+                _LOGGER.warning("Relay event log compaction failed: reason=%s", type(exc).__name__)
+
+        pipeline = SupportPipeline(
+            support_store,
+            send_text_fn=_DIRECT_CLIENT.send_text,
+            auto_reply_enabled=_SUPPORT_AUTO_REPLY_ENABLED,
+            auto_reply_allowlist=_SUPPORT_AUTO_REPLY_ALLOWLIST,
+            gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
+            triage_fn=responder.triage,
+        )
+        pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
+            outcome, plan, deliver_reply_fn=pipeline.deliver_reply
+        )
+        _orig_purge_expired_now = pipeline.purge_expired_now
+
+        async def _purge_expired_with_relay_log() -> int:
+            deleted = await _orig_purge_expired_now()
+            await _compact_relay_log()
+            return deleted
+
+        pipeline.purge_expired_now = _purge_expired_with_relay_log  # type: ignore[method-assign]
+        pipeline._compacts_relay_store = True  # type: ignore[attr-defined]
+        application.state.support_responder = responder
+        application.state.support_pipeline = pipeline
+        articles_dir = _resolve_articles_dir(db_path)
+        application.state.article_store = ArticleArchiveStore(articles_dir)
+        application.state.rag_promotion_manager = RagPromotionManager(
+            corpus_dir=corpus_dir,
+            dynamic_corpus_dir=dynamic_corpus_dir,
+            runtime_index_dir=runtime_index_dir,
+            staged_dir=articles_dir,
+            reload_index_fn=responder.reload_knowledge_index,
+        )
+        service_monitor = ServiceMonitor(
+            support_store,
+            pipeline=pipeline,
+            responder=responder,
+            model_registry=model_registry,
+            index_dir=index_dir,
+            relay_log_path=_LOG_PATH,
+            wechat_token_getter=(
+                (lambda force_refresh=False: _DIRECT_CLIENT._get_access_token(force_refresh=force_refresh))
+                if (_APP_ID and _APP_SECRET)
+                else None
+            ),
+            interval_seconds=_SUPPORT_MONITOR_INTERVAL_SECONDS,
+            retention_days=_SUPPORT_MONITOR_RETENTION_DAYS,
+            enabled=_SUPPORT_MONITOR_ENABLED,
+        )
+        application.state.service_monitor = service_monitor
+        await pipeline.start()
+        await service_monitor.start()
+        _LOGGER.info(
+            "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%d presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s monitor_enabled=%s monitor_interval=%.0fs cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
+            _LOG_PATH,
+            db_path,
+            articles_dir,
+            str(_SUPPORT_MERGE_ENABLED).lower(),
+            _SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+            len(preset_catalog.presets),
+            str(responder.has_decision_router).lower(),
+            str(knowledge_responder is not None).lower(),
+            str(bool(_APP_ID and _APP_SECRET)).lower(),
+            str(_SUPPORT_AUTO_REPLY_ENABLED).lower(),
+            len(pipeline.auto_reply_allowlist | support_store.allowlist_reader_ids()),
+            str(bool(pipeline.gray_enroll_keyword)).lower(),
+            str(_SUPPORT_MONITOR_ENABLED).lower(),
+            _SUPPORT_MONITOR_INTERVAL_SECONDS,
+            str(bool(_CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID)).lower(),
+            str(bool(_DIRECT_ECHO_TEXT)).lower(),
+            str(bool(_CLOUD_ECHO_TEXT)).lower(),
+        )
         yield
     finally:
-        await service_monitor.stop()
-        await pipeline.stop()
-        support_store.close()
+        if service_monitor is not None:
+            await service_monitor.stop()
+        if pipeline is not None:
+            await pipeline.stop()
+        if support_store is not None:
+            support_store.close()
         application.state.service_monitor = None
         application.state.support_responder = None
         application.state.support_pipeline = None
@@ -837,7 +836,7 @@ async def receive_forwarded_wechat(
     duplicate, seq = await asyncio.to_thread(store.record_event, payload, client_ip=client_ip)
     pipeline = _get_support_pipeline(request.app)
     if pipeline is not None:
-        ingest_result = pipeline.ingest_sync(payload, client_ip=client_ip)
+        ingest_result = await asyncio.to_thread(pipeline.ingest_sync, payload, client_ip=client_ip)
         background_tasks.add_task(pipeline.process_ingest_side_effects, ingest_result, payload)
 
     wx_headers = payload.get("wx_headers")
@@ -1155,7 +1154,11 @@ async def ingest_wechat_articles(request: Request) -> JSONResponse:
         raise HTTPException(422, "either items or articles must be a JSON list")
 
     store = _get_article_store(request.app)
-    summary = await asyncio.to_thread(store.ingest_payload, payload)
+    try:
+        summary = await asyncio.to_thread(store.ingest_payload, payload)
+    except ArticleArchiveError:
+        _LOGGER.warning("Relay articles ingest failed: reason=article_manifest_corrupt")
+        raise HTTPException(503, "article manifest corrupt", headers=_HEADERS) from None
     _LOGGER.info(
         "Relay articles ingest finished: created=%d updated=%d unchanged=%d skipped=%d total_stored=%d",
         summary.created,
@@ -1175,11 +1178,15 @@ async def list_archived_articles(
 ) -> JSONResponse:
     _verify_bearer_token(request, scope="admin")
     store = _get_article_store(request.app)
-    result = await asyncio.to_thread(
-        store.list_articles,
-        limit=limit,
-        include_empty=include_empty,
-    )
+    try:
+        result = await asyncio.to_thread(
+            store.list_articles,
+            limit=limit,
+            include_empty=include_empty,
+        )
+    except ArticleArchiveError:
+        _LOGGER.warning("Relay articles list failed: reason=article_manifest_corrupt")
+        raise HTTPException(503, "article manifest corrupt", headers=_HEADERS) from None
     return JSONResponse(result, headers=_HEADERS)
 
 

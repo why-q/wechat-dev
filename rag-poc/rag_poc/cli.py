@@ -353,14 +353,33 @@ def citation_source_references(
     return references
 
 
+_BARE_URL_RE = re.compile(
+    r"(?:https?://|www\.)[A-Za-z0-9\-._~:/?#@!$&'()*+,;=%]+",
+    re.IGNORECASE,
+)
+_URL_TRAILING_PUNCT = frozenset(".,;:!?'")
+
+
+def _replace_bare_url(match: re.Match[str]) -> str:
+    url = match.group(0)
+    trailing: list[str] = []
+    while url:
+        last = url[-1]
+        if last in _URL_TRAILING_PUNCT:
+            trailing.append(last)
+            url = url[:-1]
+        elif last == ")" and url.count(")") > url.count("("):
+            trailing.append(last)
+            url = url[:-1]
+        else:
+            break
+    suffix = "".join(reversed(trailing))
+    return f"[外部链接已省略]{suffix}"
+
+
 def strip_model_links(answer: str) -> str:
     answer = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", answer)
-    return re.sub(
-        r"(?:https?://|www\.)[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+",
-        "[外部链接已省略]",
-        answer,
-        flags=re.IGNORECASE,
-    )
+    return _BARE_URL_RE.sub(_replace_bare_url, answer)
 
 
 def _embedding_model(
@@ -540,13 +559,26 @@ def build_index(
         )
         target_dir = Path(index_dir)
         target_dir.parent.mkdir(parents=True, exist_ok=True)
+        target_mode = (
+            stat.S_IMODE(target_dir.stat().st_mode)
+            if target_dir.exists() and not target_dir.is_symlink()
+            else 0o755
+        )
         stage_dir = Path(
             tempfile.mkdtemp(prefix=f".{target_dir.name}-stage-", dir=target_dir.parent)
         )
         backup_dir: Path | None = None
         try:
             index.storage_context.persist(persist_dir=str(stage_dir))
-            if target_dir.exists():
+            os.chmod(stage_dir, target_mode)
+            for item in stage_dir.rglob("*"):
+                if item.is_symlink():
+                    continue
+                if item.is_dir():
+                    os.chmod(item, 0o755)
+                elif item.is_file():
+                    os.chmod(item, 0o644)
+            if target_dir.exists() or target_dir.is_symlink():
                 backup_dir = Path(
                     tempfile.mkdtemp(prefix=f".{target_dir.name}-old-", dir=target_dir.parent)
                 )
@@ -554,12 +586,19 @@ def build_index(
                 os.replace(target_dir, backup_dir)
             try:
                 os.replace(stage_dir, target_dir)
-            except Exception:
-                if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            except BaseException:
+                if (
+                    backup_dir is not None
+                    and (backup_dir.exists() or backup_dir.is_symlink())
+                    and not (target_dir.exists() or target_dir.is_symlink())
+                ):
                     os.replace(backup_dir, target_dir)
                 raise
-            if backup_dir is not None and backup_dir.exists():
-                shutil.rmtree(backup_dir)
+            if backup_dir is not None:
+                if backup_dir.is_symlink():
+                    backup_dir.unlink()
+                elif backup_dir.exists():
+                    shutil.rmtree(backup_dir)
         finally:
             if stage_dir.exists():
                 shutil.rmtree(stage_dir)
@@ -707,9 +746,9 @@ class RagResponder:
             query_engine = self.query_engine
             min_score = self.min_score
             corpus_dir = self.corpus_dir
-        response = synthesize_if_supported(
-            query_engine, query_bundle, min_score
-        )
+            response = synthesize_if_supported(
+                query_engine, query_bundle, min_score
+            )
         if response is None:
             return ABSTENTION_TEXT
 
