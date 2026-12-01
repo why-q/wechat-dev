@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -18,6 +19,8 @@ from .eval_runner import (
 )
 from .eval_schema import load_eval_cases, run_deterministic_eval
 from .knowledge import main as knowledge_main
+from .llm_client import UnifiedModelRouter
+from .model_config import ModelRegistry
 from .obsidian_cleaner import main as obsidian_cleaner_main
 from .presets import export_dynamic_presets
 from .rag_pipeline import export_dynamic_corpus
@@ -115,6 +118,12 @@ def _eval_cli(argv: list[str]) -> int:
         help="Optional .env file for retrieval/e2e model credentials",
     )
     parser.add_argument(
+        "--models-config",
+        type=Path,
+        default=None,
+        help="Optional models.json path for UnifiedModelRouter in retrieval/e2e layers",
+    )
+    parser.add_argument(
         "--top-k",
         type=int,
         default=4,
@@ -155,6 +164,12 @@ def _eval_cli(argv: list[str]) -> int:
         help="Print raw JSON report instead of Markdown scorecard",
     )
     args = parser.parse_args(argv)
+    if args.top_k <= 0:
+        parser.error("--top-k must be greater than 0")
+    if not math.isfinite(args.min_score) or not (0.0 <= args.min_score <= 1.0):
+        parser.error("--min-score must be between 0 and 1")
+    if args.models_config is not None and not args.models_config.is_file():
+        parser.error(f"--models-config file not found: {args.models_config}")
     cases = load_eval_cases(args.cases, split=args.split)
 
     def _cli_progress(prog: dict[str, object]) -> None:
@@ -186,17 +201,28 @@ def _eval_cli(argv: list[str]) -> int:
         report["split"] = args.split
     elif args.layer == "retrieval":
         env_map = load_env_map(args.env_file)
+        model_router = (
+            UnifiedModelRouter(ModelRegistry(args.models_config, env=env_map))
+            if args.models_config is not None
+            else None
+        )
         report = run_retrieval_eval(
             cases,
             index_dir=args.index_dir,
             env=env_map,
             top_k=args.top_k,
             min_score=args.min_score,
+            model_router=model_router,
             on_progress=_cli_progress,
         )
         report["split"] = args.split
     else:
         env_map = load_env_map(args.env_file)
+        model_router = (
+            UnifiedModelRouter(ModelRegistry(args.models_config, env=env_map))
+            if args.models_config is not None
+            else None
+        )
         report = run_e2e_eval(
             cases,
             corpus_dir=args.corpus,
@@ -206,6 +232,7 @@ def _eval_cli(argv: list[str]) -> int:
             concurrency=args.concurrency,
             retry_errors=args.retry_errors,
             use_judge=bool(args.judge),
+            model_router=model_router,
             on_progress=_cli_progress,
         )
         report["split"] = args.split
@@ -227,17 +254,40 @@ def _eval_cli(argv: list[str]) -> int:
     return 0 if report.get("passed") else 1
 
 
+_TOP_LEVEL_HELP = """usage: python -m support_backend <command> [options]
+
+Support backend CLI tools.
+
+commands:
+  inspect-chunks         Preview 0.*-only corpus chunks and citation metadata
+  build-index            Build Tier 2 0.*-only vector index
+  eval                   Run Step 6 layered evaluation (deterministic / retrieval / e2e)
+  export-corpus          Export runtime dynamic corpus overlay files to Git corpus directory
+  export-presets         Export runtime dynamic presets to Git corpus directory
+  clean-obsidian         Clean Obsidian clipper markdown files into corpus format
+  export-eval-candidates Export evaluation candidate cases from the support database
+
+Run `python -m support_backend <command> --help` for command-specific options.
+"""
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] == "export-presets":
+    if not args:
+        print(_TOP_LEVEL_HELP, file=sys.stderr, end="")
+        return 2
+    if args[0] in {"-h", "--help"}:
+        print(_TOP_LEVEL_HELP, end="")
+        return 0
+    if args[0] == "export-presets":
         return _export_presets_cli(args[1:])
-    if args and args[0] == "export-corpus":
+    if args[0] == "export-corpus":
         return _export_corpus_cli(args[1:])
-    if args and args[0] == "clean-obsidian":
+    if args[0] == "clean-obsidian":
         return obsidian_cleaner_main(args[1:])
-    if args and args[0] == "eval":
+    if args[0] == "eval":
         return _eval_cli(args[1:])
-    if args and args[0] == "export-eval-candidates":
+    if args[0] == "export-eval-candidates":
         return export_eval_candidates_main(args[1:])
     return knowledge_main(args)
 

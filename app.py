@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -39,18 +40,35 @@ def _env_float(name: str, default: float, *, min_value: float, max_value: float)
         parsed = float(raw.strip())
     except ValueError as exc:
         raise RuntimeError(f"{name} must be a number") from exc
+    if not math.isfinite(parsed):
+        raise RuntimeError(f"{name} must be a finite number")
     if parsed < min_value or parsed > max_value:
         return max(min_value, min(max_value, parsed))
     return parsed
 
 
-def _validate_forward_url(url: str) -> str:
+def _validate_forward_url(url: str, *, env_name: str = "WECHAT_FORWARD_URL") -> str:
     cleaned = url.strip()
     if not cleaned:
         return ""
-    parsed = urlsplit(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
-        raise RuntimeError("WECHAT_FORWARD_URL must be a valid http or https URL without credentials")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise RuntimeError(f"{env_name} must be a valid http or https URL without credentials")
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+    except ValueError:
+        raise RuntimeError(
+            f"{env_name} must be a valid http or https URL without credentials"
+        ) from None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or "@" in parsed.netloc
+    ):
+        raise RuntimeError(f"{env_name} must be a valid http or https URL without credentials")
     return cleaned
 
 
@@ -66,12 +84,14 @@ def _resolve_runtime_modes(forward_url: str, token: str) -> tuple[bool, bool, bo
 _TOKEN = os.environ.get("WECHAT_TOKEN", "")
 _APP_ID = os.environ.get("WECHAT_APP_ID", "")
 _APP_SECRET = os.environ.get("WECHAT_APP_SECRET", "")
-_FORWARD_URL = _validate_forward_url(os.environ.get("WECHAT_FORWARD_URL", ""))
+_FORWARD_URL = _validate_forward_url(
+    os.environ.get("WECHAT_FORWARD_URL", ""), env_name="WECHAT_FORWARD_URL"
+)
 _FORWARD_TOKEN = os.environ.get("WECHAT_FORWARD_TOKEN", "")
 _FORWARD_TIMEOUT_SECONDS = _env_float(
     "WECHAT_FORWARD_TIMEOUT_SECONDS", 3.0, min_value=0.2, max_value=4.5
 )
-_FORWARD_FAIL_OPEN = _env_flag("WECHAT_FORWARD_FAIL_OPEN", True)
+_FORWARD_FAIL_OPEN = _env_flag("WECHAT_FORWARD_FAIL_OPEN", False)
 _FORWARD_ALLOW_TEST_REPLY = _env_flag("WECHAT_FORWARD_ALLOW_TEST_REPLY", False)
 _CLOUD_PUSH_ENABLED, _AUTO_REPLY_ENABLED, _DASHBOARD_ENABLED = _resolve_runtime_modes(
     _FORWARD_URL, _TOKEN
@@ -81,7 +101,9 @@ _CLOUD_EXPECTED_ENV = os.environ.get("WECHAT_CLOUD_EXPECTED_ENV", "").strip()
 _CLOUD_EXPECTED_APPID = os.environ.get("WECHAT_CLOUD_EXPECTED_APPID", "").strip()
 _WECHAT_OPEN_API_ENABLED = _env_flag("WECHAT_OPEN_API_ENABLED", False)
 _ARTICLE_SYNC_TOKEN = os.environ.get("WECHAT_ARTICLE_SYNC_TOKEN", "").strip()
-_ARTICLE_INGEST_URL = _validate_forward_url(os.environ.get("WECHAT_ARTICLE_INGEST_URL", ""))
+_ARTICLE_INGEST_URL = _validate_forward_url(
+    os.environ.get("WECHAT_ARTICLE_INGEST_URL", ""), env_name="WECHAT_ARTICLE_INGEST_URL"
+)
 _ARTICLE_SYNC_TIMEOUT_SECONDS = _env_float(
     "WECHAT_ARTICLE_SYNC_TIMEOUT_SECONDS", 30.0, min_value=1.0, max_value=120.0
 )
@@ -100,12 +122,17 @@ _HTTP_TIMEOUT_SECONDS = 5
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
     application.state.rag_responder = None
-    if _FORWARD_URL:
-        header_checks = sum(
-            1
-            for item in (_CLOUD_EXPECTED_SOURCE, _CLOUD_EXPECTED_ENV, _CLOUD_EXPECTED_APPID)
-            if item
+    header_checks = sum(
+        1
+        for item in (_CLOUD_EXPECTED_SOURCE, _CLOUD_EXPECTED_ENV, _CLOUD_EXPECTED_APPID)
+        if item
+    )
+    if _CLOUD_PUSH_ENABLED and header_checks == 0:
+        _LOGGER.warning(
+            "WeChat cloud push mode is enabled with all WECHAT_CLOUD_EXPECTED_* unset; "
+            "set WECHAT_CLOUD_EXPECTED_SOURCE/ENV/APPID to verify cloud push origin"
         )
+    if _FORWARD_URL:
         _LOGGER.info(
             "WeChat callback forwarder enabled: timeout_s=%.2f fail_open=%s has_token=%s allow_test_reply=%s cloud_header_checks=%d",
             _FORWARD_TIMEOUT_SECONDS,
@@ -165,7 +192,9 @@ def _truncate_utf8(text: str, byte_limit: int) -> str:
     if len(text.encode("utf-8")) <= byte_limit:
         return text
     ellipsis = "…"
-    remaining = max(0, byte_limit - len(ellipsis.encode("utf-8")))
+    ellipsis_bytes = len(ellipsis.encode("utf-8"))
+    use_ellipsis = byte_limit >= ellipsis_bytes
+    remaining = byte_limit - ellipsis_bytes if use_ellipsis else byte_limit
     prefix = []
     for character in text:
         size = len(character.encode("utf-8"))
@@ -173,7 +202,7 @@ def _truncate_utf8(text: str, byte_limit: int) -> str:
             break
         prefix.append(character)
         remaining -= size
-    return "".join(prefix) + ellipsis if byte_limit >= 3 else "".join(prefix)
+    return "".join(prefix) + (ellipsis if use_ellipsis else "")
 
 
 def _limit_customer_message(text: str) -> str:
@@ -184,8 +213,9 @@ def _limit_customer_message(text: str) -> str:
         return _truncate_utf8(text, MAX_CUSTOMER_MESSAGE_BYTES)
     answer, reference_text = text.split(marker, 1)
     references = reference_text.splitlines()
-    reference_budget = MAX_CUSTOMER_MESSAGE_BYTES // 2
-    per_reference = max(32, reference_budget // max(1, len(references)))
+    footer_budget = MAX_CUSTOMER_MESSAGE_BYTES // 2
+    refs_budget = max(0, footer_budget - len(marker.encode("utf-8")))
+    per_reference = max(32, refs_budget // max(1, len(references)))
     shortened = []
     for reference in references:
         if len(reference.encode("utf-8")) <= per_reference:
@@ -197,22 +227,26 @@ def _limit_customer_message(text: str) -> str:
             continue
         citation = re.match(r"\[\d+\]", label)
         citation_prefix = citation.group(0) if citation else ""
-        safe_label = _truncate_utf8(label, per_reference - 3)
+        safe_label = _truncate_utf8(label, per_reference)
         if citation_prefix and not safe_label.startswith(citation_prefix):
             safe_label = _truncate_utf8(citation_prefix, per_reference)
             shortened.append(safe_label)
             continue
-        excerpt_budget = max(
-            0,
-            per_reference - len((safe_label + separator).encode("utf-8")),
-        )
-        shortened.append(safe_label + separator + _truncate_utf8(excerpt, excerpt_budget))
+        excerpt_budget = per_reference - len((safe_label + separator).encode("utf-8"))
+        if excerpt_budget >= 6 and excerpt:
+            shortened.append(safe_label + separator + _truncate_utf8(excerpt, excerpt_budget))
+        else:
+            shortened.append(safe_label)
     footer = marker + "\n".join(shortened)
+    if len(footer.encode("utf-8")) > footer_budget:
+        footer = _truncate_utf8(footer, footer_budget)
     answer_budget = max(
         0,
-        MAX_CUSTOMER_MESSAGE_BYTES - len(footer.encode("utf-8")) - 3,
+        MAX_CUSTOMER_MESSAGE_BYTES - len(footer.encode("utf-8")),
     )
-    return _truncate_utf8(answer, answer_budget) + footer
+    return _truncate_utf8(
+        _truncate_utf8(answer, answer_budget) + footer, MAX_CUSTOMER_MESSAGE_BYTES
+    )
 
 
 @dataclass
@@ -294,13 +328,28 @@ def _request_json(
     return result
 
 
+_RETRYABLE_TOKEN_ERRCODES = frozenset({40001, 40014, 42001})
+
+
+class _WeChatCredentialsError(ValueError):
+    """Raised when WeChat API credentials are missing."""
+
+
+def _invalidate_access_token_if_matches(failed_token: str) -> None:
+    global _ACCESS_TOKEN, _ACCESS_TOKEN_EXPIRES_AT
+    with _ACCESS_TOKEN_LOCK:
+        if _ACCESS_TOKEN == failed_token:
+            _ACCESS_TOKEN = None
+            _ACCESS_TOKEN_EXPIRES_AT = 0.0
+
+
 def _get_access_token() -> str:
     global _ACCESS_TOKEN, _ACCESS_TOKEN_EXPIRES_AT
     with _ACCESS_TOKEN_LOCK:
         if _ACCESS_TOKEN and time.monotonic() < _ACCESS_TOKEN_EXPIRES_AT:
             return _ACCESS_TOKEN
         if not _APP_ID or not _APP_SECRET:
-            raise ValueError("WeChat API credentials are unavailable")
+            raise _WeChatCredentialsError("WeChat API credentials are unavailable")
         query = urlencode({
             "grant_type": "client_credential",
             "appid": _APP_ID,
@@ -336,26 +385,40 @@ def _send_customer_message(to_user: str, content: str) -> bool:
     mode = "cloud_open_api" if _WECHAT_OPEN_API_ENABLED else "access_token_api"
     request_started_at = time.monotonic()
     _LOGGER.info("WeChat customer message request started: mode=%s", mode)
-    try:
-        if _WECHAT_OPEN_API_ENABLED:
-            result = _request_json(
-                "http://api.weixin.qq.com/cgi-bin/message/custom/send", payload
+    max_attempts = 1 if _WECHAT_OPEN_API_ENABLED else 2
+    result: dict[str, object] = {}
+    for attempt in range(max_attempts):
+        access_token = ""
+        try:
+            if _WECHAT_OPEN_API_ENABLED:
+                result = _request_json(
+                    "http://api.weixin.qq.com/cgi-bin/message/custom/send", payload
+                )
+            else:
+                access_token = _get_access_token()
+                query = urlencode({"access_token": access_token})
+                result = _request_json(
+                    f"https://api.weixin.qq.com/cgi-bin/message/custom/send?{query}",
+                    payload,
+                )
+        except Exception as exc:
+            _LOGGER.warning(
+                "WeChat delayed reply failed: reason=api_request_error mode=%s error_type=%s duration_ms=%d",
+                mode,
+                type(exc).__name__,
+                round((time.monotonic() - request_started_at) * 1000),
             )
-        else:
-            access_token = _get_access_token()
-            query = urlencode({"access_token": access_token})
-            result = _request_json(
-                f"https://api.weixin.qq.com/cgi-bin/message/custom/send?{query}",
-                payload,
-            )
-    except Exception as exc:
-        _LOGGER.warning(
-            "WeChat delayed reply failed: reason=api_request_error mode=%s error_type=%s duration_ms=%d",
-            mode,
-            type(exc).__name__,
-            round((time.monotonic() - request_started_at) * 1000),
-        )
-        return False
+            return False
+        errcode = result.get("errcode")
+        if (
+            not _WECHAT_OPEN_API_ENABLED
+            and type(errcode) is int
+            and errcode in _RETRYABLE_TOKEN_ERRCODES
+            and attempt == 0
+        ):
+            _invalidate_access_token_if_matches(access_token)
+            continue
+        break
     errcode = result.get("errcode")
     if type(errcode) is not int or errcode != 0:
         duration_ms = round((time.monotonic() - request_started_at) * 1000)
@@ -546,7 +609,7 @@ def _verify_cloud_headers(request: Request) -> None:
         if not expected:
             continue
         actual = request.headers.get(header_name, "")
-        if not actual or not hmac.compare_digest(actual, expected):
+        if not actual or not hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8")):
             _LOGGER.warning(
                 "WeChat cloud callback rejected: reason=header_mismatch header=%s",
                 header_name,
@@ -610,12 +673,6 @@ def _parse_xml_callback_fields(body: bytes, *, allow_check: bool) -> _ParsedCall
     )
 
 
-def _parse_xml_callback(body: bytes) -> tuple[str, str, str, str | None]:
-    parsed = _parse_xml_callback_fields(body, allow_check=False)
-    assert parsed is not None
-    return parsed.summary_tuple()
-
-
 def _parse_cloud_callback_fields(body: bytes) -> _ParsedCallback | None:
     if body.lstrip().startswith(b"{"):
         try:
@@ -640,11 +697,6 @@ def _parse_cloud_callback_fields(body: bytes) -> _ParsedCallback | None:
         )
 
     return _parse_xml_callback_fields(body, allow_check=True)
-
-
-def _parse_cloud_callback(body: bytes) -> tuple[str, str, str, str | None] | None:
-    parsed = _parse_cloud_callback_fields(body)
-    return parsed.summary_tuple() if parsed is not None else None
 
 
 _KNOWN_WECHAT_TYPES = {
@@ -695,7 +747,7 @@ def _build_forward_envelope(
 
 
 def _forward_callback(envelope: dict[str, object]) -> tuple[bool, dict[str, object] | None]:
-    target_url = _validate_forward_url(_FORWARD_URL)
+    target_url = _validate_forward_url(_FORWARD_URL, env_name="WECHAT_FORWARD_URL")
     if not target_url:
         return True, None
     safe_type = _safe_msg_type(str(envelope.get("msg_type", "")))
@@ -785,10 +837,10 @@ class _WeChatArticleSyncError(RuntimeError):
 
 
 def _resolve_article_ingest_url() -> str:
-    explicit = _validate_forward_url(_ARTICLE_INGEST_URL)
+    explicit = _validate_forward_url(_ARTICLE_INGEST_URL, env_name="WECHAT_ARTICLE_INGEST_URL")
     if explicit:
         return explicit
-    forward_url = _validate_forward_url(_FORWARD_URL)
+    forward_url = _validate_forward_url(_FORWARD_URL, env_name="WECHAT_FORWARD_URL")
     if not forward_url:
         return ""
     parsed = urlsplit(forward_url)
@@ -825,38 +877,74 @@ def _fetch_wechat_articles_page(
             status_code=422,
         )
 
-    try:
+    max_attempts = 1 if use_open_api else 2
+    for attempt in range(max_attempts):
+        access_token = ""
         if use_open_api:
             url = f"http://api.weixin.qq.com{api_path}"
         else:
-            access_token = _get_access_token()
+            try:
+                access_token = _get_access_token()
+            except _WeChatCredentialsError:
+                raise _WeChatArticleSyncError(
+                    "WeChat credentials unavailable",
+                    code="wechat_credentials_error",
+                    status_code=503,
+                ) from None
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                raise _WeChatArticleSyncError(
+                    "WeChat access token request returned an invalid response",
+                    code="wechat_api_invalid_response",
+                    status_code=502,
+                ) from None
+            except Exception as exc:
+                raise _WeChatArticleSyncError(
+                    f"WeChat access token request failed ({type(exc).__name__})",
+                    code="wechat_api_transport_error",
+                    status_code=502,
+                ) from None
             query = urlencode({"access_token": access_token})
             url = f"https://api.weixin.qq.com{api_path}?{query}"
-        result = _request_json(url, body, timeout=_ARTICLE_API_TIMEOUT_SECONDS)
-    except ValueError as exc:
-        raise _WeChatArticleSyncError(
-            str(exc) or "WeChat credentials unavailable",
-            code="wechat_credentials_error",
-            status_code=503,
-        ) from None
-    except Exception as exc:
-        raise _WeChatArticleSyncError(
-            f"WeChat article API request failed ({type(exc).__name__})",
-            code="wechat_api_transport_error",
-            status_code=502,
-        ) from None
 
-    errcode = result.get("errcode", 0)
-    if errcode != 0:
-        safe_msg = _safe_errmsg(result.get("errmsg")) or "wechat api error"
-        parsed_errcode = errcode if type(errcode) is int else None
-        raise _WeChatArticleSyncError(
-            f"WeChat API rejected request: errcode={errcode} errmsg={safe_msg}",
-            code="wechat_api_rejected",
-            status_code=502,
-            errcode=parsed_errcode,
-        )
-    return result
+        try:
+            result = _request_json(url, body, timeout=_ARTICLE_API_TIMEOUT_SECONDS)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            raise _WeChatArticleSyncError(
+                "WeChat article API returned invalid JSON",
+                code="wechat_api_invalid_response",
+                status_code=502,
+            ) from None
+        except Exception as exc:
+            raise _WeChatArticleSyncError(
+                f"WeChat article API request failed ({type(exc).__name__})",
+                code="wechat_api_transport_error",
+                status_code=502,
+            ) from None
+
+        errcode = result.get("errcode", 0)
+        if (
+            not use_open_api
+            and type(errcode) is int
+            and errcode in _RETRYABLE_TOKEN_ERRCODES
+            and attempt == 0
+        ):
+            _invalidate_access_token_if_matches(access_token)
+            continue
+        if errcode != 0:
+            safe_msg = _safe_errmsg(result.get("errmsg")) or "wechat api error"
+            parsed_errcode = errcode if type(errcode) is int else None
+            raise _WeChatArticleSyncError(
+                f"WeChat API rejected request: errcode={errcode} errmsg={safe_msg}",
+                code="wechat_api_rejected",
+                status_code=502,
+                errcode=parsed_errcode,
+            )
+        return result
+    raise _WeChatArticleSyncError(
+        "WeChat article API retry exhausted",
+        code="wechat_api_transport_error",
+        status_code=502,
+    )
 
 
 def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[str, object]:
@@ -892,9 +980,16 @@ def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[
             code="backend_ingest_http_error",
             status_code=502,
         )
-    try:
-        decoded = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    if raw_body:
+        try:
+            decoded = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            raise _WeChatArticleSyncError(
+                "Backend article ingest returned invalid JSON",
+                code="backend_ingest_invalid_response",
+                status_code=502,
+            ) from None
+    else:
         decoded = {}
     if not isinstance(decoded, dict):
         raise _WeChatArticleSyncError(
@@ -903,6 +998,11 @@ def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[
             status_code=502,
         )
     return decoded
+
+
+def _int_counter(mapping: dict[str, object], key: str) -> int:
+    value = mapping.get(key)
+    return value if type(value) is int and value >= 0 else 0
 
 
 def _count_news_items(items: list[object]) -> int:
@@ -997,12 +1097,12 @@ def _sync_wechat_articles(
                     batch_payload["wx_headers"] = wx_headers
                 ingest_result = _forward_article_batch(ingest_url, batch_payload)
                 batches_forwarded += 1
-                created += int(ingest_result.get("created", 0) or 0)
-                updated += int(ingest_result.get("updated", 0) or 0)
-                unchanged += int(ingest_result.get("unchanged", 0) or 0)
-                skipped += int(ingest_result.get("skipped", 0) or 0)
+                created += _int_counter(ingest_result, "created")
+                updated += _int_counter(ingest_result, "updated")
+                unchanged += _int_counter(ingest_result, "unchanged")
+                skipped += _int_counter(ingest_result, "skipped")
                 if type(ingest_result.get("total_stored")) is int:
-                    total_stored = int(ingest_result["total_stored"])
+                    total_stored = ingest_result["total_stored"]
 
         offset += len(items)
         if total_count and offset >= total_count:
@@ -1077,7 +1177,7 @@ async def debug_rag_query(request: Request) -> JSONResponse:
         scheme.lower() != "bearer"
         or not separator
         or not supplied_token
-        or not hmac.compare_digest(supplied_token, _RAG_DEBUG_TOKEN)
+        or not hmac.compare_digest(supplied_token.encode("utf-8"), _RAG_DEBUG_TOKEN.encode("utf-8"))
     ):
         raise HTTPException(
             401,
@@ -1120,7 +1220,7 @@ async def debug_rag_query(request: Request) -> JSONResponse:
 
 @app.post("/sync/articles", response_class=JSONResponse)
 async def sync_wechat_articles(request: Request) -> JSONResponse:
-    expected_token = _ARTICLE_SYNC_TOKEN or _FORWARD_TOKEN
+    expected_token = _ARTICLE_SYNC_TOKEN
     if not expected_token:
         raise HTTPException(404, "not found")
     scheme, separator, supplied_token = request.headers.get("authorization", "").partition(" ")
@@ -1128,7 +1228,7 @@ async def sync_wechat_articles(request: Request) -> JSONResponse:
         scheme.lower() != "bearer"
         or not separator
         or not supplied_token
-        or not hmac.compare_digest(supplied_token, expected_token)
+        or not hmac.compare_digest(supplied_token.encode("utf-8"), expected_token.encode("utf-8"))
     ):
         raise HTTPException(
             401,
@@ -1215,11 +1315,30 @@ async def verify_callback(request: Request) -> PlainTextResponse:
     return PlainTextResponse(echoes[0], headers=_HEADERS)
 
 
+async def _send_forward_test_reply(to_user: str, content: str) -> None:
+    try:
+        sent = await asyncio.to_thread(_send_customer_message, to_user, content)
+    except Exception as exc:
+        _LOGGER.warning(
+            "WeChat forward test reply failed: error_type=%s",
+            type(exc).__name__,
+        )
+        return
+    _LOGGER.info("WeChat forward test reply finished: sent=%s", str(sent).lower())
+
+
 @app.post("/wechat")
 async def receive_callback(
     request: Request, background_tasks: BackgroundTasks
 ) -> PlainTextResponse:
-    cloud_push = _CLOUD_PUSH_ENABLED and bool(request.headers.get("x-wx-source"))
+    has_cloud_header_checks = bool(
+        _CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID
+    )
+    cloud_push = (
+        _CLOUD_PUSH_ENABLED
+        and bool(request.headers.get("x-wx-source"))
+        and (has_cloud_header_checks or not _TOKEN)
+    )
     if not cloud_push:
         _verify_signature(request)
     body = bytearray()
@@ -1264,8 +1383,7 @@ async def receive_callback(
         ):
             test_reply = forward_response.get("cloud_test_reply")
             if isinstance(test_reply, str) and test_reply.strip():
-                sent = await asyncio.to_thread(_send_customer_message, from_user, test_reply)
-                _LOGGER.info("WeChat forward test reply finished: sent=%s", str(sent).lower())
+                background_tasks.add_task(_send_forward_test_reply, from_user, test_reply)
     if msg_type == "text":
         if not _AUTO_REPLY_ENABLED:
             return PlainTextResponse("success", headers=_HEADERS)

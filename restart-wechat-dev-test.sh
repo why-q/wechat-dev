@@ -15,7 +15,7 @@ if (( EUID != 0 )); then
     fail 'run with sudo: sudo ./restart-wechat-dev-test.sh'
 fi
 
-for command in systemctl journalctl curl date; do
+for command in systemctl journalctl curl; do
     command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
 PYTHON="$REPO_ROOT/rag-poc/.venv/bin/python"
@@ -33,7 +33,8 @@ expected = {}
 for path in (root_env, rag_env):
     expected.update({key: value for key, value in dotenv_values(path).items() if value is not None})
 try:
-    raw = open(f"/proc/{pid}/environ", "rb").read()
+    with open(f"/proc/{pid}/environ", "rb") as env_file:
+        raw = env_file.read()
 except OSError:
     print("restart failed: cannot read service environment", file=sys.stderr)
     raise SystemExit(1)
@@ -69,23 +70,35 @@ environment_files="$(systemctl show "$SERVICE" --property=EnvironmentFiles --val
 [[ "$environment_files" == *"$RAG_ENV"* ]] || fail 'loaded unit does not include rag-poc/.env'
 
 previous_main_pid="$(systemctl show "$SERVICE" --property=MainPID --value)"
-[[ "$previous_main_pid" =~ ^[1-9][0-9]*$ ]] || fail 'service has no running main process before restart'
-started_at="$(date '+%Y-%m-%d %H:%M:%S')"
+[[ "$previous_main_pid" =~ ^[0-9]+$ ]] || fail "unexpected MainPID before restart: ${previous_main_pid:-empty}"
+previous_invocation_id="$(systemctl show "$SERVICE" --property=InvocationID --value)"
 printf 'Restarting %s and re-reading EnvironmentFile values...\n' "$SERVICE"
 systemctl restart "$SERVICE"
 
 deadline=$((SECONDS + 60))
 while (( SECONDS < deadline )); do
     active="$(systemctl is-active "$SERVICE" 2>/dev/null || true)"
+    if [[ "$active" == activating ]]; then
+        sleep 1
+        continue
+    fi
     [[ "$active" == active ]] || fail "service state after restart: ${active:-unknown}"
 
-    startup_log="$(journalctl --unit "$SERVICE" --since "$started_at" --output=cat --no-pager 2>/dev/null || true)"
+    invocation_id="$(systemctl show "$SERVICE" --property=InvocationID --value)"
+    if [[ -z "$invocation_id" || ( -n "$previous_invocation_id" && "$invocation_id" == "$previous_invocation_id" ) ]]; then
+        sleep 1
+        continue
+    fi
+
+    startup_log="$(journalctl "_SYSTEMD_INVOCATION_ID=$invocation_id" --output=cat --no-pager 2>/dev/null || true)"
     [[ "$startup_log" != *'RAG startup failed'* ]] || fail 'RAG responder initialization failed; inspect journalctl'
 
     if [[ "$startup_log" == *'Application startup complete.'* ]]; then
         main_pid="$(systemctl show "$SERVICE" --property=MainPID --value)"
         [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] || fail 'service has no running main process'
-        [[ "$main_pid" != "$previous_main_pid" ]] || fail 'service MainPID did not change after restart'
+        if [[ "$previous_main_pid" != 0 ]]; then
+            [[ "$main_pid" != "$previous_main_pid" ]] || fail 'service MainPID did not change after restart'
+        fi
         verify_loaded_environment "$main_pid" || fail 'service environment verification failed'
         health="$(curl --connect-timeout 1 --max-time 3 --fail --silent http://127.0.0.1:8000/healthz 2>/dev/null || true)"
         if [[ "$health" == ok ]]; then

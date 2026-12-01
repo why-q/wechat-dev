@@ -211,7 +211,9 @@ class CallbackDashboardTests(unittest.TestCase):
             wechat_app.app.state.rag_responder = responder
             with patch.object(wechat_app.BackgroundTasks, "add_task") as add_task:
                 with patch.object(wechat_app, "_send_customer_message") as send:
-                    with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+                    with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
+                        wechat_app, "_TOKEN", ""
+                    ):
                         response = self.client.request(
                             "POST",
                             "/wechat",
@@ -235,7 +237,9 @@ class CallbackDashboardTests(unittest.TestCase):
 
 
     def test_cloud_path_check_accepts_json_without_signature(self):
-        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
+            wechat_app, "_TOKEN", ""
+        ):
             response = self.client.request(
                 "POST",
                 "/wechat",
@@ -276,7 +280,9 @@ class CallbackDashboardTests(unittest.TestCase):
         ).encode("utf-8")
         with self.assertLogs("uvicorn.error", level="INFO") as captured:
             with patch.object(wechat_app, "_send_customer_message", return_value=True) as send:
-                with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+                with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
+                    wechat_app, "_TOKEN", ""
+                ):
                     response = self.client.request(
                         "POST",
                         "/wechat",
@@ -642,7 +648,9 @@ class CallbackDashboardTests(unittest.TestCase):
             ensure_ascii=False,
         ).encode("utf-8")
         with self.assertLogs("uvicorn.error", level="INFO") as captured_logs:
-            with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+            with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
+                wechat_app, "_TOKEN", ""
+            ):
                 with patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False):
                     with patch.object(
                         wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"
@@ -693,7 +701,9 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertNotIn("请问图书馆几点闭馆？", logged)
 
     def test_cloud_path_check_does_not_forward(self):
-        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
+            wechat_app, "_TOKEN", ""
+        ):
             with patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"):
                 with patch.object(wechat_app, "urlopen") as open_url:
                     response = self.client.request(
@@ -715,7 +725,9 @@ class CallbackDashboardTests(unittest.TestCase):
                 "CreateTime": 1792000001,
             }
         ).encode("utf-8")
-        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
+            wechat_app, "_TOKEN", ""
+        ):
             with patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"):
                 with patch.object(wechat_app, "_FORWARD_FAIL_OPEN", True):
                     with patch.object(wechat_app, "urlopen", side_effect=TimeoutError("timed out")):
@@ -826,12 +838,20 @@ class CallbackDashboardTests(unittest.TestCase):
             ensure_ascii=False,
         ).encode("utf-8")
 
-        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
+            wechat_app, "_TOKEN", ""
+        ):
             with patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False):
                 with patch.object(
                     wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"
                 ):
                     with patch.object(wechat_app, "_FORWARD_ALLOW_TEST_REPLY", True):
+                        sent_after_response = []
+
+                        def fake_send(to_user, text):
+                            sent_after_response.append((self.client.response_body_sent, to_user, text))
+                            return True
+
                         with patch.object(
                             wechat_app,
                             "urlopen",
@@ -847,7 +867,7 @@ class CallbackDashboardTests(unittest.TestCase):
                             ),
                         ):
                             with patch.object(
-                                wechat_app, "_send_customer_message", return_value=True
+                                wechat_app, "_send_customer_message", side_effect=fake_send
                             ) as send:
                                 r1 = self.client.request(
                                     "POST",
@@ -857,6 +877,7 @@ class CallbackDashboardTests(unittest.TestCase):
                                 )
                         self.assertEqual((r1.status_code, r1.text), (200, "success"))
                         send.assert_called_once_with("reader-open-id", "测试回包")
+                        self.assertEqual(sent_after_response, [(True, "reader-open-id", "测试回包")])
 
                         with patch.object(
                             wechat_app,
@@ -895,7 +916,9 @@ class CallbackDashboardTests(unittest.TestCase):
             }
         ).encode("utf-8")
         err = URLError(ConnectionResetError(104, "Connection reset by peer https://secret.invalid"))
-        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
+            wechat_app, "_TOKEN", ""
+        ):
             with patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False):
                 with patch.object(
                     wechat_app, "_FORWARD_URL", "https://secret.invalid/relay/wechat"
@@ -950,6 +973,7 @@ class CallbackDashboardTests(unittest.TestCase):
                 "assert app._CLOUD_PUSH_ENABLED is True",
                 "assert app._AUTO_REPLY_ENABLED is False",
                 "assert app._DASHBOARD_ENABLED is False",
+                "assert app._FORWARD_FAIL_OPEN is False",
                 "async def check():",
                 "    async with app._lifespan(app.app):",
                 "        assert getattr(app.app.state, 'rag_responder', None) is None",
@@ -970,6 +994,204 @@ class CallbackDashboardTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_non_ascii_auth_headers_return_401_or_403_instead_of_500(self):
+        with patch.object(wechat_app, "_RAG_DEBUG_TOKEN", "ascii-debug-token"):
+            debug_res = self.client.request(
+                "POST",
+                "/debug/rag/query",
+                body=b'{"question":"hi"}',
+                headers={"authorization": "Bearer 中文令牌"},
+            )
+        self.assertEqual(debug_res.status_code, 401)
+
+        with patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "ascii-sync-token"):
+            sync_res = self.client.request(
+                "POST",
+                "/sync/articles",
+                body=b"{}",
+                headers={"authorization": "Bearer 同步令牌"},
+            )
+        self.assertEqual(sync_res.status_code, 401)
+
+        text_body = json.dumps(
+            {
+                "ToUserName": "official-id",
+                "FromUserName": "reader-id",
+                "MsgType": "text",
+                "Content": "你好",
+                "MsgId": "nonascii-hdr",
+            }
+        ).encode("utf-8")
+        with (
+            patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True),
+            patch.object(wechat_app, "_CLOUD_EXPECTED_ENV", "prod-env"),
+        ):
+            cloud_res = self.client.request(
+                "POST",
+                "/wechat",
+                body=text_body,
+                headers={"x-wx-source": "cloudbase", "x-wx-env": "中文环境"},
+            )
+        self.assertEqual(cloud_res.status_code, 403)
+
+    def test_sync_articles_requires_explicit_article_sync_token_without_forward_fallback(self):
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", ""),
+            patch.object(wechat_app, "_FORWARD_TOKEN", "forward-only-token"),
+        ):
+            res = self.client.request(
+                "POST",
+                "/sync/articles",
+                body=b'{"dry_run":true}',
+                headers={"authorization": "Bearer forward-only-token"},
+            )
+        self.assertEqual(res.status_code, 404)
+
+    def test_cloud_push_with_token_and_no_expected_headers_requires_signature_and_warns(self):
+        body = json.dumps(
+            {
+                "ToUserName": "official-id",
+                "FromUserName": "reader-id",
+                "MsgType": "text",
+                "Content": "hi",
+                "MsgId": "bypass-attempt",
+            }
+        ).encode("utf-8")
+        with (
+            patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True),
+            patch.object(wechat_app, "_TOKEN", "configured-token"),
+            patch.object(wechat_app, "_CLOUD_EXPECTED_SOURCE", ""),
+            patch.object(wechat_app, "_CLOUD_EXPECTED_ENV", ""),
+            patch.object(wechat_app, "_CLOUD_EXPECTED_APPID", ""),
+        ):
+            res = self.client.request(
+                "POST",
+                "/wechat",
+                body=body,
+                headers={"x-wx-source": "spoofed"},
+            )
+            self.assertEqual(res.status_code, 403)
+
+            async def run_lifespan():
+                async with wechat_app._lifespan(wechat_app.app):
+                    return None
+
+            with patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False):
+                with self.assertLogs("uvicorn.error", level="WARNING") as captured:
+                    asyncio.run(run_lifespan())
+            self.assertIn("WECHAT_CLOUD_EXPECTED_*", "\n".join(captured.output))
+
+    def test_forward_fail_open_defaults_to_false(self):
+        self.assertFalse(wechat_app._FORWARD_FAIL_OPEN)
+
+    def test_validate_forward_url_and_env_float_edge_cases(self):
+        for bad in (
+            "https://@example.com/relay",
+            "https://example.com/with space",
+            "https://example.com:99999/relay",
+            "https://:8080/relay",
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                wechat_app._validate_forward_url(bad, env_name="WECHAT_ARTICLE_INGEST_URL")
+            self.assertIn("WECHAT_ARTICLE_INGEST_URL", str(caught.exception))
+
+        for bad_num in ("nan", "inf", "-inf"):
+            with patch.dict(os.environ, {"TEST_FLOAT_ENV": bad_num}):
+                with self.assertRaises(RuntimeError):
+                    wechat_app._env_float("TEST_FLOAT_ENV", 1.0, min_value=0.1, max_value=10.0)
+
+    def test_truncate_utf8_small_limits_and_customer_message_budget_and_no_dangling_dash(self):
+        self.assertEqual(wechat_app._truncate_utf8("abcd", 2), "ab")
+        self.assertEqual(wechat_app._truncate_utf8("abcd", 1), "a")
+        self.assertEqual(wechat_app._truncate_utf8("中文", 2), "")
+        self.assertEqual(wechat_app._truncate_utf8("abcd", 3), "…")
+
+        # Many references must still keep footer <= half budget and total <= MAX_CUSTOMER_MESSAGE_BYTES.
+        many_refs = "\n".join(
+            f"[{i}] very-long-library-document-name-{i:03d}.md — 摘录内容" for i in range(1, 61)
+        )
+        bounded = wechat_app._limit_customer_message("回答主体。" * 400 + "\n\n可核对来源：\n" + many_refs)
+        self.assertLessEqual(len(bounded.encode("utf-8")), wechat_app.MAX_CUSTOMER_MESSAGE_BYTES)
+        answer_part, _, footer_part = bounded.partition("\n\n可核对来源：\n")
+        self.assertTrue(answer_part)
+        self.assertLessEqual(
+            len(("\n\n可核对来源：\n" + footer_part).encode("utf-8")),
+            wechat_app.MAX_CUSTOMER_MESSAGE_BYTES // 2,
+        )
+
+        # Reference whose label leaves < 6 bytes for excerpt must not end with dangling " — ".
+        tight_refs = "\n".join(
+            f"[{i}] " + ("a" * 80) + " — excerpt text" for i in range(1, 12)
+        )
+        tight_bounded = wechat_app._limit_customer_message(
+            "答案" * 400 + "\n\n可核对来源：\n" + tight_refs
+        )
+        self.assertLessEqual(len(tight_bounded.encode("utf-8")), wechat_app.MAX_CUSTOMER_MESSAGE_BYTES)
+        for line in tight_bounded.splitlines():
+            self.assertFalse(line.endswith(" — "), msg=f"dangling separator in: {line!r}")
+            self.assertFalse(line.endswith(" — …"), msg=f"tiny ellipsis separator in: {line!r}")
+
+    def test_send_customer_message_retries_retryable_token_errcodes_and_matches_token(self):
+        for errcode in (40001, 40014, 42001):
+            with wechat_app._ACCESS_TOKEN_LOCK:
+                wechat_app._ACCESS_TOKEN = None
+                wechat_app._ACCESS_TOKEN_EXPIRES_AT = 0.0
+            calls = []
+            responses = iter([
+                {"access_token": f"tok-{errcode}-1", "expires_in": 7200},
+                {"errcode": errcode, "errmsg": "expired"},
+                {"access_token": f"tok-{errcode}-2", "expires_in": 7200},
+                {"errcode": 0, "errmsg": "ok"},
+            ])
+
+            def fake_request(url, payload=None):
+                calls.append(url)
+                return next(responses)
+
+            with (
+                patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", False),
+                patch.object(wechat_app, "_APP_ID", "app-id"),
+                patch.object(wechat_app, "_APP_SECRET", "app-secret"),
+                patch.object(wechat_app, "_request_json", side_effect=fake_request),
+            ):
+                self.assertTrue(wechat_app._send_customer_message("reader", "hello"))
+            self.assertEqual(len(calls), 4)
+            self.assertIn(f"access_token=tok-{errcode}-2", calls[3])
+
+        # invalidate_if_matches must not clobber a newer cached token.
+        with wechat_app._ACCESS_TOKEN_LOCK:
+            wechat_app._ACCESS_TOKEN = "fresh-token"
+            wechat_app._ACCESS_TOKEN_EXPIRES_AT = 999999999.0
+        wechat_app._invalidate_access_token_if_matches("stale-token")
+        self.assertEqual(wechat_app._ACCESS_TOKEN, "fresh-token")
+        wechat_app._invalidate_access_token_if_matches("fresh-token")
+        self.assertIsNone(wechat_app._ACCESS_TOKEN)
+
+    def test_fetch_wechat_articles_page_separates_credentials_from_invalid_json(self):
+        with (
+            patch.object(wechat_app, "_APP_ID", ""),
+            patch.object(wechat_app, "_APP_SECRET", ""),
+        ):
+            with self.assertRaises(wechat_app._WeChatArticleSyncError) as cred_err:
+                wechat_app._fetch_wechat_articles_page(
+                    source="freepublish", offset=0, count=5, use_open_api=False
+                )
+        self.assertEqual(cred_err.exception.status_code, 503)
+        self.assertEqual(cred_err.exception.code, "wechat_credentials_error")
+
+        with patch.object(
+            wechat_app,
+            "_request_json",
+            side_effect=json.JSONDecodeError("secret raw response body", "raw", 0),
+        ):
+            with self.assertRaises(wechat_app._WeChatArticleSyncError) as json_err:
+                wechat_app._fetch_wechat_articles_page(
+                    source="freepublish", offset=0, count=5, use_open_api=True
+                )
+        self.assertEqual(json_err.exception.status_code, 502)
+        self.assertEqual(json_err.exception.code, "wechat_api_invalid_response")
+        self.assertNotIn("secret raw response body", str(json_err.exception))
 
 
 if __name__ == "__main__":

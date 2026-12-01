@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
 import traceback
@@ -24,8 +25,6 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from support_backend import (
     ArticleArchiveStore,
     DEFAULT_CASE_RELATION_MIN_CONFIDENCE,
-    DEFAULT_DECISION_MODEL,
-    DEFAULT_DECISION_TIMEOUT_SECONDS,
     DEFAULT_GRAY_ENROLL_KEYWORD,
     DEFAULT_LONG_ANSWER_CHARS,
     DEFAULT_MAX_PREEMPTS,
@@ -43,7 +42,6 @@ from support_backend import (
     SupportPipeline,
     SupportResponder,
     SupportStore,
-    SystemOneClient,
     Tier2KnowledgeResponder,
 )
 
@@ -64,6 +62,8 @@ from support_backend.shared import (
 
 
 _AUTH_TOKEN = os.environ.get("RELAY_AUTH_TOKEN", "")
+_INGEST_TOKEN = os.environ.get("RELAY_INGEST_TOKEN", "").strip()
+_ADMIN_TOKEN = os.environ.get("RELAY_ADMIN_TOKEN", "").strip()
 _LOG_PATH = Path(os.environ.get("RELAY_LOG_PATH", "data/relay-events.jsonl"))
 _SUPPORT_DB_PATH_RAW = os.environ.get("SUPPORT_DB_PATH", "").strip()
 _SUPPORT_QUIET_SECONDS = _env_float("SUPPORT_QUIET_SECONDS", DEFAULT_QUIET_SECONDS)
@@ -82,15 +82,6 @@ _SUPPORT_GRAY_ENROLL_KEYWORD = os.environ.get(
 _SUPPORT_CORPUS_DIR_RAW = os.environ.get("SUPPORT_CORPUS_DIR", "rag-poc/corpus").strip()
 _SUPPORT_ARTICLES_DIR_RAW = os.environ.get("SUPPORT_ARTICLES_DIR", "").strip()
 _SUPPORT_INDEX_DIR_RAW = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
-_SUPPORT_DECISION_BASE_URL = os.environ.get("SUPPORT_DECISION_BASE_URL", "").strip()
-_SUPPORT_DECISION_API_KEY = os.environ.get("SUPPORT_DECISION_API_KEY", "").strip()
-_SUPPORT_DECISION_MODEL = (
-    os.environ.get("SUPPORT_DECISION_MODEL", DEFAULT_DECISION_MODEL).strip()
-    or DEFAULT_DECISION_MODEL
-)
-_SUPPORT_DECISION_TIMEOUT_SECONDS = _env_float(
-    "SUPPORT_DECISION_TIMEOUT_SECONDS", DEFAULT_DECISION_TIMEOUT_SECONDS
-)
 _SUPPORT_PRESET_MIN_CONFIDENCE = _env_float(
     "SUPPORT_PRESET_MIN_CONFIDENCE", DEFAULT_PRESET_MIN_CONFIDENCE
 )
@@ -154,6 +145,9 @@ def _request_json(url: str, payload: dict[str, object] | None = None) -> dict[st
     return result
 
 
+_RETRYABLE_TOKEN_ERRCODES = frozenset({40001, 40014, 42001})
+
+
 class _WeChatDirectClient:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -164,6 +158,12 @@ class _WeChatDirectClient:
         with self._lock:
             self._access_token = None
             self._expires_at = 0.0
+
+    def invalidate_if_matches(self, failed_token: str) -> None:
+        with self._lock:
+            if self._access_token == failed_token:
+                self._access_token = None
+                self._expires_at = 0.0
 
     def _get_access_token(self, *, force_refresh: bool = False) -> str:
         with self._lock:
@@ -203,7 +203,7 @@ class _WeChatDirectClient:
         }
         started_at = time.monotonic()
         for attempt in range(2):
-            token = self._get_access_token(force_refresh=(attempt > 0))
+            token = self._get_access_token()
             query = urlencode({"access_token": token})
             try:
                 result = _request_json(
@@ -215,8 +215,8 @@ class _WeChatDirectClient:
             errcode = result.get("errcode")
             if type(errcode) is not int:
                 raise WeChatTransportError("invalid_errcode")
-            if errcode == 40001 and attempt == 0:
-                self.reset_cache()
+            if errcode in _RETRYABLE_TOKEN_ERRCODES and attempt == 0:
+                self.invalidate_if_matches(token)
                 continue
             return {
                 "ok": errcode == 0,
@@ -229,6 +229,24 @@ class _WeChatDirectClient:
 
 
 _DIRECT_CLIENT = _WeChatDirectClient()
+
+
+def _record_timestamp_epoch(item: dict[str, Any]) -> float | None:
+    for field in ("relay_received_at_utc", "received_at_utc"):
+        raw = item.get(field)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        cleaned = raw.strip()
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(cleaned)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return None
 
 
 class RelayEventStore:
@@ -284,8 +302,7 @@ class RelayEventStore:
             if msg_id and msg_id in self._seen_msg_ids:
                 return True, self._seen_msg_ids[msg_id]
 
-            self._next_seq += 1
-            seq = self._next_seq
+            seq = self._next_seq + 1
             record = {
                 "seq": seq,
                 "relay_received_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -313,11 +330,18 @@ class RelayEventStore:
 
             self._ensure_secure_parent()
             fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    fd = -1
+                    handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                if fd >= 0:
+                    os.close(fd)
 
+            self._next_seq = seq
             if msg_id:
                 self._seen_msg_ids[msg_id] = seq
             self._recent.append(record)
@@ -337,9 +361,11 @@ class RelayEventStore:
             for item in self._recent:
                 if item.get("seq") == seq:
                     return dict(item)
-            if not self.log_path.exists():
-                return None
-            with self.log_path.open("r", encoding="utf-8") as handle:
+            log_path = self.log_path
+        if not log_path.exists():
+            return None
+        try:
+            with log_path.open("r", encoding="utf-8") as handle:
                 for line in handle:
                     stripped = line.strip()
                     if not stripped:
@@ -350,18 +376,99 @@ class RelayEventStore:
                         continue
                     if isinstance(item, dict) and item.get("seq") == seq:
                         return item
+        except FileNotFoundError:
+            return None
         return None
 
+    def purge_expired(
+        self, retention_seconds: float, *, now_epoch: float | None = None
+    ) -> int:
+        """Atomically compact the JSONL log, removing events older than `retention_seconds`."""
+        if retention_seconds < 0:
+            raise ValueError("retention_seconds must be non-negative")
+        now_val = time.time() if now_epoch is None else float(now_epoch)
+        cutoff = now_val - float(retention_seconds)
+        with self._lock:
+            if not self.log_path.exists():
+                return 0
+            kept_items: list[dict[str, Any]] = []
+            kept_lines: list[str] = []
+            purged = 0
+            with self.log_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        item = json.loads(stripped)
+                    except ValueError:
+                        continue
+                    if not isinstance(item, dict):
+                        continue
+                    seq = item.get("seq")
+                    if type(seq) is int and seq > self._next_seq:
+                        self._next_seq = seq
+                    ts = _record_timestamp_epoch(item)
+                    if ts is not None and ts < cutoff:
+                        purged += 1
+                        continue
+                    kept_items.append(item)
+                    kept_lines.append(stripped)
 
-def _verify_bearer_token(request: Request) -> None:
-    if not _AUTH_TOKEN:
+            if purged == 0:
+                return 0
+
+            self._ensure_secure_parent()
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{self.log_path.name}.",
+                suffix=".tmp",
+                dir=self.log_path.parent,
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    fd = -1
+                    for kept_line in kept_lines:
+                        handle.write(kept_line + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, self.log_path)
+            except Exception:
+                if fd >= 0:
+                    os.close(fd)
+                tmp_path.unlink(missing_ok=True)
+                raise
+
+            new_seen: dict[str, int] = {}
+            for item in kept_items:
+                seq = item.get("seq")
+                msg_id = item.get("msg_id")
+                if isinstance(msg_id, str) and msg_id and type(seq) is int:
+                    new_seen.setdefault(msg_id, seq)
+            self._seen_msg_ids = new_seen
+            self._recent = deque(kept_items, maxlen=self._max_recent)
+            return purged
+
+
+def _effective_ingest_token() -> str:
+    return _INGEST_TOKEN.strip() or _AUTH_TOKEN
+
+
+def _effective_admin_token() -> str:
+    return _ADMIN_TOKEN.strip() or _AUTH_TOKEN
+
+
+def _verify_bearer_token(request: Request, *, scope: str = "admin") -> None:
+    expected = _effective_ingest_token() if scope == "ingest" else _effective_admin_token()
+    if not expected:
         raise HTTPException(503, "relay authentication is not configured")
     scheme, separator, supplied = request.headers.get("authorization", "").partition(" ")
     if (
         scheme.lower() != "bearer"
         or not separator
         or not supplied
-        or not hmac.compare_digest(supplied, _AUTH_TOKEN)
+        or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
     ):
         raise HTTPException(
             401,
@@ -410,7 +517,7 @@ def _require_support_pipeline(application: FastAPI) -> SupportPipeline:
 
 
 def _require_authed_pipeline(request: Request) -> SupportPipeline:
-    _verify_bearer_token(request)
+    _verify_bearer_token(request, scope="admin")
     return _require_support_pipeline(request.app)
 
 
@@ -458,8 +565,10 @@ async def _read_json_object(
 
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
-    if not _AUTH_TOKEN:
-        raise RuntimeError("RELAY_AUTH_TOKEN must be set before starting the relay receiver")
+    if not _effective_ingest_token() and not _effective_admin_token():
+        raise RuntimeError(
+            "RELAY_AUTH_TOKEN (or RELAY_INGEST_TOKEN / RELAY_ADMIN_TOKEN) must be set before starting the relay receiver"
+        )
     application.state.relay_store = RelayEventStore(_LOG_PATH)
     db_path = (
         Path(_SUPPORT_DB_PATH_RAW)
@@ -558,6 +667,24 @@ async def _lifespan(application: FastAPI):
     pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
         outcome, plan, deliver_reply_fn=pipeline.deliver_reply
     )
+    _orig_purge_expired_now = pipeline.purge_expired_now
+
+    async def _purge_expired_with_relay_log() -> int:
+        deleted = await _orig_purge_expired_now()
+        try:
+            purged_relay = await asyncio.to_thread(
+                _get_store(application).purge_expired,
+                support_store.retention_seconds,
+                now_epoch=support_store.now(),
+            )
+            if purged_relay > 0:
+                _LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
+        except Exception as exc:
+            _LOGGER.warning("Relay event log compaction failed: reason=%s", type(exc).__name__)
+        return deleted
+
+    pipeline.purge_expired_now = _purge_expired_with_relay_log  # type: ignore[method-assign]
+    pipeline._compacts_relay_store = True  # type: ignore[attr-defined]
     application.state.support_responder = responder
     application.state.support_pipeline = pipeline
     articles_dir = _resolve_articles_dir(db_path)
@@ -649,7 +776,11 @@ def _verify_cloud_headers(payload: dict[str, Any]) -> None:
         if not expected:
             continue
         actual = wx_headers.get(header_name, "") if isinstance(wx_headers, dict) else ""
-        if not isinstance(actual, str) or not actual or not hmac.compare_digest(actual, expected):
+        if (
+            not isinstance(actual, str)
+            or not actual
+            or not hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8"))
+        ):
             _LOGGER.warning(
                 "Relay cloud callback rejected: reason=header_mismatch header=%s",
                 header_name,
@@ -661,7 +792,7 @@ def _verify_cloud_headers(payload: dict[str, Any]) -> None:
 async def receive_forwarded_wechat(
     request: Request, background_tasks: BackgroundTasks
 ) -> JSONResponse:
-    _verify_bearer_token(request)
+    _verify_bearer_token(request, scope="ingest")
     payload = await _read_json_object(request)
     _verify_cloud_headers(payload)
 
@@ -671,7 +802,7 @@ async def receive_forwarded_wechat(
 
     client_ip = request.client.host if request.client else ""
     store = _get_store(request.app)
-    duplicate, seq = store.record_event(payload, client_ip=client_ip)
+    duplicate, seq = await asyncio.to_thread(store.record_event, payload, client_ip=client_ip)
     pipeline = _get_support_pipeline(request.app)
     if pipeline is not None:
         ingest_result = pipeline.ingest_sync(payload, client_ip=client_ip)
@@ -711,7 +842,7 @@ async def list_forwarded_events(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
 ) -> JSONResponse:
-    _verify_bearer_token(request)
+    _verify_bearer_token(request, scope="admin")
     store = _get_store(request.app)
     events = store.recent_events(limit=limit)
     return JSONResponse({"count": len(events), "events": events}, headers=_HEADERS)
@@ -719,7 +850,7 @@ async def list_forwarded_events(
 
 @app.post("/relay/send-test", response_class=JSONResponse)
 async def send_test_reply(request: Request) -> JSONResponse:
-    _verify_bearer_token(request)
+    _verify_bearer_token(request, scope="admin")
     payload = await _read_json_object(request)
 
     text = payload.get("text")
@@ -734,7 +865,7 @@ async def send_test_reply(request: Request) -> JSONResponse:
     if seq is not None:
         if type(seq) is not int or seq < 1:
             raise HTTPException(422, "seq must be a positive integer")
-        event = _get_store(request.app).get_event(seq)
+        event = await asyncio.to_thread(_get_store(request.app).get_event, seq)
         if event is None:
             raise HTTPException(404, "event not found")
         target_user = event.get("from_user")
@@ -897,6 +1028,8 @@ async def create_support_case(request: Request) -> JSONResponse:
 @app.post("/relay/support/cases/{case_id}/close", response_class=JSONResponse)
 async def close_support_case(request: Request, case_id: int) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
+    if case_id < 1 or case_id > (2**63 - 1):
+        raise HTTPException(404, "staff case not found")
     payload = await _read_json_object(request, allow_empty=True)
     resolution_note = payload.get("resolution_note") if isinstance(payload.get("resolution_note"), str) else ""
     closed = pipeline.store.close_staff_case(case_id, resolution_note=resolution_note)
@@ -932,6 +1065,14 @@ async def flush_due_support_batches(request: Request) -> JSONResponse:
 async def purge_expired_support_events(request: Request) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
     deleted = await pipeline.purge_expired_now()
+    if not getattr(pipeline, "_compacts_relay_store", False):
+        purged_relay = await asyncio.to_thread(
+            _get_store(request.app).purge_expired,
+            pipeline.store.retention_seconds,
+            now_epoch=pipeline.store.now(),
+        )
+        if purged_relay > 0:
+            _LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
     return JSONResponse(
         {"ok": True, "purged_events": deleted},
         headers=_HEADERS,
@@ -950,7 +1091,7 @@ async def list_support_triage_runs(
 
 @app.post("/relay/articles/ingest", response_class=JSONResponse)
 async def ingest_wechat_articles(request: Request) -> JSONResponse:
-    _verify_bearer_token(request)
+    _verify_bearer_token(request, scope="admin")
     payload = await _read_json_object(request, max_bytes=MAX_ARTICLES_BODY_BYTES)
     if "wx_headers" in payload:
         _verify_cloud_headers(payload)
@@ -978,7 +1119,7 @@ async def list_archived_articles(
     limit: int = Query(default=50, ge=1, le=500),
     include_empty: bool = Query(default=True),
 ) -> JSONResponse:
-    _verify_bearer_token(request)
+    _verify_bearer_token(request, scope="admin")
     store = _get_article_store(request.app)
     result = await asyncio.to_thread(
         store.list_articles,

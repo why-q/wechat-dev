@@ -4,10 +4,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/rag-poc \
     RAG_CORPUS_DIR=/app/rag-poc/corpus \
-    RAG_NLTK_DATA_DIR=/tmp/wechat-dev-test/nltk_data \
+    RAG_NLTK_DATA_DIR=/app/.cache/nltk_data \
     PORT=80
 
 WORKDIR /app
+
+RUN useradd --system --create-home --home-dir /home/app --shell /usr/sbin/nologin app \
+    && mkdir -p /app/.cache/nltk_data \
+    && chmod 700 /app/.cache /app/.cache/nltk_data \
+    && chown -R app:app /app/.cache
 
 COPY rag-poc/pyproject.toml rag-poc/uv.lock /app/rag-poc/
 RUN python -m pip install --no-cache-dir --disable-pip-version-check uv==0.10.12 \
@@ -17,6 +22,8 @@ RUN python -m pip install --no-cache-dir --disable-pip-version-check uv==0.10.12
 COPY app.py /app/app.py
 COPY rag-poc/rag_poc /app/rag-poc/rag_poc
 COPY rag-poc/corpus /app/rag-poc/corpus
+
+USER app
 
 EXPOSE 80
 
