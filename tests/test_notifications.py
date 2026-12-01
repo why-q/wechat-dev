@@ -216,7 +216,13 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
         self.assertEqual(fb_item["reason_code"], "fallback")
         self.assertEqual(fb_item["reason_label"], "智能客服兜底")
         self.assertEqual(fb_item["stage_path"], "tier2_fallback")
-        self.assertEqual(fb_item["target_url"], f"/dashboard/librarian?view=cases#case-{fb_case.case_id}")
+        self.assertIn(
+            fb_item["target_url"],
+            (
+                f"/dashboard/librarian?view=cases#case-{fb_case.case_id}",
+                f"/dashboard/librarian?view=cases&focus_case={fb_case.case_id}#case-{fb_case.case_id}",
+            ),
+        )
         self.assertIn("静音舱", fb_item["message_preview"])
 
         self.assertEqual(emg_item["reason_code"], "emergency")
@@ -383,6 +389,10 @@ class NotificationRouteAndCSPTests(unittest.TestCase):
         self.assertEqual(data["open_count"], 1)
         self.assertEqual(len(data["items"]), 1)
         self.assertEqual(data["items"][0]["case_id"], case.case_id)
+        self.assertEqual(
+            data["items"][0]["target_url"],
+            f"/dashboard/librarian?view=cases&focus_case={case.case_id}#case-{case.case_id}",
+        )
         self.assertNotIn("openid-secret-xyz", ok_admin.text)
 
         ok_staff = self.client.request(
@@ -637,6 +647,135 @@ function runScenario(initialCursor, responses) {
         self.assertEqual(out["dbReset"]["finalCursor"], "4")
         self.assertEqual(len(out["dbReset"]["nativeCalls"]), 1)
         self.assertIn("紧急事项", out["dbReset"]["nativeCalls"][0]["title"])
+
+    def test_notification_url_helper_and_client_js_focus_case_normalization(self):
+        import shutil
+        import subprocess
+        from support_backend.notifications import build_case_target_url
+
+        self.assertEqual(
+            build_case_target_url(42),
+            "/dashboard/librarian?view=cases&focus_case=42#case-42",
+        )
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin)
+        harness = r"""
+const fs = require('fs');
+const scriptSrc = fs.readFileSync(0, 'utf8');
+const toastHrefs = [];
+const clickNavUrls = [];
+function makeEl(attrs) {
+  const listeners = {};
+  return {
+    attributes: Object.assign({}, attrs || {}),
+    children: [],
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    title: '',
+    className: '',
+    href: '',
+    classList: { toggle() {}, add() {}, remove() {} },
+    getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+    setAttribute(k, v) { this.attributes[k] = String(v); },
+    addEventListener(ev, fn) { listeners[ev] = fn; },
+    trigger(ev, e) { if (listeners[ev]) listeners[ev](e); },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    querySelector() { return null; },
+  };
+}
+const toasts = makeEl();
+const bar = makeEl({
+  'data-poll-url': '/dashboard/notifications/poll',
+  'data-icon-url': '/icon.png',
+  'data-initial-open': '0',
+  'data-initial-emergency': '0',
+});
+const elements = {
+  'dashboard-notif-bar': bar,
+  'dashboard-notif-toggle': makeEl(),
+  'dashboard-notif-label': makeEl(),
+  'dashboard-notif-test': makeEl(),
+  'dashboard-notif-toasts': toasts,
+};
+const createdLinks = [];
+function FakeNotification(title, opts) {}
+FakeNotification.permission = 'granted';
+const loc = {
+  _href: 'https://dashboard.example/dashboard/admin',
+  get href() { return this._href; },
+  set href(v) { this._href = v; clickNavUrls.push(v); },
+  pathname: '/dashboard/admin',
+  hash: '',
+};
+global.window = {
+  Notification: FakeNotification,
+  isSecureContext: true,
+  localStorage: {
+    _s: { library_dashboard_notif_cursor_v1: '10' },
+    getItem(k) { return Object.prototype.hasOwnProperty.call(this._s, k) ? this._s[k] : null; },
+    setItem(k, v) { this._s[k] = String(v); },
+  },
+  location: loc,
+  addEventListener() {},
+  focus() {},
+};
+global.document = {
+  title: 'Admin',
+  hidden: false,
+  getElementById(id) { return elements[id] || null; },
+  querySelector() { return makeEl(); },
+  createElement(tag) {
+    const el = makeEl();
+    if (tag === 'a') createdLinks.push(el);
+    return el;
+  },
+  addEventListener() {},
+};
+global.setTimeout = () => 1;
+global.clearTimeout = () => {};
+global.fetch = () => Promise.resolve({
+  ok: true,
+  status: 200,
+  json: () => Promise.resolve({
+    latest_id: 11,
+    open_count: 1,
+    emergency_count: 0,
+    items: [{
+      notification_id: 11,
+      case_id: 77,
+      reason_code: 'fallback',
+      reason_label: '智能客服兜底',
+      message_preview: '测试翻页定位',
+      target_url: '/dashboard/librarian?view=cases#case-77',
+    }],
+  }),
+});
+eval(scriptSrc);
+(async () => {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  createdLinks.forEach((a) => {
+    toastHrefs.push(a.href);
+    a.trigger('click', { preventDefault() {} });
+  });
+  console.log(JSON.stringify({ toastHrefs, clickNavUrls }));
+})();
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=NOTIFICATION_SCRIPT,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["toastHrefs"], ["/dashboard/librarian?view=cases&focus_case=77#case-77"])
+        self.assertEqual(
+            out["clickNavUrls"],
+            ["https://dashboard.example/dashboard/librarian?view=cases&focus_case=77#case-77"],
+        )
 
 
 if __name__ == "__main__":

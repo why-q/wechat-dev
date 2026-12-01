@@ -142,6 +142,7 @@ class InboxProjectionTests(unittest.TestCase):
 
                 no_draft = render_inbox(store, can_reply=True, can_draft_preset=False)
                 self.assertNotIn('name="save_preset_draft"', no_draft)
+                self.assertNotIn("后台自动扫描是否可沉淀为 1. 标准模板", no_draft)
                 self.assertIn('<input type="hidden" name="show" value="open">', no_draft)
             finally:
                 store.close()

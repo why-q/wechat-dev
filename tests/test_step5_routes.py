@@ -999,6 +999,137 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         )
         self.assertEqual(blocked_basic.status_code, 429)
 
+    def test_presets_review_page_with_over_100_published_drafts_still_shows_pending_drafts(self):
+        # Seed 2 older pending drafts first, then 105 newer published + 5 rejected drafts
+        # so global LIMIT 100 across all statuses would have hidden both pending drafts!
+        pending_ids: list[int] = []
+        for idx in range(2):
+            d = self.store.create_preset_draft(
+                source_question=f"待审问题 #{idx}",
+                staff_reply=f"标准答复 #{idx}",
+                mode="create",
+                preset_id=f"preset_pending_{idx}",
+                title=f"待审核草稿-{idx}",
+                aliases=(f"待审别名{idx}",),
+                applicability="通用规则",
+                body=f"这是待审核草稿正文 {idx}。",
+                created_by="admin",
+                now_epoch=self.now[0] + idx,
+            )
+            pending_ids.append(int(d["draft_id"]))
+
+        for idx in range(105):
+            d = self.store.create_preset_draft(
+                source_question=f"已发布问题 #{idx}",
+                staff_reply=f"已发布答复 #{idx}",
+                mode="create",
+                preset_id=f"preset_pub_{idx}",
+                title=f"已发布模板-{idx}",
+                aliases=(f"已发布别名{idx}",),
+                applicability="通用规则",
+                body=f"已发布正文 {idx}。",
+                created_by="admin",
+                now_epoch=self.now[0] + 100 + idx,
+            )
+            self.store.mark_preset_draft_published(
+                int(d["draft_id"]),
+                reviewed_by="admin",
+                now_epoch=self.now[0] + 100 + idx,
+            )
+
+        for idx in range(5):
+            d = self.store.create_preset_draft(
+                source_question=f"驳回问题 #{idx}",
+                staff_reply=f"驳回答复 #{idx}",
+                mode="create",
+                preset_id=f"preset_rej_{idx}",
+                title=f"已驳回模板-{idx}",
+                aliases=(f"已驳回别名{idx}",),
+                applicability="个案",
+                body=f"已驳回正文 {idx}。",
+                created_by="admin",
+                now_epoch=self.now[0] + 300 + idx,
+            )
+            self.store.reject_preset_draft(
+                int(d["draft_id"]),
+                reviewed_by="admin",
+                now_epoch=self.now[0] + 300 + idx,
+            )
+
+        admin_cookie = self._login("admin", "admin-secret-password")
+        draft_page = self.client.request(
+            "GET",
+            "/dashboard/presets?tab=draft",
+            headers={"cookie": admin_cookie},
+        )
+        self.assertEqual(draft_page.status_code, 200)
+        self.assertIn("待审核草稿-0", draft_page.text)
+        self.assertIn("待审核草稿-1", draft_page.text)
+        self.assertIn('待审核草稿 <span class="view-tab-count">2</span>', draft_page.text)
+        self.assertIn('已发布 <span class="view-tab-count">105</span>', draft_page.text)
+        self.assertIn('已驳回 <span class="view-tab-count">5</span>', draft_page.text)
+
+        active_page = self.client.request(
+            "GET",
+            "/dashboard/presets?tab=active",
+            headers={"cookie": admin_cookie},
+        )
+        self.assertEqual(active_page.status_code, 200)
+        self.assertIn('待审核草稿 <span class="view-tab-count">2</span>', active_page.text)
+        self.assertIn('已发布 <span class="view-tab-count">105</span>', active_page.text)
+
+    def test_reply_auto_scan_gated_by_perm_draft_preset(self):
+        ev = self.store.ingest_event(
+            {
+                "to_user": "gh_lib",
+                "from_user": "o_reader_no_draft_1",
+                "msg_type": "text",
+                "msg_id": "m_nodraft_1",
+                "content": "自习室怎么预约？",
+            },
+            FilterDecision(category="question", reason="q", normalized_text="自习室怎么预约"),
+        )
+        case = self.store.create_staff_case(
+            account_id="gh_lib",
+            reader_id="o_reader_no_draft_1",
+            summary="自习室预约咨询",
+            latest_message="自习室怎么预约？",
+            source_event_seq=ev.seq,
+        )
+        self.store.create_dashboard_user(
+            username="reply_only_staff",
+            password="reply-only-password",
+            display_name="仅回复馆员",
+            role="librarian",
+            permissions=("view_workbench", "reply_reader"),
+        )
+        staff_cookie = self._login("reply_only_staff", "reply-only-password")
+
+        # Workbench hides auto-scan hint in both case reply and inbox reply forms
+        wb = self.client.request("GET", "/dashboard/librarian", headers={"cookie": staff_cookie})
+        self.assertEqual(wb.status_code, 200)
+        self.assertNotIn("后台自动扫描是否可沉淀为 1. 标准模板", wb.text)
+
+        # Case reply & inbox reply without PERM_DRAFT_PRESET MUST NOT create preset drafts
+        r_case = self.client.request(
+            "POST",
+            f"/dashboard/librarian/cases/{case.case_id}/reply",
+            body=urlencode({"reply_text": "自习室可通过公众号预约系统提前预约。"}).encode(),
+            headers={**self.same_origin, "cookie": staff_cookie},
+        )
+        self.assertEqual(r_case.status_code, 303)
+        self.assertIn("result=replied", r_case.headers["location"])
+
+        r_inbox = self.client.request(
+            "POST",
+            f"/dashboard/librarian/inbox/{ev.seq}/reply",
+            body=urlencode({"reply_text": "补充说明：每日 7:00 开放当日预约。"}).encode(),
+            headers={**self.same_origin, "cookie": staff_cookie},
+        )
+        self.assertEqual(r_inbox.status_code, 303)
+        self.assertIn("result=replied", r_inbox.headers["location"])
+        self.assertEqual(self.store.list_preset_drafts(limit=50), [])
+
 
 if __name__ == "__main__":
     unittest.main()

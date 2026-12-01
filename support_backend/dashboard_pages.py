@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-import html
 from typing import Any
 from urllib.parse import quote
 
@@ -13,26 +12,15 @@ from .auth import (
     PERMISSION_LABELS,
 )
 from .preset_workflow import compute_preset_diff
+from .shared import escape_html, render_notice_html
 
 _VALID_PRESET_TABS = frozenset({"draft", "published", "rejected", "active"})
-
-_NOTICE_CLASS_BY_KIND = {
-    "error": ("form-notice form-notice--error", "alert"),
-    "warn": ("form-notice form-notice--warn", "status"),
-    "warning": ("form-notice form-notice--warn", "status"),
-    "info": ("form-notice", "status"),
-    "success": ("form-notice", "status"),
-}
 
 _PRESET_EMPTY_NOTES = {
     "draft": "当前没有待审核的模板草稿。",
     "published": "暂无已发布的模板草稿记录。",
     "rejected": "暂无已驳回的模板草稿记录。",
 }
-
-
-def _esc(value: object) -> str:
-    return html.escape(str(value), quote=True)
 
 
 def _safe_path_segment(value: object) -> str:
@@ -59,15 +47,6 @@ def _normalize_str_list(raw: Any) -> list[str]:
     return items
 
 
-def _render_notice(notice: str, notice_kind: str = "info") -> str:
-    clean = str(notice or "").strip()
-    if not clean:
-        return ""
-    kind = str(notice_kind or "info").strip().lower()
-    css_class, role = _NOTICE_CLASS_BY_KIND.get(kind, ("form-notice", "status"))
-    return f'<p class="{css_class}" role="{role}">{_esc(clean)}</p>'
-
-
 def _render_permission_checkboxes(selected: set[str] | frozenset[str]) -> str:
     chips: list[str] = []
     for perm in ALL_LIBRARIAN_PERMISSIONS:
@@ -75,8 +54,8 @@ def _render_permission_checkboxes(selected: set[str] | frozenset[str]) -> str:
         checked = " checked" if perm in selected else ""
         chips.append(
             '<label class="perm-chip">'
-            f'<input type="checkbox" name="perm" value="{_esc(perm)}"{checked}>'
-            f"<span>{_esc(label)}</span>"
+            f'<input type="checkbox" name="perm" value="{escape_html(perm)}"{checked}>'
+            f"<span>{escape_html(label)}</span>"
             "</label>"
         )
     return f'<div class="perm-grid">{"".join(chips)}</div>'
@@ -96,13 +75,8 @@ def render_login_page(
 ) -> str:
     """Render a standalone, zero-JS responsive HTML login page for dashboard operators."""
     safe_next = str(next_path or "/dashboard/librarian")
-    clean_error = str(error or "").strip()
-    error_html = (
-        f'<p class="form-notice form-notice--error" role="alert">{_esc(clean_error)}</p>'
-        if clean_error
-        else ""
-    )
-    favicon_html = f'<link rel="icon" href="{_esc(favicon_uri)}">\n  ' if favicon_uri else ""
+    error_html = render_notice_html(error, "error")
+    favicon_html = f'<link rel="icon" href="{escape_html(favicon_uri)}">\n  ' if favicon_uri else ""
     style_html = f"{style_tag}\n" if style_tag else ""
     preload_html = f"  {font_preload_tag}\n" if font_preload_tag else ""
     safe_theme = theme if theme in ("system", "light", "dark") else "system"
@@ -157,7 +131,7 @@ def render_login_page(
         "      </div>\n"
         f"      {error_html}\n"
         '      <form class="login-form" method="post" action="/dashboard/login">\n'
-        f'        <input type="hidden" name="next" value="{_esc(safe_next)}">\n'
+        f'        <input type="hidden" name="next" value="{escape_html(safe_next)}">\n'
         "        <label>账号"
         '<input class="form-control" name="username" required autocomplete="username" autofocus placeholder="请输入馆员或管理员账号">'
         "</label>\n"
@@ -184,7 +158,7 @@ def render_admin_users_page(
     notice_kind: str = "info",
 ) -> str:
     """Render pure HTML fragment for administrator user & RBAC permission management."""
-    notice_html = _render_notice(notice, notice_kind)
+    notice_html = render_notice_html(notice, notice_kind)
     default_perms = frozenset(DEFAULT_LIBRARIAN_PERMISSIONS)
     clean_current = str(current_username or "").strip()
 
@@ -193,14 +167,14 @@ def render_admin_users_page(
         '<div class="panel-head">'
         "<div>"
         '<h2 id="user-create-title">新建馆员/管理员账号</h2>'
-        f'<p class="panel-note">当前操作账号：<code>{_esc(clean_current)}</code> · 管理员角色默认拥有全部权限</p>'
+        f'<p class="panel-note">当前操作账号：<code>{escape_html(clean_current)}</code> · 管理员角色默认拥有全部权限</p>'
         "</div>"
         "</div>"
         '<form class="user-create-form" method="post" action="/dashboard/admin/users/create">'
         '<div class="user-form-fields">'
         "<label>账号（2-32位字母/数字/下划线）"
         '<input class="form-control" name="username" minlength="2" maxlength="32" '
-        'pattern="[a-zA-Z0-9_.-]{2,32}" required autocomplete="off" placeholder="如 lib_zhang">'
+        'pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]{1,31}" required autocomplete="off" placeholder="如 lib_zhang">'
         "</label>"
         "<label>显示姓名"
         '<input class="form-control" name="display_name" maxlength="64" autocomplete="off" placeholder="如 张馆员">'
@@ -257,9 +231,9 @@ def render_admin_users_page(
                 if clean_current and username == clean_current
                 else ""
             )
-            display_html = f'<span class="user-display-name">{_esc(display_name)}</span>' if display_name else ""
+            display_html = f'<span class="user-display-name">{escape_html(display_name)}</span>' if display_name else ""
 
-            action_user = _esc(_safe_path_segment(username))
+            action_user = escape_html(_safe_path_segment(username))
             sel_lib = " selected" if role != "admin" else ""
             sel_admin = " selected" if role == "admin" else ""
             sel_active = " selected" if is_active else ""
@@ -269,18 +243,18 @@ def render_admin_users_page(
                 '<article class="user-card">'
                 '<div class="user-card-head">'
                 '<div class="user-card-identity">'
-                f"<code>{_esc(username)}</code>"
+                f"<code>{escape_html(username)}</code>"
                 f"{display_html}"
                 f"{role_badge}"
                 f"{status_badge}"
                 f"{self_badge}"
                 "</div>"
-                f'<span class="queue-time">最近登录：{_esc(last_login)}</span>'
+                f'<span class="queue-time">最近登录：{escape_html(last_login)}</span>'
                 "</div>"
                 f'<form class="user-edit-form" method="post" action="/dashboard/admin/users/{action_user}/update">'
                 '<div class="user-edit-fields">'
                 "<label>显示姓名"
-                f'<input class="form-control" name="display_name" value="{_esc(display_name)}" maxlength="64" autocomplete="off">'
+                f'<input class="form-control" name="display_name" value="{escape_html(display_name)}" maxlength="64" autocomplete="off">'
                 "</label>"
                 "<label>角色"
                 '<select class="form-control" name="role">'
@@ -355,7 +329,7 @@ def _normalize_active_preset(item: Any) -> dict[str, Any]:
 def _render_alias_tags(aliases: Sequence[str]) -> str:
     if not aliases:
         return '<span class="panel-note">无触发别名</span>'
-    tags = "".join(f'<span class="badge muted">{_esc(alias)}</span>' for alias in aliases)
+    tags = "".join(f'<span class="badge muted">{escape_html(alias)}</span>' for alias in aliases)
     return f'<div class="preset-aliases">{tags}</div>'
 
 
@@ -378,16 +352,16 @@ def _render_audit_box(ai_status: str, reasons: Sequence[str], suggestion: str) -
     heading = "AI 终审结果：通过" if is_passed else "AI 终审驳回详情"
     reasons_html = ""
     if clean_reasons:
-        items = "".join(f"<li>{_esc(reason)}</li>" for reason in clean_reasons)
+        items = "".join(f"<li>{escape_html(reason)}</li>" for reason in clean_reasons)
         reasons_html = f'<ul class="audit-reasons">{items}</ul>'
     suggestion_html = (
-        f'<p class="audit-suggestion"><strong>修改建议：</strong>{_esc(clean_suggestion)}</p>'
+        f'<p class="audit-suggestion"><strong>修改建议：</strong>{escape_html(clean_suggestion)}</p>'
         if clean_suggestion
         else ""
     )
     return (
         f'<div class="{box_class}" role="status">'
-        f'<p class="audit-box-title">{_esc(heading)}</p>'
+        f'<p class="audit-box-title">{escape_html(heading)}</p>'
         f"{reasons_html}"
         f"{suggestion_html}"
         "</div>"
@@ -402,16 +376,16 @@ def _render_merge_diff_box(old_preset: Mapping[str, Any], new_body: str) -> str:
         kind = entry.get("kind", "same")
         text = entry.get("text", "")
         if kind == "add":
-            lines.append(f'<div class="diff-line diff-line--add">+ {_esc(text)}</div>')
+            lines.append(f'<div class="diff-line diff-line--add">+ {escape_html(text)}</div>')
         elif kind == "del":
-            lines.append(f'<div class="diff-line diff-line--del">- {_esc(text)}</div>')
+            lines.append(f'<div class="diff-line diff-line--del">- {escape_html(text)}</div>')
         else:
-            lines.append(f'<div class="diff-line diff-line--same">  {_esc(text)}</div>')
+            lines.append(f'<div class="diff-line diff-line--same">  {escape_html(text)}</div>')
     target_title = str(old_preset.get("title") or "")
     target_id = str(old_preset.get("preset_id") or "")
     header = (
-        f'<div class="diff-box-head">合并对比（基准：{_esc(target_title)} '
-        f"<code>{_esc(target_id)}</code>）</div>"
+        f'<div class="diff-box-head">合并对比（基准：{escape_html(target_title)} '
+        f"<code>{escape_html(target_id)}</code>）</div>"
     )
     return (
         '<div class="diff-box" aria-label="合并前后正文对比">'
@@ -448,7 +422,7 @@ def _render_active_presets_panel(active_presets: Sequence[Mapping[str, Any]]) ->
         aliases_html = _render_alias_tags(preset["aliases"])
         applicability = str(preset["applicability"] or "")
         app_html = (
-            f'<p class="preset-applicability"><strong>适用条件：</strong>{_esc(applicability)}</p>'
+            f'<p class="preset-applicability"><strong>适用条件：</strong>{escape_html(applicability)}</p>'
             if applicability
             else ""
         )
@@ -457,8 +431,8 @@ def _render_active_presets_panel(active_presets: Sequence[Mapping[str, Any]]) ->
             '<article class="draft-card preset-live-card">'
             '<div class="draft-card-head">'
             '<div class="draft-card-title-group">'
-            f"<h3>{_esc(title)}</h3>"
-            f"<code>{_esc(preset_id)}</code>"
+            f"<h3>{escape_html(title)}</h3>"
+            f"<code>{escape_html(preset_id)}</code>"
             f"{source_badge}"
             "</div>"
             "</div>"
@@ -466,7 +440,7 @@ def _render_active_presets_panel(active_presets: Sequence[Mapping[str, Any]]) ->
             f"{app_html}"
             '<details class="queue-details">'
             "<summary>查看正文</summary>"
-            f'<pre class="preset-body-pre">{_esc(body)}</pre>'
+            f'<pre class="preset-body-pre">{escape_html(body)}</pre>'
             "</details>"
             "</article>"
         )
@@ -485,6 +459,7 @@ def render_presets_review_page(
     can_review: bool = False,
     notice: str = "",
     notice_kind: str = "info",
+    status_counts: Mapping[str, int] | None = None,
 ) -> str:
     """Render pure HTML fragment for `1.` preset drafts, AI dual-review, merge diffs, and live presets."""
     tab = active_tab if active_tab in _VALID_PRESET_TABS else "draft"
@@ -492,12 +467,20 @@ def render_presets_review_page(
     active_by_id = {p["preset_id"]: p for p in normalized_active if p["preset_id"]}
 
     draft_items = [d for d in drafts if isinstance(d, Mapping)]
-    counts = {
-        "draft": sum(1 for d in draft_items if str(d.get("status") or "").strip() == "draft"),
-        "published": sum(1 for d in draft_items if str(d.get("status") or "").strip() == "published"),
-        "rejected": sum(1 for d in draft_items if str(d.get("status") or "").strip() == "rejected"),
-        "active": len(normalized_active),
-    }
+    if status_counts is not None:
+        counts = {
+            "draft": max(0, int(status_counts.get("draft", 0))),
+            "published": max(0, int(status_counts.get("published", 0))),
+            "rejected": max(0, int(status_counts.get("rejected", 0))),
+            "active": len(normalized_active),
+        }
+    else:
+        counts = {
+            "draft": sum(1 for d in draft_items if str(d.get("status") or "").strip() == "draft"),
+            "published": sum(1 for d in draft_items if str(d.get("status") or "").strip() == "published"),
+            "rejected": sum(1 for d in draft_items if str(d.get("status") or "").strip() == "rejected"),
+            "active": len(normalized_active),
+        }
 
     tabs = (
         ("draft", "/dashboard/presets?tab=draft", "待审核草稿", counts["draft"]),
@@ -509,10 +492,10 @@ def render_presets_review_page(
     for key, href, label, count in tabs:
         current = ' aria-current="page"' if tab == key else ""
         tab_links.append(
-            f'<a href="{href}"{current}>{_esc(label)} <span class="view-tab-count">{count}</span></a>'
+            f'<a href="{href}"{current}>{escape_html(label)} <span class="view-tab-count">{count}</span></a>'
         )
     tabs_html = f'<nav class="view-tabs" aria-label="模板审核视图">{"".join(tab_links)}</nav>'
-    notice_html = _render_notice(notice, notice_kind)
+    notice_html = render_notice_html(notice, notice_kind)
 
     if tab == "active":
         content_html = _render_active_presets_panel(normalized_active)
@@ -523,7 +506,7 @@ def render_presets_review_page(
         empty_note = _PRESET_EMPTY_NOTES.get(tab, "暂无记录。")
         empty_panel = (
             '<section class="panel panel--span-12">'
-            f'<p class="panel-note">{_esc(empty_note)}</p>'
+            f'<p class="panel-note">{escape_html(empty_note)}</p>'
             "</section>"
         )
         return f'{tabs_html}{notice_html}<div class="dashboard-grid">{empty_panel}</div>'
@@ -531,7 +514,7 @@ def render_presets_review_page(
     cards: list[str] = []
     for draft in filtered:
         draft_id_raw = draft.get("draft_id", "")
-        safe_did = _esc(_safe_draft_id(draft_id_raw))
+        safe_did = escape_html(_safe_draft_id(draft_id_raw))
         title = str(draft.get("title") or "").strip()
         mode = str(draft.get("mode") or "create").strip().lower()
         target_preset_id = str(draft.get("target_preset_id") or "").strip()
@@ -560,15 +543,15 @@ def render_presets_review_page(
         source_parts: list[str] = []
         if source_question:
             source_parts.append(
-                f'<div class="queue-thread"><strong>原读者提问：</strong>{_esc(source_question)}</div>'
+                f'<div class="queue-thread"><strong>原读者提问：</strong>{escape_html(source_question)}</div>'
             )
         if staff_reply:
             source_parts.append(
-                f'<div class="queue-thread"><strong>馆员原答复：</strong>{_esc(staff_reply)}</div>'
+                f'<div class="queue-thread"><strong>馆员原答复：</strong>{escape_html(staff_reply)}</div>'
             )
         if ai_note:
             source_parts.append(
-                f'<div class="queue-thread"><strong>AI 生成说明：</strong>{_esc(ai_note)}</div>'
+                f'<div class="queue-thread"><strong>AI 生成说明：</strong>{escape_html(ai_note)}</div>'
             )
         source_body = "".join(source_parts) or '<p class="panel-note">无来源上下文记录。</p>'
         source_details = (
@@ -597,11 +580,11 @@ def render_presets_review_page(
                 seen_targets.add(ap_id)
                 selected_attr = " selected" if ap_id == target_preset_id else ""
                 target_options.append(
-                    f'<option value="{_esc(ap_id)}"{selected_attr}>{_esc(ap_title)} ({_esc(ap_id)})</option>'
+                    f'<option value="{escape_html(ap_id)}"{selected_attr}>{escape_html(ap_title)} ({escape_html(ap_id)})</option>'
                 )
             if target_preset_id and target_preset_id not in seen_targets:
                 target_options.append(
-                    f'<option value="{_esc(target_preset_id)}" selected>{_esc(target_preset_id)}（未在当前生效列表）</option>'
+                    f'<option value="{escape_html(target_preset_id)}" selected>{escape_html(target_preset_id)}（未在当前生效列表）</option>'
                 )
 
             review_buttons = ""
@@ -627,20 +610,20 @@ def render_presets_review_page(
                 "</select>"
                 "</label>"
                 "<label>模板 ID (preset_id)"
-                f'<input class="form-control" name="preset_id" value="{_esc(preset_id)}" maxlength="64" required>'
+                f'<input class="form-control" name="preset_id" value="{escape_html(preset_id)}" maxlength="64" required>'
                 "</label>"
                 "<label>模板标题"
-                f'<input class="form-control" name="title" value="{_esc(title)}" maxlength="120" required>'
+                f'<input class="form-control" name="title" value="{escape_html(title)}" maxlength="120" required>'
                 "</label>"
                 "</div>"
                 "<label>触发别名（每行一条）"
-                f'<textarea class="form-control" name="aliases" rows="3">{_esc(aliases_text)}</textarea>'
+                f'<textarea class="form-control" name="aliases" rows="3">{escape_html(aliases_text)}</textarea>'
                 "</label>"
                 "<label>适用条件"
-                f'<textarea class="form-control" name="applicability" rows="2">{_esc(applicability)}</textarea>'
+                f'<textarea class="form-control" name="applicability" rows="2">{escape_html(applicability)}</textarea>'
                 "</label>"
                 "<label>回复正文"
-                f'<textarea class="form-control" name="body" rows="6">{_esc(body)}</textarea>'
+                f'<textarea class="form-control" name="body" rows="6">{escape_html(body)}</textarea>'
                 "</label>"
                 '<div class="draft-form-actions">'
                 '<button class="button button--quiet" type="submit" name="intent" value="save">保存修改</button>'
@@ -649,19 +632,19 @@ def render_presets_review_page(
                 "</form>"
             )
         else:
-            meta_bits: list[str] = [f"模板 ID：<code>{_esc(preset_id)}</code>"]
+            meta_bits: list[str] = [f"模板 ID：<code>{escape_html(preset_id)}</code>"]
             if mode == "merge" and target_preset_id:
-                meta_bits.append(f"并入目标：<code>{_esc(target_preset_id)}</code>")
+                meta_bits.append(f"并入目标：<code>{escape_html(target_preset_id)}</code>")
             if reviewed_by:
-                meta_bits.append(f"审核人：{_esc(reviewed_by)}")
+                meta_bits.append(f"审核人：{escape_html(reviewed_by)}")
             if published_at:
-                meta_bits.append(f"发布时间：{_esc(published_at)}")
+                meta_bits.append(f"发布时间：{escape_html(published_at)}")
             body_section = (
                 '<div class="draft-readonly">'
                 f'<p class="panel-note">{" · ".join(meta_bits)}</p>'
                 f"{_render_alias_tags(aliases)}"
-                f'<p class="preset-applicability"><strong>适用条件：</strong>{_esc(applicability)}</p>'
-                f'<pre class="preset-body-pre">{_esc(body)}</pre>'
+                f'<p class="preset-applicability"><strong>适用条件：</strong>{escape_html(applicability)}</p>'
+                f'<pre class="preset-body-pre">{escape_html(body)}</pre>'
                 "</div>"
             )
 
@@ -669,13 +652,13 @@ def render_presets_review_page(
             '<article class="panel panel--span-12 draft-card">'
             '<div class="draft-card-head">'
             '<div class="draft-card-title-group">'
-            f'<span class="draft-id">#{_esc(draft_id_raw)}</span>'
-            f'<h3>{_esc(title or "未命名草稿")}</h3>'
+            f'<span class="draft-id">#{escape_html(draft_id_raw)}</span>'
+            f'<h3>{escape_html(title or "未命名草稿")}</h3>'
             f"{mode_badge}"
             f"{ai_badge}"
             "</div>"
-            f'<span class="queue-time">提交人：{_esc(created_by)}'
-            f'{f" · {_esc(created_at)}" if created_at else ""}</span>'
+            f'<span class="queue-time">提交人：{escape_html(created_by)}'
+            f'{f" · {escape_html(created_at)}" if created_at else ""}</span>'
             "</div>"
             f"{source_details}"
             f"{audit_html}"
