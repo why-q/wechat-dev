@@ -12,19 +12,30 @@ import re
 from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
-from urllib.parse import urlsplit
 
 from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_PRESET_WORKFLOW
 from .presets import PresetCatalog, normalize_alias_text
-from .shared import extract_json_object
+from .shared import extract_json_object, validate_http_base_url
+
+LlmJsonFn = Callable[[str, str], dict[str, Any]]
 
 _PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
 _URL_RE = re.compile(r"https?://[^\s<>()\]\"']+")
 _LIB_PHONE_AREA_RE = re.compile(r"(?<!\d)0754[-\s]*\d{4}[-\s]*\d{4}(?!\d)")
 _LIB_PHONE_LOCAL_RE = re.compile(r"(?<!\d)8650[-\s]?\d{4}(?!\d)")
-_MOBILE_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_MOBILE_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d(?:[-\s]?\d{4}){2}(?!\d)")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_OFFICIAL_LIBRARY_EMAILS = frozenset(
+    {
+        "o_refslib@stu.edu.cn",
+        "o_lib@stu.edu.cn",
+        "lib@stu.edu.cn",
+        "library@stu.edu.cn",
+        "refslib@stu.edu.cn",
+        "stunic@stu.edu.cn",
+    }
+)
 _LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{8,18}(?!\d)")
 _ONE_OFF_PHRASES: tuple[str, ...] = (
     "已帮您",
@@ -37,7 +48,6 @@ _ONE_OFF_PHRASES: tuple[str, ...] = (
     "已帮同学",
     "特例为您",
 )
-_CODE_FENCE_RE = re.compile(r"\A```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*\Z", re.DOTALL | re.IGNORECASE)
 
 FALLBACK_GENERATION_NOTE = "AI 转换暂不可用，已生成基础草稿，请人工编辑并脱敏后再提交审核。"
 DETERMINISTIC_AUDIT_SUGGESTION = "请先修正上述格式、冲突或隐私/个案问题后再提交发布。"
@@ -71,21 +81,12 @@ class PresetAuditResult:
     checker: str = "deterministic+ai"
 
 
-def _is_valid_http_base(url: str) -> bool:
-    cleaned = url.strip()
-    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        return False
+def _is_valid_http_base(url: str, *, allow_private: bool | None = None) -> bool:
     try:
-        parsed = urlsplit(cleaned)
-        _ = parsed.port
+        validate_http_base_url(url, field_name="RAG_LLM_API_BASE", allow_private=allow_private)
     except ValueError:
         return False
-    return (
-        parsed.scheme in {"http", "https"}
-        and bool(parsed.hostname)
-        and not parsed.username
-        and not parsed.password
-    )
+    return True
 
 
 def _extract_json_dict(raw_content: str) -> dict[str, Any]:
@@ -112,10 +113,20 @@ class OpenAICompatiblePresetLLM:
         self.api_key = (api_key if api_key is not None else source_env.get("RAG_LLM_API_KEY", "")).strip()
         self.model = (model if model is not None else source_env.get("RAG_LLM_MODEL", "")).strip()
         self.timeout_seconds = float(timeout_seconds)
+        self._allow_private: bool | None = (
+            source_env["SUPPORT_ALLOW_PRIVATE_MODEL_URLS"].strip().lower() in {"1", "true", "yes", "on"}
+            if env is not None and "SUPPORT_ALLOW_PRIVATE_MODEL_URLS" in source_env
+            else None
+        )
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.api_base and self.api_key and self.model and _is_valid_http_base(self.api_base))
+        return bool(
+            self.api_base
+            and self.api_key
+            and self.model
+            and _is_valid_http_base(self.api_base, allow_private=self._allow_private)
+        )
 
     def _post_completion(self, payload: dict[str, Any]) -> str:
         endpoint = f"{self.api_base.rstrip('/')}/chat/completions"
@@ -200,10 +211,26 @@ def make_preset_llm_fn(model_router: UnifiedModelRouter) -> Callable[[str, str],
     return _call
 
 
+def _is_official_library_email(email: str) -> bool:
+    lower = email.strip().lower()
+    if lower in _OFFICIAL_LIBRARY_EMAILS:
+        return True
+    local, _, domain = lower.partition("@")
+    if domain == "lib.stu.edu.cn":
+        return True
+    if domain == "stu.edu.cn" and local.startswith("o_"):
+        return True
+    return False
+
+
 def _strip_allowed_public_tokens(text: str) -> str:
     cleaned = _URL_RE.sub(" ", text)
     cleaned = _LIB_PHONE_AREA_RE.sub(" ", cleaned)
     cleaned = _LIB_PHONE_LOCAL_RE.sub(" ", cleaned)
+    cleaned = _EMAIL_RE.sub(
+        lambda m: " " if _is_official_library_email(m.group(0)) else m.group(0),
+        cleaned,
+    )
     return cleaned
 
 
@@ -495,7 +522,12 @@ def evaluate_and_generate_preset_proposal(
 
     if not isinstance(raw, dict):
         return None
-    if "should_create_draft" in raw and not bool(raw.get("should_create_draft")):
+    raw_flag = raw.get("should_create_draft")
+    should_create = (
+        raw_flag is True
+        or (isinstance(raw_flag, str) and raw_flag.strip().lower() == "true")
+    )
+    if not should_create:
         return None
 
     # Reuse normal proposal normalization logic via a single-shot wrapper.

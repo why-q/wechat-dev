@@ -198,25 +198,26 @@ class SystemOneClientLoopbackTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            client = SystemOneClient(
-                base_url=f"http://127.0.0.1:{port}",
-                api_key="test-key",
-                model="decision-model-preview",
-                timeout_seconds=0.15,
-            )
-            answers, duration_ms = client.evaluate(
-                state="图书续借失败怎么办",
-                questions={"route": {"type": "choice", "instructions": "r", "criteria": {"public_qa": "qa"}}, "preset_id": {"type": "choice", "instructions": "p", "criteria": {"none": "n"}}},
-            )
-            self.assertEqual(received[0][0], "/v1/systemone")
-            self.assertEqual(received[0][1]["model"], "decision-model-preview")
-            self.assertEqual(answers["route"].choice, "public_qa")
-            self.assertAlmostEqual(answers["route"].confidence or 0.0, 0.92)
-            self.assertGreaterEqual(duration_ms, 0)
+            with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "1"}, clear=False):
+                client = SystemOneClient(
+                    base_url=f"http://127.0.0.1:{port}",
+                    api_key="test-key",
+                    model="decision-model-preview",
+                    timeout_seconds=0.15,
+                )
+                answers, duration_ms = client.evaluate(
+                    state="图书续借失败怎么办",
+                    questions={"route": {"type": "choice", "instructions": "r", "criteria": {"public_qa": "qa"}}, "preset_id": {"type": "choice", "instructions": "p", "criteria": {"none": "n"}}},
+                )
+                self.assertEqual(received[0][0], "/v1/systemone")
+                self.assertEqual(received[0][1]["model"], "decision-model-preview")
+                self.assertEqual(answers["route"].choice, "public_qa")
+                self.assertAlmostEqual(answers["route"].confidence or 0.0, 0.92)
+                self.assertGreaterEqual(duration_ms, 0)
 
-            with self.assertRaises(Exception) as ctx:
-                client.evaluate(state="slow", questions={"route": {"type": "choice", "instructions": "r", "criteria": {"public_qa": "qa"}}})
-            self.assertEqual(ctx.exception.reason_code, "timeout")
+                with self.assertRaises(Exception) as ctx:
+                    client.evaluate(state="slow", questions={"route": {"type": "choice", "instructions": "r", "criteria": {"public_qa": "qa"}}})
+                self.assertEqual(ctx.exception.reason_code, "timeout")
         finally:
             server.shutdown()
             server.server_close()
@@ -415,7 +416,7 @@ class Step3OrchestrationTests(unittest.TestCase):
                 patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(self.db_path)),
                 patch.object(relay_receiver, "_SUPPORT_CORPUS_DIR_RAW", "rag-poc/corpus"),
                 patch.object(relay_receiver, "_SUPPORT_INDEX_DIR_RAW", str(Path(self.tmpdir.name) / "no_index")),
-                patch.object(relay_receiver, "_SUPPORT_DECISION_BASE_URL", ""),
+                patch.dict(os.environ, {"SUPPORT_DECISION_BASE_URL": "", "SUPPORT_DECISION_API_KEY": ""}, clear=False),
                 patch.object(relay_receiver, "_SUPPORT_MERGE_ENABLED", False),
                 patch.object(relay_receiver, "_SUPPORT_AUTO_REPLY_ENABLED", False),
             ):
@@ -621,6 +622,453 @@ class Step3OrchestrationTests(unittest.TestCase):
                 store.close()
 
         asyncio.run(scenario())
+
+
+class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmpdir.name) / "regression.db"
+        self.catalog = PresetCatalog.from_corpus_dir(Path("rag-poc/corpus"))
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_emergency_filter_book_queries_vs_trapped_with_phone_and_card(self):
+        from support_backend.filters import classify_message
+
+        # Book / equipment lookup queries MUST NOT trigger emergency.
+        for non_emergency in (
+            "火灾预防的书",
+            "急救知识的书",
+            "消防安全方面的书",
+            "急救箱在哪借",
+            "请问图书馆有没有关于火灾逃生和急救方面的书籍？",
+            "我的书包被锁在储物柜里面了",
+            "怎么锁定储物柜",
+        ):
+            decision = classify_message("text", non_emergency)
+            self.assertEqual(decision.category, "question", f"false emergency for {non_emergency!r}")
+
+        # Trapped reader mentioning access card and phone MUST still trigger emergency.
+        for emergency in (
+            "我被锁在图书馆里面了，门禁卡刷不开，手机快没电了",
+            "我被反锁在洗手间里了，手机快没电了",
+            "门打不开出不去了，刷校园卡也没用",
+            "图书馆着火了！",
+            "三楼有人晕倒了，急救箱在哪借",
+        ):
+            decision = classify_message("text", emergency)
+            self.assertEqual(decision.category, "emergency", f"missed emergency for {emergency!r}")
+
+    def test_default_same_case_matcher_new_topic_stopwords_and_window_expiry(self):
+        from support_backend.filters import default_same_case_matcher
+
+        open_case = {
+            "summary": "东海岸图书馆静音舱预约失败",
+            "latest_message": "请问老师东海岸图书馆静音舱怎么预约不了",
+            "updated_at_epoch": 1000.0,
+        }
+
+        # Distinct new topics starting with generic polite openers MUST NOT hijack the case.
+        for msg in (
+            "请问一下图书馆几点关门？",
+            "还有饮水机在哪里",
+            "另外怎么借书",
+        ):
+            is_same, reason = default_same_case_matcher(msg, open_case, now_epoch=1100.0)
+            self.assertFalse(is_same, f"expected new topic for {msg!r}, got {reason}")
+            self.assertEqual(reason, "distinct_new_topic")
+
+        # Shared domain stopwords ("东海岸", "图书馆", "请问", "老师", "怎么") MUST NOT trigger bigram overlap.
+        is_same, reason = default_same_case_matcher(
+            "东海岸图书馆打印机怎么收费",
+            open_case,
+            now_epoch=1100.0,
+        )
+        self.assertFalse(is_same)
+        self.assertEqual(reason, "distinct_new_topic")
+
+        # Expired continuation window MUST return False even with a strong follow-up marker.
+        expired, exp_reason = default_same_case_matcher(
+            "试过了还是不行",
+            open_case,
+            now_epoch=1000.0 + 1801.0,
+            continuation_window_seconds=1800.0,
+        )
+        self.assertFalse(expired)
+        self.assertEqual(exp_reason, "continuation_window_expired")
+
+        # Within window, strong follow-up marker still matches.
+        valid, valid_reason = default_same_case_matcher(
+            "试过了还是不行",
+            open_case,
+            now_epoch=1000.0 + 300.0,
+            continuation_window_seconds=1800.0,
+        )
+        self.assertTrue(valid)
+        self.assertEqual(valid_reason, "follow_up_marker")
+
+    def test_sync_clarify_generator_offloaded_to_thread_and_async_supported(self):
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            loop_thread_id: list[int] = []
+            gen_thread_id: list[int] = []
+            concurrent_ticks: list[int] = []
+
+            def blocking_clarify(question: str, system_prompt: str) -> str:
+                gen_thread_id.append(threading.get_ident())
+                time.sleep(0.08)
+                return "请问您具体想咨询哪项图书馆业务？"
+
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                clarify_generator=blocking_clarify,
+            )
+
+            async def run_sync_check():
+                loop_thread_id.append(threading.get_ident())
+
+                async def ticker():
+                    for i in range(3):
+                        await asyncio.sleep(0.015)
+                        concurrent_ticks.append(i)
+
+                q_res, _ = await asyncio.gather(
+                    responder._generate_clarify_question("预约"),
+                    ticker(),
+                )
+                return q_res
+
+            reply = asyncio.run(run_sync_check())
+            self.assertEqual(reply, "请问您具体想咨询哪项图书馆业务？")
+            self.assertNotEqual(gen_thread_id[0], loop_thread_id[0])
+            self.assertEqual(len(concurrent_ticks), 3)
+
+            async def async_clarify(question: str, system_prompt: str) -> str:
+                await asyncio.sleep(0)
+                return "请问是哪个校区？"
+
+            responder.clarify_generator = async_clarify
+            self.assertEqual(asyncio.run(responder._generate_clarify_question("预约")), "请问是哪个校区？")
+        finally:
+            store.close()
+
+    def test_out_of_order_immediate_spawn_never_cancels_newer_generation(self):
+        store = SupportStore(self.db_path, merge_enabled=False, max_preempts=2)
+        completed_gens: list[int] = []
+        cancelled_gens: list[int] = []
+
+        async def slow_triage(outcome):
+            gen = outcome.batch.generation
+            try:
+                await asyncio.sleep(0.08)
+            except asyncio.CancelledError:
+                cancelled_gens.append(gen)
+                raise
+            completed_gens.append(gen)
+            return None
+
+        pipeline = SupportPipeline(store, triage_fn=slow_triage)
+
+        async def scenario():
+            await pipeline.start()
+            try:
+                p1 = {"to_user": "gh_lib", "from_user": "o_ooo", "msg_type": "text", "msg_id": "ooo1", "content": "第一句"}
+                res1 = pipeline.ingest_sync(p1)
+                p2 = {"to_user": "gh_lib", "from_user": "o_ooo", "msg_type": "text", "msg_id": "ooo2", "content": "第二句"}
+                res2 = pipeline.ingest_sync(p2)
+                self.assertEqual(res1.batch.batch_id, res2.batch.batch_id)
+                self.assertEqual((res1.batch.generation, res2.batch.generation), (1, 2))
+
+                # Deliver newer gen=2 side effects FIRST, then stale gen=1 side effects SECOND.
+                await pipeline.process_ingest_side_effects(res2, p2)
+                await asyncio.sleep(0.01)
+                await pipeline.process_ingest_side_effects(res1, p1)
+                await pipeline.wait_for_idle(timeout=2.0)
+            finally:
+                await pipeline.stop()
+
+        asyncio.run(scenario())
+        try:
+            self.assertEqual(cancelled_gens, [])
+            self.assertEqual(completed_gens, [2])
+            batch = store.get_batch(1)
+            self.assertEqual(batch.status, "flushed")
+            self.assertEqual(batch.generation, 2)
+        finally:
+            store.close()
+
+    def test_triage_exception_escalates_instead_of_silently_dropping(self):
+        store = SupportStore(self.db_path, merge_enabled=False)
+
+        async def crashing_triage(_outcome):
+            raise RuntimeError("triage boom")
+
+        responder = SupportResponder(store=store, preset_catalog=self.catalog)
+        pipeline = SupportPipeline(store, triage_fn=crashing_triage)
+        pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
+            outcome, plan, deliver_reply_fn=pipeline.deliver_reply
+        )
+
+        async def scenario():
+            await pipeline.start()
+            try:
+                p = {"to_user": "gh_lib", "from_user": "o_err", "msg_type": "text", "msg_id": "err1", "content": "借书记录异常"}
+                res = pipeline.ingest_sync(p)
+                await pipeline.process_ingest_side_effects(res, p)
+                await pipeline.wait_for_idle(timeout=2.0)
+            finally:
+                await pipeline.stop()
+
+        asyncio.run(scenario())
+        try:
+            cases = store.list_staff_cases(status="open")
+            self.assertEqual(len(cases), 1)
+            self.assertIn("借书记录异常", cases[0]["summary"])
+            runs = store.list_triage_runs(limit=5)
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(runs[0]["stage_path"], "tier2_error_fallback")
+            self.assertEqual(store.get_batch(1).status, "flushed")
+        finally:
+            store.close()
+
+    def test_scheduler_survives_transient_errors_backs_off_and_purges_sessions(self):
+        import sqlite3
+
+        store = SupportStore(self.db_path, quiet_seconds=0.02, max_wait_seconds=0.05, merge_enabled=True)
+        pipeline = SupportPipeline(store, purge_interval_seconds=0.0, poll_interval_seconds=0.03)
+
+        # Create an expired dashboard session to confirm purge_expired_now cleans sessions too.
+        store.create_dashboard_user(
+            username="sched_admin",
+            password="admin-long-password",
+            role="admin",
+        )
+        store.create_dashboard_session(
+            username="sched_admin",
+            role="admin",
+            ttl_seconds=10.0,
+            now_epoch=time.time() - 60.0,
+        )
+        self.assertEqual(
+            store._conn.execute("SELECT COUNT(*) FROM dashboard_sessions").fetchone()[0], 1
+        )
+
+        deadline_calls = [0]
+        orig_next_deadline = store.next_open_deadline
+
+        def flaky_deadline():
+            deadline_calls[0] += 1
+            if deadline_calls[0] <= 2:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_next_deadline()
+
+        flush_calls = [0]
+        orig_flush = store.flush_due_batches
+
+        def flaky_flush():
+            flush_calls[0] += 1
+            if flush_calls[0] <= 2:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_flush()
+
+        async def scenario():
+            await pipeline.start()
+            try:
+                with (
+                    patch.object(store, "next_open_deadline", side_effect=flaky_deadline),
+                    patch.object(store, "flush_due_batches", side_effect=flaky_flush),
+                ):
+                    # Scheduler must still be alive after transient errors and flush once recovered.
+                    p = {"to_user": "gh_lib", "from_user": "o_sched", "msg_type": "text", "msg_id": "sc1", "content": "恢复测试问题"}
+                    res = pipeline.ingest_sync(p)
+                    await pipeline.process_ingest_side_effects(res, p)
+                    await asyncio.sleep(0.25)
+                    self.assertFalse(pipeline._scheduler_task.done())
+                    self.assertEqual(store.overview_metrics()["open_batches"], 0)
+                    # Backoff prevents tight CPU spin (bounded flush attempts during 250ms window).
+                    self.assertLess(flush_calls[0], 15)
+            finally:
+                await pipeline.stop()
+
+            await pipeline.purge_expired_now()
+
+        try:
+            asyncio.run(scenario())
+            self.assertEqual(
+                store._conn.execute("SELECT COUNT(*) FROM dashboard_sessions").fetchone()[0], 0
+            )
+        finally:
+            store.close()
+
+    def test_malformed_route_degrades_to_tier2_and_unknown_copy_is_honest(self):
+        from support_backend.decision_client import DecisionAnswer
+        from support_backend.filters import classify_message
+        from support_backend.responder import UNKNOWN_SCOPE_TEMPLATE_REPLY
+        from support_backend.schema import FlushOutcome
+
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            class MalformedRouteClient:
+                def __init__(self, choice):
+                    self.choice = choice
+
+                def evaluate(self, *, state, questions):
+                    return (
+                        {
+                            "route": DecisionAnswer(choice=self.choice, confidence=0.5),
+                            "preset_id": DecisionAnswer(choice="none", confidence=0.5),
+                        },
+                        10,
+                    )
+
+            tier2 = FakeTier2Responder(
+                lambda q, ctx, allow: Tier2Result(
+                    outcome="answered",
+                    reply_text="Tier 2 兜底回答内容。",
+                    source_url="https://www.lib.stu.edu.cn/faq",
+                    section_title="常见问题",
+                )
+            )
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                decision_client=MalformedRouteClient("   "),
+                knowledge_responder=tier2,
+            )
+            res = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_mal", "msg_type": "text", "msg_id": "mal1", "content": "借几本书"},
+                classify_message("text", "借几本书"),
+            )
+            plan = asyncio.run(
+                responder.triage(FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage"))
+            )
+            self.assertEqual(plan.decision_route, "error")
+            self.assertEqual(plan.stage_path, "tier2_short")
+
+            # Explicit unknown route must NOT claim it created a staff todo.
+            responder.decision_client = MalformedRouteClient("unknown")
+            unknown_plan = asyncio.run(
+                responder.triage(FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage"))
+            )
+            self.assertEqual(unknown_plan.stage_path, "decision_unknown_fallback")
+            self.assertFalse(unknown_plan.create_staff_todo)
+            self.assertEqual(unknown_plan.reply_text, UNKNOWN_SCOPE_TEMPLATE_REPLY)
+            self.assertNotIn("登记至馆员待办队列", unknown_plan.reply_text)
+        finally:
+            store.close()
+
+    def test_knowledge_build_and_reload_use_model_router_embedding_and_url_validation(self):
+        from unittest.mock import MagicMock
+        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder, build_tier2_index, load_knowledge_api_config
+        from support_backend.llm_client import UnifiedModelRouter
+        from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING
+
+        # SSRF URL validation via validate_http_base_url blocks metadata/loopback by default.
+        with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "0"}, clear=False):
+            with self.assertRaises(KnowledgeError):
+                load_knowledge_api_config(
+                    {
+                        "RAG_EMBEDDING_API_BASE": "http://169.254.169.254/latest",
+                        "RAG_EMBEDDING_API_KEY": "sk-test",
+                        "RAG_EMBEDDING_MODEL": "emb-1",
+                    },
+                    require_llm=False,
+                )
+
+        root = Path(self.tmpdir.name)
+        corpus_dir = root / "corpus"
+        corpus_dir.mkdir()
+        (corpus_dir / "0. 测试.md").write_text(
+            "---\ntitle: 测试文档\nsource: https://www.lib.stu.edu.cn/test\n---\n\n## 第一节\n\n测试正文内容。\n",
+            encoding="utf-8",
+        )
+        index_dir = root / "index_v2"
+        models_path = root / "models.json"
+        registry = ModelRegistry(models_path, env={})
+        registry.upsert_provider(
+            provider_id="emb_prov",
+            name="Embed Provider",
+            protocol="openai_chat",
+            base_url="https://embed.example.com/v1",
+            api_key="sk-emb-v1",
+        )
+        registry.upsert_model(
+            {
+                "id": "emb_v1",
+                "provider_id": "emb_prov",
+                "model_name": "text-embedding-v1",
+                "capabilities": ["embedding"],
+            }
+        )
+        registry.update_slots({SLOT_RAG_EMBEDDING: {"primary": "emb_v1", "fallbacks": []}})
+        router = UnifiedModelRouter(registry)
+
+        from llama_index.core.embeddings import MockEmbedding
+
+        embed_calls: list[dict[str, object]] = []
+
+        def fake_embed_ctor(**kwargs):
+            embed_calls.append(kwargs)
+            return MockEmbedding(embed_dim=8)
+
+        def fake_vector_index(nodes, storage_context, embed_model, show_progress=False):
+            idx = MagicMock()
+            def persist(persist_dir):
+                Path(persist_dir).mkdir(parents=True, exist_ok=True)
+                (Path(persist_dir) / "docstore.json").write_text("{}", encoding="utf-8")
+            idx.storage_context.persist.side_effect = persist
+            return idx
+
+        with (
+            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding", side_effect=fake_embed_ctor),
+            patch("llama_index.core.VectorStoreIndex", side_effect=fake_vector_index),
+        ):
+            docs_n, chunks_n = build_tier2_index(
+                corpus_dir=corpus_dir,
+                index_dir=index_dir,
+                env={},
+                model_router=router,
+            )
+        self.assertEqual(docs_n, 1)
+        self.assertGreaterEqual(chunks_n, 1)
+        self.assertEqual(embed_calls[-1]["model_name"], "text-embedding-v1")
+        self.assertEqual(embed_calls[-1]["api_key"], "sk-emb-v1")
+
+        # Now initialize Tier2KnowledgeResponder and verify reload_from_dir refreshes embedding model after router update!
+        loaded_embeds: list[object] = []
+
+        def fake_load_index(storage_context, embed_model):
+            loaded_embeds.append(embed_model)
+            idx = MagicMock()
+            idx.as_retriever.return_value = MagicMock()
+            return idx
+
+        with (
+            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding", side_effect=fake_embed_ctor),
+            patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
+            patch("llama_index.core.load_index_from_storage", side_effect=fake_load_index),
+        ):
+            t2 = Tier2KnowledgeResponder(index_dir=index_dir, env={}, model_router=router)
+            self.assertEqual(embed_calls[-1]["model_name"], "text-embedding-v1")
+
+            # Switch SLOT_RAG_EMBEDDING to a new model on disk/registry.
+            registry.upsert_model(
+                {
+                    "id": "emb_v2",
+                    "provider_id": "emb_prov",
+                    "model_name": "text-embedding-v2",
+                    "capabilities": ["embedding"],
+                }
+            )
+            registry.update_slots({SLOT_RAG_EMBEDDING: {"primary": "emb_v2", "fallbacks": []}})
+
+            t2.reload_from_dir(index_dir)
+            self.assertEqual(embed_calls[-1]["model_name"], "text-embedding-v2")
+            self.assertIsNot(loaded_embeds[0], loaded_embeds[1])
 
 
 if __name__ == "__main__":

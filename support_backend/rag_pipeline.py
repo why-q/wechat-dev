@@ -14,13 +14,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
 import json
 import logging
 import os
 from pathlib import Path
 import re
 import shutil
-import tempfile
 import threading
 import time
 from typing import Any
@@ -33,6 +33,7 @@ from .db import SupportStore
 from .knowledge import KnowledgeError, build_tier2_index
 from .preset_workflow import generate_preset_proposal
 from .presets import PresetCatalog, split_frontmatter
+from .shared import atomic_write_text
 
 
 UTC_PLUS_8 = timezone(timedelta(hours=8))
@@ -48,26 +49,6 @@ PresetLlmFn = Callable[[str, str], dict[str, Any]]
 
 def _now_utc8_iso() -> str:
     return datetime.now(UTC_PLUS_8).isoformat(timespec="seconds")
-
-
-def _atomic_write_private(path: Path, content: str, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _append_audit_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -166,6 +147,7 @@ class RagPromotionManager:
         staged_dir: Path,
         build_index_fn: BuildIndexFn | None = None,
         reload_index_fn: ReloadIndexFn | None = None,
+        model_router: Any = None,
     ) -> None:
         self.corpus_dir = Path(corpus_dir)
         self.dynamic_corpus_dir = Path(dynamic_corpus_dir)
@@ -173,12 +155,19 @@ class RagPromotionManager:
         self.staged_dir = Path(staged_dir)
         self._build_index_fn = build_index_fn or build_tier2_index
         self._reload_index_fn = reload_index_fn
+        self._model_router = model_router
         self._lock = threading.Lock()
         self._status = IndexRebuildStatus()
         self._running = False
         self._pending_rerun = False
         self._pending_reason = ""
         self._worker_thread: threading.Thread | None = None
+
+    def _resolve_model_router(self) -> Any:
+        if self._model_router is not None:
+            return self._model_router
+        owner = getattr(self._reload_index_fn, "__self__", None)
+        return getattr(owner, "model_router", None)
 
     def get_rebuild_status(self) -> IndexRebuildStatus:
         with self._lock:
@@ -209,13 +198,29 @@ class RagPromotionManager:
                     pending_rerun=self._pending_rerun,
                 )
             try:
-                doc_count, chunk_count = self._build_index_fn(
-                    corpus_dir=self.corpus_dir,
-                    index_dir=self.runtime_index_dir,
-                    dynamic_corpus_dir=self.dynamic_corpus_dir,
-                )
+                build_kwargs: dict[str, Any] = {
+                    "corpus_dir": self.corpus_dir,
+                    "index_dir": self.runtime_index_dir,
+                    "dynamic_corpus_dir": self.dynamic_corpus_dir,
+                }
+                router = self._resolve_model_router()
+                if router is not None:
+                    try:
+                        sig = inspect.signature(self._build_index_fn)
+                        if "model_router" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        ):
+                            build_kwargs["model_router"] = router
+                    except (TypeError, ValueError):
+                        pass
+                doc_count, chunk_count = self._build_index_fn(**build_kwargs)
                 if self._reload_index_fn is not None:
-                    self._reload_index_fn(self.runtime_index_dir)
+                    reloaded = self._reload_index_fn(self.runtime_index_dir)
+                    if reloaded is False:
+                        raise KnowledgeError(
+                            "index_reload_failed",
+                            "向量索引已重建，但热加载到在线检索器失败，请检查索引目录与 Embedding 配置",
+                        )
                 duration_ms = round((time.monotonic() - started_mono) * 1000)
                 finished_iso = _now_utc8_iso()
                 _LOGGER.info(
@@ -396,11 +401,16 @@ class RagPromotionManager:
                 continue
             try:
                 raw_text = staged_file.read_text(encoding="utf-8")
-            except OSError:
-                errors.append(f"读取失败：{clean_name}")
+            except (OSError, UnicodeDecodeError):
+                errors.append(f"读取或解码失败：{clean_name}")
                 continue
 
-            fm, body = split_frontmatter(raw_text)
+            try:
+                fm, body = split_frontmatter(raw_text)
+            except yaml.YAMLError:
+                errors.append(f"Frontmatter YAML 解析失败：{clean_name}")
+                continue
+
             clean_body = body.strip()
             if not clean_body:
                 errors.append(f"空正文/纯图文档无法分流：{clean_name}")
@@ -417,68 +427,82 @@ class RagPromotionManager:
                 prefix = "0." if clean_target == "tier2" else "9."
                 dest_name = safe_promoted_filename(prefix, title, seed=source_url or clean_name)
                 dest_path = self.dynamic_corpus_dir / dest_name
-                rendered = _render_promoted_markdown(
-                    title=title,
-                    source_url=source_url,
-                    body=clean_body,
-                    author=author,
-                    published=published,
-                    actor=actor,
-                    promoted_from=clean_name,
-                )
-                _atomic_write_private(dest_path, rendered, mode=0o600)
+                try:
+                    rendered = _render_promoted_markdown(
+                        title=title,
+                        source_url=source_url,
+                        body=clean_body,
+                        author=author,
+                        published=published,
+                        actor=actor,
+                        promoted_from=clean_name,
+                    )
+                    atomic_write_text(dest_path, rendered, mode=0o600, dir_mode=0o700)
+                except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
+                    errors.append(f"写入目标目录失败：{clean_name}（{type(exc).__name__}）")
+                    continue
                 target_files.append(dest_name)
                 promoted_staged_names.append(clean_name)
-                _append_audit_jsonl(
-                    audit_path,
-                    {
-                        "ts": _now_utc8_iso(),
-                        "action": "promote",
-                        "target": clean_target,
-                        "actor": actor,
-                        "from_staged": clean_name,
-                        "to_file": dest_name,
-                        "title": title,
-                    },
-                )
+                try:
+                    _append_audit_jsonl(
+                        audit_path,
+                        {
+                            "ts": _now_utc8_iso(),
+                            "action": "promote",
+                            "target": clean_target,
+                            "actor": actor,
+                            "from_staged": clean_name,
+                            "to_file": dest_name,
+                            "title": title,
+                        },
+                    )
+                except OSError as exc:
+                    _LOGGER.warning("Promotion audit append failed: file=%s reason=%s", dest_name, type(exc).__name__)
             elif clean_target == "preset":
                 assert store is not None
                 catalog = preset_catalog if preset_catalog is not None else PresetCatalog([])
                 excerpt = clean_body[:_PRESET_BODY_MAX_CHARS]
-                proposal = generate_preset_proposal(
-                    question=title,
-                    staff_reply=excerpt,
-                    catalog=catalog,
-                    llm_fn=preset_llm_fn,
-                )
-                created = store.create_preset_draft(
-                    source_question=f"[文档分流] {title}",
-                    staff_reply=excerpt,
-                    mode=proposal.mode,
-                    target_preset_id=proposal.target_preset_id,
-                    preset_id=proposal.preset_id,
-                    title=proposal.title or title,
-                    aliases=proposal.aliases or (title,),
-                    applicability=proposal.applicability,
-                    body=proposal.body or excerpt,
-                    ai_generation_note=proposal.note or f"由暂存文档 {clean_name} 自动分流生成",
-                    created_by=actor,
-                )
+                try:
+                    proposal = generate_preset_proposal(
+                        question=title,
+                        staff_reply=excerpt,
+                        catalog=catalog,
+                        llm_fn=preset_llm_fn,
+                    )
+                    created = store.create_preset_draft(
+                        source_question=f"[文档分流] {title}",
+                        staff_reply=excerpt,
+                        mode=proposal.mode,
+                        target_preset_id=proposal.target_preset_id,
+                        preset_id=proposal.preset_id,
+                        title=proposal.title or title,
+                        aliases=proposal.aliases or (title,),
+                        applicability=proposal.applicability,
+                        body=proposal.body or excerpt,
+                        ai_generation_note=proposal.note or f"由暂存文档 {clean_name} 自动分流生成",
+                        created_by=actor,
+                    )
+                except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
+                    errors.append(f"生成模板草稿失败：{clean_name}（{type(exc).__name__}）")
+                    continue
                 draft_id = int(created.get("draft_id") or created.get("id") or 0)
                 draft_ids.append(draft_id)
                 promoted_staged_names.append(clean_name)
-                _append_audit_jsonl(
-                    audit_path,
-                    {
-                        "ts": _now_utc8_iso(),
-                        "action": "promote",
-                        "target": "preset",
-                        "actor": actor,
-                        "from_staged": clean_name,
-                        "draft_id": draft_id,
-                        "title": title,
-                    },
-                )
+                try:
+                    _append_audit_jsonl(
+                        audit_path,
+                        {
+                            "ts": _now_utc8_iso(),
+                            "action": "promote",
+                            "target": "preset",
+                            "actor": actor,
+                            "from_staged": clean_name,
+                            "draft_id": draft_id,
+                            "title": title,
+                        },
+                    )
+                except OSError as exc:
+                    _LOGGER.warning("Promotion audit append failed: draft_id=%d reason=%s", draft_id, type(exc).__name__)
 
         if promoted_staged_names:
             delete_staged_markdown_files(self.staged_dir, promoted_staged_names)

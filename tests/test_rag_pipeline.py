@@ -261,6 +261,71 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.assertEqual(status.state, "succeeded")
         self.assertEqual(len(self.build_calls), 1)
 
+    def test_reload_index_returning_false_marks_rebuild_failed(self):
+        fail_manager = RagPromotionManager(
+            corpus_dir=self.corpus_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+            runtime_index_dir=self.runtime_index_dir,
+            staged_dir=self.staged_dir,
+            build_index_fn=self.manager._build_index_fn,
+            reload_index_fn=lambda _dir: False,
+        )
+        status = fail_manager.trigger_index_rebuild(reason="test_reload_false", synchronous=True)
+        self.assertEqual(status.state, "failed")
+        self.assertIn("热加载", status.error_message)
+
+    def test_promote_staged_isolates_malformed_yaml_and_invalid_utf8_files(self):
+        (self.staged_dir / "bad_yaml.md").write_text(
+            "---\ntitle: [unclosed yaml\n---\n\n坏文件正文\n",
+            encoding="utf-8",
+        )
+        (self.staged_dir / "bad_utf8.md").write_bytes(b"\xff\xfe\xfd invalid utf8")
+        (self.staged_dir / "good_doc.md").write_text(
+            "---\ntitle: \"有效通知\"\nsource: \"https://www.lib.stu.edu.cn/ok\"\n---\n\n## 正文\n\n这是有效的公开通知。\n",
+            encoding="utf-8",
+        )
+
+        outcome = self.manager.promote_staged_files(
+            ["bad_yaml.md", "bad_utf8.md", "good_doc.md"],
+            target="tier2",
+            actor="admin",
+            synchronous_rebuild=True,
+        )
+        self.assertTrue(outcome.ok)
+        self.assertEqual(outcome.promoted_count, 1)
+        self.assertEqual(outcome.skipped_count, 2)
+        self.assertTrue(outcome.rebuild_triggered)
+        self.assertEqual(len(outcome.errors), 2)
+        self.assertEqual(len(self.build_calls), 1)
+        self.assertEqual(self.manager.get_rebuild_status().state, "succeeded")
+        # Valid file deleted from staged_dir; malformed files remain for operator inspection.
+        self.assertFalse((self.staged_dir / "good_doc.md").exists())
+        self.assertTrue((self.staged_dir / "bad_yaml.md").exists())
+        self.assertTrue((self.staged_dir / "bad_utf8.md").exists())
+
+    def test_rebuild_passes_model_router_to_build_index_fn(self):
+        seen_routers: list[object] = []
+        sentinel_router = object()
+
+        def router_aware_build(*, corpus_dir: Path, index_dir: Path, dynamic_corpus_dir: Path | None = None, model_router=None):
+            seen_routers.append(model_router)
+            index_dir.mkdir(parents=True, exist_ok=True)
+            (index_dir / "docstore.json").write_text("{}", encoding="utf-8")
+            return 1, 1
+
+        mgr = RagPromotionManager(
+            corpus_dir=self.corpus_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+            runtime_index_dir=self.runtime_index_dir,
+            staged_dir=self.staged_dir,
+            build_index_fn=router_aware_build,
+            reload_index_fn=lambda _dir: True,
+            model_router=sentinel_router,
+        )
+        status = mgr.trigger_index_rebuild(reason="router_check", synchronous=True)
+        self.assertEqual(status.state, "succeeded")
+        self.assertEqual(seen_routers, [sentinel_router])
+
 
 if __name__ == "__main__":
     unittest.main()
