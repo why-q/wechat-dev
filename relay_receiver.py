@@ -664,6 +664,8 @@ async def _lifespan(application: FastAPI):
             dynamic_corpus_dir=dynamic_corpus_dir,
             dynamic_presets_dir=dynamic_presets_dir,
             runtime_index_dir=runtime_index_dir,
+            baseline_index_dir=baseline_index_dir if _SUPPORT_INDEX_DIR_RAW else None,
+            tier2_enabled=_SUPPORT_TIER2_ENABLED,
         )
 
         async def _compact_relay_log() -> None:

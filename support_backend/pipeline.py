@@ -114,7 +114,18 @@ class SupportPipeline:
         self._flush_lock = asyncio.Lock()
         self._stop_requested = False
 
-        recovered = await self.flush_due_now()
+        recovered_flushed: list[FlushOutcome] = []
+        if self.commit_handler is not None:
+            uncommitted = await asyncio.to_thread(
+                self.store.recover_uncommitted_flushed_batches
+            )
+            for outcome in uncommitted:
+                if self._stop_requested:
+                    break
+                recovered_flushed.append(outcome)
+                await self._dispatch_flushed_outcome(outcome, run_triage=True)
+
+        recovered_open = await self.flush_due_now()
         try:
             await self.purge_expired_now()
         except Exception as exc:
@@ -130,16 +141,17 @@ class SupportPipeline:
 
         next_deadline = self.store.next_open_deadline()
         _LOGGER.info(
-            "Support pipeline started: merge_enabled=%s max_preempts=%d recovered_open=%d recovered_immediate=%d pending_open_deadline=%s auto_reply=%s gray_enroll=%s",
+            "Support pipeline started: merge_enabled=%s max_preempts=%d recovered_flushed=%d recovered_open=%d recovered_immediate=%d pending_open_deadline=%s auto_reply=%s gray_enroll=%s",
             str(self.store.merge_enabled).lower(),
             self.store.max_preempts,
-            len(recovered),
+            len(recovered_flushed),
+            len(recovered_open),
             len(pending_immediate),
             f"{next_deadline:.3f}" if next_deadline is not None else "-",
             str(self.auto_reply_enabled).lower(),
             str(bool(self.gray_enroll_keyword)).lower(),
         )
-        return recovered
+        return [*recovered_flushed, *recovered_open]
 
     async def stop(self, *, drain_timeout_seconds: float = 5.0) -> None:
         """Stop timers, briefly drain scheduler and in-flight tasks within timeout, and cancel pending."""
@@ -271,11 +283,21 @@ class SupportPipeline:
         async with self._flush_lock:
             if self._stop_requested:
                 return []
-            outcomes = await asyncio.to_thread(self.store.flush_due_batches)
-            for outcome in outcomes:
-                if self._stop_requested:
+            cutoff = self.store.now()
+            outcomes: list[FlushOutcome] = []
+            while not self._stop_requested:
+                batch_outcomes = await asyncio.to_thread(
+                    self.store.flush_due_batches,
+                    now_epoch=cutoff,
+                    limit=1,
+                )
+                if not batch_outcomes:
                     break
-                await self._dispatch_flushed_outcome(outcome, run_triage=True)
+                for outcome in batch_outcomes:
+                    outcomes.append(outcome)
+                    await self._dispatch_flushed_outcome(outcome, run_triage=True)
+                    if self._stop_requested:
+                        return outcomes
             return outcomes
 
     async def wait_for_idle(self, timeout: float = 5.0) -> None:
@@ -448,14 +470,16 @@ class SupportPipeline:
                 )
                 return
 
-            await self._dispatch_flushed_outcome(
-                committed,
-                run_triage=False,
-                triage_result=triage_result,
-                triage_failed=triage_failed,
-            )
-            if promoted is not None:
-                self._spawn_immediate_task(promoted.batch_id, promoted.generation)
+            try:
+                await self._dispatch_flushed_outcome(
+                    committed,
+                    run_triage=False,
+                    triage_result=triage_result,
+                    triage_failed=triage_failed,
+                )
+            finally:
+                if promoted is not None:
+                    self._spawn_immediate_task(promoted.batch_id, promoted.generation)
         except asyncio.CancelledError:
             _LOGGER.info(
                 "Support in-flight generation preempted: batch_id=%d gen=%d",

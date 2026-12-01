@@ -886,11 +886,11 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         flush_calls = [0]
         orig_flush = store.flush_due_batches
 
-        def flaky_flush():
+        def flaky_flush(*args, **kwargs):
             flush_calls[0] += 1
             if flush_calls[0] <= 2:
                 raise sqlite3.OperationalError("database is locked")
-            return orig_flush()
+            return orig_flush(*args, **kwargs)
 
         async def scenario():
             await pipeline.start()
@@ -906,7 +906,8 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                     await asyncio.sleep(0.25)
                     self.assertFalse(pipeline._scheduler_task.done())
                     self.assertEqual(store.overview_metrics()["open_batches"], 0)
-                    # Backoff prevents tight CPU spin (bounded flush attempts during 250ms window).
+                    # Backoff prevents tight CPU spin while actually exercising flaky retries.
+                    self.assertGreaterEqual(flush_calls[0], 3)
                     self.assertLess(flush_calls[0], 15)
             finally:
                 await pipeline.stop()
@@ -2370,6 +2371,395 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertIsNotNone(t2._embed_model)
             self.assertIs(fake_retriever._embed_model, t2._embed_model)
             fake_retriever.retrieve.assert_called_once()
+
+    def test_restart_recovers_orphaned_flushed_batches_in_merge_and_immediate_modes(self):
+        from support_backend.filters import classify_message
+
+        async def scenario():
+            root = Path(self.tmpdir.name)
+
+            # 1) Merge mode: two due batches; stop() cancels batch #1 mid-triage.
+            # Batch #2 must stay `open` (not prematurely marked flushed), and restart must recover both once.
+            now_m = [1_765_000_000.0]
+            merge_db = root / "recover_merge.db"
+            store_m1 = SupportStore(
+                merge_db,
+                quiet_seconds=1.0,
+                max_wait_seconds=3.0,
+                merge_enabled=True,
+                defer_case_routing_to_triage=True,
+                clock=lambda: now_m[0],
+            )
+            try:
+                b1_started = asyncio.Event()
+                b1_cancelled = False
+
+                async def hanging_merge_triage(_outcome):
+                    nonlocal b1_cancelled
+                    b1_started.set()
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        b1_cancelled = True
+                        raise
+
+                responder_m1 = SupportResponder(store=store_m1, preset_catalog=self.catalog)
+                pipe_m1 = SupportPipeline(
+                    store_m1,
+                    triage_fn=hanging_merge_triage,
+                    purge_interval_seconds=0.0,
+                    poll_interval_seconds=0.02,
+                )
+                pipe_m1.commit_handler = lambda out, plan: responder_m1.apply_committed_plan(
+                    out, plan, deliver_reply_fn=pipe_m1.deliver_reply
+                )
+                await pipe_m1.start()
+
+                pm1 = {"to_user": "gh_lib", "from_user": "o_m1", "msg_type": "text", "msg_id": "rm1", "content": "开馆时间"}
+                pm2 = {"to_user": "gh_lib", "from_user": "o_m2", "msg_type": "text", "msg_id": "rm2", "content": "开馆时间"}
+                rm1 = pipe_m1.ingest_sync(pm1)
+                rm2 = pipe_m1.ingest_sync(pm2)
+                now_m[0] += 5.0
+                pipe_m1.notify_scheduler()
+                await asyncio.wait_for(b1_started.wait(), timeout=2.0)
+
+                await pipe_m1.stop(drain_timeout_seconds=0.1)
+                self.assertTrue(b1_cancelled)
+                self.assertEqual(store_m1.get_batch(rm1.batch.batch_id).status, "flushed")
+                self.assertEqual(store_m1.get_batch(rm2.batch.batch_id).status, "open")
+                self.assertEqual(store_m1.list_triage_runs(limit=10), [])
+            finally:
+                store_m1.close()
+
+            # Simulate restart: start() must recover orphaned flushed batch #1 AND open batch #2.
+            store_m2 = SupportStore(
+                merge_db,
+                quiet_seconds=1.0,
+                max_wait_seconds=3.0,
+                merge_enabled=True,
+                defer_case_routing_to_triage=True,
+                clock=lambda: now_m[0],
+            )
+            try:
+                responder_m2 = SupportResponder(store=store_m2, preset_catalog=self.catalog)
+                pipe_m2 = SupportPipeline(
+                    store_m2,
+                    triage_fn=responder_m2.triage,
+                    purge_interval_seconds=0.0,
+                )
+                pipe_m2.commit_handler = lambda out, plan: responder_m2.apply_committed_plan(
+                    out, plan, deliver_reply_fn=pipe_m2.deliver_reply
+                )
+                recovered_m2 = await pipe_m2.start()
+                await pipe_m2.stop()
+
+                self.assertEqual([o.batch.batch_id for o in recovered_m2], [rm1.batch.batch_id, rm2.batch.batch_id])
+                runs_m = store_m2.list_triage_runs(limit=10)
+                self.assertEqual({r["batch_id"] for r in runs_m}, {rm1.batch.batch_id, rm2.batch.batch_id})
+                self.assertEqual(store_m2.overview_metrics()["open_batches"], 0)
+
+                # Subsequent restart must be idempotent (no duplicate replay).
+                pipe_m3 = SupportPipeline(
+                    store_m2,
+                    triage_fn=responder_m2.triage,
+                    purge_interval_seconds=0.0,
+                )
+                pipe_m3.commit_handler = lambda out, plan: responder_m2.apply_committed_plan(
+                    out, plan, deliver_reply_fn=pipe_m3.deliver_reply
+                )
+                recovered_m3 = await pipe_m3.start()
+                await pipe_m3.stop()
+                self.assertEqual(recovered_m3, [])
+                self.assertEqual(len(store_m2.list_triage_runs(limit=10)), 2)
+            finally:
+                store_m2.close()
+
+            # 2) Immediate mode: commit_batch_generation marks status='flushed', then commit_handler
+            # is cancelled during stop() before writing triage_runs/staff_cases -> restart must recover it.
+            now_i = [1_765_100_000.0]
+            imm_db = root / "recover_immediate.db"
+            store_i1 = SupportStore(
+                imm_db,
+                merge_enabled=False,
+                defer_case_routing_to_triage=True,
+                clock=lambda: now_i[0],
+            )
+            try:
+                commit_entered = asyncio.Event()
+                commit_cancelled = False
+
+                async def hanging_commit(_outcome, _plan):
+                    nonlocal commit_cancelled
+                    commit_entered.set()
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        commit_cancelled = True
+                        raise
+
+                responder_i1 = SupportResponder(store=store_i1, preset_catalog=self.catalog)
+                pipe_i1 = SupportPipeline(
+                    store_i1,
+                    triage_fn=responder_i1.triage,
+                    commit_handler=hanging_commit,
+                    purge_interval_seconds=0.0,
+                )
+                await pipe_i1.start()
+                pi1 = {"to_user": "gh_lib", "from_user": "o_i1", "msg_type": "text", "msg_id": "ri1", "content": "开馆时间"}
+                ri1 = pipe_i1.ingest_sync(pi1)
+                await pipe_i1.process_ingest_side_effects(ri1, pi1)
+                await asyncio.wait_for(commit_entered.wait(), timeout=2.0)
+
+                await pipe_i1.stop(drain_timeout_seconds=0.1)
+                self.assertTrue(commit_cancelled)
+                self.assertEqual(store_i1.get_batch(ri1.batch.batch_id).status, "flushed")
+                self.assertEqual(store_i1.list_triage_runs(limit=10), [])
+            finally:
+                store_i1.close()
+
+            store_i2 = SupportStore(
+                imm_db,
+                merge_enabled=False,
+                defer_case_routing_to_triage=True,
+                clock=lambda: now_i[0],
+            )
+            try:
+                responder_i2 = SupportResponder(store=store_i2, preset_catalog=self.catalog)
+                pipe_i2 = SupportPipeline(
+                    store_i2,
+                    triage_fn=responder_i2.triage,
+                    purge_interval_seconds=0.0,
+                )
+                pipe_i2.commit_handler = lambda out, plan: responder_i2.apply_committed_plan(
+                    out, plan, deliver_reply_fn=pipe_i2.deliver_reply
+                )
+                recovered_i2 = await pipe_i2.start()
+                await pipe_i2.stop()
+
+                self.assertEqual([o.batch.batch_id for o in recovered_i2], [ri1.batch.batch_id])
+                runs_i = store_i2.list_triage_runs(limit=10)
+                self.assertEqual(len(runs_i), 1)
+                self.assertEqual(runs_i[0]["batch_id"], ri1.batch.batch_id)
+                self.assertEqual(runs_i[0]["stage_path"], "exact_alias")
+
+                # Subsequent restart must not replay already-committed batch.
+                pipe_i3 = SupportPipeline(
+                    store_i2,
+                    triage_fn=responder_i2.triage,
+                    purge_interval_seconds=0.0,
+                )
+                pipe_i3.commit_handler = lambda out, plan: responder_i2.apply_committed_plan(
+                    out, plan, deliver_reply_fn=pipe_i3.deliver_reply
+                )
+                self.assertEqual(await pipe_i3.start(), [])
+                await pipe_i3.stop()
+            finally:
+                store_i2.close()
+
+            # 3) Promoted queued batch preserves per-reader causal ordering (Batch #1 commits before
+            # Batch #2 runs triage and Batch #2 observes Batch #1's committed state) AND still spawns
+            # even when Batch #1's commit_handler fails.
+            store_p = SupportStore(root / "promoted_spawn.db", merge_enabled=False, max_preempts=0)
+            try:
+                triage1_entered = asyncio.Event()
+                release_triage1 = asyncio.Event()
+                dispatch1_entered = asyncio.Event()
+                release_dispatch1 = asyncio.Event()
+                batch2_triage_entered = asyncio.Event()
+                batch2_observed_case_id: list[int | None] = []
+                committed_order: list[str] = []
+
+                async def staged_triage(outcome):
+                    text = outcome.batch.merged_text or ""
+                    if text == "第一条消息":
+                        triage1_entered.set()
+                        await release_triage1.wait()
+                    elif text == "第二条排队消息":
+                        batch2_triage_entered.set()
+                        active_case = store_p.get_latest_active_staff_case("gh_lib", "o_prom")
+                        batch2_observed_case_id.append(
+                            int(active_case["case_id"]) if active_case is not None else None
+                        )
+                    return text
+
+                async def staged_commit(outcome, plan):
+                    if plan == "第一条消息":
+                        dispatch1_entered.set()
+                        await release_dispatch1.wait()
+                        store_p.create_staff_case(
+                            account_id="gh_lib",
+                            reader_id="o_prom",
+                            summary="第一条消息工单",
+                            latest_message="第一条消息",
+                            source_batch_id=outcome.batch.batch_id,
+                        )
+                    store_p.record_triage_run(
+                        batch_id=outcome.batch.batch_id,
+                        account_id=outcome.batch.account_id,
+                        reader_id=outcome.batch.reader_id,
+                        generation=outcome.batch.generation,
+                        clarified_already=False,
+                        stage_path="exact_alias",
+                    )
+                    committed_order.append(str(plan))
+
+                pipe_p = SupportPipeline(
+                    store_p,
+                    triage_fn=staged_triage,
+                    commit_handler=staged_commit,
+                    purge_interval_seconds=0.0,
+                )
+                await pipe_p.start()
+                try:
+                    q1 = {"to_user": "gh_lib", "from_user": "o_prom", "msg_type": "text", "msg_id": "pr1", "content": "第一条消息"}
+                    q2 = {"to_user": "gh_lib", "from_user": "o_prom", "msg_type": "text", "msg_id": "pr2", "content": "第二条排队消息"}
+                    rq1 = pipe_p.ingest_sync(q1)
+                    await pipe_p.process_ingest_side_effects(rq1, q1)
+                    await asyncio.wait_for(triage1_entered.wait(), timeout=2.0)
+
+                    rq2 = pipe_p.ingest_sync(q2)
+                    self.assertEqual(rq2.batch.status, "queued")
+                    await pipe_p.process_ingest_side_effects(rq2, q2)
+
+                    release_triage1.set()
+                    await asyncio.wait_for(dispatch1_entered.wait(), timeout=2.0)
+                    # While Batch #1 is still committing, Batch #2 MUST NOT start triage concurrently.
+                    await asyncio.sleep(0.04)
+                    self.assertFalse(batch2_triage_entered.is_set())
+
+                    release_dispatch1.set()
+                    await pipe_p.wait_for_idle(timeout=2.0)
+                    self.assertEqual(committed_order, ["第一条消息", "第二条排队消息"])
+                    self.assertEqual(len(batch2_observed_case_id), 1)
+                    self.assertIsNotNone(batch2_observed_case_id[0])
+                finally:
+                    await pipe_p.stop()
+
+                # Also verify promoted batch still spawns when Batch #1's commit_handler raises an error.
+                fail_triage1_entered = asyncio.Event()
+                fail_release_triage1 = asyncio.Event()
+                fail_committed: list[str] = []
+
+                async def failing_batch1_triage(outcome):
+                    text = outcome.batch.merged_text or ""
+                    if text == "异常第一条":
+                        fail_triage1_entered.set()
+                        await fail_release_triage1.wait()
+                    return text
+
+                async def failing_batch1_commit(_outcome, plan):
+                    if plan == "异常第一条":
+                        raise RuntimeError("commit handler boom")
+                    fail_committed.append(str(plan))
+
+                pipe_pf = SupportPipeline(
+                    store_p,
+                    triage_fn=failing_batch1_triage,
+                    commit_handler=failing_batch1_commit,
+                    purge_interval_seconds=0.0,
+                )
+                await pipe_pf.start()
+                try:
+                    fq1 = {"to_user": "gh_lib", "from_user": "o_prom_fail", "msg_type": "text", "msg_id": "pf1", "content": "异常第一条"}
+                    fq2 = {"to_user": "gh_lib", "from_user": "o_prom_fail", "msg_type": "text", "msg_id": "pf2", "content": "后续第二条"}
+                    rfq1 = pipe_pf.ingest_sync(fq1)
+                    await pipe_pf.process_ingest_side_effects(rfq1, fq1)
+                    await asyncio.wait_for(fail_triage1_entered.wait(), timeout=2.0)
+
+                    rfq2 = pipe_pf.ingest_sync(fq2)
+                    self.assertEqual(rfq2.batch.status, "queued")
+                    await pipe_pf.process_ingest_side_effects(rfq2, fq2)
+
+                    fail_release_triage1.set()
+                    await pipe_pf.wait_for_idle(timeout=2.0)
+                    self.assertEqual(fail_committed, ["后续第二条"])
+                    self.assertEqual(store_p.get_batch(rfq2.batch.batch_id).status, "flushed")
+                finally:
+                    await pipe_pf.stop()
+            finally:
+                store_p.close()
+
+            # 4) Recency cutoff: recover_uncommitted_flushed_batches skips stale (>48h or >retention_seconds)
+            # historical flushed batches while still recovering recent orphaned flushed batches.
+            now_age = [1_765_200_000.0]
+            age_db = root / "recover_recency.db"
+            store_age = SupportStore(
+                age_db,
+                merge_enabled=False,
+                defer_case_routing_to_triage=True,
+                clock=lambda: now_age[0],
+            )
+            try:
+                r_old = store_age.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_old", "msg_type": "text", "msg_id": "old1", "content": "开馆时间"},
+                    classify_message("text", "开馆时间"),
+                )
+                old_committed, _ = store_age.commit_batch_generation(
+                    r_old.batch.batch_id, r_old.batch.generation, route_stage="ready_for_triage"
+                )
+                assert old_committed is not None
+
+                # Advance past the 48h WeChat interaction window and create a recent orphaned flushed batch.
+                now_age[0] += (48 * 3600) + 120.0
+                r_new = store_age.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_new", "msg_type": "text", "msg_id": "new1", "content": "开馆时间"},
+                    classify_message("text", "开馆时间"),
+                )
+                new_committed, _ = store_age.commit_batch_generation(
+                    r_new.batch.batch_id, r_new.batch.generation, route_stage="ready_for_triage"
+                )
+                assert new_committed is not None
+
+                responder_age = SupportResponder(store=store_age, preset_catalog=self.catalog)
+                pipe_age = SupportPipeline(
+                    store_age,
+                    triage_fn=responder_age.triage,
+                    purge_interval_seconds=0.0,
+                )
+                pipe_age.commit_handler = lambda out, plan: responder_age.apply_committed_plan(
+                    out, plan, deliver_reply_fn=pipe_age.deliver_reply
+                )
+                recovered_age = await pipe_age.start()
+                await pipe_age.stop()
+
+                self.assertEqual([o.batch.batch_id for o in recovered_age], [r_new.batch.batch_id])
+                runs_age = store_age.list_triage_runs(limit=10)
+                self.assertEqual([r["batch_id"] for r in runs_age], [r_new.batch.batch_id])
+                self.assertIsNone(store_age.get_batch(r_old.batch.batch_id).staff_case_id)
+            finally:
+                store_age.close()
+
+            # Retention cap: shorter retention_seconds (< 48h) further bounds recovery window.
+            now_ret = [1_765_300_000.0]
+            store_ret = SupportStore(
+                root / "recover_retention_cap.db",
+                merge_enabled=False,
+                retention_seconds=600.0,
+                defer_case_routing_to_triage=True,
+                clock=lambda: now_ret[0],
+            )
+            try:
+                r_exp = store_ret.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_rexp", "msg_type": "text", "msg_id": "rexp1", "content": "开馆时间"},
+                    classify_message("text", "开馆时间"),
+                )
+                store_ret.commit_batch_generation(
+                    r_exp.batch.batch_id, r_exp.batch.generation, route_stage="ready_for_triage"
+                )
+                now_ret[0] += 700.0  # > retention_seconds (600s), < 48h
+                r_fresh = store_ret.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_rfresh", "msg_type": "text", "msg_id": "rfresh1", "content": "开馆时间"},
+                    classify_message("text", "开馆时间"),
+                )
+                store_ret.commit_batch_generation(
+                    r_fresh.batch.batch_id, r_fresh.batch.generation, route_stage="ready_for_triage"
+                )
+                recovered_ret = store_ret.recover_uncommitted_flushed_batches()
+                self.assertEqual([o.batch.batch_id for o in recovered_ret], [r_fresh.batch.batch_id])
+            finally:
+                store_ret.close()
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

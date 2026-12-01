@@ -114,6 +114,8 @@ class SupportResponder:
         dynamic_corpus_dir: Path | None = None,
         dynamic_presets_dir: Path | None = None,
         runtime_index_dir: Path | None = None,
+        baseline_index_dir: Path | None = None,
+        tier2_enabled: bool = True,
     ) -> None:
         self.store = store
         self.preset_catalog = preset_catalog
@@ -145,7 +147,10 @@ class SupportResponder:
         self.dynamic_corpus_dir = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
         self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir is not None else None
+        self.baseline_index_dir = Path(baseline_index_dir) if baseline_index_dir is not None else None
+        self.tier2_enabled = bool(tier2_enabled)
         self._preset_lock = threading.RLock()
+        self._knowledge_lock = threading.Lock()
 
     @property
     def has_decision_router(self) -> bool:
@@ -158,33 +163,42 @@ class SupportResponder:
         target = Path(index_dir)
         if not target.is_dir() or not (target / "docstore.json").is_file():
             return False
-        if self.knowledge_responder is not None and hasattr(self.knowledge_responder, "reload_from_dir"):
+        with self._knowledge_lock:
+            preserve_runtime_dir = (
+                self.baseline_index_dir is not None
+                and target == self.baseline_index_dir
+                and self.runtime_index_dir is not None
+                and self.runtime_index_dir != self.baseline_index_dir
+            )
+            if self.knowledge_responder is not None and hasattr(self.knowledge_responder, "reload_from_dir"):
+                try:
+                    self.knowledge_responder.reload_from_dir(target)
+                except Exception as exc:
+                    _LOGGER.warning("Tier 2 knowledge reload failed: reason=%s", type(exc).__name__)
+                    return False
+                if not preserve_runtime_dir:
+                    self.runtime_index_dir = target
+                return True
             try:
-                self.knowledge_responder.reload_from_dir(target)
+                reloaded = Tier2KnowledgeResponder(
+                    index_dir=target,
+                    top_k=self.tier2_top_k,
+                    min_score=self.tier2_min_score,
+                    long_threshold=self.tier2_long_threshold,
+                    model_router=self.model_router,
+                )
             except Exception as exc:
-                _LOGGER.warning("Tier 2 knowledge reload failed: reason=%s", type(exc).__name__)
+                _LOGGER.warning(
+                    "Tier 2 knowledge cold-init reload failed: reason=%s",
+                    getattr(exc, "code", type(exc).__name__),
+                )
                 return False
-            self.runtime_index_dir = target
+            if self.clarify_generator is None:
+                self.clarify_generator = reloaded.generate_clarify_question
+            self.knowledge_responder = reloaded
+            if not preserve_runtime_dir:
+                self.runtime_index_dir = target
             return True
-        try:
-            reloaded = Tier2KnowledgeResponder(
-                index_dir=target,
-                top_k=self.tier2_top_k,
-                min_score=self.tier2_min_score,
-                long_threshold=self.tier2_long_threshold,
-                model_router=self.model_router,
-            )
-        except Exception as exc:
-            _LOGGER.warning(
-                "Tier 2 knowledge cold-init reload failed: reason=%s",
-                getattr(exc, "code", type(exc).__name__),
-            )
-            return False
-        self.knowledge_responder = reloaded
-        if self.clarify_generator is None:
-            self.clarify_generator = reloaded.generate_clarify_question
-        self.runtime_index_dir = target
-        return True
 
     def reload_presets(self) -> int:
         """Thread-safely reload the runtime PresetCatalog from static + dynamic corpus directories."""
