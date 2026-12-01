@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import html
+import math
 from typing import Any
 from urllib.parse import quote
 
@@ -686,11 +687,17 @@ def _effort_badge(effort: str) -> str:
 
 
 def _format_number(value: float | None) -> str:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return ""
-    if float(value).is_integer():
-        return str(int(value))
-    return f"{float(value):g}"
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(num):
+        return ""
+    if num.is_integer():
+        return str(int(num))
+    return f"{num:g}"
 
 
 def _render_page_header(
@@ -743,11 +750,13 @@ def _render_probe_result_card(probe_result: Mapping[str, Any] | None) -> str:
     preview = str(probe_result.get("preview") or "").strip()
     duration_raw = probe_result.get("duration_ms")
     duration_html = ""
-    if duration_raw is not None and str(duration_raw).strip() != "":
+    if duration_raw is not None and not isinstance(duration_raw, bool) and str(duration_raw).strip() != "":
         try:
-            dur_text = f"{int(round(float(duration_raw)))} ms"
+            dur_num = float(duration_raw)
         except (TypeError, ValueError):
             dur_text = f"{duration_raw} ms"
+        else:
+            dur_text = f"{int(round(dur_num))} ms" if math.isfinite(dur_num) else "—"
         duration_html = f'<span class="models-probe-duration">耗时 {_esc(dur_text)}</span>'
 
     identity_parts: list[str] = [status_badge]
@@ -1079,15 +1088,20 @@ def _render_models_section(
                 "</div>"
             )
 
-            if model.timeout_seconds is not None:
-                timeout_str = f"{_format_number(model.timeout_seconds)}s"
-            elif prov is not None:
-                timeout_str = f"继承 {_format_number(prov.default_timeout_seconds)}s"
+            timeout_text = _format_number(model.timeout_seconds)
+            prov_timeout_text = (
+                _format_number(prov.default_timeout_seconds) if prov is not None else ""
+            )
+            if timeout_text:
+                timeout_str = f"{timeout_text}s"
+            elif prov_timeout_text:
+                timeout_str = f"继承 {prov_timeout_text}s"
             else:
                 timeout_str = "—"
+            temp_text = _format_number(model.temperature)
             temp_note = (
-                f'<span class="models-field-hint">temp={_esc(_format_number(model.temperature))}</span>'
-                if model.temperature is not None
+                f'<span class="models-field-hint">temp={_esc(temp_text)}</span>'
+                if temp_text
                 else ""
             )
 
@@ -1189,7 +1203,7 @@ def _render_provider_editor(
     protocol = editing_provider.protocol if is_editing else "openai_chat"
     base_url = editing_provider.base_url if is_editing else ""
     timeout_val = (
-        _format_number(editing_provider.default_timeout_seconds)
+        (_format_number(editing_provider.default_timeout_seconds) or "20")
         if is_editing
         else "20"
     )
@@ -1316,6 +1330,8 @@ def _render_providers_section(
                 "</details>"
                 "</div>"
             )
+            prov_timeout_fmt = _format_number(prov.default_timeout_seconds)
+            prov_timeout_str = f"{prov_timeout_fmt}s" if prov_timeout_fmt else "—"
             rows.append(
                 f"<tr{row_cls}>"
                 f'<td data-label="ID"><code>{_esc(prov.id)}</code></td>'
@@ -1323,7 +1339,7 @@ def _render_providers_section(
                 f'<td data-label="协议">{_protocol_badge(prov.protocol)}</td>'
                 f'<td data-label="Base URL"><code class="models-url">{_esc(prov.base_url)}</code></td>'
                 f'<td data-label="掩码密钥"><code>{_esc(masked_key)}</code></td>'
-                f'<td data-label="默认超时">{_esc(_format_number(prov.default_timeout_seconds))}s</td>'
+                f'<td data-label="默认超时">{_esc(prov_timeout_str)}</td>'
                 f'<td data-label="状态">{status_badge}</td>'
                 f'<td data-label="操作">{actions_html}</td>'
                 "</tr>"

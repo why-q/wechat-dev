@@ -496,6 +496,70 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertIsNone(re.search(r"#[0-9a-fA-F]{3,8}\b", MODELS_EXTRA_CSS))
         self.assertIsNone(re.search(r"\brgba?\s*\(", MODELS_EXTRA_CSS))
 
+    def test_nan_and_inf_numeric_fields_render_safely_without_raising(self) -> None:
+        prov = ProviderConfig(
+            id="prov_nan",
+            name="NaN Provider",
+            protocol="openai_chat",
+            base_url="https://api.example.com/v1",
+            api_key="sk-nan-secret-0001",
+            default_timeout_seconds=float("nan"),
+            enabled=True,
+        )
+        model_nan = ModelConfig(
+            id="m_nan",
+            name="NaN Timeout Model",
+            provider_id="prov_nan",
+            model_name="deepseek-chat",
+            capabilities=("chat",),
+            reasoning_effort="default",
+            reasoning_style="openai_reasoning_effort",
+            timeout_seconds=float("nan"),
+            temperature=float("inf"),
+            enabled=True,
+        )
+        model_inf = ModelConfig(
+            id="m_inf",
+            name="Inf Timeout Model",
+            provider_id="prov_nan",
+            model_name="deepseek-chat",
+            capabilities=("chat",),
+            reasoning_effort="default",
+            reasoning_style="openai_reasoning_effort",
+            timeout_seconds=float("inf"),
+            temperature=float("-inf"),
+            enabled=True,
+        )
+        cfg = ModelsConfig(
+            providers=(prov,),
+            models=(model_nan, model_inf),
+            slots={SLOT_TIER2_RAG_CHAT: SlotConfig(primary="m_nan")},
+            source="file",
+        )
+
+        for bad_duration in (float("nan"), float("inf"), float("-inf"), "nan", "inf"):
+            html_out = render_models_config_page(
+                cfg,
+                edit_provider_id="prov_nan",
+                edit_model_id="m_nan",
+                probe_result={
+                    "ok": False,
+                    "model_id": "m_nan",
+                    "model_name": "deepseek-chat",
+                    "protocol": "openai_chat",
+                    "duration_ms": bad_duration,
+                    "message": "timeout probe",
+                },
+            )
+            self.assertIn("NaN Timeout Model", html_out)
+            self.assertIn("耗时 —", html_out)
+            self.assertNotIn("nans", html_out.lower())
+            self.assertNotIn("infs", html_out.lower())
+            self.assertNotIn('value="nan"', html_out.lower())
+            self.assertNotIn('value="inf"', html_out.lower())
+            self.assertNotIn("temp=inf", html_out.lower())
+            self.assertNotIn("temp=-inf", html_out.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

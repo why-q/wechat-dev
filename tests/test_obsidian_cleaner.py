@@ -147,6 +147,61 @@ Read more
             rc = cli_main([str(in_dir), "--out", str(out_dir), "--dry-run"])
             self.assertEqual(rc, 0)
 
+    def test_preserves_parenthetical_library_rules_and_body_metadata_lines(self):
+        raw = """---
+title: "研习室预约与借阅规则"
+source: "https://mp.weixin.qq.com/s/rules789"
+author:
+published:
+created: 2026-11-30
+---
+汕头大学图书馆 *Nov 20, 2026, 9:00 AM*
+
+**开放时间** （工作日 8:00-22:00）
+
+- 主馆与东海岸馆同步开放。
+
+**续借规则** （每人限续2次）
+
+- 到期前 5 天内可自助续借。
+
+**参与方式** （超简单！）
+
+- 在线提交预约申请。
+
+审核：图书馆将在 3 个工作日内完成审核并发送短信通知。
+
+来源：本规则依据《汕头大学图书馆读者服务手册》制定。
+
+请提前预约使用。
+
+文案：学科服务部
+
+排版：李某某
+
+审核：王馆员
+
+来源：汕头大学图书馆
+
+Read more
+"""
+        res = clean_obsidian_clipper_markdown(raw)
+        # Genuine parenthetical rules must NOT be dropped.
+        self.assertIn("**开放时间** （工作日 8:00-22:00）", res.body_markdown)
+        self.assertIn("**续借规则** （每人限续2次）", res.body_markdown)
+        # Casual hype parenthetical still promotes cleanly.
+        self.assertIn("## 参与方式", res.body_markdown)
+        self.assertNotIn("超简单", res.body_markdown)
+        # Body lines starting with 审核：/来源： outside footer must be preserved.
+        self.assertIn("审核：图书馆将在 3 个工作日内完成审核并发送短信通知。", res.body_markdown)
+        self.assertIn("来源：本规则依据《汕头大学图书馆读者服务手册》制定。", res.body_markdown)
+        # Footer editorial credit block must still be stripped.
+        self.assertNotIn("文案：学科服务部", res.body_markdown)
+        self.assertNotIn("排版：李某某", res.body_markdown)
+        self.assertNotIn("审核：王馆员", res.body_markdown)
+        self.assertNotIn("来源：汕头大学图书馆", res.body_markdown)
+        self.assertNotIn("Read more", res.body_markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

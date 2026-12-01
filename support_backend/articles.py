@@ -7,14 +7,16 @@ frontmatter in an isolated directory for future RAG ingestion.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 from typing import Any
 
@@ -22,8 +24,30 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from html_to_markdown import ConversionOptions, InlineDataMedia, convert as html_to_md_convert
 import yaml
 
+from .shared import atomic_write_text
+
+_LOGGER = logging.getLogger(__name__)
+
 
 UTC_PLUS_8 = timezone(timedelta(hours=8))
+
+MANIFEST_STATE_STAGED = "staged"
+MANIFEST_STATE_EDITED = "edited"
+MANIFEST_STATE_PROMOTED = "promoted"
+MANIFEST_STATE_DELETED = "deleted"
+_TOMBSTONE_STATES = frozenset({MANIFEST_STATE_DELETED, MANIFEST_STATE_PROMOTED})
+_VALID_MANIFEST_STATES = frozenset(
+    {
+        MANIFEST_STATE_STAGED,
+        MANIFEST_STATE_EDITED,
+        MANIFEST_STATE_PROMOTED,
+        MANIFEST_STATE_DELETED,
+    }
+)
+
+
+class ArticleArchiveError(RuntimeError):
+    """Raised when the article archive manifest is corrupt or unreadable."""
 
 _NOISE_TAGS = frozenset(
     {
@@ -74,9 +98,12 @@ _WECHAT_CHROME_PATTERNS = (
 )
 
 _HIDDEN_STYLE_RE = re.compile(
-    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\s*(?:px|em|rem|%)?\s*(?:;|!|$)))",
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden)",
     re.IGNORECASE,
 )
+_FONT_SIZE_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?|\.\d+)\s*([a-z%]*)$")
+_RELATIVE_FONT_UNITS = frozenset({"em", "%", "ex", "ch", "lh"})
+_INHERIT_FONT_KEYWORDS = frozenset({"inherit", "unset", "smaller", "larger"})
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _EMPTY_MD_LINK_RE = re.compile(r"\[\s*\]\([^)]*\)")
@@ -321,6 +348,81 @@ def _is_hidden_tag(tag: Tag) -> bool:
     return False
 
 
+def _inline_font_size_state(style: object) -> str | None:
+    """Classify an inline ``style`` attribute's ``font-size`` as ``zero``, ``positive``, ``inherit``, or ``None``."""
+    if not isinstance(style, str) or "font-size" not in style.lower():
+        return None
+    chosen_val: str | None = None
+    chosen_important = False
+    for declaration in style.split(";"):
+        if ":" not in declaration:
+            continue
+        prop, raw_val = declaration.split(":", 1)
+        if prop.strip().lower() != "font-size":
+            continue
+        val_clean = raw_val.strip().lower()
+        if not val_clean:
+            continue
+        is_important = False
+        if "!important" in val_clean:
+            val_clean = val_clean.replace("!important", "").strip()
+            is_important = True
+        if not val_clean:
+            continue
+        if is_important or not chosen_important:
+            chosen_val = val_clean
+            chosen_important = is_important
+    if chosen_val is None:
+        return None
+    if chosen_val in _INHERIT_FONT_KEYWORDS:
+        return "inherit"
+    num_match = _FONT_SIZE_NUM_RE.match(chosen_val)
+    if num_match is not None:
+        num = float(num_match.group(1))
+        unit = num_match.group(2)
+        if num == 0.0:
+            return "zero"
+        if unit in _RELATIVE_FONT_UNITS:
+            return "inherit"
+        return "positive"
+    return "positive"
+
+
+def _strip_zero_font_size_content(root: Tag) -> None:
+    """Strip text nodes and empty subtrees under effective CSS ``font-size: 0``.
+
+    Preserves containers (e.g. Xiumi ``<section style="font-size: 0">``) whose
+    descendants reset ``font-size`` to a positive value.
+    """
+    stack: list[tuple[Tag, bool, bool]] = [(root, False, False)]
+    while stack:
+        node, effective_zero, visited = stack.pop()
+        if visited:
+            if (
+                effective_zero
+                and node is not root
+                and node.parent is not None
+                and not node.get_text(strip=True)
+            ):
+                node.decompose()
+            continue
+
+        stack.append((node, effective_zero, True))
+        for child in reversed(list(node.contents)):
+            if isinstance(child, NavigableString):
+                if effective_zero and not isinstance(child, Comment):
+                    child.extract()
+            elif isinstance(child, Tag):
+                fs_state = _inline_font_size_state(child.get("style"))
+                if fs_state == "zero":
+                    child_zero = True
+                elif fs_state == "positive":
+                    child_zero = False
+                else:
+                    child_zero = effective_zero
+                stack.append((child, child_zero, False))
+
+
 def _is_wechat_chrome_text(text: str) -> bool:
     normalized = text.strip().strip("*_~` ")
     if not normalized:
@@ -365,6 +467,8 @@ def _preprocess_wechat_html(html: str) -> str:
         name = (tag.name or "").lower()
         if name in _NOISE_TAGS or _is_hidden_tag(tag):
             tag.decompose()
+
+    _strip_zero_font_size_content(soup)
 
     # Clean zero-width characters and non-breaking spaces in text nodes.
     for text_node in list(soup.find_all(string=True)):
@@ -587,23 +691,27 @@ def safe_article_filename(article: CleanedArticle) -> str:
     return f"{date_prefix}_{key_hash}_{slug}.md"
 
 
-def _atomic_write_text(path: Path, content: str, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+_ARCHIVE_LOCKS_GUARD = threading.Lock()
+_ARCHIVE_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def get_article_archive_lock(root_dir: Path) -> threading.RLock:
+    """Return the process-wide reentrant lock for a resolved article archive directory."""
+    key = Path(root_dir).resolve()
+    with _ARCHIVE_LOCKS_GUARD:
+        lock = _ARCHIVE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ARCHIVE_LOCKS[key] = lock
+        return lock
+
+
+def _active_manifest_count(entries: dict[str, dict[str, Any]]) -> int:
+    return sum(
+        1
+        for item in entries.values()
+        if str(item.get("state") or MANIFEST_STATE_STAGED).strip().lower() not in _TOMBSTONE_STATES
+    )
 
 
 class ArticleArchiveStore:
@@ -613,8 +721,14 @@ class ArticleArchiveStore:
         self.root_dir = Path(root_dir)
         self.manifest_path = self.root_dir / "manifest.json"
         self.runs_log_path = self.root_dir / "sync-runs.jsonl"
-        self._lock = threading.Lock()
+        self._lock = get_article_archive_lock(self.root_dir)
         self._ensure_dir()
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Acquire the per-directory archive lock shared across sync and dashboard mutations."""
+        with self._lock:
+            yield
 
     def _ensure_dir(self) -> None:
         self.root_dir.mkdir(parents=True, exist_ok=True)
@@ -628,11 +742,17 @@ class ArticleArchiveStore:
             return {}
         try:
             raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            _LOGGER.error("Corrupt or unreadable article manifest at %s: %s", self.manifest_path, exc)
+            raise ArticleArchiveError(
+                f"corrupt or unreadable article manifest at {self.manifest_path}: {exc}"
+            ) from exc
         entries = raw.get("articles") if isinstance(raw, dict) else None
         if not isinstance(entries, dict):
-            return {}
+            _LOGGER.error("Invalid article manifest structure at %s", self.manifest_path)
+            raise ArticleArchiveError(
+                f"invalid article manifest structure at {self.manifest_path}"
+            )
         return {
             str(key): dict(val)
             for key, val in entries.items()
@@ -643,14 +763,136 @@ class ArticleArchiveStore:
         payload = {
             "schema_version": 1,
             "updated_at": _now_utc8_iso(),
-            "count": len(entries),
+            "count": _active_manifest_count(entries),
             "articles": entries,
         }
-        _atomic_write_text(
+        atomic_write_text(
             self.manifest_path,
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
             mode=0o600,
         )
+
+    def load_manifest(self) -> dict[str, dict[str, Any]]:
+        """Return a shallow copy of the manifest entries under the archive lock."""
+        with self._lock:
+            return self._load_manifest_unlocked()
+
+    def upsert_staged_entries(self, new_entries: dict[str, dict[str, Any]]) -> None:
+        """Atomically merge uploaded/staged entries into ``manifest.json`` under the archive lock."""
+        if not new_entries:
+            return
+        with self._lock:
+            self._ensure_dir()
+            manifest = self._load_manifest_unlocked()
+            for doc_key, entry in new_entries.items():
+                if not isinstance(doc_key, str) or not isinstance(entry, dict):
+                    continue
+                record = dict(entry)
+                state = str(record.get("state") or MANIFEST_STATE_STAGED).strip().lower()
+                record["state"] = state if state in _VALID_MANIFEST_STATES else MANIFEST_STATE_STAGED
+                manifest[doc_key] = record
+            self._save_manifest_unlocked(manifest)
+
+    def mark_files_state(self, filenames: Sequence[str], *, state: str) -> int:
+        """Transition manifest entries matching ``filenames`` to ``state`` (tombstone or status)."""
+        clean_state = str(state or "").strip().lower()
+        if clean_state not in _VALID_MANIFEST_STATES:
+            raise ValueError(f"unsupported manifest state: {state!r}")
+        target_names = {
+            Path(str(name)).name
+            for name in filenames
+            if isinstance(name, str) and name.strip()
+        }
+        if not target_names:
+            return 0
+        now_iso = _now_utc8_iso()
+        with self._lock:
+            if not self.manifest_path.is_file():
+                return 0
+            manifest = self._load_manifest_unlocked()
+            changed = 0
+            for entry in manifest.values():
+                if entry.get("filename") in target_names:
+                    entry["state"] = clean_state
+                    entry["updated_at"] = now_iso
+                    if clean_state == MANIFEST_STATE_DELETED:
+                        entry["deleted_at"] = now_iso
+                    elif clean_state == MANIFEST_STATE_PROMOTED:
+                        entry["promoted_at"] = now_iso
+                    changed += 1
+            if changed:
+                self._save_manifest_unlocked(manifest)
+            return changed
+
+    def mark_file_deleted(self, filename: str) -> bool:
+        """Write a ``deleted`` tombstone in ``manifest.json`` for ``filename`` under lock."""
+        return self.mark_files_state((filename,), state=MANIFEST_STATE_DELETED) > 0
+
+    def mark_files_deleted(self, filenames: Sequence[str]) -> int:
+        """Write ``deleted`` tombstones in ``manifest.json`` for ``filenames`` under lock."""
+        return self.mark_files_state(filenames, state=MANIFEST_STATE_DELETED)
+
+    def mark_file_promoted(self, filename: str) -> bool:
+        """Write a ``promoted`` tombstone in ``manifest.json`` for ``filename`` under lock."""
+        return self.mark_files_state((filename,), state=MANIFEST_STATE_PROMOTED) > 0
+
+    def mark_files_promoted(self, filenames: Sequence[str]) -> int:
+        """Write ``promoted`` tombstones in ``manifest.json`` for ``filenames`` under lock."""
+        return self.mark_files_state(filenames, state=MANIFEST_STATE_PROMOTED)
+
+    def mark_file_edited(
+        self,
+        filename: str,
+        *,
+        title: str,
+        source: str,
+        author: str,
+        published: str,
+        content_sha256: str,
+        empty_content: bool,
+        char_count: int,
+    ) -> dict[str, Any]:
+        """Record a manual dashboard edit in ``manifest.json`` under lock so sync preserves it."""
+        clean_name = Path(str(filename)).name
+        now_iso = _now_utc8_iso()
+        with self._lock:
+            self._ensure_dir()
+            manifest = self._load_manifest_unlocked()
+            matched_key: str | None = None
+            existing_meta: dict[str, Any] = {}
+            for key, val in manifest.items():
+                if val.get("filename") == clean_name:
+                    state = str(val.get("state") or MANIFEST_STATE_STAGED).strip().lower()
+                    if state not in _TOMBSTONE_STATES:
+                        matched_key = key
+                        existing_meta = dict(val)
+                        break
+                    if matched_key is None:
+                        matched_key = key
+                        existing_meta = dict(val)
+
+            doc_key = matched_key or f"local_file:{clean_name}"
+            origin_source = str(existing_meta.get("origin_source") or "local_file")
+            updated_entry: dict[str, Any] = {
+                **existing_meta,
+                "doc_key": doc_key,
+                "title": title,
+                "source": source,
+                "author": author,
+                "published": published,
+                "origin_source": origin_source,
+                "content_sha256": content_sha256,
+                "empty_content": bool(empty_content),
+                "char_count": int(char_count),
+                "filename": clean_name,
+                "fetched_at": str(existing_meta.get("fetched_at") or now_iso),
+                "updated_at": now_iso,
+                "edited_at": now_iso,
+                "state": MANIFEST_STATE_EDITED,
+            }
+            manifest[doc_key] = updated_entry
+            self._save_manifest_unlocked(manifest)
+            return dict(updated_entry)
 
     def _append_run_log_unlocked(self, record: dict[str, Any]) -> None:
         self._ensure_dir()
@@ -733,10 +975,35 @@ class ArticleArchiveStore:
                     continue
                 seen_in_batch.add(raw_article.doc_key)
 
+                existing = manifest.get(raw_article.doc_key)
+                if existing is not None:
+                    existing_state = str(existing.get("state") or MANIFEST_STATE_STAGED).strip().lower()
+                    if existing_state in _TOMBSTONE_STATES:
+                        skipped += 1
+                        processed.append(
+                            {
+                                "doc_key": raw_article.doc_key,
+                                "title": raw_article.title or str(existing.get("title") or ""),
+                                "filename": str(existing.get("filename") or ""),
+                                "status": f"skipped_{existing_state}",
+                            }
+                        )
+                        continue
+                    if existing_state == MANIFEST_STATE_EDITED:
+                        skipped += 1
+                        processed.append(
+                            {
+                                "doc_key": raw_article.doc_key,
+                                "title": str(existing.get("title") or raw_article.title),
+                                "filename": str(existing.get("filename") or ""),
+                                "status": "skipped_edited",
+                            }
+                        )
+                        continue
+
                 cleaned = render_article_markdown(raw_article, fetched_at=fetched_at)
                 filename = safe_article_filename(cleaned)
                 target_path = self.root_dir / filename
-                existing = manifest.get(cleaned.doc_key)
 
                 if (
                     existing is not None
@@ -756,7 +1023,7 @@ class ArticleArchiveStore:
                     )
                     continue
 
-                _atomic_write_text(target_path, cleaned.markdown_text, mode=0o600)
+                atomic_write_text(target_path, cleaned.markdown_text, mode=0o600)
                 if existing is not None:
                     old_filename = existing.get("filename")
                     if (
@@ -764,7 +1031,7 @@ class ArticleArchiveStore:
                         and old_filename
                         and old_filename != filename
                     ):
-                        old_path = (self.root_dir / Path(old_filename).name)
+                        old_path = self.root_dir / Path(old_filename).name
                         if old_path.is_file():
                             try:
                                 old_path.unlink()
@@ -792,6 +1059,7 @@ class ArticleArchiveStore:
                     "char_count": len(cleaned.body_markdown),
                     "filename": filename,
                     "fetched_at": cleaned.fetched_at,
+                    "state": MANIFEST_STATE_STAGED,
                 }
                 processed.append(
                     {
@@ -807,6 +1075,7 @@ class ArticleArchiveStore:
             if created or updated or not self.manifest_path.is_file():
                 self._save_manifest_unlocked(manifest)
 
+            active_total = _active_manifest_count(manifest)
             self._append_run_log_unlocked(
                 {
                     "ts": fetched_at,
@@ -816,7 +1085,7 @@ class ArticleArchiveStore:
                     "updated": updated,
                     "unchanged": unchanged,
                     "skipped": skipped,
-                    "total_stored": len(manifest),
+                    "total_stored": active_total,
                 }
             )
 
@@ -825,7 +1094,7 @@ class ArticleArchiveStore:
                 updated=updated,
                 unchanged=unchanged,
                 skipped=skipped,
-                total_stored=len(manifest),
+                total_stored=active_total,
                 articles_dir=str(self.root_dir),
                 processed=processed,
             )
@@ -835,10 +1104,16 @@ class ArticleArchiveStore:
         *,
         limit: int = 50,
         include_empty: bool = True,
+        include_tombstones: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             manifest = self._load_manifest_unlocked()
-        all_items = list(manifest.values())
+        all_items = [
+            item
+            for item in manifest.values()
+            if include_tombstones
+            or str(item.get("state") or MANIFEST_STATE_STAGED).strip().lower() not in _TOMBSTONE_STATES
+        ]
         all_items.sort(
             key=lambda item: (
                 int(item.get("update_timestamp") or 0),

@@ -11,10 +11,13 @@ from types import SimpleNamespace
 
 from fastapi import FastAPI
 
+from support_backend.articles import ArticleArchiveStore
 from support_backend.dashboard import create_dashboard_router
 from support_backend.dashboard_rag import (
+    RAG_DOCS_EXTRA_CSS,
     delete_staged_markdown_file,
     load_rag_document_inventory,
+    save_edited_staged_markdown_file,
     save_uploaded_markdown_files,
     validate_preset_markdown,
     validate_staged_markdown,
@@ -909,6 +912,152 @@ class DashboardRagTests(unittest.TestCase):
         self.assertIn("固定答案卡片已通过 Markdown 校验并保存，已热重载生效。", after_list.text)
         self.assertIn("动态热更", after_list.text)
         self.assertIn("周日几点开馆", after_list.text)
+
+    def test_malformed_yaml_and_non_utf8_md_do_not_crash_rag_listing(self):
+        # Write broken YAML and invalid UTF-8 files across Tier 2, Preset, Background, and Staged.
+        (self.corpus_dir / "0. 坏掉的语料.md").write_text(
+            "---\ntitle: [unclosed\n---\n\n正文。\n",
+            encoding="utf-8",
+        )
+        (self.corpus_dir / "0. 非UTF8语料.md").write_bytes(b"\xff\xfe\x80\x81invalid")
+        (self.corpus_dir / "1. 坏掉的卡片.md").write_text(
+            "---\nid: broken-card\ntitle: [unclosed\n---\n\n正文。\n",
+            encoding="utf-8",
+        )
+        (self.corpus_dir / "9. 非UTF8背景.md").write_bytes(b"\x80\x81\x82")
+        (self.staged_dir / "2026-11-30_bad_yaml.md").write_text(
+            "---\ntitle: [broken\n---\n\n正文。\n",
+            encoding="utf-8",
+        )
+        (self.staged_dir / "2026-11-30_bad_utf8.md").write_bytes(b"\xff\xfe\x00\x80")
+
+        # Raw upload with malformed YAML frontmatter must also not crash.
+        raw_bad = save_uploaded_markdown_files(
+            self.staged_dir,
+            [("bad_upload.md", b"---\ntitle: [broken\n---\n\nbody text\n")],
+            clean_obsidian=False,
+        )
+        self.assertEqual(raw_bad["saved"], 1)
+
+        resp = self.client.https_request("GET", "/dashboard/admin/rag", headers=self.admin_auth)
+        self.assertEqual(resp.status_code, 200)
+        # Healthy documents still render cleanly.
+        self.assertIn("0. 常见问题.md", resp.text)
+        self.assertIn("开馆时间", resp.text)
+        self.assertIn("本馆简介", resp.text)
+        # Broken documents render with safe error badges instead of crashing 500.
+        self.assertIn("YAML Frontmatter 解析失败", resp.text)
+        self.assertIn("非 UTF-8 编码，无法读取", resp.text)
+        self.assertIn("0. 坏掉的语料.md", resp.text)
+        self.assertIn("1. 坏掉的卡片.md", resp.text)
+        self.assertIn("2026-11-30_bad_utf8.md", resp.text)
+
+    def test_editing_empty_content_staged_article_clears_flag_makes_promotable_and_resists_resync(self):
+        store = ArticleArchiveStore(self.staged_dir)
+        batch = {
+            "origin_source": "freepublish",
+            "items": [
+                {
+                    "article_id": "pub-poster-1",
+                    "update_time": 1764460800,
+                    "content": {
+                        "news_item": [
+                            {
+                                "title": "讲座海报通知",
+                                "author": "汕大图书馆",
+                                "content": "<p><img data-src='https://mmbiz.qpic.cn/p.png'/></p>",
+                                "url": "https://mp.weixin.qq.com/s/poster-edit",
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+        summary = store.ingest_payload(batch)
+        fname = summary.processed[0]["filename"]
+
+        # Before editing: marked empty_content=True, not promotable.
+        inv_before = load_rag_document_inventory(
+            corpus_dir=self.corpus_dir,
+            dynamic_presets_dir=self.dynamic_presets_dir,
+            index_dir=self.index_dir,
+            staged_dir=self.staged_dir,
+        )
+        self.assertEqual(len(inv_before.staged_docs), 1)
+        self.assertTrue(inv_before.staged_docs[0].empty_content)
+
+        # Librarian appends real body text without manually touching `empty_content: true`.
+        original_md = (self.staged_dir / fname).read_text(encoding="utf-8")
+        self.assertIn("empty_content: true", original_md)
+        edited_md = original_md + "\n## 讲座安排\n\n本周五下午 3 点在图书馆报告厅举行。\n"
+        ok, validation = save_edited_staged_markdown_file(self.staged_dir, fname, edited_md)
+        self.assertTrue(ok)
+        self.assertIsNotNone(validation)
+
+        # Frontmatter on disk must now have empty_content: false, and article is promotable.
+        updated_disk = (self.staged_dir / fname).read_text(encoding="utf-8")
+        self.assertIn("empty_content: false", updated_disk)
+        self.assertNotIn("empty_content: true", updated_disk)
+
+        inv_after = load_rag_document_inventory(
+            corpus_dir=self.corpus_dir,
+            dynamic_presets_dir=self.dynamic_presets_dir,
+            index_dir=self.index_dir,
+            staged_dir=self.staged_dir,
+        )
+        self.assertFalse(inv_after.staged_docs[0].empty_content)
+
+        page = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=staged", headers=self.admin_auth
+        )
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('action="/dashboard/admin/rag/staged/promote"', page.text)
+
+        # Subsequent WeChat re-sync must NOT overwrite the librarian's edits.
+        resync = store.ingest_payload(batch)
+        self.assertEqual((resync.created, resync.updated, resync.skipped), (0, 0, 1))
+        self.assertIn("本周五下午 3 点在图书馆报告厅举行", (self.staged_dir / fname).read_text(encoding="utf-8"))
+
+        # Deleting via dashboard writes a deleted tombstone so re-sync does not resurrect it.
+        self.assertTrue(delete_staged_markdown_file(self.staged_dir, fname))
+        resync_after_del = store.ingest_payload(batch)
+        self.assertEqual((resync_after_del.created, resync_after_del.updated, resync_after_del.skipped), (0, 0, 1))
+        self.assertEqual(list(self.staged_dir.glob("*.md")), [])
+
+    def test_validate_preset_markdown_allows_hr_and_numeric_ref_blocks_js_autolink_and_dead_css_removed(self):
+        catalog = PresetCatalog.from_corpus_dirs(self.corpus_dir, self.dynamic_presets_dir)
+        valid_md = (
+            "---\n"
+            'id: "opening-hours"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            'applicability: "常规开馆时间"\n'
+            "---\n"
+            "#102 自习室开放时间为 8:00-22:30。\n\n"
+            "***\n\n"
+            "请前往 #102 或二楼阅览区。\n"
+        )
+        ok_res = validate_preset_markdown(valid_md, expected_preset_id="opening-hours", catalog=catalog)
+        self.assertTrue(ok_res.ok, ok_res.errors)
+
+        js_autolink_md = (
+            "---\n"
+            'id: "opening-hours"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            'applicability: "测试"\n'
+            "---\n"
+            "点击 <javascript:alert(1)> 查看详情。\n"
+            "或 [点此](<javascript:alert(2)>)\n"
+        )
+        bad_res = validate_preset_markdown(js_autolink_md, expected_preset_id="opening-hours", catalog=catalog)
+        self.assertFalse(bad_res.ok)
+        self.assertTrue(any("javascript:" in err for err in bad_res.errors))
+
+        self.assertNotIn(".rag-doc-meta", RAG_DOCS_EXTRA_CSS)
+        self.assertNotIn(".rag-applicability", RAG_DOCS_EXTRA_CSS)
 
 
 if __name__ == "__main__":
