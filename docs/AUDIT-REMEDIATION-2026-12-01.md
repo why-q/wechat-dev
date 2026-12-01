@@ -33,3 +33,8 @@
 
 - 全部 6 个并行 `git worktree` 分支已完成单测并无冲突合入 `master`，临时 worktree 均已清理。
 - 回归验证：`rag-poc/.venv/bin/python -m unittest discover -s tests` **351/351 OK**，`PYTHONPATH=rag-poc rag-poc/.venv/bin/python -m unittest discover -s rag-poc/tests` **31/31 OK**，`rag-poc/.venv/bin/python -m support_backend eval --layer deterministic` **60/60 Filter, 54/54 Alias, 0 Validation Errors**。
+
+## 次轮剩余 20 项清理完成状态（2026-12-01）
+
+- 已完成 `support_backend/__init__.py` PEP 562 懒加载及共享 HTML/提示工具统一，并在 4 条并行 `git worktree` 中完成剩余全部 20 项修复且无冲突合入 `master`，临时 worktree 全部移除。
+- 最终全量验证：`rag-poc/.venv/bin/python -m unittest discover -s tests` **379/379 OK**，`PYTHONPATH=rag-poc rag-poc/.venv/bin/python -m unittest discover -s rag-poc/tests` **33/33 OK**，`rag-poc/.venv/bin/python -m support_backend eval --layer deterministic` **60/60 Filter, 54/54 Alias, 0 Validation Errors**，`nginx -t` 通过。

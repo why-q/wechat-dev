@@ -26,7 +26,11 @@ from .auth import (
     verify_password,
 )
 from .filters import FilterDecision, is_reader_closing_ack
-from .notifications import classify_notification_reason, truncate_notification_text
+from .notifications import (
+    build_case_target_url,
+    classify_notification_reason,
+    truncate_notification_text,
+)
 from .schema import (
     SCHEMA_SQL as _SCHEMA_SQL,
     SCHEMA_VERSION,
@@ -4946,7 +4950,7 @@ class SupportStore:
                             ),
                             "created_hm": created_dt.strftime("%H:%M"),
                             "created_at_utc": str(row["created_at_utc"] or ""),
-                            "target_url": f"/dashboard/librarian?view=cases#case-{case_id}",
+                            "target_url": build_case_target_url(case_id),
                         }
                     )
                 if has_more and items:
