@@ -10,19 +10,27 @@ Inspects all knowledge layers without invoking embedding/LLM APIs:
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import html
 import json
-import os
+import logging
 from pathlib import Path
 import re
-import tempfile
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from .articles import _COLLAPSE_DASH_RE, _SAFE_SLUG_STRIP_RE, _normalize_article_url
+from .articles import (
+    ArticleArchiveStore,
+    MANIFEST_STATE_DELETED,
+    MANIFEST_STATE_PROMOTED,
+    MANIFEST_STATE_STAGED,
+    _COLLAPSE_DASH_RE,
+    _SAFE_SLUG_STRIP_RE,
+    _TOMBSTONE_STATES,
+    _normalize_article_url,
+)
 from .knowledge import _chunk_sections_pure_python
 from .obsidian_cleaner import (
     clean_obsidian_clipper_markdown,
@@ -31,27 +39,45 @@ from .obsidian_cleaner import (
 from .presets import (
     PresetCatalog,
     PresetDocument,
+    _extract_preset_id,
     _fallback_parse_yaml_mapping,
     normalize_alias_text,
     render_preset_markdown,
     split_frontmatter,
     write_dynamic_preset,
 )
+from .shared import atomic_write_text
+
+_LOGGER = logging.getLogger(__name__)
 
 try:
     import yaml as _yaml
 except ModuleNotFoundError:  # pragma: no cover - root venv without PyYAML
     _yaml = None
 
+_YAML_ERRORS: tuple[type[BaseException], ...] = (_yaml.YAMLError,) if _yaml is not None else ()
+_FILE_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    *_YAML_ERRORS,
+    UnicodeDecodeError,
+    OSError,
+    ValueError,
+)
+
 _STRICT_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
 _FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
-_HEADING_NO_SPACE_RE = re.compile(r"^(#{1,6})([^\s#])")
+_HEADING_NO_SPACE_RE = re.compile(r"^(?:##{1,5}[^\s#]|#[^\s#\d])")
 _HEADING_TOO_DEEP_RE = re.compile(r"^#{7,}(?:\s|$)")
+_THEMATIC_BREAK_ASTERISK_RE = re.compile(r"^[ \t]{0,3}(?:\*[ \t]*){3,}$")
 _INLINE_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
 _MD_LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)]*)\)")
+_UNSAFE_AUTOLINK_RE = re.compile(r"<\s*(?:javascript|data|vbscript)\s*:[^>]*>", re.IGNORECASE)
 _DANGEROUS_HTML_RE = re.compile(r"<\s*/?\s*(script|iframe|style|object|embed)\b", re.IGNORECASE)
 _PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
 _TABLE_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
+_FM_EMPTY_CONTENT_TRUE_RE = re.compile(
+    r"^([ \t]*empty_content[ \t]*:[ \t]*)(?:true|yes|on)([ \t]*(?:#.*)?)$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 MAX_PRESET_FILE_BYTES = 64 * 1024
 _MAX_PRESET_WECHAT_BYTES = 1800
@@ -363,35 +389,6 @@ RAG_DOCS_EXTRA_CSS: str = """
   color: var(--ochre);
 }
 
-.rag-doc-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 12px;
-  margin-top: 5px;
-  font-size: 12.5px;
-  color: var(--muted);
-}
-
-.rag-doc-meta code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  color: var(--body-ink);
-  background: var(--surface-tint);
-  padding: 1px 5px;
-  border-radius: 3px;
-}
-
-.rag-doc-meta a {
-  color: var(--green);
-  text-decoration: none;
-  word-break: break-all;
-}
-
-.rag-doc-meta a:hover {
-  text-decoration: underline;
-}
-
 .rag-source-link {
   display: inline-flex;
   align-items: center;
@@ -430,12 +427,6 @@ RAG_DOCS_EXTRA_CSS: str = """
   background: var(--surface-tint);
   border: 1px solid var(--rule);
   color: var(--body-ink);
-}
-
-.rag-applicability {
-  margin: 4px 0 0;
-  font-size: 12.5px;
-  color: var(--muted);
 }
 
 .rag-doc-tabs {
@@ -903,6 +894,7 @@ class RagTier2Doc:
     chunks: tuple[RagChunkCard, ...]
     indexed: bool
     is_dynamic: bool = False
+    parse_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -918,6 +910,7 @@ class RagPresetCard:
     char_count: int
     body_text: str
     raw_markdown: str
+    parse_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -931,6 +924,7 @@ class RagBackgroundDoc:
     byte_size: int
     raw_markdown: str
     is_dynamic: bool = False
+    parse_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -947,6 +941,7 @@ class RagStagedDoc:
     empty_content: bool
     raw_markdown: str
     preview_chunks: tuple[RagChunkCard, ...]
+    parse_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -1059,6 +1054,241 @@ def _preview_chunks_for_markdown(
     )
 
 
+def _describe_file_parse_error(exc: BaseException) -> str:
+    if isinstance(exc, UnicodeDecodeError):
+        return "非 UTF-8 编码，无法读取"
+    if _yaml is not None and isinstance(exc, _yaml.YAMLError):
+        return "YAML Frontmatter 解析失败"
+    if isinstance(exc, ValueError):
+        return "文档格式异常"
+    return "文件读取失败"
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _has_real_staged_body(body: str, title: str) -> bool:
+    """Return True if ``body`` has meaningful content beyond a bare ``# <title>`` heading."""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if not lines:
+        return False
+    if len(lines) == 1 and lines[0].startswith("# "):
+        heading_text = lines[0][2:].strip()
+        if title and heading_text == title.strip():
+            return False
+    return True
+
+
+def _clear_empty_content_frontmatter(markdown_text: str, *, title: str) -> tuple[str, bool]:
+    """Rewrite ``empty_content: true`` to ``false`` in frontmatter when real body text exists."""
+    fm_match = _STRICT_FRONTMATTER_RE.match(markdown_text)
+    if fm_match is None:
+        return markdown_text, False
+    raw_yaml = fm_match.group(1)
+    body = markdown_text[fm_match.end() :]
+    if not _has_real_staged_body(body.strip(), title):
+        return markdown_text, False
+
+    parsed: object
+    if _yaml is not None:
+        try:
+            parsed = _yaml.safe_load(raw_yaml)
+        except _yaml.YAMLError:
+            return markdown_text, False
+    else:
+        parsed = _fallback_parse_yaml_mapping(raw_yaml)
+    if not isinstance(parsed, dict):
+        return markdown_text, False
+    raw_flag = parsed.get("empty_content")
+    is_marked_empty = raw_flag is True or (
+        isinstance(raw_flag, str) and raw_flag.strip().lower() in {"true", "yes", "on"}
+    )
+    if not is_marked_empty:
+        return markdown_text, False
+
+    replaced_yaml, count = _FM_EMPTY_CONTENT_TRUE_RE.subn(r"\g<1>false\g<2>", raw_yaml, count=1)
+    used_yaml = replaced_yaml
+    if count == 0:
+        if _yaml is not None:
+            updated_meta = dict(parsed)
+            updated_meta["empty_content"] = False
+            used_yaml = _yaml.safe_dump(
+                updated_meta,
+                allow_unicode=True,
+                sort_keys=False,
+                default_flow_style=False,
+            ).strip()
+        else:
+            return markdown_text, False
+    elif _yaml is not None:
+        try:
+            verify = _yaml.safe_load(replaced_yaml)
+        except _yaml.YAMLError:
+            verify = None
+        if not isinstance(verify, dict) or verify.get("empty_content") is not False:
+            updated_meta = dict(parsed)
+            updated_meta["empty_content"] = False
+            used_yaml = _yaml.safe_dump(
+                updated_meta,
+                allow_unicode=True,
+                sort_keys=False,
+                default_flow_style=False,
+            ).strip()
+
+    header_prefix = markdown_text[: fm_match.start(1)]
+    header_suffix = markdown_text[fm_match.end(1) : fm_match.end()]
+    return f"{header_prefix}{used_yaml}{header_suffix}{body}", True
+
+
+def _preset_doc_to_card(preset: PresetDocument) -> RagPresetCard:
+    preset_path = Path(preset.source_path) if getattr(preset, "source_path", None) else None
+    raw_text = ""
+    if preset_path is not None and preset_path.is_file():
+        try:
+            raw_text = preset_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raw_text = preset.body
+    else:
+        raw_text = preset.body
+    is_dynamic = bool(getattr(preset, "is_dynamic", False))
+    return RagPresetCard(
+        preset_id=preset.preset_id,
+        title=preset.title,
+        aliases=tuple(preset.aliases),
+        applicability=preset.applicability,
+        source_kind="dynamic" if is_dynamic else "static",
+        file_name=preset_path.name if preset_path is not None else f"1. {preset.title}.md",
+        char_count=len(preset.body.strip()),
+        body_text=preset.body,
+        raw_markdown=raw_text,
+    )
+
+
+def _load_presets_safely(
+    corpus_path: Path,
+    dynamic_presets_dir: Path | None,
+) -> tuple[PresetCatalog, list[RagPresetCard]]:
+    """Load `1.*.md` presets without letting one malformed or non-UTF-8 file crash the page."""
+    try:
+        catalog = PresetCatalog.from_corpus_dirs(corpus_path, dynamic_presets_dir)
+        return catalog, [_preset_doc_to_card(preset) for preset in catalog.presets]
+    except _FILE_PARSE_ERRORS as exc:
+        _LOGGER.warning("Falling back to per-file preset scan due to parse error: %s", exc)
+
+    error_cards: list[RagPresetCard] = []
+
+    def _scan_dir(directory: Path | None, *, is_dynamic: bool) -> list[PresetDocument]:
+        if directory is None or not Path(directory).is_dir():
+            return []
+        docs: list[PresetDocument] = []
+        seen_ids: set[str] = set()
+        for md_path in sorted(Path(directory).glob("1.*.md")):
+            raw = ""
+            try:
+                raw = md_path.read_text(encoding="utf-8")
+                meta, body = split_frontmatter(raw)
+                if not body:
+                    continue
+                preset_id = _extract_preset_id(meta, md_path)
+                if preset_id in seen_ids:
+                    raise ValueError(f"Duplicate preset id: {preset_id}")
+                seen_ids.add(preset_id)
+                title = (
+                    str(meta.get("title")).strip()
+                    if isinstance(meta.get("title"), str) and str(meta.get("title")).strip()
+                    else md_path.stem.removeprefix("1.").strip()
+                )
+                raw_aliases = meta.get("aliases") or []
+                aliases = (
+                    tuple(
+                        str(item).strip()
+                        for item in raw_aliases
+                        if isinstance(item, (str, int, float)) and str(item).strip()
+                    )
+                    if isinstance(raw_aliases, list)
+                    else ()
+                )
+                applicability = (
+                    str(meta.get("applicability")).strip()
+                    if isinstance(meta.get("applicability"), str)
+                    else ""
+                )
+                docs.append(
+                    PresetDocument(
+                        preset_id=preset_id,
+                        title=title,
+                        aliases=aliases,
+                        applicability=applicability,
+                        body=body,
+                        source_path=md_path,
+                        is_dynamic=is_dynamic,
+                    )
+                )
+            except _FILE_PARSE_ERRORS as file_exc:
+                _LOGGER.warning("Skipping corrupt preset file %s: %s", md_path, file_exc)
+                error_cards.append(
+                    RagPresetCard(
+                        preset_id=md_path.stem,
+                        title=md_path.stem.removeprefix("1.").strip() or md_path.stem,
+                        aliases=(),
+                        applicability="",
+                        source_kind="dynamic" if is_dynamic else "static",
+                        file_name=md_path.name,
+                        char_count=0,
+                        body_text="",
+                        raw_markdown=raw,
+                        parse_error=_describe_file_parse_error(file_exc),
+                    )
+                )
+        return docs
+
+    static_docs = _scan_dir(corpus_path, is_dynamic=False)
+    dynamic_docs = _scan_dir(dynamic_presets_dir, is_dynamic=True)
+    dynamic_by_id = {doc.preset_id: doc for doc in dynamic_docs}
+    merged: list[PresetDocument] = []
+    replaced_ids: set[str] = set()
+    for doc in static_docs:
+        override = dynamic_by_id.get(doc.preset_id)
+        if override is not None:
+            merged.append(override)
+            replaced_ids.add(doc.preset_id)
+        else:
+            merged.append(doc)
+    for doc in dynamic_docs:
+        if doc.preset_id not in replaced_ids:
+            merged.append(doc)
+
+    accepted_docs: list[PresetDocument] = []
+    seen_norm_aliases: set[str] = set()
+    for doc in merged:
+        doc_norms = {normalize_alias_text(a) for a in doc.aliases if normalize_alias_text(a)}
+        if doc_norms & seen_norm_aliases:
+            error_cards.append(
+                RagPresetCard(
+                    preset_id=doc.preset_id,
+                    title=doc.title,
+                    aliases=doc.aliases,
+                    applicability=doc.applicability,
+                    source_kind="dynamic" if doc.is_dynamic else "static",
+                    file_name=doc.source_path.name,
+                    char_count=len(doc.body.strip()),
+                    body_text=doc.body,
+                    raw_markdown="",
+                    parse_error="触发别名与其他卡片冲突",
+                )
+            )
+            continue
+        seen_norm_aliases.update(doc_norms)
+        accepted_docs.append(doc)
+
+    catalog = PresetCatalog(accepted_docs)
+    return catalog, [_preset_doc_to_card(preset) for preset in catalog.presets] + error_cards
+
+
 def load_rag_document_inventory(
     *,
     corpus_dir: Path,
@@ -1087,12 +1317,20 @@ def load_rag_document_inventory(
     background_docs: list[RagBackgroundDoc] = []
     for file_name in sorted(merged_corpus_files):
         path, is_dynamic = merged_corpus_files[file_name]
-        try:
-            raw_text = path.read_text(encoding="utf-8")
-            byte_size = path.stat().st_size
-        except OSError:
+        if not (path.name.startswith("0.") or path.name.startswith("9.")):
             continue
-        fm, body = split_frontmatter(raw_text)
+        raw_text = ""
+        byte_size = 0
+        fm: dict[str, Any] = {}
+        body = ""
+        parse_error = ""
+        try:
+            byte_size = path.stat().st_size
+            raw_text = path.read_text(encoding="utf-8")
+            fm, body = split_frontmatter(raw_text)
+        except _FILE_PARSE_ERRORS as exc:
+            _LOGGER.warning("Failed to parse corpus file %s: %s", path, exc)
+            parse_error = _describe_file_parse_error(exc)
         title = str(fm.get("title") or path.stem).strip()
         source_url = str(fm.get("source") or "").strip()
 
@@ -1101,13 +1339,21 @@ def load_rag_document_inventory(
             if live_chunks:
                 chunks = tuple(live_chunks)
                 indexed = True
+            elif parse_error:
+                chunks = ()
+                indexed = False
             else:
-                chunks = _preview_chunks_for_markdown(
-                    body,
-                    doc_title=title,
-                    file_name=path.name,
-                    source_url=source_url,
-                )
+                try:
+                    chunks = _preview_chunks_for_markdown(
+                        body,
+                        doc_title=title,
+                        file_name=path.name,
+                        source_url=source_url,
+                    )
+                except ValueError as exc:
+                    _LOGGER.warning("Failed to preview chunks for %s: %s", path, exc)
+                    chunks = ()
+                    parse_error = _describe_file_parse_error(exc)
                 indexed = False
             tier2_docs.append(
                 RagTier2Doc(
@@ -1121,6 +1367,7 @@ def load_rag_document_inventory(
                     chunks=chunks,
                     indexed=indexed,
                     is_dynamic=is_dynamic,
+                    parse_error=parse_error,
                 )
             )
         elif path.name.startswith("9."):
@@ -1133,35 +1380,11 @@ def load_rag_document_inventory(
                     byte_size=byte_size,
                     raw_markdown=raw_text,
                     is_dynamic=is_dynamic,
+                    parse_error=parse_error,
                 )
             )
 
-    preset_cards: list[RagPresetCard] = []
-    catalog = PresetCatalog.from_corpus_dirs(corpus_path, dynamic_presets_dir)
-    for preset in catalog.presets:
-        preset_path = Path(preset.source_path) if getattr(preset, "source_path", None) else None
-        raw_text = ""
-        if preset_path is not None and preset_path.is_file():
-            try:
-                raw_text = preset_path.read_text(encoding="utf-8")
-            except OSError:
-                raw_text = preset.body
-        else:
-            raw_text = preset.body
-        is_dynamic = bool(getattr(preset, "is_dynamic", False))
-        preset_cards.append(
-            RagPresetCard(
-                preset_id=preset.preset_id,
-                title=preset.title,
-                aliases=tuple(preset.aliases),
-                applicability=preset.applicability,
-                source_kind="dynamic" if is_dynamic else "static",
-                file_name=preset_path.name if preset_path is not None else f"1. {preset.title}.md",
-                char_count=len(preset.body.strip()),
-                body_text=preset.body,
-                raw_markdown=raw_text,
-            )
-        )
+    _, preset_cards = _load_presets_safely(corpus_path, dynamic_presets_dir)
 
     staged_docs: list[RagStagedDoc] = []
     if staged_dir is not None and Path(staged_dir).is_dir():
@@ -1174,26 +1397,36 @@ def load_rag_document_inventory(
                 articles_map = manifest_raw.get("articles") if isinstance(manifest_raw, dict) else None
                 if isinstance(articles_map, dict):
                     for entry in articles_map.values():
-                        if isinstance(entry, dict) and isinstance(entry.get("filename"), str):
-                            manifest_by_file[entry["filename"]] = entry
-            except (OSError, ValueError):
-                pass
+                        if not isinstance(entry, dict) or not isinstance(entry.get("filename"), str):
+                            continue
+                        entry_state = str(entry.get("state") or MANIFEST_STATE_STAGED).strip().lower()
+                        if entry_state in _TOMBSTONE_STATES:
+                            continue
+                        manifest_by_file[entry["filename"]] = entry
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                _LOGGER.warning("Could not read staged manifest at %s: %s", manifest_path, exc)
 
         md_files = sorted(
             (p for p in staged_path.glob("*.md") if p.is_file() and not p.name.startswith(".")),
             key=lambda p: (
                 str(manifest_by_file.get(p.name, {}).get("published") or manifest_by_file.get(p.name, {}).get("update_time") or ""),
-                p.stat().st_mtime,
+                _safe_mtime(p),
             ),
             reverse=True,
         )
         for md_file in md_files:
+            meta = manifest_by_file.get(md_file.name, {})
+            raw_text = ""
+            fm = {}
+            body = ""
+            parse_error = ""
             try:
                 raw_text = md_file.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            fm, body = split_frontmatter(raw_text)
-            meta = manifest_by_file.get(md_file.name, {})
+                fm, body = split_frontmatter(raw_text)
+            except _FILE_PARSE_ERRORS as exc:
+                _LOGGER.warning("Failed to parse staged file %s: %s", md_file, exc)
+                parse_error = _describe_file_parse_error(exc)
+
             title = str(fm.get("title") or meta.get("title") or md_file.stem).strip()
             source_url = str(fm.get("source") or meta.get("source") or "").strip()
             author = str(fm.get("author") or meta.get("author") or "").strip()
@@ -1210,13 +1443,32 @@ def load_rag_document_inventory(
                 fm.get("origin_source") or meta.get("origin_source") or "local_file"
             ).strip()
             clean_body = body.strip()
-            empty_content = bool(fm.get("empty_content", not bool(clean_body)))
-            preview_chunks = _preview_chunks_for_markdown(
-                clean_body,
-                doc_title=title,
-                file_name=md_file.name,
-                source_url=source_url,
-            )
+            if parse_error:
+                empty_content = True
+                preview_chunks: tuple[RagChunkCard, ...] = ()
+            else:
+                has_real_body = _has_real_staged_body(clean_body, title)
+                fm_empty = fm.get("empty_content")
+                if isinstance(fm_empty, bool):
+                    empty_content = (
+                        (fm_empty and not has_real_body)
+                        if fm_empty
+                        else (not bool(clean_body))
+                    )
+                else:
+                    empty_content = not bool(clean_body)
+                try:
+                    preview_chunks = _preview_chunks_for_markdown(
+                        clean_body,
+                        doc_title=title,
+                        file_name=md_file.name,
+                        source_url=source_url,
+                    )
+                except ValueError as exc:
+                    _LOGGER.warning("Failed to preview chunks for staged %s: %s", md_file, exc)
+                    preview_chunks = ()
+                    parse_error = _describe_file_parse_error(exc)
+                    empty_content = True
             staged_docs.append(
                 RagStagedDoc(
                     file_name=md_file.name,
@@ -1229,6 +1481,7 @@ def load_rag_document_inventory(
                     empty_content=empty_content,
                     raw_markdown=raw_text,
                     preview_chunks=preview_chunks,
+                    parse_error=parse_error,
                 )
             )
 
@@ -1244,26 +1497,6 @@ def load_rag_document_inventory(
         index_dir=str(index_dir) if index_dir is not None else "",
         staged_dir=str(staged_dir) if staged_dir is not None else "",
     )
-
-
-def _atomic_write_staged(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _safe_raw_upload_filename(original_name: str, content_sha256: str) -> str:
@@ -1292,25 +1525,11 @@ def save_uploaded_markdown_files(
 
     root = Path(staged_dir)
     root.mkdir(parents=True, exist_ok=True)
-    manifest_path = root / "manifest.json"
-    manifest_articles: dict[str, dict[str, Any]] = {}
-    if manifest_path.is_file():
-        try:
-            raw_m = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(raw_m, dict) and isinstance(raw_m.get("articles"), dict):
-                manifest_articles = {
-                    str(k): dict(v)
-                    for k, v in raw_m["articles"].items()
-                    if isinstance(k, str) and isinstance(v, dict)
-                }
-        except (OSError, ValueError):
-            manifest_articles = {}
 
     now_iso = datetime.now(UTC_PLUS_8).isoformat(timespec="seconds")
-    saved = 0
     skipped = 0
     errors: list[str] = []
-    saved_files: list[str] = []
+    prepared: list[tuple[str, str, str, dict[str, Any]]] = []
 
     for raw_name, raw_bytes in uploads:
         safe_base = Path(str(raw_name or "")).name
@@ -1337,10 +1556,8 @@ def save_uploaded_markdown_files(
         if clean_obsidian:
             cleaned = clean_obsidian_clipper_markdown(decoded, fallback_title=Path(safe_base).stem)
             filename = safe_obsidian_output_filename(cleaned)
-            target_path = root / filename
-            _atomic_write_staged(target_path, cleaned.markdown_text)
             doc_key = f"obsidian_clipper:{filename}"
-            manifest_articles[doc_key] = {
+            entry = {
                 "doc_key": doc_key,
                 "title": cleaned.title,
                 "source": cleaned.source,
@@ -1352,19 +1569,23 @@ def save_uploaded_markdown_files(
                 "char_count": len(cleaned.body_markdown),
                 "filename": filename,
                 "fetched_at": now_iso,
+                "state": MANIFEST_STATE_STAGED,
             }
+            prepared.append((filename, cleaned.markdown_text, doc_key, entry))
         else:
-            fm, body = split_frontmatter(decoded)
+            try:
+                fm, body = split_frontmatter(decoded)
+            except _FILE_PARSE_ERRORS as exc:
+                _LOGGER.warning("Malformed frontmatter in raw upload %s: %s", safe_base, exc)
+                fm, body = {}, decoded
             content_sha256 = hashlib.sha256(decoded.encode("utf-8")).hexdigest()
             filename = _safe_raw_upload_filename(safe_base, content_sha256)
-            target_path = root / filename
             final_text = decoded if decoded.endswith("\n") else (decoded + "\n")
-            _atomic_write_staged(target_path, final_text)
             title = str(fm.get("title") or Path(safe_base).stem).strip()
             source = _normalize_article_url(fm.get("source"))
             published = str(fm.get("published") or fm.get("created") or "").strip()
             doc_key = f"manual_upload:{filename}"
-            manifest_articles[doc_key] = {
+            entry = {
                 "doc_key": doc_key,
                 "title": title,
                 "source": source,
@@ -1376,86 +1597,78 @@ def save_uploaded_markdown_files(
                 "char_count": len(body.strip()),
                 "filename": filename,
                 "fetched_at": now_iso,
+                "state": MANIFEST_STATE_STAGED,
             }
+            prepared.append((filename, final_text, doc_key, entry))
 
-        saved += 1
-        saved_files.append(filename)
-
-    if saved:
-        manifest_payload = {
-            "schema_version": 1,
-            "updated_at": now_iso,
-            "count": len(manifest_articles),
-            "articles": manifest_articles,
-        }
-        _atomic_write_staged(
-            manifest_path,
-            json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
-        )
+    saved_files: list[str] = []
+    if prepared:
+        store = ArticleArchiveStore(root)
+        with store.locked():
+            store.load_manifest()
+            new_entries: dict[str, dict[str, Any]] = {}
+            for filename, final_text, doc_key, entry in prepared:
+                atomic_write_text(root / filename, final_text, mode=0o600)
+                new_entries[doc_key] = entry
+                saved_files.append(filename)
+            store.upsert_staged_entries(new_entries)
 
     return {
-        "saved": saved,
+        "saved": len(saved_files),
         "skipped": skipped,
         "files": saved_files,
         "errors": errors,
     }
 
 
-def delete_staged_markdown_files(staged_dir: Path, filenames: Sequence[str]) -> int:
-    """Safely delete one or more `.md` files inside `staged_dir` and update manifest.json once."""
+def delete_staged_markdown_files(
+    staged_dir: Path,
+    filenames: Sequence[str],
+    *,
+    state: str = MANIFEST_STATE_DELETED,
+) -> int:
+    """Safely delete staged `.md` files and write manifest tombstones under archive lock."""
     root = Path(staged_dir).resolve()
     if not root.is_dir():
         return 0
 
+    store = ArticleArchiveStore(root)
     deleted_names: set[str] = set()
-    for raw_name in filenames:
-        clean_name = str(raw_name or "").strip()
-        if (
-            not clean_name
-            or clean_name in deleted_names
-            or "/" in clean_name
-            or "\\" in clean_name
-            or ".." in clean_name
-            or clean_name.startswith(".")
-            or not clean_name.lower().endswith(".md")
-        ):
-            continue
-        target = (root / clean_name).resolve()
-        if target.parent != root or not target.is_file():
-            continue
-        try:
-            target.unlink()
-            deleted_names.add(clean_name)
-        except OSError:
-            continue
+    with store.locked():
+        store.load_manifest()
+        for raw_name in filenames:
+            clean_name = str(raw_name or "").strip()
+            if (
+                not clean_name
+                or clean_name in deleted_names
+                or "/" in clean_name
+                or "\\" in clean_name
+                or ".." in clean_name
+                or clean_name.startswith(".")
+                or not clean_name.lower().endswith(".md")
+            ):
+                continue
+            target = (root / clean_name).resolve()
+            if target.parent != root or not target.is_file():
+                continue
+            try:
+                target.unlink()
+                deleted_names.add(clean_name)
+            except OSError:
+                continue
 
-    if not deleted_names:
-        return 0
-
-    manifest_path = root / "manifest.json"
-    if manifest_path.is_file():
-        try:
-            raw_m = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(raw_m, dict) and isinstance(raw_m.get("articles"), dict):
-                filtered = {
-                    k: v
-                    for k, v in raw_m["articles"].items()
-                    if not (isinstance(v, dict) and v.get("filename") in deleted_names)
-                }
-                raw_m["articles"] = filtered
-                raw_m["count"] = len(filtered)
-                raw_m["updated_at"] = datetime.now(UTC_PLUS_8).isoformat(timespec="seconds")
-                _atomic_write_staged(
-                    manifest_path,
-                    json.dumps(raw_m, ensure_ascii=False, indent=2) + "\n",
-                )
-        except (OSError, ValueError):
-            pass
+        if deleted_names:
+            store.mark_files_state(deleted_names, state=state)
     return len(deleted_names)
 
 
+def mark_staged_files_promoted(staged_dir: Path, filenames: Sequence[str]) -> int:
+    """Safely remove promoted staged `.md` files and record ``promoted`` tombstones under lock."""
+    return delete_staged_markdown_files(staged_dir, filenames, state=MANIFEST_STATE_PROMOTED)
+
+
 def delete_staged_markdown_file(staged_dir: Path, filename: str) -> bool:
-    """Safely delete a single `.md` file inside `staged_dir` and update manifest.json."""
+    """Safely delete a single `.md` file inside `staged_dir` and write its manifest tombstone."""
     return delete_staged_markdown_files(staged_dir, (filename,)) > 0
 
 
@@ -1687,7 +1900,7 @@ def save_edited_staged_markdown_file(
     filename: str,
     raw_markdown: str,
 ) -> tuple[bool, StagedMarkdownValidation | None]:
-    """Validate format strictly first, then atomically save an edited staged `.md` file."""
+    """Validate format strictly first, then atomically save and mark edited under archive lock."""
     target = _resolve_staged_file(staged_dir, filename)
     if target is None:
         return False, None
@@ -1696,60 +1909,37 @@ def save_edited_staged_markdown_file(
     if not validation.ok:
         return False, validation
 
-    _atomic_write_staged(target, validation.normalized_markdown)
+    final_markdown, fm_updated = _clear_empty_content_frontmatter(
+        validation.normalized_markdown,
+        title=validation.title,
+    )
+    if fm_updated:
+        validation = dataclass_replace(
+            validation,
+            normalized_markdown=final_markdown,
+            byte_size=len(final_markdown.encode("utf-8")),
+        )
+
+    fm_after, body_after = split_frontmatter(final_markdown)
+    has_real_body = _has_real_staged_body(body_after, validation.title)
+    is_empty = not has_real_body and bool(fm_after.get("empty_content", not bool(body_after.strip())))
+    content_sha256 = hashlib.sha256(final_markdown.encode("utf-8")).hexdigest()
 
     root = Path(staged_dir).resolve()
-    manifest_path = root / "manifest.json"
-    now_iso = datetime.now(UTC_PLUS_8).isoformat(timespec="seconds")
-    manifest_articles: dict[str, dict[str, Any]] = {}
-    if manifest_path.is_file():
-        try:
-            raw_m = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(raw_m, dict) and isinstance(raw_m.get("articles"), dict):
-                manifest_articles = {
-                    str(k): dict(v)
-                    for k, v in raw_m["articles"].items()
-                    if isinstance(k, str) and isinstance(v, dict)
-                }
-        except (OSError, ValueError):
-            manifest_articles = {}
-
-    matched_key: str | None = None
-    existing_meta: dict[str, Any] = {}
-    for key, val in manifest_articles.items():
-        if val.get("filename") == target.name:
-            matched_key = key
-            existing_meta = dict(val)
-            break
-
-    doc_key = matched_key or f"local_file:{target.name}"
-    origin_source = str(existing_meta.get("origin_source") or "local_file")
-    content_sha256 = hashlib.sha256(validation.normalized_markdown.encode("utf-8")).hexdigest()
-    manifest_articles[doc_key] = {
-        **existing_meta,
-        "doc_key": doc_key,
-        "title": validation.title,
-        "source": validation.source,
-        "author": validation.author,
-        "published": validation.published,
-        "origin_source": origin_source,
-        "content_sha256": content_sha256,
-        "empty_content": validation.char_count == 0,
-        "char_count": validation.char_count,
-        "filename": target.name,
-        "fetched_at": str(existing_meta.get("fetched_at") or now_iso),
-        "updated_at": now_iso,
-    }
-    manifest_payload = {
-        "schema_version": 1,
-        "updated_at": now_iso,
-        "count": len(manifest_articles),
-        "articles": manifest_articles,
-    }
-    _atomic_write_staged(
-        manifest_path,
-        json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
-    )
+    store = ArticleArchiveStore(root)
+    with store.locked():
+        store.load_manifest()
+        atomic_write_text(target, final_markdown, mode=0o600)
+        store.mark_file_edited(
+            target.name,
+            title=validation.title,
+            source=validation.source,
+            author=validation.author,
+            published=validation.published,
+            content_sha256=content_sha256,
+            empty_content=is_empty,
+            char_count=validation.char_count,
+        )
     return True, validation
 
 
@@ -1835,7 +2025,7 @@ def read_preset_markdown_by_id(
     clean_id = str(preset_id or "").strip()
     if not clean_id or not _PRESET_ID_RE.match(clean_id):
         return None
-    catalog = PresetCatalog.from_corpus_dirs(Path(corpus_dir), dynamic_presets_dir)
+    catalog, _ = _load_presets_safely(Path(corpus_dir), dynamic_presets_dir)
     preset = catalog.get_by_id(clean_id)
     if preset is None:
         return None
@@ -2046,10 +2236,15 @@ def validate_preset_markdown(
             if _DANGEROUS_HTML_RE.search(stripped_line):
                 dangerous_html_lines.append(idx)
 
-            # Check unbalanced bold (`**`) outside inline code and escaped asterisks.
-            bold_probe = stripped_line.replace("\\*", "  ")
-            if bold_probe.count("**") % 2 != 0:
-                unbalanced_bold_lines.append(idx)
+            # Check unbalanced bold (`**`) outside inline code, escaped asterisks, and `***` rules.
+            if not _THEMATIC_BREAK_ASTERISK_RE.match(stripped_line):
+                bold_probe = stripped_line.replace("\\*", "  ")
+                if bold_probe.count("**") % 2 != 0:
+                    unbalanced_bold_lines.append(idx)
+
+            if _UNSAFE_AUTOLINK_RE.search(stripped_line):
+                if idx not in unsafe_link_lines:
+                    unsafe_link_lines.append(idx)
 
             for link_match in _MD_LINK_RE.finditer(stripped_line):
                 is_img = bool(link_match.group(1))
@@ -2059,9 +2254,11 @@ def validate_preset_markdown(
                 if not target:
                     broken_link_lines.append(idx)
                 else:
-                    lower_target = target.lower()
-                    if lower_target.startswith("javascript:") or lower_target.startswith("data:"):
-                        unsafe_link_lines.append(idx)
+                    unwrapped = target.strip("<>").strip()
+                    lower_target = "".join(ch for ch in unwrapped.lower() if ord(ch) > 0x20)
+                    if lower_target.startswith(("javascript:", "data:", "vbscript:")):
+                        if idx not in unsafe_link_lines:
+                            unsafe_link_lines.append(idx)
 
         # Validate Markdown pipe-table column alignment across consecutive table blocks.
         i = 0
@@ -2444,6 +2641,7 @@ def render_admin_rag_page(
             missing_url_note = "" if link_icon else '<span class="rag-inline-meta">未配置原文链接</span>'
             idx_badge = "已建索引" if doc.indexed else "待建索引"
             dyn_pill = '<span class="rag-dynamic-pill">动态入库</span>' if doc.is_dynamic else ""
+            err_badge = f'<span class="badge urgent">{_esc(doc.parse_error)}</span>' if doc.parse_error else ""
             dyn_delete = (
                 '<details class="rag-delete-confirm">'
                 "<summary>移除</summary>"
@@ -2462,6 +2660,7 @@ def render_admin_rag_page(
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag rag-tier-tag--tier2">0. 向量库</span>'
                 f"{dyn_pill}"
+                f"{err_badge}"
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
                 f"{link_icon}"
                 f'<code class="rag-file-code" title="{_esc(doc.file_name)}">{_esc(doc.file_name)}</code>'
@@ -2498,9 +2697,12 @@ def render_admin_rag_page(
         rows = []
         for card in presets_filtered:
             source_label = "动态热更" if card.source_kind == "dynamic" else "内置静态"
+            err_badge = f'<span class="badge urgent">{_esc(card.parse_error)}</span>' if card.parse_error else ""
             edit_href = (
                 f'/dashboard/admin/rag/presets/edit?preset_id={quote(card.preset_id, safe="")}&tab={_esc(tab)}'
             )
+            edit_btn = "" if card.parse_error else f'<a class="button button--xs" href="{edit_href}">编辑</a>'
+            edit_pane_btn = "" if card.parse_error else f'<a class="button button--xs" href="{edit_href}">编辑此卡片</a>'
             alias_chips = "".join(
                 f'<span class="rag-alias-chip">{_esc(alias)}</span>' for alias in card.aliases
             )
@@ -2509,13 +2711,14 @@ def render_admin_rag_page(
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag rag-tier-tag--preset">1. 固定卡片</span>'
+                f"{err_badge}"
                 f'<h3 class="rag-doc-title">{_esc(card.title)}</h3>'
                 f'<code class="rag-file-code" title="{_esc(card.preset_id)}">{_esc(card.preset_id)}</code>'
                 f'<code class="rag-file-code" title="{_esc(card.file_name)}">{_esc(card.file_name)}</code>'
                 "</div>"
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(source_label)} · {len(card.aliases)} 个别名 · {card.char_count:,} 字</span>'
-                f'<a class="button button--xs" href="{edit_href}">编辑</a>'
+                f"{edit_btn}"
                 "</div>"
                 "</div>"
                 + (f'<div class="rag-alias-row" aria-label="触发别名">{alias_chips}</div>' if alias_chips else "")
@@ -2526,7 +2729,7 @@ def render_admin_rag_page(
                             "查看原始 Markdown",
                             '<div class="rag-md-pane-bar">'
                             f'<span class="rag-inline-meta">只读预览 · {_esc(source_label)} · {len(card.raw_markdown.encode("utf-8")):,} 字节</span>'
-                            f'<a class="button button--xs" href="{edit_href}">编辑此卡片</a>'
+                            f"{edit_pane_btn}"
                             "</div>"
                             f'<pre class="rag-md-pre">{_esc(card.raw_markdown)}</pre>',
                         ),
@@ -2552,6 +2755,7 @@ def render_admin_rag_page(
         for doc in bg_filtered:
             link_icon = _render_source_link_icon(doc.source_url)
             dyn_pill = '<span class="rag-dynamic-pill">动态入库</span>' if doc.is_dynamic else ""
+            err_badge = f'<span class="badge urgent">{_esc(doc.parse_error)}</span>' if doc.parse_error else ""
             dyn_delete = (
                 '<details class="rag-delete-confirm">'
                 "<summary>移除</summary>"
@@ -2570,6 +2774,7 @@ def render_admin_rag_page(
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag">9. 背景资料</span>'
                 f"{dyn_pill}"
+                f"{err_badge}"
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
                 f"{link_icon}"
                 f'<code class="rag-file-code" title="{_esc(doc.file_name)}">{_esc(doc.file_name)}</code>'
@@ -2602,7 +2807,8 @@ def render_admin_rag_page(
         for doc in staged_filtered:
             link_icon = _render_source_link_icon(doc.source_url)
             origin_label = _ORIGIN_LABELS.get(doc.origin_source, doc.origin_source or "暂存")
-            empty_suffix = " · 纯图/空正文" if doc.empty_content else ""
+            err_badge = f'<span class="badge urgent">{_esc(doc.parse_error)}</span>' if doc.parse_error else ""
+            empty_suffix = " · 解析异常" if doc.parse_error else (" · 纯图/空正文" if doc.empty_content else "")
             promote_menu = (
                 '<details class="rag-promote-menu">'
                 "<summary>分流 ▾</summary>"
@@ -2620,7 +2826,7 @@ def render_admin_rag_page(
                 "</button>"
                 "</form>"
                 "</details>"
-                if not doc.empty_content
+                if not doc.empty_content and not doc.parse_error
                 else ""
             )
             delete_form = (
@@ -2633,12 +2839,18 @@ def render_admin_rag_page(
                 "</form>"
                 "</details>"
             )
+            edit_staged_link = (
+                f'<a class="button button--xs" href="/dashboard/admin/rag/staged/edit?filename={quote(doc.file_name, safe="")}&tab={_esc(tab)}">进入编辑页面</a>'
+                if (doc.raw_markdown or not doc.parse_error)
+                else ""
+            )
             rows.append(
                 '<article class="rag-doc-row">'
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 f'<input class="rag-staged-check" type="checkbox" form="rag-staged-batch-form" name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
                 '<span class="rag-tier-tag rag-tier-tag--staged">暂存文档</span>'
+                f"{err_badge}"
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
                 f"{link_icon}"
                 f'<code class="rag-file-code" title="{_esc(doc.file_name)}">{_esc(doc.file_name)}</code>'
@@ -2659,7 +2871,7 @@ def render_admin_rag_page(
                             "查看原始 Markdown",
                             '<div class="rag-md-pane-bar">'
                             f'<span class="rag-inline-meta">暂存文件 · {len(doc.raw_markdown.encode("utf-8")):,} 字节</span>'
-                            f'<a class="button button--xs" href="/dashboard/admin/rag/staged/edit?filename={quote(doc.file_name, safe="")}&tab={_esc(tab)}">进入编辑页面</a>'
+                            f"{edit_staged_link}"
                             "</div>"
                             f'<pre class="rag-md-pre">{_esc(doc.raw_markdown)}</pre>',
                         ),

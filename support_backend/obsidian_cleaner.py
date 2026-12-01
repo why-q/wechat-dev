@@ -13,11 +13,9 @@ from dataclasses import dataclass
 from datetime import date, datetime
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 from typing import Any
 
 import yaml
@@ -39,6 +37,7 @@ from .articles import (
     _normalize_article_url,
     _normalize_title_compare,
 )
+from .shared import atomic_write_text
 
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
@@ -59,7 +58,26 @@ _CJK_INTER_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 
 # Editorial credits footer & Clipper chrome
 _EDITORIAL_CREDIT_RE = re.compile(
-    r"^(?:文案|排版|编辑|责编|美编|摄影|图源|图片|素材|来源|审校|校对|初审|复审|终审|审核|供稿|撰稿|统筹|监制)\s*[|｜:：].*$"
+    r"^(?P<role>文案|排版|编辑|责编|美编|摄影|图源|图片|素材|来源|审校|校对|初审|复审|终审|审核|供稿|撰稿|统筹|监制)\s*(?P<sep>[|｜:：])\s*(?P<value>.*)$"
+)
+_UNAMBIGUOUS_CREDIT_ROLES = frozenset(
+    {
+        "文案",
+        "排版",
+        "责编",
+        "美编",
+        "摄影",
+        "图源",
+        "审校",
+        "校对",
+        "初审",
+        "复审",
+        "终审",
+        "供稿",
+        "撰稿",
+        "统筹",
+        "监制",
+    }
 )
 _CLIPPER_CHROME_PATTERNS = (
     re.compile(r"^Read\s+more\.?$", re.IGNORECASE),
@@ -70,8 +88,11 @@ _CLIPPER_CHROME_PATTERNS = (
 
 # Split bold step number like "**01**" followed by "**平台登录**"
 _STEP_NUMBER_RE = re.compile(r"^(?:0?\d{1,2}|[一二三四五六七八九十]+)$")
-# Bold heading with casual parenthetical suffix: "**参与方式** （超简单！）"
-_BOLD_HEADING_WITH_PAREN_RE = re.compile(r"^\*\*([^*]{2,18})\*\*\s*[（(][^）)]{1,12}[）)]$")
+# Bold heading with parenthetical suffix: only drop purely casual filler like "（超简单！）"
+_BOLD_HEADING_WITH_PAREN_RE = re.compile(r"^\*\*([^*]{2,18})\*\*\s*[（(]([^）)]{1,24})[）)]$")
+_CASUAL_PAREN_FILLER_RE = re.compile(
+    r"^(?:超简单|很简单|超方便|必看|重点|福利|速看|干货|划重点|太棒了|快来看看|快收藏|免费参加|免费参与|名额有限|限时福利)[!！~～]*$"
+)
 # Plain standalone short section labels immediately preceding a list
 _PLAIN_LIST_HEADINGS = frozenset(
     {"温馨提示", "注意事项", "相关要求", "活动亮点", "参与方式", "预约方式", "签到规则", "联系方式"}
@@ -143,13 +164,25 @@ def _split_obsidian_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
     return (parsed if isinstance(parsed, dict) else {}), body
 
 
+def _parse_editorial_credit(line: str) -> tuple[str, str, str] | None:
+    """Parse a short WeChat editorial credit line (rejecting prose sentences)."""
+    plain = line.strip().strip("*_~` ")
+    match = _EDITORIAL_CREDIT_RE.match(plain)
+    if match is None:
+        return None
+    role = match.group("role")
+    sep = match.group("sep")
+    value = match.group("value").strip()
+    if len(value) > 30 or any(ch in value for ch in "。！？!?"):
+        return None
+    return role, sep, value
+
+
 def _is_clipper_chrome(line: str) -> bool:
     stripped = line.strip()
     if not stripped:
         return False
     if _is_wechat_chrome_text(stripped):
-        return True
-    if _EDITORIAL_CREDIT_RE.match(stripped):
         return True
     plain = stripped.strip("*_~` ")
     return any(pattern.match(plain) for pattern in _CLIPPER_CHROME_PATTERNS)
@@ -197,6 +230,8 @@ def clean_obsidian_clipper_markdown(
 
     # Pass 1: extract WeChat byline (author + publish date) near the top and strip noise lines.
     non_empty_seen = 0
+    seen_byline = False
+    seen_body = False
     removed_chrome_lines = 0
     cleaned_lines: list[str] = []
     for line in lines:
@@ -219,6 +254,7 @@ def clean_obsidian_clipper_markdown(
                 parsed_dt = _parse_en_or_iso_date(byline_match.group("dt"))
                 if parsed_dt and not published:
                     published = parsed_dt
+                seen_byline = True
                 removed_chrome_lines += 1
                 continue
 
@@ -228,7 +264,37 @@ def clean_obsidian_clipper_markdown(
         if _EMPTY_EMPHASIS_LINE_RE.match(stripped) and stripped not in {"---", "***", "___"}:
             removed_chrome_lines += 1
             continue
+        if seen_byline and not seen_body:
+            header_credit = _parse_editorial_credit(stripped)
+            if header_credit is not None:
+                role, sep, _ = header_credit
+                if sep in {"|", "｜"} or role in _UNAMBIGUOUS_CREDIT_ROLES:
+                    removed_chrome_lines += 1
+                    continue
+        seen_body = True
         cleaned_lines.append(line)
+
+    # Pass 1b: strip editorial credit lines only from the trailing footer block so
+    # body lines starting with "审核："/"来源：" etc. are never destructively dropped.
+    trailing_credits: list[tuple[int, str, str]] = []
+    for rev_idx in range(len(cleaned_lines) - 1, -1, -1):
+        stripped = cleaned_lines[rev_idx].strip()
+        if not stripped:
+            continue
+        credit = _parse_editorial_credit(stripped)
+        if credit is None:
+            break
+        role, sep, _ = credit
+        trailing_credits.append((rev_idx, role, sep))
+    if len(trailing_credits) >= 2:
+        for rev_idx, _, _ in trailing_credits:
+            cleaned_lines[rev_idx] = ""
+            removed_chrome_lines += 1
+    elif len(trailing_credits) == 1:
+        rev_idx, role, sep = trailing_credits[0]
+        if sep in {"|", "｜"} or role in _UNAMBIGUOUS_CREDIT_ROLES:
+            cleaned_lines[rev_idx] = ""
+            removed_chrome_lines += 1
 
     # Pass 2: drop duplicate or prefixed leading title across first 1-2 non-empty lines.
     target_title = _normalize_title_compare(title)
@@ -296,11 +362,16 @@ def clean_obsidian_clipper_markdown(
                 idx = next_idx + 1
                 continue
 
-        # Case B: "**参与方式** （超简单！）" -> "## 参与方式"
+        # Case B: "**参与方式** （超简单！）" -> "## 参与方式" (only drop casual filler;
+        # preserve genuine parenthetical library rules like "（工作日 8:00-22:00）").
         paren_match = _BOLD_HEADING_WITH_PAREN_RE.match(stripped)
         if paren_match and next_line:
             heading_text = _CJK_INTER_SPACE_RE.sub("", paren_match.group(1).strip())
-            if _is_promotable_pseudo_heading(heading_text, global_bold=global_bold):
+            paren_text = paren_match.group(2).strip()
+            if (
+                _CASUAL_PAREN_FILLER_RE.match(paren_text)
+                and _is_promotable_pseudo_heading(heading_text, global_bold=global_bold)
+            ):
                 final_lines.append(f"## {heading_text}")
                 seen_h2 = True
                 idx += 1
@@ -396,22 +467,6 @@ def safe_obsidian_output_filename(article: CleanedObsidianArticle) -> str:
     return f"{date_prefix}_{key_hash}_{slug}.md"
 
 
-def _atomic_write(path: Path, content: str, *, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def clean_obsidian_path(
     input_path: Path,
     output_dir: Path,
@@ -437,7 +492,7 @@ def clean_obsidian_path(
         out_name = md_file.name if keep_name else safe_obsidian_output_filename(cleaned)
         out_path = Path(output_dir) / out_name
         if not dry_run:
-            _atomic_write(out_path, cleaned.markdown_text, mode=0o644)
+            atomic_write_text(out_path, cleaned.markdown_text, mode=0o644, dir_mode=0o755)
         results.append(
             {
                 "input": str(md_file),

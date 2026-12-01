@@ -21,8 +21,10 @@ os.environ.setdefault("WECHAT_TOKEN", "test-only-token")
 import app as wechat_app
 import relay_receiver
 from support_backend.articles import (
+    ArticleArchiveError,
     ArticleArchiveStore,
     clean_wechat_html_to_markdown,
+    get_article_archive_lock,
     normalize_wechat_article_items,
     render_article_markdown,
     safe_article_filename,
@@ -198,6 +200,29 @@ class ArticleCleanerTests(unittest.TestCase):
         )
         self.assertEqual(items[0].url, "https://mp.weixin.qq.com/s?__biz=abc&mid=1")
 
+    def test_xiumi_font_size_zero_container_preserves_positive_child_text_and_strips_leaf_zero(self):
+        html = """
+        <section style="font-size: 0px;">
+            隐藏直接容器文本
+            <span style="font-size: 0;">隐藏叶子文本</span>
+            <div style="font-size: 0px;"><p>嵌套全零隐藏文本</p></div>
+            <section style="font-size: 14px;">
+                <p>Xiumi 正文可见内容：开放时间 8:00-22:00。</p>
+                <span>继承自 14px 的子文本同样可见。</span>
+                <span style="font-size: 0px;">内层再次隐藏的水印</span>
+            </section>
+            <p style="font-size: 1rem;">使用 rem 重置的正文内容。</p>
+        </section>
+        """
+        cleaned = clean_wechat_html_to_markdown(html, title="秀米排版通知")
+        self.assertIn("Xiumi 正文可见内容：开放时间 8:00-22:00。", cleaned)
+        self.assertIn("继承自 14px 的子文本同样可见。", cleaned)
+        self.assertIn("使用 rem 重置的正文内容。", cleaned)
+        self.assertNotIn("隐藏直接容器文本", cleaned)
+        self.assertNotIn("隐藏叶子文本", cleaned)
+        self.assertNotIn("嵌套全零隐藏文本", cleaned)
+        self.assertNotIn("内层再次隐藏的水印", cleaned)
+
 
 class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
     def setUp(self):
@@ -325,6 +350,143 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
             self.assertEqual(listed["total_count"], 1)
             self.assertEqual(listed["non_empty_count"], 1)
             self.assertEqual(listed["articles"][0]["title"], "入馆须知")
+
+    def test_deleted_and_promoted_tombstones_prevent_resurrection_on_resync(self):
+        batch = {
+            "origin_source": "freepublish",
+            "items": [
+                {
+                    "article_id": "pub-del",
+                    "update_time": 1764460800,
+                    "content": {
+                        "news_item": [
+                            {
+                                "title": "将被删除的通知",
+                                "content": "<p>正文一</p>",
+                                "url": "https://mp.weixin.qq.com/s/del-1",
+                            }
+                        ]
+                    },
+                },
+                {
+                    "article_id": "pub-prom",
+                    "update_time": 1764460800,
+                    "content": {
+                        "news_item": [
+                            {
+                                "title": "将被分流的通知",
+                                "content": "<p>正文二</p>",
+                                "url": "https://mp.weixin.qq.com/s/prom-1",
+                            }
+                        ]
+                    },
+                },
+            ],
+        }
+        first = self.store.ingest_payload(batch)
+        self.assertEqual((first.created, first.skipped, first.total_stored), (2, 0, 2))
+        del_fname = first.processed[0]["filename"]
+        prom_fname = first.processed[1]["filename"]
+
+        # Simulate deleting one and promoting the other via locked store helpers.
+        (self.articles_dir / del_fname).unlink()
+        self.assertTrue(self.store.mark_file_deleted(del_fname))
+        (self.articles_dir / prom_fname).unlink()
+        self.assertTrue(self.store.mark_file_promoted(prom_fname))
+
+        manifest = json.loads((self.articles_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["count"], 0)
+        self.assertEqual(manifest["articles"]["freepublish:pub-del:0"]["state"], "deleted")
+        self.assertEqual(manifest["articles"]["freepublish:pub-prom:0"]["state"], "promoted")
+        self.assertEqual(self.store.list_articles()["total_count"], 0)
+
+        # Re-syncing (even with updated upstream content) must NOT resurrect either article.
+        batch["items"][0]["content"]["news_item"][0]["content"] = "<p>上游更新后的正文一</p>"
+        batch["items"][1]["content"]["news_item"][0]["content"] = "<p>上游更新后的正文二</p>"
+        resync = self.store.ingest_payload(batch)
+        self.assertEqual((resync.created, resync.updated, resync.unchanged, resync.skipped), (0, 0, 0, 2))
+        self.assertEqual(resync.total_stored, 0)
+        self.assertEqual(list(self.articles_dir.glob("*.md")), [])
+
+    def test_edited_article_is_preserved_on_resync_even_when_upstream_changes(self):
+        batch = {
+            "origin_source": "freepublish",
+            "items": [
+                {
+                    "article_id": "pub-edit",
+                    "update_time": 1764460800,
+                    "content": {
+                        "news_item": [
+                            {
+                                "title": "原始通知标题",
+                                "content": "<p>原始正文内容</p>",
+                                "url": "https://mp.weixin.qq.com/s/edit-1",
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+        first = self.store.ingest_payload(batch)
+        fname = first.processed[0]["filename"]
+        edited_text = "---\ntitle: \"馆员手工修订标题\"\nsource: \"https://mp.weixin.qq.com/s/edit-1\"\n---\n\n# 馆员手工修订标题\n\n馆员修订后的权威说明。\n"
+        (self.articles_dir / fname).write_text(edited_text, encoding="utf-8")
+        self.store.mark_file_edited(
+            fname,
+            title="馆员手工修订标题",
+            source="https://mp.weixin.qq.com/s/edit-1",
+            author="",
+            published="",
+            content_sha256="manual-sha",
+            empty_content=False,
+            char_count=20,
+        )
+
+        # Upstream changes both title and body; sync must NOT overwrite librarian's edit.
+        batch["items"][0]["content"]["news_item"][0]["title"] = "上游改名后的通知"
+        batch["items"][0]["content"]["news_item"][0]["content"] = "<p>上游覆盖正文</p>"
+        second = self.store.ingest_payload(batch)
+        self.assertEqual((second.created, second.updated, second.unchanged, second.skipped), (0, 0, 0, 1))
+        self.assertEqual(second.processed[0]["status"], "skipped_edited")
+        self.assertEqual(second.total_stored, 1)
+        md_files = list(self.articles_dir.glob("*.md"))
+        self.assertEqual([p.name for p in md_files], [fname])
+        self.assertEqual((self.articles_dir / fname).read_text(encoding="utf-8"), edited_text)
+
+    def test_corrupt_manifest_raises_and_is_not_wiped_and_lock_is_shared_per_root(self):
+        second_store = ArticleArchiveStore(self.articles_dir)
+        self.assertIs(self.store._lock, second_store._lock)
+        self.assertIs(self.store._lock, get_article_archive_lock(self.articles_dir))
+
+        corrupt_payload = '{"schema_version": 1, "articles": {BROKEN JSON'
+        manifest_path = self.articles_dir / "manifest.json"
+        manifest_path.write_text(corrupt_payload, encoding="utf-8")
+
+        batch = {
+            "origin_source": "freepublish",
+            "items": [
+                {
+                    "article_id": "pub-corrupt",
+                    "update_time": 1764460800,
+                    "content": {
+                        "news_item": [
+                            {
+                                "title": "新文章",
+                                "content": "<p>正文</p>",
+                                "url": "https://mp.weixin.qq.com/s/corrupt",
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+        with self.assertLogs("support_backend.articles", level="ERROR") as logs:
+            with self.assertRaises(ArticleArchiveError):
+                self.store.ingest_payload(batch)
+        self.assertTrue(any("Corrupt" in msg for msg in logs.output))
+        # Corrupt manifest must remain intact on disk (never silently wiped to {}).
+        self.assertEqual(manifest_path.read_text(encoding="utf-8"), corrupt_payload)
+        self.assertEqual(list(self.articles_dir.glob("*.md")), [])
 
 
 def _free_tcp_port() -> int:
