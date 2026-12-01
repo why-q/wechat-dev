@@ -76,15 +76,20 @@ _PARAM_COMPAT_KEYWORDS = (
     "thinking",
     "response_format",
     "json_object",
-    "max_completion_tokens",
-    "max_tokens",
+    "json mode",
     "extra_body",
     "temperature",
     "unknown parameter",
     "unrecognized",
     "unexpected keyword",
     "extra_forbidden",
-    "unsupported",
+    "unsupported parameter",
+    "unsupported value",
+    "unsupported_parameter",
+    "unsupported_value",
+    "not supported",
+    "does not support",
+    "不支持",
 )
 
 
@@ -205,12 +210,14 @@ def _default_systemone_caller(
     *,
     state: Any,
     questions: dict[str, dict[str, Any]],
+    allow_private: bool | None = None,
 ) -> tuple[dict[str, DecisionAnswer], int]:
     client = SystemOneClient(
         base_url=resolved.provider.base_url,
         api_key=resolved.provider.api_key,
         model=resolved.model.model_name,
         timeout_seconds=resolved.effective_timeout_seconds,
+        allow_private=allow_private,
     )
     return client.evaluate(state=state, questions=questions)
 
@@ -295,7 +302,28 @@ class UnifiedModelRouter:
     ) -> None:
         self.registry = registry
         self._chat_caller = chat_caller or _default_openai_chat_caller
-        self._systemone_caller = systemone_caller or _default_systemone_caller
+        if systemone_caller is not None:
+            self._systemone_caller = systemone_caller
+        else:
+            def _bound_systemone_caller(
+                resolved: ResolvedModel,
+                *,
+                state: Any,
+                questions: dict[str, dict[str, Any]],
+            ) -> tuple[dict[str, DecisionAnswer], int]:
+                allow_priv = (
+                    self.registry.allow_private_urls()
+                    if isinstance(self.registry, ModelRegistry)
+                    else None
+                )
+                return _default_systemone_caller(
+                    resolved,
+                    state=state,
+                    questions=questions,
+                    allow_private=allow_priv,
+                )
+
+            self._systemone_caller = _bound_systemone_caller
 
     def is_slot_ready(self, slot_name: str) -> bool:
         resolved = self.registry.resolve_slot(slot_name)

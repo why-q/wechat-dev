@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from support_backend.decision_client import (
+    _MAX_RESPONSE_BYTES,
     DecisionAnswer,
     DecisionClientError,
     SystemOneClient,
@@ -439,10 +440,15 @@ class TestUnifiedModelRouter(unittest.TestCase):
 
         # Tightened _is_param_compatibility_error checks BOTH status/TypeError AND param keyword
         self.assertFalse(_is_param_compatibility_error(_StatusErr("context_length_exceeded", 400)))
+        self.assertFalse(_is_param_compatibility_error(_StatusErr("Unsupported model: foo-1", 400)))
+        self.assertFalse(_is_param_compatibility_error(_StatusErr("max_tokens must be <= 4096", 400)))
         self.assertFalse(_is_param_compatibility_error(_StatusErr("thinking internal crash", 500)))
         self.assertFalse(_is_param_compatibility_error(TypeError("'NoneType' object is not subscriptable")))
         self.assertTrue(_is_param_compatibility_error(_StatusErr("Unsupported parameter: temperature", 400)))
         self.assertTrue(_is_param_compatibility_error(_StatusErr("unknown parameter response_format", 422)))
+        self.assertTrue(_is_param_compatibility_error(_StatusErr("该模型不支持 json_object 模式", 400)))
+        self.assertTrue(_is_param_compatibility_error(_StatusErr("当前模型不支持推理参数", 400)))
+        self.assertTrue(_is_param_compatibility_error(_StatusErr("JSON mode is not supported for this model", 400)))
         self.assertTrue(_is_param_compatibility_error(TypeError("unexpected keyword argument 'reasoning_effort'")))
 
         # _default_openai_chat_caller strips temperature on 400 mentioning temperature, passes follow_redirects=False, closes client
@@ -626,6 +632,162 @@ class TestUnifiedModelRouter(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_decision_client_non_utf8_oversized_body_allow_private_and_input_validation(self) -> None:
+        # 1) allow_private works explicitly without mutating os.environ; CR/LF api_key & invalid timeouts rejected
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUPPORT_ALLOW_PRIVATE_MODEL_URLS", None)
+            self.assertEqual(
+                build_systemone_url("http://127.0.0.1:8088", allow_private=True),
+                "http://127.0.0.1:8088/v1/systemone",
+            )
+            with self.assertRaises(ValueError):
+                SystemOneClient(
+                    base_url="https://api.example.com",
+                    api_key="sk-bad\r\nX-Injected: 1",
+                )
+            with self.assertRaises(ValueError):
+                SystemOneClient(
+                    base_url="https://api.example.com",
+                    api_key="sk-trailing-lf\n",
+                )
+
+        # 2) HTTP 200 non-UTF-8 body -> DecisionClientError("invalid_json"); >1MiB -> DecisionClientError("response_too_large")
+        mode = {"kind": "non_utf8"}
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                if mode["kind"] == "non_utf8":
+                    body = b"\xff\xfe\xfd\x80"
+                else:
+                    body = b"{" + (b" " * (_MAX_RESPONSE_BYTES + 16)) + b"}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = SystemOneClient(
+                base_url=f"http://127.0.0.1:{port}",
+                api_key="sk-local-test",
+                timeout_seconds=2.0,
+                allow_private=True,
+            )
+            # Invalid evaluate() timeout_seconds rejected before sending
+            for bad_timeout in (0, -1.5, float("nan"), float("inf"), True, False):
+                with self.assertRaises(ValueError):
+                    client.evaluate(
+                        state="test",
+                        questions={"route": {"type": "choice", "criteria": {"public_qa": "qa"}}},
+                        timeout_seconds=bad_timeout,  # type: ignore[arg-type]
+                    )
+
+            mode["kind"] = "non_utf8"
+            with self.assertRaises(DecisionClientError) as ctx_utf8:
+                client.evaluate(
+                    state="test",
+                    questions={"route": {"type": "choice", "criteria": {"public_qa": "qa"}}},
+                )
+            self.assertEqual(ctx_utf8.exception.reason_code, "invalid_json")
+
+            mode["kind"] = "oversized"
+            with self.assertRaises(DecisionClientError) as ctx_big:
+                client.evaluate(
+                    state="test",
+                    questions={"route": {"type": "choice", "criteria": {"public_qa": "qa"}}},
+                )
+            self.assertEqual(ctx_big.exception.reason_code, "response_too_large")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_model_config_env_allow_private_crlf_api_key_and_bootstrap_warning(self) -> None:
+        # 1) env={"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true"} works for bootstrap, registry upsert, and disk reload
+        env_private = {
+            "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true",
+            "SUPPORT_DECISION_BASE_URL": "http://127.0.0.1:8100",
+            "SUPPORT_DECISION_API_KEY": "sk-priv-dec-1234",
+            "RAG_LLM_API_BASE": "http://127.0.0.1:11434/v1",
+            "RAG_LLM_API_KEY": "sk-priv-chat-1234",
+            "RAG_LLM_MODEL": "qwen2.5",
+        }
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUPPORT_ALLOW_PRIVATE_MODEL_URLS", None)
+            cfg = bootstrap_config_from_env(env_private)
+            self.assertEqual(len(cfg.providers), 2)
+            self.assertEqual(cfg.provider_map()["env_systemone"].base_url, "http://127.0.0.1:8100")
+            self.assertEqual(cfg.provider_map()["env_openai_chat"].base_url, "http://127.0.0.1:11434/v1")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "models.json"
+                reg = ModelRegistry(cfg_path, env=env_private)
+                reg.upsert_provider(
+                    provider_id="local_vllm",
+                    name="Local vLLM",
+                    protocol="openai_chat",
+                    base_url="http://10.0.0.8:8000/v1",
+                    api_key="sk-lan-secret-1234",
+                )
+                # Fresh ModelRegistry instance reloading from disk respects env allow_private
+                reg2 = ModelRegistry(cfg_path, env={"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true"})
+                self.assertEqual(reg2.get_config().provider_map()["local_vllm"].base_url, "http://10.0.0.8:8000/v1")
+
+                # Reject CR/LF in ProviderConfig & upsert_provider api_key
+                with self.assertRaises(ValueError):
+                    ProviderConfig(
+                        id="p_crlf",
+                        name="Bad",
+                        protocol="openai_chat",
+                        base_url="https://api.example.com/v1",
+                        api_key="sk-bad\r\nInject: 1",
+                    )
+                with self.assertRaises(ValueError):
+                    ProviderConfig.from_dict(
+                        {
+                            "id": "p_crlf",
+                            "name": "Bad",
+                            "protocol": "openai_chat",
+                            "base_url": "https://api.example.com/v1",
+                            "api_key": "sk-bad\n",
+                        }
+                    )
+                with self.assertRaises(ValueError):
+                    reg.upsert_provider(
+                        provider_id="p_crlf",
+                        name="Bad",
+                        protocol="openai_chat",
+                        base_url="https://api.example.com/v1",
+                        api_key="sk-bad\r\n",
+                    )
+
+        # 2) Invalid env provider logs safe warning without leaking api_key
+        with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+            bad_cfg = bootstrap_config_from_env(
+                {
+                    "SUPPORT_DECISION_BASE_URL": "http://169.254.169.254/latest",
+                    "SUPPORT_DECISION_API_KEY": "sk-never-log-me-9999",
+                    "RAG_LLM_API_BASE": "http://localhost:8000/v1",
+                    "RAG_LLM_API_KEY": "sk-never-log-chat-8888",
+                    "RAG_LLM_MODEL": "gpt-4o",
+                }
+            )
+        self.assertEqual(bad_cfg.providers, ())
+        joined = "\n".join(logs.output)
+        self.assertIn("Skipping env provider bootstrap: provider=env_systemone reason=ValueError", joined)
+        self.assertIn("Skipping env provider bootstrap: provider=env_openai_chat reason=ValueError", joined)
+        self.assertNotIn("sk-never-log-me-9999", joined)
+        self.assertNotIn("sk-never-log-chat-8888", joined)
 
 
 if __name__ == "__main__":

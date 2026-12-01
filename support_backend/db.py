@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 import time
 from typing import Any, Callable, Iterable, Sequence
@@ -25,7 +27,7 @@ from .auth import (
     valid_username,
     verify_password,
 )
-from .filters import FilterDecision, is_reader_closing_ack
+from .filters import FilterDecision, default_same_case_matcher, is_reader_closing_ack
 from .notifications import (
     build_case_target_url,
     classify_notification_reason,
@@ -54,6 +56,7 @@ DEFAULT_MAX_PREEMPTS = 2
 DEFAULT_RETENTION_SECONDS = 7 * 24 * 3600
 DEFAULT_CLARIFICATION_TTL_SECONDS = 1800.0
 DEFAULT_AUTO_CLOSE_REPLIED_SECONDS = 24 * 3600.0
+DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS = 72 * 3600.0
 DEFAULT_HEALTH_CHECK_RETENTION_SECONDS = 14 * 24 * 3600.0
 WECHAT_INTERACTION_WINDOW_SECONDS = 48 * 3600
 WECHAT_INTERACTION_QUOTA_LIMIT = 5
@@ -105,7 +108,7 @@ _INBOX_AUTO_REPLY_MATCH_SQL = (
     "AND ("
     f"(ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id) "
     f"OR (ie.staff_case_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.staff_case_id AND o.created_at_epoch >= ie.received_at_epoch) "
-    f"OR (ie.staff_case_id IS NULL AND ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id AND NOT EXISTS (SELECT 1 FROM staff_cases sc WHERE sc.case_id = o.trigger_ref_id AND sc.account_id = o.account_id AND sc.reader_id = o.reader_id)) "
+    f"OR (ie.staff_case_id IS NULL AND ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id AND o.created_at_epoch >= ie.received_at_epoch AND NOT EXISTS (SELECT 1 FROM staff_cases sc WHERE sc.case_id = o.trigger_ref_id AND sc.account_id = o.account_id AND sc.reader_id = o.reader_id AND sc.created_at_epoch <= o.created_at_epoch AND sc.updated_at_epoch >= ie.received_at_epoch)) "
     "OR (ie.feedback_id IS NOT NULL AND o.trigger_kind = 'feedback' AND o.trigger_ref_id = ie.feedback_id) "
     "OR (o.trigger_kind = 'gray_enroll' AND o.trigger_ref_id = ie.seq)"
     ")"
@@ -176,11 +179,15 @@ class SupportStore:
 
     def _open_connection(self) -> sqlite3.Connection:
         parent = self.db_path.parent
+        parent_existed = parent.exists()
         parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
+        if not parent_existed and parent != parent.parent:
+            try:
+                st = parent.stat()
+                if not (st.st_mode & stat.S_ISVTX):
+                    os.chmod(parent, 0o700)
+            except OSError:
+                pass
         conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         try:
             conn.row_factory = sqlite3.Row
@@ -274,6 +281,33 @@ class SupportStore:
                     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', ?)",
                     (str(SCHEMA_VERSION),),
                 )
+                backfill_row = self._conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'daily_inbound_stats_backfilled'"
+                ).fetchone()
+                if backfill_row is None or str(backfill_row["value"]).strip() != "1":
+                    day_totals: dict[str, int] = {}
+                    for erow in self._conn.execute(
+                        """
+                        SELECT received_at_epoch
+                        FROM inbound_events
+                        WHERE LOWER(msg_type) <> 'event' AND event = ''
+                        """
+                    ).fetchall():
+                        day_key = _epoch_to_utc8(float(erow["received_at_epoch"])).strftime("%Y-%m-%d")
+                        day_totals[day_key] = day_totals.get(day_key, 0) + 1
+                    for day_key, cnt in day_totals.items():
+                        self._conn.execute(
+                            """
+                            INSERT INTO daily_inbound_stats(day_utc8, total_count)
+                            VALUES (?, ?)
+                            ON CONFLICT(day_utc8) DO UPDATE SET
+                                total_count = MAX(total_count, excluded.total_count)
+                            """,
+                            (day_key, cnt),
+                        )
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('daily_inbound_stats_backfilled', '1')"
+                    )
 
     def _enforce_permissions(self) -> None:
         wal_seen = True
@@ -1471,59 +1505,59 @@ class SupportStore:
         reader_id: str,
         *,
         replied_window_seconds: float = DEFAULT_AUTO_CLOSE_REPLIED_SECONDS,
+        closed_window_seconds: float = DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
         open_window_seconds: float | None = None,
         now_epoch: float | None = None,
+        recent_messages_limit: int = 6,
     ) -> dict[str, Any] | None:
-        """Return the reader's latest `open` or recent `replied` staff_todo case with recent thread messages."""
+        """Return the reader's latest `open`, recent `replied`, or recent `closed` staff_todo case."""
         if not reader_id:
             return None
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             acct = account_id or "default"
-            replied_cutoff = now_val - max(0.0, float(replied_window_seconds))
+            status_clauses: list[str] = []
+            params: list[Any] = [acct, reader_id]
             if open_window_seconds is not None and open_window_seconds > 0:
-                open_cutoff = now_val - float(open_window_seconds)
-                row = self._conn.execute(
-                    """
-                    SELECT * FROM staff_cases
-                    WHERE account_id = ? AND reader_id = ? AND case_kind = 'staff_todo'
-                      AND (
-                          (status = 'open' AND updated_at_epoch >= ?)
-                          OR (status = 'replied' AND updated_at_epoch >= ?)
-                      )
-                    ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, updated_at_epoch DESC, case_id DESC
-                    LIMIT 1
-                    """,
-                    (acct, reader_id, open_cutoff, replied_cutoff),
-                ).fetchone()
+                status_clauses.append("(status = 'open' AND updated_at_epoch >= ?)")
+                params.append(now_val - float(open_window_seconds))
             else:
-                row = self._conn.execute(
-                    """
-                    SELECT * FROM staff_cases
-                    WHERE account_id = ? AND reader_id = ? AND case_kind = 'staff_todo'
-                      AND (
-                          status = 'open'
-                          OR (status = 'replied' AND updated_at_epoch >= ?)
-                      )
-                    ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, updated_at_epoch DESC, case_id DESC
-                    LIMIT 1
-                    """,
-                    (acct, reader_id, replied_cutoff),
-                ).fetchone()
+                status_clauses.append("status = 'open'")
+            if replied_window_seconds > 0:
+                status_clauses.append("(status = 'replied' AND updated_at_epoch >= ?)")
+                params.append(now_val - float(replied_window_seconds))
+            if closed_window_seconds > 0:
+                status_clauses.append("(status = 'closed' AND updated_at_epoch >= ?)")
+                params.append(now_val - float(closed_window_seconds))
+            row = self._conn.execute(
+                f"""
+                SELECT * FROM staff_cases
+                WHERE account_id = ? AND reader_id = ? AND case_kind = 'staff_todo'
+                  AND ({' OR '.join(status_clauses)})
+                ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'replied' THEN 1 ELSE 2 END,
+                         updated_at_epoch DESC, case_id DESC
+                LIMIT 1
+                """,
+                tuple(params),
+            ).fetchone()
             if row is None:
                 return None
             case_id = int(row["case_id"])
             case_dict = self._row_to_case(row).to_dict()
-            msg_rows = self._conn.execute(
-                """
-                SELECT sender_role, content
-                FROM staff_case_messages
-                WHERE case_id = ?
-                ORDER BY item_id DESC
-                LIMIT 6
-                """,
-                (case_id,),
-            ).fetchall()
+            msg_limit = max(0, min(int(recent_messages_limit), 50))
+            if msg_limit > 0:
+                msg_rows = self._conn.execute(
+                    """
+                    SELECT sender_role, content
+                    FROM staff_case_messages
+                    WHERE case_id = ?
+                    ORDER BY item_id DESC
+                    LIMIT ?
+                    """,
+                    (case_id, msg_limit),
+                ).fetchall()
+            else:
+                msg_rows = []
             recent_messages = [
                 {
                     "role": str(m["sender_role"] or "reader"),
@@ -1689,7 +1723,15 @@ class SupportStore:
         case_id = int(row["case_id"])
         case_dict = self._row_to_case(row).to_dict()
         case_dict["recent_messages_text"] = self._recent_case_messages_text_locked(case_id)
-        is_same, reason = self._same_case_matcher(merged_text, case_dict, now_epoch)
+        if self._same_case_matcher is _default_same_case_adapter:
+            is_same, reason = default_same_case_matcher(
+                merged_text,
+                case_dict,
+                now_epoch=now_epoch,
+                continuation_window_seconds=reopen_window_seconds,
+            )
+        else:
+            is_same, reason = self._same_case_matcher(merged_text, case_dict, now_epoch)
         if not is_same:
             return None
         return case_id, reason
@@ -1722,7 +1764,7 @@ class SupportStore:
         merged_text: str,
         source_batch_id: int | None = None,
         source_event_seq: int | None = None,
-        reopen_window_seconds: float = 7200.0,
+        reopen_window_seconds: float = DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
         """Reopen and append to a recently closed matching case instead of creating a disconnected orphan case."""
@@ -2067,6 +2109,16 @@ class SupportStore:
                          AND ie.staff_case_id IS NOT NULL
                          AND o.trigger_ref_id = ie.staff_case_id
                          AND o.created_at_epoch >= ie.received_at_epoch
+                         AND NOT EXISTS (
+                             SELECT 1
+                             FROM inbound_events AS ie2
+                             WHERE ie2.account_id = ie.account_id
+                               AND ie2.reader_id = ie.reader_id
+                               AND ie2.staff_case_id = ie.staff_case_id
+                               AND ie2.received_at_epoch > ie.received_at_epoch
+                               AND ie2.received_at_epoch <= o.created_at_epoch
+                               AND COALESCE(ie2.batch_id, -ie2.seq) <> COALESCE(ie.batch_id, -ie.seq)
+                         )
                      )
                  )
                 WHERE ie.seq IN ({placeholders})
@@ -2554,7 +2606,6 @@ class SupportStore:
             day0_dt = day_dts[0]
             day0_epoch = day0_dt.timestamp()
             prior_7d_start_dt = day0_dt - timedelta(days=7)
-            prior_7d_start_epoch = prior_7d_start_dt.timestamp()
             day_keys = [dt.strftime("%Y-%m-%d") for dt in day_dts]
             prior_start_day = prior_7d_start_dt.strftime("%Y-%m-%d")
             prior_end_day = (day0_dt - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -2602,17 +2653,15 @@ class SupportStore:
                 if cat != "gray_enroll":
                     total_non_gray += 1
 
-            for srow in self._conn.execute(
-                """
-                SELECT day_utc8, total_count
-                FROM daily_inbound_stats
-                WHERE day_utc8 >= ? AND day_utc8 <= ?
-                """,
-                (day_keys[0], day_keys[-1]),
-            ).fetchall():
-                dk = str(srow["day_utc8"])
-                if dk in day_counts:
-                    day_counts[dk] = max(day_counts[dk], int(srow["total_count"]))
+            stats_by_day: dict[str, int] = {
+                str(srow["day_utc8"]): int(srow["total_count"])
+                for srow in self._conn.execute(
+                    "SELECT day_utc8, total_count FROM daily_inbound_stats"
+                ).fetchall()
+            }
+            for dk in day_counts:
+                if dk in stats_by_day:
+                    day_counts[dk] = max(day_counts[dk], stats_by_day[dk])
 
             daily_inbound = [
                 {
@@ -2625,39 +2674,28 @@ class SupportStore:
             inbound_7d_total = sum(item["count"] for item in daily_inbound)
             inbound_7d_avg = round(inbound_7d_total / 7.0, 1)
             inbound_today_total = daily_inbound[-1]["count"]
-            live_inbound_all_total = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM inbound_events WHERE LOWER(msg_type) <> 'event' AND event = ''"
-                ).fetchone()[0]
-            )
-            stats_inbound_all_total = int(
-                self._conn.execute(
-                    "SELECT COALESCE(SUM(total_count), 0) FROM daily_inbound_stats"
-                ).fetchone()[0]
-            )
-            inbound_all_total = max(live_inbound_all_total, stats_inbound_all_total)
 
-            live_prior_7d_total = int(
-                self._conn.execute(
-                    """
-                    SELECT COUNT(*) FROM inbound_events
-                    WHERE LOWER(msg_type) <> 'event' AND event = ''
-                      AND received_at_epoch >= ? AND received_at_epoch < ?
-                    """,
-                    (prior_7d_start_epoch, day0_epoch),
-                ).fetchone()[0]
+            live_by_day: dict[str, int] = {}
+            for erow in self._conn.execute(
+                """
+                SELECT received_at_epoch
+                FROM inbound_events
+                WHERE LOWER(msg_type) <> 'event' AND event = ''
+                """
+            ).fetchall():
+                dk = _epoch_to_utc8(float(erow["received_at_epoch"])).strftime("%Y-%m-%d")
+                live_by_day[dk] = live_by_day.get(dk, 0) + 1
+
+            all_days = set(live_by_day) | set(stats_by_day)
+            inbound_all_total = sum(
+                max(live_by_day.get(d, 0), stats_by_day.get(d, 0))
+                for d in all_days
             )
-            stats_prior_7d_total = int(
-                self._conn.execute(
-                    """
-                    SELECT COALESCE(SUM(total_count), 0)
-                    FROM daily_inbound_stats
-                    WHERE day_utc8 >= ? AND day_utc8 <= ?
-                    """,
-                    (prior_start_day, prior_end_day),
-                ).fetchone()[0]
+            prior_7d_total = sum(
+                max(live_by_day.get(d, 0), stats_by_day.get(d, 0))
+                for d in all_days
+                if prior_start_day <= d <= prior_end_day
             )
-            prior_7d_total = max(live_prior_7d_total, stats_prior_7d_total)
             inbound_delta_pct = (
                 round((inbound_7d_total - prior_7d_total) / prior_7d_total * 100.0, 1)
                 if prior_7d_total > 0
@@ -3125,36 +3163,6 @@ class SupportStore:
                 "operator_username": clean_op,
                 "updated_at_utc": now_utc,
             }
-
-    def find_open_case_rank(self, case_id: int) -> int | None:
-        """Return 0-based index of `case_id` in non-emergency open cases ordered by `(created_at_epoch ASC, case_id ASC)`."""
-        cid = int(case_id)
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT created_at_epoch
-                FROM staff_cases
-                WHERE case_id = ? AND status = 'open' AND case_kind <> 'emergency'
-                """,
-                (cid,),
-            ).fetchone()
-            if row is None:
-                return None
-            target_created = row["created_at_epoch"]
-            rank_row = self._conn.execute(
-                """
-                SELECT COUNT(*) AS cnt
-                FROM staff_cases
-                WHERE status = 'open'
-                  AND case_kind <> 'emergency'
-                  AND (
-                      created_at_epoch < ?
-                      OR (created_at_epoch = ? AND case_id < ?)
-                  )
-                """,
-                (target_created, target_created, cid),
-            ).fetchone()
-            return int(rank_row["cnt"]) if rank_row is not None else 0
 
     def dashboard_librarian_analytics(
         self, now_epoch: float | None = None, include_closed: bool = False
@@ -3800,11 +3808,29 @@ class SupportStore:
             now_utc = _utc_iso(now_val)
             with self._conn:
                 cursor = self._conn.execute(
-                    "UPDATE dashboard_users SET last_login_utc = ? WHERE user_id = ? AND is_active = 1",
-                    (now_utc, user_id),
+                    """
+                    UPDATE dashboard_users
+                    SET last_login_utc = ?
+                    WHERE user_id = ? AND is_active = 1 AND password_hash = ?
+                    """,
+                    (now_utc, user_id, password_hash),
                 )
                 if cursor.rowcount == 0:
                     return None
+            fresh = self._conn.execute(
+                """
+                SELECT username, display_name, role, permissions_json
+                FROM dashboard_users
+                WHERE user_id = ? AND is_active = 1 AND password_hash = ?
+                """,
+                (user_id, password_hash),
+            ).fetchone()
+            if fresh is None:
+                return None
+            db_username = str(fresh["username"])
+            display_name = str(fresh["display_name"])
+            role = str(fresh["role"])
+            perms_json = str(fresh["permissions_json"])
 
         perms = (
             frozenset(ALL_LIBRARIAN_PERMISSIONS)
@@ -4293,7 +4319,10 @@ class SupportStore:
             new_review_reasons = "[]" if content_changed else str(existing["ai_review_reasons_json"])
             new_review_suggestion = "" if content_changed else str(existing["ai_review_suggestion"])
 
+            prev = float(existing["updated_at_epoch"])
             now_val = float(self._clock() if now_epoch is None else now_epoch)
+            if now_val <= prev:
+                now_val = math.nextafter(prev, math.inf)
             now_utc = _utc_iso(now_val)
             where_sql = "WHERE draft_id = ? AND status = 'draft'"
             params: list[Any] = [
@@ -4364,13 +4393,16 @@ class SupportStore:
         clean_reviewer = reviewed_by.strip() if isinstance(reviewed_by, str) else ""
         with self._lock:
             existing = self._conn.execute(
-                "SELECT status, reviewed_by FROM preset_drafts WHERE draft_id = ?",
+                "SELECT status, reviewed_by, updated_at_epoch FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
             ).fetchone()
             if existing is None or str(existing["status"]) != "draft":
                 return None
             final_reviewer = clean_reviewer or str(existing["reviewed_by"])
+            prev = float(existing["updated_at_epoch"])
             now_val = float(self._clock() if now_epoch is None else now_epoch)
+            if now_val <= prev:
+                now_val = math.nextafter(prev, math.inf)
             now_utc = _utc_iso(now_val)
             where_sql = "WHERE draft_id = ? AND status = 'draft'"
             params: list[Any] = [
@@ -4419,13 +4451,16 @@ class SupportStore:
         clean_reviewer = reviewed_by.strip() if isinstance(reviewed_by, str) else ""
         with self._lock:
             existing = self._conn.execute(
-                "SELECT status, reviewed_by FROM preset_drafts WHERE draft_id = ?",
+                "SELECT status, reviewed_by, updated_at_epoch FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
             ).fetchone()
             if existing is None or str(existing["status"]) != "draft":
                 return None
             final_reviewer = clean_reviewer or str(existing["reviewed_by"])
+            prev = float(existing["updated_at_epoch"])
             now_val = float(self._clock() if now_epoch is None else now_epoch)
+            if now_val <= prev:
+                now_val = math.nextafter(prev, math.inf)
             now_utc = _utc_iso(now_val)
             where_sql = "WHERE draft_id = ? AND status = 'draft'"
             params: list[Any] = [final_reviewer, now_utc, now_val, now_utc, int(draft_id)]
@@ -4467,7 +4502,7 @@ class SupportStore:
         clean_reason = reason.strip() if isinstance(reason, str) else ""
         with self._lock:
             existing = self._conn.execute(
-                "SELECT status, reviewed_by, ai_review_reasons_json FROM preset_drafts WHERE draft_id = ?",
+                "SELECT status, reviewed_by, ai_review_reasons_json, updated_at_epoch FROM preset_drafts WHERE draft_id = ?",
                 (int(draft_id),),
             ).fetchone()
             if existing is None or str(existing["status"]) != "draft":
@@ -4477,7 +4512,10 @@ class SupportStore:
             if clean_reason and clean_reason not in reasons:
                 reasons.append(clean_reason)
             reasons_json = json.dumps(reasons, ensure_ascii=False, separators=(",", ":"))
+            prev = float(existing["updated_at_epoch"])
             now_val = float(self._clock() if now_epoch is None else now_epoch)
+            if now_val <= prev:
+                now_val = math.nextafter(prev, math.inf)
             now_utc = _utc_iso(now_val)
             where_sql = "WHERE draft_id = ? AND status = 'draft'"
             params: list[Any] = [final_reviewer, reasons_json, now_val, now_utc, int(draft_id)]

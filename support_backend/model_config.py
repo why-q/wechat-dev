@@ -11,7 +11,6 @@ from pathlib import Path
 import re
 import threading
 from typing import Any, Mapping, Sequence
-from urllib.parse import urlsplit
 
 from .decision_client import DEFAULT_DECISION_MODEL, DEFAULT_DECISION_TIMEOUT_SECONDS, build_systemone_url
 from .shared import (
@@ -74,14 +73,32 @@ def mask_api_key(api_key: str) -> str:
     return f"{prefix}••••{suffix}"
 
 
-def validate_http_base_url(url: str, *, protocol: str = "openai_chat") -> str:
+def _resolve_allow_private_from_env(
+    env_map: Mapping[str, str] | None,
+    allow_private: bool | None = None,
+) -> bool | None:
+    if allow_private is not None:
+        return bool(allow_private)
+    if env_map is not None and "SUPPORT_ALLOW_PRIVATE_MODEL_URLS" in env_map:
+        raw = env_map.get("SUPPORT_ALLOW_PRIVATE_MODEL_URLS")
+        return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+    return None
+
+
+def validate_http_base_url(
+    url: str,
+    *,
+    protocol: str = "openai_chat",
+    allow_private: bool | None = None,
+) -> str:
     """Validate an HTTP(S) base URL using shared SSRF/credential rules without query or fragment."""
-    validated = _shared_validate_http_base_url(url, field_name="base_url")
-    parsed = urlsplit(validated)
-    if parsed.query or parsed.fragment:
-        raise ValueError("base_url 不得包含查询参数或片段")
+    validated = _shared_validate_http_base_url(
+        url,
+        field_name="base_url",
+        allow_private=allow_private,
+    )
     if protocol == "systemone":
-        build_systemone_url(validated)
+        build_systemone_url(validated, allow_private=allow_private)
     return validated
 
 
@@ -94,6 +111,10 @@ class ProviderConfig:
     api_key: str
     default_timeout_seconds: float = 20.0
     enabled: bool = True
+
+    def __post_init__(self) -> None:
+        if "\r" in self.api_key or "\n" in self.api_key:
+            raise ValueError(f"提供商 {self.id} 的 api_key 不得包含换行符")
 
     def to_dict(self, *, mask_secret: bool = False) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -112,7 +133,12 @@ class ProviderConfig:
         return out
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> ProviderConfig:
+    def from_dict(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        allow_private: bool | None = None,
+    ) -> ProviderConfig:
         pid = str(raw.get("id") or "").strip()
         if not _SAFE_ID_RE.match(pid):
             raise ValueError(f"提供商 ID 格式无效：{pid!r}")
@@ -120,8 +146,15 @@ class ProviderConfig:
         protocol = str(raw.get("protocol") or "openai_chat").strip().lower()
         if protocol not in VALID_PROTOCOLS:
             raise ValueError(f"提供商 {pid} 协议不支持：{protocol}")
-        base_url = validate_http_base_url(str(raw.get("base_url") or ""), protocol=protocol)
-        api_key = str(raw.get("api_key") or "").strip()
+        base_url = validate_http_base_url(
+            str(raw.get("base_url") or ""),
+            protocol=protocol,
+            allow_private=allow_private,
+        )
+        raw_api_key = str(raw.get("api_key") or "")
+        if "\r" in raw_api_key or "\n" in raw_api_key:
+            raise ValueError(f"提供商 {pid} 的 api_key 不得包含换行符")
+        api_key = raw_api_key.strip()
         if not api_key:
             raise ValueError(f"提供商 {pid} 缺少 api_key")
         raw_timeout = raw.get("default_timeout_seconds", 3.0 if protocol == "systemone" else 20.0)
@@ -419,9 +452,15 @@ class ModelsConfig:
         }
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any], *, source: str = "file") -> ModelsConfig:
+    def from_dict(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        source: str = "file",
+        allow_private: bool | None = None,
+    ) -> ModelsConfig:
         providers = tuple(
-            ProviderConfig.from_dict(item)
+            ProviderConfig.from_dict(item, allow_private=allow_private)
             for item in (raw.get("providers") or ())
             if isinstance(item, Mapping)
         )
@@ -445,16 +484,22 @@ class ModelsConfig:
         return cfg
 
 
-def bootstrap_config_from_env(env: Mapping[str, str] | None = None) -> ModelsConfig:
+def bootstrap_config_from_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    allow_private: bool | None = None,
+) -> ModelsConfig:
     """Derive a valid ModelsConfig directly from legacy `/etc/wechat-relay.env` variables."""
     env_map = os.environ if env is None else env
+    effective_allow_private = _resolve_allow_private_from_env(env_map, allow_private)
     providers: list[ProviderConfig] = []
     models: list[ModelConfig] = []
     slots: dict[str, SlotConfig] = {name: SlotConfig() for name in CANONICAL_SLOTS}
 
     # 1. Decision model (/v1/systemone)
     dec_base = env_map.get("SUPPORT_DECISION_BASE_URL", "").strip()
-    dec_key = env_map.get("SUPPORT_DECISION_API_KEY", "").strip()
+    dec_key_raw = env_map.get("SUPPORT_DECISION_API_KEY", "")
+    dec_key = dec_key_raw.strip()
     dec_model = env_map.get("SUPPORT_DECISION_MODEL", DEFAULT_DECISION_MODEL).strip() or DEFAULT_DECISION_MODEL
     try:
         dec_timeout = float(env_map.get("SUPPORT_DECISION_TIMEOUT_SECONDS", DEFAULT_DECISION_TIMEOUT_SECONDS))
@@ -464,11 +509,17 @@ def bootstrap_config_from_env(env: Mapping[str, str] | None = None) -> ModelsCon
         dec_timeout = DEFAULT_DECISION_TIMEOUT_SECONDS
     if dec_base and dec_key:
         try:
+            if "\r" in dec_key_raw or "\n" in dec_key_raw:
+                raise ValueError("invalid api_key")
             p_dec = ProviderConfig(
                 id="env_systemone",
                 name="环境变量 · SystemOne 决策源",
                 protocol="systemone",
-                base_url=validate_http_base_url(dec_base, protocol="systemone"),
+                base_url=validate_http_base_url(
+                    dec_base,
+                    protocol="systemone",
+                    allow_private=effective_allow_private,
+                ),
                 api_key=dec_key,
                 default_timeout_seconds=max(0.5, min(60.0, dec_timeout)),
                 enabled=True,
@@ -487,20 +538,31 @@ def bootstrap_config_from_env(env: Mapping[str, str] | None = None) -> ModelsCon
             providers.append(p_dec)
             models.append(m_dec)
             slots[SLOT_TIER1_DECISION] = SlotConfig(primary=m_dec.id)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Skipping env provider bootstrap: provider=%s reason=%s",
+                "env_systemone",
+                type(exc).__name__,
+            )
 
     # 2. Chat LLM (RAG_LLM_*)
     llm_base = env_map.get("RAG_LLM_API_BASE", "").strip()
-    llm_key = env_map.get("RAG_LLM_API_KEY", "").strip()
+    llm_key_raw = env_map.get("RAG_LLM_API_KEY", "")
+    llm_key = llm_key_raw.strip()
     llm_model = env_map.get("RAG_LLM_MODEL", "").strip()
     if llm_base and llm_key and llm_model:
         try:
+            if "\r" in llm_key_raw or "\n" in llm_key_raw:
+                raise ValueError("invalid api_key")
             p_chat = ProviderConfig(
                 id="env_openai_chat",
                 name="环境变量 · OpenAI 兼容对话源",
                 protocol="openai_chat",
-                base_url=validate_http_base_url(llm_base, protocol="openai_chat"),
+                base_url=validate_http_base_url(
+                    llm_base,
+                    protocol="openai_chat",
+                    allow_private=effective_allow_private,
+                ),
                 api_key=llm_key,
                 default_timeout_seconds=25.0,
                 enabled=True,
@@ -529,20 +591,31 @@ def bootstrap_config_from_env(env: Mapping[str, str] | None = None) -> ModelsCon
                 )
             else:
                 slots[SLOT_TIER1_DECISION] = SlotConfig(primary=m_chat.id)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Skipping env provider bootstrap: provider=%s reason=%s",
+                "env_openai_chat",
+                type(exc).__name__,
+            )
 
     # 3. Embedding (RAG_EMBEDDING_*)
     emb_base = env_map.get("RAG_EMBEDDING_API_BASE", "").strip()
-    emb_key = env_map.get("RAG_EMBEDDING_API_KEY", "").strip()
+    emb_key_raw = env_map.get("RAG_EMBEDDING_API_KEY", "")
+    emb_key = emb_key_raw.strip()
     emb_model = env_map.get("RAG_EMBEDDING_MODEL", "").strip()
     if emb_base and emb_key and emb_model:
         try:
+            if "\r" in emb_key_raw or "\n" in emb_key_raw:
+                raise ValueError("invalid api_key")
             p_emb = ProviderConfig(
                 id="env_embedding",
                 name="环境变量 · Embedding 向量源",
                 protocol="openai_chat",
-                base_url=validate_http_base_url(emb_base, protocol="openai_chat"),
+                base_url=validate_http_base_url(
+                    emb_base,
+                    protocol="openai_chat",
+                    allow_private=effective_allow_private,
+                ),
                 api_key=emb_key,
                 default_timeout_seconds=25.0,
                 enabled=True,
@@ -561,8 +634,12 @@ def bootstrap_config_from_env(env: Mapping[str, str] | None = None) -> ModelsCon
             providers.append(p_emb)
             models.append(m_emb)
             slots[SLOT_RAG_EMBEDDING] = SlotConfig(primary=m_emb.id)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Skipping env provider bootstrap: provider=%s reason=%s",
+                "env_embedding",
+                type(exc).__name__,
+            )
 
     cfg = ModelsConfig(
         schema_version=MODELS_CONFIG_SCHEMA_VERSION,
@@ -583,9 +660,11 @@ class ModelRegistry:
         config_path: Path,
         *,
         env: Mapping[str, str] | None = None,
+        allow_private: bool | None = None,
     ) -> None:
         self.config_path = Path(config_path)
         self._env_override = dict(env) if env is not None else None
+        self._allow_private_override = allow_private
         self._lock = threading.RLock()
         self._cached_stat_sig: tuple[int, int, int] | None = None
         self._version: int = 0
@@ -598,17 +677,21 @@ class ModelRegistry:
     def _active_env(self) -> Mapping[str, str]:
         return os.environ if self._env_override is None else self._env_override
 
+    def allow_private_urls(self) -> bool | None:
+        return _resolve_allow_private_from_env(self._env_override, self._allow_private_override)
+
     def _load_unlocked(self) -> ModelsConfig:
+        allow_priv = self.allow_private_urls()
         if self.config_path.is_file():
             stat_info = self.config_path.stat()
             raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-            cfg = ModelsConfig.from_dict(raw, source="file")
+            cfg = ModelsConfig.from_dict(raw, source="file", allow_private=allow_priv)
             self._cached_stat_sig = self._stat_sig(stat_info)
             self._version += 1
             return cfg
         self._cached_stat_sig = None
         self._version += 1
-        return bootstrap_config_from_env(self._active_env())
+        return bootstrap_config_from_env(self._active_env(), allow_private=allow_priv)
 
     @property
     def version(self) -> int:
@@ -671,13 +754,21 @@ class ModelRegistry:
         """Create or update a provider; blank api_key preserves stored key only when origin & protocol are unchanged."""
         with self._lock:
             cfg = self.get_config()
+            allow_priv = self.allow_private_urls()
             clean_pid = provider_id.strip()
             existing = cfg.provider_map().get(clean_pid)
             clean_protocol = str(protocol or "openai_chat").strip().lower()
             if clean_protocol not in VALID_PROTOCOLS:
                 raise ValueError(f"提供商 {clean_pid} 协议不支持：{clean_protocol}")
-            validated_url = validate_http_base_url(str(base_url or ""), protocol=clean_protocol)
-            clean_key = (api_key or "").strip()
+            validated_url = validate_http_base_url(
+                str(base_url or ""),
+                protocol=clean_protocol,
+                allow_private=allow_priv,
+            )
+            raw_key = api_key or ""
+            if "\r" in raw_key or "\n" in raw_key:
+                raise ValueError(f"提供商 {clean_pid} 的 api_key 不得包含换行符")
+            clean_key = raw_key.strip()
             if existing is not None and not clean_key:
                 if (
                     normalized_url_origin(existing.base_url) != normalized_url_origin(validated_url)
@@ -696,7 +787,8 @@ class ModelRegistry:
                     "api_key": effective_key,
                     "default_timeout_seconds": default_timeout_seconds,
                     "enabled": enabled,
-                }
+                },
+                allow_private=allow_priv,
             )
             providers = [p for p in cfg.providers if p.id != new_prov.id]
             providers.append(new_prov)
