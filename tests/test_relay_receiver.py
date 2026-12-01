@@ -20,7 +20,10 @@ os.environ.setdefault("WECHAT_TOKEN", "test-only-token")
 
 import app as wechat_app
 import relay_receiver
-from test_app import _ASGIClient
+try:
+    from tests.test_app import _ASGIClient
+except ModuleNotFoundError:
+    from test_app import _ASGIClient
 
 
 def _free_tcp_port() -> int:
@@ -48,7 +51,11 @@ class RelayReceiverTests(unittest.TestCase):
             async with relay_receiver._lifespan(relay_receiver.app):
                 return None
 
-        with patch.object(relay_receiver, "_AUTH_TOKEN", ""):
+        with (
+            patch.object(relay_receiver, "_AUTH_TOKEN", ""),
+            patch.object(relay_receiver, "_INGEST_TOKEN", ""),
+            patch.object(relay_receiver, "_ADMIN_TOKEN", ""),
+        ):
             with self.assertRaises(RuntimeError):
                 asyncio.run(start())
 
@@ -169,7 +176,9 @@ class RelayReceiverTests(unittest.TestCase):
                         ensure_ascii=False,
                     ).encode("utf-8")
 
-                    with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+                    with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
+                        wechat_app, "_TOKEN", ""
+                    ):
                         with patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False):
                             with patch.object(
                                 wechat_app,
@@ -365,6 +374,312 @@ class RelayReceiverTests(unittest.TestCase):
         self.assertIn("reason=header_mismatch header=x-wx-source", logged)
         self.assertIn("reason=header_mismatch header=x-wx-env", logged)
         self.assertEqual(len(self.log_path.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_non_ascii_bearer_and_cloud_headers_return_401_or_403(self):
+        payload = json.dumps(
+            {
+                "transport": "cloud",
+                "msg_type": "text",
+                "msg_id": "nonascii-1",
+                "from_user": "reader-1",
+                "content": "hi",
+                "wx_headers": {"x-wx-env": "中文环境"},
+            }
+        ).encode("utf-8")
+        with (
+            patch.object(relay_receiver, "_AUTH_TOKEN", "ascii-token"),
+            patch.object(relay_receiver, "_CLOUD_EXPECTED_ENV", "prod-env"),
+        ):
+            bad_auth = self.client.request(
+                "POST",
+                "/relay/wechat",
+                body=payload,
+                headers={"authorization": "Bearer 中文令牌"},
+            )
+            self.assertEqual(bad_auth.status_code, 401)
+
+            bad_cloud = self.client.request(
+                "POST",
+                "/relay/wechat",
+                body=payload,
+                headers={"authorization": "Bearer ascii-token"},
+            )
+            self.assertEqual(bad_cloud.status_code, 403)
+
+    def test_token_scope_split_separates_ingest_and_admin_endpoints(self):
+        payload = json.dumps(
+            {"msg_type": "text", "msg_id": "split-1", "from_user": "r1", "content": "hi"}
+        ).encode("utf-8")
+        with (
+            patch.object(relay_receiver, "_AUTH_TOKEN", ""),
+            patch.object(relay_receiver, "_INGEST_TOKEN", "ingest-only-secret"),
+            patch.object(relay_receiver, "_ADMIN_TOKEN", "admin-only-secret"),
+        ):
+            ingest_hdr = {"authorization": "Bearer ingest-only-secret"}
+            admin_hdr = {"authorization": "Bearer admin-only-secret"}
+
+            self.assertEqual(
+                self.client.request("POST", "/relay/wechat", body=payload, headers=ingest_hdr).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.request("POST", "/relay/wechat", body=payload, headers=admin_hdr).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.request("GET", "/relay/events", headers=ingest_hdr).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.request("GET", "/relay/events", headers=admin_hdr).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.request(
+                    "POST",
+                    "/relay/send-test",
+                    body=b'{"to_user":"r1","text":"hi"}',
+                    headers=ingest_hdr,
+                ).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.request("GET", "/relay/articles", headers=ingest_hdr).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.request("GET", "/relay/support/overview", headers=ingest_hdr).status_code,
+                401,
+            )
+
+    def test_relay_event_store_purge_expired_and_seq_safety(self):
+        store = relay_receiver.RelayEventStore(self.log_path)
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        old_rec = {
+            "seq": 1,
+            "relay_received_at_utc": "2026-01-01T00:00:00+00:00",
+            "msg_type": "text",
+            "msg_id": "old-msg-1",
+            "from_user": "reader-old",
+            "content": "expired pii",
+        }
+        new_rec = {
+            "seq": 2,
+            "relay_received_at_utc": "2026-01-10T00:00:00+00:00",
+            "msg_type": "text",
+            "msg_id": "new-msg-2",
+            "from_user": "reader-new",
+            "content": "fresh message",
+        }
+        self.log_path.write_text(
+            json.dumps(old_rec) + "\n" + json.dumps(new_rec) + "\n", encoding="utf-8"
+        )
+        store = relay_receiver.RelayEventStore(self.log_path)
+        # 2026-01-11T00:00:00Z = 1768089600
+        now_epoch = 1768089600.0
+        purged = store.purge_expired(7 * 24 * 3600, now_epoch=now_epoch)
+        self.assertEqual(purged, 1)
+        self.assertEqual(stat.S_IMODE(self.log_path.stat().st_mode), 0o600)
+        remaining = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([item["seq"] for item in remaining], [2])
+        self.assertEqual(store.recent_events(limit=10), [new_rec])
+        self.assertEqual(store._seen_msg_ids, {"new-msg-2": 2})
+
+        # Next recorded event advances seq monotonically and can reuse purged msg_id.
+        dup, seq = store.record_event(
+            {"msg_type": "text", "msg_id": "old-msg-1", "content": "re-sent"}, client_ip="127.0.0.1"
+        )
+        self.assertFalse(dup)
+        self.assertEqual(seq, 3)
+
+        # Failed fsync must NOT advance _next_seq.
+        with patch.object(os, "fsync", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                store.record_event(
+                    {"msg_type": "text", "msg_id": "fail-msg", "content": "x"}, client_ip="127.0.0.1"
+                )
+        self.assertEqual(store._next_seq, 3)
+
+    def test_http_purge_expired_compacts_relay_log_and_close_case_guards_int64(self):
+        token = "admin-purge-token"
+        auth = {"authorization": f"Bearer {token}"}
+        db_path = Path(self.tmpdir.name) / "relay" / "support.db"
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        expired_record = {
+            "seq": 1,
+            "relay_received_at_utc": "2020-01-01T00:00:00+00:00",
+            "msg_type": "text",
+            "msg_id": "ancient-1",
+            "from_user": "reader-ancient",
+            "content": "should be compacted",
+        }
+        self.log_path.write_text(json.dumps(expired_record) + "\n", encoding="utf-8")
+
+        async def run_checks():
+            with (
+                patch.object(relay_receiver, "_AUTH_TOKEN", token),
+                patch.object(relay_receiver, "_INGEST_TOKEN", ""),
+                patch.object(relay_receiver, "_ADMIN_TOKEN", ""),
+                patch.object(relay_receiver, "_LOG_PATH", self.log_path),
+                patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(db_path)),
+                patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", False),
+                patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+            ):
+                async with relay_receiver._lifespan(relay_receiver.app):
+                    # Startup purge already compacted expired relay-events.jsonl!
+                    self.assertEqual(self.log_path.read_text(encoding="utf-8").strip(), "")
+
+                    # Append another expired event directly and verify manual POST compacts it too.
+                    self.log_path.write_text(json.dumps(expired_record) + "\n", encoding="utf-8")
+                    relay_receiver.app.state.relay_store = relay_receiver.RelayEventStore(self.log_path)
+
+                    scope = {
+                        "type": "http",
+                        "asgi": {"version": "3.0", "spec_version": "2.3"},
+                        "http_version": "1.1",
+                        "method": "POST",
+                        "scheme": "http",
+                        "path": "/relay/support/purge-expired",
+                        "raw_path": b"/relay/support/purge-expired",
+                        "query_string": b"",
+                        "root_path": "",
+                        "headers": [
+                            (b"host", b"testserver"),
+                            (b"authorization", f"Bearer {token}".encode("utf-8")),
+                        ],
+                        "client": ("127.0.0.1", 12345),
+                        "server": ("127.0.0.1", 8090),
+                        "state": {},
+                    }
+                    responses = []
+
+                    async def receive():
+                        return {"type": "http.request", "body": b"", "more_body": False}
+
+                    async def send(msg):
+                        responses.append(msg)
+
+                    await relay_receiver.app(scope, receive, send)
+                    self.assertEqual(responses[0]["status"], 200)
+                    self.assertEqual(self.log_path.read_text(encoding="utf-8").strip(), "")
+
+                    # case_id > 2**63 - 1 and case_id = 0 must return 404, not 500 OverflowError.
+                    for bad_case_id in (0, 2**63, 10**30):
+                        responses.clear()
+                        bad_scope = dict(
+                            scope,
+                            path=f"/relay/support/cases/{bad_case_id}/close",
+                            raw_path=f"/relay/support/cases/{bad_case_id}/close".encode("ascii"),
+                        )
+                        await relay_receiver.app(bad_scope, receive, send)
+                        self.assertEqual(responses[0]["status"], 404)
+
+        asyncio.run(run_checks())
+
+    def test_direct_client_retries_40014_and_42001_and_invalidate_if_matches(self):
+        for errcode in (40001, 40014, 42001):
+            client = relay_receiver._WeChatDirectClient()
+            calls = []
+            responses = iter([
+                {"access_token": f"t-{errcode}-1", "expires_in": 7200},
+                {"errcode": errcode, "errmsg": "token expired"},
+                {"access_token": f"t-{errcode}-2", "expires_in": 7200},
+                {"errcode": 0, "errmsg": "ok"},
+            ])
+
+            def fake_req(url, payload=None):
+                calls.append(url)
+                return next(responses)
+
+            with (
+                patch.object(relay_receiver, "_APP_ID", "wx-id"),
+                patch.object(relay_receiver, "_APP_SECRET", "wx-sec"),
+                patch.object(relay_receiver, "_request_json", side_effect=fake_req),
+            ):
+                res = client.send_text("reader", "hi")
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(calls), 4)
+            self.assertIn(f"access_token=t-{errcode}-2", calls[3])
+
+        client = relay_receiver._WeChatDirectClient()
+        client._access_token = "newer-token"
+        client._expires_at = time.monotonic() + 3600
+        client.invalidate_if_matches("older-token")
+        self.assertEqual(client._access_token, "newer-token")
+        client.invalidate_if_matches("newer-token")
+        self.assertIsNone(client._access_token)
+
+    def test_support_backend_cli_help_validation_and_models_config(self):
+        import contextlib
+        import io
+        from support_backend import __main__ as sb_main
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = sb_main.main(["--help"])
+        self.assertEqual(rc, 0)
+        help_text = buf.getvalue()
+        for cmd in (
+            "inspect-chunks",
+            "build-index",
+            "eval",
+            "export-corpus",
+            "export-presets",
+            "clean-obsidian",
+            "export-eval-candidates",
+        ):
+            self.assertIn(cmd, help_text)
+
+        for bad_args in (
+            ["eval", "--top-k", "0"],
+            ["eval", "--top-k", "-1"],
+            ["eval", "--min-score", "-0.1"],
+            ["eval", "--min-score", "1.5"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    sb_main.main(bad_args)
+            self.assertEqual(caught.exception.code, 2)
+
+        models_path = Path(self.tmpdir.name) / "models.json"
+        models_path.write_text(
+            json.dumps({"schema_version": 1, "providers": [], "models": [], "slots": {}}),
+            encoding="utf-8",
+        )
+        captured_kwargs = {}
+
+        def fake_retrieval(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {
+                "layer": "retrieval",
+                "passed": True,
+                "incomplete": False,
+                "top_k": 4,
+                "min_score": 0.2,
+                "total_cases": 0,
+                "eligible_cases": 0,
+                "evaluated": 0,
+                "hits": 0,
+                "misses": 0,
+                "infra_errors": 0,
+                "hit_rate": 0.0,
+                "mrr": 0.0,
+                "p50_ms": None,
+                "p95_ms": None,
+                "cases": [],
+            }
+
+        with (
+            patch.object(sb_main, "load_eval_cases", return_value=[]),
+            patch.object(sb_main, "run_retrieval_eval", side_effect=fake_retrieval),
+            patch.object(sb_main, "write_eval_report"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = sb_main.main(
+                ["eval", "--layer", "retrieval", "--models-config", str(models_path), "--json"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(captured_kwargs.get("model_router"))
 
 
 if __name__ == "__main__":

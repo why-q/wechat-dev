@@ -51,9 +51,14 @@ class RagStageError(PoCError):
         super().__init__(f"[{code}] {public_message}")
 
 
+def _env_path(name: str, default: Path) -> Path:
+    raw = (os.environ.get(name) or "").strip()
+    return Path(raw) if raw else default
+
+
 def configure_nltk_data_cache(cache_dir: Path | None = None) -> None:
     if cache_dir is None:
-        cache_dir = Path(os.environ.get("RAG_NLTK_DATA_DIR", DEFAULT_NLTK_DATA_DIR))
+        cache_dir = _env_path("RAG_NLTK_DATA_DIR", DEFAULT_NLTK_DATA_DIR)
     from llama_index.core import utils as core_utils
 
     cache_dir = Path(cache_dir)
@@ -94,10 +99,13 @@ def configure_nltk_data_cache(cache_dir: Path | None = None) -> None:
 
     try:
         secure_directory(cache_parent)
+        needs_populate = True
         if cache_dir.exists() or cache_dir.is_symlink():
             secure_directory(cache_dir)
-            validate_tree(cache_dir)
-        else:
+            if any(cache_dir.iterdir()):
+                validate_tree(cache_dir)
+                needs_populate = False
+        if needs_populate:
             stage = Path(tempfile.mkdtemp(prefix=".nltk-data-", dir=cache_parent))
             try:
                 for relative in resources:
@@ -110,7 +118,16 @@ def configure_nltk_data_cache(cache_dir: Path | None = None) -> None:
                         source, target, symlinks=True, copy_function=shutil.copyfile
                     )
                 validate_tree(stage)
-                stage.rename(cache_dir)
+                if cache_dir.exists():
+                    try:
+                        cache_dir.rmdir()
+                        stage.rename(cache_dir)
+                    except OSError:
+                        for child in stage.iterdir():
+                            child.rename(cache_dir / child.name)
+                        validate_tree(cache_dir)
+                else:
+                    stage.rename(cache_dir)
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
@@ -334,7 +351,10 @@ def citation_source_references(
 def strip_model_links(answer: str) -> str:
     answer = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", answer)
     return re.sub(
-        r"(?:https?://|www\.)\S+", "[外部链接已省略]", answer, flags=re.IGNORECASE
+        r"(?:https?://|www\.)[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+",
+        "[外部链接已省略]",
+        answer,
+        flags=re.IGNORECASE,
     )
 
 
@@ -513,7 +533,31 @@ def build_index(
             embed_model=_embedding_model(config),
             show_progress=False,
         )
-        index.storage_context.persist(persist_dir=str(index_dir))
+        target_dir = Path(index_dir)
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(
+            tempfile.mkdtemp(prefix=f".{target_dir.name}-stage-", dir=target_dir.parent)
+        )
+        backup_dir: Path | None = None
+        try:
+            index.storage_context.persist(persist_dir=str(stage_dir))
+            if target_dir.exists():
+                backup_dir = Path(
+                    tempfile.mkdtemp(prefix=f".{target_dir.name}-old-", dir=target_dir.parent)
+                )
+                backup_dir.rmdir()
+                os.replace(target_dir, backup_dir)
+            try:
+                os.replace(stage_dir, target_dir)
+            except Exception:
+                if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                    os.replace(backup_dir, target_dir)
+                raise
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(backup_dir)
+        finally:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir)
     except PoCError:
         raise
     except Exception:
@@ -560,11 +604,15 @@ class RagResponder:
             raise PoCError("--top-k 必须是正整数。")
         if not 0 <= min_score <= 1:
             raise PoCError("--min-score 必须在 0 到 1 之间。")
-        self.index_dir = Path(
-            index_dir if index_dir is not None else os.environ.get("RAG_INDEX_DIR", DEFAULT_INDEX_DIR)
+        self.index_dir = (
+            Path(index_dir)
+            if index_dir is not None
+            else _env_path("RAG_INDEX_DIR", DEFAULT_INDEX_DIR)
         )
-        self.corpus_dir = Path(
-            corpus_dir if corpus_dir is not None else os.environ.get("RAG_CORPUS_DIR", DEFAULT_CORPUS_DIR)
+        self.corpus_dir = (
+            Path(corpus_dir)
+            if corpus_dir is not None
+            else _env_path("RAG_CORPUS_DIR", DEFAULT_CORPUS_DIR)
         )
         self.min_score = min_score
         self._query_lock = threading.Lock()
@@ -758,10 +806,11 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    prev_level = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
-    args = create_parser().parse_args(argv)
-    load_dotenv(ROOT_DIR / ".env", override=False)
     try:
+        args = create_parser().parse_args(argv)
+        load_dotenv(ROOT_DIR / ".env", override=False)
         if args.command == "check-config":
             check_config(live=args.live)
         elif args.command == "index":
@@ -782,6 +831,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except PoCError as exc:
         print(f"rag-poc: {exc}", file=sys.stderr)
         return 1
+    finally:
+        logging.disable(prev_level)
     return 0
 
 

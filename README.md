@@ -146,7 +146,7 @@ curl -fsS -H "Authorization: Bearer $RELAY_AUTH_TOKEN" \
 rag-poc/.venv/bin/python -m unittest discover -s tests -v
 
 # 标准依赖环境兼容性回归（验证 stdlib 回退路径）
-./.venv/bin/python -m unittest discover -s tests
+rag-poc/.venv/bin/python -m unittest discover -s tests
 
 # rag-poc 离线 PoC CLI 测试
 PYTHONPATH=rag-poc rag-poc/.venv/bin/python -m unittest discover -s rag-poc/tests

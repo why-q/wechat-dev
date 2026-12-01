@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -86,7 +87,10 @@ from rag_poc.cli import (
     ABSTENTION_TEXT,
     CHAT_PROBE_TEXT,
     CONFIG_CHECK_TIMEOUT_SECONDS,
+    DEFAULT_CORPUS_DIR,
+    DEFAULT_INDEX_DIR,
     DEFAULT_MIN_SCORE,
+    DEFAULT_NLTK_DATA_DIR,
     EMBEDDING_PROBE_TEXT,
     RAG_REQUEST_TIMEOUT_SECONDS,
     ApiConfig,
@@ -94,9 +98,11 @@ from rag_poc.cli import (
     RagStageError,
     RagResponder,
     _embedding_model,
+    _env_path,
     _llm_model,
     _probe_chat_endpoint,
     _probe_embedding_endpoint,
+    build_index,
     citation_source_references,
     configure_nltk_data_cache,
     load_api_config,
@@ -111,6 +117,8 @@ from rag_poc.cli import (
 
 
 class ConfigurationTests(unittest.TestCase):
+    def tearDown(self):
+        logging.disable(logging.NOTSET)
     def test_missing_embedding_settings_are_named_without_values(self):
         with self.assertRaises(PoCError) as caught:
             load_api_config({"RAG_EMBEDDING_API_KEY": "private-value"}, require_llm=False)
@@ -710,6 +718,109 @@ class OfflineHelperTests(unittest.TestCase):
         self.assertIn("馆藏页面", sanitized)
         self.assertIn("[外部链接已省略]", sanitized)
         self.assertNotIn("www.example", strip_model_links("[页面](www.example.com)"))
+
+    def test_strip_model_links_preserves_adjacent_chinese_text(self):
+        answer = "请访问https://lib.stu.edu.cn/hours?campus=main查看开放时间，或www.example.com/guide了解详情。"
+        sanitized = strip_model_links(answer)
+        self.assertEqual(
+            sanitized,
+            "请访问[外部链接已省略]查看开放时间，或[外部链接已省略]了解详情。",
+        )
+
+    def test_empty_env_paths_fall_back_to_defaults_instead_of_cwd(self):
+        with patch.dict(
+            os.environ,
+            {
+                "RAG_NLTK_DATA_DIR": "",
+                "RAG_INDEX_DIR": "   ",
+                "RAG_CORPUS_DIR": "",
+            },
+            clear=False,
+        ):
+            self.assertEqual(_env_path("RAG_NLTK_DATA_DIR", DEFAULT_NLTK_DATA_DIR), DEFAULT_NLTK_DATA_DIR)
+            self.assertEqual(_env_path("RAG_INDEX_DIR", DEFAULT_INDEX_DIR), DEFAULT_INDEX_DIR)
+            self.assertEqual(_env_path("RAG_CORPUS_DIR", DEFAULT_CORPUS_DIR), DEFAULT_CORPUS_DIR)
+
+    def test_configure_nltk_data_cache_populates_preexisting_empty_directory(self):
+        from llama_index.core.utils import globals_helper
+        from nltk import data as nltk_data
+
+        prior_env = os.environ.get("NLTK_DATA")
+        prior_nltk_paths = list(nltk_data.path)
+        prior_helper_state = (
+            globals_helper._nltk_data_dir,
+            globals_helper._stopwords,
+            globals_helper._punkt_tokenizer,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as temporary_dir:
+                empty_cache = Path(temporary_dir) / "nltk_data"
+                empty_cache.mkdir(mode=0o700)
+                configure_nltk_data_cache(empty_cache)
+                self.assertTrue((empty_cache / "corpora" / "stopwords").is_dir())
+                self.assertTrue((empty_cache / "tokenizers" / "punkt_tab").is_dir())
+        finally:
+            nltk_data.path[:] = prior_nltk_paths
+            (
+                globals_helper._nltk_data_dir,
+                globals_helper._stopwords,
+                globals_helper._punkt_tokenizer,
+            ) = prior_helper_state
+            if prior_env is None:
+                os.environ.pop("NLTK_DATA", None)
+            else:
+                os.environ["NLTK_DATA"] = prior_env
+
+    def test_main_restores_logging_disable_level(self):
+        logging.disable(logging.NOTSET)
+        with patch("rag_poc.cli.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                status = main(["check-config", "--only-config"])
+        self.assertEqual(status, 1)
+        self.assertEqual(logging.root.manager.disable, logging.NOTSET)
+
+    def test_build_index_stages_and_swaps_atomically(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "doc.md").write_text("Library hours", encoding="utf-8")
+            index_dir = root / "index"
+            index_dir.mkdir()
+            (index_dir / "old.json").write_text("old", encoding="utf-8")
+
+            env_values = {
+                "RAG_EMBEDDING_API_BASE": "https://embed.example/v1",
+                "RAG_EMBEDDING_API_KEY": "embed-key",
+                "RAG_EMBEDDING_MODEL": "embed-model",
+            }
+            seen_persist_dirs: list[Path] = []
+
+            class FakeStorageContext:
+                def persist(self, *, persist_dir: str):
+                    p = Path(persist_dir)
+                    seen_persist_dirs.append(p)
+                    (p / "docstore.json").write_text("new", encoding="utf-8")
+
+            fake_index = SimpleNamespace(storage_context=FakeStorageContext())
+            with (
+                patch.dict(os.environ, env_values, clear=False),
+                patch("rag_poc.cli.configure_nltk_data_cache"),
+                patch("rag_poc.cli._embedding_model", return_value=object()),
+                patch("llama_index.core.SimpleDirectoryReader") as reader_cls,
+                patch("llama_index.core.node_parser.SentenceSplitter") as splitter_cls,
+                patch("llama_index.core.VectorStoreIndex", return_value=fake_index),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                reader_cls.return_value.load_data.return_value = [object()]
+                splitter_cls.return_value.get_nodes_from_documents.return_value = [object()]
+                build_index(corpus, index_dir)
+
+            self.assertEqual(len(seen_persist_dirs), 1)
+            self.assertNotEqual(seen_persist_dirs[0], index_dir)
+            self.assertEqual(seen_persist_dirs[0].parent, index_dir.parent)
+            self.assertTrue((index_dir / "docstore.json").is_file())
+            self.assertFalse((index_dir / "old.json").exists())
 
 
 if __name__ == "__main__":
