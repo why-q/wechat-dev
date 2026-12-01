@@ -10,7 +10,6 @@ import unittest
 from support_backend.dashboard_eval import (
     EVAL_EXTRA_CSS,
     render_eval_workbench,
-    render_standalone_eval_demo_html,
 )
 from support_backend.eval_schema import (
     EvalCase,
@@ -607,28 +606,6 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         html_weird = render_eval_workbench(active_tab="runs", active_report=weird_report)
         self.assertIn("评测执行与报告", html_weird)
 
-    def test_standalone_eval_demo_html_is_self_contained_and_csp_safe(self) -> None:
-        css_path = _REPO_ROOT / "docs" / "dashboard-demo" / "dashboard.css"
-        css_text = css_path.read_text(encoding="utf-8") if css_path.is_file() else "body{margin:0;}"
-        # Also test </style> break-out defense
-        demo_html = render_standalone_eval_demo_html(css_text + "\n/* </style><script>bad()</script> */")
-
-        self.assertTrue(demo_html.startswith("<!doctype html>"))
-        self.assertIn("DEMO 演示模式 · 预置真实评估样本", demo_html)
-        self.assertIn('<aside class="sidebar masthead"', demo_html)
-        self.assertIn('data-eval-tab="runs"', demo_html)
-        self.assertIn('data-eval-tab="cases"', demo_html)
-        self.assertIn('data-eval-tab="sandbox"', demo_html)
-        self.assertIn('data-eval-tab="candidates"', demo_html)
-        self.assertIn(".eval-kpi-strip", demo_html)
-        self.assertIn("@media (max-width: 640px)", EVAL_EXTRA_CSS)
-        # </style> injection inside css_text is neutralized so only the 1 intended demo script exists
-        self.assertNotIn("</style><script>bad()", demo_html)
-        audit = _audit_html(demo_html)
-        self.assertEqual(audit.script_count, 1)
-        self.assertEqual(audit.inline_handlers, [])
-        self.assertEqual(audit.unsafe_hrefs, [])
-
     def test_retrieval_report_renders_question_stage_actions_and_backfills_legacy_reports(self) -> None:
         sample_case = EvalCase(
             case_id="eval_009",
@@ -695,6 +672,121 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertIn("向量召回 Top-K 命中明细", rendered)
         self.assertIn("0. 常见问题.md / 书刊借阅 (15) ✓", rendered)
         self.assertIn("1 / 1", rendered)
+
+    def test_flat_judge_fields_candidate_occurrences_sandbox_q_prefill_and_metrics(self) -> None:
+        # 1. Flat judge_verdict / judge_reason rendered in E2E row details
+        e2e_with_flat_judge = {
+            "layer": "e2e",
+            "split": "dev",
+            "passed": True,
+            "total_cases": 1,
+            "evaluated": 1,
+            "passed_cases": 1,
+            "failed_cases": 0,
+            "infra_errors": 0,
+            "overall_pass_rate": 1.0,
+            "answer_total": 1,
+            "answer_passed": 1,
+            "answer_pass_rate": 1.0,
+            "non_answer_total": 0,
+            "non_answer_passed": 0,
+            "non_answer_pass_rate": 1.0,
+            "cases": [
+                {
+                    "case_id": "eval_j1",
+                    "split": "dev",
+                    "category": "answer",
+                    "status": "pass",
+                    "question": "开馆时间",
+                    "expected_action": "answer",
+                    "actual_action": "answer",
+                    "stage_path": "exact_alias",
+                    "reply_preview": "每日 8:00-22:00",
+                    "judge_verdict": "pass",
+                    "judge_reason": "覆盖核心开放时间规则",
+                }
+            ],
+        }
+        html_judge = render_eval_workbench(active_tab="runs", active_report=e2e_with_flat_judge)
+        self.assertIn("LLM 语义复核 (--judge)", html_judge)
+        self.assertIn("覆盖核心开放时间规则", html_judge)
+        # Zero-bucket non_answer_total=0 must show "—" rather than misleading "100.0%"
+        self.assertIn(
+            '<h3 class="metric-label">非作答动作准确率</h3>'
+            '<span class="metric-delta">>=90% 门控</span></div>'
+            '<div class="metric-mid"><p class="metric-value">—</p></div>',
+            html_judge,
+        )
+
+        # Zero-bucket answer_total=0 must also show "—"
+        e2e_zero_ans = {
+            "layer": "e2e",
+            "split": "dev",
+            "passed": True,
+            "total_cases": 1,
+            "evaluated": 1,
+            "passed_cases": 1,
+            "answer_total": 0,
+            "answer_passed": 0,
+            "answer_pass_rate": 1.0,
+            "non_answer_total": 1,
+            "non_answer_passed": 1,
+            "non_answer_pass_rate": 1.0,
+            "cases": [],
+        }
+        html_zero_ans = render_eval_workbench(active_tab="runs", active_report=e2e_zero_ans)
+        self.assertIn(
+            '<h3 class="metric-label">可答题合格率</h3>'
+            '<span class="metric-delta">&gt;=80% 门控</span></div>'
+            '<div class="metric-mid"><p class="metric-value">—</p></div>',
+            html_zero_ans,
+        )
+
+        # 2. Deterministic report with validation_errors must NOT show 100.0% overall pass rate
+        det_val_err = {
+            "layer": "deterministic",
+            "passed": False,
+            "total_cases": 10,
+            "filter_checked": 10,
+            "filter_passed": 10,
+            "alias_checked": 5,
+            "alias_passed": 5,
+            "validation_errors": ["eval_001: broken anchor"],
+            "failures": [],
+        }
+        html_det_err = render_eval_workbench(active_tab="runs", active_report=det_val_err)
+        self.assertIn("FAIL", html_det_err)
+        self.assertNotIn('<p class="metric-value">100.0%</p>', html_det_err)
+        self.assertIn("校验错误 1", html_det_err)
+
+        # 3. Candidates tab reads occurrence_count
+        html_cand = render_eval_workbench(
+            active_tab="candidates",
+            candidates=[
+                {
+                    "question": "静音舱怎么预约？",
+                    "date_bucket": "2026-12-01",
+                    "candidate_reasons": ["tier2_fallback"],
+                    "redaction_tags": [],
+                    "suggested_action": "abstain",
+                    "occurrence_count": 5,
+                }
+            ],
+        )
+        self.assertIn("出现 5 次", html_cand)
+
+        # 4. Sandbox tab prefills question from query_filter when sandbox_form_defaults is None
+        html_sb = render_eval_workbench(
+            active_tab="sandbox",
+            sandbox_form_defaults=None,
+            query_filter="借期多久",
+        )
+        self.assertIn(">借期多久</textarea>", html_sb)
+
+        # 5. CSS uses --radius-medium (not undefined --radius) and removes dead demo classes
+        self.assertNotIn("var(--radius);", EVAL_EXTRA_CSS)
+        self.assertIn("border-radius: var(--radius-medium);", EVAL_EXTRA_CSS)
+        self.assertNotIn(".eval-demo-", EVAL_EXTRA_CSS)
 
 
 if __name__ == "__main__":

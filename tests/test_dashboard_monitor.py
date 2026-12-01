@@ -641,6 +641,79 @@ class DashboardMonitorRenderTests(unittest.TestCase):
         self.assertIn("轻量", hb_many)
         self.assertIn("正常", hb_many)
 
+    def test_unconfigured_service_ignores_stale_ok_latest_and_excluded_from_group_ok_count(self) -> None:
+        payload = {
+            "overall_status": "ok",
+            "poll_interval_seconds": 300,
+            "retention_days": 14,
+            "scheduler_running": True,
+            "services": [
+                {
+                    "key": "decision_api",
+                    "name": "决策路由 API",
+                    "group": "external_api",
+                    "description": "决策路由",
+                    "endpoint": "",
+                    "model": "",
+                    "configured": False,
+                    "supports_deep": True,
+                    # Stale historical ok check in SQLite after slot was cleared
+                    "latest": {
+                        "status": "ok",
+                        "probe_mode": "light",
+                        "latency_ms": 145,
+                        "summary": "旧历史记录",
+                        "checked_at_utc": "2026-11-30T07:30:00Z",
+                    },
+                    "history": [],
+                    "stats_24h": {},
+                },
+                {
+                    "key": "rag_llm_api",
+                    "name": "RAG LLM API",
+                    "group": "external_api",
+                    "description": "RAG LLM",
+                    "endpoint": "https://llm.example.com/v1",
+                    "model": "qwen-plus",
+                    "configured": True,
+                    "supports_deep": True,
+                    "latest": {
+                        "status": "ok",
+                        "probe_mode": "light",
+                        "latency_ms": 200,
+                        "summary": "正常",
+                        "checked_at_utc": "2026-11-30T07:30:00Z",
+                    },
+                    "history": [],
+                    "stats_24h": {},
+                },
+            ],
+            "recent_checks": [],
+            "recent_incidents": [],
+        }
+        html_out = render_admin_monitor_page(payload)
+        # decision_api card must show unconfigured (not ok / not 145 ms)
+        cards = dict(
+            re.findall(
+                r'<article class="(monitor-card[^"]*)" data-service-key="([^"]+)">(.*?)</article>',
+                html_out,
+                flags=re.DOTALL,
+            )
+            and [
+                (k, (cls, body))
+                for cls, k, body in re.findall(
+                    r'<article class="(monitor-card[^"]*)" data-service-key="([^"]+)">(.*?)</article>',
+                    html_out,
+                    flags=re.DOTALL,
+                )
+            ]
+        )
+        self.assertIn("monitor-card--unconfigured", cards["decision_api"][0])
+        self.assertNotIn("145 ms", cards["decision_api"][1])
+        self.assertIn("monitor-card--ok", cards["rag_llm_api"][0])
+        # Group header counts only configured ok services (1 / 2, not 2 / 2)
+        self.assertIn('<span class="period-chip">1 / 2 正常</span>', html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

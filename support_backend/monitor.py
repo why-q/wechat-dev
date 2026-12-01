@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import logging
@@ -14,9 +15,9 @@ import socket
 import threading
 import time
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit, urlunsplit
-from urllib.request import Request as URLRequest, urlopen
+from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener
 
 from .db import SupportStore
 from .decision_client import (
@@ -34,7 +35,7 @@ from .model_config import (
     ResolvedModel,
 )
 from .schema import utc_iso
-from .shared import safe_errmsg
+from .shared import safe_errmsg, validate_http_base_url
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -63,7 +64,7 @@ AI_DEEP_SERVICE_KEYS: tuple[str, ...] = (
 _WECHAT_TOKEN_URL = "https://api.weixin.qq.com/cgi-bin/token"
 _WECHAT_DOMAIN_IP_URL = "https://api.weixin.qq.com/cgi-bin/get_api_domain_ip"
 _MONITOR_USER_AGENT = "WeChatSupportMonitor/1.0"
-_MAX_HTTP_RESPONSE_BYTES = 256 * 1024
+_MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 _WECHAT_TOKEN_MARGIN_SECONDS = 60
 
 _BEARER_SECRET_RE = re.compile(r"(Bearer\s+)[^\s\"',;]+", re.IGNORECASE)
@@ -186,20 +187,14 @@ def sanitize_endpoint_url(url: str) -> str:
     return urlunsplit((scheme, netloc, parsed.path, "", ""))
 
 
-def _validate_http_base_url(url: str) -> str:
-    """Validate an HTTP(S) base URL has no whitespace, control chars, userinfo, query, or fragment."""
-    cleaned = url.strip()
-    if not cleaned:
-        raise ValueError("URL must not be empty")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise ValueError("URL contains whitespace or control characters")
-    parsed = urlsplit(cleaned)
-    _ = parsed.port
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("URL must use http or https with a valid hostname")
-    if parsed.username or parsed.password or "@" in parsed.netloc or parsed.query or parsed.fragment:
-        raise ValueError("URL must not contain credentials, query, or fragment")
-    return cleaned
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Disable 3xx redirect following to prevent SSRF bypasses and Authorization header leaks."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
 
 
 def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
@@ -265,18 +260,25 @@ def _default_http_request(
     req = URLRequest(url, data=data, headers=req_headers, method=method.upper())
     started = time.monotonic()
     try:
-        with urlopen(req, timeout=float(timeout)) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=float(timeout)) as resp:
             raw = resp.read(_MAX_HTTP_RESPONSE_BYTES)
             status_code = int(getattr(resp, "status", resp.getcode()))
             resp_headers = dict(resp.headers.items()) if resp.headers else {}
     except HTTPError as exc:
         try:
-            raw = exc.read(_MAX_HTTP_RESPONSE_BYTES)
-        except Exception:
-            raw = b""
-        resp_headers = dict(exc.headers.items()) if exc.headers else {}
+            try:
+                raw = exc.read(_MAX_HTTP_RESPONSE_BYTES)
+            except Exception:
+                raw = b""
+            resp_headers = dict(exc.headers.items()) if exc.headers else {}
+            err_status = int(exc.code)
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         return HttpProbeResponse(
-            status_code=int(exc.code),
+            status_code=err_status,
             body=raw,
             headers=resp_headers,
             latency_ms=round((time.monotonic() - started) * 1000),
@@ -429,6 +431,39 @@ class ServiceMonitor:
         self._wechat_access_token: str | None = None
         self._wechat_token_expires_at: float = 0.0
 
+        self._executor_lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix="monitor-probe",
+        )
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._executor_lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix="monitor-probe",
+                )
+            return self._executor
+
+    def _allow_private_urls(self) -> bool | None:
+        if self._env is None:
+            return None
+        return self._env_str("SUPPORT_ALLOW_PRIVATE_MODEL_URLS").lower() in {"1", "true", "yes", "on"}
+
+    def _validate_probe_base_url(self, url: str) -> str:
+        cleaned = validate_http_base_url(url, allow_private=self._allow_private_urls())
+        parsed = urlsplit(cleaned)
+        if parsed.query or parsed.fragment:
+            raise ValueError("URL must not contain query or fragment")
+        return cleaned
+
+    def _is_explicit_model_registry_active(self) -> bool:
+        if self.model_registry is None:
+            return False
+        cfg_path = getattr(self.model_registry, "config_path", None)
+        return bool(cfg_path and Path(cfg_path).is_file())
+
     @property
     def scheduler_running(self) -> bool:
         return bool(self._task is not None and not self._task.done())
@@ -538,13 +573,21 @@ class ServiceMonitor:
             )
         except HTTPError as exc:
             try:
-                body = exc.read(_MAX_HTTP_RESPONSE_BYTES)
-            except Exception:
-                body = b""
+                try:
+                    body = exc.read(_MAX_HTTP_RESPONSE_BYTES)
+                except Exception:
+                    body = b""
+                resp_headers = dict(exc.headers.items()) if exc.headers else {}
+                err_status = int(exc.code)
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             return HttpProbeResponse(
-                status_code=int(exc.code),
+                status_code=err_status,
                 body=body,
-                headers=dict(exc.headers.items()) if exc.headers else {},
+                headers=resp_headers,
                 latency_ms=round((time.monotonic() - started) * 1000),
             )
         elapsed_ms = round((time.monotonic() - started) * 1000)
@@ -573,7 +616,7 @@ class ServiceMonitor:
         )
 
     async def stop(self) -> None:
-        """Stop the background health polling loop cleanly."""
+        """Stop the background health polling loop and bounded probe executor cleanly."""
         if self._stop_event is not None:
             self._stop_event.set()
         task = self._task
@@ -584,6 +627,11 @@ class ServiceMonitor:
                 await task
             except asyncio.CancelledError:
                 pass
+        with self._executor_lock:
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     async def _wait_or_stop(self, timeout_seconds: float) -> bool:
         """Wait up to `timeout_seconds`; returns True if stop was requested."""
@@ -650,17 +698,26 @@ class ServiceMonitor:
         async with lock:
             self._probe_in_progress = True
             try:
+                loop = asyncio.get_running_loop()
+                executor = self._get_executor()
                 raw_results = await asyncio.gather(
-                    *(asyncio.to_thread(self._run_single_probe, key, clean_mode) for key in targets)
+                    *(
+                        loop.run_in_executor(executor, self._run_single_probe, key, clean_mode)
+                        for key in targets
+                    )
                 )
-                saved = await asyncio.to_thread(self.store.record_service_health_checks, list(raw_results))
+                saved = await loop.run_in_executor(
+                    executor, self.store.record_service_health_checks, list(raw_results)
+                )
                 now_epoch = self.store.now()
                 self._last_cycle_at_epoch = now_epoch
                 self._last_cycle_at_utc = utc_iso(now_epoch)
                 if is_full_cycle:
-                    await asyncio.to_thread(
-                        self.store.purge_expired_health_checks,
-                        retention_seconds=self.retention_days * 86400.0,
+                    await loop.run_in_executor(
+                        executor,
+                        lambda: self.store.purge_expired_health_checks(
+                            retention_seconds=self.retention_days * 86400.0,
+                        ),
                     )
                 return [item.to_dict() for item in saved]
             finally:
@@ -679,8 +736,14 @@ class ServiceMonitor:
         async with lock:
             self._probe_in_progress = True
             try:
-                raw_result = await asyncio.to_thread(self._run_single_probe, clean_key, clean_mode)
-                saved = await asyncio.to_thread(self.store.record_service_health_checks, [raw_result])
+                loop = asyncio.get_running_loop()
+                executor = self._get_executor()
+                raw_result = await loop.run_in_executor(
+                    executor, self._run_single_probe, clean_key, clean_mode
+                )
+                saved = await loop.run_in_executor(
+                    executor, self.store.record_service_health_checks, [raw_result]
+                )
                 return saved[0].to_dict()
             finally:
                 self._probe_in_progress = False
@@ -690,11 +753,17 @@ class ServiceMonitor:
     # ------------------------------------------------------------------
 
     def _resolve_index_dir(self) -> Path | None:
-        if self.index_dir is not None:
-            return self.index_dir
-        kr = getattr(self.responder, "knowledge_responder", None) if self.responder is not None else None
-        kr_dir = getattr(kr, "index_dir", None)
-        return Path(kr_dir) if kr_dir is not None else None
+        if self.responder is not None:
+            kr = getattr(self.responder, "knowledge_responder", None)
+            kr_dir = getattr(kr, "index_dir", None)
+            if kr_dir is not None:
+                return Path(kr_dir)
+            rt_dir = getattr(self.responder, "runtime_index_dir", None)
+            if rt_dir is not None:
+                rt_path = Path(rt_dir)
+                if (rt_path / "docstore.json").is_file():
+                    return rt_path
+        return self.index_dir
 
     def _service_metadata(self, spec: ServiceSpec, latest: dict[str, Any] | None) -> tuple[str, str, bool]:
         """Return `(sanitized_endpoint, model_name, configured)` for a built-in service."""
@@ -706,6 +775,8 @@ class ServiceMonitor:
             if not configured and self._wechat_token_getter is not None:
                 configured = latest is None or latest.get("status") != "unconfigured"
             return _WECHAT_DOMAIN_IP_URL, "", configured
+
+        explicit_registry = self._is_explicit_model_registry_active()
 
         if key == "decision_api":
             primary = self._resolve_slot_primary(SLOT_TIER1_DECISION)
@@ -720,6 +791,8 @@ class ServiceMonitor:
                 else:
                     endpoint = sanitize_endpoint_url(f"{base_url.rstrip('/')}/chat/completions")
                 return endpoint, model, True
+            if explicit_registry:
+                return "", "", False
             base_url = self._env_str("SUPPORT_DECISION_BASE_URL")
             api_key = self._env_str("SUPPORT_DECISION_API_KEY")
             model = self._env_str("SUPPORT_DECISION_MODEL") or DEFAULT_DECISION_MODEL
@@ -736,6 +809,8 @@ class ServiceMonitor:
             primary = self._resolve_slot_primary(SLOT_TIER2_RAG_CHAT)
             if primary is not None:
                 return sanitize_endpoint_url(primary.provider.base_url), primary.model.model_name, True
+            if explicit_registry:
+                return "", "", False
             base_url = self._env_str("RAG_LLM_API_BASE")
             api_key = self._env_str("RAG_LLM_API_KEY")
             model = self._env_str("RAG_LLM_MODEL")
@@ -747,6 +822,8 @@ class ServiceMonitor:
             primary = self._resolve_slot_primary(SLOT_RAG_EMBEDDING)
             if primary is not None:
                 return sanitize_endpoint_url(primary.provider.base_url), primary.model.model_name, True
+            if explicit_registry:
+                return "", "", False
             base_url = self._env_str("RAG_EMBEDDING_API_BASE")
             api_key = self._env_str("RAG_EMBEDDING_API_KEY")
             model = self._env_str("RAG_EMBEDDING_MODEL")
@@ -1508,6 +1585,14 @@ class ServiceMonitor:
             base_url = primary.provider.base_url
             api_key = primary.provider.api_key
             model = primary.model.model_name
+        elif self._is_explicit_model_registry_active():
+            return self._make_result(
+                service_key="decision_api",
+                probe_mode=mode,
+                status="unconfigured",
+                summary="模型配置 (models.json) 中未绑定 tier1_decision 槽位",
+                detail={"slot": SLOT_TIER1_DECISION},
+            )
         else:
             protocol = "systemone"
             base_url = self._env_str("SUPPORT_DECISION_BASE_URL")
@@ -1525,7 +1610,7 @@ class ServiceMonitor:
 
         if protocol == "openai_chat":
             try:
-                validated_base = _validate_http_base_url(base_url).rstrip("/")
+                validated_base = self._validate_probe_base_url(base_url)
             except ValueError:
                 return self._make_result(
                     service_key="decision_api",
@@ -1555,7 +1640,8 @@ class ServiceMonitor:
             )
 
         try:
-            systemone_url = build_systemone_url(base_url)
+            validated_base = self._validate_probe_base_url(base_url)
+            systemone_url = build_systemone_url(validated_base)
         except ValueError:
             return self._make_result(
                 service_key="decision_api",
@@ -1583,8 +1669,8 @@ class ServiceMonitor:
         questions = {
             "route": {
                 "type": "choice",
-                "question": "健康检查",
-                "choices": ["ok", "other"],
+                "instructions": "健康检查，任选 ok 或 other。",
+                "criteria": {"ok": "正常健康检查", "other": "其他"},
             }
         }
         started = time.monotonic()
@@ -1668,6 +1754,8 @@ class ServiceMonitor:
             choice = route_answer
         else:
             choice = None
+        if isinstance(choice, str):
+            choice = choice.strip()
 
         if choice not in {"ok", "other"}:
             return self._make_result(
@@ -1703,6 +1791,14 @@ class ServiceMonitor:
             base_url = primary.provider.base_url
             api_key = primary.provider.api_key
             model = primary.model.model_name
+        elif self._is_explicit_model_registry_active():
+            return self._make_result(
+                service_key="rag_llm_api",
+                probe_mode=mode,
+                status="unconfigured",
+                summary="模型配置 (models.json) 中未绑定 tier2_rag_chat 槽位",
+                detail={"slot": SLOT_TIER2_RAG_CHAT},
+            )
         else:
             base_url = self._env_str("RAG_LLM_API_BASE")
             api_key = self._env_str("RAG_LLM_API_KEY")
@@ -1717,7 +1813,7 @@ class ServiceMonitor:
             )
 
         try:
-            validated_base = _validate_http_base_url(base_url).rstrip("/")
+            validated_base = self._validate_probe_base_url(base_url)
         except ValueError:
             return self._make_result(
                 service_key="rag_llm_api",
@@ -1753,6 +1849,14 @@ class ServiceMonitor:
             base_url = primary.provider.base_url
             api_key = primary.provider.api_key
             model = primary.model.model_name
+        elif self._is_explicit_model_registry_active():
+            return self._make_result(
+                service_key="rag_embedding_api",
+                probe_mode=mode,
+                status="unconfigured",
+                summary="模型配置 (models.json) 中未绑定 rag_embedding 槽位",
+                detail={"slot": SLOT_RAG_EMBEDDING},
+            )
         else:
             base_url = self._env_str("RAG_EMBEDDING_API_BASE")
             api_key = self._env_str("RAG_EMBEDDING_API_KEY")
@@ -1767,7 +1871,7 @@ class ServiceMonitor:
             )
 
         try:
-            validated_base = _validate_http_base_url(base_url).rstrip("/")
+            validated_base = self._validate_probe_base_url(base_url)
         except ValueError:
             return self._make_result(
                 service_key="rag_embedding_api",
@@ -1914,7 +2018,7 @@ class ServiceMonitor:
             )
 
         try:
-            validated = _validate_http_base_url(raw_url)
+            validated = self._validate_probe_base_url(raw_url)
         except ValueError:
             return self._make_result(
                 service_key="cloud_hosting",
@@ -2169,6 +2273,21 @@ class ServiceMonitor:
                 latency_ms=latency_ms,
                 error_code="index_empty",
                 summary="docstore.json 中文本块数量为 0",
+                detail=detail,
+            )
+
+        if not vector_exists or vector_size_bytes == 0:
+            return self._make_result(
+                service_key="rag_index",
+                probe_mode="light",
+                status="down",
+                latency_ms=latency_ms,
+                error_code="vector_store_missing",
+                summary=(
+                    "索引目录缺少 default__vector_store.json"
+                    if not vector_exists
+                    else "default__vector_store.json 文件为空"
+                ),
                 detail=detail,
             )
 

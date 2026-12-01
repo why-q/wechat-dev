@@ -10,8 +10,8 @@ from typing import Any, Mapping, Sequence
 import unicodedata
 
 from .filters import classify_message, is_reader_closing_ack
-from .knowledge import ChunkPreview, build_chunks_from_corpus
-from .presets import PresetCatalog
+from .knowledge import list_tier2_source_files
+from .presets import PresetCatalog, split_frontmatter
 
 VALID_SPLITS = frozenset({"dev", "holdout"})
 VALID_CATEGORIES = frozenset(
@@ -39,6 +39,7 @@ INFRA_ERROR_STAGE_PATHS = frozenset(
 INFRA_ERROR_DECISION_ROUTES = frozenset({"timeout", "error"})
 
 _TRAILING_COUNT_RE = re.compile(r"\s*[\(（]\s*\d+\s*[\)）]\s*$")
+_HEADING_LINE_RE = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*$")
 _RAW_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _LONG_CITATION_FOOTER_RE = re.compile(
     r"具体请参考\s+(https?://\S+)\s+下的「([^」]+)」节。\s*$"
@@ -312,10 +313,55 @@ class ValidationReport:
         return len(self.errors) == 0
 
 
+def _scan_corpus_headers(
+    corpus_dir: Path,
+    *,
+    dynamic_corpus_dir: Path | None = None,
+) -> list[tuple[str, str, str, str]]:
+    """Lightweight pure-Python scanner over `0.*` corpus docs (avoids LlamaIndex/NLTK startup).
+
+    Returns ``(file_name, doc_title, section_title, source_url)`` tuples.
+    """
+    files = list_tier2_source_files(corpus_dir, dynamic_corpus_dir=dynamic_corpus_dir)
+    entries: list[tuple[str, str, str, str]] = []
+    for file_path in files:
+        raw = file_path.read_text(encoding="utf-8")
+        meta, body = split_frontmatter(raw)
+        if not body:
+            continue
+        source_url = str(meta.get("source") or "").strip()
+        raw_title = str(meta.get("title") or "").strip()
+        doc_title = raw_title or file_path.stem.removeprefix("0.").strip() or file_path.stem
+
+        in_fence = False
+        has_preamble = False
+        found_heading = False
+        sections: list[str] = []
+        for line in body.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+                continue
+            if not in_fence:
+                match = _HEADING_LINE_RE.match(line)
+                if match is not None:
+                    found_heading = True
+                    sections.append(match.group(1).strip())
+                    continue
+            if not found_heading and stripped:
+                has_preamble = True
+        if has_preamble or not sections:
+            sections.insert(0, doc_title or "正文")
+        for section_title in sections:
+            entries.append((file_path.name, doc_title, section_title, source_url))
+    return entries
+
+
 def validate_eval_cases(
     cases: Sequence[EvalCase],
     *,
     corpus_dir: Path,
+    dynamic_corpus_dir: Path | None = None,
     dynamic_presets_dir: Path | None = None,
 ) -> ValidationReport:
     """Validate dataset schema invariants, dev/holdout split isolation, corpus anchors, and gap overlaps."""
@@ -329,18 +375,19 @@ def validate_eval_cases(
     preset_catalog = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
     valid_preset_ids = {p.preset_id for p in preset_catalog.presets}
 
-    chunks: list[ChunkPreview] = build_chunks_from_corpus(corpus_dir)
     corpus_sections_by_file: dict[str, set[str]] = {}
     corpus_urls_by_file: dict[str, set[str]] = {}
     corpus_searchable_headers: list[tuple[str, str]] = []
-    for ch in chunks:
-        corpus_sections_by_file.setdefault(ch.file_name, set()).add(
-            normalize_section_title(ch.section_title)
+    for file_name, doc_title, section_title, source_url in _scan_corpus_headers(
+        corpus_dir, dynamic_corpus_dir=dynamic_corpus_dir
+    ):
+        corpus_sections_by_file.setdefault(file_name, set()).add(
+            normalize_section_title(section_title)
         )
-        if ch.source_url:
-            corpus_urls_by_file.setdefault(ch.file_name, set()).add(ch.source_url)
+        if source_url:
+            corpus_urls_by_file.setdefault(file_name, set()).add(source_url)
         corpus_searchable_headers.append(
-            (ch.file_name, normalize_match_text(f"{ch.file_name} {ch.doc_title} {ch.section_title}"))
+            (file_name, normalize_match_text(f"{file_name} {doc_title} {section_title}"))
         )
     preset_searchable_titles: list[tuple[str, str]] = [
         (
@@ -678,11 +725,15 @@ def run_deterministic_eval(
     cases: Sequence[EvalCase],
     *,
     corpus_dir: Path,
+    dynamic_corpus_dir: Path | None = None,
     dynamic_presets_dir: Path | None = None,
 ) -> DeterministicEvalSummary:
     """Layer 1 (0 API calls): validate dataset, Filter guardrails, and Tier 1a exact aliases."""
     validation = validate_eval_cases(
-        cases, corpus_dir=corpus_dir, dynamic_presets_dir=dynamic_presets_dir
+        cases,
+        corpus_dir=corpus_dir,
+        dynamic_corpus_dir=dynamic_corpus_dir,
+        dynamic_presets_dir=dynamic_presets_dir,
     )
     preset_catalog = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
 

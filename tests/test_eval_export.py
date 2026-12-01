@@ -58,6 +58,26 @@ class RedactEvalTextTests(unittest.TestCase):
         self.assertEqual(redacted, "请联系我[REDACTED_PHONE]")
         self.assertEqual(tags, ("mobile_phone",))
 
+    def test_hyphen_and_space_separated_mobiles_redacted_while_preserving_landlines(self) -> None:
+        for sample in (
+            "电话138-1234-5678",
+            "电话138 1234 5678",
+            "电话138-86502958",
+            "电话138 8650 2958",
+        ):
+            with self.subTest(sample=sample):
+                redacted, tags = redact_eval_text(sample)
+                self.assertEqual(redacted, "电话[REDACTED_PHONE]")
+                self.assertEqual(tags, ("mobile_phone",))
+
+        mixed = "我的手机138-86502958，想咨询0754-86502958和8650-3247"
+        redacted_mixed, tags_mixed = redact_eval_text(mixed)
+        self.assertEqual(
+            redacted_mixed,
+            "我的手机[REDACTED_PHONE]，想咨询0754-86502958和8650-3247",
+        )
+        self.assertEqual(tags_mixed, ("mobile_phone",))
+
     def test_chinese_id_with_trailing_x_and_empty_input(self) -> None:
         redacted, tags = redact_eval_text("身份证44050120000101123X办证")
         self.assertEqual(redacted, "身份证[REDACTED_ID]办证")
@@ -460,7 +480,7 @@ class ExportEvalCandidatesTests(unittest.TestCase):
         self.assertEqual(summary["exported_count"], 5)
         self.assertEqual(len(observed_calls), 1)
         call_args, call_kwargs = observed_calls[0]
-        self.assertEqual(call_args[0], f"file:{db_path.resolve()}?mode=ro")
+        self.assertEqual(call_args[0], f"{db_path.resolve().as_uri()}?mode=ro")
         self.assertTrue(call_kwargs.get("uri"))
         self.assertEqual(db_path.read_bytes(), before_bytes)
         self.assertFalse(Path(f"{db_path}-wal").exists())
@@ -581,6 +601,46 @@ class ExportEvalCandidatesTests(unittest.TestCase):
             self.assertEqual(by_q[text]["suggested_action"], expected_action)
             self.assertIn(stage_path, by_q[text]["candidate_reasons"])
             self.assertEqual(by_q[text]["review_status"], "draft")
+
+    def test_csv_formula_injection_sanitized_and_special_db_path_uri(self) -> None:
+        # DB filename containing '#' and spaces requires .as_uri() encoding
+        db_path = self.tmp_dir / "prod #1 support.db"
+        store = SupportStore(db_path)
+        try:
+            for idx, payload in enumerate(
+                (
+                    "=CMD|' /C calc'!A0",
+                    "+SUM(1,2)",
+                    "-2+3",
+                    "@SUM(A1:A2)",
+                    "  =HYPERLINK(\"https://evil.example\")",
+                ),
+                start=1,
+            ):
+                store.create_staff_case(
+                    account_id="acct",
+                    reader_id=f"oReaderFormula{idx:012d}",
+                    summary=payload,
+                    latest_message=payload,
+                )
+        finally:
+            store.close()
+
+        out_csv = self.tmp_dir / "formula.csv"
+        summary = export_eval_candidates(
+            db_path=db_path,
+            out_path=out_csv,
+            days=7,
+            limit=20,
+        )
+        self.assertEqual(summary["exported_count"], 5)
+        rows = list(csv.DictReader(io.StringIO(out_csv.read_text(encoding="utf-8"))))
+        self.assertEqual(len(rows), 5)
+        for row in rows:
+            self.assertTrue(
+                row["question"].startswith("'"),
+                msg=f"formula cell was not neutralized: {row['question']!r}",
+            )
 
 
 if __name__ == "__main__":

@@ -1334,7 +1334,20 @@ def _render_service_card(service: Mapping[str, Any]) -> str:
     latest_raw = service.get("latest")
     latest = latest_raw if isinstance(latest_raw, Mapping) else None
 
-    if latest is not None:
+    if not configured:
+        status = "unconfigured"
+        latency_str = "—"
+        mode_tag = ""
+        checked_at = (
+            _format_utc8(
+                latest.get("checked_at_utc"),
+                latest.get("checked_at_epoch"),
+                include_seconds=True,
+            )
+            if latest is not None
+            else "尚未检测"
+        )
+    elif latest is not None:
         status = _normalize_status(latest.get("status"))
         latency_str = _format_latency(latest.get("latency_ms"))
         mode = _normalize_mode(latest.get("probe_mode"))
@@ -1348,7 +1361,7 @@ def _render_service_card(service: Mapping[str, Any]) -> str:
             include_seconds=True,
         )
     else:
-        status = "unconfigured" if not configured else "unknown"
+        status = "unknown"
         latency_str = "—"
         mode_tag = ""
         checked_at = "尚未检测"
@@ -1456,7 +1469,8 @@ def _render_service_groups(services: Sequence[Mapping[str, Any]]) -> str:
         ok_in_grp = sum(
             1
             for s in items
-            if isinstance(s.get("latest"), Mapping)
+            if bool(s.get("configured", True))
+            and isinstance(s.get("latest"), Mapping)
             and _normalize_status(s["latest"].get("status")) == "ok"
         )
         cards_html = "".join(_render_service_card(s) for s in items)

@@ -5,13 +5,12 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
-import os
 from pathlib import Path
 import re
 import tempfile
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 from .db import BatchSnapshot, FlushOutcome, SupportStore
 from .decision_client import (
@@ -21,6 +20,8 @@ from .decision_client import (
 )
 from .eval_export import export_eval_candidates
 from .eval_runner import (
+    _safe_error_tag,
+    _seed_case_fixture,
     load_env_map,
     run_e2e_eval,
     run_retrieval_eval,
@@ -29,7 +30,6 @@ from .eval_runner import (
 from .eval_schema import (
     EvalCase,
     EvalFixture,
-    EvidenceRef,
     load_eval_cases,
     run_deterministic_eval,
     validate_eval_cases,
@@ -40,9 +40,17 @@ from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_TIER2_RAG_CHAT
 from .presets import PresetCatalog
 from .responder import SupportResponder
+from .shared import atomic_write_text
 
 _UTC8 = timezone(timedelta(hours=8))
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
+
+
+def _safe_eval_error(exc: Exception) -> str:
+    """Keep explicit ValueError guidance while redacting unexpected internal exception details."""
+    if isinstance(exc, ValueError):
+        return str(exc)[:180] or "ValueError"
+    return _safe_error_tag(exc)
 
 
 def eval_case_to_dict(case: EvalCase) -> dict[str, Any]:
@@ -98,7 +106,9 @@ class EvalWorkspace:
         runtime_dir: Path,
         corpus_dir: Path,
         index_dir: Path,
+        dynamic_corpus_dir: Path | None = None,
         dynamic_presets_dir: Path | None = None,
+        runtime_index_dir: Path | None = None,
         db_path: Path | None = None,
         env_map: Mapping[str, str] | None = None,
         model_router: UnifiedModelRouter | None = None,
@@ -107,13 +117,24 @@ class EvalWorkspace:
         self.runtime_dir = Path(runtime_dir)
         self.corpus_dir = Path(corpus_dir)
         self.index_dir = Path(index_dir)
+        self.dynamic_corpus_dir = Path(dynamic_corpus_dir) if dynamic_corpus_dir else None
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir else None
+        self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir else None
         self.db_path = Path(db_path) if db_path else None
         self._env_override = dict(env_map) if env_map is not None else None
         self.model_router = model_router
         self._lock = threading.RLock()
         self._running_job: dict[str, Any] | None = None
         self._last_finished_report_id: str = ""
+
+    def active_index_dir(self) -> Path:
+        """Resolve the live RAG index directory, preferring runtime_index_dir when populated."""
+        if (
+            self.runtime_index_dir is not None
+            and (self.runtime_index_dir / "docstore.json").is_file()
+        ):
+            return self.runtime_index_dir
+        return self.index_dir
 
     @property
     def custom_cases_path(self) -> Path:
@@ -182,6 +203,7 @@ class EvalWorkspace:
             validation = validate_eval_cases(
                 list(merged.values()),
                 corpus_dir=self.corpus_dir,
+                dynamic_corpus_dir=self.dynamic_corpus_dir,
                 dynamic_presets_dir=self.dynamic_presets_dir,
             )
             if not validation.ok:
@@ -191,7 +213,7 @@ class EvalWorkspace:
                 json.dumps(eval_case_to_dict(existing_custom[cid]), ensure_ascii=False)
                 for cid in order
             ]
-            self._atomic_write_text(self.custom_cases_path, "\n".join(lines) + ("\n" if lines else ""))
+            atomic_write_text(self.custom_cases_path, "\n".join(lines) + ("\n" if lines else ""))
 
     def delete_custom_case(self, case_id: str) -> bool:
         """Remove a runtime custom/override entry by case_id."""
@@ -206,24 +228,8 @@ class EvalWorkspace:
             if len(kept) == len(items):
                 return False
             lines = [json.dumps(eval_case_to_dict(c), ensure_ascii=False) for c in kept]
-            self._atomic_write_text(self.custom_cases_path, "\n".join(lines) + ("\n" if lines else ""))
+            atomic_write_text(self.custom_cases_path, "\n".join(lines) + ("\n" if lines else ""))
             return True
-
-    @staticmethod
-    def _atomic_write_text(path: Path, content: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".eval-", dir=str(path.parent))
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(content)
-            os.replace(tmp_name, path)
-        finally:
-            if os.path.exists(tmp_name):
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
 
     def list_reports(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """List saved JSON evaluation reports newest-first."""
@@ -234,7 +240,9 @@ class EvalWorkspace:
         for path in files:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
                 continue
             layer = str(data.get("layer") or "unknown")
             split = str(data.get("split") or "all")
@@ -263,7 +271,7 @@ class EvalWorkspace:
         return summaries
 
     def load_report(self, report_id: str | None = None) -> dict[str, Any] | None:
-        """Load a specific report by stem or the latest report when omitted."""
+        """Load a specific report by stem or the latest valid report when omitted."""
         if not self.reports_dir.is_dir():
             return None
         if report_id:
@@ -273,14 +281,20 @@ class EvalWorkspace:
             target = self.reports_dir / f"{clean}.json"
             if not target.is_file():
                 return None
-            return json.loads(target.read_text(encoding="utf-8"))
+            try:
+                data = json.loads(target.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else None
+            except (OSError, ValueError):
+                return None
         files = sorted(self.reports_dir.glob("*.json"), reverse=True)
-        if not files:
-            return None
-        try:
-            return json.loads(files[0].read_text(encoding="utf-8"))
-        except Exception:
-            return None
+        for path in files:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, ValueError):
+                continue
+        return None
 
     def get_running_job(self) -> dict[str, Any] | None:
         with self._lock:
@@ -308,16 +322,22 @@ class EvalWorkspace:
         }
 
     def _save_report_with_meta(self, report: dict[str, Any], *, layer: str, split: str) -> str:
-        self._ensure_dirs()
-        now_utc8 = datetime.now(_UTC8)
-        stamp = now_utc8.strftime("%Y%m%d-%H%M%S")
-        report_id = f"{stamp}-{split}-{layer}"
-        enriched = dict(report)
-        enriched["report_id"] = report_id
-        enriched["split"] = split
-        enriched["created_at_utc8"] = now_utc8.strftime("%Y-%m-%d %H:%M:%S")
-        write_eval_report(enriched, self.reports_dir / f"{report_id}.json")
-        return report_id
+        with self._lock:
+            self._ensure_dirs()
+            now_utc8 = datetime.now(_UTC8)
+            stamp = now_utc8.strftime("%Y%m%d-%H%M%S")
+            base_id = f"{stamp}-{split}-{layer}"
+            report_id = base_id
+            suffix = 2
+            while (self.reports_dir / f"{report_id}.json").exists():
+                report_id = f"{base_id}-{suffix}"
+                suffix += 1
+            enriched = dict(report)
+            enriched["report_id"] = report_id
+            enriched["split"] = split
+            enriched["created_at_utc8"] = now_utc8.strftime("%Y-%m-%d %H:%M:%S")
+            write_eval_report(enriched, self.reports_dir / f"{report_id}.json")
+            return report_id
 
     def run_sync_or_start_job(
         self,
@@ -339,6 +359,7 @@ class EvalWorkspace:
             summary = run_deterministic_eval(
                 cases,
                 corpus_dir=self.corpus_dir,
+                dynamic_corpus_dir=self.dynamic_corpus_dir,
                 dynamic_presets_dir=self.dynamic_presets_dir,
             )
             report = summary.to_dict()
@@ -433,10 +454,11 @@ class EvalWorkspace:
         def _worker() -> None:
             try:
                 env_map = self._active_env()
+                active_idx = self.active_index_dir()
                 if layer == "retrieval":
                     report = run_retrieval_eval(
                         cases,
-                        index_dir=self.index_dir,
+                        index_dir=active_idx,
                         env=env_map,
                         model_router=self.model_router,
                         on_progress=_on_progress,
@@ -445,8 +467,9 @@ class EvalWorkspace:
                     report = run_e2e_eval(
                         cases,
                         corpus_dir=self.corpus_dir,
-                        index_dir=self.index_dir,
+                        index_dir=active_idx,
                         env=env_map,
+                        dynamic_corpus_dir=self.dynamic_corpus_dir,
                         dynamic_presets_dir=self.dynamic_presets_dir,
                         concurrency=max(1, min(4, int(concurrency))),
                         retry_errors=max(0, min(2, int(retry_errors))),
@@ -457,18 +480,25 @@ class EvalWorkspace:
                 report_id = self._save_report_with_meta(report, layer=layer, split=split)
                 with self._lock:
                     self._last_finished_report_id = report_id
-                    self._running_job = None
+                    if self._running_job is not None and self._running_job.get("job_id") == job_id:
+                        self._running_job = None
             except Exception as exc:
                 with self._lock:
-                    if self._running_job is not None:
+                    if self._running_job is not None and self._running_job.get("job_id") == job_id:
                         self._running_job = {
                             **self._running_job,
                             "status": "failed",
-                            "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+                            "error": _safe_eval_error(exc),
                         }
 
         thread = threading.Thread(target=_worker, name=f"eval-{job_id}", daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            with self._lock:
+                if self._running_job is not None and self._running_job.get("job_id") == job_id:
+                    self._running_job = None
+            raise
         return None, dict(job_info)
 
     def run_sandbox_probe(
@@ -530,12 +560,13 @@ class EvalWorkspace:
                         timeout_seconds=timeout,
                     )
             kr = knowledge_responder
-            if kr is None and self.index_dir.is_dir() and any(self.index_dir.iterdir()):
+            active_idx = self.active_index_dir()
+            if kr is None and active_idx.is_dir() and any(active_idx.iterdir()):
                 if self.model_router is not None:
                     if self.model_router.is_slot_ready(SLOT_TIER2_RAG_CHAT):
                         try:
                             kr = Tier2KnowledgeResponder(
-                                index_dir=self.index_dir,
+                                index_dir=active_idx,
                                 env=env_map,
                                 model_router=self.model_router,
                             )
@@ -553,86 +584,57 @@ class EvalWorkspace:
                         "RAG_LLM_MODEL",
                     )
                 ):
-                    kr = Tier2KnowledgeResponder(index_dir=self.index_dir, env=env_map)
+                    kr = Tier2KnowledgeResponder(index_dir=active_idx, env=env_map)
 
             with tempfile.TemporaryDirectory(prefix="eval-sandbox-") as tmp:
                 store = SupportStore(Path(tmp) / "sandbox.db", merge_enabled=False)
-                account_id = "sandbox_acc"
-                reader_id = "sandbox_reader"
-                if active_fixture.kind == "active_clarification":
-                    store.set_active_clarification(
+                try:
+                    account_id = "sandbox_acc"
+                    reader_id = "sandbox_reader"
+                    _seed_case_fixture(
+                        store,
                         account_id=account_id,
                         reader_id=reader_id,
-                        original_batch_id=None,
-                        original_question=active_fixture.original_question,
-                        clarify_prompt=active_fixture.clarify_prompt,
+                        fixture=active_fixture,
                     )
-                elif active_fixture.kind == "active_staff_case":
-                    first_msg = (
-                        active_fixture.recent_messages[0]["content"]
-                        if active_fixture.recent_messages
-                        else active_fixture.case_summary
-                    )
-                    case_snap = store.create_staff_case(
-                        account_id=account_id,
-                        reader_id=reader_id,
-                        summary=active_fixture.case_summary,
-                        latest_message=first_msg,
-                        case_kind="staff_todo",
-                    )
-                    for msg in active_fixture.recent_messages[1:]:
-                        if msg.get("role") == "staff":
-                            store.mark_staff_case_replied(
-                                case_snap.case_id,
-                                reply_text=msg["content"],
-                                operator_username="sandbox_staff",
-                            )
-                        else:
-                            store.append_followup_to_staff_case(
-                                case_snap.case_id,
-                                merged_text=msg["content"],
-                            )
-                    if active_fixture.case_status == "replied":
-                        if not any(m.get("role") == "staff" for m in active_fixture.recent_messages[1:]):
-                            store.mark_staff_case_replied(
-                                case_snap.case_id,
-                                reply_text="请按提示操作后重试。",
-                                operator_username="sandbox_staff",
-                            )
 
-                responder = SupportResponder(
-                    store=store,
-                    preset_catalog=preset_catalog,
-                    decision_client=dc,
-                    model_router=self.model_router,
-                    knowledge_responder=kr,
-                    clarify_generator=(kr.generate_clarify_question if kr is not None else None),
-                    corpus_dir=self.corpus_dir,
-                    dynamic_presets_dir=self.dynamic_presets_dir,
-                )
-                now = time.time()
-                batch = BatchSnapshot(
-                    batch_id=1,
-                    account_id=account_id,
-                    reader_id=reader_id,
-                    status="flushed",
-                    first_received_at_epoch=now,
-                    last_received_at_epoch=now,
-                    quiet_deadline_epoch=now,
-                    max_deadline_epoch=now,
-                    flush_at_epoch=now,
-                    message_count=1,
-                    merged_text=decision.normalized_text or question,
-                    flushed_at_epoch=now,
-                    route_stage="ready_for_triage",
-                    staff_case_id=None,
-                )
-                outcome = FlushOutcome(
-                    batch=batch,
-                    event_seqs=(1,),
-                    route_stage="ready_for_triage",
-                )
-                plan = asyncio.run(responder.triage(outcome))
+                    responder = SupportResponder(
+                        store=store,
+                        preset_catalog=preset_catalog,
+                        decision_client=dc,
+                        model_router=self.model_router,
+                        knowledge_responder=kr,
+                        clarify_generator=(kr.generate_clarify_question if kr is not None else None),
+                        corpus_dir=self.corpus_dir,
+                        dynamic_corpus_dir=self.dynamic_corpus_dir,
+                        dynamic_presets_dir=self.dynamic_presets_dir,
+                        runtime_index_dir=self.runtime_index_dir,
+                    )
+                    now = time.time()
+                    batch = BatchSnapshot(
+                        batch_id=1,
+                        account_id=account_id,
+                        reader_id=reader_id,
+                        status="flushed",
+                        first_received_at_epoch=now,
+                        last_received_at_epoch=now,
+                        quiet_deadline_epoch=now,
+                        max_deadline_epoch=now,
+                        flush_at_epoch=now,
+                        message_count=1,
+                        merged_text=decision.normalized_text or question,
+                        flushed_at_epoch=now,
+                        route_stage="ready_for_triage",
+                        staff_case_id=None,
+                    )
+                    outcome = FlushOutcome(
+                        batch=batch,
+                        event_seqs=(1,),
+                        route_stage="ready_for_triage",
+                    )
+                    plan = asyncio.run(responder.triage(outcome))
+                finally:
+                    store.close()
                 base.update(
                     {
                         "stage_path": plan.stage_path,
@@ -648,7 +650,7 @@ class EvalWorkspace:
                     }
                 )
         except Exception as exc:
-            base["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            base["error"] = _safe_eval_error(exc)
         base["total_ms"] = int(round((time.perf_counter() - started) * 1000))
         return base
 

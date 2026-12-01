@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import io
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from unittest.mock import MagicMock, patch
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from support_backend.db import SupportStore
 from support_backend.decision_client import DecisionAnswer, DecisionClientError
 from support_backend.filters import classify_message
+from support_backend.model_config import (
+    ModelRegistry,
+    SLOT_RAG_EMBEDDING,
+    SLOT_TIER1_DECISION,
+    SLOT_TIER2_RAG_CHAT,
+)
 from support_backend.monitor import (
     AI_DEEP_SERVICE_KEYS,
     BUILTIN_SERVICE_KEYS,
@@ -24,6 +34,9 @@ from support_backend.monitor import (
     HttpProbeResponse,
     ServiceMonitor,
     ServiceSpec,
+    _MAX_HTTP_RESPONSE_BYTES,
+    _NoRedirectHandler,
+    _default_http_request,
     sanitize_endpoint_url,
 )
 
@@ -792,6 +805,242 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                 payload_down = monitor.get_dashboard_payload()
                 self.assertEqual(payload_down["overall_status"], "down")
                 self.assertEqual(payload_down["summary_counts"]["down"], 1)
+            finally:
+                store.close()
+
+    async def test_systemone_deep_probe_uses_real_schema_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            captured_payloads: list[dict[str, Any]] = []
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self) -> bytes:
+                    return json.dumps(
+                        {"answers": {"route": {"choice": "ok", "confidence": 0.99}}}
+                    ).encode("utf-8")
+
+            def fake_urlopen(req, timeout=3.0):
+                captured_payloads.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp()
+
+            try:
+                monitor = ServiceMonitor(
+                    store,
+                    env={
+                        "SUPPORT_DECISION_BASE_URL": "https://decision.example.com/v1",
+                        "SUPPORT_DECISION_API_KEY": "dec-key-secret",
+                        "SUPPORT_DECISION_MODEL": "decision-model-preview",
+                    },
+                )
+                with patch("support_backend.decision_client.urlopen", side_effect=fake_urlopen):
+                    res = await monitor.probe_one("decision_api", mode="deep")
+                self.assertEqual(res["status"], "ok")
+                self.assertEqual(res["detail"]["choice"], "ok")
+                self.assertEqual(len(captured_payloads), 1)
+                route_q = captured_payloads[0]["questions"]["route"]
+                self.assertEqual(
+                    route_q,
+                    {
+                        "type": "choice",
+                        "instructions": "健康检查，任选 ok 或 other。",
+                        "criteria": {"ok": "正常健康检查", "other": "其他"},
+                    },
+                )
+            finally:
+                await monitor.stop()
+                store.close()
+
+    async def test_ssrf_blocking_no_redirect_httperror_close_and_large_models_payload(self) -> None:
+        # 1. No-redirect handler refuses redirects and closes HTTPError
+        handler = _NoRedirectHandler()
+        self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))
+
+        fake_fp = io.BytesIO(b"redirected")
+        err_302 = HTTPError(
+            "https://api.example.com/v1/models",
+            302,
+            "Found",
+            hdrs={"Location": "https://evil.example/steal"},
+            fp=fake_fp,
+        )
+        err_302.close = MagicMock(wraps=err_302.close)  # type: ignore[method-assign]
+        with patch("support_backend.monitor._NO_REDIRECT_OPENER.open", side_effect=err_302):
+            resp = _default_http_request(
+                "GET",
+                "https://api.example.com/v1/models",
+                headers={"Authorization": "Bearer topsecret"},
+            )
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(err_302.close.called)
+
+        # 2. Large /models response (>256KB) is not truncated
+        self.assertGreaterEqual(_MAX_HTTP_RESPONSE_BYTES, 2 * 1024 * 1024)
+        big_models = {"data": [{"id": f"model-{i:04d}-" + ("x" * 120)} for i in range(2500)]}
+        big_models["data"].append({"id": "target-model"})
+        big_bytes = json.dumps(big_models).encode("utf-8")
+        self.assertGreater(len(big_bytes), 300 * 1024)
+
+        class _BigResp:
+            status = 200
+            headers: dict[str, str] = {}
+
+            def getcode(self) -> int:
+                return 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return big_bytes[:n] if n >= 0 else big_bytes
+
+        with patch("support_backend.monitor._NO_REDIRECT_OPENER.open", return_value=_BigResp()):
+            big_resp = _default_http_request("GET", "https://api.example.com/v1/models")
+        self.assertEqual(len(big_resp.body), len(big_bytes))
+        self.assertEqual(json.loads(big_resp.body.decode("utf-8"))["data"][-1]["id"], "target-model")
+
+        # 3. SSRF blocking across all URL probes + _perform_http closes HTTPError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            try:
+                ssrf_env = {
+                    "SUPPORT_DECISION_BASE_URL": "http://169.254.169.254/latest",
+                    "SUPPORT_DECISION_API_KEY": "k1",
+                    "RAG_LLM_API_BASE": "http://127.0.0.1:8000/v1",
+                    "RAG_LLM_API_KEY": "k2",
+                    "RAG_LLM_MODEL": "m2",
+                    "RAG_EMBEDDING_API_BASE": "http://localhost:8001/v1",
+                    "RAG_EMBEDDING_API_KEY": "k3",
+                    "RAG_EMBEDDING_MODEL": "m3",
+                    "WECHAT_CLOUD_HOSTING_URL": "http://10.0.0.5:8080",
+                }
+                mon = ServiceMonitor(store, env=ssrf_env)
+                for key in ("decision_api", "rag_llm_api", "rag_embedding_api", "cloud_hosting"):
+                    r = await mon.probe_one(key, mode="light")
+                    self.assertEqual(r["status"], "down", msg=f"{key} should reject SSRF URL")
+                    self.assertEqual(r["error_code"], "invalid_url")
+
+                # _perform_http closes HTTPError raised by custom http_request_fn
+                err_500 = HTTPError(
+                    "https://cloud.example.com/healthz",
+                    500,
+                    "Internal Server Error",
+                    hdrs={},
+                    fp=io.BytesIO(b"boom"),
+                )
+                err_500.close = MagicMock(wraps=err_500.close)  # type: ignore[method-assign]
+                mon_err = ServiceMonitor(
+                    store,
+                    env={"WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com"},
+                    http_request_fn=lambda *a, **kw: (_ for _ in ()).throw(err_500),
+                )
+                r_500 = await mon_err.probe_one("cloud_hosting")
+                self.assertEqual(r_500["http_status"], 500)
+                self.assertTrue(err_500.close.called)
+                await mon.stop()
+                await mon_err.stop()
+            finally:
+                store.close()
+
+    async def test_vector_store_missing_live_index_dir_explicit_models_json_and_executor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            store = SupportStore(tmp_path / "support.db")
+            try:
+                # 1. vector_store_missing when absent or 0 bytes
+                no_vec_dir = tmp_path / "no_vec"
+                _write_sample_index(no_vec_dir, include_vector_store=False)
+                mon_no_vec = ServiceMonitor(store, env={}, index_dir=no_vec_dir)
+                r_no_vec = await mon_no_vec.probe_one("rag_index")
+                self.assertEqual(r_no_vec["status"], "down")
+                self.assertEqual(r_no_vec["error_code"], "vector_store_missing")
+
+                empty_vec_dir = tmp_path / "empty_vec"
+                _write_sample_index(empty_vec_dir, include_vector_store=False)
+                (empty_vec_dir / "default__vector_store.json").write_text("", encoding="utf-8")
+                mon_empty_vec = ServiceMonitor(store, env={}, index_dir=empty_vec_dir)
+                r_empty_vec = await mon_empty_vec.probe_one("rag_index")
+                self.assertEqual(r_empty_vec["status"], "down")
+                self.assertEqual(r_empty_vec["error_code"], "vector_store_missing")
+
+                # 2. _resolve_index_dir prefers live knowledge_responder.index_dir, then runtime_index_dir, then self.index_dir
+                stale_dir = tmp_path / "stale_idx"
+                rt_dir = tmp_path / "runtime_idx"
+                live_dir = tmp_path / "live_idx"
+                _write_sample_index(stale_dir)
+                _write_sample_index(rt_dir)
+                _write_sample_index(live_dir)
+
+                class _FakeKR:
+                    def __init__(self, idx: Path) -> None:
+                        self.index_dir = idx
+
+                resp_rt = _FakeResponder(knowledge_responder=None, presets=["p1"])
+                resp_rt.runtime_index_dir = rt_dir  # type: ignore[attr-defined]
+                mon_rt = ServiceMonitor(store, env={}, responder=resp_rt, index_dir=stale_dir)
+                self.assertEqual(mon_rt._resolve_index_dir(), rt_dir)
+
+                resp_live = _FakeResponder(knowledge_responder=_FakeKR(live_dir), presets=["p1"])
+                resp_live.runtime_index_dir = rt_dir  # type: ignore[attr-defined]
+                mon_live = ServiceMonitor(store, env={}, responder=resp_live, index_dir=stale_dir)
+                self.assertEqual(mon_live._resolve_index_dir(), live_dir)
+
+                # 3. Explicit models.json with unbound slots MUST NOT fall back to legacy .env vars
+                models_path = tmp_path / "models.json"
+                models_path.write_text(
+                    json.dumps({"version": 1, "providers": [], "models": [], "slots": {}}),
+                    encoding="utf-8",
+                )
+                reg = ModelRegistry(models_path, env={})
+                legacy_env = {
+                    "SUPPORT_DECISION_BASE_URL": "https://legacy-dec.example.com/v1",
+                    "SUPPORT_DECISION_API_KEY": "legacy-dec-key",
+                    "RAG_LLM_API_BASE": "https://legacy-llm.example.com/v1",
+                    "RAG_LLM_API_KEY": "legacy-llm-key",
+                    "RAG_LLM_MODEL": "legacy-llm",
+                    "RAG_EMBEDDING_API_BASE": "https://legacy-emb.example.com/v1",
+                    "RAG_EMBEDDING_API_KEY": "legacy-emb-key",
+                    "RAG_EMBEDDING_MODEL": "legacy-emb",
+                }
+                mon_reg = ServiceMonitor(store, env=legacy_env, model_registry=reg)
+                payload = mon_reg.get_dashboard_payload()
+                by_key = {s["key"]: s for s in payload["services"]}
+                for key in ("decision_api", "rag_llm_api", "rag_embedding_api"):
+                    self.assertFalse(by_key[key]["configured"], msg=f"{key} should be unconfigured")
+                    probe_res = await mon_reg.probe_one(key, mode="light")
+                    self.assertEqual(probe_res["status"], "unconfigured")
+
+                # 4. Dedicated monitor-probe bounded ThreadPoolExecutor used and cleaned up on stop()
+                probe_threads: list[str] = []
+
+                def track_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    probe_threads.append(threading.current_thread().name)
+                    return HttpProbeResponse(status_code=200, body=b'{"ok":true}', latency_ms=10)
+
+                mon_exec = ServiceMonitor(
+                    store,
+                    env={"WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com"},
+                    http_request_fn=track_http,
+                )
+                self.assertIsNotNone(mon_exec._executor)
+                await mon_exec.probe_one("cloud_hosting")
+                self.assertTrue(
+                    probe_threads and probe_threads[0].startswith("monitor-probe"),
+                    msg=f"expected monitor-probe thread, got {probe_threads}",
+                )
+                await mon_exec.stop()
+                self.assertIsNone(mon_exec._executor)
+
+                for m in (mon_no_vec, mon_empty_vec, mon_rt, mon_live, mon_reg):
+                    await m.stop()
             finally:
                 store.close()
 

@@ -25,6 +25,7 @@ from support_backend.eval_schema import (
     run_deterministic_eval,
 )
 from support_backend.knowledge import KnowledgeError, Tier2Result
+from support_backend.responder import SupportResponder
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
@@ -970,6 +971,62 @@ class TestScorecardMarkdown(unittest.TestCase):
         self.assertIn("## By Category", e2e_md)
         self.assertIn("LLM Judge", e2e_md)
         self.assertIn("`g1` [fail]", e2e_md)
+
+    def test_format_scorecard_handles_none_mrr_and_atomic_write_and_dynamic_corpus(self) -> None:
+        md = format_scorecard_markdown(
+            {
+                "layer": "retrieval",
+                "passed": False,
+                "incomplete": True,
+                "top_k": 4,
+                "eligible_cases": 1,
+                "evaluated": 0,
+                "hits": 0,
+                "misses": 0,
+                "infra_errors": 1,
+                "hit_rate": None,
+                "mrr": None,
+                "p50_ms": None,
+                "p95_ms": None,
+                "cases": [],
+            }
+        )
+        self.assertIn("| MRR@4 | N/A | - |", md)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "sub" / "report.json"
+            write_eval_report({"layer": "retrieval", "mrr": None}, out_path)
+            self.assertEqual(json.loads(out_path.read_text(encoding="utf-8"))["layer"], "retrieval")
+            self.assertEqual([p.name for p in out_path.parent.iterdir()], ["report.json"])
+
+            dyn_corpus = Path(tmp) / "dyn_corpus"
+            dyn_corpus.mkdir()
+            case = EvalCase(
+                case_id="c_dyn_e2e",
+                split="dev",
+                category="answer",
+                intent_group="g_dyn_e2e",
+                question="图书续借",
+                expected_action="answer",
+                expected_preset_ids=("preset_book_renewal",),
+            )
+            captured_dyn: list[Path | None] = []
+            orig_init = SupportResponder.__init__
+
+            def spy_init(self_resp, *args, **kwargs):
+                captured_dyn.append(kwargs.get("dynamic_corpus_dir"))
+                orig_init(self_resp, *args, **kwargs)
+
+            with patch.object(SupportResponder, "__init__", spy_init):
+                report = run_e2e_eval(
+                    [case],
+                    corpus_dir=CORPUS_DIR,
+                    index_dir=Path(tmp) / "no_idx",
+                    dynamic_corpus_dir=dyn_corpus,
+                    require_decision_model=False,
+                )
+            self.assertTrue(report["passed"])
+            self.assertEqual(captured_dyn, [dyn_corpus])
 
 
 if __name__ == "__main__":

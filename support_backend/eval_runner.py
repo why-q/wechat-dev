@@ -40,6 +40,7 @@ from .model_config import SLOT_EVAL_JUDGE, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CH
 from .preset_workflow import OpenAICompatiblePresetLLM
 from .presets import PresetCatalog
 from .responder import SupportResponder
+from .shared import atomic_write_text
 
 RETRIEVAL_HIT_RATE_GATE = 0.90
 E2E_ANSWER_PASS_RATE_GATE = 0.80
@@ -536,6 +537,7 @@ def run_e2e_eval(
     corpus_dir: Path,
     index_dir: Path,
     env: Mapping[str, str] | None = None,
+    dynamic_corpus_dir: Path | None = None,
     dynamic_presets_dir: Path | None = None,
     concurrency: int = 2,
     retry_errors: int = 0,
@@ -550,6 +552,7 @@ def run_e2e_eval(
     """Layer 3: End-to-end Filter + SupportResponder evaluation in isolated temporary SQLite stores."""
     env_map: Mapping[str, str] = dict(os.environ) if env is None else dict(env)
     corpus_path = Path(corpus_dir)
+    dynamic_corpus_path = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
     dynamic_path = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
     preset_catalog = PresetCatalog.from_corpus_dirs(corpus_path, dynamic_path)
 
@@ -705,6 +708,7 @@ def run_e2e_eval(
                                 knowledge_responder=active_knowledge_responder,
                                 clarify_generator=clarify_generator,
                                 corpus_dir=corpus_path,
+                                dynamic_corpus_dir=dynamic_corpus_path,
                                 dynamic_presets_dir=dynamic_path,
                             )
                             now_epoch = time.time()
@@ -1054,7 +1058,13 @@ def format_scorecard_markdown(report: Mapping[str, Any]) -> str:
         lines.append(
             f"| Hit@{top_k} | {_fmt_pct(report.get('hit_rate'))} ({report.get('hits', 0)}/{report.get('evaluated', 0)}) | >= 90.0% |"
         )
-        lines.append(f"| MRR@{top_k} | {report.get('mrr', 0.0):.4f} | - |")
+        mrr_val = report.get("mrr")
+        mrr_text = (
+            f"{float(mrr_val):.4f}"
+            if isinstance(mrr_val, (int, float)) and not isinstance(mrr_val, bool)
+            else "N/A"
+        )
+        lines.append(f"| MRR@{top_k} | {mrr_text} | - |")
         lines.append(f"| Infra Errors | {report.get('infra_errors', 0)} | 0 |")
         lines.append(
             f"| Latency (p50 / p95) | {_fmt_ms(report.get('p50_ms'))} / {_fmt_ms(report.get('p95_ms'))} | - |"
@@ -1142,11 +1152,8 @@ def format_scorecard_markdown(report: Mapping[str, Any]) -> str:
 
 
 def write_eval_report(report: Mapping[str, Any], out_path: Path) -> Path:
-    """Write an evaluation report dict as UTF-8 JSON, creating parent directories if needed."""
-    target = Path(out_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
+    """Atomically write an evaluation report dict as UTF-8 JSON, creating parent directories if needed."""
+    return atomic_write_text(
+        Path(out_path),
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
-    return target

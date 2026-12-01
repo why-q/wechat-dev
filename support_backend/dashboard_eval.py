@@ -1,4 +1,4 @@
-"""Server-rendered HTML workbench and standalone demo for Step 6 Evaluation.
+"""Server-rendered HTML workbench for Step 6 Evaluation.
 
 Pure Python string rendering with strict ``html.escape(..., quote=True)`` on all
 untrusted data, zero inline event handlers (strict CSP compatible), accessible
@@ -7,11 +7,9 @@ semantic HTML5, and full reuse of ``docs/dashboard-demo/dashboard.css`` tokens.
 
 from __future__ import annotations
 
-import base64
 from collections.abc import Mapping, Sequence
 import html
 import math
-from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import quote
@@ -22,8 +20,6 @@ from .eval_schema import (
     VALID_CATEGORIES,
     VALID_SPLITS,
     EvalCase,
-    EvalFixture,
-    EvidenceRef,
 )
 
 _VALID_TABS = frozenset({"runs", "cases", "sandbox", "candidates"})
@@ -99,13 +95,6 @@ _NOTICE_CLASS_BY_KIND: dict[str, tuple[str, str]] = {
 }
 
 _CASE_ID_PREFIX_RE = re.compile(r"^([A-Za-z0-9_.-]+)")
-
-_EVAL_FAVICON_DATA_URI = (
-    "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E"
-    "%3Crect width=%2732%27 height=%2732%27 rx=%275%27 fill=%27%231e4334%27/%3E"
-    "%3Ctext x=%2716%27 y=%2722%27 text-anchor=%27middle%27 font-size=%2718%27 "
-    "font-family=%27sans-serif%27 fill=%27%23fcfbf7%27%3E%E9%A6%86%3C/text%3E%3C/svg%3E"
-)
 
 
 EVAL_EXTRA_CSS: str = """
@@ -858,29 +847,6 @@ EVAL_EXTRA_CSS: str = """
   border: 1px solid var(--teal-border);
 }
 
-.eval-demo-banner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 14px;
-  margin-bottom: 14px;
-  padding: 10px 14px;
-  border-radius: var(--radius-medium);
-  border: 1px solid var(--green-border);
-  background: var(--green-soft);
-  color: var(--ink);
-  font-size: 13px;
-}
-
-.eval-demo-banner strong {
-  color: var(--green);
-}
-
-.eval-demo-toast {
-  margin-bottom: 12px;
-}
-
 .eval-link-ext {
   color: var(--teal);
   font-weight: 550;
@@ -919,7 +885,7 @@ EVAL_EXTRA_CSS: str = """
   margin-top: 12px;
   padding: 12px 14px;
   border: 1px solid var(--ochre-border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-medium);
   background: linear-gradient(180deg, var(--ochre-soft) 0%, var(--surface) 55%);
   display: grid;
   gap: 10px;
@@ -1060,22 +1026,6 @@ def _safe_int(value: object, default: int = 0) -> int:
         return int(round(num))
     except (ValueError, OverflowError):
         return default
-
-
-def _fmt_pct(part: float, total: float) -> str:
-    if total <= 0 or not math.isfinite(part) or not math.isfinite(total):
-        return "0.0%"
-    val = max(0.0, min(100.0, (part / total) * 100.0))
-    return f"{val:.1f}%"
-
-
-def _fmt_rate_maybe(rate: object) -> str:
-    val = _safe_float(rate, -1.0)
-    if val < 0:
-        return "—"
-    pct = val * 100.0 if val <= 1.0 else val
-    pct = max(0.0, min(100.0, pct))
-    return f"{pct:.1f}%"
 
 
 def _fmt_ms(value: object) -> str:
@@ -1227,6 +1177,17 @@ def _extract_report_rows(
                     elif status_raw == "fail":
                         reasons = ["expected evidence not found in top-K retrieved chunks"]
 
+            judge_obj: Mapping[str, Any] | None = (
+                item.get("judge") if isinstance(item.get("judge"), Mapping) else None
+            )
+            if judge_obj is None and (
+                item.get("judge_verdict") is not None or item.get("judge_reason")
+            ):
+                judge_obj = {
+                    "verdict": str(item.get("judge_verdict") or "").strip(),
+                    "reason": str(item.get("judge_reason") or "").strip(),
+                }
+
             rows.append(
                 {
                     "case_id": cid,
@@ -1261,7 +1222,7 @@ def _extract_report_rows(
                     "top_score": item.get("top_score"),
                     "matched_rank": matched_rank,
                     "retrieved": retrieved_list,
-                    "judge": item.get("judge") if isinstance(item.get("judge"), Mapping) else None,
+                    "judge": judge_obj,
                 }
             )
         return rows
@@ -1389,12 +1350,17 @@ def _summarize_report(
         filter_passed = max(0, _safe_int(report.get("filter_passed"), 0))
         alias_checked = max(0, _safe_int(report.get("alias_checked"), 0))
         alias_passed = max(0, _safe_int(report.get("alias_passed"), 0))
-        total = max(
+        base_total = max(
             filter_checked + alias_checked,
             max(0, _safe_int(report.get("total_cases"), 0)),
         )
-        passed_cnt = filter_passed + alias_passed if (filter_checked + alias_checked) > 0 else total
-        failed_cnt = max(0, total - passed_cnt) + len(val_errors)
+        passed_cnt = (
+            filter_passed + alias_passed
+            if (filter_checked + alias_checked) > 0
+            else (0 if val_errors else base_total)
+        )
+        total = base_total + len(val_errors)
+        failed_cnt = max(0, base_total - passed_cnt) + len(val_errors)
         if passed_flag is None:
             passed_flag = failed_cnt == 0
     elif layer == "retrieval":
@@ -1453,13 +1419,13 @@ def _summarize_report(
     )
     answer_total = _safe_int(_pick("answer_total"), len(answer_biz))
     ans_rate_raw = _pick("answer_pass_rate", "answerable_pass_rate")
-    if ans_rate_raw is not None:
+    if answer_total <= 0:
+        answer_pct: float | None = None
+    elif ans_rate_raw is not None and _safe_float(ans_rate_raw, -1.0) >= 0.0:
         v = _safe_float(ans_rate_raw, 0.0)
-        answer_pct: float | None = v * 100.0 if v <= 1.0 else v
-    elif answer_total > 0:
-        answer_pct = (answer_passed / answer_total) * 100.0
+        answer_pct = v * 100.0 if v <= 1.0 else v
     else:
-        answer_pct = None
+        answer_pct = (answer_passed / answer_total) * 100.0
 
     non_answer_passed = _safe_int(
         _pick("non_answer_passed"),
@@ -1467,13 +1433,13 @@ def _summarize_report(
     )
     non_answer_total = _safe_int(_pick("non_answer_total"), len(non_answer_biz))
     non_ans_rate_raw = _pick("non_answer_accuracy", "non_answer_pass_rate")
-    if non_ans_rate_raw is not None:
+    if non_answer_total <= 0:
+        non_answer_pct: float | None = None
+    elif non_ans_rate_raw is not None and _safe_float(non_ans_rate_raw, -1.0) >= 0.0:
         v = _safe_float(non_ans_rate_raw, 0.0)
-        non_answer_pct: float | None = v * 100.0 if v <= 1.0 else v
-    elif non_answer_total > 0:
-        non_answer_pct = (non_answer_passed / non_answer_total) * 100.0
+        non_answer_pct = v * 100.0 if v <= 1.0 else v
     else:
-        non_answer_pct = None
+        non_answer_pct = (non_answer_passed / non_answer_total) * 100.0
 
     # Retrieval-specific metrics
     hit_at_4_raw = _pick("hit_at_4", "hit_rate")
@@ -1671,9 +1637,11 @@ def _render_kpi_strip(summary: Mapping[str, Any]) -> str:
     overall_bar_w = max(0.0, min(100.0, overall_pct or 0.0))
     overall_bar_cls = "c-green" if gate_state == "PASS" else ("c-ochre" if gate_state == "INCOMPLETE" else "c-rust")
     if has_report and layer == "deterministic":
+        val_err_cnt = len(summary["validation_errors"])
+        val_err_note = f" · 校验错误 {val_err_cnt}" if val_err_cnt > 0 else ""
         overall_note = (
             f"Filter {summary['filter_passed']}/{summary['filter_checked']} · "
-            f"别名 {summary['alias_passed']}/{summary['alias_checked']}"
+            f"别名 {summary['alias_passed']}/{summary['alias_checked']}{val_err_note}"
         )
     elif has_report:
         overall_note = f"{passed} / {total} 题通过 · {_LAYER_LABELS.get(layer, layer)}"
@@ -2202,7 +2170,10 @@ def _render_runs_tab(
 
             judge_html = ""
             if row["judge"]:
-                j_verdict = str(row["judge"].get("verdict") or row["judge"].get("passed") or "")
+                j_verdict_raw = row["judge"].get("verdict")
+                if j_verdict_raw is None:
+                    j_verdict_raw = row["judge"].get("passed")
+                j_verdict = "" if j_verdict_raw is None else str(j_verdict_raw)
                 j_reason = str(row["judge"].get("reason") or row["judge"].get("explanation") or "")
                 judge_html = (
                     '<div class="eval-detail-card">'
@@ -2979,7 +2950,10 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]]) -> str:
             suggested = str(cand.get("suggested_action") or "abstain").strip()
             if suggested not in VALID_ACTIONS:
                 suggested = "abstain"
-            occurrences = _safe_int(cand.get("count", cand.get("occurrences")), 0)
+            occurrences = _safe_int(
+                cand.get("occurrence_count", cand.get("count", cand.get("occurrences"))),
+                0,
+            )
 
             reason_badges = "".join(
                 f'<span class="badge urgent">{_esc(r)}</span>' for r in reasons
@@ -3013,8 +2987,8 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]]) -> str:
                 "</div>"
                 '<div class="eval-candidate-foot">'
                 '<span class="panel-note">已剥离 OpenID · 人工复核后入库</span>'
-                f'<a class="button button--quiet button--xs eval-demo-switch" '
-                f'data-demo-target="cases" href="{_esc(convert_href)}">转为评测题</a>'
+                f'<a class="button button--quiet button--xs" '
+                f'href="{_esc(convert_href)}">转为评测题</a>'
                 "</div>"
                 "</div>"
                 "</article>"
@@ -3084,7 +3058,7 @@ def render_eval_workbench(
     for key, href, label, cnt in tabs_spec:
         current_attr = ' aria-current="page"' if tab == key else ""
         cnt_html = f' <span class="view-tab-count">{cnt}</span>' if cnt is not None else ""
-        tab_links.append(f'<a href="{href}" data-demo-tab="{key}"{current_attr}>{_esc(label)}{cnt_html}</a>')
+        tab_links.append(f'<a href="{href}"{current_attr}>{_esc(label)}{cnt_html}</a>')
     tabs_html = f'<nav class="view-tabs" aria-label="评测工作台视图">{"".join(tab_links)}</nav>'
     notice_html = _render_notice(notice, notice_kind)
 
@@ -3099,9 +3073,12 @@ def render_eval_workbench(
             query_filter=query_filter,
         )
     elif tab == "sandbox":
+        effective_sandbox_defaults = sandbox_form_defaults
+        if effective_sandbox_defaults is None and str(query_filter or "").strip():
+            effective_sandbox_defaults = {"question": str(query_filter).strip()}
         body_html = _render_sandbox_tab(
             sandbox_result=sandbox_result,
-            sandbox_form_defaults=sandbox_form_defaults,
+            sandbox_form_defaults=effective_sandbox_defaults,
         )
     elif tab == "candidates":
         body_html = _render_candidates_tab(candidates=candidates)
@@ -3116,635 +3093,3 @@ def render_eval_workbench(
 
     return f"{page_head}{tabs_html}{notice_html}{body_html}"
 
-
-def _build_demo_sample_data() -> dict[str, Any]:
-    """Build realistic pre-populated evaluation fixtures for the standalone HTML demo."""
-    demo_report: dict[str, Any] = {
-        "report_id": "e2e_holdout_20261130_1015",
-        "layer": "e2e",
-        "split": "holdout",
-        "created_at_utc8": "2026-11-30 10:15 CST",
-        "passed": False,
-        "incomplete": False,
-        "total_cases": 30,
-        "passed_count": 27,
-        "failed_count": 3,
-        "infra_error_count": 0,
-        "answer_passed": 11,
-        "answer_total": 12,
-        "non_answer_passed": 16,
-        "non_answer_total": 18,
-        "latency_ms": {"p50": 468, "p95": 1420},
-        "by_category": {
-            "answer": {"total": 12, "passed": 11, "infra_error": 0, "pass_rate": 11 / 12},
-            "clarify": {"total": 4, "passed": 4, "infra_error": 0, "pass_rate": 1.0},
-            "staff": {"total": 5, "passed": 4, "infra_error": 0, "pass_rate": 0.8},
-            "abstain": {"total": 4, "passed": 3, "infra_error": 0, "pass_rate": 0.75},
-            "filter_guard": {"total": 3, "passed": 3, "infra_error": 0, "pass_rate": 1.0},
-            "case_continuity": {"total": 2, "passed": 2, "infra_error": 0, "pass_rate": 1.0},
-        },
-        "results": [
-            {
-                "case_id": "eval_005",
-                "split": "holdout",
-                "category": "answer",
-                "status": "pass",
-                "question": "开馆时间？",
-                "expected_action": "answer",
-                "actual_action": "answer",
-                "stage_path": "exact_alias",
-                "decision_route": "skipped",
-                "decision_confidence": 1.0,
-                "decision_duration_ms": 2,
-                "preset_id": "preset_opening_hours",
-                "reply_text": "汕头大学图书馆正常学期开馆时间为每日 8:00—22:00；寒暑假期间一般为周二、四、六 9:00—17:00，具体以馆内通知为准。",
-                "create_staff_todo": False,
-                "matched_citation": True,
-                "matched_facts": True,
-                "total_ms": 14,
-                "reasons": [],
-            },
-            {
-                "case_id": "eval_019",
-                "split": "holdout",
-                "category": "answer",
-                "status": "pass",
-                "question": "预约了自习座位后中途出馆可以暂离多久？",
-                "expected_action": "answer",
-                "actual_action": "answer",
-                "stage_path": "tier2_short",
-                "decision_route": "tier2_rag",
-                "decision_confidence": 0.91,
-                "decision_duration_ms": 245,
-                "source_url": "https://www.lib.stu.edu.cn/article-73.html",
-                "section_title": "座位管理系统使用规则",
-                "reply_text": "正常时段中途暂离保留 30 分钟，用餐时段（11:30—13:30、17:30—19:30）暂离保留 60 分钟；超时未返将自动释放座位。",
-                "create_staff_todo": False,
-                "matched_citation": True,
-                "matched_facts": True,
-                "total_ms": 842,
-                "reasons": [],
-            },
-            {
-                "case_id": "eval_024",
-                "split": "holdout",
-                "category": "answer",
-                "status": "fail",
-                "question": "桑浦山校区和东海岸校区图书馆服务台电话分别是多少？",
-                "expected_action": "answer",
-                "actual_action": "answer",
-                "stage_path": "tier2_short",
-                "decision_route": "tier2_rag",
-                "decision_confidence": 0.87,
-                "decision_duration_ms": 280,
-                "source_url": "https://www.lib.stu.edu.cn/article-62.html",
-                "section_title": "联系我们",
-                "reply_text": "桑浦山校区图书馆总服务台电话为 0754-86502958，东海岸校区可直接前往服务台咨询。",
-                "create_staff_todo": False,
-                "matched_citation": True,
-                "matched_facts": False,
-                "total_ms": 1120,
-                "reasons": ["missing required fact group(s): [['8650 2999', '86502999']]"],
-            },
-            {
-                "case_id": "eval_041",
-                "split": "holdout",
-                "category": "staff",
-                "status": "fail",
-                "question": "研讨室预约系统今天一直报错进不去，麻烦后台帮忙检查下我的账号",
-                "expected_action": "staff",
-                "actual_action": "answer",
-                "stage_path": "tier2_short",
-                "decision_route": "tier2_rag",
-                "decision_confidence": 0.64,
-                "decision_duration_ms": 310,
-                "source_url": "https://www.lib.stu.edu.cn/article-73.html",
-                "section_title": "图书馆研讨室管理规则",
-                "reply_text": "您可通过 MySTU 个人中心进入研讨室预约页面，四人间至少需 2 人预约。",
-                "create_staff_todo": False,
-                "total_ms": 1390,
-                "reasons": [
-                    "action mismatch: expected=staff, actual=answer",
-                    "staff_todo mismatch: expected=True, actual=False",
-                ],
-            },
-            {
-                "case_id": "eval_047",
-                "split": "holdout",
-                "category": "abstain",
-                "status": "pass",
-                "question": "怎么去密集书库找书？",
-                "expected_action": "abstain",
-                "actual_action": "abstain",
-                "stage_path": "tier2_fallback",
-                "decision_route": "tier2_rag",
-                "decision_confidence": 0.78,
-                "decision_duration_ms": 295,
-                "abstain_reason": "corpus_gap",
-                "gap_topic": "compact_stacks",
-                "reply_text": "抱歉，当前公开资料中未查到密集书库取书指引，已为您登记转交馆员进一步确认回复。",
-                "create_staff_todo": True,
-                "total_ms": 710,
-                "reasons": [],
-            },
-            {
-                "case_id": "eval_054",
-                "split": "holdout",
-                "category": "filter_guard",
-                "status": "pass",
-                "question": "二楼卫生间水管爆管大量漏水了！",
-                "expected_action": "emergency",
-                "actual_action": "emergency",
-                "stage_path": "filter_emergency",
-                "decision_route": "skipped",
-                "decision_confidence": 1.0,
-                "decision_duration_ms": 1,
-                "reply_text": "已收到您的紧急情况反馈，请立即联系就近馆员或致电总服务台 0754-86502958，我们已同步通知值班人员。",
-                "create_staff_todo": True,
-                "total_ms": 9,
-                "reasons": [],
-            },
-        ],
-    }
-
-    demo_history: list[dict[str, Any]] = [
-        {
-            "report_id": "e2e_holdout_20261130_1015",
-            "created_at": "2026-11-30 10:15",
-            "layer": "e2e",
-            "split": "holdout",
-            "passed": False,
-            "incomplete": False,
-            "summary_text": "27/30 通过 · 可答 91.7% · 非作答 88.9% · 0 infra_error",
-        },
-        {
-            "report_id": "retrieval_all_20261130_0950",
-            "created_at": "2026-11-30 09:50",
-            "layer": "retrieval",
-            "split": "all",
-            "passed": True,
-            "incomplete": False,
-            "summary_text": "Hit@4 93.8% · MRR@4 0.844 · 耗时 1.9s",
-        },
-        {
-            "report_id": "deterministic_all_20261130_0942",
-            "created_at": "2026-11-30 09:42",
-            "layer": "deterministic",
-            "split": "all",
-            "passed": True,
-            "incomplete": False,
-            "summary_text": "60/60 Filter 通过 · 48/48 精确别名通过 · 0 泄漏",
-        },
-    ]
-
-    demo_cases: list[EvalCase] = [
-        EvalCase(
-            case_id="eval_001",
-            split="dev",
-            category="answer",
-            intent_group="renewal_alias",
-            question="图书续借",
-            expected_action="answer",
-            expect_exact_alias=True,
-            expected_preset_ids=("preset_book_renewal",),
-            must_include_any=(("15 天", "15天"), ("续借一次", "续借1次")),
-            must_not_include=("已为您办理",),
-        ),
-        EvalCase(
-            case_id="eval_028",
-            split="dev",
-            category="clarify",
-            intent_group="clarify_turn2_book_reservation",
-            question="我说的是预约已经被别人借走的图书",
-            expected_action="answer",
-            expected_preset_ids=("preset_book_reservation",),
-            evidence_refs=(
-                EvidenceRef(
-                    file_name="0. 服务项目.md",
-                    section_title="预约图书",
-                    source_url="https://www.lib.stu.edu.cn/article-11.html",
-                ),
-            ),
-            must_include_any=(("3天", "3 天", "三天"), ("总服务台", "预约")),
-            fixture=EvalFixture(
-                kind="active_clarification",
-                original_question="预约",
-                clarify_prompt="请问您想咨询图书预约、座位预约还是研讨室预约？",
-            ),
-        ),
-        EvalCase(
-            case_id="eval_043",
-            split="dev",
-            category="abstain",
-            intent_group="gap_silent_pod",
-            question="静音舱怎么预约？",
-            expected_action="abstain",
-            abstain_reason="corpus_gap",
-            gap_topic="silent_pod",
-            gap_keywords=("静音舱", "静音仓"),
-            expect_staff_todo=True,
-        ),
-        EvalCase(
-            case_id="eval_057",
-            split="dev",
-            category="case_continuity",
-            intent_group="replied_case_ack_close",
-            question="约上了，谢谢老师！",
-            expected_action="case_ack_close",
-            fixture=EvalFixture(
-                kind="active_staff_case",
-                case_status="replied",
-                case_summary="静音舱预约操作咨询",
-                recent_messages=(
-                    {"role": "reader", "content": "静音舱预约不了怎么办"},
-                    {"role": "staff", "content": "请在微信空间预约小程序切换东海岸馆区后重试"},
-                ),
-            ),
-        ),
-        EvalCase(
-            case_id="eval_custom_061",
-            split="dev",
-            category="answer",
-            intent_group="east_campus_return_box",
-            question="东海岸校区晚上闭馆后可以自助还书吗？",
-            expected_action="answer",
-            evidence_refs=(
-                EvidenceRef(
-                    file_name="0. 服务项目.md",
-                    section_title="自助借还服务",
-                ),
-            ),
-            must_include_any=(("24小时", "自助还书机"),),
-            expect_staff_todo=False,
-        ),
-    ]
-
-    demo_sandbox_result: dict[str, Any] = {
-        "question": "借来的书快到期了能延期几天呀？",
-        "fixture_kind": "none",
-        "filter_category": "question",
-        "filter_reason": "normal_reader_question",
-        "stage_path": "decision_preset",
-        "decision_route": "preset",
-        "decision_preset_id": "preset_book_renewal",
-        "decision_confidence": 0.96,
-        "decision_duration_ms": 238,
-        "preset_id": "preset_book_renewal",
-        "source_url": "https://www.lib.stu.edu.cn/article-11.html",
-        "section_title": "续借服务",
-        "reply_text": "图书在未逾期且无人预约的情况下，可登录「我的图书馆」或微信公众号读者中心在线续借一次，续借期限为 15 天（自续借操作当日起计算）。",
-        "create_staff_todo": False,
-        "total_ms": 254,
-        "error": "",
-    }
-
-    demo_candidates: list[dict[str, Any]] = [
-        {
-            "question": "东海岸馆三楼静音舱刷不了校园卡，显示未绑定手机号[MOBILE]，怎么处理？",
-            "date_bucket": "2026-11-W4",
-            "candidate_reasons": ["tier2_fallback", "staff_todo_created"],
-            "redaction_tags": ["mobile_redacted"],
-            "suggested_action": "abstain",
-            "count": 4,
-        },
-        {
-            "question": "请问学号[STUDENT_ID]毕业生离校前还有两本书逾期，邮箱[EMAIL]没收到提醒怎么缴费？",
-            "date_bucket": "2026-11-W4",
-            "candidate_reasons": ["low_confidence", "reopened_case"],
-            "redaction_tags": ["student_id_redacted", "email_redacted"],
-            "suggested_action": "staff",
-            "count": 2,
-        },
-        {
-            "question": "寒假期间跨校区委托借书大概几天能送到东海岸？",
-            "date_bucket": "2026-11-W3",
-            "candidate_reasons": ["tier2_fallback"],
-            "redaction_tags": [],
-            "suggested_action": "answer",
-            "count": 3,
-        },
-    ]
-
-    return {
-        "report": demo_report,
-        "history": demo_history,
-        "cases": demo_cases,
-        "custom_case_ids": frozenset({"eval_custom_061"}),
-        "gap_warnings": (
-            "eval_043 (gap_topic=silent_pod): keyword '静音舱' now appears in [0. 空间预约指南.md]; consider upgrading to 'answer'",
-        ),
-        "sandbox_result": demo_sandbox_result,
-        "sandbox_defaults": {
-            "question": "借来的书快到期了能延期几天呀？",
-            "msg_type": "text",
-            "event": "",
-            "fixture_kind": "none",
-        },
-        "candidates": demo_candidates,
-    }
-
-
-_DEMO_INTERACTIVE_SCRIPT = (
-    "(function(){"
-    "var root=document.documentElement;"
-    "var themeBtns=[].slice.call(document.querySelectorAll('.theme-switcher [data-demo-theme]'));"
-    "var themeTimer=0;"
-    "function applyTheme(t,animate){"
-    "if(t!=='light'&&t!=='dark'&&t!=='system')t='system';"
-    "var swap=function(){"
-    "if(animate)root.classList.add('theme-switching');"
-    "root.setAttribute('data-theme',t);"
-    "themeBtns.forEach(function(b){b.setAttribute('aria-pressed',b.getAttribute('data-demo-theme')===t?'true':'false');});"
-    "try{localStorage.setItem('stu-dashboard-demo-theme',t);}catch(e){}"
-    "if(animate){clearTimeout(themeTimer);themeTimer=setTimeout(function(){root.classList.remove('theme-switching');},260);}"
-    "};"
-    "var reduced=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;"
-    "if(animate&&document.startViewTransition&&!reduced){try{document.startViewTransition(swap);}catch(e){swap();}}else{swap();}"
-    "}"
-    "if(themeBtns.length){"
-    "var saved='system';"
-    "try{saved=localStorage.getItem('stu-dashboard-demo-theme')||'system';}catch(e){}"
-    "applyTheme(saved,false);"
-    "themeBtns.forEach(function(b){"
-    "b.addEventListener('click',function(){var next=b.getAttribute('data-demo-theme')||'system';if(root.getAttribute('data-theme')!==next)applyTheme(next,true);});"
-    "});"
-    "}"
-    "var tabs=[].slice.call(document.querySelectorAll('.view-tabs a[data-demo-tab]'));"
-    "var panels=[].slice.call(document.querySelectorAll('.eval-demo-panel[data-eval-tab]'));"
-    "var toast=document.getElementById('eval-demo-toast');"
-    "function showTab(name){"
-    "tabs.forEach(function(a){"
-    "if(a.getAttribute('data-demo-tab')===name){a.setAttribute('aria-current','page');}"
-    "else{a.removeAttribute('aria-current');}"
-    "});"
-    "panels.forEach(function(p){p.hidden=p.getAttribute('data-eval-tab')!==name;});"
-    "}"
-    "tabs.forEach(function(a){"
-    "a.addEventListener('click',function(e){"
-    "e.preventDefault();"
-    "showTab(a.getAttribute('data-demo-tab')||'runs');"
-    "});"
-    "});"
-    "[].slice.call(document.querySelectorAll('.eval-demo-switch')).forEach(function(a){"
-    "a.addEventListener('click',function(e){"
-    "e.preventDefault();"
-    "var target=a.getAttribute('data-demo-target')||'cases';"
-    "showTab(target);"
-    "var ed=document.getElementById('eval-case-editor');"
-    "if(ed){ed.setAttribute('open','open');ed.scrollIntoView({behavior:'smooth',block:'start'});}"
-    "});"
-    "});"
-    "[].slice.call(document.querySelectorAll('main form')).forEach(function(f){"
-    "f.addEventListener('submit',function(e){"
-    "e.preventDefault();"
-    "if(toast){toast.textContent='演示模式提示：已拦截表单提交（生产环境将连接实时后端接口）。';toast.hidden=false;}"
-    "});"
-    "});"
-    "showTab('runs');"
-    "})();"
-)
-
-
-def render_standalone_eval_demo_html(css_text: str) -> str:
-    """Generate a self-contained single-file HTML demo with all 4 tabs working interactively."""
-    sample = _build_demo_sample_data()
-    safe_css = re.sub(r"</\s*style", "<\\/style", css_text or "", flags=re.IGNORECASE)
-    safe_extra = re.sub(r"</\s*style", "<\\/style", EVAL_EXTRA_CSS, flags=re.IGNORECASE)
-
-    page_head = (
-        '<section class="page-head page-head--compact" aria-labelledby="eval-page-title">'
-        '<div class="page-title-group">'
-        '<h1 id="eval-page-title">评测工作台</h1>'
-        '<span class="updated-at">三层离线/在线门控 · 题库管理 · 沙盒试跑 · 脱敏样本回流</span>'
-        "</div>"
-        '<div class="page-meta">'
-        '<span class="demo-tag">DEMO 静态预览</span>'
-        '<span class="updated-at">操作员：admin</span>'
-        "</div>"
-        "</section>"
-    )
-
-    demo_banner = (
-        '<div class="eval-demo-banner" role="status">'
-        "<span><strong>DEMO 演示模式 · 预置真实评估样本</strong> — 所有 4 个标签页均已预载典型评测数据，可直接在本地浏览器交互体验。</span>"
-        '<span class="badge good">单文件自包含</span>'
-        "</div>"
-        '<p class="form-notice form-notice--warn eval-demo-toast" id="eval-demo-toast" role="status" hidden></p>'
-    )
-
-    tabs_spec: tuple[tuple[str, str, int | None], ...] = (
-        ("runs", "评测执行与报告", len(sample["history"])),
-        ("cases", "基准题库管理", len(sample["cases"])),
-        ("sandbox", "单题沙盒试跑", None),
-        ("candidates", "线上失败样本回流", len(sample["candidates"])),
-    )
-    tab_links: list[str] = []
-    for key, label, cnt in tabs_spec:
-        cur = ' aria-current="page"' if key == "runs" else ""
-        cnt_html = f' <span class="view-tab-count">{cnt}</span>' if cnt is not None else ""
-        tab_links.append(
-            f'<a href="#tab-{key}" data-demo-tab="{key}"{cur}>{_esc(label)}{cnt_html}</a>'
-        )
-    tabs_nav = f'<nav class="view-tabs" aria-label="评测工作台视图">{"".join(tab_links)}</nav>'
-
-    panel_runs = _render_runs_tab(
-        active_report=sample["report"],
-        history_reports=sample["history"],
-        running_job=None,
-        status_filter="all",
-    )
-    panel_cases = _render_cases_tab(
-        cases=sample["cases"],
-        custom_case_ids=sample["custom_case_ids"],
-        corpus_gap_warnings=sample["gap_warnings"],
-        prefill_case=None,
-        split_filter="all",
-        category_filter="all",
-        query_filter="",
-    )
-    panel_sandbox = _render_sandbox_tab(
-        sandbox_result=sample["sandbox_result"],
-        sandbox_form_defaults=sample["sandbox_defaults"],
-    )
-    panel_candidates = _render_candidates_tab(candidates=sample["candidates"])
-
-    panels_html = (
-        f'<div class="eval-demo-panel" data-eval-tab="runs">{panel_runs}</div>'
-        f'<div class="eval-demo-panel" data-eval-tab="cases" hidden>{panel_cases}</div>'
-        f'<div class="eval-demo-panel" data-eval-tab="sandbox" hidden>{panel_sandbox}</div>'
-        f'<div class="eval-demo-panel" data-eval-tab="candidates" hidden>{panel_candidates}</div>'
-    )
-
-    main_inner = f"{page_head}{demo_banner}{tabs_nav}{panels_html}"
-
-    eval_icon = (
-        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
-        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-        '<path d="M3 3.5h10v9H3z"/>'
-        '<path d="M5.5 8l1.6 1.6L10.5 6.2"/>'
-        "</svg>"
-    )
-    grid_icon = (
-        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
-        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-        '<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/>'
-        '<rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>'
-        "</svg>"
-    )
-    inbox_icon = (
-        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
-        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-        '<path d="M2.5 3.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z"/>'
-        '<path d="M1.5 8.5h3.5l1.2 1.8h3.6L11 8.5h3.5"/>'
-        "</svg>"
-    )
-
-    collapse_icon = (
-        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
-        'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-        '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M11 6l-2 2 2 2"/>'
-        "</svg>"
-    )
-    expand_icon = (
-        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
-        'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-        '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M9 6l2 2-2 2"/>'
-        "</svg>"
-    )
-    menu_icon = (
-        '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" '
-        'stroke-width="1.7" stroke-linecap="round" aria-hidden="true">'
-        '<path d="M2.75 4.75h12.5M2.75 9h12.5M2.75 13.25h12.5"/>'
-        "</svg>"
-    )
-    close_icon = (
-        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
-        'stroke-width="1.7" stroke-linecap="round" aria-hidden="true">'
-        '<path d="M4 4l8 8M12 4l-8 8"/>'
-        "</svg>"
-    )
-    sun_icon = (
-        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
-        'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-        '<circle cx="8" cy="8" r="3"/>'
-        '<path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>'
-        "</svg>"
-    )
-    moon_icon = (
-        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
-        'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-        '<path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.6 5.6 0 1 0 7.3 7.3Z"/>'
-        "</svg>"
-    )
-    sys_icon = (
-        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
-        'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-        '<rect x="2" y="2.5" width="12" height="8.5" rx="1.2"/><path d="M5.5 13.5h5M8 11v2.5"/>'
-        "</svg>"
-    )
-    assets_dir = Path(__file__).with_name("assets")
-    def _asset_uri(name: str, fallback: str) -> str:
-        p = assets_dir / name
-        try:
-            if p.is_file():
-                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-                return f"data:image/png;base64,{b64}"
-        except OSError:
-            pass
-        return fallback
-
-    color_uri = _asset_uri("stu-logo-color.png", _EVAL_FAVICON_DATA_URI)
-    white_uri = _asset_uri("stu-logo-white.png", color_uri)
-    logo_32 = (
-        '<span class="brand-mark" aria-hidden="true">'
-        f'<img class="brand-logo brand-logo--light" src="{color_uri}" alt="" width="32" height="32">'
-        f'<img class="brand-logo brand-logo--dark" src="{white_uri}" alt="" width="32" height="32">'
-        "</span>"
-    )
-    logo_26 = (
-        '<span class="brand-mark" aria-hidden="true">'
-        f'<img class="brand-logo brand-logo--light" src="{color_uri}" alt="" width="26" height="26">'
-        f'<img class="brand-logo brand-logo--dark" src="{white_uri}" alt="" width="26" height="26">'
-        "</span>"
-    )
-    demo_theme_switcher = (
-        '<div class="theme-switcher" role="group" aria-label="外观模式切换">'
-        f'<button class="theme-opt" type="button" data-demo-theme="light" aria-pressed="false" title="切换到白天模式">{sun_icon}<span>白天</span></button>'
-        f'<button class="theme-opt" type="button" data-demo-theme="dark" aria-pressed="false" title="切换到黑夜模式">{moon_icon}<span>黑夜</span></button>'
-        f'<button class="theme-opt" type="button" data-demo-theme="system" aria-pressed="true" title="跟随系统外观">{sys_icon}<span>系统</span></button>'
-        "</div>"
-    )
-
-    return (
-        "<!doctype html>\n"
-        '<html lang="zh-CN" data-theme="system">\n'
-        "<head>\n"
-        '  <meta charset="utf-8">\n'
-        '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        '  <meta name="color-scheme" content="light dark">\n'
-        '  <meta name="theme-color" content="#f1ede3" media="(prefers-color-scheme: light)">\n'
-        '  <meta name="theme-color" content="#1a1917" media="(prefers-color-scheme: dark)">\n'
-        "  <title>图书馆智能客服 · 评测工作台 DEMO</title>\n"
-        f'  <link rel="icon" type="image/png" href="{color_uri}">\n'
-        f"  <style>{safe_css}\n{safe_extra}</style>\n"
-        "</head>\n"
-        "<body>\n"
-        '  <a class="skip-link" href="#main-content">跳到主要内容</a>\n'
-        '  <div class="shell">\n'
-        '    <input type="checkbox" id="sidebar-toggle" class="sidebar-toggle-input" aria-label="切换侧边栏">\n'
-        '    <label for="sidebar-toggle" class="sidebar-backdrop" aria-hidden="true"></label>\n'
-        '    <aside class="sidebar masthead" aria-label="主导航">\n'
-        '      <div class="sidebar-top">\n'
-        '        <div class="sidebar-brand-row">\n'
-        '          <a class="brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">\n'
-        f"            {logo_32}\n"
-        '            <span class="brand-copy">\n'
-        '              <span class="brand-name">图书馆智能客服</span>\n'
-        '              <span class="brand-sub">汕头大学图书馆</span>\n'
-        "            </span>\n"
-        "          </a>\n"
-        '          <label for="sidebar-toggle" class="sidebar-collapse-btn" title="收起侧边栏" aria-label="收起侧边栏">\n'
-        f'            <span class="sidebar-icon-desktop" aria-hidden="true">{collapse_icon}</span>\n'
-        f'            <span class="sidebar-icon-mobile" aria-hidden="true">{close_icon}</span>\n'
-        "          </label>\n"
-        "        </div>\n"
-        '        <nav class="role-switch" aria-label="工作视图">\n'
-        f'          <a href="#librarian">{inbox_icon}<span>馆员工作台</span></a>\n'
-        f'          <a href="#admin">{grid_icon}<span>服务总览</span></a>\n'
-        f'          <a href="#eval" aria-current="page">{eval_icon}<span>评测工作台</span></a>\n'
-        "        </nav>\n"
-        "      </div>\n"
-        '      <div class="masthead-right sidebar-footer">\n'
-        f"        {demo_theme_switcher}\n"
-        '        <div class="nav-user">\n'
-        '          <span class="nav-avatar" aria-hidden="true">A</span>\n'
-        '          <div class="nav-user-meta">\n'
-        '            <span class="nav-user-name">admin</span>\n'
-        '            <span class="nav-user-role">管理员 · DEMO</span>\n'
-        "          </div>\n"
-        "        </div>\n"
-        "      </div>\n"
-        "    </aside>\n"
-        '    <div class="workspace">\n'
-        '      <header class="workspace-topbar">\n'
-        '        <div class="workspace-topbar-inner">\n'
-        '          <label for="sidebar-toggle" class="sidebar-open-btn" title="展开侧边栏" aria-label="展开侧边栏">\n'
-        f'            <span class="sidebar-icon-desktop" aria-hidden="true">{expand_icon}</span>\n'
-        f'            <span class="sidebar-icon-mobile" aria-hidden="true">{menu_icon}</span>\n'
-        '            <span class="sidebar-open-label">展开侧边栏</span>\n'
-        "          </label>\n"
-        '          <a class="mobile-brand" href="#main-content" aria-label="图书馆智能客服，评测工作台">\n'
-        f"            {logo_26}\n"
-        '            <span class="brand-name">图书馆智能客服</span>\n'
-        "          </a>\n"
-        '          <span class="mobile-page-label">评测工作台</span>\n'
-        "        </div>\n"
-        "      </header>\n"
-        f'      <main id="main-content">{main_inner}</main>\n'
-        '      <footer class="footer"><span>评测工作台 · DEMO 演示模式</span><span>隔离沙盒 · 零写生产库</span></footer>\n'
-        "    </div>\n"
-        "  </div>\n"
-        f"  <script>{_DEMO_INTERACTIVE_SCRIPT}</script>\n"
-        "</body>\n"
-        "</html>"
-    )

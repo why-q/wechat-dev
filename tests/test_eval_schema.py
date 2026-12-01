@@ -209,6 +209,73 @@ class TestEvalSchemaM1(unittest.TestCase):
         self.assertEqual(bad_phrase.status, "fail")
         self.assertFalse(bad_phrase.matched_facts)
 
+    def test_validator_supports_dynamic_corpus_dir_without_llamaindex_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            static_dir = tmp_path / "static"
+            dyn_dir = tmp_path / "dynamic"
+            static_dir.mkdir()
+            dyn_dir.mkdir()
+
+            (static_dir / "0. 基础指南.md").write_text(
+                '---\ntitle: "基础指南"\nsource: "https://example.org/base"\n---\n'
+                "## 借阅规则 (5)\n\n正文内容。\n\n```md\n# 代码块里的假标题\n```\n",
+                encoding="utf-8",
+            )
+            (dyn_dir / "0. 动态新规.md").write_text(
+                '---\ntitle: "动态新规"\nsource: "https://example.org/dyn"\n---\n'
+                "## 静音舱预约\n\n可在小程序预约。\n",
+                encoding="utf-8",
+            )
+
+            cases = [
+                EvalCase(
+                    case_id="dyn_ok",
+                    split="dev",
+                    category="answer",
+                    intent_group="g_dyn",
+                    question="静音舱怎么预约",
+                    expected_action="answer",
+                    evidence_refs=(
+                        EvidenceRef(
+                            file_name="0. 动态新规.md",
+                            section_title="静音舱预约",
+                            source_url="https://example.org/dyn",
+                        ),
+                    ),
+                ),
+                EvalCase(
+                    case_id="fence_fake",
+                    split="dev",
+                    category="answer",
+                    intent_group="g_fence",
+                    question="假标题",
+                    expected_action="answer",
+                    evidence_refs=(
+                        EvidenceRef(
+                            file_name="0. 基础指南.md",
+                            section_title="代码块里的假标题",
+                        ),
+                    ),
+                ),
+            ]
+            report = validate_eval_cases(
+                cases,
+                corpus_dir=static_dir,
+                dynamic_corpus_dir=dyn_dir,
+            )
+            self.assertFalse(report.ok)
+            self.assertEqual(len(report.errors), 1)
+            self.assertIn("代码块里的假标题", report.errors[0])
+
+            # run_deterministic_eval forwards dynamic_corpus_dir cleanly
+            det = run_deterministic_eval(
+                [cases[0]],
+                corpus_dir=static_dir,
+                dynamic_corpus_dir=dyn_dir,
+            )
+            self.assertTrue(det.passed)
+
 
 if __name__ == "__main__":
     unittest.main()

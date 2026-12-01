@@ -10,16 +10,15 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
 import sys
-import tempfile
 import time
 from typing import Any
 
 from .eval_schema import normalize_match_text
+from .shared import atomic_write_text
 
 _UTC8 = timezone(timedelta(hours=8))
 
@@ -54,8 +53,11 @@ _ABSTAIN_STAGE_PATHS = frozenset({"tier2_fallback", "decision_unknown_fallback"}
 _LIB_PHONE_RE = re.compile(r"(?<!\d)(?:0754[-—―\s]*)?8650[-—―\s]?\d{4}(?!\d)")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _OPENID_RE = re.compile(r"(?<![A-Za-z0-9_-])o[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
-_MOBILE_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_MOBILE_PHONE_RE = re.compile(
+    r"(?<!\d)1[3-9]\d(?:[ \t]*[-—―][ \t]*|[ \t])?\d{4}(?:[ \t]*[-—―][ \t]*|[ \t])?\d{4}(?!\d)"
+)
 _LONG_ID_RE = re.compile(r"(?<!\d)(?:\d{17}[Xx](?![A-Za-z0-9])|\d{8,18})(?!\d)")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 CSV_FIELDNAMES: tuple[str, ...] = (
     "candidate_id",
@@ -81,7 +83,23 @@ def redact_eval_text(text: str) -> tuple[str, tuple[str, ...]]:
     if not working:
         return "", ()
 
-    # Stash STU library phone numbers with a collision-free sentinel before scrubbing.
+    tags: set[str] = set()
+
+    def _apply(pattern: re.Pattern[str], replacement: str, tag: str) -> None:
+        nonlocal working
+        updated, count = pattern.subn(replacement, working)
+        if count > 0:
+            working = updated
+            tags.add(tag)
+
+    # Order matters: emails & OpenIDs first, then 11-digit mobiles (including hyphen/space
+    # separated forms like 138-86502958) BEFORE stashing STU library 8650xxxx landlines,
+    # then 8-18 digit IDs.
+    _apply(_EMAIL_RE, "[REDACTED_EMAIL]", "email")
+    _apply(_OPENID_RE, "[REDACTED_OPENID]", "openid")
+    _apply(_MOBILE_PHONE_RE, "[REDACTED_PHONE]", "mobile_phone")
+
+    # Stash STU library phone numbers with a collision-free sentinel before scrubbing long IDs.
     sentinel_base = "\x1fLIBPHONE_"
     while sentinel_base in working:
         sentinel_base += "X"
@@ -94,21 +112,6 @@ def redact_eval_text(text: str) -> tuple[str, tuple[str, ...]]:
         return token
 
     working = _LIB_PHONE_RE.sub(_stash_lib_phone, working)
-
-    tags: set[str] = set()
-
-    def _apply(pattern: re.Pattern[str], replacement: str, tag: str) -> None:
-        nonlocal working
-        updated, count = pattern.subn(replacement, working)
-        if count > 0:
-            working = updated
-            tags.add(tag)
-
-    # Order matters: emails first (may contain digits/openid-like local parts),
-    # then OpenIDs (may contain digits), then 11-digit mobiles before 8-18 digit IDs.
-    _apply(_EMAIL_RE, "[REDACTED_EMAIL]", "email")
-    _apply(_OPENID_RE, "[REDACTED_OPENID]", "openid")
-    _apply(_MOBILE_PHONE_RE, "[REDACTED_PHONE]", "mobile_phone")
     _apply(_LONG_ID_RE, "[REDACTED_ID]", "long_id")
 
     for token, original in stashed.items():
@@ -191,31 +194,14 @@ class _CandidateAccumulator:
         }
 
 
-def _atomic_write_text(path: Path, content: str, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".eval-export-", suffix=".tmp", dir=str(path.parent)
-    )
-    tmp_path = Path(tmp_name)
-    fd_owned_by_file = False
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            fd_owned_by_file = True
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-        os.chmod(path, mode)
-    except Exception:
-        if not fd_owned_by_file:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        tmp_path.unlink(missing_ok=True)
-        raise
+def _sanitize_csv_cell(val: object) -> str:
+    """Neutralize spreadsheet formula injection in CSV text cells."""
+    text = "" if val is None else str(val)
+    if not text:
+        return ""
+    if text.startswith(_CSV_FORMULA_PREFIXES) or text.lstrip(" \t").startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + text
+    return text
 
 
 def _format_records_jsonl(records: list[dict[str, Any]]) -> str:
@@ -233,20 +219,20 @@ def _format_records_csv(records: list[dict[str, Any]]) -> str:
     for rec in records:
         writer.writerow(
             {
-                "candidate_id": rec["candidate_id"],
-                "question": rec["question"],
-                "date_bucket": rec["date_bucket"],
-                "suggested_action": rec["suggested_action"],
-                "review_status": rec["review_status"],
-                "sources": ";".join(rec["sources"]),
-                "candidate_reasons": ";".join(rec["candidate_reasons"]),
-                "stage_paths": ";".join(rec["stage_paths"]),
+                "candidate_id": _sanitize_csv_cell(rec["candidate_id"]),
+                "question": _sanitize_csv_cell(rec["question"]),
+                "date_bucket": _sanitize_csv_cell(rec["date_bucket"]),
+                "suggested_action": _sanitize_csv_cell(rec["suggested_action"]),
+                "review_status": _sanitize_csv_cell(rec["review_status"]),
+                "sources": _sanitize_csv_cell(";".join(rec["sources"])),
+                "candidate_reasons": _sanitize_csv_cell(";".join(rec["candidate_reasons"])),
+                "stage_paths": _sanitize_csv_cell(";".join(rec["stage_paths"])),
                 "min_confidence": (
                     ""
                     if rec["min_confidence"] is None
                     else f"{rec['min_confidence']:.4f}"
                 ),
-                "redaction_tags": ";".join(rec["redaction_tags"]),
+                "redaction_tags": _sanitize_csv_cell(";".join(rec["redaction_tags"])),
                 "occurrence_count": rec["occurrence_count"],
             }
         )
@@ -284,7 +270,7 @@ def export_eval_candidates(
     cutoff_epoch = now_val - float(days) * 86400.0
     conf_threshold = float(min_confidence_threshold)
 
-    uri = f"file:{db_file.resolve()}?mode=ro"
+    uri = f"{db_file.resolve().as_uri()}?mode=ro"
     accumulators: dict[str, _CandidateAccumulator] = {}
     deduped_skipped = 0
 
@@ -450,7 +436,7 @@ def export_eval_candidates(
         if fmt == "csv"
         else _format_records_jsonl(selected_records)
     )
-    _atomic_write_text(out_file, serialized, mode=0o600)
+    atomic_write_text(out_file, serialized, mode=0o600)
 
     source_breakdown: dict[str, int] = {
         "triage_runs": 0,
