@@ -8,6 +8,13 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
 
+from .dashboard_charts import (
+    render_donut,
+    render_grouped_pace_chart,
+    render_micro_bar,
+    render_sparkline,
+    render_stack_hbar_list,
+)
 from .dashboard_inbox import (
     MAX_PAGE_SIZE,
     MIN_PAGE_SIZE,
@@ -53,7 +60,7 @@ _STROKE_BY_CLASS = {
     "c-green": "var(--green)",
     "c-ink": "var(--ink)",
     "c-slate": "var(--slate)",
-    "c-muted": "oklch(0.76 0.015 110)",
+    "c-muted": "var(--c-muted-bg)",
 }
 
 _HM_PATTERN = re.compile(r"\b(\d{2}:\d{2})\b")
@@ -110,45 +117,11 @@ def _safe_case_id(raw: object) -> str:
 
 
 def _default_micro_bar(segments: Sequence[tuple[str, float]]) -> str:
-    spans: list[str] = []
-    for color_class, pct in segments:
-        clamped = max(0.0, min(100.0, float(pct)))
-        if clamped <= 0.0:
-            continue
-        spans.append(f'<span class="{_esc(color_class)}" style="--w: {clamped:.1f}%"></span>')
-    return f'<div class="micro-bar" aria-hidden="true">{"".join(spans)}</div>'
+    return render_micro_bar(list(segments))
 
 
 def _default_sparkline(values: Sequence[int | float]) -> str:
-    nums: list[float] = []
-    for item in values:
-        parsed = _float_or_none(item)
-        if parsed is not None:
-            nums.append(parsed)
-    if len(nums) < 2:
-        return ""
-    lo = min(nums)
-    hi = max(nums)
-    span = hi - lo
-    n = len(nums)
-    points: list[tuple[float, float]] = []
-    for idx, val in enumerate(nums):
-        x = 2.0 + (60.0 * idx) / (n - 1)
-        if span <= 0.0:
-            y = 12.0
-        else:
-            y = 20.0 - ((val - lo) / span) * 16.0
-        points.append((round(x, 1), round(y, 1)))
-    line_pts = " ".join(f"{x},{y}" for x, y in points)
-    area_pts = f"{line_pts} {points[-1][0]},22 {points[0][0]},22"
-    last_x, last_y = points[-1]
-    return (
-        '<svg class="metric-spark" viewBox="0 0 64 24" aria-hidden="true">'
-        f'<polygon class="svg-area" points="{area_pts}" />'
-        f'<polyline class="svg-line" points="{line_pts}" />'
-        f'<circle cx="{last_x}" cy="{last_y}" r="2.2" fill="var(--ink)" />'
-        "</svg>"
-    )
+    return render_sparkline(list(values))
 
 
 def _default_donut(
@@ -158,138 +131,43 @@ def _default_donut(
     center_label: str,
     aria_label: str = "",
 ) -> str:
-    cleaned = [(str(label), max(0, _int(count)), str(color)) for label, count, color in segments]
-    total = sum(count for _, count, _ in cleaned)
-    circumference = 2.0 * math.pi * 36.0
-    nonzero_count = sum(1 for _, count, _ in cleaned if count > 0)
-    gap = 2.0 if nonzero_count > 1 else 0.0
-
-    arcs: list[str] = []
-    offset = 0.0
-    if total > 0:
-        for _, count, color_class in cleaned:
-            if count <= 0:
-                continue
-            seg_len = circumference * (count / total)
-            draw_len = max(1.0, seg_len - gap)
-            stroke = _STROKE_BY_CLASS.get(color_class, "var(--green)")
-            arcs.append(
-                f'<circle cx="50" cy="50" r="36" fill="none" stroke="{stroke}" '
-                f'stroke-width="11" stroke-dasharray="{draw_len:.2f} {circumference:.2f}" '
-                f'stroke-dashoffset="{-offset:.2f}" />'
-            )
-            offset += seg_len
-
-    legend_items: list[str] = []
-    for label, count, color_class in cleaned:
-        pct = round((count / total) * 100) if total > 0 else 0
-        legend_items.append(
-            "<li>"
-            f'<span class="swatch {_esc(color_class)}"></span>'
-            f'<span class="donut-name">{_esc(label)}</span>'
-            f'<span class="donut-val">{count}</span>'
-            f'<span class="donut-pct">{pct}%</span>'
-            "</li>"
-        )
-
-    label_attr = f' aria-label="{_esc(aria_label)}"' if aria_label else ""
-    arcs_group = f'<g transform="rotate(-90 50 50)">{"".join(arcs)}</g>' if arcs else ""
-    return (
-        '<div class="donut-layout">'
-        f'<svg class="donut-svg donut-svg--sm" viewBox="0 0 100 100" role="img"{label_attr}>'
-        '<circle class="donut-track" cx="50" cy="50" r="36" stroke-width="11" />'
-        f"{arcs_group}"
-        f'<text class="donut-center-num" x="50" y="49" font-size="18">{_esc(center_value)}</text>'
-        f'<text class="donut-center-sub" x="50" y="62">{_esc(center_label)}</text>'
-        "</svg>"
-        f'<ul class="donut-legend">{"".join(legend_items)}</ul>'
-        "</div>"
-    )
-
-
-def _default_pace_chart(hourly_pace: Sequence[Mapping[str, Any]]) -> str:
-    rows = [
-        (
-            str(item.get("label") or f"{_int(item.get('hour')):02d}:00"),
-            max(0, _int(item.get("created"))),
-            max(0, _int(item.get("closed"))),
-        )
-        for item in hourly_pace
+    chart_segments = [
+        (str(label), str(color), _STROKE_BY_CLASS.get(str(color), "var(--green)"), max(0, _int(count)))
+        for label, count, color in segments
     ]
-    total_created = sum(created for _, created, _ in rows)
-    total_closed = sum(closed for _, _, closed in rows)
-    if not rows or (total_created == 0 and total_closed == 0):
-        return '<p class="panel-note">今日暂无工单入队或结案记录。</p>'
-
-    max_val = max(max(created, closed) for _, created, closed in rows)
-    y_max = max(2, max_val)
-    if y_max % 2 != 0:
-        y_max += 1
-    y_mid = y_max // 2
-
-    plot_left = 24.0
-    plot_right = 408.0
-    plot_top = 14.0
-    plot_bottom = 80.0
-    plot_height = plot_bottom - plot_top
-    slot_w = (plot_right - plot_left) / len(rows)
-    bar_w = min(13.0, max(4.0, (slot_w - 6.0) / 2.0))
-    pair_gap = min(2.0, max(1.0, slot_w * 0.06))
-    label_step = 1 if len(rows) <= 10 else 2
-
-    bars: list[str] = []
-    labels: list[str] = []
-    peak_label = ""
-    peak_created = 0
-    for idx, (label, created, closed) in enumerate(rows):
-        if created > peak_created:
-            peak_created = created
-            peak_label = label
-        center_x = plot_left + slot_w * (idx + 0.5)
-        x1 = center_x - pair_gap / 2.0 - bar_w
-        x2 = center_x + pair_gap / 2.0
-        if created > 0:
-            h1 = max(2.0, (created / y_max) * plot_height)
-            y1 = plot_bottom - h1
-            bars.append(
-                f'<rect class="svg-bar--secondary" x="{x1:.1f}" y="{y1:.1f}" '
-                f'width="{bar_w:.1f}" height="{h1:.1f}" rx="1.5" />'
-            )
-        if closed > 0:
-            h2 = max(2.0, (closed / y_max) * plot_height)
-            y2 = plot_bottom - h2
-            bars.append(
-                f'<rect class="svg-bar--solid" x="{x2:.1f}" y="{y2:.1f}" '
-                f'width="{bar_w:.1f}" height="{h2:.1f}" rx="1.5" />'
-            )
-        if idx % label_step == 0 or idx == len(rows) - 1:
-            labels.append(
-                f'<text class="svg-label" x="{center_x:.1f}" y="96" text-anchor="middle">{_esc(label)}</text>'
-            )
-
-    aria = f"每小时入队与已结数量对比，累计入队{total_created}项，已结{total_closed}项"
-    peak_legend = (
-        f'<span class="legend-item"><span class="swatch c-ochre"></span>{_esc(peak_label)} 入队峰值 {peak_created}</span>'
-        if peak_created > 0
-        else ""
+    return render_donut(
+        chart_segments,
+        center_num=center_value,
+        center_sub=center_label,
+        aria_label=aria_label,
+        small=True,
+        stack=False,
     )
-    return (
-        '<figure class="chart-figure">'
-        f'<svg class="chart-svg" viewBox="0 0 420 104" role="img" aria-label="{_esc(aria)}">'
-        '<line class="svg-grid" x1="24" y1="14" x2="408" y2="14" />'
-        '<line class="svg-grid" x1="24" y1="47" x2="408" y2="47" />'
-        '<line class="svg-axis" x1="24" y1="80" x2="408" y2="80" />'
-        f'<text class="svg-label" x="18" y="17" text-anchor="end">{y_max}</text>'
-        f'<text class="svg-label" x="18" y="50" text-anchor="end">{y_mid}</text>'
-        '<text class="svg-label" x="18" y="83" text-anchor="end">0</text>'
-        f'{"".join(bars)}{"".join(labels)}'
-        "</svg>"
-        '<div class="chart-legend">'
-        f'<span class="legend-item"><span class="swatch c-muted"></span>入队 {total_created}</span>'
-        f'<span class="legend-item"><span class="swatch c-green"></span>已结 {total_closed}</span>'
-        f"{peak_legend}"
-        "</div>"
-        "</figure>"
+
+
+def _default_pace_chart(
+    hourly_pace: Sequence[Mapping[str, Any]],
+    *,
+    total_created: int | None = None,
+    total_closed: int | None = None,
+) -> str:
+    rows = [dict(item) for item in hourly_pace if isinstance(item, Mapping)]
+    tot_created = (
+        max(0, _int(total_created))
+        if total_created is not None
+        else sum(max(0, _int(item.get("created"))) for item in rows)
+    )
+    tot_closed = (
+        max(0, _int(total_closed))
+        if total_closed is not None
+        else sum(max(0, _int(item.get("closed"))) for item in rows)
+    )
+    if not rows or (tot_created == 0 and tot_closed == 0):
+        return '<p class="panel-note">今日暂无工单入队或结案记录。</p>'
+    return render_grouped_pace_chart(
+        rows,
+        total_created=tot_created,
+        total_closed=tot_closed,
     )
 
 
@@ -299,35 +177,14 @@ def _default_hbar(
     aria_label: str = "",
     show_stack_bar: bool = True,
 ) -> str:
-    cleaned = [(str(label), max(0, _int(count)), str(color)) for label, count, color in items]
-    total = sum(count for _, count, _ in cleaned)
-    if total == 0:
+    chart_items = [(str(label), str(color), max(0, _int(count))) for label, count, color in items]
+    if sum(count for _, _, count in chart_items) == 0:
         return '<p class="panel-note">暂无已结耗时分布数据。</p>'
-
-    max_count = max(count for _, count, _ in cleaned)
-    stack_html = ""
-    if show_stack_bar:
-        segs = [
-            f'<span class="{_esc(color)}" style="--w: {(count / total) * 100:.1f}%"></span>'
-            for _, count, color in cleaned
-            if count > 0
-        ]
-        stack_html = f'<div class="stack-bar" aria-hidden="true">{"".join(segs)}</div>'
-
-    rows: list[str] = []
-    for label, count, color in cleaned:
-        pct = round((count / total) * 100)
-        bar_w = round((count / max_count) * 100) if max_count > 0 else 0
-        fill_cls = "bar-fill" if color == "c-green" else f"bar-fill {_esc(color)}"
-        rows.append(
-            '<li class="hbar-row">'
-            f'<span class="hbar-label"><span class="swatch {_esc(color)}"></span>{_esc(label)}</span>'
-            f'<span class="bar-track" aria-hidden="true"><span class="{fill_cls}" style="--bar-size: {bar_w}%"></span></span>'
-            f'<span class="hbar-val">{count}<span>{pct}%</span></span>'
-            "</li>"
-        )
-    aria_attr = f' aria-label="{_esc(aria_label)}"' if aria_label else ""
-    return f'{stack_html}<ol class="hbar-list"{aria_attr}>{"".join(rows)}</ol>'
+    return render_stack_hbar_list(
+        chart_items,
+        show_stack_bar=show_stack_bar,
+        aria_label=aria_label,
+    )
 
 
 def _librarian_url(
@@ -566,7 +423,7 @@ def _render_reply_form(
         f'<form class="reply-form" method="post" action="/dashboard/librarian/cases/{safe_id}/reply">'
         f'<input type="hidden" name="view" value="{_esc(active_view)}">'
         f'<input type="hidden" name="show" value="{show_val}">'
-        '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="900" '
+        '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
         'required placeholder="输入直接发送给读者的微信回复（≤1800字节）"></textarea>'
         '<div class="reply-form-actions">'
         f"{hint_html}"
@@ -1410,7 +1267,15 @@ def render_librarian_workbench(
     micro_bar_fn = render_micro_bar_fn or _default_micro_bar
     sparkline_fn = render_sparkline_fn or _default_sparkline
     donut_fn = render_donut_fn or _default_donut
-    pace_fn = render_pace_fn or _default_pace_chart
+    tot_created_override = _int(today_stats.get("created")) if "created" in today_stats else None
+    tot_closed_override = _int(today_stats.get("closed")) if "closed" in today_stats else None
+    pace_fn = render_pace_fn or (
+        lambda rows: _default_pace_chart(
+            rows,
+            total_created=tot_created_override,
+            total_closed=tot_closed_override,
+        )
+    )
     hbar_fn = render_hbar_fn or _default_hbar
 
     show_cases = view in ("all", "cases")

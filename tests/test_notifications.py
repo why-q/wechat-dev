@@ -440,6 +440,204 @@ class NotificationRouteAndCSPTests(unittest.TestCase):
         self.assertNotIn('id="dashboard-notif-bar"', login_page.text)
         self.assertNotIn(NOTIFICATION_SCRIPT, login_page.text)
 
+    def test_notification_client_js_burst_pagination_and_db_reset_cursor(self):
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to execute NOTIFICATION_SCRIPT cursor test")
+
+        harness = r"""
+const fs = require('fs');
+const scriptSrc = fs.readFileSync(0, 'utf8');
+
+function runScenario(initialCursor, responses) {
+  const storage = {};
+  if (initialCursor !== null) {
+    storage['library_dashboard_notif_cursor_v1'] = String(initialCursor);
+  }
+  const fetchedUrls = [];
+  const nativeCalls = [];
+  let respIdx = 0;
+  let scheduledCallback = null;
+
+  function makeEl(attrs) {
+    const el = {
+      attributes: Object.assign({}, attrs || {}),
+      children: [],
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      title: '',
+      className: '',
+      href: '',
+      classList: { toggle() {}, add() {}, remove() {} },
+      getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      addEventListener() {},
+      appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+      removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+      querySelector() { return null; },
+    };
+    return el;
+  }
+
+  const bar = makeEl({
+    'data-poll-url': '/dashboard/notifications/poll',
+    'data-icon-url': '/icon.png',
+    'data-initial-open': '0',
+    'data-initial-emergency': '0',
+  });
+  const elements = {
+    'dashboard-notif-bar': bar,
+    'dashboard-notif-toggle': makeEl(),
+    'dashboard-notif-label': makeEl(),
+    'dashboard-notif-test': makeEl(),
+    'dashboard-notif-toasts': makeEl(),
+  };
+
+  function FakeNotification(title, opts) {
+    nativeCalls.push({ title, body: opts && opts.body, tag: opts && opts.tag });
+  }
+  FakeNotification.permission = 'granted';
+  FakeNotification.requestPermission = () => Promise.resolve('granted');
+
+  global.window = {
+    Notification: FakeNotification,
+    isSecureContext: true,
+    localStorage: {
+      getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
+      setItem(k, v) { storage[k] = String(v); },
+    },
+    location: { href: 'https://dashboard.example/dashboard/librarian', pathname: '/dashboard/librarian', hash: '' },
+    addEventListener() {},
+    focus() {},
+  };
+  global.document = {
+    title: 'Dashboard',
+    hidden: false,
+    getElementById(id) { return elements[id] || null; },
+    querySelector() { return makeEl(); },
+    createElement() { return makeEl(); },
+    addEventListener() {},
+  };
+  global.setTimeout = (fn, ms) => {
+    if (ms >= 10000) scheduledCallback = fn;
+    return 1;
+  };
+  global.clearTimeout = () => {};
+  global.fetch = (url) => {
+    fetchedUrls.push(url);
+    const payload = responses[respIdx++];
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(payload),
+    });
+  };
+
+  eval(scriptSrc);
+
+  return (async () => {
+    // Wait microtasks for initial pollOnce()
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    while (respIdx < responses.length && scheduledCallback) {
+      const fn = scheduledCallback;
+      scheduledCallback = null;
+      fn();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    }
+    return {
+      fetchedUrls,
+      nativeCalls,
+      finalCursor: storage['library_dashboard_notif_cursor_v1'],
+    };
+  })();
+}
+
+(async () => {
+  // Scenario 1: >20 burst (25 items: first page 101..120 with latest_id=125, second page 121..125)
+  const page1 = [];
+  for (let i = 101; i <= 120; i++) {
+    page1.push({ notification_id: i, case_id: i, reason_code: 'staff_todo', reason_label: '待人工回复', message_preview: 'msg ' + i });
+  }
+  const page2 = [];
+  for (let i = 121; i <= 125; i++) {
+    page2.push({ notification_id: i, case_id: i, reason_code: 'staff_todo', reason_label: '待人工回复', message_preview: 'msg ' + i });
+  }
+  const burst = await runScenario(100, [
+    { latest_id: 125, open_count: 25, emergency_count: 0, items: page1 },
+    { latest_id: 125, open_count: 25, emergency_count: 0, items: page2 },
+  ]);
+
+  // Scenario 2: has_more=true with smaller page size
+  const hasMore = await runScenario(10, [
+    { latest_id: 30, has_more: true, open_count: 2, emergency_count: 0, items: [
+      { notification_id: 11, case_id: 11, reason_code: 'fallback', reason_label: '智能客服兜底', message_preview: 'a' },
+      { notification_id: 12, case_id: 12, reason_code: 'fallback', reason_label: '智能客服兜底', message_preview: 'b' },
+    ]},
+    { latest_id: 30, has_more: false, open_count: 2, emergency_count: 0, items: [
+      { notification_id: 30, case_id: 30, reason_code: 'fallback', reason_label: '智能客服兜底', message_preview: 'c' },
+    ]},
+  ]);
+
+  // Scenario 3: DB reset (client cursor=500, server latest_id=3 -> resets to 3, then receives item 4)
+  const dbReset = await runScenario(500, [
+    { latest_id: 3, open_count: 0, emergency_count: 0, items: [] },
+    { latest_id: 4, open_count: 1, emergency_count: 0, items: [
+      { notification_id: 4, case_id: 4, reason_code: 'emergency', reason_label: '紧急事项', message_preview: 'after reset' },
+    ]},
+  ]);
+
+  console.log(JSON.stringify({ burst, hasMore, dbReset }));
+})();
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=NOTIFICATION_SCRIPT,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout)
+
+        # Burst: first poll advances to 120 (not 125!), second poll requests after_id=120 and catches 121..125
+        self.assertEqual(
+            out["burst"]["fetchedUrls"],
+            [
+                "/dashboard/notifications/poll?after_id=100",
+                "/dashboard/notifications/poll?after_id=120",
+            ],
+        )
+        self.assertEqual(out["burst"]["finalCursor"], "125")
+        self.assertEqual(len(out["burst"]["nativeCalls"]), 2)
+        self.assertIn("20 条", out["burst"]["nativeCalls"][0]["title"])
+        self.assertIn("5 条", out["burst"]["nativeCalls"][1]["title"])
+
+        # Explicit has_more=true: advances only to max item ID (12), then polls after_id=12
+        self.assertEqual(
+            out["hasMore"]["fetchedUrls"],
+            [
+                "/dashboard/notifications/poll?after_id=10",
+                "/dashboard/notifications/poll?after_id=12",
+            ],
+        )
+        self.assertEqual(out["hasMore"]["finalCursor"], "30")
+        self.assertEqual(len(out["hasMore"]["nativeCalls"]), 2)
+
+        # DB reset: cursor=500 with latest_id=3 resets to 3, next poll requests after_id=3 and notifies item 4
+        self.assertEqual(
+            out["dbReset"]["fetchedUrls"],
+            [
+                "/dashboard/notifications/poll?after_id=500",
+                "/dashboard/notifications/poll?after_id=3",
+            ],
+        )
+        self.assertEqual(out["dbReset"]["finalCursor"], "4")
+        self.assertEqual(len(out["dbReset"]["nativeCalls"]), 1)
+        self.assertIn("紧急事项", out["dbReset"]["nativeCalls"][0]["title"])
+
 
 if __name__ == "__main__":
     unittest.main()

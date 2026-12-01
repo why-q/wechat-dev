@@ -224,6 +224,78 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         self.assertIn("fetch('/dashboard/eval/status'", page.text)
         self.assertIn("sha256-", page.headers.get("content-security-policy", ""))
 
+    def test_eval_validation_skipped_off_cases_tab_sandbox_prefill_index_refresh_and_msg_sanitization(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from support_backend import dashboard as dashboard_module
+
+        # 1) validate_eval_cases is ONLY called on tab=cases, skipped on runs/sandbox/candidates and POST sandbox
+        with mock.patch.object(dashboard_module, "validate_eval_cases") as mocked_val:
+            for tab in ("runs", "sandbox", "candidates"):
+                r = self.client.get(f"/dashboard/eval?tab={tab}", headers=self.admin_headers)
+                self.assertEqual(r.status_code, 200, msg=tab)
+            r_sb = self.client.post(
+                "/dashboard/eval/sandbox",
+                headers=self.admin_headers,
+                data={"question": "图书续借", "msg_type": "text", "fixture_kind": "none"},
+            )
+            self.assertEqual(r_sb.status_code, 200)
+            self.assertEqual(mocked_val.call_count, 0)
+
+        # 2) GET /dashboard/eval?tab=sandbox&q=... prefills the sandbox question textarea
+        prefilled = self.client.get(
+            "/dashboard/eval?tab=sandbox&q=%E9%9D%99%E9%9F%B3%E8%88%B1%E6%80%8E%E4%B9%88%E9%A2%84%E7%BA%A6",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(prefilled.status_code, 200)
+        self.assertIn("静音舱怎么预约", prefilled.text)
+
+        # 3) Unexpected non-ValueError exceptions are NOT leaked into 303 ?msg=, and GET msg is truncated to 200 chars
+        with mock.patch.object(
+            self.workspace,
+            "save_custom_case",
+            side_effect=OSError("/secret/internal/path/boom"),
+        ):
+            err_resp = self.client.post(
+                "/dashboard/eval/cases/save",
+                headers=self.admin_headers,
+                data={
+                    "case_id": "ui_err_001",
+                    "split": "dev",
+                    "category": "filter_guard",
+                    "intent_group": "ui_err_grp",
+                    "question": "测试内部异常不泄露",
+                    "expected_action": "emergency",
+                },
+                follow_redirects=False,
+            )
+        self.assertEqual(err_resp.status_code, 303)
+        self.assertIn("result=error", err_resp.headers["location"])
+        self.assertNotIn("secret/internal", err_resp.headers["location"])
+        self.assertNotIn("msg=", err_resp.headers["location"])
+
+        long_msg = "A" * 260
+        trunc_page = self.client.get(
+            f"/dashboard/eval?tab=runs&result=error&msg={long_msg}",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(trunc_page.status_code, 200)
+        self.assertIn(f'role="alert">{"A" * 200}</p>', trunc_page.text)
+        self.assertNotIn(f'role="alert">{"A" * 201}', trunc_page.text)
+
+        # 4) Hot-reloaded runtime_index_dir refreshes EvalWorkspace.index_dir on next request
+        rt_index = Path(self._tmp.name) / "hot_runtime_index"
+        rt_index.mkdir(parents=True, exist_ok=True)
+        (rt_index / "docstore.json").write_text("{}", encoding="utf-8")
+        self.client.app.state.support_responder = SimpleNamespace(
+            corpus_dir=CORPUS_DIR,
+            runtime_index_dir=rt_index,
+            knowledge_responder=SimpleNamespace(index_dir=rt_index),
+        )
+        resp_refresh = self.client.get("/dashboard/eval?tab=runs", headers=self.admin_headers)
+        self.assertEqual(resp_refresh.status_code, 200)
+        self.assertEqual(self.workspace.index_dir, rt_index)
+
 
 if __name__ == "__main__":
     unittest.main()

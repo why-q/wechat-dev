@@ -450,6 +450,554 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         self.assertIn("result=quota-blocked", expired.headers["location"])
         self.assertEqual(len(self.sent_messages), 3)
 
+    def test_logout_password_reset_reserved_self_last_admin_and_redirect_clamps(self):
+        admin_cookie = self._login("admin", "admin-secret-password")
+
+        # 1) Reserved bootstrap usernames (admin, librarian) cannot be created via dashboard
+        for reserved in ("admin", "librarian", "Admin"):
+            r_res = self.client.request(
+                "POST",
+                "/dashboard/admin/users/create",
+                body=urlencode(
+                    {
+                        "username": reserved,
+                        "display_name": "保留名",
+                        "password": "password-123",
+                        "role": "librarian",
+                    }
+                ).encode(),
+                headers={**self.same_origin, "cookie": admin_cookie},
+            )
+            self.assertEqual(r_res.status_code, 303, msg=reserved)
+            self.assertIn("result=reserved", r_res.headers["location"], msg=reserved)
+
+        # 2) Even if a legacy disabled DB `admin` row exists, env bootstrap admin does NOT loop
+        self.store.create_dashboard_user(
+            username="admin",
+            password="legacy-db-password",
+            display_name="Legacy Admin",
+            role="admin",
+            is_active=False,
+        )
+        env_admin_cookie = self._login("admin", "admin-secret-password")
+        env_admin_page = self.client.request(
+            "GET", "/dashboard/admin", headers={"cookie": env_admin_cookie}
+        )
+        self.assertEqual(env_admin_page.status_code, 200)
+
+        # 3) Create librarian user, verify password reset invalidates active sessions
+        self.store.create_dashboard_user(
+            username="carol_lib",
+            password="old-password-123",
+            display_name="卡罗尔",
+            role="librarian",
+            permissions=("view_workbench",),
+        )
+        carol_cookie = self._login("carol_lib", "old-password-123")
+        self.assertEqual(
+            self.client.request("GET", "/dashboard/librarian", headers={"cookie": carol_cookie}).status_code,
+            200,
+        )
+        pw_reset = self.client.request(
+            "POST",
+            "/dashboard/admin/users/carol_lib/password",
+            body=urlencode({"new_password": "new-password-456"}).encode(),
+            headers={**self.same_origin, "cookie": env_admin_cookie},
+        )
+        self.assertEqual(pw_reset.status_code, 303)
+        self.assertIn("result=pw-updated", pw_reset.headers["location"])
+        # Old cookie immediately invalidated, old password fails, new password works
+        self.assertEqual(
+            self.client.request("GET", "/dashboard/librarian", headers={"cookie": carol_cookie}).status_code,
+            401,
+        )
+        bad_old = self.client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode({"username": "carol_lib", "password": "old-password-123"}).encode(),
+            headers=self.same_origin,
+        )
+        self.assertEqual(bad_old.status_code, 401)
+        carol_new_cookie = self._login("carol_lib", "new-password-456")
+
+        # 4) Non-admin next=/dashboard/eval is clamped to /dashboard/librarian on POST & GET login
+        eval_login = self.client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode(
+                {
+                    "username": "carol_lib",
+                    "password": "new-password-456",
+                    "next": "/dashboard/eval?tab=cases",
+                }
+            ).encode(),
+            headers=self.same_origin,
+        )
+        self.assertEqual(eval_login.status_code, 303)
+        self.assertEqual(eval_login.headers["location"], "/dashboard/librarian")
+
+        eval_get_login = self.client.request(
+            "GET",
+            "/dashboard/login?next=/dashboard/eval",
+            headers={"cookie": carol_new_cookie},
+        )
+        self.assertEqual(eval_get_login.status_code, 303)
+        self.assertEqual(eval_get_login.headers["location"], "/dashboard/librarian")
+
+        # 5) POST /dashboard/logout enforces CSRF, revokes session, and clears cookie
+        bad_logout = self.client.request(
+            "POST",
+            "/dashboard/logout",
+            headers={"origin": "https://evil.example", "cookie": carol_new_cookie},
+        )
+        self.assertEqual(bad_logout.status_code, 403)
+
+        ok_logout = self.client.request(
+            "POST",
+            "/dashboard/logout",
+            headers={**self.same_origin, "cookie": carol_new_cookie},
+        )
+        self.assertEqual(ok_logout.status_code, 303)
+        self.assertEqual(ok_logout.headers["location"], "/dashboard/login")
+        self.assertTrue(
+            any("library_dashboard_session=" in c and "Max-Age=0" in c for c in ok_logout.set_cookies)
+            or any("library_dashboard_session=\"\"" in c for c in ok_logout.set_cookies)
+        )
+        self.assertEqual(
+            self.client.request("GET", "/dashboard/librarian", headers={"cookie": carol_new_cookie}).status_code,
+            401,
+        )
+
+        # 6) reviewer_only user lands on /dashboard/presets and brand home links to /dashboard/presets
+        self.store.create_dashboard_user(
+            username="rev_only",
+            password="rev-password-123",
+            display_name="审核员",
+            role="librarian",
+            permissions=("review_preset",),
+        )
+        rev_login = self.client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode(
+                {
+                    "username": "rev_only",
+                    "password": "rev-password-123",
+                    "next": "/dashboard/librarian",
+                }
+            ).encode(),
+            headers=self.same_origin,
+        )
+        self.assertEqual(rev_login.status_code, 303)
+        self.assertEqual(rev_login.headers["location"], "/dashboard/presets")
+        rev_cookie = _extract_cookie(rev_login.set_cookies, "library_dashboard_session")
+        rev_already = self.client.request("GET", "/dashboard/login", headers={"cookie": rev_cookie})
+        self.assertEqual(rev_already.status_code, 303)
+        self.assertEqual(rev_already.headers["location"], "/dashboard/presets")
+        rev_page = self.client.request("GET", "/dashboard/presets", headers={"cookie": rev_cookie})
+        self.assertEqual(rev_page.status_code, 200)
+        self.assertIn('class="brand" href="/dashboard/presets"', rev_page.text)
+
+        # 7) Self-disable / self-demote & last-active-admin protection when env admin_password is empty
+        db_only_app = FastAPI()
+        db_only_app.include_router(
+            create_dashboard_router(
+                admin_password="",
+                librarian_password="lib-only-password",
+                public_origin="https://dashboard.example",
+            )
+        )
+        db_only_app.state.support_pipeline = self.pipeline
+        db_only_app.state.support_responder = self.responder
+        db_client = _CookieASGIClient(db_only_app)
+        self.store.create_dashboard_user(
+            username="sole_admin",
+            password="sole-admin-pass",
+            display_name="唯一管理员",
+            role="admin",
+        )
+        sole_login = db_client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode({"username": "sole_admin", "password": "sole-admin-pass"}).encode(),
+            headers=self.same_origin,
+        )
+        self.assertEqual(sole_login.status_code, 303)
+        sole_cookie = _extract_cookie(sole_login.set_cookies, "library_dashboard_session")
+
+        # Cannot disable or demote self
+        self_disable = db_client.request(
+            "POST",
+            "/dashboard/admin/users/sole_admin/update",
+            body=urlencode({"display_name": "唯一管理员", "role": "admin", "is_active": "0"}).encode(),
+            headers={**self.same_origin, "cookie": sole_cookie},
+        )
+        self.assertEqual(self_disable.status_code, 303)
+        self.assertIn("result=self-protected", self_disable.headers["location"])
+
+        self_demote = db_client.request(
+            "POST",
+            "/dashboard/admin/users/sole_admin/update",
+            body=urlencode({"display_name": "唯一管理员", "role": "librarian", "is_active": "1"}).encode(),
+            headers={**self.same_origin, "cookie": sole_cookie},
+        )
+        self.assertEqual(self_demote.status_code, 303)
+        self.assertIn("result=self-protected", self_demote.headers["location"])
+        self.assertTrue(self.store.get_dashboard_user("sole_admin")["is_active"])
+        self.assertEqual(self.store.get_dashboard_user("sole_admin")["role"], "admin")
+
+    def test_reply_trigger_kind_draft_from_case_and_model_router_preset_wiring(self):
+        import json as _json
+        from support_backend.llm_client import UnifiedModelRouter
+        from support_backend.model_config import SLOT_PRESET_WORKFLOW, ModelRegistry
+
+        ev = self.store.ingest_event(
+            {
+                "to_user": "gh_lib",
+                "from_user": "o_reader_tk_1",
+                "msg_type": "text",
+                "msg_id": "m_tk_1",
+                "content": "自习室通宵区怎么进？",
+            },
+            FilterDecision(category="question", reason="q", normalized_text="自习室通宵区怎么进"),
+        )
+        case = self.store.create_staff_case(
+            account_id="gh_lib",
+            reader_id="o_reader_tk_1",
+            summary="通宵自习室入口",
+            latest_message="自习室通宵区怎么进？",
+            source_event_seq=ev.seq,
+        )
+
+        # Build a separate router WITHOUT explicit preset_generator_llm_fn, wired via app.state.model_router
+        reg = ModelRegistry(self.root / "preset_models.json", env={})
+        reg.upsert_provider(
+            provider_id="p_chat",
+            name="Mock Chat",
+            protocol="openai_chat",
+            base_url="https://mock.example.com/v1",
+            api_key="sk-mock-key-1234",
+            enabled=True,
+        )
+        reg.upsert_model(
+            {
+                "id": "m_preset",
+                "name": "Preset Model",
+                "provider_id": "p_chat",
+                "model_name": "mock-preset-llm",
+                "capabilities": ["chat"],
+                "enabled": True,
+            }
+        )
+        reg.update_slots({SLOT_PRESET_WORKFLOW: {"primary": "m_preset", "fallbacks": []}})
+        router_calls: list[str] = []
+
+        def fake_chat_caller(*args, **kwargs) -> str:
+            router_calls.append("called")
+            return _json.dumps(
+                {
+                    "should_create": True,
+                    "mode": "create",
+                    "target_preset_id": "",
+                    "preset_id": "preset_night_study",
+                    "title": "通宵自习室入口",
+                    "aliases": ["通宵自习室", "通宵区怎么进"],
+                    "applicability": "适用于咨询图书馆通宵自习室入口位置与刷卡规则。",
+                    "body": "通宵自习室位于一楼东侧，夜间凭校园卡刷卡进入。",
+                    "note": "来自 model_router 自动生成",
+                },
+                ensure_ascii=False,
+            )
+
+        mr = UnifiedModelRouter(reg, chat_caller=fake_chat_caller)
+        app2 = FastAPI()
+        app2.include_router(
+            create_dashboard_router(
+                admin_password="admin-secret-password",
+                public_origin="https://dashboard.example",
+            )
+        )
+        app2.state.support_pipeline = self.pipeline
+        app2.state.support_responder = self.responder
+        app2.state.model_router = mr
+        client2 = _CookieASGIClient(app2)
+
+        login_resp = client2.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode({"username": "admin", "password": "admin-secret-password"}).encode(),
+            headers=self.same_origin,
+        )
+        cookie2 = _extract_cookie(login_resp.set_cookies, "library_dashboard_session")
+
+        # 1) Case reply records trigger_kind="staff_case_reply" and invokes model_router in background
+        case_reply = client2.request(
+            "POST",
+            f"/dashboard/librarian/cases/{case.case_id}/reply",
+            body=urlencode({"reply_text": "通宵自习室从一楼东侧刷校园卡进入。"}).encode(),
+            headers={**self.same_origin, "cookie": cookie2},
+        )
+        self.assertEqual(case_reply.status_code, 303)
+        self.assertIn("result=replied", case_reply.headers["location"])
+
+        # 2) Inbox reply records trigger_kind="staff_dashboard_reply"
+        inbox_reply = client2.request(
+            "POST",
+            f"/dashboard/librarian/inbox/{ev.seq}/reply",
+            body=urlencode({"reply_text": "私信补充：请随身携带校园卡。"}).encode(),
+            headers={**self.same_origin, "cookie": cookie2},
+        )
+        self.assertEqual(inbox_reply.status_code, 303)
+        self.assertIn("result=replied", inbox_reply.headers["location"])
+
+        rows = self.store._conn.execute(
+            "SELECT trigger_kind, trigger_ref_id FROM outbound_replies ORDER BY reply_id ASC"
+        ).fetchall()
+        self.assertEqual(
+            [(r["trigger_kind"], r["trigger_ref_id"]) for r in rows],
+            [("staff_case_reply", case.case_id), ("staff_dashboard_reply", ev.seq)],
+        )
+        self.assertGreaterEqual(len(router_calls), 1)
+        self.assertTrue(
+            any(d["preset_id"] == "preset_night_study" for d in self.store.list_preset_drafts(status="draft"))
+        )
+
+        # 3) Explicit POST /dashboard/librarian/cases/{case_id}/draft-preset works via model_router
+        before_count = len(self.store.list_preset_drafts(status="draft"))
+        draft_resp = client2.request(
+            "POST",
+            f"/dashboard/librarian/cases/{case.case_id}/draft-preset",
+            body=urlencode({"view": "cases", "show": "all"}).encode(),
+            headers={**self.same_origin, "cookie": cookie2},
+        )
+        self.assertEqual(draft_resp.status_code, 303)
+        self.assertIn("result=draft-created", draft_resp.headers["location"])
+        self.assertEqual(len(self.store.list_preset_drafts(status="draft")), before_count + 1)
+
+    def test_mutate_preset_draft_save_reject_invalid_and_audit_races(self):
+        admin_cookie = self._login("admin", "admin-secret-password")
+
+        def _make_draft(pid: str, title: str) -> int:
+            d = self.store.create_preset_draft(
+                source_question="如何预约静音舱？",
+                staff_reply="可提前一天在线预约。",
+                mode="create",
+                preset_id=pid,
+                title=title,
+                aliases=("静音舱",),
+                applicability="适用于图书馆静音舱预约咨询。",
+                body="静音舱可通过图书馆预约系统提前 1 天预约，每次最长 2 小时。",
+                created_by="admin",
+            )
+            return int(d["draft_id"])
+
+        # 1) intent=save updates fields without publishing
+        d_save = _make_draft("preset_save_test", "原标题")
+        save_resp = self.client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{d_save}/save",
+            body=urlencode(
+                {
+                    "intent": "save",
+                    "mode": "create",
+                    "preset_id": "preset_save_test",
+                    "title": "修改后标题",
+                    "aliases": "静音舱\n静音舱预约",
+                    "applicability": "适用于预约咨询。",
+                    "body": "可通过预约系统提前一天预约。",
+                }
+            ).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertEqual(save_resp.status_code, 303)
+        self.assertIn("result=saved", save_resp.headers["location"])
+        saved_row = self.store.get_preset_draft(d_save)
+        self.assertEqual(saved_row["status"], "draft")
+        self.assertEqual(saved_row["title"], "修改后标题")
+
+        # 2) Invalid intent rejects BEFORE any DB write
+        bad_intent = self.client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{d_save}/save",
+            body=urlencode(
+                {
+                    "intent": "drop_table",
+                    "mode": "create",
+                    "preset_id": "preset_hacked",
+                    "title": "被篡改标题",
+                    "body": "被篡改正文",
+                }
+            ).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertEqual(bad_intent.status_code, 303)
+        self.assertIn("result=invalid", bad_intent.headers["location"])
+        self.assertEqual(self.store.get_preset_draft(d_save)["title"], "修改后标题")
+
+        # 3) intent=reject skips update_preset_draft (preserves existing fields even if form fields blank)
+        rej_resp = self.client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{d_save}/save",
+            body=urlencode({"intent": "reject", "title": "", "preset_id": "", "body": ""}).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertEqual(rej_resp.status_code, 303)
+        self.assertIn("tab=rejected&result=rejected", rej_resp.headers["location"])
+        rej_row = self.store.get_preset_draft(d_save)
+        self.assertEqual(rej_row["status"], "rejected")
+        self.assertEqual(rej_row["title"], "修改后标题")
+        self.assertEqual(rej_row["preset_id"], "preset_save_test")
+
+        # 4) Race: draft rejected during slow LLM audit aborts publish without writing disk file
+        d_race_rej = _make_draft("preset_race_rej", "并发驳回测试")
+        d_race_edit = _make_draft("preset_race_edit", "并发编辑测试")
+        race_action = {"mode": "none", "draft_id": 0}
+
+        def racing_auditor(sys_p: str, user_p: str) -> dict[str, object]:
+            if race_action["mode"] == "reject":
+                self.now[0] += 5
+                self.store.reject_preset_draft(race_action["draft_id"], reviewed_by="reviewer_2")
+            elif race_action["mode"] == "edit":
+                self.now[0] += 5
+                self.store.update_preset_draft(
+                    race_action["draft_id"],
+                    title="并发修改后的新标题",
+                    body="并发修改后的新正文。",
+                )
+            return {
+                "passed": True,
+                "reasons": [],
+                "suggestion": "",
+                "suggested_mode": "",
+                "suggested_target_id": "",
+            }
+
+        race_app = FastAPI()
+        race_app.include_router(
+            create_dashboard_router(
+                admin_password="admin-secret-password",
+                public_origin="https://dashboard.example",
+                preset_auditor_llm_fn=racing_auditor,
+            )
+        )
+        race_app.state.support_pipeline = self.pipeline
+        race_app.state.support_responder = self.responder
+        race_client = _CookieASGIClient(race_app)
+
+        race_action.update({"mode": "reject", "draft_id": d_race_rej})
+        r_rej_race = race_client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{d_race_rej}/save",
+            body=urlencode(
+                {
+                    "intent": "publish",
+                    "mode": "create",
+                    "preset_id": "preset_race_rej",
+                    "title": "并发驳回测试",
+                    "aliases": "并发驳回触发词",
+                    "applicability": "适用于并发驳回测试场景。",
+                    "body": "静音舱可通过预约系统提前一天预约，每次两小时。",
+                }
+            ).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertEqual(r_rej_race.status_code, 303)
+        self.assertIn("result=conflict", r_rej_race.headers["location"])
+        self.assertEqual(self.store.get_preset_draft(d_race_rej)["status"], "rejected")
+        self.assertIsNone(self.responder.preset_catalog.match_exact("并发驳回触发词"))
+        self.assertFalse((self.dynamic_presets / "1. 并发驳回测试.md").exists())
+
+        # 5) Race: draft edited during slow LLM audit also aborts publish without writing disk file
+        race_action.update({"mode": "edit", "draft_id": d_race_edit})
+        r_edit_race = race_client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{d_race_edit}/save",
+            body=urlencode(
+                {
+                    "intent": "publish",
+                    "mode": "create",
+                    "preset_id": "preset_race_edit",
+                    "title": "并发编辑测试",
+                    "aliases": "并发编辑触发词",
+                    "applicability": "适用于并发编辑测试场景。",
+                    "body": "静音舱可通过预约系统提前一天预约，每次两小时。",
+                }
+            ).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertEqual(r_edit_race.status_code, 303)
+        self.assertIn("result=conflict", r_edit_race.headers["location"])
+        edit_row = self.store.get_preset_draft(d_race_edit)
+        self.assertEqual(edit_row["status"], "draft")
+        self.assertEqual(edit_row["title"], "并发修改后的新标题")
+        self.assertIsNone(self.responder.preset_catalog.match_exact("并发编辑触发词"))
+
+    def test_login_and_basic_auth_rate_limiting_per_router(self):
+        import base64
+
+        # 1) 10 failed form logins -> 11th returns 429 even with correct password
+        for idx in range(10):
+            r = self.client.request(
+                "POST",
+                "/dashboard/login",
+                body=urlencode({"username": "admin", "password": f"wrong-{idx}"}).encode(),
+                headers=self.same_origin,
+            )
+            self.assertEqual(r.status_code, 401, msg=f"attempt {idx + 1}")
+
+        blocked = self.client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode({"username": "admin", "password": "admin-secret-password"}).encode(),
+            headers=self.same_origin,
+        )
+        self.assertEqual(blocked.status_code, 429)
+        self.assertIn("登录失败次数过多", blocked.text)
+
+        # 2) Separate router instance has a clean rate-limiter bucket (zero cross-test collision)
+        fresh_app = FastAPI()
+        fresh_app.include_router(
+            create_dashboard_router(
+                admin_password="admin-secret-password",
+                public_origin="https://dashboard.example",
+            )
+        )
+        fresh_app.state.support_pipeline = self.pipeline
+        fresh_client = _CookieASGIClient(fresh_app)
+
+        # 9 failures + 1 success resets the counter so subsequent failures start fresh
+        for idx in range(9):
+            r = fresh_client.request(
+                "POST",
+                "/dashboard/login",
+                body=urlencode({"username": "admin", "password": f"bad-{idx}"}).encode(),
+                headers=self.same_origin,
+            )
+            self.assertEqual(r.status_code, 401)
+        ok_reset = fresh_client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode({"username": "admin", "password": "admin-secret-password"}).encode(),
+            headers=self.same_origin,
+        )
+        self.assertEqual(ok_reset.status_code, 303)
+
+        # Basic Auth also enforces 10-failure rate limit -> 11th returns 429
+        bad_basic = "Basic " + base64.b64encode(b"admin:wrong-pass").decode("ascii")
+        for idx in range(10):
+            rb = fresh_client.request(
+                "GET",
+                "/dashboard/admin",
+                headers={"authorization": bad_basic},
+            )
+            self.assertEqual(rb.status_code, 401, msg=f"basic attempt {idx + 1}")
+        blocked_basic = fresh_client.request(
+            "GET",
+            "/dashboard/admin",
+            headers={"authorization": bad_basic},
+        )
+        self.assertEqual(blocked_basic.status_code, 429)
+
 
 if __name__ == "__main__":
     unittest.main()

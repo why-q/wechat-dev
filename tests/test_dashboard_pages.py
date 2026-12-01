@@ -259,7 +259,7 @@ class PresetsReviewPageRenderTests(unittest.TestCase):
         self.assertIn('action="/dashboard/presets/drafts/10/save"', html_out)
         self.assertIn('name="intent" value="save">保存修改</button>', html_out)
         self.assertIn('name="intent" value="publish">AI 终审并发布生效</button>', html_out)
-        self.assertIn('name="intent" value="reject">驳回草稿</button>', html_out)
+        self.assertIn('formnovalidate name="intent" value="reject">驳回草稿</button>', html_out)
         self.assertNotIn("<script", html_out.lower())
 
     def test_draft_tab_hides_publish_and_reject_when_can_review_false(self) -> None:

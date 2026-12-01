@@ -590,6 +590,8 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn("第 2 / 2 页（共 15 条）", p2)
         self.assertIn("已结工单 #11", p2)
         self.assertNotIn("已结工单 #10", p2)
+        self.assertIn('maxlength="600"', p1)
+        self.assertNotIn('maxlength="900"', p1)
 
 
 if __name__ == "__main__":
