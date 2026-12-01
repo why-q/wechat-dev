@@ -3424,6 +3424,8 @@ def create_dashboard_router(
         except ArticleArchiveError:
             return _redirect_rag("manifest-corrupt", tab=safe_tab)
         if not outcome.ok:
+            if any("manifest.json" in str(err) for err in outcome.errors):
+                return _redirect_rag("manifest-corrupt", tab=safe_tab)
             return _redirect_rag("promote-empty", tab=safe_tab)
         dest_tab = "tier2" if target == "tier2" else ("background" if target == "background" else safe_tab)
         return _redirect_rag(f"promoted-{target}", tab=dest_tab, promoted=outcome.promoted_count)
@@ -3460,6 +3462,8 @@ def create_dashboard_router(
         except ArticleArchiveError:
             return _redirect_rag("manifest-corrupt", tab=safe_tab)
         if not outcome.ok:
+            if any("manifest.json" in str(err) for err in outcome.errors):
+                return _redirect_rag("manifest-corrupt", tab=safe_tab)
             return _redirect_rag("promote-empty", tab=safe_tab)
         dest_tab = "tier2" if target == "tier2" else ("background" if target == "background" else safe_tab)
         return _redirect_rag(f"promoted-{target}", tab=dest_tab, promoted=outcome.promoted_count)

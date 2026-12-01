@@ -656,6 +656,10 @@ async def _lifespan(application: FastAPI):
             preset_min_confidence=_SUPPORT_PRESET_MIN_CONFIDENCE,
             case_relation_min_confidence=_SUPPORT_CASE_RELATION_MIN_CONFIDENCE,
             replied_continuity_window_seconds=_SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS,
+            closed_reopen_window_seconds=_SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS,
+            tier2_top_k=_SUPPORT_TIER2_TOP_K,
+            tier2_min_score=_SUPPORT_TIER2_MIN_SCORE,
+            tier2_long_threshold=_SUPPORT_LONG_ANSWER_CHARS,
             corpus_dir=corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,
             dynamic_presets_dir=dynamic_presets_dir,
@@ -681,19 +685,11 @@ async def _lifespan(application: FastAPI):
             auto_reply_allowlist=_SUPPORT_AUTO_REPLY_ALLOWLIST,
             gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
             triage_fn=responder.triage,
+            on_purge=_compact_relay_log,
         )
         pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
             outcome, plan, deliver_reply_fn=pipeline.deliver_reply
         )
-        _orig_purge_expired_now = pipeline.purge_expired_now
-
-        async def _purge_expired_with_relay_log() -> int:
-            deleted = await _orig_purge_expired_now()
-            await _compact_relay_log()
-            return deleted
-
-        pipeline.purge_expired_now = _purge_expired_with_relay_log  # type: ignore[method-assign]
-        pipeline._compacts_relay_store = True  # type: ignore[attr-defined]
         application.state.support_responder = responder
         application.state.support_pipeline = pipeline
         articles_dir = _resolve_articles_dir(db_path)
@@ -1118,7 +1114,7 @@ async def flush_due_support_batches(request: Request) -> JSONResponse:
 async def purge_expired_support_events(request: Request) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
     deleted = await pipeline.purge_expired_now()
-    if not getattr(pipeline, "_compacts_relay_store", False):
+    if getattr(pipeline, "on_purge", None) is None:
         purged_relay = await asyncio.to_thread(
             _get_store(request.app).purge_expired,
             pipeline.store.retention_seconds,

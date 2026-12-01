@@ -780,7 +780,9 @@ class ServiceMonitor:
                 model = primary.model.model_name
                 if primary.protocol == "systemone":
                     try:
-                        endpoint = sanitize_endpoint_url(build_systemone_url(base_url))
+                        endpoint = sanitize_endpoint_url(
+                            build_systemone_url(base_url, allow_private=self._allow_private_urls())
+                        )
                     except ValueError:
                         endpoint = sanitize_endpoint_url(base_url)
                 else:
@@ -795,7 +797,9 @@ class ServiceMonitor:
             endpoint = ""
             if base_url:
                 try:
-                    endpoint = sanitize_endpoint_url(build_systemone_url(base_url))
+                    endpoint = sanitize_endpoint_url(
+                        build_systemone_url(base_url, allow_private=self._allow_private_urls())
+                    )
                 except ValueError:
                     endpoint = sanitize_endpoint_url(base_url)
             return endpoint, (model if configured else ""), configured
@@ -1651,7 +1655,9 @@ class ServiceMonitor:
 
         try:
             validated_base = self._validate_probe_base_url(base_url)
-            systemone_url = build_systemone_url(validated_base)
+            systemone_url = build_systemone_url(
+                validated_base, allow_private=self._allow_private_urls()
+            )
         except ValueError:
             return self._make_result(
                 service_key="decision_api",
@@ -1705,6 +1711,7 @@ class ServiceMonitor:
                     api_key=api_key,
                     model=model,
                     timeout_seconds=timeout,
+                    allow_private=self._allow_private_urls(),
                 )
                 answers, duration_ms = client.evaluate(
                     state="开馆时间",

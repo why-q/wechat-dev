@@ -276,22 +276,12 @@ class SupportResponder:
         # we fold `case_relation` into the exact same single `/v1/systemone` request (zero extra RTT).
         active_case: dict[str, Any] | None = None
         if reader_id:
-            lookup_kwargs: dict[str, Any] = {
-                "replied_window_seconds": self.replied_continuity_window_seconds,
-            }
-            try:
-                sig = inspect.signature(self.store.get_latest_active_staff_case)
-                if "closed_window_seconds" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    lookup_kwargs["closed_window_seconds"] = self.closed_reopen_window_seconds
-            except (TypeError, ValueError):
-                pass
             active_case = await asyncio.to_thread(
                 self.store.get_latest_active_staff_case,
                 account_id,
                 reader_id,
-                **lookup_kwargs,
+                replied_window_seconds=self.replied_continuity_window_seconds,
+                closed_window_seconds=self.closed_reopen_window_seconds,
             )
 
         decision_route = "unconfigured"
