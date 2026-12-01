@@ -14,8 +14,10 @@ from support_backend.shared import (
     env_bool,
     env_float,
     env_int,
+    escape_html,
     extract_json_object,
     normalized_url_origin,
+    render_notice_html,
     safe_errmsg,
     safe_token,
     truncate_utf8,
@@ -118,6 +120,51 @@ class SharedHelpersTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": true}\n')
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
             self.assertEqual(list(target.parent.glob("*.tmp")), [])
+
+    def test_escape_html_and_render_notice_html(self) -> None:
+        self.assertEqual(escape_html('<a "x">'), "&lt;a &quot;x&quot;&gt;")
+        self.assertEqual(render_notice_html("   "), "")
+        self.assertEqual(
+            render_notice_html("保存成功", "success"),
+            '<p class="form-notice" role="status">保存成功</p>',
+        )
+        self.assertEqual(
+            render_notice_html("<script>", "error"),
+            '<p class="form-notice form-notice--error" role="alert">&lt;script&gt;</p>',
+        )
+        self.assertEqual(
+            render_notice_html("注意", "warn"),
+            '<p class="form-notice form-notice--warn" role="status">注意</p>',
+        )
+
+    def test_package_lazy_exports_and_all_completeness(self) -> None:
+        import subprocess
+        import sys
+
+        import support_backend
+
+        for name in (
+            "DEFAULT_AUTO_CLOSE_REPLIED_SECONDS",
+            "DEFAULT_CASE_RELATION_MIN_CONFIDENCE",
+            "DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS",
+            "evaluate_and_generate_preset_proposal",
+            "is_reader_closing_ack",
+        ):
+            self.assertIn(name, support_backend.__all__)
+            self.assertIsNotNone(getattr(support_backend, name))
+
+        # Importing stdlib-only support_backend.shared must not eagerly import bs4/yaml.
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, support_backend.shared; assert 'bs4' not in sys.modules and 'yaml' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
 if __name__ == "__main__":

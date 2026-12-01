@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import ipaddress
 import json
 import math
@@ -329,3 +330,27 @@ def atomic_write_text(
             pass
         raise
     return target
+
+
+_NOTICE_CLASS_BY_KIND: dict[str, tuple[str, str]] = {
+    "error": ("form-notice form-notice--error", "alert"),
+    "warn": ("form-notice form-notice--warn", "status"),
+    "warning": ("form-notice form-notice--warn", "status"),
+    "info": ("form-notice", "status"),
+    "success": ("form-notice", "status"),
+}
+
+
+def escape_html(value: object) -> str:
+    """Escape text for HTML body and attribute values."""
+    return html.escape(str(value), quote=True)
+
+
+def render_notice_html(notice: str, notice_kind: str = "info") -> str:
+    """Render a server-side dashboard notice banner paragraph with consistent tone and ARIA role."""
+    clean = str(notice or "").strip()
+    if not clean:
+        return ""
+    kind = str(notice_kind or "info").strip().lower()
+    css_class, role = _NOTICE_CLASS_BY_KIND.get(kind, ("form-notice", "status"))
+    return f'<p class="{css_class}" role="{role}">{escape_html(clean)}</p>'
