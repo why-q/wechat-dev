@@ -1701,12 +1701,12 @@ class SupportStore:
         source_event_seq: int | None = None,
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
-        """Auto-close a `replied` case after decision-model confirms natural-language reader ack."""
+        """Auto-close an active (`open` or `replied`) case after decision-model confirms natural-language reader ack."""
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             row = self._conn.execute(
-                "SELECT case_id, resolution_note FROM staff_cases WHERE case_id = ? AND status = 'replied'",
+                "SELECT case_id, resolution_note FROM staff_cases WHERE case_id = ? AND status IN ('open', 'replied')",
                 (case_id,),
             ).fetchone()
             if row is None:
@@ -1724,7 +1724,7 @@ class SupportStore:
                         updated_at_epoch = ?,
                         updated_at_utc = ?,
                         resolution_note = ?
-                    WHERE case_id = ?
+                    WHERE case_id = ? AND status IN ('open', 'replied')
                     """,
                     (now_utc, now_val, now_utc, final_note, case_id),
                 )

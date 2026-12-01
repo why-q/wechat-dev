@@ -1414,6 +1414,171 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 finally:
                     store.close()
 
+    def test_open_case_same_case_ack_auto_closes_and_gates_tier1b_log_dest(self):
+        from support_backend.decision_client import DecisionAnswer
+        from support_backend.filters import classify_message
+        from support_backend.schema import FlushOutcome
+
+        # 1) High-confidence same_case_ack on an unanswered open case must auto-close
+        #    identically to replied cases across all generic routes (no wrong reply, no duplicate case).
+        for idx, route in enumerate(("unknown", "clarify", "staff_action", "public_qa")):
+            with self.subTest(route=route):
+                db_path = Path(self.tmpdir.name) / f"open_ack_{route}.db"
+                store = SupportStore(db_path, merge_enabled=False, defer_case_routing_to_triage=True)
+                try:
+                    reader_id = f"o_open_ack_{idx}"
+                    open_case = store.create_staff_case(
+                        account_id="gh_lib",
+                        reader_id=reader_id,
+                        summary="静音舱预约不了",
+                        latest_message="静音舱一直约不上怎么回事",
+                        case_kind="staff_todo",
+                    )
+
+                    class OpenAckDecisionClient:
+                        def evaluate(self, *, state, questions):
+                            return (
+                                {
+                                    "route": DecisionAnswer(choice=route, confidence=0.82),
+                                    "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                                    "case_relation": DecisionAnswer(choice="same_case_ack", confidence=0.93),
+                                },
+                                15,
+                            )
+
+                    tier2_calls: list[str] = []
+
+                    class FailIfCalledTier2:
+                        is_ready = True
+
+                        def query(self, question: str):
+                            tier2_calls.append(question)
+                            raise AssertionError("Tier 2 must not run for high-confidence same_case_ack")
+
+                    responder = SupportResponder(
+                        store=store,
+                        preset_catalog=self.catalog,
+                        decision_client=OpenAckDecisionClient(),
+                        knowledge_responder=FailIfCalledTier2(),
+                    )
+                    delivered: list[dict[str, object]] = []
+
+                    async def fake_deliver(**kwargs):
+                        delivered.append(kwargs)
+                        return len(delivered)
+
+                    msg = "我自己约上了，不用麻烦老师了"
+                    res = store.ingest_event(
+                        {
+                            "to_user": "gh_lib",
+                            "from_user": reader_id,
+                            "msg_type": "text",
+                            "msg_id": f"open_ack_msg_{idx}",
+                            "content": msg,
+                        },
+                        classify_message("text", msg),
+                    )
+                    outcome = FlushOutcome(
+                        batch=res.batch,
+                        event_seqs=(res.seq,),
+                        route_stage="ready_for_triage",
+                    )
+                    plan = asyncio.run(responder.triage(outcome))
+                    self.assertEqual(plan.stage_path, "decision_case_ack_close")
+                    self.assertEqual(plan.reply_text, "")
+                    self.assertEqual(plan.trigger_kind, "case_ack_close")
+                    self.assertEqual(plan.target_staff_case_id, open_case.case_id)
+                    self.assertTrue(plan.close_case_on_ack)
+                    self.assertFalse(plan.create_staff_todo)
+                    self.assertEqual(tier2_calls, [])
+
+                    asyncio.run(responder.apply_committed_plan(outcome, plan, deliver_reply_fn=fake_deliver))
+
+                    self.assertEqual(delivered, [])
+                    self.assertEqual(store.list_staff_cases(status="open"), [])
+                    closed_cases = store.list_staff_cases(status="closed")
+                    self.assertEqual(len(closed_cases), 1)
+                    self.assertEqual(closed_cases[0]["case_id"], open_case.case_id)
+                    self.assertEqual(closed_cases[0]["closed_by"], "auto:reader_ack")
+                    self.assertEqual(closed_cases[0]["messages"][-1]["content"], msg)
+
+                    logs = store.query_system_logs(seq=res.seq, limit=50)["items"]
+                    decided_logs = [x for x in logs if x.event == "tier1b.decided"]
+                    self.assertEqual(len(decided_logs), 1)
+                    self.assertEqual(decided_logs[0].flow_stage, "Tier 1b 决策 → 工单致谢结案")
+                    transition_logs = [x for x in logs if x.event == "case.transition"]
+                    self.assertEqual(len(transition_logs), 1)
+                    self.assertEqual(transition_logs[0].detail.get("action"), "auto_close_on_ack")
+                finally:
+                    store.close()
+
+        # 2) Low-confidence same_case_ack / same_case_followup must NOT auto-close/attach
+        #    and tier1b.decided flow_stage must reflect the actual fallback route.
+        for idx, (rel, route, expected_stage, expected_dest) in enumerate(
+            (
+                ("same_case_ack", "unknown", "decision_unknown_fallback", "超出范围"),
+                ("same_case_followup", "staff_action", "decision_staff", "人工待办"),
+            )
+        ):
+            with self.subTest(low_conf_rel=rel):
+                db_path = Path(self.tmpdir.name) / f"low_conf_{rel}.db"
+                store = SupportStore(db_path, merge_enabled=False, defer_case_routing_to_triage=True)
+                try:
+                    reader_id = f"o_low_conf_{idx}"
+                    open_case = store.create_staff_case(
+                        account_id="gh_lib",
+                        reader_id=reader_id,
+                        summary="静音舱预约不了",
+                        latest_message="静音舱一直约不上怎么回事",
+                        case_kind="staff_todo",
+                    )
+
+                    class LowConfDecisionClient:
+                        def evaluate(self, *, state, questions):
+                            return (
+                                {
+                                    "route": DecisionAnswer(choice=route, confidence=0.85),
+                                    "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                                    "case_relation": DecisionAnswer(choice=rel, confidence=0.40),
+                                },
+                                12,
+                            )
+
+                    responder = SupportResponder(
+                        store=store,
+                        preset_catalog=self.catalog,
+                        decision_client=LowConfDecisionClient(),
+                    )
+                    msg = "帮我查一下今天的安排"
+                    res = store.ingest_event(
+                        {
+                            "to_user": "gh_lib",
+                            "from_user": reader_id,
+                            "msg_type": "text",
+                            "msg_id": f"low_conf_msg_{idx}",
+                            "content": msg,
+                        },
+                        classify_message("text", msg),
+                    )
+                    outcome = FlushOutcome(
+                        batch=res.batch,
+                        event_seqs=(res.seq,),
+                        route_stage="ready_for_triage",
+                    )
+                    plan = asyncio.run(responder.triage(outcome))
+                    self.assertEqual(plan.stage_path, expected_stage)
+                    self.assertFalse(plan.close_case_on_ack)
+
+                    logs = store.query_system_logs(seq=res.seq, limit=50)["items"]
+                    decided_logs = [x for x in logs if x.event == "tier1b.decided"]
+                    self.assertEqual(len(decided_logs), 1)
+                    self.assertEqual(decided_logs[0].flow_stage, f"Tier 1b 决策 → {expected_dest}")
+                    # Original open case remains open
+                    still_open = [c for c in store.list_staff_cases(status="open") if c["case_id"] == open_case.case_id]
+                    self.assertEqual(len(still_open), 1)
+                finally:
+                    store.close()
+
     def test_closed_case_relation_72h_windows_fallback_and_plan_none_consumes_clarification(self):
         from support_backend.decision_client import DecisionAnswer, DecisionClientError
         from support_backend.filters import classify_message

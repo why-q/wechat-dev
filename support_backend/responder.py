@@ -405,6 +405,11 @@ class SupportResponder:
                 store=self.store,
             )
 
+        active_status = (
+            str(active_case.get("status") or "").strip().lower()
+            if active_case is not None
+            else ""
+        )
         decision_route = "unconfigured"
         decision_error_code = ""
         decision_preset_id = ""
@@ -444,11 +449,24 @@ class SupportResponder:
                     case_relation = case_rel_ans.choice.strip()
                     case_relation_confidence = case_rel_ans.confidence
 
+                decided_rel_conf_ok = (
+                    case_relation_confidence is None
+                    or case_relation_confidence >= self.case_relation_min_confidence
+                )
                 if decision_route == "emergency":
                     dest = "紧急求助"
-                elif active_case is not None and case_relation == "same_case_ack":
+                elif (
+                    active_case is not None
+                    and case_relation == "same_case_ack"
+                    and decided_rel_conf_ok
+                    and active_status in ("open", "replied", "closed")
+                ):
                     dest = "工单致谢结案"
-                elif active_case is not None and case_relation == "same_case_followup":
+                elif (
+                    active_case is not None
+                    and case_relation == "same_case_followup"
+                    and decided_rel_conf_ok
+                ):
                     dest = "工单追问跟进"
                 elif decision_route == "staff_action":
                     dest = "人工待办"
@@ -578,11 +596,6 @@ class SupportResponder:
             case_relation_confidence is None
             or case_relation_confidence >= self.case_relation_min_confidence
         )
-        active_status = (
-            str(active_case.get("status") or "").strip().lower()
-            if active_case is not None
-            else ""
-        )
         allow_closed_case_reopen = not (
             active_case is not None
             and (
@@ -597,7 +610,7 @@ class SupportResponder:
 
         if active_case is not None and case_relation:
             active_case_id = int(active_case["case_id"])
-            if case_relation == "same_case_ack" and rel_conf_ok and active_status in ("replied", "closed"):
+            if case_relation == "same_case_ack" and rel_conf_ok and active_status in ("open", "replied", "closed"):
                 log_info(
                     "responder",
                     "triage.routed",
@@ -621,7 +634,7 @@ class SupportResponder:
                     decision_duration_ms=decision_duration_ms,
                     consume_clarification=clarified_already,
                     target_staff_case_id=active_case_id,
-                    close_case_on_ack=(active_status == "replied"),
+                    close_case_on_ack=(active_status in ("open", "replied")),
                 )
             if case_relation == "same_case_followup" and rel_conf_ok:
                 log_info(
