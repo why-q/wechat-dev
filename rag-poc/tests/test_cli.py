@@ -339,9 +339,10 @@ class OfflineHelperTests(unittest.TestCase):
             embedding_api_key="embedding-secret",
             embedding_model="embed-model",
         )
+        fake_settings = SimpleNamespace(embed_model=None, llm=None)
         with (
             patch("rag_poc.cli.load_api_config", return_value=config),
-            patch("llama_index.core.Settings", new=SimpleNamespace(embed_model=None, llm=None)),
+            patch("llama_index.core.Settings", new=fake_settings),
             patch("rag_poc.cli.configure_nltk_data_cache"),
             patch("rag_poc.cli._embedding_model") as embedding_factory,
             patch("rag_poc.cli._llm_model") as llm_factory,
@@ -349,7 +350,7 @@ class OfflineHelperTests(unittest.TestCase):
             patch(
                 "llama_index.core.query_engine.CitationQueryEngine.from_args",
                 return_value=object(),
-            ),
+            ) as from_args,
         ):
             RagResponder(index_dir=Path("unused-index"), corpus_dir=Path("unused-corpus"))
 
@@ -359,8 +360,12 @@ class OfflineHelperTests(unittest.TestCase):
         llm_factory.assert_called_once_with(
             config, timeout=30.0, max_retries=0
         )
+        self.assertIs(from_args.call_args.kwargs["llm"], llm_factory.return_value)
+        self.assertIs(from_args.call_args.kwargs["embed_model"], embedding_factory.return_value)
+        self.assertIsNone(fake_settings.embed_model)
+        self.assertIsNone(fake_settings.llm)
 
-    def test_rag_responder_serializes_model_queries(self):
+    def test_rag_responder_allows_concurrent_model_queries(self):
         responder = object.__new__(RagResponder)
         responder.query_engine = object()
         responder.min_score = DEFAULT_MIN_SCORE
@@ -368,7 +373,7 @@ class OfflineHelperTests(unittest.TestCase):
         responder._query_lock = threading.Lock()
         first_entered = threading.Event()
         second_entered = threading.Event()
-        release_first = threading.Event()
+        release_both = threading.Event()
         active = 0
         max_active = 0
         calls = 0
@@ -385,9 +390,9 @@ class OfflineHelperTests(unittest.TestCase):
                 max_active = max(max_active, active)
             if call == 1:
                 first_entered.set()
-                release_first.wait(2)
             else:
                 second_entered.set()
+            release_both.wait(2)
             with guard:
                 active -= 1
             return None
@@ -404,15 +409,26 @@ class OfflineHelperTests(unittest.TestCase):
             first.start()
             self.assertTrue(first_entered.wait(1))
             second.start()
-            self.assertFalse(second_entered.wait(0.1))
-            release_first.set()
+            self.assertTrue(second_entered.wait(1))
+            release_both.set()
             first.join(2)
             second.join(2)
 
         self.assertFalse(first.is_alive() or second.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(answers, [ABSTENTION_TEXT, ABSTENTION_TEXT])
-        self.assertEqual(max_active, 1)
+        self.assertEqual(max_active, 2)
+
+    def test_rag_responder_blank_question_raises_rag_stage_error(self):
+        responder = object.__new__(RagResponder)
+        responder.query_engine = object()
+        responder.min_score = DEFAULT_MIN_SCORE
+        responder.corpus_dir = Path("unused-corpus")
+        responder._query_lock = threading.Lock()
+        with self.assertRaises(RagStageError) as caught:
+            responder.answer("   \t\n ")
+        self.assertEqual(caught.exception.code, "empty_question")
+        self.assertIsInstance(caught.exception, PoCError)
     def test_empty_or_unsupported_corpus_fails_before_any_api_setup(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             corpus = Path(temporary_dir)
@@ -516,6 +532,26 @@ class OfflineHelperTests(unittest.TestCase):
             self.assertEqual(
                 source_reference(2, metadata, corpus),
                 "[2] rules/hours.pdf — 第 4 页",
+            )
+
+    def test_source_reference_preserves_page_zero(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            corpus = Path(temporary_dir)
+            self.assertEqual(
+                source_reference(
+                    1,
+                    {"file_path": str(corpus / "guide.pdf"), "page_number": 0},
+                    corpus,
+                ),
+                "[1] guide.pdf — 第 0 页",
+            )
+            self.assertEqual(
+                source_reference(
+                    2,
+                    {"file_path": str(corpus / "guide.pdf"), "page_label": "", "page": 0},
+                    corpus,
+                ),
+                "[2] guide.pdf — 第 0 页",
             )
 
     def test_citation_numbers_follow_returned_source_nodes_and_metadata(self):

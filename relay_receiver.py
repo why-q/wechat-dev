@@ -114,8 +114,12 @@ _CLOUD_ECHO_TEXT = os.environ.get("RELAY_CLOUD_ECHO_TEXT", "").strip()
 
 MAX_BODY_BYTES = 512 * 1024
 MAX_ARTICLES_BODY_BYTES = 8 * 1024 * 1024
+MAX_UPSTREAM_RESPONSE_BYTES = 1 * 1024 * 1024
 MAX_CUSTOMER_MESSAGE_BYTES = 1800
 MAX_TEST_REPLY_CHARS = 2000
+MAX_USER_ID_CHARS = 128
+MAX_CASE_SUMMARY_CHARS = 512
+MAX_CASE_MESSAGE_CHARS = 4096
 _MAX_RECENT_EVENTS = 200
 _HTTP_TIMEOUT_SECONDS = 5
 _ACCESS_TOKEN_REFRESH_MARGIN_SECONDS = 60
@@ -131,7 +135,12 @@ class WeChatTransportError(RuntimeError):
     """Raised when a direct WeChat API request fails without a valid errcode."""
 
 
-def _request_json(url: str, payload: dict[str, object] | None = None) -> dict[str, object]:
+def _request_json(
+    url: str,
+    payload: dict[str, object] | None = None,
+    *,
+    max_bytes: int = MAX_UPSTREAM_RESPONSE_BYTES,
+) -> dict[str, object]:
     headers = {"Accept": "application/json"}
     data = None
     if payload is not None:
@@ -139,7 +148,10 @@ def _request_json(url: str, payload: dict[str, object] | None = None) -> dict[st
         headers["Content-Type"] = "application/json; charset=utf-8"
     req = URLRequest(url, data=data, headers=headers)
     with urlopen(req, timeout=_HTTP_TIMEOUT_SECONDS) as response:
-        result = json.loads(response.read().decode("utf-8"))
+        raw = response.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"WeChat API response exceeded {max_bytes} bytes")
+        result = json.loads(raw.decode("utf-8"))
     if not isinstance(result, dict):
         raise ValueError("WeChat API returned a non-object response")
     return result
@@ -181,7 +193,7 @@ class _WeChatDirectClient:
             except Exception as exc:
                 raise WeChatTransportError(type(exc).__name__) from None
             errcode = result.get("errcode", 0)
-            if errcode != 0:
+            if isinstance(errcode, bool) or errcode != 0:
                 raise WeChatTransportError(
                     f"token_errcode_{errcode}" if type(errcode) is int else "token_rejected"
                 )
@@ -746,6 +758,10 @@ async def _lifespan(application: FastAPI):
         application.state.support_pipeline = None
         application.state.model_router = None
         application.state.model_registry = None
+        application.state.article_store = None
+        application.state.relay_store = None
+        application.state.rag_promotion_manager = None
+        application.state.eval_workspace = None
 
 
 app = FastAPI(
@@ -786,6 +802,22 @@ def _verify_cloud_headers(payload: dict[str, Any]) -> None:
                 header_name,
             )
             raise HTTPException(403, "invalid cloud push source")
+
+
+def _verify_cloud_env_header(payload: dict[str, Any]) -> None:
+    if not _CLOUD_EXPECTED_ENV:
+        return
+    wx_headers = payload.get("wx_headers")
+    actual = wx_headers.get("x-wx-env", "") if isinstance(wx_headers, dict) else ""
+    if (
+        not isinstance(actual, str)
+        or not actual
+        or not hmac.compare_digest(actual.encode("utf-8"), _CLOUD_EXPECTED_ENV.encode("utf-8"))
+    ):
+        _LOGGER.warning(
+            "Relay cloud article ingest rejected: reason=header_mismatch header=x-wx-env"
+        )
+        raise HTTPException(403, "invalid cloud env header")
 
 
 @app.post("/relay/wechat", response_class=JSONResponse)
@@ -874,6 +906,8 @@ async def send_test_reply(request: Request) -> JSONResponse:
         resolved_seq = seq
     elif isinstance(to_user, str) and to_user.strip():
         target_user = to_user.strip()
+        if len(target_user) > MAX_USER_ID_CHARS:
+            raise HTTPException(422, f"to_user must be at most {MAX_USER_ID_CHARS} characters")
     else:
         raise HTTPException(422, "either seq or to_user is required")
 
@@ -904,7 +938,9 @@ async def send_test_reply(request: Request) -> JSONResponse:
 async def support_overview(request: Request) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
     responder = getattr(request.app.state, "support_responder", None)
-    dynamic_readers = pipeline.store.allowlist_reader_ids()
+    dynamic_readers, metrics = await asyncio.to_thread(
+        lambda: (pipeline.store.allowlist_reader_ids(), pipeline.store.overview_metrics())
+    )
     return JSONResponse(
         {
             "auto_reply_enabled": pipeline.auto_reply_enabled,
@@ -913,7 +949,7 @@ async def support_overview(request: Request) -> JSONResponse:
             "preset_count": len(responder.preset_catalog.presets) if responder is not None else 0,
             "decision_router_ready": bool(responder is not None and responder.has_decision_router),
             "tier2_ready": bool(responder is not None and responder.knowledge_responder is not None),
-            **pipeline.store.overview_metrics(),
+            **metrics,
         },
         headers=_HEADERS,
     )
@@ -925,7 +961,7 @@ async def list_support_allowlist(
     limit: int = Query(default=200, ge=1, le=200),
 ) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
-    entries = pipeline.store.list_allowlist(limit=limit)
+    entries = await asyncio.to_thread(pipeline.store.list_allowlist, limit=limit)
     return JSONResponse(
         {
             "static_count": len(pipeline.auto_reply_allowlist),
@@ -946,14 +982,16 @@ async def remove_support_allowlist(request: Request) -> JSONResponse:
         raise HTTPException(422, "reader_id must be a non-empty string")
     raw_account = payload.get("account_id")
     account_id = raw_account.strip() if isinstance(raw_account, str) and raw_account.strip() else None
-    removed = pipeline.store.remove_allowlist(reader_id.strip(), account_id=account_id)
+    removed = await asyncio.to_thread(
+        pipeline.store.remove_allowlist, reader_id.strip(), account_id=account_id
+    )
     return JSONResponse({"removed": removed}, headers=_HEADERS)
 
 
 @app.post("/relay/support/allowlist/clear", response_class=JSONResponse)
 async def clear_support_allowlist(request: Request) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
-    removed = pipeline.store.clear_allowlist()
+    removed = await asyncio.to_thread(pipeline.store.clear_allowlist)
     return JSONResponse({"removed": removed}, headers=_HEADERS)
 
 
@@ -964,7 +1002,7 @@ async def list_support_events(
     category: str | None = Query(default=None),
 ) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
-    events = pipeline.store.list_events(limit=limit, category=category)
+    events = await asyncio.to_thread(pipeline.store.list_events, limit=limit, category=category)
     return JSONResponse({"count": len(events), "events": events}, headers=_HEADERS)
 
 
@@ -975,7 +1013,7 @@ async def list_support_batches(
     status: str | None = Query(default=None),
 ) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
-    batches = pipeline.store.list_batches(limit=limit, status=status)
+    batches = await asyncio.to_thread(pipeline.store.list_batches, limit=limit, status=status)
     return JSONResponse({"count": len(batches), "batches": batches}, headers=_HEADERS)
 
 
@@ -985,7 +1023,7 @@ async def list_support_feedbacks(
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
-    feedbacks = pipeline.store.list_feedbacks(limit=limit)
+    feedbacks = await asyncio.to_thread(pipeline.store.list_feedbacks, limit=limit)
     return JSONResponse({"count": len(feedbacks), "feedbacks": feedbacks}, headers=_HEADERS)
 
 
@@ -996,7 +1034,7 @@ async def list_support_cases(
     status: str | None = Query(default=None),
 ) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
-    cases = pipeline.store.list_staff_cases(limit=limit, status=status)
+    cases = await asyncio.to_thread(pipeline.store.list_staff_cases, limit=limit, status=status)
     return JSONResponse({"count": len(cases), "cases": cases}, headers=_HEADERS)
 
 
@@ -1011,15 +1049,29 @@ async def create_support_case(request: Request) -> JSONResponse:
         raise HTTPException(422, "reader_id must be a non-empty string")
     if not isinstance(summary, str) or not summary.strip():
         raise HTTPException(422, "summary must be a non-empty string")
+    cleaned_reader_id = reader_id.strip()
+    cleaned_summary = summary.strip()
+    if len(cleaned_reader_id) > MAX_USER_ID_CHARS:
+        raise HTTPException(422, f"reader_id must be at most {MAX_USER_ID_CHARS} characters")
+    if len(cleaned_summary) > MAX_CASE_SUMMARY_CHARS:
+        raise HTTPException(422, f"summary must be at most {MAX_CASE_SUMMARY_CHARS} characters")
     latest_message = (
         payload.get("latest_message").strip()
         if isinstance(payload.get("latest_message"), str)
         else ""
     )
-    created = pipeline.store.create_staff_case(
-        account_id=account_id.strip() or "default",
-        reader_id=reader_id.strip(),
-        summary=summary.strip(),
+    if len(latest_message) > MAX_CASE_MESSAGE_CHARS:
+        raise HTTPException(
+            422, f"latest_message must be at most {MAX_CASE_MESSAGE_CHARS} characters"
+        )
+    cleaned_account_id = account_id.strip() or "default"
+    if len(cleaned_account_id) > MAX_USER_ID_CHARS:
+        raise HTTPException(422, f"account_id must be at most {MAX_USER_ID_CHARS} characters")
+    created = await asyncio.to_thread(
+        pipeline.store.create_staff_case,
+        account_id=cleaned_account_id,
+        reader_id=cleaned_reader_id,
+        summary=cleaned_summary,
         latest_message=latest_message,
     )
     return JSONResponse({"case": created.to_dict()}, headers=_HEADERS)
@@ -1032,7 +1084,9 @@ async def close_support_case(request: Request, case_id: int) -> JSONResponse:
         raise HTTPException(404, "staff case not found")
     payload = await _read_json_object(request, allow_empty=True)
     resolution_note = payload.get("resolution_note") if isinstance(payload.get("resolution_note"), str) else ""
-    closed = pipeline.store.close_staff_case(case_id, resolution_note=resolution_note)
+    closed = await asyncio.to_thread(
+        pipeline.store.close_staff_case, case_id, resolution_note=resolution_note
+    )
     if closed is None:
         raise HTTPException(404, "staff case not found")
     return JSONResponse({"case": closed.to_dict()}, headers=_HEADERS)
@@ -1044,7 +1098,7 @@ async def list_support_replies(
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
-    replies = pipeline.store.list_outbound_replies(limit=limit)
+    replies = await asyncio.to_thread(pipeline.store.list_outbound_replies, limit=limit)
     return JSONResponse({"count": len(replies), "replies": replies}, headers=_HEADERS)
 
 
@@ -1085,7 +1139,7 @@ async def list_support_triage_runs(
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
-    runs = pipeline.store.list_triage_runs(limit=limit)
+    runs = await asyncio.to_thread(pipeline.store.list_triage_runs, limit=limit)
     return JSONResponse({"count": len(runs), "runs": runs}, headers=_HEADERS)
 
 
@@ -1094,7 +1148,7 @@ async def ingest_wechat_articles(request: Request) -> JSONResponse:
     _verify_bearer_token(request, scope="admin")
     payload = await _read_json_object(request, max_bytes=MAX_ARTICLES_BODY_BYTES)
     if "wx_headers" in payload:
-        _verify_cloud_headers(payload)
+        _verify_cloud_env_header(payload)
     items = payload.get("items")
     articles = payload.get("articles")
     if not isinstance(items, list) and not isinstance(articles, list):
