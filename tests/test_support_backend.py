@@ -2531,6 +2531,69 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
             # Turn-2 message sees ONLY Turn-2 reply
             self.assertEqual([r["content"] for r in inbox_2t[ev_t2.seq]["staff_replies"]], ["第二轮馆员回复"])
 
+    def test_decision_emergency_excluded_from_auto_rate_and_labeled_urgent(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            now_ep = self._epoch_utc8(2026, 11, 28, 16, 0)
+            store = SupportStore(Path(tmpdir) / "emg_analytics.db", clock=lambda: now_ep)
+            self.addCleanup(store.close)
+
+            ev = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_reader_emg_dec",
+                    "msg_type": "text",
+                    "msg_id": "m_emg_dec_1",
+                    "content": "四楼天井好像有焦味，工作人员快来看看",
+                },
+                classify_message("text", "四楼天井好像有焦味，工作人员快来看看"),
+                received_at_epoch=now_ep - 120,
+            )
+            assert ev.batch is not None
+            store.flush_batch(ev.batch.batch_id, now_epoch=now_ep - 100)
+            emg_case = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_reader_emg_dec",
+                summary="四楼天井有焦味",
+                latest_message="四楼天井好像有焦味，工作人员快来看看",
+                case_kind="emergency",
+                now_epoch=now_ep - 90,
+            )
+            store.record_triage_run(
+                batch_id=ev.batch.batch_id,
+                account_id="gh_lib",
+                reader_id="o_reader_emg_dec",
+                generation=1,
+                clarified_already=False,
+                stage_path="exact_alias",
+                decision_route="skipped",
+                reply_preview="每日 08:00-22:30 开放。",
+                now_epoch=now_ep - 200,
+            )
+            store.record_triage_run(
+                batch_id=ev.batch.batch_id,
+                account_id="gh_lib",
+                reader_id="o_reader_emg_dec",
+                generation=1,
+                clarified_already=False,
+                stage_path="decision_emergency",
+                decision_route="emergency",
+                decision_confidence=0.96,
+                reply_preview="已记录您的紧急情况，请拨打总服务台电话。",
+                staff_case_id=emg_case.case_id,
+                now_epoch=now_ep - 90,
+            )
+
+            analytics = store.dashboard_admin_analytics(now_epoch=now_ep)
+            self.assertEqual(analytics["routing_7d"]["tier1_preset"], 1)
+            self.assertEqual(analytics["routing_7d"]["staff_fallback"], 1)
+            self.assertEqual(analytics["routing_7d"]["other"], 0)
+            self.assertEqual(analytics["routing_7d"]["total"], 2)
+            self.assertEqual(analytics["routing_7d"]["auto_rate_pct"], 50.0)
+            latest_run = analytics["recent_triage_runs"][0]
+            self.assertEqual(latest_run["stage_path"], "decision_emergency")
+            self.assertEqual(latest_run["stage_label"], "决策紧急上报")
+            self.assertEqual(latest_run["severity"], "urgent")
+
 
 if __name__ == "__main__":
     unittest.main()

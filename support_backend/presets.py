@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
 import os
@@ -249,6 +249,51 @@ def _remove_stale_preset_files(directory: Path, preset_id: str, keep_path: Path)
             existing.unlink(missing_ok=True)
 
 
+def snapshot_dynamic_preset_files(dynamic_dir: Path, preset_id: str) -> dict[Path, str]:
+    """Capture existing dynamic markdown files owned by `preset_id` for rollback."""
+    dynamic_path = Path(dynamic_dir)
+    clean_id = str(preset_id).strip()
+    snapshot: dict[Path, str] = {}
+    if not clean_id or not dynamic_path.is_dir():
+        return snapshot
+    for existing in sorted(dynamic_path.glob("1.*.md")):
+        try:
+            raw = existing.read_text(encoding="utf-8")
+            meta, _ = split_frontmatter(raw)
+        except Exception:
+            continue
+        if _extract_preset_id(meta, existing) == clean_id:
+            snapshot[existing] = raw
+    return snapshot
+
+
+def restore_dynamic_preset_files(
+    dynamic_dir: Path,
+    preset_id: str,
+    snapshot: Mapping[Path, str],
+    written_path: Path | None = None,
+) -> None:
+    """Restore dynamic preset files owned by `preset_id` back to `snapshot`."""
+    dynamic_path = Path(dynamic_dir)
+    clean_id = str(preset_id).strip()
+    snapshot_resolved = {p.resolve() for p in snapshot}
+    if written_path is not None and written_path.resolve() not in snapshot_resolved:
+        written_path.unlink(missing_ok=True)
+    if clean_id and dynamic_path.is_dir():
+        for existing in sorted(dynamic_path.glob("1.*.md")):
+            if existing.resolve() in snapshot_resolved:
+                continue
+            try:
+                raw = existing.read_text(encoding="utf-8")
+                meta, _ = split_frontmatter(raw)
+            except Exception:
+                continue
+            if _extract_preset_id(meta, existing) == clean_id:
+                existing.unlink(missing_ok=True)
+    for path, content in snapshot.items():
+        atomic_write_text(path, content, mode=0o600, dir_mode=0o700)
+
+
 def write_dynamic_preset(
     dynamic_dir: Path,
     *,
@@ -266,6 +311,7 @@ def write_dynamic_preset(
         os.chmod(dynamic_path, 0o700)
 
     clean_id = str(preset_id).strip()
+    snapshot = snapshot_dynamic_preset_files(dynamic_path, clean_id)
     rendered = render_preset_markdown(
         preset_id=clean_id,
         title=title,
@@ -278,9 +324,13 @@ def write_dynamic_preset(
     atomic_write_text(target_path, rendered, mode=0o600, dir_mode=0o700)
 
     # Re-parse written file to verify YAML frontmatter and body integrity.
-    parsed_meta, parsed_body = split_frontmatter(target_path.read_text(encoding="utf-8"))
-    if str(parsed_meta.get("id") or "").strip() != clean_id or not parsed_body:
-        raise ValueError(f"Written preset failed frontmatter sanity check: {target_path}")
+    try:
+        parsed_meta, parsed_body = split_frontmatter(target_path.read_text(encoding="utf-8"))
+        if str(parsed_meta.get("id") or "").strip() != clean_id or not parsed_body:
+            raise ValueError(f"Written preset failed frontmatter sanity check: {target_path}")
+    except Exception:
+        restore_dynamic_preset_files(dynamic_path, clean_id, snapshot, target_path)
+        raise
 
     _remove_stale_preset_files(dynamic_path, clean_id, target_path)
     return target_path

@@ -924,6 +924,7 @@ _DECISION_ROUTE_LABELS = {
     "clarify": "需澄清",
     "staff_action": "人工跟进",
     "staff": "人工跟进",
+    "emergency": "紧急上报",
     "unknown": "超范围",
     "skipped": "未调用",
 }
@@ -936,6 +937,8 @@ def _localize_stage(stage_label: str, stage_path: str, severity: str) -> tuple[s
     code = (stage_path or stage_label).strip().lower()
     if not code:
         return "未知路径", severity
+    if "emergency" in code:
+        return "决策紧急上报", "urgent"
     if "fallback" in code or "staff" in code:
         return "馆员兜底", "ochre"
     if "clarify" in code:
@@ -952,32 +955,15 @@ def _localize_stage(stage_label: str, stage_path: str, severity: str) -> tuple[s
 def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -> str:
     """Render aligned triage routing audit table with inline diagnostic & correction drawers."""
     rows_clean = [row for row in recent_triage_runs if isinstance(row, Mapping)]
-    abnormal_count = sum(
-        1
-        for row in rows_clean
-        if str(row.get("severity") or "").strip().lower() in ("urgent", "ochre")
-        or "fallback" in str(row.get("stage_path") or "").lower()
-    )
-    filter_bar = (
-        '<div class="case-filter-toggle" id="triage-filter-bar" role="group" aria-label="分诊记录筛选">'
-        '<button type="button" class="triage-filter-btn" data-filter="all" aria-pressed="true">'
-        f"全部 ({_fmt_count(len(rows_clean))})</button>"
-        '<button type="button" class="triage-filter-btn" data-filter="abnormal" aria-pressed="false">'
-        f"仅看兜底与异常 ({_fmt_count(abnormal_count)})</button>"
-        "</div>"
-        if rows_clean
-        else ""
-    )
-    header = (
-        '<div class="panel-head">'
-        '<h2 id="triage-audit-title">最近分诊路由审计</h2>'
-        '<div class="panel-head-actions">'
-        f"{filter_bar}"
-        f'<span class="period-chip">最近 {_fmt_count(len(rows_clean))} 次 · 点击行展开诊断</span>'
-        "</div>"
-        "</div>"
-    )
     if not rows_clean:
+        header = (
+            '<div class="panel-head">'
+            '<h2 id="triage-audit-title">最近分诊路由审计</h2>'
+            '<div class="panel-head-actions">'
+            '<span class="period-chip">最近 0 次 · 点击行展开诊断</span>'
+            "</div>"
+            "</div>"
+        )
         return (
             '<section class="panel panel--span-12" aria-labelledby="triage-audit-title">'
             f'{header}<p class="panel-note">暂无分诊记录。</p>'
@@ -996,6 +982,7 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
     )
 
     items: list[str] = []
+    abnormal_count = 0
     for row in rows_clean:
         run_id = _safe_int(row.get("run_id", 0))
         time_utc8 = str(row.get("time_utc8") or "--:--")
@@ -1006,6 +993,8 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
             severity = "muted"
         stage_label, severity = _localize_stage(stage_label, stage_path, severity)
         is_abnormal = severity in ("urgent", "ochre") or "fallback" in stage_path.lower()
+        if is_abnormal:
+            abnormal_count += 1
 
         preset_id = str(row.get("preset_id") or "").strip()
         decision_preset_id = str(row.get("decision_preset_id") or "").strip()
@@ -1140,6 +1129,23 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
             "</li>"
         )
 
+    filter_bar = (
+        '<div class="case-filter-toggle" id="triage-filter-bar" role="group" aria-label="分诊记录筛选">'
+        '<button type="button" class="triage-filter-btn" data-filter="all" aria-pressed="true">'
+        f"全部 ({_fmt_count(len(rows_clean))})</button>"
+        '<button type="button" class="triage-filter-btn" data-filter="abnormal" aria-pressed="false">'
+        f"仅看兜底与异常 ({_fmt_count(abnormal_count)})</button>"
+        "</div>"
+    )
+    header = (
+        '<div class="panel-head">'
+        '<h2 id="triage-audit-title">最近分诊路由审计</h2>'
+        '<div class="panel-head-actions">'
+        f"{filter_bar}"
+        f'<span class="period-chip">最近 {_fmt_count(len(rows_clean))} 次 · 点击行展开诊断</span>'
+        "</div>"
+        "</div>"
+    )
     return (
         '<section class="panel panel--span-12" aria-labelledby="triage-audit-title">'
         f'{header}{table_head}<ol class="triage-list">{"".join(items)}</ol>'

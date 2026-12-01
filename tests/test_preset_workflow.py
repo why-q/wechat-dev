@@ -517,6 +517,104 @@ class GuardrailsAndWorkflowTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_openai_compatible_llm_blocks_redirects_caps_response_and_closes_http_error(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import io
+        import threading
+        from urllib import error as urllib_error
+        from unittest.mock import patch
+
+        redirect_target_hits: list[str] = []
+
+        class HardeningHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/redirect/chat/completions":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/leaked")
+                    self.end_headers()
+                    return
+                if self.path == "/leaked":
+                    redirect_target_hits.append(self.headers.get("Authorization") or "")
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
+                if self.path == "/huge/chat/completions":
+                    payload = b"{" + (b" " * (1024 * 1024 + 32)) + b"}"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), HardeningHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "1"}, clear=False):
+                # 1) HTTP 302 redirect is refused and never leaks Authorization header
+                redir_client = OpenAICompatiblePresetLLM(
+                    api_base=f"http://127.0.0.1:{port}/redirect",
+                    api_key="sk-secret-bearer",
+                    model="test-chat",
+                    timeout_seconds=5.0,
+                )
+                with self.assertRaises(RuntimeError) as redir_ctx:
+                    redir_client.complete_json("sys", "usr")
+                self.assertIn("302", str(redir_ctx.exception))
+                self.assertEqual(redirect_target_hits, [])
+
+                # 2) Response exceeding 1 MiB cap is rejected
+                huge_client = OpenAICompatiblePresetLLM(
+                    api_base=f"http://127.0.0.1:{port}/huge",
+                    api_key="sk-secret-bearer",
+                    model="test-chat",
+                    timeout_seconds=5.0,
+                )
+                with self.assertRaises(RuntimeError) as huge_ctx:
+                    huge_client.complete_json("sys", "usr")
+                self.assertIn("大小上限", str(huge_ctx.exception))
+
+                # 3) HTTPError bodies are read bounded and closed on both initial and retry failures
+                closed_flags: list[bool] = []
+
+                class _TrackedHTTPError(urllib_error.HTTPError):
+                    def close(self) -> None:
+                        closed_flags.append(True)
+                        super().close()
+
+                err1 = _TrackedHTTPError(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b"response_format json_object unsupported"),
+                )
+                err2 = _TrackedHTTPError(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    500,
+                    "Internal Server Error",
+                    {},
+                    io.BytesIO(b"upstream fail"),
+                )
+                with patch.object(redir_client, "_post_completion", side_effect=[err1, err2]):
+                    with self.assertRaises(RuntimeError):
+                        redir_client.complete_json("sys", "usr")
+                self.assertEqual(len(closed_flags), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_compute_preset_diff(self) -> None:
         old_body = "第一行不变\n旧第二行\n第三行不变"
         new_body = "第一行不变\n新第二行\n第三行不变\n新增第四行"

@@ -6,7 +6,7 @@ import asyncio
 import base64
 import binascii
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 from functools import lru_cache
@@ -73,6 +73,7 @@ from .dashboard_rag import (
 from .db import SupportStore
 from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
 from .eval_workspace import EvalWorkspace
+from .knowledge import _is_explicit_file_config_active
 from .llm_client import UnifiedModelRouter
 from .model_config import CANONICAL_SLOTS, SLOT_PRESET_WORKFLOW, ModelRegistry
 from .monitor import (
@@ -88,12 +89,19 @@ from .notifications import (
     render_notification_toast_region,
 )
 from .preset_workflow import (
+    DETERMINISTIC_AUDIT_SUGGESTION,
     audit_preset_for_publish,
+    deterministic_preset_guardrails,
     evaluate_and_generate_preset_proposal,
     generate_preset_proposal,
     make_preset_llm_fn,
 )
-from .presets import PresetCatalog, write_dynamic_preset
+from .presets import (
+    PresetCatalog,
+    restore_dynamic_preset_files,
+    snapshot_dynamic_preset_files,
+    write_dynamic_preset,
+)
 from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
 from .shared import escape_html, render_notice_html
 
@@ -2335,8 +2343,9 @@ def _resolve_preset_llm_fn(
     if explicit_fn is not None:
         return explicit_fn
     app_router = getattr(request.app.state, "model_router", None)
-    if isinstance(app_router, UnifiedModelRouter) and app_router.is_slot_ready(SLOT_PRESET_WORKFLOW):
-        return make_preset_llm_fn(app_router)
+    if isinstance(app_router, UnifiedModelRouter):
+        if app_router.is_slot_ready(SLOT_PRESET_WORKFLOW) or _is_explicit_file_config_active(app_router):
+            return make_preset_llm_fn(app_router)
     return None
 
 
@@ -3695,20 +3704,49 @@ def create_dashboard_router(
         if action == "save":
             if dynamic_presets_dir is None:
                 return _redirect_rag("preset-no-dir", tab=safe_tab)
-            saved_ok, validation = await asyncio.to_thread(
-                save_edited_preset_markdown,
-                corpus_dir=corpus_dir,
-                dynamic_presets_dir=dynamic_presets_dir,
-                preset_id=preset.preset_id,
-                raw_markdown=markdown_content,
-            )
-            if validation is None:
-                return _redirect_rag("not-found", tab=safe_tab)
-            if saved_ok:
-                responder = _responder_from_request(request)
-                if responder is not None and hasattr(responder, "reload_presets"):
-                    await asyncio.to_thread(responder.reload_presets)
-                return _redirect_rag("preset-saved", tab=safe_tab)
+            async with preset_publish_lock:
+                snapshot = await asyncio.to_thread(
+                    snapshot_dynamic_preset_files,
+                    dynamic_presets_dir,
+                    preset.preset_id,
+                )
+                saved_ok, validation = await asyncio.to_thread(
+                    save_edited_preset_markdown,
+                    corpus_dir=corpus_dir,
+                    dynamic_presets_dir=dynamic_presets_dir,
+                    preset_id=preset.preset_id,
+                    raw_markdown=markdown_content,
+                )
+                if validation is None:
+                    return _redirect_rag("not-found", tab=safe_tab)
+                if saved_ok:
+                    try:
+                        responder = _responder_from_request(request)
+                        if responder is not None and hasattr(responder, "reload_presets"):
+                            await asyncio.to_thread(responder.reload_presets)
+                    except (ValueError, OSError) as exc:
+                        try:
+                            await asyncio.to_thread(
+                                restore_dynamic_preset_files,
+                                dynamic_presets_dir,
+                                preset.preset_id,
+                                snapshot,
+                            )
+                        except OSError:
+                            pass
+                        err_msg = (
+                            "保存后检测到预设卡片 ID 或触发别名冲突，已自动回滚，请刷新后重试。"
+                            if isinstance(exc, ValueError)
+                            else "重载动态预设目录时发生磁盘异常，已自动回滚，请稍后重试。"
+                        )
+                        validation = dataclass_replace(
+                            validation,
+                            ok=False,
+                            errors=validation.errors + (err_msg,),
+                        )
+                        saved_ok = False
+                if saved_ok:
+                    return _redirect_rag("preset-saved", tab=safe_tab)
             attempted_save = True
             status_code = 422
         else:
@@ -4151,9 +4189,69 @@ def create_dashboard_router(
             if not _preset_draft_unchanged(current, updated):
                 return _redirect_presets("conflict", tab="draft")
 
+            if not audit.passed:
+                reviewed = store.set_preset_draft_review(
+                    draft_id,
+                    ai_review_status="rejected",
+                    reasons=audit.reasons,
+                    suggestion=audit.suggestion,
+                    reviewed_by=principal.username,
+                    expected_updated_at_epoch=float(updated["updated_at_epoch"]),
+                )
+                if reviewed is None:
+                    return _redirect_presets("conflict", tab="draft")
+                return _redirect_presets("ai-rejected", tab="draft")
+
+            dynamic_dir = _dynamic_presets_dir(request, store)
+            if dynamic_dir is None:
+                reviewed = store.set_preset_draft_review(
+                    draft_id,
+                    ai_review_status="passed",
+                    reasons=audit.reasons,
+                    suggestion=audit.suggestion,
+                    reviewed_by=principal.username,
+                    expected_updated_at_epoch=float(updated["updated_at_epoch"]),
+                )
+                if reviewed is None:
+                    return _redirect_presets("conflict", tab="draft")
+                return _redirect_presets("no-dir", tab="draft")
+
+            corpus_dir, _, _, _, _, _ = _rag_paths_from_request(request, store)
+            try:
+                live_catalog = await asyncio.to_thread(
+                    PresetCatalog.from_corpus_dirs,
+                    corpus_dir,
+                    dynamic_dir,
+                )
+            except (ValueError, OSError):
+                return _redirect_presets("write-error", tab="draft")
+
+            live_reasons = deterministic_preset_guardrails(
+                mode=mode,
+                target_preset_id=target_preset_id if mode == "merge" else "",
+                preset_id=preset_id,
+                title=title,
+                aliases=aliases,
+                applicability=applicability,
+                body=body,
+                catalog=live_catalog,
+            )
+            if live_reasons:
+                reviewed = store.set_preset_draft_review(
+                    draft_id,
+                    ai_review_status="rejected",
+                    reasons=tuple(live_reasons),
+                    suggestion=DETERMINISTIC_AUDIT_SUGGESTION,
+                    reviewed_by=principal.username,
+                    expected_updated_at_epoch=float(updated["updated_at_epoch"]),
+                )
+                if reviewed is None:
+                    return _redirect_presets("conflict", tab="draft")
+                return _redirect_presets("ai-rejected", tab="draft")
+
             reviewed = store.set_preset_draft_review(
                 draft_id,
-                ai_review_status="passed" if audit.passed else "rejected",
+                ai_review_status="passed",
                 reasons=audit.reasons,
                 suggestion=audit.suggestion,
                 reviewed_by=principal.username,
@@ -4161,12 +4259,6 @@ def create_dashboard_router(
             )
             if reviewed is None:
                 return _redirect_presets("conflict", tab="draft")
-            if not audit.passed:
-                return _redirect_presets("ai-rejected", tab="draft")
-
-            dynamic_dir = _dynamic_presets_dir(request, store)
-            if dynamic_dir is None:
-                return _redirect_presets("no-dir", tab="draft")
 
             latest = store.get_preset_draft(draft_id)
             if latest is None:
@@ -4174,8 +4266,10 @@ def create_dashboard_router(
             if not _preset_draft_unchanged(latest, reviewed):
                 return _redirect_presets("conflict", tab="draft")
 
+            snapshot = await asyncio.to_thread(snapshot_dynamic_preset_files, dynamic_dir, preset_id)
+            written_path: Path | None = None
             try:
-                await asyncio.to_thread(
+                written_path = await asyncio.to_thread(
                     write_dynamic_preset,
                     dynamic_dir,
                     preset_id=preset_id,
@@ -4184,17 +4278,61 @@ def create_dashboard_router(
                     applicability=applicability,
                     body=body,
                 )
-            except OSError:
+            except (OSError, ValueError):
+                try:
+                    await asyncio.to_thread(
+                        restore_dynamic_preset_files,
+                        dynamic_dir,
+                        preset_id,
+                        snapshot,
+                        written_path,
+                    )
+                except OSError:
+                    pass
                 return _redirect_presets("write-error", tab="draft")
+
             responder = _responder_from_request(request)
-            if responder is not None and hasattr(responder, "reload_presets"):
-                await asyncio.to_thread(responder.reload_presets)
+            try:
+                await asyncio.to_thread(PresetCatalog.from_corpus_dirs, corpus_dir, dynamic_dir)
+                if responder is not None and hasattr(responder, "reload_presets"):
+                    await asyncio.to_thread(responder.reload_presets)
+            except (ValueError, OSError) as exc:
+                try:
+                    await asyncio.to_thread(
+                        restore_dynamic_preset_files,
+                        dynamic_dir,
+                        preset_id,
+                        snapshot,
+                        written_path,
+                    )
+                except OSError:
+                    pass
+                return _redirect_presets(
+                    "conflict" if isinstance(exc, ValueError) else "write-error",
+                    tab="draft",
+                )
+
             published = store.mark_preset_draft_published(
                 draft_id,
                 reviewed_by=principal.username,
                 expected_updated_at_epoch=float(reviewed["updated_at_epoch"]),
             )
             if published is None:
+                try:
+                    await asyncio.to_thread(
+                        restore_dynamic_preset_files,
+                        dynamic_dir,
+                        preset_id,
+                        snapshot,
+                        written_path,
+                    )
+                except OSError:
+                    pass
+                if responder is not None and hasattr(responder, "reload_presets"):
+                    try:
+                        await asyncio.to_thread(responder.reload_presets)
+                    except Exception:
+                        pass
                 return _redirect_presets("conflict", tab="draft")
         return _redirect_presets("published", tab="published")
 

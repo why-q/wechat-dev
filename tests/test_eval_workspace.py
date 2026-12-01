@@ -410,6 +410,69 @@ class TestEvalWorkspace(unittest.TestCase):
                 )
             self.assertIsNotNone(ws.load_report(final_id))
 
+    def test_sandbox_probe_respects_disabled_models_json_embedding_slot(self) -> None:
+        from support_backend.llm_client import UnifiedModelRouter
+        from support_backend.model_config import (
+            SLOT_RAG_EMBEDDING,
+            SLOT_TIER2_RAG_CHAT,
+            ModelRegistry,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            idx_dir = root / "index_v2"
+            idx_dir.mkdir()
+            (idx_dir / "docstore.json").write_text("{}", encoding="utf-8")
+
+            reg = ModelRegistry(root / "models.json", env={})
+            reg.upsert_provider(
+                provider_id="chat_p",
+                name="Chat",
+                protocol="openai_chat",
+                base_url="https://chat.example.com/v1",
+                api_key="sk-chat-active",
+                enabled=True,
+            )
+            reg.upsert_model(
+                {
+                    "id": "chat_m",
+                    "provider_id": "chat_p",
+                    "model_name": "chat-v1",
+                    "capabilities": ["chat"],
+                    "enabled": True,
+                }
+            )
+            reg.update_slots(
+                {
+                    SLOT_TIER2_RAG_CHAT: {"primary": "chat_m", "fallbacks": []},
+                    SLOT_RAG_EMBEDDING: {"primary": "", "fallbacks": []},
+                }
+            )
+            router = UnifiedModelRouter(reg)
+            ws = EvalWorkspace(
+                static_cases_path=V1_CASES,
+                runtime_dir=root / "eval",
+                corpus_dir=CORPUS_DIR,
+                index_dir=idx_dir,
+                env_map={
+                    "RAG_EMBEDDING_API_BASE": "https://legacy-emb.example.com/v1",
+                    "RAG_EMBEDDING_API_KEY": "sk-legacy-emb",
+                    "RAG_EMBEDDING_MODEL": "legacy-emb",
+                    "RAG_LLM_API_BASE": "https://legacy-llm.example.com/v1",
+                    "RAG_LLM_API_KEY": "sk-legacy-llm",
+                    "RAG_LLM_MODEL": "legacy-llm",
+                },
+                model_router=router,
+            )
+
+            with patch(
+                "support_backend.eval_runner.Tier2KnowledgeResponder",
+                side_effect=AssertionError("Sandbox probe must not fall back to .env embedding"),
+            ):
+                res = ws.run_sandbox_probe(question="怎么借阅外文期刊？")
+            self.assertEqual(res["error"], "")
+            self.assertEqual(res["stage_path"], "tier2_unavailable_fallback")
+
 
 if __name__ == "__main__":
     unittest.main()

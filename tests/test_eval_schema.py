@@ -11,6 +11,7 @@ from support_backend.eval_schema import (
     EvidenceRef,
     grade_case_outcome,
     load_eval_cases,
+    map_pipeline_outcome_to_action,
     normalize_section_title,
     run_deterministic_eval,
     validate_eval_cases,
@@ -147,6 +148,34 @@ class TestEvalSchemaM1(unittest.TestCase):
             create_staff_todo=True,
         )
         self.assertEqual(res_timeout.status, "infra_error")
+
+    def test_decision_emergency_maps_to_emergency_action_and_passes_grading(self) -> None:
+        self.assertEqual(
+            map_pipeline_outcome_to_action(
+                filter_category="question",
+                stage_path="decision_emergency",
+                decision_route="emergency",
+            ),
+            ("emergency", False),
+        )
+        emg_case = EvalCase(
+            case_id="emg_decision_1",
+            split="dev",
+            category="filter_guard",
+            intent_group="g_emg_decision",
+            question="四楼天井好像有焦味，工作人员快来看看",
+            expected_action="emergency",
+            expect_staff_todo=True,
+        )
+        graded = grade_case_outcome(
+            emg_case,
+            filter_category="question",
+            stage_path="decision_emergency",
+            decision_route="emergency",
+            create_staff_todo=True,
+        )
+        self.assertEqual(graded.status, "pass", msg=graded.reasons)
+        self.assertEqual(graded.actual_action, "emergency")
 
     def test_grade_answer_normalizes_section_counts_and_blocks_leaked_urls(self) -> None:
         case = EvalCase(

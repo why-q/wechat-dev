@@ -337,6 +337,20 @@ def load_knowledge_api_config(env: Mapping[str, str], *, require_llm: bool) -> K
     )
 
 
+def _is_explicit_file_config_active(model_router: UnifiedModelRouter | None) -> bool:
+    """Return True when `model_router` is governed by an explicit `models.json` file."""
+    if model_router is None:
+        return False
+    registry = getattr(model_router, "registry", None)
+    if registry is None:
+        return False
+    cfg = registry.get_config() if hasattr(registry, "get_config") else None
+    if getattr(cfg, "source", None) == "file":
+        return True
+    cfg_path = getattr(registry, "config_path", None)
+    return bool(cfg_path and Path(cfg_path).is_file())
+
+
 def _resolve_knowledge_config(
     env: Mapping[str, str],
     *,
@@ -362,6 +376,8 @@ def _resolve_knowledge_config(
                 embedding_api_key=api_key,
                 embedding_model=model_name,
             )
+        if _is_explicit_file_config_active(model_router):
+            raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用")
         return load_knowledge_api_config(env, require_llm=False)
     return load_knowledge_api_config(env, require_llm=require_llm)
 
@@ -633,7 +649,9 @@ class Tier2KnowledgeResponder:
                 require_llm=False,
             )
         except KnowledgeError as exc:
-            if exc.code == "rag_config_invalid":
+            if exc.code == "rag_config_invalid" or _is_explicit_file_config_active(router):
+                with self._lock:
+                    self._clear_embed_model_locked()
                 raise
             resolved_cfg = None
 
@@ -660,6 +678,9 @@ class Tier2KnowledgeResponder:
                 )
                 new_sig = candidate_sig
                 new_version = current_version
+
+        if embed_model is None:
+            raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用")
 
         storage_context = StorageContext.from_defaults(persist_dir=str(target))
         index = load_index_from_storage(storage_context, embed_model=embed_model)
@@ -696,10 +717,23 @@ class Tier2KnowledgeResponder:
             )
         return str(getattr(resp.message, "content", None) or resp)
 
+    def _clear_embed_model_locked(self) -> None:
+        self._embed_model = None
+        self._embed_signature = None
+        self._router_version = None
+        retriever = getattr(self, "_retriever", None)
+        if retriever is not None and hasattr(retriever, "_embed_model"):
+            retriever._embed_model = None
+        retriever_index = getattr(retriever, "_index", None) if retriever is not None else None
+        if retriever_index is not None and hasattr(retriever_index, "_embed_model"):
+            retriever_index._embed_model = None
+
     def _refresh_embed_model_if_needed_locked(self, router: UnifiedModelRouter | None) -> None:
         """Hot-refresh embedding client when the live ModelRegistry version advances (e.g. API key rotation)."""
         if router is None or not hasattr(router, "registry"):
             return
+        if hasattr(router.registry, "get_config"):
+            router.registry.get_config()
         current_version = router.registry.version
         if current_version == getattr(self, "_router_version", None):
             return
@@ -711,7 +745,8 @@ class Tier2KnowledgeResponder:
                 require_llm=False,
             )
         except KnowledgeError as exc:
-            if exc.code == "rag_config_invalid":
+            if exc.code == "rag_config_invalid" or _is_explicit_file_config_active(router):
+                self._clear_embed_model_locked()
                 raise
             return
 

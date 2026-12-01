@@ -1028,6 +1028,79 @@ class TestScorecardMarkdown(unittest.TestCase):
             self.assertTrue(report["passed"])
             self.assertEqual(captured_dyn, [dyn_corpus])
 
+    def test_disabled_models_json_embedding_blocks_retrieval_and_e2e_env_fallback(self) -> None:
+        from support_backend.eval_runner import (
+            _build_retrieval_retriever,
+            _maybe_build_knowledge_responder,
+        )
+        from support_backend.knowledge import KnowledgeError
+        from support_backend.llm_client import UnifiedModelRouter
+        from support_backend.model_config import (
+            SLOT_RAG_EMBEDDING,
+            SLOT_TIER2_RAG_CHAT,
+            ModelRegistry,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            idx_dir = root / "index_v2"
+            idx_dir.mkdir()
+            (idx_dir / "docstore.json").write_text("{}", encoding="utf-8")
+
+            reg = ModelRegistry(root / "models.json", env={})
+            reg.upsert_provider(
+                provider_id="chat_p",
+                name="Chat",
+                protocol="openai_chat",
+                base_url="https://chat.example.com/v1",
+                api_key="sk-chat-active",
+                enabled=True,
+            )
+            reg.upsert_model(
+                {
+                    "id": "chat_m",
+                    "provider_id": "chat_p",
+                    "model_name": "chat-v1",
+                    "capabilities": ["chat"],
+                    "enabled": True,
+                }
+            )
+            reg.update_slots(
+                {
+                    SLOT_TIER2_RAG_CHAT: {"primary": "chat_m", "fallbacks": []},
+                    SLOT_RAG_EMBEDDING: {"primary": "", "fallbacks": []},
+                }
+            )
+            router = UnifiedModelRouter(reg)
+            legacy_env = {
+                "RAG_EMBEDDING_API_BASE": "https://legacy-emb.example.com/v1",
+                "RAG_EMBEDDING_API_KEY": "sk-legacy-emb",
+                "RAG_EMBEDDING_MODEL": "legacy-emb",
+                "RAG_LLM_API_BASE": "https://legacy-llm.example.com/v1",
+                "RAG_LLM_API_KEY": "sk-legacy-llm",
+                "RAG_LLM_MODEL": "legacy-llm",
+            }
+
+            with self.assertRaises(KnowledgeError) as ctx:
+                _build_retrieval_retriever(
+                    index_dir=idx_dir,
+                    env=legacy_env,
+                    top_k=3,
+                    model_router=router,
+                )
+            self.assertEqual(ctx.exception.code, "rag_config_missing")
+
+            with patch(
+                "support_backend.eval_runner.Tier2KnowledgeResponder",
+                side_effect=AssertionError("Must not construct Tier2KnowledgeResponder when embedding slot disabled"),
+            ):
+                kr = _maybe_build_knowledge_responder(
+                    index_dir=idx_dir,
+                    env=legacy_env,
+                    model_router=router,
+                )
+            self.assertIsNone(kr)
+
 
 if __name__ == "__main__":
     unittest.main()
