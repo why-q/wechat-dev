@@ -323,7 +323,7 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertIn('<option value="systemone" selected>', html_out)
         self.assertIn('name="base_url" value="https://sysone.example.edu.cn/v1/systemone"', html_out)
         self.assertIn('name="default_timeout_seconds" value="3.5"', html_out)
-        self.assertIn('placeholder="编辑已有提供商时留空则保留原密钥"', html_out)
+        self.assertIn('placeholder="留空保留原密钥；修改 Base URL 域名或协议时需重新填写"', html_out)
 
         parser = _SecurityAndStructureParser()
         parser.feed(html_out)
@@ -559,6 +559,64 @@ class DashboardModelsRenderTests(unittest.TestCase):
             self.assertNotIn('value="inf"', html_out.lower())
             self.assertNotIn("temp=inf", html_out.lower())
             self.assertNotIn("temp=-inf", html_out.lower())
+
+    def test_custom_provider_first_ordering_open_flags_and_inline_custom_provider(self) -> None:
+        cfg = _sample_config(source="file")
+        html_default = render_models_config_page(cfg)
+
+        # Provider section appears first, followed by Model pool, then Business slots
+        pos_prov = html_default.index("提供商池（API 端点与密钥）")
+        pos_model = html_default.index("模型池与推理强度")
+        pos_slot = html_default.index("业务槽位主备组合")
+        self.assertLess(pos_prov, pos_model)
+        self.assertLess(pos_model, pos_slot)
+
+        # Action links open editors via query params (fixing pure-HTML <details> #hash limitation)
+        self.assertIn('href="/dashboard/admin/models?new_provider=1#provider-editor"', html_default)
+        self.assertIn('href="/dashboard/admin/models?new_model=1#model-editor"', html_default)
+        # Model table displays provider base_url and quick link to edit endpoint/key
+        self.assertIn("https://api.deepseek.example.com/v1", html_default)
+        self.assertIn("编辑端点/Key", html_default)
+
+        # Model editor supports inline custom provider option and fields
+        self.assertIn('value="__custom__"', html_default)
+        self.assertIn('name="custom_provider_name"', html_default)
+        self.assertIn('name="custom_provider_base_url"', html_default)
+        self.assertIn('name="custom_provider_api_key"', html_default)
+
+        # open_provider_editor & open_model_editor force editors open even when items exist
+        html_open = render_models_config_page(
+            cfg,
+            open_provider_editor=True,
+            open_model_editor=True,
+        )
+        self.assertIn('<details class="models-editor-details" id="provider-editor" open>', html_open)
+        self.assertIn('<details class="models-editor-details" id="model-editor" open>', html_open)
+
+        # env_fallback with existing env providers auto-opens provider editor for immediate customization
+        env_cfg = _sample_config(source="env_fallback")
+        html_env = render_models_config_page(env_cfg)
+        self.assertIn('<details class="models-editor-details" id="provider-editor" open>', html_env)
+
+        # Strict CSP/XSS audit & optional IDs / password-only inline API key
+        parser = _SecurityAndStructureParser()
+        parser.feed(html_open)
+        self.assertEqual(parser.forbidden_tags, [])
+        self.assertEqual(parser.inline_handlers, [])
+        self.assertEqual(parser.js_uris, [])
+        self.assertEqual(parser.inline_styles, [])
+
+        id_inputs = [attrs for tag, attrs in parser.tags if tag == "input" and attrs.get("name") == "id"]
+        self.assertEqual(len(id_inputs), 2)
+        for attrs in id_inputs:
+            self.assertNotIn("required", attrs)
+
+        inline_key_inputs = [
+            attrs for tag, attrs in parser.tags if tag == "input" and attrs.get("name") == "custom_provider_api_key"
+        ]
+        self.assertEqual(len(inline_key_inputs), 1)
+        self.assertEqual(inline_key_inputs[0].get("type"), "password")
+        self.assertNotIn("value", inline_key_inputs[0])
 
 
 if __name__ == "__main__":

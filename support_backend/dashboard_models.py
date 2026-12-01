@@ -28,6 +28,7 @@ from .model_config import (
 from .shared import escape_html, render_notice_html
 
 MODELS_BASE_PATH = "/dashboard/admin/models"
+CUSTOM_PROVIDER_SENTINEL = "__custom__"
 
 _PROTOCOL_LABELS: dict[str, str] = {
     "openai_chat": "OpenAI 兼容",
@@ -389,6 +390,52 @@ MODELS_EXTRA_CSS: str = """
   color: var(--body-ink);
 }
 
+.models-url-compact {
+  display: inline-block;
+  max-width: 240px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  color: var(--muted);
+}
+
+.models-inline-link {
+  color: var(--teal);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.models-inline-link:hover {
+  text-decoration: underline;
+}
+
+.models-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.models-inline-provider {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px dashed var(--rule-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.models-inline-provider > legend {
+  padding: 0 6px;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
 .models-actions {
   display: flex;
   flex-wrap: wrap;
@@ -610,7 +657,8 @@ MODELS_EXTRA_CSS: str = """
     font-size: 12px;
     font-weight: 600;
   }
-  .models-url {
+  .models-url,
+  .models-url-compact {
     max-width: 100%;
   }
   .models-form-actions,
@@ -711,9 +759,16 @@ def _render_page_header(
         '<section class="page-head page-head--compact models-page-head" aria-labelledby="models-page-title">'
         '<div class="page-title-group">'
         '<h1 id="models-page-title">模型与回退配置</h1>'
-        '<span class="updated-at">多提供商接入 · 主备故障转移 · 推理强度热生效</span>'
+        '<span class="updated-at">支持在页面直接自定义提供商、Base URL 与 API Key · 主备故障转移 · 推理强度热生效</span>'
         "</div>"
-        f'<div class="page-meta models-meta-bar">{"".join(meta_chips)}</div>'
+        '<div class="page-meta models-meta-bar">'
+        f'{"".join(meta_chips)}'
+        '<div class="models-quick-actions">'
+        f'<a class="button button--xs" href="{MODELS_BASE_PATH}?new_provider=1#provider-editor">新增自定义提供商</a>'
+        f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}?new_model=1#model-editor">新增模型</a>'
+        '<a class="button button--quiet button--xs" href="#slots-section">槽位组合</a>'
+        "</div>"
+        "</div>"
         "</section>"
     )
 
@@ -885,10 +940,10 @@ def _render_slots_section(
         )
 
     return (
-        '<section class="panel panel--span-12 models-section" aria-labelledby="models-slots-title">'
+        '<section class="panel panel--span-12 models-section" id="slots-section" aria-labelledby="models-slots-title">'
         '<div class="panel-head">'
         "<div>"
-        '<h2 id="models-slots-title">1. 业务槽位主备组合</h2>'
+        '<h2 id="models-slots-title">3. 业务槽位主备组合</h2>'
         '<p class="panel-note">按业务场景绑定主模型与最多 2 级故障转移回退链，保存后原子写入配置并即时热生效。</p>'
         "</div>"
         f'<span class="period-chip">共 {len(CANONICAL_SLOTS)} 个业务槽位</span>'
@@ -930,19 +985,22 @@ def _render_model_editor(
     )
 
     provider_options: list[str] = []
-    if not config.providers:
-        provider_options.append('<option value="">（请先在下方提供商池新增提供商）</option>')
-    else:
-        seen_provs: set[str] = set()
-        for prov in config.providers:
-            seen_provs.add(prov.id)
-            sel = " selected" if prov.id == provider_id else ""
-            opt_text = f"{prov.name} ({prov.id} · {_protocol_label(prov.protocol)})"
-            provider_options.append(f'<option value="{_esc(prov.id)}"{sel}>{_esc(opt_text)}</option>')
-        if provider_id and provider_id not in seen_provs:
-            provider_options.append(
-                f'<option value="{_esc(provider_id)}" selected>{_esc(provider_id)}（未找到）</option>'
-            )
+    seen_provs: set[str] = set()
+    for prov in config.providers:
+        seen_provs.add(prov.id)
+        sel = " selected" if prov.id == provider_id else ""
+        opt_text = f"{prov.name} ({prov.base_url} · {_protocol_label(prov.protocol)})"
+        provider_options.append(f'<option value="{_esc(prov.id)}"{sel}>{_esc(opt_text)}</option>')
+    if provider_id and provider_id not in seen_provs:
+        provider_options.append(
+            f'<option value="{_esc(provider_id)}" selected>{_esc(provider_id)}（未找到）</option>'
+        )
+    custom_selected = " selected" if (not config.providers and not provider_id) else ""
+    provider_options.append(
+        f'<option value="{_esc(CUSTOM_PROVIDER_SENTINEL)}"{custom_selected}>'
+        "+ 自定义新提供商（填写下方名称、Base URL 与 API Key）"
+        "</option>"
+    )
 
     cap_chips: list[str] = []
     for cap_val, cap_label in _CAPABILITY_OPTIONS:
@@ -964,7 +1022,7 @@ def _render_model_editor(
     )
     enabled_checked = " checked" if enabled else ""
     cancel_link = (
-        f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}#model-editor">取消编辑并切换为新建</a>'
+        f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}?new_model=1#model-editor">取消编辑并切换为新建</a>'
         if is_editing
         else ""
     )
@@ -975,24 +1033,25 @@ def _render_model_editor(
         f"<summary>{_esc(summary_title)}</summary>"
         f'<form class="models-editor-form" method="post" action="{MODELS_BASE_PATH}/model/save">'
         '<div class="models-editor-grid">'
-        '<label class="models-field">模型 ID'
-        f'<input class="form-control" name="id" value="{_esc(mid)}" required '
-        'pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}" maxlength="64" autocomplete="off" '
-        'placeholder="如 deepseek_chat_main">'
-        '<span class="models-field-hint">唯一标识；保持原 ID 保存即原地更新</span>'
-        "</label>"
         '<label class="models-field">显示名称'
         f'<input class="form-control" name="name" value="{_esc(name)}" required '
         'maxlength="120" autocomplete="off" placeholder="如 DeepSeek V3.2 主线路">'
+        "</label>"
+        '<label class="models-field">上游模型名 (model_name)'
+        f'<input class="form-control" name="model_name" value="{_esc(model_name)}" required '
+        'maxlength="128" autocomplete="off" placeholder="如 deepseek-chat / gpt-4.1-mini">'
         "</label>"
         '<label class="models-field">所属提供商'
         '<select class="form-control" name="provider_id" required>'
         f'{"".join(provider_options)}'
         "</select>"
+        '<span class="models-field-hint">可选已有提供商，或选「+ 自定义新提供商」在下方直接填写 Base URL 与 Key</span>'
         "</label>"
-        '<label class="models-field">上游模型名 (model_name)'
-        f'<input class="form-control" name="model_name" value="{_esc(model_name)}" required '
-        'maxlength="128" autocomplete="off" placeholder="如 deepseek-chat / gpt-4.1-mini">'
+        '<label class="models-field">模型 ID（选填）'
+        f'<input class="form-control" name="id" value="{_esc(mid)}" '
+        'pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}" maxlength="64" autocomplete="off" '
+        'placeholder="留空按模型名自动生成">'
+        '<span class="models-field-hint">唯一标识；留空自动生成，保持原 ID 保存即原地更新</span>'
         "</label>"
         '<label class="models-field">推理强度 (reasoning_effort)'
         '<select class="form-control" name="reasoning_effort">'
@@ -1022,6 +1081,40 @@ def _render_model_editor(
         "</div>"
         "</div>"
         "</div>"
+        '<fieldset class="models-inline-provider">'
+        "<legend>自定义新提供商（当上方选择「+ 自定义新提供商」时填写，保存模型时一并创建）</legend>"
+        '<div class="models-editor-grid">'
+        '<label class="models-field">自定义提供商名称'
+        '<input class="form-control" name="custom_provider_name" maxlength="120" autocomplete="off" '
+        'placeholder="如 OpenRouter / 硅基流动 / 自建网关">'
+        "</label>"
+        '<label class="models-field">接入协议'
+        '<select class="form-control" name="custom_provider_protocol">'
+        '<option value="openai_chat" selected>OpenAI 兼容 (openai_chat)</option>'
+        '<option value="systemone">SystemOne 决策协议 (systemone)</option>'
+        "</select>"
+        "</label>"
+        '<label class="models-field">提供商 ID（选填）'
+        '<input class="form-control" name="custom_provider_id" '
+        'pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}" maxlength="64" autocomplete="off" '
+        'placeholder="留空自动生成">'
+        "</label>"
+        "</div>"
+        '<div class="models-editor-grid">'
+        '<label class="models-field">自定义 Base URL'
+        '<input class="form-control" type="url" name="custom_provider_base_url" autocomplete="off" '
+        'placeholder="https://api.example.com/v1">'
+        "</label>"
+        '<label class="models-field">自定义 API Key'
+        '<input class="form-control" type="password" name="custom_provider_api_key" '
+        'autocomplete="new-password" placeholder="输入上游 API Key（如 sk-...）">'
+        "</label>"
+        '<label class="models-field">提供商默认超时秒数（选填）'
+        '<input class="form-control" type="number" name="custom_provider_timeout_seconds" '
+        'min="0.5" max="300" step="0.5" placeholder="留空默认 20s / SystemOne 3s">'
+        "</label>"
+        "</div>"
+        "</fieldset>"
         '<div class="models-checkbox-group">'
         '<span class="models-checkbox-title">模型能力标签（至少勾选一项）</span>'
         f'<div class="models-chip-row">{"".join(cap_chips)}</div>'
@@ -1040,6 +1133,7 @@ def _render_models_section(
     provider_map: dict[str, ProviderConfig],
     *,
     edit_model_id: str,
+    open_model_editor: bool = False,
 ) -> str:
     clean_edit_id = str(edit_model_id or "").strip()
     editing_model = config.model_map().get(clean_edit_id) if clean_edit_id else None
@@ -1047,7 +1141,7 @@ def _render_models_section(
     if not config.models:
         table_html = (
             '<p class="models-empty-state">'
-            "当前尚未配置任何模型。请先确认下方提供商已就绪，再在表单中创建模型。"
+            "当前尚未配置任何模型。可在上方新增提供商，或直接在下方表单内选「+ 自定义新提供商」一步创建。"
             "</p>"
         )
     else:
@@ -1055,10 +1149,13 @@ def _render_models_section(
         for model in config.models:
             prov = provider_map.get(model.provider_id)
             if prov is not None:
+                prov_edit_href = f"{MODELS_BASE_PATH}?edit_provider={_encode_query_value(prov.id)}#provider-editor"
                 prov_html = (
                     '<div class="models-cell-stack">'
                     f"<span>{_esc(prov.name)}</span>"
-                    f'<div class="models-badge-row">{_protocol_badge(prov.protocol)}</div>'
+                    f'<div class="models-badge-row">{_protocol_badge(prov.protocol)}'
+                    f'<a class="models-inline-link" href="{prov_edit_href}">编辑端点/Key</a></div>'
+                    f'<code class="models-url-compact">{_esc(prov.base_url)}</code>'
                     "</div>"
                 )
             else:
@@ -1153,7 +1250,7 @@ def _render_models_section(
     editor_html = _render_model_editor(
         config,
         editing_model=editing_model,
-        force_open=bool(clean_edit_id),
+        force_open=bool(clean_edit_id or open_model_editor),
     )
 
     return (
@@ -1161,11 +1258,11 @@ def _render_models_section(
         '<div class="panel-head">'
         "<div>"
         '<h2 id="models-pool-title">2. 模型池与推理强度</h2>'
-        '<p class="panel-note">管理各提供商下的具体模型、能力标签与推理强度参数，支持单模型一键连通测试。</p>'
+        '<p class="panel-note">管理各提供商下的具体模型、能力标签与推理强度参数；支持直接内联新建自定义提供商，并支持一键连通测试。</p>'
         "</div>"
         '<div class="panel-head-actions">'
         f'<span class="period-chip">共 {len(config.models)} 个模型</span>'
-        '<a class="button button--quiet button--xs" href="#model-editor">新增模型</a>'
+        f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}?new_model=1#model-editor">新增模型</a>'
         "</div>"
         "</div>"
         f"{table_html}"
@@ -1181,7 +1278,8 @@ def _render_provider_editor(
     force_open: bool,
 ) -> str:
     is_editing = editing_provider is not None
-    open_attr = " open" if (force_open or is_editing or not config.providers) else ""
+    is_env_fallback = str(config.source or "").strip().lower() != "file"
+    open_attr = " open" if (force_open or is_editing or not config.providers or is_env_fallback) else ""
 
     pid = editing_provider.id if is_editing else ""
     name = editing_provider.name if is_editing else ""
@@ -1198,19 +1296,24 @@ def _render_provider_editor(
     summary_title = (
         f"编辑提供商：{editing_provider.name} ({editing_provider.id})"
         if is_editing
-        else "新增提供商配置"
+        else "新增自定义提供商（Base URL 与 API Key）"
     )
     sel_openai = " selected" if protocol != "systemone" else ""
     sel_systemone = " selected" if protocol == "systemone" else ""
     key_required_attr = "" if is_editing else " required"
-    key_hint = (
-        f'当前已存密钥（已脱敏）：<code>{_esc(masked_hint or "已配置")}</code>；留空则保持不变'
+    key_placeholder = (
+        "留空保留原密钥；修改 Base URL 域名或协议时需重新填写"
         if is_editing
-        else "密钥将仅写入 0600 权限配置文件，页面永不明文回显"
+        else "输入上游 API Key（如 sk-...）"
+    )
+    key_hint = (
+        f'当前已存密钥（已脱敏）：<code>{_esc(masked_hint or "已配置")}</code>；仅改名称/超时/路径时留空保留，修改 Base URL 域名或协议时需重新填写'
+        if is_editing
+        else "直接在此填写 API Key；仅写入 0600 权限配置文件，页面永不明文回显"
     )
     enabled_checked = " checked" if enabled else ""
     cancel_link = (
-        f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}#provider-editor">取消编辑并切换为新建</a>'
+        f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}?new_provider=1#provider-editor">取消编辑并切换为新建</a>'
         if is_editing
         else ""
     )
@@ -1221,15 +1324,9 @@ def _render_provider_editor(
         f"<summary>{_esc(summary_title)}</summary>"
         f'<form class="models-editor-form" method="post" action="{MODELS_BASE_PATH}/provider/save">'
         '<div class="models-editor-grid">'
-        '<label class="models-field">提供商 ID'
-        f'<input class="form-control" name="id" value="{_esc(pid)}" required '
-        'pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}" maxlength="64" autocomplete="off" '
-        'placeholder="如 deepseek_official">'
-        '<span class="models-field-hint">唯一标识；保持原 ID 保存即原地更新</span>'
-        "</label>"
         '<label class="models-field">提供商名称'
         f'<input class="form-control" name="name" value="{_esc(name)}" required '
-        'maxlength="120" autocomplete="off" placeholder="如 DeepSeek 官方 API">'
+        'maxlength="120" autocomplete="off" placeholder="如 DeepSeek 官方 / OpenRouter / 硅基流动 / 自建网关">'
         "</label>"
         '<label class="models-field">接入协议'
         '<select class="form-control" name="protocol">'
@@ -1237,16 +1334,22 @@ def _render_provider_editor(
         f'<option value="systemone"{sel_systemone}>SystemOne 决策协议 (systemone)</option>'
         "</select>"
         "</label>"
+        '<label class="models-field">提供商 ID（选填）'
+        f'<input class="form-control" name="id" value="{_esc(pid)}" '
+        'pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}" maxlength="64" autocomplete="off" '
+        'placeholder="留空按名称或域名自动生成">'
+        '<span class="models-field-hint">唯一标识；留空自动生成，保持原 ID 保存即原地更新</span>'
+        "</label>"
         "</div>"
         '<div class="models-editor-grid models-editor-grid--wide">'
         '<label class="models-field">API Base URL'
         f'<input class="form-control" type="url" name="base_url" value="{_esc(base_url)}" required '
         'autocomplete="off" placeholder="https://api.example.com/v1">'
-        '<span class="models-field-hint">仅支持合法的 http(s) 地址，禁止内嵌账号密码或查询参数</span>'
+        '<span class="models-field-hint">支持任意合法 http(s) 地址，禁止内嵌账号密码或查询参数</span>'
         "</label>"
         '<label class="models-field">API Key'
         '<input class="form-control" type="password" name="api_key" autocomplete="new-password" '
-        f'placeholder="编辑已有提供商时留空则保留原密钥"{key_required_attr}>'
+        f'placeholder="{_esc(key_placeholder)}"{key_required_attr}>'
         f'<span class="models-field-hint">{key_hint}</span>'
         "</label>"
         "</div>"
@@ -1278,6 +1381,7 @@ def _render_providers_section(
     config: ModelsConfig,
     *,
     edit_provider_id: str,
+    open_provider_editor: bool = False,
 ) -> str:
     clean_edit_id = str(edit_provider_id or "").strip()
     editing_provider = config.provider_map().get(clean_edit_id) if clean_edit_id else None
@@ -1285,7 +1389,7 @@ def _render_providers_section(
     if not config.providers:
         table_html = (
             '<p class="models-empty-state">'
-            "当前尚未配置任何提供商。请先在下方表单中添加 OpenAI 兼容或 SystemOne 提供商。"
+            "当前尚未配置任何提供商。请直接在下方表单填写自定义提供商名称、Base URL 与 API Key。"
             "</p>"
         )
     else:
@@ -1351,19 +1455,19 @@ def _render_providers_section(
     editor_html = _render_provider_editor(
         config,
         editing_provider=editing_provider,
-        force_open=bool(clean_edit_id),
+        force_open=bool(clean_edit_id or open_provider_editor),
     )
 
     return (
         '<section class="panel panel--span-12 models-section" aria-labelledby="models-providers-title">'
         '<div class="panel-head">'
         "<div>"
-        '<h2 id="models-providers-title">3. 提供商池（API 端点与密钥）</h2>'
-        '<p class="panel-note">配置上游 API 端点与鉴权密钥；密钥落盘为 0600 权限且前端仅展示脱敏掩码。</p>'
+        '<h2 id="models-providers-title">1. 提供商池（API 端点与密钥）</h2>'
+        '<p class="panel-note">直接在页面自定义提供商、Base URL 与 API Key，无需改环境变量；密钥落盘为 0600 权限且前端仅展示脱敏掩码。</p>'
         "</div>"
         '<div class="panel-head-actions">'
         f'<span class="period-chip">共 {len(config.providers)} 个提供商</span>'
-        '<a class="button button--quiet button--xs" href="#provider-editor">新增提供商</a>'
+        f'<a class="button button--xs" href="{MODELS_BASE_PATH}?new_provider=1#provider-editor">新增自定义提供商</a>'
         "</div>"
         "</div>"
         f"{table_html}"
@@ -1378,6 +1482,8 @@ def render_models_config_page(
     probe_result: Mapping[str, Any] | None = None,
     edit_provider_id: str = "",
     edit_model_id: str = "",
+    open_provider_editor: bool = False,
+    open_model_editor: bool = False,
     notice: str = "",
     notice_kind: str = "info",
     current_username: str = "admin",
@@ -1391,16 +1497,18 @@ def render_models_config_page(
     )
     notice_html = _render_notice(notice, notice_kind)
     probe_html = _render_probe_result_card(probe_result)
-    slots_html = _render_slots_section(config, provider_map)
+    providers_html = _render_providers_section(
+        config,
+        edit_provider_id=edit_provider_id,
+        open_provider_editor=open_provider_editor,
+    )
     models_html = _render_models_section(
         config,
         provider_map,
         edit_model_id=edit_model_id,
+        open_model_editor=open_model_editor,
     )
-    providers_html = _render_providers_section(
-        config,
-        edit_provider_id=edit_provider_id,
-    )
+    slots_html = _render_slots_section(config, provider_map)
 
     return (
         '<div class="models-page">'
@@ -1408,9 +1516,9 @@ def render_models_config_page(
         f"{notice_html}"
         f"{probe_html}"
         '<div class="dashboard-grid">'
-        f"{slots_html}"
-        f"{models_html}"
         f"{providers_html}"
+        f"{models_html}"
+        f"{slots_html}"
         "</div>"
         "</div>"
     )

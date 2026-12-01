@@ -428,6 +428,159 @@ class TestDashboardModelsRoutes(unittest.TestCase):
             self.assertIsNone(responder.knowledge_responder)
             self.assertEqual(len(init_calls), calls_before)
 
+    def test_custom_provider_without_id_inline_model_provider_and_friendly_errors(self) -> None:
+        # 1. Query params ?new_provider=1 and ?new_model=1 open editors even when items exist
+        r_p = self.client.post(
+            "/dashboard/admin/models/provider/save",
+            headers=self.admin_headers,
+            data={
+                "id": "",
+                "name": "硅基流动",
+                "protocol": "openai_chat",
+                "base_url": "https://api.siliconflow.cn/v1",
+                "api_key": "sk-sf-direct-secret-9999",
+                "default_timeout_seconds": "20",
+                "enabled": "1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_p.status_code, 303)
+        self.assertIn("result=provider-saved", r_p.headers["location"])
+        self.assertEqual(stat.S_IMODE(os.stat(self.cfg_path).st_mode), 0o600)
+        cfg = self.registry.get_config()
+        self.assertIn("prov_api_siliconflow_cn", cfg.provider_map())
+
+        page_new_p = self.client.get("/dashboard/admin/models?new_provider=1", headers=self.admin_headers)
+        self.assertEqual(page_new_p.status_code, 200)
+        self.assertIn('<details class="models-editor-details" id="provider-editor" open>', page_new_p.text)
+        self.assertNotIn("sk-sf-direct-secret-9999", page_new_p.text)
+        self.assertIn("sk-s••••9999", page_new_p.text)
+
+        page_new_m = self.client.get("/dashboard/admin/models?new_model=1", headers=self.admin_headers)
+        self.assertEqual(page_new_m.status_code, 200)
+        self.assertIn('<details class="models-editor-details" id="model-editor" open>', page_new_m.text)
+
+        # 2. Changing base_url origin without re-entering API key returns friendly Chinese error
+        r_origin_err = self.client.post(
+            "/dashboard/admin/models/provider/save",
+            headers=self.admin_headers,
+            data={
+                "id": "prov_api_siliconflow_cn",
+                "name": "硅基流动新域名",
+                "protocol": "openai_chat",
+                "base_url": "https://alt.siliconflow.cn/v1",
+                "api_key": "",
+                "default_timeout_seconds": "20",
+                "enabled": "1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_origin_err.status_code, 303)
+        self.assertIn("result=error", r_origin_err.headers["location"])
+        err_page = self.client.get(r_origin_err.headers["location"], headers=self.admin_headers)
+        self.assertIn("重新填写 API Key", err_page.text)
+
+        # 3. Re-entering new API key when changing base_url succeeds immediately
+        r_origin_ok = self.client.post(
+            "/dashboard/admin/models/provider/save",
+            headers=self.admin_headers,
+            data={
+                "id": "prov_api_siliconflow_cn",
+                "name": "硅基流动新域名",
+                "protocol": "openai_chat",
+                "base_url": "https://alt.siliconflow.cn/v1",
+                "api_key": "sk-sf-rotated-8888",
+                "default_timeout_seconds": "20",
+                "enabled": "1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_origin_ok.status_code, 303)
+        self.assertIn("result=provider-saved", r_origin_ok.headers["location"])
+        self.assertEqual(
+            self.registry.get_config().provider_map()["prov_api_siliconflow_cn"].base_url,
+            "https://alt.siliconflow.cn/v1",
+        )
+
+        # 4. Creating model + custom provider atomically in one POST /model/save
+        r_inline = self.client.post(
+            "/dashboard/admin/models/model/save",
+            headers=self.admin_headers,
+            data={
+                "id": "",
+                "name": "OpenRouter Claude",
+                "provider_id": "__custom__",
+                "model_name": "anthropic/claude-3.5-sonnet",
+                "cap": ["chat"],
+                "reasoning_effort": "default",
+                "reasoning_style": "openai_reasoning_effort",
+                "enabled": "1",
+                "custom_provider_name": "OpenRouter 自建",
+                "custom_provider_protocol": "openai_chat",
+                "custom_provider_id": "",
+                "custom_provider_base_url": "https://openrouter.ai/api/v1",
+                "custom_provider_api_key": "sk-or-inline-secret-7777",
+                "custom_provider_timeout_seconds": "25",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_inline.status_code, 303)
+        self.assertIn("result=model-provider-saved", r_inline.headers["location"])
+        cfg2 = self.registry.get_config()
+        self.assertIn("prov_openrouter", cfg2.provider_map())
+        self.assertEqual(cfg2.provider_map()["prov_openrouter"].api_key, "sk-or-inline-secret-7777")
+        self.assertEqual(
+            cfg2.model_map()["model_anthropic_claude_3_5_sonnet"].provider_id,
+            "prov_openrouter",
+        )
+        rendered = self.client.get(r_inline.headers["location"], headers=self.admin_headers)
+        self.assertIn("自定义提供商与模型配置已同时保存", rendered.text)
+        self.assertNotIn("sk-or-inline-secret-7777", rendered.text)
+        self.assertIn("sk-o••••7777", rendered.text)
+
+        # 5. Filling custom provider fields while keeping an existing provider selected fails closed
+        r_ambiguous = self.client.post(
+            "/dashboard/admin/models/model/save",
+            headers=self.admin_headers,
+            data={
+                "id": "m_ambig",
+                "name": "Ambiguous Model",
+                "provider_id": "prov_openrouter",
+                "model_name": "gpt-4o-mini",
+                "cap": ["chat"],
+                "enabled": "1",
+                "custom_provider_base_url": "https://other.example.com/v1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_ambiguous.status_code, 303)
+        self.assertIn("result=error", r_ambiguous.headers["location"])
+        self.assertNotIn("m_ambig", self.registry.get_config().model_map())
+
+        # 6. Invalid inline model rolls back without creating orphan provider
+        before_provs = set(self.registry.get_config().provider_map().keys())
+        r_bad_inline = self.client.post(
+            "/dashboard/admin/models/model/save",
+            headers=self.admin_headers,
+            data={
+                "id": "m_bad_sys1",
+                "name": "Bad Sys1",
+                "provider_id": "__custom__",
+                "model_name": "decision-model-preview",
+                "cap": ["chat"],
+                "enabled": "1",
+                "custom_provider_name": "Orphan SysOne",
+                "custom_provider_protocol": "systemone",
+                "custom_provider_id": "prov_should_not_exist",
+                "custom_provider_base_url": "https://sys1.example.com",
+                "custom_provider_api_key": "sk-sys1-secret-1111",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_bad_inline.status_code, 303)
+        self.assertIn("result=error", r_bad_inline.headers["location"])
+        self.assertEqual(set(self.registry.get_config().provider_map().keys()), before_provs)
+
 
 if __name__ == "__main__":
     unittest.main()
