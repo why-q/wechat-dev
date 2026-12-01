@@ -75,13 +75,18 @@ class _ASGIClient:
                 response_body.extend(message.get("body", b""))
 
         asyncio.run(self.app(scope, receive, send))
-        response_headers = {
-            key.decode("latin-1").lower(): value.decode("latin-1")
-            for key, value in response_start.get("headers", [])
-        }
+        response_headers: dict[str, str] = {}
+        set_cookies: list[str] = []
+        for key, value in response_start.get("headers", []):
+            k = key.decode("latin-1").lower()
+            v = value.decode("latin-1")
+            if k == "set-cookie":
+                set_cookies.append(v)
+            response_headers[k] = v
         return SimpleNamespace(
             status_code=response_start["status"],
             headers=response_headers,
+            set_cookies=set_cookies,
             text=response_body.decode("utf-8", errors="replace"),
             content=bytes(response_body),
         )
@@ -1530,6 +1535,194 @@ console.log(JSON.stringify({ afterDark, afterLight, afterSystem }));
         # Verify _LIBRARIAN_TABS_SCRIPT toggles .urgent-banner and passes only=inbox when view=inbox
         self.assertIn("document.querySelectorAll('.urgent-banner')", _LIBRARIAN_TABS_SCRIPT)
         self.assertIn("fp.set('only','inbox')", _LIBRARIAN_TABS_SCRIPT)
+
+        # Behavioral test: changing page_size on view=inbox marks queueDirty and refreshes queue on tab switch
+        queue_dirty_harness = r"""
+const fs = require('fs');
+const src = fs.readFileSync(0, 'utf8');
+const fetched = [];
+const replacedUrls = [];
+const assignedUrls = [];
+const loc = {
+  href: 'https://dashboard.example/dashboard/librarian?view=inbox',
+  search: '?view=inbox',
+  assign(url) { assignedUrls.push(url); },
+};
+global.location = loc;
+global.history = {
+  replaceState(_s, _t, url) {
+    replacedUrls.push(url);
+    const u = new URL(url, loc.href);
+    loc.href = u.href;
+    loc.search = u.search;
+  },
+};
+function mkEl(attrs) {
+  const listeners = {};
+  const attrsMap = Object.assign({}, attrs || {});
+  const el = {
+    hidden: false,
+    value: attrsMap.value || '',
+    className: '',
+    innerHTML: '',
+    parentNode: null,
+    children: [],
+    firstChild: null,
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    getAttribute(k) { return k in attrsMap ? attrsMap[k] : null; },
+    setAttribute(k, v) { attrsMap[k] = String(v); if (k === 'href') el.href = String(v); },
+    removeAttribute(k) { delete attrsMap[k]; },
+    hasAttribute(k) { return k in attrsMap; },
+    addEventListener(ev, fn) { listeners[ev] = fn; },
+    trigger(ev, e) { if (listeners[ev]) listeners[ev](e); },
+    appendChild(c) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = el;
+      el.children.push(c);
+      el.firstChild = el.children[0] || null;
+      return c;
+    },
+    removeChild(c) {
+      const i = el.children.indexOf(c);
+      if (i >= 0) el.children.splice(i, 1);
+      c.parentNode = null;
+      el.firstChild = el.children[0] || null;
+    },
+    contains() { return false; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  if (attrsMap.href) el.href = attrsMap.href;
+  return el;
+}
+const linkAll = mkEl({ href: '/dashboard/librarian' });
+const linkCases = mkEl({ href: '/dashboard/librarian?view=cases' });
+const linkInbox = mkEl({ href: '/dashboard/librarian?view=inbox' });
+const ps20 = mkEl({ href: '/dashboard/librarian?view=inbox&page_size=20', 'data-page-size': '20' });
+ps20.closest = (sel) => (sel === 'a[data-page-size]' ? ps20 : null);
+const psInput = mkEl({ value: '50' });
+const nav = mkEl();
+nav.querySelectorAll = (sel) => (sel === 'a[href]' ? [linkAll, linkCases, linkInbox] : []);
+const q = mkEl();
+const cl = mkEl();
+const fb = mkEl();
+const ib = mkEl();
+const grid = mkEl();
+grid.querySelector = (sel) => {
+  if (sel === '.panel--queue-main') return q;
+  if (sel === '.panel--recent-closed') return cl;
+  return null;
+};
+const psCtrl = mkEl();
+psCtrl.querySelector = () => null;
+global.window = {
+  fetch(url) {
+    fetched.push(url);
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({
+        page_size: 20,
+        queue_html: '<section class="panel--queue-main"><div>updated-queue-20</div></section>',
+        inbox_html: '<section data-inbox-count="20" data-inbox-total="51"><div>updated-inbox-20</div></section>',
+      }),
+    });
+  },
+  DOMParser: function() {
+    this.parseFromString = (html) => {
+      const child = mkEl();
+      child.className = 'panel--queue-main';
+      child.innerHTML = html;
+      child.appendChild(mkEl());
+      return { body: { firstElementChild: child } };
+    };
+  },
+};
+global.fetch = global.window.fetch;
+global.DOMParser = global.window.DOMParser;
+global.document = {
+  getElementById(id) {
+    if (id === 'inbox') return ib;
+    if (id === 'feedback') return fb;
+    return null;
+  },
+  querySelector(sel) {
+    if (sel === '.view-tabs') return nav;
+    if (sel === '.dashboard-grid') return grid;
+    if (sel === '.page-size-control') return psCtrl;
+    if (sel === '.page-size-input') return psInput;
+    return null;
+  },
+  querySelectorAll(sel) {
+    if (sel.indexOf('.view-tabs a[href]') >= 0) return [linkAll, linkCases, linkInbox];
+    if (sel.indexOf('.page-size-presets') >= 0) return [ps20];
+    return [];
+  },
+};
+global.setTimeout = () => 1;
+global.clearTimeout = () => {};
+eval(src);
+(async () => {
+  // 1) Change page_size to 20 while on view=inbox -> fetches only=inbox and marks queueDirty=true
+  psCtrl.trigger('click', { target: ps20, button: 0, preventDefault() {} });
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  // 2) Switch to view=cases -> clears queueDirty and fetches only=queue with page_size=20
+  linkCases.trigger('click', { button: 0, preventDefault() {} });
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  // 3) Switch to view=all -> queueDirty is now false, so NO third fetch is issued
+  linkAll.trigger('click', { button: 0, preventDefault() {} });
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  console.log(JSON.stringify({ fetched, replacedUrls, assignedUrls, qHidden: q.hidden }));
+})();
+"""
+        qd_out = _json.loads(
+            subprocess.run(
+                [node_bin, "-e", queue_dirty_harness],
+                input=_LIBRARIAN_TABS_SCRIPT,
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=10,
+            ).stdout
+        )
+        self.assertEqual(qd_out["assignedUrls"], [])
+        self.assertEqual(len(qd_out["fetched"]), 2)
+        self.assertIn("only=inbox", qd_out["fetched"][0])
+        self.assertIn("page_size=20", qd_out["fetched"][0])
+        self.assertIn("only=queue", qd_out["fetched"][1])
+        self.assertIn("page_size=20", qd_out["fetched"][1])
+        self.assertIn("view=cases", qd_out["fetched"][1])
+
+    def test_explicit_page_size_clears_legacy_dashboard_cookie_path_in_both_routes(self) -> None:
+        for path in (
+            "/dashboard/librarian?page_size=20",
+            "/dashboard/librarian/lists-fragment?page_size=20",
+        ):
+            with self.subTest(path=path):
+                res = self.client.request(
+                    "GET",
+                    path,
+                    headers=self._request_headers("admin", "admin-test-password"),
+                )
+                self.assertEqual(res.status_code, 200)
+                cookies = res.set_cookies
+                self.assertTrue(
+                    any(
+                        c.startswith("library_dashboard_page_size=")
+                        and "Path=/dashboard;" in c
+                        and ("Max-Age=0" in c or "max-age=0" in c.lower())
+                        for c in cookies
+                    ),
+                    msg=f"expected legacy Path=/dashboard deletion cookie, got {cookies}",
+                )
+                self.assertTrue(
+                    any(
+                        c.startswith("library_dashboard_page_size=20;")
+                        and "Path=/dashboard/;" in c
+                        for c in cookies
+                    ),
+                    msg=f"expected scoped Path=/dashboard/ cookie, got {cookies}",
+                )
 
 
 if __name__ == "__main__":

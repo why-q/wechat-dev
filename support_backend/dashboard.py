@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, quote, urlsplit
 from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
+from .articles import ArticleArchiveError
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEFAULT_LIBRARIAN_PERMISSIONS,
@@ -33,6 +34,7 @@ from .auth import (
     PERM_VIEW_WORKBENCH,
     DashboardPrincipal,
     normalize_permissions,
+    valid_password,
     valid_username,
 )
 from .dashboard_charts import render_admin_overview
@@ -82,7 +84,6 @@ from .monitor import (
 from .notifications import (
     NOTIFICATION_SCRIPT,
     NOTIFICATION_SCRIPT_SHA256,
-    build_case_target_url,
     render_notification_sidebar_control,
     render_notification_toast_region,
 )
@@ -147,6 +148,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var q=grid?grid.querySelector('.panel--queue-main'):null;"
     "var fb=document.getElementById('feedback');"
     "var cl=grid?grid.querySelector('.panel--recent-closed'):null;"
+    "var queueDirty=false;"
     "if(nav&&grid&&q&&ib&&fb){"
     "var links=[].slice.call(nav.querySelectorAll('a[href]'));"
     "function getView(href){"
@@ -161,14 +163,18 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(getView(a.href)===v){a.setAttribute('aria-current','page');}else{a.removeAttribute('aria-current');}"
     "});"
     "document.querySelectorAll('input[name=\"view\"]').forEach(function(inp){inp.value=v;});"
+    "if(sc&&queueDirty&&typeof loadLists==='function'){"
+    "queueDirty=false;"
+    "loadLists({pageSize:curSize(),explicitSize:false,onlyQueue:true,casesPage:1,closedPage:1});"
+    "}"
     "}"
     "links.forEach(function(a){"
     "a.addEventListener('click',function(e){"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
     "e.preventDefault();"
     "var v=getView(a.href);"
-    "applyView(v);"
     "if(history.replaceState)history.replaceState(null,'',a.href);"
+    "applyView(v);"
     "});"
     "});"
     "}"
@@ -300,7 +306,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(history.replaceState)history.replaceState(null,'',pageUrl);"
     "var hit=listsCache[key];"
     "if(hit&&Date.now()-hit.ts<15000&&!opts.explicitSize){"
-    "if(!onlyInbox&&hit.data.queue_html)swapQueuePanel(hit.data.queue_html);"
+    "if(!onlyInbox&&hit.data.queue_html){swapQueuePanel(hit.data.queue_html);queueDirty=false;}"
     "if(!onlyQueue&&hit.data.inbox_html)swapFragment(hit.data.inbox_html,f);"
     "return;"
     "}"
@@ -317,11 +323,12 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}).then(function(data){"
     "if(myId!==listReqId)return;"
     "listsCache[key]={data:data,ts:Date.now()};"
-    "if(!onlyInbox&&data.queue_html)swapQueuePanel(data.queue_html);"
+    "if(!onlyInbox&&data.queue_html){swapQueuePanel(data.queue_html);queueDirty=false;}"
     "if(!onlyQueue&&data.inbox_html){"
     "cache[cacheKey(f,'','',String(sz))]={html:data.inbox_html,ts:Date.now()};"
     "swapFragment(data.inbox_html,f);"
     "}"
+    "if(onlyInbox&&opts.explicitSize)queueDirty=true;"
     "syncLinks(f);"
     "}).catch(function(err){"
     "if(err&&err.name==='AbortError')return;"
@@ -875,10 +882,18 @@ def _safe_next_path(value: str, *, default: str = "/dashboard/librarian") -> str
     return default
 
 
-def _plain_error(status_code: int, detail: str, *, challenge: str = "") -> PlainTextResponse:
+def _plain_error(
+    status_code: int,
+    detail: str,
+    *,
+    challenge: str = "",
+    extra_headers: Mapping[str, str] | None = None,
+) -> PlainTextResponse:
     headers = dict(_SECURITY_HEADERS)
     if challenge:
         headers["WWW-Authenticate"] = challenge
+    if extra_headers:
+        headers.update(extra_headers)
     return PlainTextResponse(detail, status_code=status_code, headers=headers)
 
 
@@ -893,7 +908,7 @@ def _responder_from_request(request: Request) -> Any:
 
 
 class _LoginRateLimiter:
-    """Per-router in-memory sliding-window failed-login rate limiter (by IP and username)."""
+    """Per-router in-memory sliding-window failed-login rate limiter (by IP and IP+username)."""
 
     def __init__(
         self,
@@ -917,43 +932,57 @@ class _LoginRateLimiter:
             self._buckets.pop(key, None)
         return hits
 
+    def _evict_if_full(self, ts: float, *, key_to_add: str) -> None:
+        if key_to_add in self._buckets or len(self._buckets) < self.max_keys:
+            return
+        cutoff = ts - self.window_seconds
+        stale = [k for k, v in self._buckets.items() if not v or v[-1] <= cutoff]
+        for k in stale:
+            self._buckets.pop(k, None)
+        if len(self._buckets) < self.max_keys:
+            return
+        # Evict oldest non-limited entries first, then oldest active bans, never wiping all bans.
+        victim = min(
+            self._buckets,
+            key=lambda k: (
+                1 if len(self._buckets[k]) >= self.max_failures else 0,
+                self._buckets[k][-1] if self._buckets[k] else float("-inf"),
+            ),
+        )
+        self._buckets.pop(victim, None)
+
     def is_limited(self, *, client_ip: str, username: str, now: float | None = None) -> bool:
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
             if client_ip and len(self._prune(f"ip:{client_ip}", ts)) >= self.max_failures:
                 return True
             clean_user = username.strip().lower()
-            if clean_user and len(self._prune(f"user:{clean_user}", ts)) >= self.max_failures:
+            if clean_user and len(self._prune(f"ip_user:{client_ip}:{clean_user}", ts)) >= self.max_failures:
                 return True
             return False
 
     def record_failure(self, *, client_ip: str, username: str, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
-            if len(self._buckets) >= self.max_keys:
-                cutoff = ts - self.window_seconds
-                stale = [k for k, v in self._buckets.items() if not v or v[-1] <= cutoff]
-                for k in stale:
-                    self._buckets.pop(k, None)
-                if len(self._buckets) >= self.max_keys:
-                    self._buckets.clear()
             if client_ip:
-                hits = self._prune(f"ip:{client_ip}", ts)
+                ip_key = f"ip:{client_ip}"
+                self._evict_if_full(ts, key_to_add=ip_key)
+                hits = self._prune(ip_key, ts)
                 hits.append(ts)
-                self._buckets[f"ip:{client_ip}"] = hits
+                self._buckets[ip_key] = hits
             clean_user = username.strip().lower()
             if clean_user:
-                hits = self._prune(f"user:{clean_user}", ts)
+                user_key = f"ip_user:{client_ip}:{clean_user}"
+                self._evict_if_full(ts, key_to_add=user_key)
+                hits = self._prune(user_key, ts)
                 hits.append(ts)
-                self._buckets[f"user:{clean_user}"] = hits
+                self._buckets[user_key] = hits
 
     def record_success(self, *, client_ip: str, username: str) -> None:
         with self._lock:
-            if client_ip:
-                self._buckets.pop(f"ip:{client_ip}", None)
             clean_user = username.strip().lower()
             if clean_user:
-                self._buckets.pop(f"user:{clean_user}", None)
+                self._buckets.pop(f"ip_user:{client_ip}:{clean_user}", None)
 
 
 def _client_ip_from_request(request: Request) -> str:
@@ -1158,7 +1187,12 @@ async def _authenticate_principal(
             return None, _plain_error(401, "invalid credentials", challenge=challenge)
         client_ip = _client_ip_from_request(request)
         if rate_limiter is not None and rate_limiter.is_limited(client_ip=client_ip, username=username):
-            return None, _plain_error(429, "too many failed login attempts")
+            retry_after = str(max(1, int(rate_limiter.window_seconds)))
+            return None, _plain_error(
+                429,
+                "too many failed login attempts",
+                extra_headers={"Retry-After": retry_after},
+            )
         principal = await asyncio.to_thread(
             _verify_credentials,
             username,
@@ -1700,6 +1734,7 @@ _PRESET_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "not-found": ("未找到该模板草稿。", "error"),
     "invalid": ("草稿字段格式无效，请检查后重试。", "error"),
     "no-dir": ("运行时动态模板目录未配置，无法写入发布。", "error"),
+    "write-error": ("写入动态模板文件失败（磁盘或权限异常），请检查目录权限后重试。", "error"),
 }
 
 
@@ -2188,6 +2223,8 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "已移除动态入库文档（若属 0. 向量库，已自动触发后台索引重建）。", "success"
     if result == "rebuild-started":
         return "已触发后台向量索引重建，完成后自动热重载线上检索器。", "info"
+    if result == "manifest-corrupt":
+        return "暂存区索引文件（manifest.json）损坏或无法读取，操作已中止，请管理员检查修复。", "error"
     if result == "not-found":
         return "未找到指定的文档或文件名不合法。", "error"
     return "", "info"
@@ -2390,6 +2427,7 @@ def create_dashboard_router(
         librarian_password=librarian_password,
     )
     login_rate_limiter = _LoginRateLimiter()
+    preset_publish_lock = asyncio.Lock()
     router = APIRouter()
 
     async def _auth(
@@ -2503,7 +2541,6 @@ def create_dashboard_router(
         err_code = request.query_params.get("err", "").strip()
         err_map = {
             "invalid": "账号或密码错误，或该账号已被停用。",
-            "rate-limited": "登录失败次数过多，请 5 分钟后再试。",
         }
         theme = _theme_from_request(request)
         current_path = _current_path_from_request(request, default="/dashboard/login")
@@ -2541,6 +2578,7 @@ def create_dashboard_router(
         client_ip = _client_ip_from_request(request)
         if login_rate_limiter.is_limited(client_ip=client_ip, username=username):
             theme = _theme_from_request(request)
+            retry_after = str(max(1, int(login_rate_limiter.window_seconds)))
             return _response(
                 render_login_page(
                     next_path=next_path or "/dashboard/librarian",
@@ -2554,7 +2592,7 @@ def create_dashboard_router(
                     script=_THEME_SWITCH_SCRIPT,
                 ),
                 status_code=429,
-                headers=_THEME_SECURITY_HEADERS,
+                headers={**_THEME_SECURITY_HEADERS, "Retry-After": retry_after},
             )
         principal = await asyncio.to_thread(
             _verify_credentials,
@@ -2650,18 +2688,6 @@ def create_dashboard_router(
             after_id=after_id,
             limit=limit,
         )
-        raw_items = payload.get("items")
-        if isinstance(raw_items, list):
-            for item in raw_items:
-                if not isinstance(item, dict):
-                    continue
-                cid = item.get("case_id")
-                target_url = str(item.get("target_url") or "")
-                if cid is not None and "focus_case=" not in target_url:
-                    try:
-                        item["target_url"] = build_case_target_url(int(cid))
-                    except (TypeError, ValueError, OverflowError):
-                        pass
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian")
@@ -2732,6 +2758,13 @@ def create_dashboard_router(
             headers=_LIBRARIAN_SECURITY_HEADERS,
         )
         if explicit_page_size:
+            resp.delete_cookie(
+                _PAGE_SIZE_COOKIE_NAME,
+                path="/dashboard",
+                secure=True,
+                httponly=True,
+                samesite="lax",
+            )
             resp.set_cookie(
                 _PAGE_SIZE_COOKIE_NAME,
                 str(page_size),
@@ -2872,6 +2905,13 @@ def create_dashboard_router(
         payload = await asyncio.to_thread(_build_payload)
         resp = JSONResponse(payload, headers=_SECURITY_HEADERS)
         if explicit_page_size:
+            resp.delete_cookie(
+                _PAGE_SIZE_COOKIE_NAME,
+                path="/dashboard",
+                secure=True,
+                httponly=True,
+                samesite="lax",
+            )
             resp.set_cookie(
                 _PAGE_SIZE_COOKIE_NAME,
                 str(page_size),
@@ -3288,12 +3328,15 @@ def create_dashboard_router(
         store = _store_from_request(request)
         _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
         clean_obsidian = fields.get("clean_obsidian", "").lower() in {"1", "true", "on", "yes"}
-        outcome = await asyncio.to_thread(
-            save_uploaded_markdown_files,
-            staged_dir,
-            uploads,
-            clean_obsidian=clean_obsidian,
-        )
+        try:
+            outcome = await asyncio.to_thread(
+                save_uploaded_markdown_files,
+                staged_dir,
+                uploads,
+                clean_obsidian=clean_obsidian,
+            )
+        except ArticleArchiveError:
+            return _redirect_rag("manifest-corrupt", tab="staged")
         if outcome["saved"] <= 0:
             return _redirect_rag("upload-empty", tab="staged")
         return _redirect_rag(
@@ -3315,10 +3358,14 @@ def create_dashboard_router(
             return _plain_error(400, "invalid form")
         filename = form.get("filename", "").strip()
         tab = form.get("tab", "staged").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "staged"
         store = _store_from_request(request)
         _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
-        deleted = await asyncio.to_thread(delete_staged_markdown_file, staged_dir, filename)
-        return _redirect_rag("deleted" if deleted else "not-found", tab=tab if tab in VALID_RAG_TABS else "staged")
+        try:
+            deleted = await asyncio.to_thread(delete_staged_markdown_file, staged_dir, filename)
+        except ArticleArchiveError:
+            return _redirect_rag("manifest-corrupt", tab=safe_tab)
+        return _redirect_rag("deleted" if deleted else "not-found", tab=safe_tab)
 
     @router.post("/dashboard/admin/rag/staged/delete-batch")
     async def admin_rag_delete_staged_batch(request: Request) -> Response:
@@ -3337,7 +3384,10 @@ def create_dashboard_router(
             return _redirect_rag("batch-empty", tab=safe_tab)
         store = _store_from_request(request)
         _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
-        deleted_count = await asyncio.to_thread(delete_staged_markdown_files, staged_dir, filenames)
+        try:
+            deleted_count = await asyncio.to_thread(delete_staged_markdown_files, staged_dir, filenames)
+        except ArticleArchiveError:
+            return _redirect_rag("manifest-corrupt", tab=safe_tab)
         if deleted_count <= 0:
             return _redirect_rag("batch-empty", tab=safe_tab)
         return _redirect_rag("batch-deleted", tab=safe_tab, deleted=deleted_count)
@@ -3361,15 +3411,18 @@ def create_dashboard_router(
         store = _store_from_request(request)
         manager = _rag_promotion_manager_from_request(request, store)
         catalog = _active_preset_catalog(request)
-        outcome = await asyncio.to_thread(
-            manager.promote_staged_files,
-            (filename,),
-            target=target,
-            actor=principal.username,
-            store=store,
-            preset_catalog=catalog,
-            preset_llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
-        )
+        try:
+            outcome = await asyncio.to_thread(
+                manager.promote_staged_files,
+                (filename,),
+                target=target,
+                actor=principal.username,
+                store=store,
+                preset_catalog=catalog,
+                preset_llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+            )
+        except ArticleArchiveError:
+            return _redirect_rag("manifest-corrupt", tab=safe_tab)
         if not outcome.ok:
             return _redirect_rag("promote-empty", tab=safe_tab)
         dest_tab = "tier2" if target == "tier2" else ("background" if target == "background" else safe_tab)
@@ -3394,15 +3447,18 @@ def create_dashboard_router(
         store = _store_from_request(request)
         manager = _rag_promotion_manager_from_request(request, store)
         catalog = _active_preset_catalog(request)
-        outcome = await asyncio.to_thread(
-            manager.promote_staged_files,
-            filenames,
-            target=target,
-            actor=principal.username,
-            store=store,
-            preset_catalog=catalog,
-            preset_llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
-        )
+        try:
+            outcome = await asyncio.to_thread(
+                manager.promote_staged_files,
+                filenames,
+                target=target,
+                actor=principal.username,
+                store=store,
+                preset_catalog=catalog,
+                preset_llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+            )
+        except ArticleArchiveError:
+            return _redirect_rag("manifest-corrupt", tab=safe_tab)
         if not outcome.ok:
             return _redirect_rag("promote-empty", tab=safe_tab)
         dest_tab = "tier2" if target == "tier2" else ("background" if target == "background" else safe_tab)
@@ -3509,12 +3565,15 @@ def create_dashboard_router(
         clean_name, _ = loaded
 
         if action == "save":
-            saved_ok, validation = await asyncio.to_thread(
-                save_edited_staged_markdown_file,
-                staged_dir,
-                clean_name,
-                markdown_content,
-            )
+            try:
+                saved_ok, validation = await asyncio.to_thread(
+                    save_edited_staged_markdown_file,
+                    staged_dir,
+                    clean_name,
+                    markdown_content,
+                )
+            except ArticleArchiveError:
+                return _redirect_rag("manifest-corrupt", tab=safe_tab)
             if validation is None:
                 return _redirect_rag("not-found", tab=safe_tab)
             if saved_ok:
@@ -3849,7 +3908,7 @@ def create_dashboard_router(
         password = (form.get("password") or [""])[0]
         role = (form.get("role") or ["librarian"])[0].strip().lower()
         perms = normalize_permissions(form.get("perm") or ())
-        if not valid_username(username) or len(password) < 6 or role not in ("admin", "librarian"):
+        if not valid_username(username) or not valid_password(password) or role not in ("admin", "librarian"):
             return _redirect_users("invalid")
         if username.lower() in _RESERVED_BOOTSTRAP_USERNAMES:
             return _redirect_users("reserved")
@@ -3934,9 +3993,12 @@ def create_dashboard_router(
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
         new_password = form.get("new_password", "")
-        if not valid_username(username) or len(new_password) < 6:
+        if not valid_username(username) or not valid_password(new_password):
             return _redirect_users("invalid")
-        ok = await asyncio.to_thread(store.set_dashboard_user_password, username, new_password)
+        try:
+            ok = await asyncio.to_thread(store.set_dashboard_user_password, username, new_password)
+        except ValueError:
+            return _redirect_users("invalid")
         return _redirect_users("pw-updated" if ok else "not-found")
 
     @router.get("/dashboard/presets")
@@ -3959,17 +4021,11 @@ def create_dashboard_router(
             if tab in ("draft", "published", "rejected")
             else []
         )
-        if hasattr(store, "count_preset_drafts_by_status"):
-            raw_status_counts = store.count_preset_drafts_by_status()
-            status_counts = {
-                s: max(0, int(raw_status_counts.get(s, 0)))
-                for s in ("draft", "published", "rejected")
-            }
-        else:
-            status_counts = {
-                s: len(store.list_preset_drafts(status=s, limit=1000))
-                for s in ("draft", "published", "rejected")
-            }
+        raw_status_counts = store.count_preset_drafts_by_status()
+        status_counts = {
+            s: max(0, int(raw_status_counts.get(s, 0)))
+            for s in ("draft", "published", "rejected")
+        }
         catalog = _active_preset_catalog(request)
         notice, notice_kind = _PRESET_RESULT_NOTICES.get(
             request.query_params.get("result", "").strip().lower(),
@@ -4029,12 +4085,12 @@ def create_dashboard_router(
         if intent in ("publish", "reject") and not principal.has_permission(PERM_REVIEW_PRESET):
             return _plain_error(403, "preset review permission required")
 
-        existing = store.get_preset_draft(draft_id)
-        if existing is None or existing.get("status") != "draft":
-            return _redirect_presets("not-found", tab="draft")
-
         if intent == "reject":
-            store.reject_preset_draft(draft_id, reviewed_by=principal.username)
+            async with preset_publish_lock:
+                existing = store.get_preset_draft(draft_id)
+                if existing is None or existing.get("status") != "draft":
+                    return _redirect_presets("not-found", tab="draft")
+                store.reject_preset_draft(draft_id, reviewed_by=principal.username)
             return _redirect_presets("rejected", tab="rejected")
 
         mode = form.get("mode", "create").strip().lower()
@@ -4050,16 +4106,20 @@ def create_dashboard_router(
         applicability = form.get("applicability", "").strip()
         body = form.get("body", "").strip()
 
-        updated = store.update_preset_draft(
-            draft_id,
-            mode=mode,
-            target_preset_id=target_preset_id if mode == "merge" else "",
-            preset_id=preset_id,
-            title=title,
-            aliases=aliases,
-            applicability=applicability,
-            body=body,
-        )
+        async with preset_publish_lock:
+            existing = store.get_preset_draft(draft_id)
+            if existing is None or existing.get("status") != "draft":
+                return _redirect_presets("not-found", tab="draft")
+            updated = store.update_preset_draft(
+                draft_id,
+                mode=mode,
+                target_preset_id=target_preset_id if mode == "merge" else "",
+                preset_id=preset_id,
+                title=title,
+                aliases=aliases,
+                applicability=applicability,
+                body=body,
+            )
         if updated is None:
             return _redirect_presets("not-found", tab="draft")
 
@@ -4080,54 +4140,58 @@ def create_dashboard_router(
             catalog=catalog,
             llm_fn=effective_auditor_fn,
         )
-        current = store.get_preset_draft(draft_id)
-        if current is None:
-            return _redirect_presets("not-found", tab="draft")
-        if not _preset_draft_unchanged(current, updated):
-            return _redirect_presets("conflict", tab="draft")
+        async with preset_publish_lock:
+            current = store.get_preset_draft(draft_id)
+            if current is None:
+                return _redirect_presets("not-found", tab="draft")
+            if not _preset_draft_unchanged(current, updated):
+                return _redirect_presets("conflict", tab="draft")
 
-        reviewed = store.set_preset_draft_review(
-            draft_id,
-            ai_review_status="passed" if audit.passed else "rejected",
-            reasons=audit.reasons,
-            suggestion=audit.suggestion,
-            reviewed_by=principal.username,
-            expected_updated_at_epoch=float(updated["updated_at_epoch"]),
-        )
-        if reviewed is None:
-            return _redirect_presets("conflict", tab="draft")
-        if not audit.passed:
-            return _redirect_presets("ai-rejected", tab="draft")
+            reviewed = store.set_preset_draft_review(
+                draft_id,
+                ai_review_status="passed" if audit.passed else "rejected",
+                reasons=audit.reasons,
+                suggestion=audit.suggestion,
+                reviewed_by=principal.username,
+                expected_updated_at_epoch=float(updated["updated_at_epoch"]),
+            )
+            if reviewed is None:
+                return _redirect_presets("conflict", tab="draft")
+            if not audit.passed:
+                return _redirect_presets("ai-rejected", tab="draft")
 
-        dynamic_dir = _dynamic_presets_dir(request, store)
-        if dynamic_dir is None:
-            return _redirect_presets("no-dir", tab="draft")
+            dynamic_dir = _dynamic_presets_dir(request, store)
+            if dynamic_dir is None:
+                return _redirect_presets("no-dir", tab="draft")
 
-        latest = store.get_preset_draft(draft_id)
-        if latest is None:
-            return _redirect_presets("not-found", tab="draft")
-        if not _preset_draft_unchanged(latest, reviewed):
-            return _redirect_presets("conflict", tab="draft")
+            latest = store.get_preset_draft(draft_id)
+            if latest is None:
+                return _redirect_presets("not-found", tab="draft")
+            if not _preset_draft_unchanged(latest, reviewed):
+                return _redirect_presets("conflict", tab="draft")
 
-        await asyncio.to_thread(
-            write_dynamic_preset,
-            dynamic_dir,
-            preset_id=preset_id,
-            title=title,
-            aliases=aliases,
-            applicability=applicability,
-            body=body,
-        )
-        responder = _responder_from_request(request)
-        if responder is not None and hasattr(responder, "reload_presets"):
-            await asyncio.to_thread(responder.reload_presets)
-        published = store.mark_preset_draft_published(
-            draft_id,
-            reviewed_by=principal.username,
-            expected_updated_at_epoch=float(reviewed["updated_at_epoch"]),
-        )
-        if published is None:
-            return _redirect_presets("conflict", tab="draft")
+            try:
+                await asyncio.to_thread(
+                    write_dynamic_preset,
+                    dynamic_dir,
+                    preset_id=preset_id,
+                    title=title,
+                    aliases=aliases,
+                    applicability=applicability,
+                    body=body,
+                )
+            except OSError:
+                return _redirect_presets("write-error", tab="draft")
+            responder = _responder_from_request(request)
+            if responder is not None and hasattr(responder, "reload_presets"):
+                await asyncio.to_thread(responder.reload_presets)
+            published = store.mark_preset_draft_published(
+                draft_id,
+                reviewed_by=principal.username,
+                expected_updated_at_epoch=float(reviewed["updated_at_epoch"]),
+            )
+            if published is None:
+                return _redirect_presets("conflict", tab="draft")
         return _redirect_presets("published", tab="published")
 
     async def mutate_allowlist(request: Request, *, operation: str) -> Response:
@@ -4245,11 +4309,21 @@ def create_dashboard_router(
 
         existing = getattr(request.app.state, "eval_workspace", None)
         if isinstance(existing, EvalWorkspace):
-            if store is not None or responder is not None or (runtime_index_dir / "docstore.json").is_file():
-                existing.index_dir = resolved_index_dir
-                existing.runtime_index_dir = runtime_index_dir
-                existing.dynamic_corpus_dir = dynamic_corpus_dir
+            if getattr(request.app.state, "_eval_workspace_managed", False):
+                if store is not None or responder is not None or (runtime_index_dir / "docstore.json").is_file():
+                    with existing._lock:
+                        existing.runtime_index_dir = runtime_index_dir
+                        existing.dynamic_corpus_dir = dynamic_corpus_dir
             return existing
+
+        static_index_dir = resolved_index_dir
+        if static_index_dir == runtime_index_dir:
+            static_index_raw = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
+            static_index_dir = Path(static_index_raw) if static_index_raw else (root / "rag-poc" / "index_v2")
+            if not static_index_dir.is_absolute() and not static_index_dir.exists():
+                candidate_static = root / static_index_dir
+                if candidate_static.exists():
+                    static_index_dir = candidate_static
 
         _, model_router = _model_registry_and_router_from_request(request)
         static_cases_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
@@ -4276,14 +4350,30 @@ def create_dashboard_router(
             runtime_dir=runtime_dir,
             corpus_dir=resolved_corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,
-            index_dir=resolved_index_dir,
+            index_dir=static_index_dir,
             runtime_index_dir=runtime_index_dir,
             dynamic_presets_dir=dyn_presets,
             db_path=db_path,
             model_router=model_router,
         )
         request.app.state.eval_workspace = ws
+        request.app.state._eval_workspace_managed = True
         return ws
+
+    def _count_eval_report_files(ws: EvalWorkspace) -> int:
+        reports_dir = getattr(ws, "reports_dir", None)
+        if not isinstance(reports_dir, Path) or not reports_dir.is_dir():
+            return 0
+        return min(20, sum(1 for _ in reports_dir.glob("*.json")))
+
+    def _count_eval_cached_candidates(ws: EvalWorkspace) -> int:
+        cand_path = getattr(ws, "candidates_path", None)
+        if not isinstance(cand_path, Path) or not cand_path.is_file():
+            return 0
+        try:
+            return sum(1 for line in cand_path.read_text(encoding="utf-8").splitlines() if line.strip())
+        except OSError:
+            return 0
 
     def _redirect_eval(
         result: str,
@@ -4382,36 +4472,23 @@ def create_dashboard_router(
                 dynamic_presets_dir=ws.dynamic_presets_dir,
             )
             corpus_gap_warnings = validation.corpus_gap_warnings
-        def _count_report_files() -> int:
-            reports_dir = getattr(ws, "reports_dir", None)
-            if not isinstance(reports_dir, Path) or not reports_dir.is_dir():
-                return 0
-            return min(20, sum(1 for _ in reports_dir.glob("*.json")))
-
-        def _count_cached_candidates() -> int:
-            cand_path = getattr(ws, "candidates_path", None)
-            if not isinstance(cand_path, Path) or not cand_path.is_file():
-                return 0
-            try:
-                return sum(1 for line in cand_path.read_text(encoding="utf-8").splitlines() if line.strip())
-            except OSError:
-                return 0
-
         if tab == "runs":
-            history_reports = await asyncio.to_thread(ws.list_reports, limit=20)
+            history_reports: Sequence[Mapping[str, Any]] = await asyncio.to_thread(ws.list_reports, limit=20)
+            history_count: int | None = None
             active_report = await asyncio.to_thread(ws.load_report, report_id or None)
             running_job = ws.get_running_job()
         else:
-            report_count = await asyncio.to_thread(_count_report_files)
-            history_reports = [{} for _ in range(report_count)]
+            history_reports = ()
+            history_count = await asyncio.to_thread(_count_eval_report_files, ws)
             active_report = None
             running_job = None
 
         if tab == "candidates":
-            candidates = await asyncio.to_thread(ws.load_cached_candidates)
+            candidates: Sequence[Mapping[str, Any]] = await asyncio.to_thread(ws.load_cached_candidates)
+            candidates_count: int | None = None
         else:
-            cand_count = await asyncio.to_thread(_count_cached_candidates)
-            candidates = [{} for _ in range(cand_count)]
+            candidates = ()
+            candidates_count = await asyncio.to_thread(_count_eval_cached_candidates, ws)
 
         prefill_case: dict[str, Any] | None = None
         prefill_q = (request.query_params.get("prefill_q") or "").strip()
@@ -4461,12 +4538,14 @@ def create_dashboard_router(
             active_tab=tab,
             active_report=active_report,
             history_reports=history_reports,
+            history_count=history_count,
             running_job=running_job,
             cases=cases,
             custom_case_ids=custom_ids,
             corpus_gap_warnings=corpus_gap_warnings,
             sandbox_form_defaults=sandbox_defaults,
             candidates=candidates,
+            candidates_count=candidates_count,
             prefill_case=prefill_case,
             split_filter=split_filter,
             category_filter=category_filter,
@@ -4662,13 +4741,17 @@ def create_dashboard_router(
             knowledge_responder=kr,
         )
         cases, custom_ids = await asyncio.to_thread(ws.load_merged_cases, split="all")
+        history_count = await asyncio.to_thread(_count_eval_report_files, ws)
+        candidates_count = await asyncio.to_thread(_count_eval_cached_candidates, ws)
         main_html = render_eval_workbench(
             active_tab="sandbox",
+            history_count=history_count,
             cases=cases,
             custom_case_ids=custom_ids,
             corpus_gap_warnings=(),
             sandbox_result=sandbox_result,
             sandbox_form_defaults=dict(form),
+            candidates_count=candidates_count,
             notice="沙盒试跑已完成（全流程隔离临时库，未写入生产库且未向微信发信）。",
             notice_kind="info",
             current_username=principal.username,

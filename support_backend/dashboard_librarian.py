@@ -113,7 +113,7 @@ def _safe_case_id(raw: object) -> str:
 
 
 def _default_micro_bar(segments: Sequence[tuple[str, float]]) -> str:
-    return render_micro_bar(list(segments))
+    return render_micro_bar(list(segments), normalize=False)
 
 
 def _default_sparkline(values: Sequence[int | float]) -> str:

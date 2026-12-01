@@ -835,6 +835,17 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertIn('<option value="holdout">holdout · 冻结验收集 (0 题)</option>', empty_html)
         self.assertIn('<option value="all">all · 全量 0 题</option>', empty_html)
 
+    def test_explicit_history_and_candidates_count_badges(self) -> None:
+        html_out = render_eval_workbench(
+            active_tab="sandbox",
+            history_reports=(),
+            history_count=7,
+            candidates=(),
+            candidates_count=12,
+        )
+        self.assertIn('评测执行与报告 <span class="view-tab-count">7</span>', html_out)
+        self.assertIn('线上失败样本回流 <span class="view-tab-count">12</span>', html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

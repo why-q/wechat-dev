@@ -3002,6 +3002,7 @@ def render_eval_workbench(
     active_tab: str = "runs",
     active_report: Mapping[str, Any] | None = None,
     history_reports: Sequence[Mapping[str, Any]] = (),
+    history_count: int | None = None,
     running_job: Mapping[str, Any] | None = None,
     cases: Sequence[EvalCase] = (),
     custom_case_ids: set[str] | frozenset[str] = frozenset(),
@@ -3009,6 +3010,7 @@ def render_eval_workbench(
     sandbox_result: Mapping[str, Any] | None = None,
     sandbox_form_defaults: Mapping[str, str] | None = None,
     candidates: Sequence[Mapping[str, Any]] = (),
+    candidates_count: int | None = None,
     prefill_case: Mapping[str, Any] | None = None,
     split_filter: str = "all",
     category_filter: str = "all",
@@ -3035,13 +3037,21 @@ def render_eval_workbench(
         "</section>"
     )
 
-    history_count = sum(1 for h in history_reports if isinstance(h, Mapping))
-    cand_count = sum(1 for c in candidates if isinstance(c, Mapping))
+    resolved_history_count = (
+        max(0, int(history_count))
+        if history_count is not None
+        else sum(1 for h in history_reports if isinstance(h, Mapping))
+    )
+    resolved_cand_count = (
+        max(0, int(candidates_count))
+        if candidates_count is not None
+        else sum(1 for c in candidates if isinstance(c, Mapping))
+    )
     tabs_spec: tuple[tuple[str, str, str, int | None], ...] = (
-        ("runs", "/dashboard/eval?tab=runs", "评测执行与报告", history_count),
+        ("runs", "/dashboard/eval?tab=runs", "评测执行与报告", resolved_history_count),
         ("cases", "/dashboard/eval?tab=cases", "基准题库管理", len(cases)),
         ("sandbox", "/dashboard/eval?tab=sandbox", "单题沙盒试跑", None),
-        ("candidates", "/dashboard/eval?tab=candidates", "线上失败样本回流", cand_count),
+        ("candidates", "/dashboard/eval?tab=candidates", "线上失败样本回流", resolved_cand_count),
     )
     tab_links: list[str] = []
     for key, href, label, cnt in tabs_spec:

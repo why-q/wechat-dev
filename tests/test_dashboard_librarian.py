@@ -629,6 +629,24 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn('<input type="hidden" name="page_size" value="20">', html_out)
         self.assertIn('<input type="hidden" name="inbox_page" value="2">', html_out)
 
+    def test_single_segment_micro_bar_preserves_true_percentage_width(self):
+        from support_backend.dashboard_charts import render_micro_bar
+        from support_backend.dashboard_librarian import _default_micro_bar
+
+        bar_5 = _default_micro_bar([("c-green", 5.0)])
+        self.assertIn('style="--w: 5.0%"', bar_5)
+        self.assertNotIn('style="--w: 100.0%"', bar_5)
+
+        # Clamped to 0..100 when normalize=False, while default normalize=True keeps proportional 100%
+        self.assertIn('style="--w: 100.0%"', _default_micro_bar([("c-rust", 150.0)]))
+        self.assertIn('style="--w: 100.0%"', render_micro_bar([("c-green", 5.0)], normalize=True))
+
+        analytics = _sample_analytics()
+        analytics["today"] = {"created": 20, "closed": 1, "close_rate_pct": 5.0}
+        analytics["longest_wait"] = {"minutes": 6, "created_hm": "10:00", "summary": "短等待测试"}
+        html_out = render_librarian_workbench(analytics, inbox_html="")
+        self.assertIn('<span class="c-green" style="--w: 5.0%"></span>', html_out)
+
 
 if __name__ == "__main__":
     unittest.main()
