@@ -244,7 +244,7 @@ CREATE TABLE IF NOT EXISTS feedback_records (
     created_at_utc TEXT NOT NULL,
     content TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'recorded',
-    staff_note TEXT NOT NULL DEFAULT ''
+    staff_note TEXT NOT NULL DEFAULT ''  -- rendered in dashboard_librarian.py; kept for prod DB compatibility
 );
 
 CREATE TABLE IF NOT EXISTS staff_cases (
@@ -411,7 +411,7 @@ CREATE TABLE IF NOT EXISTS clarification_states (
     original_batch_id INTEGER REFERENCES merge_batches(batch_id),
     original_question TEXT NOT NULL,
     clarify_prompt TEXT NOT NULL,
-    attempt_count INTEGER NOT NULL DEFAULT 1,
+    attempt_count INTEGER NOT NULL DEFAULT 1,  -- exposed on ClarificationSnapshot; kept for prod DB compatibility
     asked_at_epoch REAL NOT NULL,
     asked_at_utc TEXT NOT NULL,
     expires_at_epoch REAL NOT NULL,
@@ -485,7 +485,7 @@ CREATE TABLE IF NOT EXISTS dashboard_sessions (
     role TEXT NOT NULL,
     created_at_epoch REAL NOT NULL,
     expires_at_epoch REAL NOT NULL,
-    last_seen_epoch REAL NOT NULL
+    last_seen_epoch REAL NOT NULL DEFAULT 0  -- kept for prod DB compatibility; read path does not update it
 );
 
 CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expires

@@ -161,6 +161,7 @@ class SupportStore:
         self._clock = clock
         self._same_case_matcher = same_case_matcher
         self._lock = threading.RLock()
+        self._wal_perms_checked = False
         self._conn = self._open_connection()
         try:
             self._init_schema()
@@ -171,9 +172,11 @@ class SupportStore:
 
     def _open_connection(self) -> sqlite3.Connection:
         parent = self.db_path.parent
-        if not parent.exists():
-            parent.mkdir(parents=True, exist_ok=True)
+        parent.mkdir(parents=True, exist_ok=True)
+        try:
             os.chmod(parent, 0o700)
+        except OSError:
+            pass
         conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         try:
             conn.row_factory = sqlite3.Row
@@ -269,10 +272,18 @@ class SupportStore:
                 )
 
     def _enforce_permissions(self) -> None:
+        wal_seen = True
         for suffix in ("", "-wal", "-shm"):
             target = Path(f"{self.db_path}{suffix}")
             if target.exists():
-                os.chmod(target, 0o600)
+                try:
+                    os.chmod(target, 0o600)
+                except OSError:
+                    pass
+            elif suffix in ("-wal", "-shm"):
+                wal_seen = False
+        if wal_seen:
+            self._wal_perms_checked = True
 
     def close(self) -> None:
         with self._lock:
@@ -523,7 +534,8 @@ class SupportStore:
                         now_utc=now_utc,
                     )
 
-            self._enforce_permissions()
+            if not self._wal_perms_checked:
+                self._enforce_permissions()
             return IngestResult(
                 duplicate=False,
                 seq=seq,
@@ -1132,6 +1144,8 @@ class SupportStore:
                 UPDATE staff_cases
                 SET status = 'open',
                     closed_at_utc = NULL,
+                    closed_by = '',
+                    resolution_note = '',
                     latest_message = ?,
                     updated_at_epoch = ?,
                     updated_at_utc = ?
@@ -1546,6 +1560,8 @@ class SupportStore:
                     UPDATE staff_cases
                     SET status = 'open',
                         closed_at_utc = NULL,
+                        closed_by = '',
+                        resolution_note = '',
                         latest_message = ?,
                         updated_at_epoch = ?,
                         updated_at_utc = ?
@@ -1726,6 +1742,8 @@ class SupportStore:
                     UPDATE staff_cases
                     SET status = 'open',
                         closed_at_utc = NULL,
+                        closed_by = '',
+                        resolution_note = '',
                         latest_message = ?,
                         updated_at_epoch = ?,
                         updated_at_utc = ?
@@ -2216,25 +2234,29 @@ class SupportStore:
     ) -> ClarificationSnapshot | None:
         """Return unexpired pending clarification for `(account_id, reader_id)`, expiring stale ones."""
         with self._lock:
-            now_val = float(self._clock() if now_epoch is None else now_epoch)
-            with self._conn:
-                self._conn.execute(
-                    """
-                    UPDATE clarification_states
-                    SET status = 'expired'
-                    WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply' AND expires_at_epoch <= ?
-                    """,
-                    (account_id or "default", reader_id, now_val),
-                )
+            acct = account_id or "default"
             row = self._conn.execute(
                 """
                 SELECT * FROM clarification_states
                 WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply'
+                ORDER BY clarify_id DESC
                 LIMIT 1
                 """,
-                (account_id or "default", reader_id),
+                (acct, reader_id),
             ).fetchone()
             if row is None:
+                return None
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            if float(row["expires_at_epoch"]) <= now_val:
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        UPDATE clarification_states
+                        SET status = 'expired'
+                        WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply' AND expires_at_epoch <= ?
+                        """,
+                        (acct, reader_id, now_val),
+                    )
                 return None
             return ClarificationSnapshot(
                 clarify_id=int(row["clarify_id"]),
@@ -3099,6 +3121,36 @@ class SupportStore:
                 "operator_username": clean_op,
                 "updated_at_utc": now_utc,
             }
+
+    def find_open_case_rank(self, case_id: int) -> int | None:
+        """Return 0-based index of `case_id` in non-emergency open cases ordered by `(created_at_epoch ASC, case_id ASC)`."""
+        cid = int(case_id)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT created_at_epoch
+                FROM staff_cases
+                WHERE case_id = ? AND status = 'open' AND case_kind <> 'emergency'
+                """,
+                (cid,),
+            ).fetchone()
+            if row is None:
+                return None
+            target_created = row["created_at_epoch"]
+            rank_row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM staff_cases
+                WHERE status = 'open'
+                  AND case_kind <> 'emergency'
+                  AND (
+                      created_at_epoch < ?
+                      OR (created_at_epoch = ? AND case_id < ?)
+                  )
+                """,
+                (target_created, target_created, cid),
+            ).fetchone()
+            return int(rank_row["cnt"]) if rank_row is not None else 0
 
     def dashboard_librarian_analytics(
         self, now_epoch: float | None = None, include_closed: bool = False
@@ -4165,6 +4217,19 @@ class SupportStore:
             ).fetchall()
             return [self._row_to_preset_draft(row) for row in rows]
 
+    def count_preset_drafts_by_status(self) -> dict[str, int]:
+        """Return total preset draft counts per status (`draft`, `published`, `rejected`)."""
+        counts: dict[str, int] = {"draft": 0, "published": 0, "rejected": 0}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM preset_drafts GROUP BY status"
+            ).fetchall()
+        for row in rows:
+            st = str(row["status"] or "")
+            if st:
+                counts[st] = int(row["cnt"] or 0)
+        return counts
+
     def update_preset_draft(
         self,
         draft_id: int,
@@ -4643,10 +4708,16 @@ class SupportStore:
                     else None
                 )
                 latencies.sort()
-                avg_lat = round(sum(latencies) / len(latencies)) if latencies else None
-                min_lat = latencies[0] if latencies else None
-                max_lat = latencies[-1] if latencies else None
-                p50_lat = latencies[len(latencies) // 2] if latencies else None
+                n_lat = len(latencies)
+                avg_lat = round(sum(latencies) / n_lat) if n_lat else None
+                min_lat = latencies[0] if n_lat else None
+                max_lat = latencies[-1] if n_lat else None
+                if n_lat == 0:
+                    p50_lat = None
+                elif n_lat % 2 == 1:
+                    p50_lat = latencies[n_lat // 2]
+                else:
+                    p50_lat = round((latencies[n_lat // 2 - 1] + latencies[n_lat // 2]) / 2)
                 stats_24h_by_service[clean_key] = {
                     "total": len(win_rows),
                     "active_total": active_total,

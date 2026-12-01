@@ -950,6 +950,192 @@ class Step5StoreTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_reopen_closed_case_clears_closed_by_and_resolution_note(self):
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(self.db_path, clock=clock, merge_enabled=True) as store:
+            # 1) reopen_recent_closed_staff_case_if_matching clears closed_by and resolution_note
+            case1 = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_reopen_1",
+                summary="静音舱预约",
+                latest_message="静音舱怎么预约？",
+            )
+            store.close_staff_case(
+                case1.case_id,
+                resolution_note="已在工作台告知预约方式",
+                closed_by="lib_zhang",
+            )
+            clock.advance(60.0)
+            reopened1 = store.reopen_recent_closed_staff_case_if_matching(
+                account_id="gh_lib",
+                reader_id="o_reopen_1",
+                merged_text="静音舱预约入口在哪？",
+            )
+            self.assertIsNotNone(reopened1)
+            assert reopened1 is not None
+            self.assertEqual(reopened1.status, "open")
+            self.assertIsNone(reopened1.closed_at_utc)
+            self.assertEqual(reopened1.closed_by, "")
+            self.assertEqual(reopened1.resolution_note, "")
+
+            # 2) append_followup_to_staff_case clears auto:timeout closed_by and resolution_note
+            case2 = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_reopen_2",
+                summary="研习室报修",
+                latest_message="研习室空调不制冷",
+            )
+            store.mark_staff_case_replied(case2.case_id, "已报修后勤处理", operator_username="lib_li")
+            clock.advance(25 * 3600.0)
+            self.assertEqual(store.auto_close_stale_replied_cases(), 1)
+            reopened2 = store.append_followup_to_staff_case(
+                case2.case_id,
+                merged_text="空调还是不制冷",
+            )
+            self.assertIsNotNone(reopened2)
+            assert reopened2 is not None
+            self.assertEqual(reopened2.status, "open")
+            self.assertIsNone(reopened2.closed_at_utc)
+            self.assertEqual(reopened2.closed_by, "")
+            self.assertEqual(reopened2.resolution_note, "")
+
+            # 3) Batch flush match (_commit_batch_locked) also clears stale closed_by / resolution_note
+            case3 = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_reopen_3",
+                summary="借书证挂失",
+                latest_message="借书证丢了怎么办",
+            )
+            with store._conn:
+                store._conn.execute(
+                    "UPDATE staff_cases SET status = 'replied', closed_by = 'auto:timeout', resolution_note = '旧结案备注' WHERE case_id = ?",
+                    (case3.case_id,),
+                )
+            clock.advance(60.0)
+            ing = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_reopen_3",
+                    "msg_type": "text",
+                    "msg_id": "m_reopen_3",
+                    "content": "借书证挂失需要带身份证吗",
+                },
+                classify_message("text", "借书证挂失需要带身份证吗"),
+            )
+            assert ing.batch is not None
+            outcome = store.flush_batch(ing.batch.batch_id)
+            self.assertIsNotNone(outcome)
+            assert outcome is not None
+            self.assertEqual(outcome.staff_case_id, case3.case_id)
+            case3_row = store.get_staff_case_with_messages(case3.case_id)
+            self.assertIsNotNone(case3_row)
+            assert case3_row is not None
+            self.assertEqual(case3_row["status"], "open")
+            self.assertIsNone(case3_row["closed_at_utc"])
+            self.assertEqual(case3_row["closed_by"], "")
+            self.assertEqual(case3_row["resolution_note"], "")
+
+    def test_count_preset_drafts_by_status_find_open_case_rank_and_session_default(self):
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(self.db_path, clock=clock) as store:
+            # Empty draft counts
+            self.assertEqual(
+                store.count_preset_drafts_by_status(),
+                {"draft": 0, "published": 0, "rejected": 0},
+            )
+            drafts = [
+                store.create_preset_draft(
+                    source_question=f"问题{i}",
+                    staff_reply=f"回复{i}",
+                    preset_id=f"p_{i}",
+                    title=f"标题{i}",
+                    body=f"正文{i}",
+                    created_by="lib_a",
+                )
+                for i in range(6)
+            ]
+            store.mark_preset_draft_published(drafts[0]["draft_id"], reviewed_by="admin_a")
+            store.reject_preset_draft(drafts[1]["draft_id"], reviewed_by="admin_a", reason="重复")
+            store.reject_preset_draft(drafts[2]["draft_id"], reviewed_by="admin_a", reason="过时")
+            self.assertEqual(
+                store.count_preset_drafts_by_status(),
+                {"draft": 3, "published": 1, "rejected": 2},
+            )
+
+            # Open non-emergency case rank matches dashboard_librarian_analytics ordering (created_at_epoch ASC, case_id ASC)
+            emerg = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_e",
+                summary="紧急电梯故障",
+                latest_message="被困电梯",
+                case_kind="emergency",
+                now_epoch=clock.now - 500,
+            )
+            closed_c = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_closed",
+                summary="已结案",
+                latest_message="已解决",
+                now_epoch=clock.now - 400,
+            )
+            store.close_staff_case(closed_c.case_id, closed_by="lib_a")
+            replied_c = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_replied",
+                summary="已回复",
+                latest_message="待确认",
+                now_epoch=clock.now - 300,
+            )
+            store.mark_staff_case_replied(replied_c.case_id, "已处理", operator_username="lib_a")
+
+            c1 = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_1",
+                summary="待办1",
+                latest_message="问题1",
+                now_epoch=clock.now + 100,
+            )
+            c2 = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_2",
+                summary="待办2(同时间戳)",
+                latest_message="问题2",
+                now_epoch=clock.now + 100,
+            )
+            c3 = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_3",
+                summary="待办3",
+                latest_message="问题3",
+                now_epoch=clock.now + 200,
+            )
+
+            self.assertIsNone(store.find_open_case_rank(emerg.case_id))
+            self.assertIsNone(store.find_open_case_rank(closed_c.case_id))
+            self.assertIsNone(store.find_open_case_rank(replied_c.case_id))
+            self.assertIsNone(store.find_open_case_rank(999_999))
+            self.assertEqual(store.find_open_case_rank(c1.case_id), 0)
+            self.assertEqual(store.find_open_case_rank(c2.case_id), 1)
+            self.assertEqual(store.find_open_case_rank(c3.case_id), 2)
+
+            analytics = store.dashboard_librarian_analytics(now_epoch=clock.now + 300)
+            todo_ids = [item["case_id"] for item in analytics["open_todo"]]
+            self.assertEqual(todo_ids, [c1.case_id, c2.case_id, c3.case_id])
+
+            # dashboard_sessions.last_seen_epoch defaults to 0 when omitted
+            with store._conn:
+                store._conn.execute(
+                    """
+                    INSERT INTO dashboard_sessions(token_hash, username, role, created_at_epoch, expires_at_epoch)
+                    VALUES ('tok_default_test', 'admin_a', 'admin', ?, ?)
+                    """,
+                    (clock.now, clock.now + 3600),
+                )
+            sess_row = store._conn.execute(
+                "SELECT last_seen_epoch FROM dashboard_sessions WHERE token_hash = 'tok_default_test'"
+            ).fetchone()
+            self.assertEqual(float(sess_row["last_seen_epoch"]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

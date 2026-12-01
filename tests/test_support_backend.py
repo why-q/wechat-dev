@@ -2238,6 +2238,97 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
         conn2.close()
         self.assertEqual(int(ver), SCHEMA_VERSION + 1)
 
+    def test_permissions_existing_parent_and_no_per_ingest_chmod_syscalls(self):
+        existing_dir = Path(self.tmpdir.name) / "preexisting_dir"
+        existing_dir.mkdir(mode=0o755)
+        os.chmod(existing_dir, 0o755)
+        self.assertEqual(stat.S_IMODE(existing_dir.stat().st_mode), 0o755)
+
+        db_file = existing_dir / "support.db"
+        clock = FakeClock()
+        with SupportStore(db_file, clock=clock) as store:
+            self.assertEqual(stat.S_IMODE(existing_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(db_file.stat().st_mode), 0o600)
+
+            # Trigger one write so WAL/SHM definitely exist and lazy check completes.
+            store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_perm_1",
+                    "msg_type": "text",
+                    "msg_id": "perm-0",
+                    "content": "首条消息触发WAL",
+                },
+                classify_message("text", "首条消息触发WAL"),
+            )
+            self.assertTrue(store._wal_perms_checked)
+
+            # Subsequent inbound messages must NOT call os.chmod on every ingest_event().
+            with patch("support_backend.db.os.chmod") as mock_chmod:
+                for idx in range(1, 5):
+                    store.ingest_event(
+                        {
+                            "to_user": "gh_lib",
+                            "from_user": f"o_perm_{idx}",
+                            "msg_type": "text",
+                            "msg_id": f"perm-{idx}",
+                            "content": f"测试消息{idx}",
+                        },
+                        classify_message("text", f"测试消息{idx}"),
+                    )
+                self.assertEqual(mock_chmod.call_count, 0)
+
+    def test_service_monitor_p50_latency_even_and_odd_counts(self):
+        now = 1_764_500_000.0
+        with SupportStore(Path(self.tmpdir.name) / "p50.db", clock=lambda: now) as store:
+            # Even count [100, 5000] -> midpoint average 2550
+            store.record_service_health_checks(
+                [
+                    {
+                        "service_key": "wechat_api",
+                        "status": "ok",
+                        "latency_ms": 100,
+                        "checked_at_epoch": now - 120,
+                    },
+                    {
+                        "service_key": "wechat_api",
+                        "status": "down",
+                        "latency_ms": 5000,
+                        "checked_at_epoch": now - 60,
+                    },
+                ]
+            )
+            snap_even2 = store.dashboard_service_monitor_snapshot(["wechat_api"], now_epoch=now)
+            self.assertEqual(snap_even2["stats_24h_by_service"]["wechat_api"]["p50_latency_ms"], 2550)
+
+            # Odd count [100, 300, 5000] -> exact middle 300
+            store.record_service_health_checks(
+                [
+                    {
+                        "service_key": "wechat_api",
+                        "status": "ok",
+                        "latency_ms": 300,
+                        "checked_at_epoch": now - 30,
+                    }
+                ]
+            )
+            snap_odd3 = store.dashboard_service_monitor_snapshot(["wechat_api"], now_epoch=now)
+            self.assertEqual(snap_odd3["stats_24h_by_service"]["wechat_api"]["p50_latency_ms"], 300)
+
+            # Even count [100, 300, 400, 5000] -> midpoint average 350
+            store.record_service_health_checks(
+                [
+                    {
+                        "service_key": "wechat_api",
+                        "status": "ok",
+                        "latency_ms": 400,
+                        "checked_at_epoch": now - 10,
+                    }
+                ]
+            )
+            snap_even4 = store.dashboard_service_monitor_snapshot(["wechat_api"], now_epoch=now)
+            self.assertEqual(snap_even4["stats_24h_by_service"]["wechat_api"]["p50_latency_ms"], 350)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -122,8 +122,8 @@ class SupportPipeline:
         )
         return recovered
 
-    async def stop(self) -> None:
-        """Stop timers and cancel in-flight immediate tasks while keeping SQLite batches recoverable."""
+    async def stop(self, *, drain_timeout_seconds: float = 5.0) -> None:
+        """Stop timers, briefly drain in-flight tasks, and cancel any still pending."""
         self._stop_requested = True
         if self._wakeup is not None:
             self._wakeup.set()
@@ -135,10 +135,16 @@ class SupportPipeline:
             self._scheduler_task = None
 
         active = [task for _, task in self._active_tasks.values()]
-        for task in active:
-            task.cancel()
         if active:
-            await asyncio.gather(*active, return_exceptions=True)
+            done, pending = await asyncio.wait(
+                active, timeout=max(0.0, float(drain_timeout_seconds))
+            )
+            if done:
+                await asyncio.gather(*done, return_exceptions=True)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         self._active_tasks.clear()
         self._wakeup = None
         self._loop = None

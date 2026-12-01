@@ -1070,6 +1070,135 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertEqual(embed_calls[-1]["model_name"], "text-embedding-v2")
             self.assertIsNot(loaded_embeds[0], loaded_embeds[1])
 
+    def test_pipeline_stop_drains_fast_task_and_cancels_hung_task(self):
+        async def scenario():
+            now = [1_764_500_000.0]
+            store = SupportStore(
+                Path(self.tmpdir.name) / "drain.db",
+                merge_enabled=False,
+                clock=lambda: now[0],
+            )
+            fast_started = asyncio.Event()
+            hung_started = asyncio.Event()
+            hung_cancelled = False
+            committed_texts: list[str] = []
+
+            async def triage_fn(outcome):
+                text = outcome.batch.merged_text or ""
+                if "快任务" in text:
+                    fast_started.set()
+                    await asyncio.sleep(0.05)
+                    return "fast_ok"
+                hung_started.set()
+                nonlocal hung_cancelled
+                try:
+                    await asyncio.sleep(30.0)
+                except asyncio.CancelledError:
+                    hung_cancelled = True
+                    raise
+                return "never"
+
+            async def commit_handler(outcome, triage_result):
+                committed_texts.append(f"{outcome.batch.merged_text}:{triage_result}")
+
+            pipeline = SupportPipeline(
+                store,
+                triage_fn=triage_fn,
+                commit_handler=commit_handler,
+                purge_interval_seconds=0.0,
+            )
+            try:
+                await pipeline.start()
+                p_fast = {
+                    "to_user": "gh_lib",
+                    "from_user": "o_fast",
+                    "msg_type": "text",
+                    "msg_id": "drain-fast-1",
+                    "content": "这是快任务查询",
+                }
+                p_hung = {
+                    "to_user": "gh_lib",
+                    "from_user": "o_hung",
+                    "msg_type": "text",
+                    "msg_id": "drain-hung-1",
+                    "content": "这是卡住任务查询",
+                }
+                await pipeline.process_ingest_side_effects(pipeline.ingest_sync(p_fast), p_fast)
+                await pipeline.process_ingest_side_effects(pipeline.ingest_sync(p_hung), p_hung)
+                await asyncio.wait_for(fast_started.wait(), timeout=2.0)
+                await asyncio.wait_for(hung_started.wait(), timeout=2.0)
+
+                started_stop = asyncio.get_running_loop().time()
+                await pipeline.stop(drain_timeout_seconds=0.25)
+                elapsed = asyncio.get_running_loop().time() - started_stop
+
+                self.assertEqual(committed_texts, ["这是快任务查询:fast_ok"])
+                self.assertTrue(hung_cancelled)
+                self.assertLess(elapsed, 2.0)
+                self.assertEqual(pipeline._active_tasks, {})
+            finally:
+                store.close()
+
+        asyncio.run(scenario())
+
+    def test_get_active_clarification_read_only_when_empty_and_expires_when_due(self):
+        now = [1_764_500_000.0]
+        store = SupportStore(Path(self.tmpdir.name) / "clarify_ro.db", clock=lambda: now[0])
+        try:
+            traced: list[str] = []
+            store._conn.set_trace_callback(traced.append)
+
+            # Empty lookup must NOT execute any write statement.
+            traced.clear()
+            self.assertIsNone(store.get_active_clarification("gh_lib", "o_no_clarify"))
+            self.assertFalse(
+                any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "BEGIN")) for sql in traced),
+                f"unexpected write statements on empty clarification lookup: {traced}",
+            )
+
+            # Active unexpired clarification also avoids writes on read.
+            store.set_active_clarification(
+                account_id="gh_lib",
+                reader_id="o_clarify_1",
+                original_batch_id=None,
+                original_question="怎么预约？",
+                clarify_prompt="请问您想预约座位还是研习室？",
+                ttl_seconds=600.0,
+            )
+            traced.clear()
+            active = store.get_active_clarification("gh_lib", "o_clarify_1")
+            self.assertIsNotNone(active)
+            assert active is not None
+            self.assertEqual(active.status, "awaiting_reply")
+            self.assertFalse(
+                any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "BEGIN")) for sql in traced),
+                f"unexpected write statements on unexpired clarification lookup: {traced}",
+            )
+
+            # Once expired, lookup expires the stale row and returns None.
+            now[0] += 601.0
+            traced.clear()
+            self.assertIsNone(store.get_active_clarification("gh_lib", "o_clarify_1"))
+            self.assertTrue(
+                any("UPDATE clarification_states" in sql for sql in traced),
+                f"expected expiry UPDATE when clarification elapsed: {traced}",
+            )
+            row = store._conn.execute(
+                "SELECT status FROM clarification_states WHERE clarify_id = ?",
+                (active.clarify_id,),
+            ).fetchone()
+            self.assertEqual(row["status"], "expired")
+
+            # Subsequent lookup after expiry is again strictly read-only.
+            traced.clear()
+            self.assertIsNone(store.get_active_clarification("gh_lib", "o_clarify_1"))
+            self.assertFalse(
+                any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "BEGIN")) for sql in traced),
+            )
+        finally:
+            store._conn.set_trace_callback(None)
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
