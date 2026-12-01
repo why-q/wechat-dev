@@ -14,9 +14,12 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .decision_client import DecisionAnswer, DecisionClientError, SystemOneClient
 from .model_config import (
+    CHAT_COMPATIBLE_PROTOCOLS,
     DEFAULT_PROVIDER_MAX_CONCURRENCY,
+    PROTOCOL_OPENAI_RESPONSES,
     SLOT_RAG_EMBEDDING,
     SLOT_TIER1_DECISION,
+    VALID_PROTOCOLS,
     ModelRegistry,
     ResolvedModel,
 )
@@ -118,14 +121,15 @@ class ChatCallResult:
 
 
 def build_reasoning_kwargs(resolved: ResolvedModel) -> dict[str, Any]:
-    """Translate (reasoning_effort, reasoning_style) into OpenAI SDK completion kwargs."""
+    """Translate (reasoning_effort, reasoning_style) into OpenAI SDK completion/responses kwargs."""
     effort = (resolved.model.reasoning_effort or "default").strip().lower()
     style = (resolved.model.reasoning_style or "openai_reasoning_effort").strip().lower()
     if effort == "default" or style == "none":
         return {}
+    is_responses = resolved.protocol == PROTOCOL_OPENAI_RESPONSES
     if style == "openai_reasoning_effort":
         if effort in {"none", "low", "medium", "high"}:
-            return {"reasoning_effort": effort}
+            return {"reasoning": {"effort": effort}} if is_responses else {"reasoning_effort": effort}
         return {}
     if style == "deepseek_thinking":
         if effort == "none":
@@ -134,6 +138,14 @@ def build_reasoning_kwargs(resolved: ResolvedModel) -> dict[str, Any]:
                     "thinking": {"type": "disabled"},
                     "enable_thinking": False,
                 }
+            }
+        if is_responses:
+            return {
+                "reasoning": {"effort": effort},
+                "extra_body": {
+                    "thinking": {"type": "enabled"},
+                    "enable_thinking": True,
+                },
             }
         return {
             "extra_body": {
@@ -147,9 +159,11 @@ def build_reasoning_kwargs(resolved: ResolvedModel) -> dict[str, Any]:
 
 _PARAM_COMPAT_KEYWORDS = (
     "reasoning_effort",
+    "reasoning",
     "enable_thinking",
     "thinking",
     "response_format",
+    "text.format",
     "json_object",
     "json mode",
     "extra_body",
@@ -188,6 +202,14 @@ def _safe_exc_code(exc: BaseException) -> str:
     return name
 
 
+def _effective_openai_base_url(resolved: ResolvedModel) -> str:
+    """Strip a trailing `/responses` suffix for Responses providers so the SDK never hits `/responses/responses`."""
+    base = resolved.provider.base_url.rstrip("/")
+    if resolved.protocol == PROTOCOL_OPENAI_RESPONSES and base.endswith("/responses"):
+        return base[: -len("/responses")]
+    return base
+
+
 @contextmanager
 def _open_openai_client(resolved: ResolvedModel, timeout_seconds: float) -> Iterator[Any]:
     """Build a non-redirecting OpenAI SDK client and guarantee both SDK and httpx pools close."""
@@ -197,7 +219,7 @@ def _open_openai_client(resolved: ResolvedModel, timeout_seconds: float) -> Iter
     with httpx.Client(follow_redirects=False, timeout=timeout_seconds) as http_client:
         client = OpenAI(
             api_key=resolved.provider.api_key,
-            base_url=resolved.provider.base_url,
+            base_url=_effective_openai_base_url(resolved),
             timeout=timeout_seconds,
             max_retries=0,
             http_client=http_client,
@@ -210,6 +232,171 @@ def _open_openai_client(resolved: ResolvedModel, timeout_seconds: float) -> Iter
                 close_fn()
 
 
+def _build_compat_variants(
+    base_kwargs: Mapping[str, Any],
+    reasoning_kwargs: Mapping[str, Any],
+    json_kwargs: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Build progressive parameter-degradation variants: full -> drop reasoning -> drop json -> bare."""
+    variants: list[dict[str, Any]] = []
+    if reasoning_kwargs and json_kwargs:
+        variants.append({**base_kwargs, **reasoning_kwargs, **json_kwargs})
+        variants.append({**base_kwargs, **json_kwargs})
+        variants.append({**base_kwargs, **reasoning_kwargs})
+        variants.append(dict(base_kwargs))
+    elif reasoning_kwargs:
+        variants.append({**base_kwargs, **reasoning_kwargs})
+        variants.append(dict(base_kwargs))
+    elif json_kwargs:
+        variants.append({**base_kwargs, **json_kwargs})
+        variants.append(dict(base_kwargs))
+    else:
+        variants.append(dict(base_kwargs))
+    return variants
+
+
+def _call_with_compat_fallback(
+    candidate_variants: list[dict[str, Any]],
+    call_fn: Callable[[dict[str, Any]], str],
+) -> str:
+    """Retry on 400/422 param-compatibility rejections, stripping temperature first if complained about."""
+    last_exc: BaseException | None = None
+    idx = 0
+    while idx < len(candidate_variants):
+        kwargs = candidate_variants[idx]
+        try:
+            return call_fn(kwargs)
+        except Exception as exc:
+            last_exc = exc
+            if _is_param_compatibility_error(exc):
+                if "temperature" in str(exc).lower() and "temperature" in kwargs:
+                    for j in range(idx, len(candidate_variants)):
+                        candidate_variants[j] = {
+                            k: v for k, v in candidate_variants[j].items() if k != "temperature"
+                        }
+                    continue
+                if idx + 1 < len(candidate_variants):
+                    idx += 1
+                    continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _split_responses_messages(
+    messages: Sequence[Mapping[str, str]],
+) -> tuple[str | None, list[dict[str, str]]]:
+    """Split system/developer turns into top-level `instructions` and remaining turns into `input`."""
+    instructions_parts: list[str] = []
+    input_items: list[dict[str, str]] = []
+    for m in messages:
+        role = str(m.get("role") or "user").strip().lower()
+        content = str(m.get("content") or "")
+        if role in {"system", "developer"}:
+            if content.strip():
+                instructions_parts.append(content)
+        else:
+            input_items.append({"role": role or "user", "content": content})
+    if not input_items:
+        return None, [
+            {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+            for m in messages
+        ]
+    instructions = "\n\n".join(instructions_parts) if instructions_parts else None
+    return instructions, input_items
+
+
+def _has_responses_error(err: Any) -> bool:
+    """Return True when a Responses API `error` field carries a concrete error payload."""
+    if not err:
+        return False
+    if isinstance(err, Mapping):
+        return bool(err)
+    if isinstance(err, str):
+        return bool(err.strip())
+    return isinstance(getattr(err, "code", None), str) or isinstance(getattr(err, "message", None), str)
+
+
+def _extract_responses_output_text(resp: Any) -> str:
+    """Extract assistant text from an OpenAI Responses SDK object or JSON dict, skipping reasoning blocks."""
+    if isinstance(resp, Mapping):
+        if _has_responses_error(resp.get("error")):
+            raise RuntimeError("responses_api_error")
+        status = resp.get("status")
+        raw_out_text = resp.get("output_text")
+        output_items = resp.get("output")
+    else:
+        if _has_responses_error(getattr(resp, "error", None)):
+            raise RuntimeError("responses_api_error")
+        status = getattr(resp, "status", None)
+        raw_out_text = getattr(resp, "output_text", None)
+        output_items = getattr(resp, "output", None)
+
+    if isinstance(status, str) and status.strip().lower() == "failed":
+        raise RuntimeError("responses_api_failed")
+    if isinstance(raw_out_text, str) and raw_out_text.strip():
+        return raw_out_text
+
+    texts: list[str] = []
+    if isinstance(output_items, Sequence) and not isinstance(output_items, (str, bytes)):
+        for item in output_items:
+            item_type = item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
+            if item_type == "message" or item_type is None:
+                content = item.get("content") if isinstance(item, Mapping) else getattr(item, "content", None)
+                if isinstance(content, str):
+                    if content:
+                        texts.append(content)
+                elif isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+                    for part in content:
+                        part_type = (
+                            part.get("type") if isinstance(part, Mapping) else getattr(part, "type", None)
+                        )
+                        if part_type in {"output_text", "text", None}:
+                            txt = part.get("text") if isinstance(part, Mapping) else getattr(part, "text", None)
+                            if isinstance(txt, str) and txt:
+                                texts.append(txt)
+            elif item_type in {"output_text", "text"}:
+                txt = item.get("text") if isinstance(item, Mapping) else getattr(item, "text", None)
+                if isinstance(txt, str) and txt:
+                    texts.append(txt)
+
+    joined = "".join(texts)
+    if not joined.strip():
+        raise RuntimeError("empty_content")
+    return joined
+
+
+def _default_openai_responses_caller(
+    resolved: ResolvedModel,
+    messages: Sequence[Mapping[str, str]],
+    *,
+    json_mode: bool,
+    temperature: float | None,
+    timeout_seconds: float,
+) -> str:
+    """Invoke an OpenAI Responses API endpoint (`POST /responses`) using the official `openai` Python SDK."""
+    instructions, input_items = _split_responses_messages(messages)
+    base_kwargs: dict[str, Any] = {
+        "model": resolved.model.model_name,
+        "input": input_items,
+    }
+    if instructions:
+        base_kwargs["instructions"] = instructions
+    eff_temp = temperature if temperature is not None else resolved.model.temperature
+    if eff_temp is not None:
+        base_kwargs["temperature"] = float(eff_temp)
+
+    reasoning_kwargs = build_reasoning_kwargs(resolved)
+    json_kwargs: dict[str, Any] = {"text": {"format": {"type": "json_object"}}} if json_mode else {}
+    candidate_variants = _build_compat_variants(base_kwargs, reasoning_kwargs, json_kwargs)
+
+    with _open_openai_client(resolved, timeout_seconds) as client:
+        return _call_with_compat_fallback(
+            candidate_variants,
+            lambda kwargs: _extract_responses_output_text(client.responses.create(**kwargs)),
+        )
+
+
 def _default_openai_chat_caller(
     resolved: ResolvedModel,
     messages: Sequence[Mapping[str, str]],
@@ -218,7 +405,16 @@ def _default_openai_chat_caller(
     temperature: float | None,
     timeout_seconds: float,
 ) -> str:
-    """Invoke an OpenAI-compatible chat endpoint using the official `openai` Python SDK."""
+    """Invoke an OpenAI-compatible chat or responses endpoint using the official `openai` Python SDK."""
+    if resolved.protocol == PROTOCOL_OPENAI_RESPONSES:
+        return _default_openai_responses_caller(
+            resolved,
+            messages,
+            json_mode=json_mode,
+            temperature=temperature,
+            timeout_seconds=timeout_seconds,
+        )
+
     base_kwargs: dict[str, Any] = {
         "model": resolved.model.model_name,
         "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
@@ -229,55 +425,24 @@ def _default_openai_chat_caller(
 
     reasoning_kwargs = build_reasoning_kwargs(resolved)
     json_kwargs: dict[str, Any] = {"response_format": {"type": "json_object"}} if json_mode else {}
+    candidate_variants = _build_compat_variants(base_kwargs, reasoning_kwargs, json_kwargs)
 
-    # Progressive parameter degradation on 400/422 compatibility rejections (same model, no failover yet):
-    # 1) Full (reasoning + json_mode) -> 2) Drop reasoning -> 3) Drop json_mode -> 4) Bare base_kwargs
-    # Plus dropping `temperature` immediately if a 400/422 error mentions `temperature`.
-    candidate_variants: list[dict[str, Any]] = []
-    if reasoning_kwargs and json_kwargs:
-        candidate_variants.append({**base_kwargs, **reasoning_kwargs, **json_kwargs})
-        candidate_variants.append({**base_kwargs, **json_kwargs})
-        candidate_variants.append({**base_kwargs, **reasoning_kwargs})
-        candidate_variants.append(dict(base_kwargs))
-    elif reasoning_kwargs:
-        candidate_variants.append({**base_kwargs, **reasoning_kwargs})
-        candidate_variants.append(dict(base_kwargs))
-    elif json_kwargs:
-        candidate_variants.append({**base_kwargs, **json_kwargs})
-        candidate_variants.append(dict(base_kwargs))
-    else:
-        candidate_variants.append(dict(base_kwargs))
+    def _invoke(client: Any, kwargs: dict[str, Any]) -> str:
+        resp = client.chat.completions.create(**kwargs)
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+            raise RuntimeError("empty_choices")
+        msg = getattr(choices[0], "message", None)
+        content = getattr(msg, "content", None)
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("empty_content")
+        return content
 
     with _open_openai_client(resolved, timeout_seconds) as client:
-        last_exc: BaseException | None = None
-        idx = 0
-        while idx < len(candidate_variants):
-            kwargs = candidate_variants[idx]
-            try:
-                resp = client.chat.completions.create(**kwargs)
-                choices = getattr(resp, "choices", None) or []
-                if not choices:
-                    raise RuntimeError("empty_choices")
-                msg = getattr(choices[0], "message", None)
-                content = getattr(msg, "content", None)
-                if not isinstance(content, str) or not content.strip():
-                    raise RuntimeError("empty_content")
-                return content
-            except Exception as exc:
-                last_exc = exc
-                if _is_param_compatibility_error(exc):
-                    if "temperature" in str(exc).lower() and "temperature" in kwargs:
-                        for j in range(idx, len(candidate_variants)):
-                            candidate_variants[j] = {
-                                k: v for k, v in candidate_variants[j].items() if k != "temperature"
-                            }
-                        continue
-                    if idx + 1 < len(candidate_variants):
-                        idx += 1
-                        continue
-                raise
-        assert last_exc is not None
-        raise last_exc
+        return _call_with_compat_fallback(
+            candidate_variants,
+            lambda kwargs: _invoke(client, kwargs),
+        )
 
 
 def _validate_embedding_vectors(vectors: Any, expected_count: int) -> list[list[float]]:
@@ -505,13 +670,13 @@ class UnifiedModelRouter:
     def is_slot_ready(self, slot_name: str) -> bool:
         resolved = self.registry.resolve_slot(slot_name)
         if slot_name == SLOT_TIER1_DECISION:
-            return any(rm.protocol in {"systemone", "openai_chat"} for rm in resolved)
+            return any(rm.protocol in VALID_PROTOCOLS for rm in resolved)
         if slot_name == SLOT_RAG_EMBEDDING:
             return any(
-                rm.protocol == "openai_chat" and "embedding" in rm.model.capabilities
+                rm.protocol in CHAT_COMPATIBLE_PROTOCOLS and "embedding" in rm.model.capabilities
                 for rm in resolved
             )
-        return any(rm.protocol == "openai_chat" for rm in resolved)
+        return any(rm.protocol in CHAT_COMPATIBLE_PROTOCOLS for rm in resolved)
 
     def chat_text(
         self,
@@ -525,7 +690,7 @@ class UnifiedModelRouter:
         candidates = [
             rm
             for rm in self.registry.resolve_slot(slot_name)
-            if rm.protocol == "openai_chat"
+            if rm.protocol in CHAT_COMPATIBLE_PROTOCOLS
         ]
         if not candidates:
             raise ModelRouterError("slot_unconfigured", f"槽位 {slot_name} 未配置可用对话模型")
@@ -732,7 +897,7 @@ class UnifiedModelRouter:
         candidates = [
             rm
             for rm in self.registry.resolve_slot(slot_name)
-            if rm.protocol == "openai_chat" and "embedding" in rm.model.capabilities
+            if rm.protocol in CHAT_COMPATIBLE_PROTOCOLS and "embedding" in rm.model.capabilities
         ]
         if not candidates:
             raise ModelRouterError("slot_unconfigured", f"槽位 {slot_name} 未配置可用 Embedding 模型")
@@ -1024,7 +1189,8 @@ class UnifiedModelRouter:
                             also_stdlib=False,
                         )
                         _LOGGER.info(
-                            "Tier 1b decision failover succeeded via OpenAI chat: model=%s attempt=%d/%d duration_ms=%d",
+                            "Tier 1b decision failover succeeded via %s: model=%s attempt=%d/%d duration_ms=%d",
+                            resolved.protocol,
                             resolved.id,
                             idx + 1,
                             len(candidates),
@@ -1223,6 +1389,11 @@ class UnifiedModelRouter:
                 timeout_seconds=min(15.0, resolved.effective_timeout_seconds),
             )
             dur = int(round((time.monotonic() - t0) * 1000))
+            proto_label = (
+                "OpenAI Responses"
+                if resolved.protocol == PROTOCOL_OPENAI_RESPONSES
+                else "OpenAI Chat"
+            )
             return {
                 "ok": True,
                 "model_id": resolved.id,
@@ -1231,7 +1402,7 @@ class UnifiedModelRouter:
                 "protocol": resolved.protocol,
                 "duration_ms": dur,
                 "code": "ok",
-                "message": "OpenAI Chat 连通正常",
+                "message": f"{proto_label} 连通正常",
                 "preview": reply.strip()[:80],
             }
         except Exception as exc:

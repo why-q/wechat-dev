@@ -32,8 +32,15 @@ CUSTOM_PROVIDER_SENTINEL = "__custom__"
 
 _PROTOCOL_LABELS: dict[str, str] = {
     "openai_chat": "OpenAI 兼容",
+    "openai_responses": "OpenAI Responses",
     "systemone": "SystemOne",
 }
+
+_PROTOCOL_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("openai_chat", "OpenAI 兼容 (openai_chat)"),
+    ("openai_responses", "OpenAI Responses (openai_responses)"),
+    ("systemone", "SystemOne 决策协议 (systemone)"),
+)
 
 _CAPABILITY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("chat", "对话合成 (chat)"),
@@ -694,6 +701,8 @@ def _protocol_badge(protocol: str) -> str:
         return '<span class="badge ochre">SystemOne</span>'
     if clean == "openai_chat":
         return '<span class="badge models-badge-teal">OpenAI 兼容</span>'
+    if clean == "openai_responses":
+        return '<span class="badge good">OpenAI Responses</span>'
     return f'<span class="badge muted">{_esc(clean or "未知")}</span>'
 
 
@@ -884,7 +893,7 @@ def _render_slots_section(
         if slot_name == SLOT_TIER1_DECISION:
             note_html = (
                 '<p class="models-slot-note">'
-                "支持主选 SystemOne，回退选普通 OpenAI Chat 模型实现跨协议 JSON 决策兜底"
+                "支持主选 SystemOne，回退选普通 OpenAI Chat / Responses 模型实现跨协议 JSON 决策兜底"
                 "</p>"
             )
         elif slot_name == SLOT_RAG_EMBEDDING:
@@ -1020,6 +1029,10 @@ def _render_model_editor(
         f'<option value="{_esc(val)}"{" selected" if val == style else ""}>{_esc(lbl)}</option>'
         for val, lbl in _REASONING_STYLE_OPTIONS
     )
+    custom_protocol_opts = "".join(
+        f'<option value="{_esc(val)}"{" selected" if val == "openai_chat" else ""}>{_esc(lbl)}</option>'
+        for val, lbl in _PROTOCOL_OPTIONS
+    )
     enabled_checked = " checked" if enabled else ""
     cancel_link = (
         f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}?new_model=1#model-editor">取消编辑并切换为新建</a>'
@@ -1090,8 +1103,7 @@ def _render_model_editor(
         "</label>"
         '<label class="models-field">接入协议'
         '<select class="form-control" name="custom_provider_protocol">'
-        '<option value="openai_chat" selected>OpenAI 兼容 (openai_chat)</option>'
-        '<option value="systemone">SystemOne 决策协议 (systemone)</option>'
+        f"{custom_protocol_opts}"
         "</select>"
         "</label>"
         '<label class="models-field">提供商 ID（选填）'
@@ -1303,8 +1315,10 @@ def _render_provider_editor(
         if is_editing
         else "新增自定义提供商（Base URL 与 API Key）"
     )
-    sel_openai = " selected" if protocol != "systemone" else ""
-    sel_systemone = " selected" if protocol == "systemone" else ""
+    protocol_opts = "".join(
+        f'<option value="{_esc(val)}"{" selected" if val == protocol else ""}>{_esc(lbl)}</option>'
+        for val, lbl in _PROTOCOL_OPTIONS
+    )
     key_required_attr = "" if is_editing else " required"
     key_placeholder = (
         "留空保留原密钥；修改 Base URL 域名或协议时需重新填写"
@@ -1335,8 +1349,7 @@ def _render_provider_editor(
         "</label>"
         '<label class="models-field">接入协议'
         '<select class="form-control" name="protocol">'
-        f'<option value="openai_chat"{sel_openai}>OpenAI 兼容 (openai_chat)</option>'
-        f'<option value="systemone"{sel_systemone}>SystemOne 决策协议 (systemone)</option>'
+        f"{protocol_opts}"
         "</select>"
         "</label>"
         '<label class="models-field">提供商 ID（选填）'

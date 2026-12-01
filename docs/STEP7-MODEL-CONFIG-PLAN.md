@@ -17,10 +17,10 @@
 
 ## 2. 配置文件结构（`models.json`, `schema_version = 1`）
 
-- `providers[]`：`id`、`name`、`protocol`（`openai_chat` | `systemone`）、`base_url`、`api_key`、`default_timeout_seconds`、`enabled`。
+- `providers[]`：`id`、`name`、`protocol`（`openai_chat` | `openai_responses` | `systemone`）、`base_url`、`api_key`、`default_timeout_seconds`、`max_concurrency`、`enabled`。
 - `models[]`：`id`、`name`、`provider_id`、`model_name`、`capabilities`（`chat` / `decision` / `embedding`）、`reasoning_effort`（`default` | `none` | `low` | `medium` | `high`）、`reasoning_style`（`openai_reasoning_effort` | `deepseek_thinking` | `none`）、`timeout_seconds`、`temperature`、`enabled`。
 - `slots`（每槽含 `primary` + `fallbacks[]`）：
-  - `tier1_decision`（支持 `systemone` + `openai_chat` 混合回退链）
+  - `tier1_decision`（支持 `systemone` + `openai_chat` + `openai_responses` 混合回退链）
   - `tier2_rag_chat`（Tier 2 资料合成与澄清生成）
   - `preset_workflow`（`1.` 模板自动草稿与 AI 双审）
   - `eval_judge`（评测 `--judge` 语义裁判）
@@ -38,3 +38,10 @@
   - 将 `/dashboard/admin/models` 调整为「1. 提供商池（API 端点与密钥）→ 2. 模型池与推理强度 → 3. 业务槽位主备组合」，当仍处于环境变量初始派生状态（`source="env_fallback"`）时自动展开新增自定义提供商表单。
   - 修复纯 HTML `<details>` 下「新增自定义提供商 / 新增模型 / 取消编辑切换新建」按钮仅跳 `#anchor` 不展开表单的问题（新增 `?new_provider=1`、`?new_model=1` 服务端展开参数）。
   - 支持新增提供商与模型时留空 ID 自动生成合法唯一 slug（`generate_safe_id`），模型表单内新增「`+ 自定义新提供商`」内联选项与原子接口 `ModelRegistry.upsert_model_with_custom_provider`，可在模型页一步填写自定义提供商名称、协议、Base URL 与 API Key 并受限落盘（`0600`），同时保留跨域名/协议改配需重输密钥的防泄漏校验并给出中文提示。
+
+## 5. 后续增强（2026-12-02）
+
+- **自定义提供商接入协议支持 OpenAI Responses API（`openai_responses`）**：
+  - [model_config.py](../support_backend/model_config.py) 扩展 `VALID_PROTOCOLS` 与 `CHAT_COMPATIBLE_PROTOCOLS` 支持 `openai_responses`，复用既有的 SSRF/私钥防泄漏与改协议重输 Key 护栏。
+  - [llm_client.py](../support_backend/llm_client.py) 新增 `_default_openai_responses_caller`（官方 `openai` SDK `client.responses.create`），自动拆分 `system/developer` 为 `instructions`、转换 `reasoning.effort` 与 `text.format={"type": "json_object"}`、兼容结尾带 `/responses` 的 `base_url`、跳过 `reasoning` 块提取助手文本并沿用 `400/422` 渐进参数降级（含自动剥离 `temperature`），打通全槽位对话、跨协议 `tier1_decision` 决策回退、共享端点 `embedding` 与单模型连通测试。
+  - [knowledge.py](../support_backend/knowledge.py) 与 [monitor.py](../support_backend/monitor.py) 同步适配 `openai_responses`（监控深探调用 `POST .../responses`、`max_output_tokens=16` 且不传 `temperature` 并校验 `output`/`status`）；[dashboard_models.py](../support_backend/dashboard_models.py) 在「提供商池」与「新增模型内联自定义提供商」两处下拉框均开放 `OpenAI Responses (openai_responses)` 并支持协议徽标与编辑回显。

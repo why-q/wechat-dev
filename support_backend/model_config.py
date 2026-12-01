@@ -26,7 +26,19 @@ MODELS_CONFIG_SCHEMA_VERSION = 1
 DEFAULT_PROVIDER_MAX_CONCURRENCY = 2
 MAX_PROVIDER_MAX_CONCURRENCY = 64
 
-VALID_PROTOCOLS = frozenset({"openai_chat", "systemone"})
+PROTOCOL_OPENAI_CHAT = "openai_chat"
+PROTOCOL_OPENAI_RESPONSES = "openai_responses"
+PROTOCOL_SYSTEMONE = "systemone"
+
+VALID_PROTOCOLS = frozenset({
+    PROTOCOL_OPENAI_CHAT,
+    PROTOCOL_OPENAI_RESPONSES,
+    PROTOCOL_SYSTEMONE,
+})
+CHAT_COMPATIBLE_PROTOCOLS = frozenset({
+    PROTOCOL_OPENAI_CHAT,
+    PROTOCOL_OPENAI_RESPONSES,
+})
 VALID_CAPABILITIES = frozenset({"chat", "decision", "embedding"})
 VALID_REASONING_EFFORTS = frozenset({"default", "none", "low", "medium", "high"})
 VALID_REASONING_STYLES = frozenset({"openai_reasoning_effort", "deepseek_thinking", "none"})
@@ -46,7 +58,7 @@ CANONICAL_SLOTS: tuple[str, ...] = (
 )
 
 SLOT_LABELS: dict[str, str] = {
-    SLOT_TIER1_DECISION: "Tier 1b 决策路由（支持 SystemOne -> OpenAI Chat 跨协议回退）",
+    SLOT_TIER1_DECISION: "Tier 1b 决策路由（支持 SystemOne / OpenAI Chat / Responses 跨协议回退）",
     SLOT_TIER2_RAG_CHAT: "Tier 2 公开资料 RAG 合成与澄清",
     SLOT_PRESET_WORKFLOW: "1. 标准模板自动草稿与 AI 双审",
     SLOT_EVAL_JUDGE: "评测工作台语义裁判（--judge）",
@@ -164,7 +176,7 @@ def _parse_max_concurrency(raw: object, *, field_label: str) -> int:
 class ProviderConfig:
     id: str
     name: str
-    protocol: str  # openai_chat | systemone
+    protocol: str  # openai_chat | openai_responses | systemone
     base_url: str
     api_key: str
     default_timeout_seconds: float = 20.0

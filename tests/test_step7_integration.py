@@ -632,6 +632,119 @@ class TestServiceMonitorModelRegistry(unittest.IsolatedAsyncioTestCase):
             finally:
                 store.close()
 
+    async def test_monitor_probes_openai_responses_decision_and_rag_llm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            reg = ModelRegistry(tmp_path / "models.json", env={})
+            reg.upsert_provider(
+                provider_id="p_resp",
+                name="OpenAI Responses Gateway",
+                protocol="openai_responses",
+                base_url="https://resp-gw.example.com/v1/responses",
+                api_key="sk-resp-monitor-9999",
+                default_timeout_seconds=15.0,
+            )
+            reg.upsert_model(
+                {
+                    "id": "m_resp",
+                    "name": "GPT-5 Mini",
+                    "provider_id": "p_resp",
+                    "model_name": "gpt-5-mini",
+                    "capabilities": ["chat", "decision"],
+                }
+            )
+            reg.update_slots(
+                {
+                    SLOT_TIER1_DECISION: {"primary": "m_resp", "fallbacks": []},
+                    SLOT_TIER2_RAG_CHAT: {"primary": "m_resp", "fallbacks": []},
+                }
+            )
+            store = SupportStore(tmp_path / "support.db")
+            seen_requests: list[tuple[str, str, dict | None]] = []
+
+            def fake_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                seen_requests.append((method, url, json_body))
+                if url == "https://resp-gw.example.com/v1/models":
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"data": [{"id": "gpt-5-mini"}]}).encode(),
+                        latency_ms=65,
+                    )
+                if url == "https://resp-gw.example.com/v1/responses":
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps(
+                            {
+                                "id": "resp_1",
+                                "status": "completed",
+                                "output": [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{"type": "output_text", "text": "pong"}],
+                                    }
+                                ],
+                            }
+                        ).encode(),
+                        latency_ms=180,
+                    )
+                raise AssertionError(f"Unexpected URL probed: {method} {url}")
+
+            try:
+                monitor = ServiceMonitor(
+                    store,
+                    env={},
+                    model_registry=reg,
+                    http_request_fn=fake_http,
+                )
+                payload = monitor.get_dashboard_payload()
+                by_key = {s["key"]: s for s in payload["services"]}
+                self.assertEqual(
+                    by_key["decision_api"]["endpoint"],
+                    "https://resp-gw.example.com/v1/responses",
+                )
+
+                dec_light = await monitor.probe_one("decision_api", mode="light")
+                self.assertEqual(dec_light["status"], "ok")
+                dec_deep = await monitor.probe_one("decision_api", mode="deep")
+                self.assertEqual(dec_deep["status"], "ok")
+                self.assertEqual(dec_deep["detail"]["protocol"], "openai_responses")
+                self.assertEqual(dec_deep["detail"]["output_count"], 1)
+
+                llm_deep = await monitor.probe_one("rag_llm_api", mode="deep")
+                self.assertEqual(llm_deep["status"], "ok")
+                self.assertEqual(llm_deep["detail"]["protocol"], "openai_responses")
+                self.assertEqual(llm_deep["detail"]["endpoint"], "https://resp-gw.example.com/v1/responses")
+
+                post_bodies = [body for method, url, body in seen_requests if method == "POST"]
+                self.assertEqual(len(post_bodies), 2)
+                for body in post_bodies:
+                    assert body is not None
+                    self.assertEqual(body["model"], "gpt-5-mini")
+                    self.assertEqual(body["input"], [{"role": "user", "content": "ping"}])
+                    self.assertEqual(body["max_output_tokens"], 16)
+                    self.assertNotIn("temperature", body)
+
+                # Failed / empty output Responses payload marks service down
+                def fake_http_failed(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"id": "resp_err", "status": "failed", "output": []}).encode(),
+                        latency_ms=90,
+                    )
+
+                monitor_fail = ServiceMonitor(
+                    store,
+                    env={},
+                    model_registry=reg,
+                    http_request_fn=fake_http_failed,
+                )
+                bad = await monitor_fail.probe_one("rag_llm_api", mode="deep")
+                self.assertEqual(bad["status"], "down")
+                self.assertEqual(bad["error_code"], "invalid_llm_response")
+            finally:
+                store.close()
+
 
 class TestRelayReceiverLifespanWiring(unittest.TestCase):
     def test_lifespan_attaches_model_registry_and_router_and_reports_decision_ready(self) -> None:

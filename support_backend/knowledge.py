@@ -15,7 +15,7 @@ import threading
 from typing import Any, Mapping, Sequence
 
 from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
-from .model_config import SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
+from .model_config import CHAT_COMPATIBLE_PROTOCOLS, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .presets import split_frontmatter
 from .runtime_logs import log_debug, log_warning
 from .shared import extract_json_object, validate_http_base_url
@@ -375,7 +375,7 @@ def _resolve_knowledge_config(
         emb_candidates = [
             rm
             for rm in model_router.registry.resolve_slot(SLOT_RAG_EMBEDDING)
-            if rm.protocol == "openai_chat" and "embedding" in rm.model.capabilities
+            if rm.protocol in CHAT_COMPATIBLE_PROTOCOLS and "embedding" in rm.model.capabilities
         ]
         if emb_candidates:
             allow_private = _allow_private_from_env(env)

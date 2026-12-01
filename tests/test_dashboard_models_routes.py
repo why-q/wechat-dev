@@ -637,6 +637,86 @@ class TestDashboardModelsRoutes(unittest.TestCase):
         self.assertEqual(provs["p_limit_1"].max_concurrency, 1)
         self.assertEqual(provs["p_high_quota"].max_concurrency, 8)
 
+    def test_custom_provider_and_inline_model_support_openai_responses_protocol(self) -> None:
+        # 1. Create standalone provider with protocol=openai_responses
+        r_save = self.client.post(
+            "/dashboard/admin/models/provider/save",
+            headers=self.admin_headers,
+            data={
+                "id": "",
+                "name": "OpenAI Responses 网关",
+                "protocol": "openai_responses",
+                "base_url": "https://api.responses.example.com/v1",
+                "api_key": "sk-resp-standalone-1111",
+                "default_timeout_seconds": "25",
+                "max_concurrency": "3",
+                "enabled": "1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_save.status_code, 303)
+        self.assertIn("result=provider-saved", r_save.headers["location"])
+        provs = self.registry.get_config().provider_map()
+        self.assertIn("prov_openai_responses", provs)
+        self.assertEqual(provs["prov_openai_responses"].protocol, "openai_responses")
+
+        edit_page = self.client.get(
+            "/dashboard/admin/models?edit_provider=prov_openai_responses",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(edit_page.status_code, 200)
+        self.assertIn('<option value="openai_responses" selected>', edit_page.text)
+        self.assertIn("OpenAI Responses", edit_page.text)
+        self.assertNotIn("sk-resp-standalone-1111", edit_page.text)
+
+        # 2. Inline custom provider creation inside model form with custom_provider_protocol=openai_responses
+        r_inline = self.client.post(
+            "/dashboard/admin/models/model/save",
+            headers=self.admin_headers,
+            data={
+                "id": "",
+                "name": "GPT-5 Responses",
+                "provider_id": "__custom__",
+                "model_name": "gpt-5-mini",
+                "cap": ["chat", "decision"],
+                "reasoning_effort": "medium",
+                "reasoning_style": "openai_reasoning_effort",
+                "enabled": "1",
+                "custom_provider_name": "Codex Relay",
+                "custom_provider_protocol": "openai_responses",
+                "custom_provider_id": "p_codex_resp",
+                "custom_provider_base_url": "https://codex.example.com/v1",
+                "custom_provider_api_key": "sk-codex-resp-2222",
+                "custom_provider_max_concurrency": "2",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_inline.status_code, 303)
+        self.assertIn("result=model-provider-saved", r_inline.headers["location"])
+        cfg2 = self.registry.get_config()
+        self.assertEqual(cfg2.provider_map()["p_codex_resp"].protocol, "openai_responses")
+        self.assertEqual(cfg2.model_map()["model_gpt_5_mini"].provider_id, "p_codex_resp")
+
+        # 3. Switching protocol openai_responses -> openai_chat with blank key fails closed
+        r_proto_err = self.client.post(
+            "/dashboard/admin/models/provider/save",
+            headers=self.admin_headers,
+            data={
+                "id": "p_codex_resp",
+                "name": "Codex Relay",
+                "protocol": "openai_chat",
+                "base_url": "https://codex.example.com/v1",
+                "api_key": "",
+                "default_timeout_seconds": "20",
+                "max_concurrency": "2",
+                "enabled": "1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(r_proto_err.status_code, 303)
+        self.assertIn("result=error", r_proto_err.headers["location"])
+        self.assertEqual(self.registry.get_config().provider_map()["p_codex_resp"].protocol, "openai_responses")
+
 
 if __name__ == "__main__":
     unittest.main()

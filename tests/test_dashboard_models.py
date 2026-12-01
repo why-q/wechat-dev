@@ -214,7 +214,7 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertIn("保存槽位组合并热生效", html_out)
 
         # Special slot notes
-        self.assertIn("支持主选 SystemOne，回退选普通 OpenAI Chat 模型实现跨协议 JSON 决策兜底", html_out)
+        self.assertIn("支持主选 SystemOne，回退选普通 OpenAI Chat / Responses 模型实现跨协议 JSON 决策兜底", html_out)
         self.assertIn("更换不同 Embedding 模型名后必须重建", html_out)
         self.assertIn("rag-poc/index_v2", html_out)
         self.assertIn("多线路镜像回退", html_out)
@@ -617,6 +617,62 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertEqual(len(inline_key_inputs), 1)
         self.assertEqual(inline_key_inputs[0].get("type"), "password")
         self.assertNotIn("value", inline_key_inputs[0])
+
+    def test_openai_responses_protocol_options_badges_and_edit_preselection(self) -> None:
+        cfg = ModelsConfig(
+            providers=(
+                ProviderConfig(
+                    id="prov_openai_resp",
+                    name="OpenAI Responses 节点",
+                    protocol="openai_responses",
+                    base_url="https://api.openai.example.com/v1",
+                    api_key="sk-resp-SECRET-4321",
+                    default_timeout_seconds=20.0,
+                ),
+            ),
+            models=(
+                ModelConfig(
+                    id="m_gpt5",
+                    name="GPT-5 Mini",
+                    provider_id="prov_openai_resp",
+                    model_name="gpt-5-mini",
+                    capabilities=("chat", "decision"),
+                    reasoning_effort="low",
+                    reasoning_style="openai_reasoning_effort",
+                ),
+            ),
+            slots={SLOT_TIER2_RAG_CHAT: SlotConfig(primary="m_gpt5")},
+            source="file",
+        )
+        html_out = render_models_config_page(
+            cfg,
+            edit_provider_id="prov_openai_resp",
+            probe_result={
+                "ok": True,
+                "model_id": "m_gpt5",
+                "model_name": "gpt-5-mini",
+                "protocol": "openai_responses",
+                "duration_ms": 210,
+                "message": "OpenAI Responses 连通正常",
+                "preview": "ok",
+            },
+        )
+        self.assertIn("OpenAI Responses", html_out)
+        self.assertIn("OpenAI Responses 连通正常", html_out)
+        self.assertNotIn("sk-resp-SECRET-4321", html_out)
+
+        parser = _SecurityAndStructureParser()
+        parser.feed(html_out)
+        prov_proto_opts = {val: sel for val, sel, _ in parser.selects["protocol"]}
+        self.assertEqual(
+            prov_proto_opts,
+            {"openai_chat": False, "openai_responses": True, "systemone": False},
+        )
+        custom_proto_opts = {val: sel for val, sel, _ in parser.selects["custom_provider_protocol"]}
+        self.assertEqual(
+            custom_proto_opts,
+            {"openai_chat": True, "openai_responses": False, "systemone": False},
+        )
 
 
 if __name__ == "__main__":

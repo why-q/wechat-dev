@@ -28,6 +28,8 @@ from .decision_client import (
     build_systemone_url,
 )
 from .model_config import (
+    CHAT_COMPATIBLE_PROTOCOLS,
+    PROTOCOL_OPENAI_RESPONSES,
     SLOT_RAG_EMBEDDING,
     SLOT_TIER1_DECISION,
     SLOT_TIER2_RAG_CHAT,
@@ -42,6 +44,13 @@ from .runtime_logs import (
 )
 from .schema import utc_iso
 from .shared import safe_errmsg, validate_http_base_url
+
+def _normalize_openai_base(validated_base: str, protocol: str) -> str:
+    clean = validated_base.rstrip("/")
+    if protocol == PROTOCOL_OPENAI_RESPONSES and clean.endswith("/responses"):
+        return clean[: -len("/responses")]
+    return clean
+
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -874,6 +883,10 @@ class ServiceMonitor:
                         )
                     except ValueError:
                         endpoint = sanitize_endpoint_url(base_url)
+                elif primary.protocol == PROTOCOL_OPENAI_RESPONSES:
+                    endpoint = sanitize_endpoint_url(
+                        f"{_normalize_openai_base(base_url, primary.protocol)}/responses"
+                    )
                 else:
                     endpoint = sanitize_endpoint_url(f"{base_url.rstrip('/')}/chat/completions")
                 return endpoint, model, True
@@ -1566,11 +1579,28 @@ class ServiceMonitor:
         validated_base: str,
         api_key: str,
         model: str,
+        protocol: str = "openai_chat",
         slow_threshold_ms: int = 6000,
         extra_detail: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        chat_url = f"{validated_base}/chat/completions"
-        safe_endpoint = sanitize_endpoint_url(chat_url)
+        is_responses = protocol == PROTOCOL_OPENAI_RESPONSES
+        eff_base = _normalize_openai_base(validated_base, protocol)
+        target_url = f"{eff_base}/responses" if is_responses else f"{eff_base}/chat/completions"
+        request_body: dict[str, Any] = (
+            {
+                "model": model,
+                "input": [{"role": "user", "content": "ping"}],
+                "max_output_tokens": 16,
+            }
+            if is_responses
+            else {
+                "model": model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 4,
+                "temperature": 0,
+            }
+        )
+        safe_endpoint = sanitize_endpoint_url(target_url)
         base_detail: dict[str, Any] = {"endpoint": safe_endpoint, "model": model}
         if extra_detail:
             base_detail.update(extra_detail)
@@ -1578,14 +1608,9 @@ class ServiceMonitor:
         try:
             resp = self._perform_http(
                 "POST",
-                chat_url,
+                target_url,
                 headers={"Authorization": f"Bearer {api_key}"},
-                json_body={
-                    "model": model,
-                    "messages": [{"role": "user", "content": "ping"}],
-                    "max_tokens": 4,
-                    "temperature": 0,
-                },
+                json_body=request_body,
                 timeout=self.deep_timeout_seconds,
             )
         except Exception as exc:
@@ -1649,18 +1674,55 @@ class ServiceMonitor:
                 detail=base_detail,
             )
 
-        choices = data.get("choices") if isinstance(data, dict) else None
-        if not isinstance(choices, list) or len(choices) == 0:
-            return self._make_result(
-                service_key=service_key,
-                probe_mode="deep",
-                status="down",
-                latency_ms=latency_ms,
-                http_status=code,
-                error_code="invalid_llm_response",
-                summary=f"{service_label} 响应缺少有效 choices",
-                detail=base_detail,
+        if is_responses:
+            if not isinstance(data, dict) or data.get("error") or str(data.get("status") or "").strip().lower() == "failed":
+                return self._make_result(
+                    service_key=service_key,
+                    probe_mode="deep",
+                    status="down",
+                    latency_ms=latency_ms,
+                    http_status=code,
+                    error_code="invalid_llm_response",
+                    summary=f"{service_label} Responses 接口返回异常状态",
+                    detail=base_detail,
+                )
+            output = data.get("output")
+            out_text = data.get("output_text")
+            has_output = (isinstance(output, list) and len(output) > 0) or (
+                isinstance(out_text, str) and bool(out_text.strip())
             )
+            if not has_output:
+                return self._make_result(
+                    service_key=service_key,
+                    probe_mode="deep",
+                    status="down",
+                    latency_ms=latency_ms,
+                    http_status=code,
+                    error_code="invalid_llm_response",
+                    summary=f"{service_label} 响应缺少有效 output",
+                    detail=base_detail,
+                )
+            ok_detail = {
+                **base_detail,
+                "output_count": len(output) if isinstance(output, list) else 1,
+            }
+        else:
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not isinstance(choices, list) or len(choices) == 0:
+                return self._make_result(
+                    service_key=service_key,
+                    probe_mode="deep",
+                    status="down",
+                    latency_ms=latency_ms,
+                    http_status=code,
+                    error_code="invalid_llm_response",
+                    summary=f"{service_label} 响应缺少有效 choices",
+                    detail=base_detail,
+                )
+            ok_detail = {
+                **base_detail,
+                "choice_count": len(choices),
+            }
 
         is_slow = latency_ms > slow_threshold_ms
         return self._make_result(
@@ -1675,10 +1737,7 @@ class ServiceMonitor:
                 if is_slow
                 else f"{service_label} 深度对话验证通过（{model}）"
             ),
-            detail={
-                **base_detail,
-                "choice_count": len(choices),
-            },
+            detail=ok_detail,
         )
 
     def _probe_decision_api(self, mode: str) -> dict[str, Any]:
@@ -1711,7 +1770,8 @@ class ServiceMonitor:
                 detail={"model": model},
             )
 
-        if protocol == "openai_chat":
+        if protocol in CHAT_COMPATIBLE_PROTOCOLS:
+            proto_label = "OpenAI Responses" if protocol == PROTOCOL_OPENAI_RESPONSES else "OpenAI Chat"
             try:
                 validated_base = self._validate_probe_base_url(base_url)
             except ValueError:
@@ -1720,13 +1780,14 @@ class ServiceMonitor:
                     probe_mode=mode,
                     status="down",
                     error_code="invalid_url",
-                    summary="决策模型 OpenAI Chat Base URL 格式无效",
-                    detail={"model": model, "protocol": "openai_chat"},
+                    summary=f"决策模型 {proto_label} Base URL 格式无效",
+                    detail={"model": model, "protocol": protocol},
                 )
+            eff_base = _normalize_openai_base(validated_base, protocol)
             if mode == "light":
                 return self._probe_models_endpoint(
                     service_key="decision_api",
-                    models_url=f"{validated_base}/models",
+                    models_url=f"{eff_base}/models",
                     api_key=api_key,
                     model=model,
                     timeout=self.probe_timeout_seconds,
@@ -1734,12 +1795,13 @@ class ServiceMonitor:
                 )
             return self._probe_openai_chat_deep(
                 service_key="decision_api",
-                service_label="决策 API (OpenAI Chat)",
-                validated_base=validated_base,
+                service_label=f"决策 API ({proto_label})",
+                validated_base=eff_base,
                 api_key=api_key,
                 model=model,
+                protocol=protocol,
                 slow_threshold_ms=4000,
-                extra_detail={"protocol": "openai_chat"},
+                extra_detail={"protocol": protocol},
             )
 
         try:
@@ -1894,6 +1956,7 @@ class ServiceMonitor:
     def _probe_rag_llm_api(self, mode: str) -> dict[str, Any]:
         primary = self._resolve_slot_primary(SLOT_TIER2_RAG_CHAT)
         if primary is not None:
+            protocol = primary.protocol
             base_url = primary.provider.base_url
             api_key = primary.provider.api_key
             model = primary.model.model_name
@@ -1906,6 +1969,7 @@ class ServiceMonitor:
                 detail={"slot": SLOT_TIER2_RAG_CHAT},
             )
         else:
+            protocol = "openai_chat"
             base_url = self._env_str("RAG_LLM_API_BASE")
             api_key = self._env_str("RAG_LLM_API_KEY")
             model = self._env_str("RAG_LLM_MODEL")
@@ -1930,10 +1994,11 @@ class ServiceMonitor:
                 detail={"model": model},
             )
 
+        eff_base = _normalize_openai_base(validated_base, protocol)
         if mode == "light":
             return self._probe_models_endpoint(
                 service_key="rag_llm_api",
-                models_url=f"{validated_base}/models",
+                models_url=f"{eff_base}/models",
                 api_key=api_key,
                 model=model,
                 timeout=self.probe_timeout_seconds,
@@ -1943,15 +2008,18 @@ class ServiceMonitor:
         return self._probe_openai_chat_deep(
             service_key="rag_llm_api",
             service_label="RAG LLM",
-            validated_base=validated_base,
+            validated_base=eff_base,
             api_key=api_key,
             model=model,
+            protocol=protocol,
             slow_threshold_ms=6000,
+            extra_detail={"protocol": protocol},
         )
 
     def _probe_rag_embedding_api(self, mode: str) -> dict[str, Any]:
         primary = self._resolve_slot_primary(SLOT_RAG_EMBEDDING)
         if primary is not None:
+            protocol = primary.protocol
             base_url = primary.provider.base_url
             api_key = primary.provider.api_key
             model = primary.model.model_name
@@ -1964,6 +2032,7 @@ class ServiceMonitor:
                 detail={"slot": SLOT_RAG_EMBEDDING},
             )
         else:
+            protocol = "openai_chat"
             base_url = self._env_str("RAG_EMBEDDING_API_BASE")
             api_key = self._env_str("RAG_EMBEDDING_API_KEY")
             model = self._env_str("RAG_EMBEDDING_MODEL")
@@ -1988,17 +2057,18 @@ class ServiceMonitor:
                 detail={"model": model},
             )
 
+        eff_base = _normalize_openai_base(validated_base, protocol)
         if mode == "light":
             return self._probe_models_endpoint(
                 service_key="rag_embedding_api",
-                models_url=f"{validated_base}/models",
+                models_url=f"{eff_base}/models",
                 api_key=api_key,
                 model=model,
                 timeout=self.probe_timeout_seconds,
                 unsupported_summary="网关可达但未开放 /models，请用深度验证",
             )
 
-        embed_url = f"{validated_base}/embeddings"
+        embed_url = f"{eff_base}/embeddings"
         safe_endpoint = sanitize_endpoint_url(embed_url)
         started = time.monotonic()
         try:
