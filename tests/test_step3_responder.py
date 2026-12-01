@@ -636,26 +636,45 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
     def test_emergency_filter_book_queries_vs_trapped_with_phone_and_card(self):
         from support_backend.filters import classify_message
 
-        # Book / equipment lookup queries MUST NOT trigger emergency.
+        # Book / equipment / locker / card lookup queries MUST NOT trigger emergency.
         for non_emergency in (
             "火灾预防的书",
             "急救知识的书",
             "消防安全方面的书",
             "急救箱在哪借",
             "请问图书馆有没有关于火灾逃生和急救方面的书籍？",
+            "请问图书馆现在有急救知识的书可以借吗？",
+            "请问哪里可以快速找到关于火灾逃生的书籍？",
+            "《火灾发生时的应急处理》这本书在几楼？",
+            "我正在写一篇关于校园火灾预防的论文，怎么查相关文献？",
+            "请问急救箱现在在几楼服务台？",
+            "请问有关晕倒急救科普的书在几楼？",
+            "储物柜打不开，书包被锁在里面了",
+            "存包柜坏了，我的书包锁在里面，能帮我开一下吗？",
+            "我的书包被锁在自习室了，怎么找阿姨开门？",
+            "校园卡被锁在自助借还机里了",
+            "请问如果闭馆了书包还锁在储物柜里怎么办？",
             "我的书包被锁在储物柜里面了",
             "怎么锁定储物柜",
         ):
             decision = classify_message("text", non_emergency)
             self.assertEqual(decision.category, "question", f"false emergency for {non_emergency!r}")
 
-        # Trapped reader mentioning access card and phone MUST still trigger emergency.
+        # Unambiguous live physical / medical / trapped emergencies MUST trigger emergency.
         for emergency in (
+            "三楼期刊室起火！",
+            "图书区着火！",
+            "二楼文献阅览室漏电！",
+            "二楼卫生间水管爆管大量漏水了！",
+            "我被锁在图书馆里面出不去了！",
             "我被锁在图书馆里面了，门禁卡刷不开，手机快没电了",
+            "二楼有同学晕倒了",
             "我被反锁在洗手间里了，手机快没电了",
             "门打不开出不去了，刷校园卡也没用",
             "图书馆着火了！",
             "三楼有人晕倒了，急救箱在哪借",
+            "救命！电梯困住了",
+            "快打120，这边有人突发心脏病",
         ):
             decision = classify_message("text", emergency)
             self.assertEqual(decision.category, "emergency", f"missed emergency for {emergency!r}")
@@ -1197,6 +1216,554 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             )
         finally:
             store._conn.set_trace_callback(None)
+            store.close()
+
+    def test_decision_route_emergency_overrides_active_case_and_creates_emergency_case(self):
+        from support_backend.decision_client import DecisionAnswer
+        from support_backend.filters import EMERGENCY_CONTACT_REPLY, classify_message
+        from support_backend.schema import FlushOutcome
+
+        store = SupportStore(self.db_path, merge_enabled=False, defer_case_routing_to_triage=True)
+        try:
+            # Seed an active replied staff_todo case for the same reader.
+            prior_case = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_emg",
+                summary="静音舱预约咨询",
+                latest_message="静音舱怎么预约",
+            )
+            store.mark_staff_case_replied(
+                prior_case.case_id,
+                "请通过空间预约系统办理。",
+                operator_username="lib_staff",
+            )
+
+            seen_questions: list[dict[str, object]] = []
+
+            class EmergencyDecisionClient:
+                def evaluate(self, *, state, questions):
+                    seen_questions.append(questions)
+                    return (
+                        {
+                            "route": DecisionAnswer(choice="emergency", confidence=0.96),
+                            "preset_id": DecisionAnswer(choice="none", confidence=0.95),
+                            "case_relation": DecisionAnswer(choice="same_case_followup", confidence=0.80),
+                        },
+                        42,
+                    )
+
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                decision_client=EmergencyDecisionClient(),
+            )
+            delivered: list[dict[str, object]] = []
+
+            async def fake_deliver(**kwargs):
+                delivered.append(kwargs)
+                return 1
+
+            res = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_emg",
+                    "msg_type": "text",
+                    "msg_id": "emg_dec_1",
+                    "content": "四楼天井好像有焦味冒烟了，工作人员快来看看",
+                },
+                classify_message("text", "四楼天井好像有焦味，工作人员快来看看"),
+            )
+            outcome = FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage")
+            plan = asyncio.run(responder.triage(outcome))
+
+            self.assertIn("emergency", seen_questions[0]["route"]["criteria"])
+            self.assertEqual(plan.stage_path, "decision_emergency")
+            self.assertEqual(plan.reply_text, EMERGENCY_CONTACT_REPLY)
+            self.assertEqual(plan.trigger_kind, "emergency")
+            self.assertTrue(plan.create_staff_todo)
+            self.assertEqual(plan.staff_case_kind, "emergency")
+
+            asyncio.run(responder.apply_committed_plan(outcome, plan, deliver_reply_fn=fake_deliver))
+
+            open_cases = store.list_staff_cases(status="open")
+            self.assertEqual(len(open_cases), 1)
+            self.assertEqual(open_cases[0]["case_kind"], "emergency")
+            self.assertNotEqual(open_cases[0]["case_id"], prior_case.case_id)
+            # Prior replied case remains untouched.
+            replied_cases = store.list_staff_cases(status="replied")
+            self.assertEqual([c["case_id"] for c in replied_cases], [prior_case.case_id])
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(delivered[0]["trigger_kind"], "emergency")
+            self.assertEqual(delivered[0]["content"], EMERGENCY_CONTACT_REPLY)
+        finally:
+            store.close()
+
+    def test_closed_case_relation_72h_windows_fallback_and_plan_none_consumes_clarification(self):
+        from support_backend.decision_client import DecisionAnswer, DecisionClientError
+        from support_backend.filters import classify_message
+        from support_backend.responder import (
+            DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
+            REOPENED_CASE_FOLLOWUP_REPLY,
+        )
+        from support_backend.schema import FlushOutcome
+
+        now = [1_764_500_000.0]
+        store = SupportStore(
+            self.db_path,
+            merge_enabled=False,
+            defer_case_routing_to_triage=True,
+            clock=lambda: now[0],
+        )
+        try:
+            closed_case = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="o_closed",
+                summary="静音舱刷卡失败",
+                latest_message="静音舱门禁打不开",
+            )
+            store.close_staff_case(closed_case.case_id, resolution_note="已处理", closed_by="staff")
+            closed_at = now[0]
+
+            # Advance 48 hours (> 24h replied window, > 1800s default, < 72h closed window).
+            now[0] = closed_at + 48 * 3600.0
+
+            lookup_calls: list[dict[str, object]] = []
+
+            def fake_get_latest(
+                account_id: str,
+                reader_id: str,
+                *,
+                replied_window_seconds: float = 86400.0,
+                closed_window_seconds: float = DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
+            ):
+                lookup_calls.append(
+                    {
+                        "replied_window_seconds": replied_window_seconds,
+                        "closed_window_seconds": closed_window_seconds,
+                    }
+                )
+                return {
+                    "case_id": closed_case.case_id,
+                    "status": "closed",
+                    "summary": "静音舱刷卡失败",
+                    "latest_message": "静音舱门禁打不开",
+                    "updated_at_epoch": closed_at,
+                    "recent_messages": [{"role": "reader", "content": "静音舱门禁打不开"}],
+                    "recent_messages_text": "静音舱门禁打不开",
+                }
+
+            decision_mode: dict[str, object] = {"mode": "ack"}
+
+            class ClosedCaseDecisionClient:
+                def evaluate(self, *, state, questions):
+                    self.last_questions = questions
+                    if decision_mode["mode"] == "timeout":
+                        raise DecisionClientError("timeout")
+                    if decision_mode["mode"] == "ack":
+                        return (
+                            {
+                                "route": DecisionAnswer(choice="unknown", confidence=0.8),
+                                "preset_id": DecisionAnswer(choice="none", confidence=0.9),
+                                "case_relation": DecisionAnswer(choice="same_case_ack", confidence=0.91),
+                            },
+                            20,
+                        )
+                    return (
+                        {
+                            "route": DecisionAnswer(choice="clarify", confidence=0.7),
+                            "preset_id": DecisionAnswer(choice="none", confidence=0.9),
+                            "case_relation": DecisionAnswer(choice="same_case_followup", confidence=0.89),
+                        },
+                        25,
+                    )
+
+            client = ClosedCaseDecisionClient()
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                decision_client=client,
+            )
+            self.assertEqual(responder.closed_reopen_window_seconds, 72 * 3600.0)
+
+            delivered: list[dict[str, object]] = []
+
+            async def fake_deliver(**kwargs):
+                delivered.append(kwargs)
+                return len(delivered)
+
+            with patch.object(store, "get_latest_active_staff_case", side_effect=fake_get_latest):
+                # 1) same_case_ack on already-closed case -> silent no-op, no new case!
+                res_ack = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_closed", "msg_type": "text", "msg_id": "cl_ack", "content": "搞定了谢谢馆员"},
+                    classify_message("text", "搞定了谢谢馆员"),
+                )
+                out_ack = FlushOutcome(batch=res_ack.batch, event_seqs=(res_ack.seq,), route_stage="ready_for_triage")
+                plan_ack = asyncio.run(responder.triage(out_ack))
+                self.assertEqual(lookup_calls[-1]["closed_window_seconds"], 72 * 3600.0)
+                self.assertIn("closed", client.last_questions["case_relation"]["instructions"])
+                self.assertEqual(plan_ack.stage_path, "decision_case_ack_close")
+                self.assertEqual(plan_ack.reply_text, "")
+                self.assertFalse(plan_ack.close_case_on_ack)
+                self.assertFalse(plan_ack.create_staff_todo)
+                asyncio.run(responder.apply_committed_plan(out_ack, plan_ack, deliver_reply_fn=fake_deliver))
+                self.assertEqual(len(delivered), 0)
+                self.assertEqual(len(store.list_staff_cases(status="open")), 0)
+
+                # 2) Layer 2 timeout fallback at 48h (< 72h) MUST NOT be clipped by 1800s default!
+                decision_mode["mode"] = "timeout"
+                res_fb = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_closed", "msg_type": "text", "msg_id": "cl_fb", "content": "试过了还是不行"},
+                    classify_message("text", "试过了还是不行"),
+                )
+                out_fb = FlushOutcome(batch=res_fb.batch, event_seqs=(res_fb.seq,), route_stage="ready_for_triage")
+                plan_fb = asyncio.run(responder.triage(out_fb))
+                self.assertEqual(plan_fb.stage_path, "fallback_case_followup")
+                self.assertTrue(plan_fb.append_to_staff_case)
+                self.assertEqual(plan_fb.target_staff_case_id, closed_case.case_id)
+                self.assertEqual(plan_fb.reply_text, REOPENED_CASE_FOLLOWUP_REPLY)
+
+                # 3) same_case_followup on closed case -> reopens to open & appends message!
+                decision_mode["mode"] = "followup"
+                res_fu = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_closed", "msg_type": "text", "msg_id": "cl_fu", "content": "今天又刷不开了"},
+                    classify_message("text", "今天又刷不开了"),
+                )
+                out_fu = FlushOutcome(batch=res_fu.batch, event_seqs=(res_fu.seq,), route_stage="ready_for_triage")
+                plan_fu = asyncio.run(responder.triage(out_fu))
+                self.assertEqual(plan_fu.stage_path, "decision_case_followup")
+                self.assertTrue(plan_fu.append_to_staff_case)
+                self.assertEqual(plan_fu.reply_text, REOPENED_CASE_FOLLOWUP_REPLY)
+                self.assertEqual(plan_fu.trigger_kind, "staff_case_reopened")
+                asyncio.run(responder.apply_committed_plan(out_fu, plan_fu, deliver_reply_fn=fake_deliver))
+                open_cases = store.list_staff_cases(status="open")
+                self.assertEqual([c["case_id"] for c in open_cases], [closed_case.case_id])
+                self.assertEqual(delivered[-1]["content"], REOPENED_CASE_FOLLOWUP_REPLY)
+
+            # 4) Layer 2 fallback on `replied` case 6h old (> 1800s, < 24h) MUST attach.
+            replied_at = now[0] - 6 * 3600.0
+            with patch.object(
+                store,
+                "get_latest_active_staff_case",
+                return_value={
+                    "case_id": 999,
+                    "status": "replied",
+                    "summary": "借书证异常",
+                    "latest_message": "借书证刷不了",
+                    "updated_at_epoch": replied_at,
+                    "recent_messages": [],
+                    "recent_messages_text": "借书证刷不了",
+                },
+            ):
+                decision_mode["mode"] = "timeout"
+                res_rep = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": "o_rep6h", "msg_type": "text", "msg_id": "rep6h", "content": "试过了还是不行"},
+                    classify_message("text", "试过了还是不行"),
+                )
+                out_rep = FlushOutcome(batch=res_rep.batch, event_seqs=(res_rep.seq,), route_stage="ready_for_triage")
+                plan_rep = asyncio.run(responder.triage(out_rep))
+                self.assertEqual(plan_rep.stage_path, "fallback_case_followup")
+                self.assertEqual(plan_rep.target_staff_case_id, 999)
+
+            # 5) apply_committed_plan(plan=None) consumes active clarification so it never hangs open.
+            store.set_active_clarification(
+                account_id="gh_lib",
+                reader_id="o_null_plan",
+                original_batch_id=None,
+                original_question="预约",
+                clarify_prompt="请问预约什么？",
+                ttl_seconds=1800.0,
+            )
+            self.assertIsNotNone(store.get_active_clarification("gh_lib", "o_null_plan"))
+            res_np = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_null_plan", "msg_type": "text", "msg_id": "np1", "content": "静音舱"},
+                classify_message("text", "静音舱"),
+            )
+            out_np = FlushOutcome(batch=res_np.batch, event_seqs=(res_np.seq,), route_stage="ready_for_triage")
+            asyncio.run(responder.apply_committed_plan(out_np, None, deliver_reply_fn=fake_deliver))
+            self.assertIsNone(store.get_active_clarification("gh_lib", "o_null_plan"))
+        finally:
+            store.close()
+
+    def test_pipeline_bounded_scheduler_drain_draining_tasks_on_purge_and_sqlite_recovery(self):
+        import sqlite3
+
+        async def scenario():
+            now = [1_764_500_000.0]
+            store = SupportStore(
+                Path(self.tmpdir.name) / "bounded_sched.db",
+                merge_enabled=True,
+                quiet_seconds=0.01,
+                max_wait_seconds=0.02,
+                clock=lambda: now[0],
+            )
+            purge_hook_calls: list[str] = []
+
+            async def on_purge_hook():
+                purge_hook_calls.append("ran")
+
+            scheduler_hung_started = asyncio.Event()
+            scheduler_cancelled = False
+
+            async def hanging_triage(_outcome):
+                nonlocal scheduler_cancelled
+                scheduler_hung_started.set()
+                try:
+                    await asyncio.sleep(30.0)
+                except asyncio.CancelledError:
+                    scheduler_cancelled = True
+                    raise
+
+            pipeline = SupportPipeline(
+                store,
+                triage_fn=hanging_triage,
+                on_purge=on_purge_hook,
+                purge_interval_seconds=0.0,
+                poll_interval_seconds=0.02,
+            )
+            try:
+                await pipeline.start()
+                self.assertEqual(purge_hook_calls, ["ran"])
+
+                # Trigger debounce flush inside _scheduler_task which hangs in triage.
+                p = {"to_user": "gh_lib", "from_user": "o_sched_hang", "msg_type": "text", "msg_id": "sh1", "content": "卡住调度器"}
+                res = pipeline.ingest_sync(p)
+                await pipeline.process_ingest_side_effects(res, p)
+                now[0] += 1.0
+                pipeline.notify_scheduler()
+                await asyncio.wait_for(scheduler_hung_started.wait(), timeout=2.0)
+
+                t0 = asyncio.get_running_loop().time()
+                await pipeline.stop(drain_timeout_seconds=0.2)
+                elapsed = asyncio.get_running_loop().time() - t0
+                self.assertTrue(scheduler_cancelled)
+                self.assertLess(elapsed, 1.5)
+                self.assertIsNone(pipeline._scheduler_task)
+            finally:
+                store.close()
+
+            # Immediate mode: verify _draining_tasks drains cancelled predecessors, SQLite retry works,
+            # and stale processing recovery respawns wedged batches.
+            now2 = [1_764_600_000.0]
+            store2 = SupportStore(
+                Path(self.tmpdir.name) / "sqlite_retry.db",
+                merge_enabled=False,
+                max_preempts=2,
+                clock=lambda: now2[0],
+            )
+            pred_cancelled = asyncio.Event()
+            pred_cleanup_done = False
+            committed_batches: list[int] = []
+
+            async def preempt_triage(outcome):
+                nonlocal pred_cleanup_done
+                if outcome.batch.generation == 1 and "抢占测试" in (outcome.batch.merged_text or ""):
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        pred_cancelled.set()
+                        await asyncio.sleep(0.03)
+                        pred_cleanup_done = True
+                        raise
+                return "ok"
+
+            async def on_commit(outcome, _plan):
+                committed_batches.append(outcome.batch.batch_id)
+
+            pipeline2 = SupportPipeline(
+                store2,
+                triage_fn=preempt_triage,
+                commit_handler=on_commit,
+                purge_interval_seconds=0.0,
+            )
+            try:
+                await pipeline2.start()
+
+                # 1) Preempted predecessor task is tracked in _draining_tasks and drained cleanly on stop().
+                p1 = {"to_user": "gh_lib", "from_user": "o_pre", "msg_type": "text", "msg_id": "pre1", "content": "抢占测试一"}
+                r1 = pipeline2.ingest_sync(p1)
+                await pipeline2.process_ingest_side_effects(r1, p1)
+                await asyncio.sleep(0.02)
+                p2 = {"to_user": "gh_lib", "from_user": "o_pre", "msg_type": "text", "msg_id": "pre2", "content": "抢占测试二"}
+                r2 = pipeline2.ingest_sync(p2)
+                await pipeline2.process_ingest_side_effects(r2, p2)
+                await asyncio.wait_for(pred_cancelled.wait(), timeout=2.0)
+
+                # 2) Transient sqlite3.OperationalError during prepare_immediate_generation retries once and succeeds.
+                prep_calls = [0]
+                orig_prepare = store2.prepare_immediate_generation
+
+                def flaky_prepare(batch_id, expected_generation, **kwargs):
+                    prep_calls[0] += 1
+                    if prep_calls[0] == 1:
+                        raise sqlite3.OperationalError("database is locked")
+                    return orig_prepare(batch_id, expected_generation, **kwargs)
+
+                with patch.object(store2, "prepare_immediate_generation", side_effect=flaky_prepare):
+                    p3 = {"to_user": "gh_lib", "from_user": "o_retry", "msg_type": "text", "msg_id": "ret1", "content": "重试测试"}
+                    r3 = pipeline2.ingest_sync(p3)
+                    await pipeline2.process_ingest_side_effects(r3, p3)
+                    await pipeline2.wait_for_idle(timeout=2.0)
+                self.assertEqual(prep_calls[0], 2)
+                self.assertEqual(store2.get_batch(r3.batch.batch_id).status, "flushed")
+
+                # 3) Stale wedged processing batch with no active task is recovered by recover_stale_processing_now().
+                p4 = {"to_user": "gh_lib", "from_user": "o_stale", "msg_type": "text", "msg_id": "st1", "content": "卡死恢复测试"}
+                r4 = pipeline2.ingest_sync(p4)  # Deliberately skip spawning task to simulate crashed task.
+                self.assertEqual(store2.get_batch(r4.batch.batch_id).status, "processing")
+                # Too fresh (< 5s grace) -> skipped to avoid racing ingest.
+                self.assertEqual(await pipeline2.recover_stale_processing_now(), 0)
+                # After grace period -> respawned and flushed cleanly!
+                now2[0] += 10.0
+                self.assertEqual(await pipeline2.recover_stale_processing_now(), 1)
+                await pipeline2.wait_for_idle(timeout=2.0)
+                self.assertEqual(store2.get_batch(r4.batch.batch_id).status, "flushed")
+
+                await pipeline2.stop(drain_timeout_seconds=1.0)
+                self.assertTrue(pred_cleanup_done)
+                self.assertEqual(pipeline2._draining_tasks, set())
+            finally:
+                store2.close()
+
+        asyncio.run(scenario())
+
+    def test_knowledge_query_rotates_embedding_key_reload_propagates_invalid_url_and_cold_reload_thresholds(self):
+        from unittest.mock import MagicMock
+        from llama_index.core.embeddings import MockEmbedding
+        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder
+        from support_backend.llm_client import UnifiedModelRouter
+        from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
+
+        root = Path(self.tmpdir.name)
+        index_dir = root / "index_rot"
+        index_dir.mkdir()
+        (index_dir / "docstore.json").write_text("{}", encoding="utf-8")
+
+        registry = ModelRegistry(root / "models_rot.json", env={})
+        registry.upsert_provider(
+            provider_id="emb_p",
+            name="Embed Provider",
+            protocol="openai_chat",
+            base_url="https://embed.example.com/v1",
+            api_key="sk-key-old",
+        )
+        registry.upsert_model(
+            {
+                "id": "emb_m",
+                "provider_id": "emb_p",
+                "model_name": "text-embedding-v1",
+                "capabilities": ["embedding"],
+            }
+        )
+        registry.upsert_model(
+            {
+                "id": "chat_m",
+                "provider_id": "emb_p",
+                "model_name": "chat-v1",
+                "capabilities": ["chat"],
+            }
+        )
+        registry.update_slots(
+            {
+                SLOT_RAG_EMBEDDING: {"primary": "emb_m", "fallbacks": []},
+                SLOT_TIER2_RAG_CHAT: {"primary": "chat_m", "fallbacks": []},
+            }
+        )
+        router = UnifiedModelRouter(registry)
+
+        embed_calls: list[dict[str, object]] = []
+
+        def fake_embed_ctor(**kwargs):
+            embed_calls.append(kwargs)
+            emb = MockEmbedding(embed_dim=8)
+            emb._test_api_key = kwargs.get("api_key")
+            return emb
+
+        fake_retriever = MagicMock()
+        fake_retriever._embed_model = None
+        fake_retriever.retrieve.return_value = []
+
+        def fake_load_index(storage_context, embed_model):
+            fake_retriever._embed_model = embed_model
+            idx = MagicMock()
+            idx.as_retriever.return_value = fake_retriever
+            return idx
+
+        with (
+            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding", side_effect=fake_embed_ctor),
+            patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
+            patch("llama_index.core.load_index_from_storage", side_effect=fake_load_index),
+        ):
+            t2 = Tier2KnowledgeResponder(index_dir=index_dir, env={}, model_router=router)
+            self.assertEqual(embed_calls[-1]["api_key"], "sk-key-old")
+            old_embed = t2._embed_model
+
+            # Rotate API key in ModelRegistry (no index rebuild, no reload_from_dir).
+            registry.upsert_provider(
+                provider_id="emb_p",
+                name="Embed Provider",
+                protocol="openai_chat",
+                base_url="https://embed.example.com/v1",
+                api_key="sk-key-rotated",
+            )
+            res = t2.query("图书馆几点关门")
+            self.assertEqual(res.outcome, "unsupported")
+            self.assertEqual(embed_calls[-1]["api_key"], "sk-key-rotated")
+            self.assertIsNot(t2._embed_model, old_embed)
+            self.assertIs(fake_retriever._embed_model, t2._embed_model)
+            self.assertEqual(t2._router_version, registry.version)
+
+            # Invalid SSRF URL on reload_from_dir() MUST raise KnowledgeError(rag_config_invalid), not silently swallow!
+            with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "1"}, clear=False):
+                registry.upsert_provider(
+                    provider_id="emb_p",
+                    name="Embed Provider",
+                    protocol="openai_chat",
+                    base_url="http://127.0.0.1:9999/v1",
+                    api_key="sk-key-bad",
+                )
+            with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "0"}, clear=False):
+                with self.assertRaises(KnowledgeError) as ctx:
+                    t2.reload_from_dir(index_dir)
+                self.assertEqual(ctx.exception.code, "rag_config_invalid")
+
+        # Cold reload on SupportResponder preserves startup top_k / min_score / long_threshold and logs warning on error.
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                knowledge_responder=None,
+                tier2_top_k=7,
+                tier2_min_score=0.42,
+                tier2_long_threshold=310,
+                model_router=router,
+            )
+            seen_init_kwargs: list[dict[str, object]] = []
+
+            def fake_t2_ctor(**kwargs):
+                seen_init_kwargs.append(kwargs)
+                obj = MagicMock()
+                obj.generate_clarify_question = lambda q, p: "clarify"
+                return obj
+
+            with patch("support_backend.responder.Tier2KnowledgeResponder", side_effect=fake_t2_ctor):
+                self.assertTrue(responder.reload_knowledge_index(index_dir))
+            self.assertEqual(seen_init_kwargs[-1]["top_k"], 7)
+            self.assertAlmostEqual(seen_init_kwargs[-1]["min_score"], 0.42)
+            self.assertEqual(seen_init_kwargs[-1]["long_threshold"], 310)
+
+            responder.knowledge_responder = None
+            with (
+                patch(
+                    "support_backend.responder.Tier2KnowledgeResponder",
+                    side_effect=KnowledgeError("rag_config_invalid", "bad url"),
+                ),
+                self.assertLogs("uvicorn.error", level="WARNING") as logs,
+            ):
+                self.assertFalse(responder.reload_knowledge_index(index_dir))
+            self.assertTrue(any("cold-init reload failed" in msg for msg in logs.output))
+        finally:
             store.close()
 
 

@@ -223,6 +223,19 @@ class ArticleCleanerTests(unittest.TestCase):
         self.assertNotIn("嵌套全零隐藏文本", cleaned)
         self.assertNotIn("内层再次隐藏的水印", cleaned)
 
+    def test_font_size_zero_with_spaced_important_is_stripped_and_positive_important_preserved(self):
+        html = """
+        <section>
+            <span style="font-size: 0px ! important;">带空格important隐藏文本</span>
+            <span style="font-size: 0px ! important; font-size: 14px;">被important覆盖的隐藏文本</span>
+            <span style="font-size: 14px ! important; font-size: 0px;">带空格important可见正文</span>
+        </section>
+        """
+        cleaned = clean_wechat_html_to_markdown(html, title="样式重要度测试")
+        self.assertNotIn("带空格important隐藏文本", cleaned)
+        self.assertNotIn("被important覆盖的隐藏文本", cleaned)
+        self.assertIn("带空格important可见正文", cleaned)
+
 
 class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
     def setUp(self):

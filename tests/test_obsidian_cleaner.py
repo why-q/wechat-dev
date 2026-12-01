@@ -202,6 +202,38 @@ Read more
         self.assertNotIn("来源：汕头大学图书馆", res.body_markdown)
         self.assertNotIn("Read more", res.body_markdown)
 
+    def test_title_before_byline_strips_header_credits_and_preserves_trailing_two_line_colon_rules(self):
+        raw = """---
+title: "暑期开放服务须知"
+source: "https://mp.weixin.qq.com/s/summer999"
+author:
+published:
+created: 2026-11-30
+---
+# 暑期开放服务须知
+
+汕头大学图书馆 *Jul 10, 2026, 10:00 AM*
+
+文案 | 学科服务部
+
+排版 | 张某某
+
+暑期开放时间为每周二、四、六 9:00-17:00。
+
+审核：3个工作日内完成
+
+来源：读者服务手册
+"""
+        res = clean_obsidian_clipper_markdown(raw)
+        self.assertEqual(res.author, "汕头大学图书馆")
+        self.assertEqual(res.published, "2026-07-10")
+        # Header credits immediately following byline MUST be stripped even when `# Title` appeared before byline.
+        self.assertNotIn("文案 | 学科服务部", res.body_markdown)
+        self.assertNotIn("排版 | 张某某", res.body_markdown)
+        # Trailing 2-line colon rules with NO `|` separator and NO unambiguous credit role MUST be preserved.
+        self.assertIn("审核：3个工作日内完成", res.body_markdown)
+        self.assertIn("来源：读者服务手册", res.body_markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

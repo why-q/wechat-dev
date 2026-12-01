@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Iterable
 import inspect
 import logging
+import sqlite3
 from typing import Any, Awaitable, Callable
 
 from .db import FlushOutcome, IngestResult, SupportStore
@@ -22,6 +23,7 @@ from .shared import safe_errmsg as _safe_errmsg, safe_token
 SendTextFn = Callable[[str, str], dict[str, Any]]
 BatchFlushedHook = Callable[[FlushOutcome], Awaitable[Any] | Any]
 CommitHandlerHook = Callable[[FlushOutcome, Any], Awaitable[None] | None]
+OnPurgeHook = Callable[[], Awaitable[Any] | Any]
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -44,8 +46,11 @@ class SupportPipeline:
         triage_fn: BatchFlushedHook | None = None,
         commit_handler: CommitHandlerHook | None = None,
         on_batch_flushed: BatchFlushedHook | None = None,
+        on_purge: OnPurgeHook | None = None,
         purge_interval_seconds: float = 3600.0,
         poll_interval_seconds: float = 0.25,
+        stale_recovery_interval_seconds: float = 30.0,
+        stale_processing_grace_seconds: float = 5.0,
     ) -> None:
         self.store = store
         self.send_text_fn = send_text_fn
@@ -59,8 +64,11 @@ class SupportPipeline:
         self.triage_fn = triage_fn
         self.commit_handler = commit_handler
         self.on_batch_flushed = on_batch_flushed
+        self.on_purge = on_purge
         self.purge_interval_seconds = float(purge_interval_seconds)
         self.poll_interval_seconds = max(0.01, float(poll_interval_seconds))
+        self.stale_recovery_interval_seconds = max(0.0, float(stale_recovery_interval_seconds))
+        self.stale_processing_grace_seconds = max(0.0, float(stale_processing_grace_seconds))
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wakeup: asyncio.Event | None = None
@@ -68,7 +76,9 @@ class SupportPipeline:
         self._scheduler_task: asyncio.Task[None] | None = None
         self._flush_lock: asyncio.Lock | None = None
         self._active_tasks: dict[int, tuple[int, asyncio.Task[None]]] = {}
+        self._draining_tasks: set[asyncio.Task[None]] = set()
         self._last_purge_epoch: float = 0.0
+        self._last_stale_recovery_epoch: float = 0.0
 
     async def purge_expired_now(self) -> int:
         """Purge expired inbound events, expired sessions, and auto-close stale `replied` cases."""
@@ -81,6 +91,13 @@ class SupportPipeline:
                 expired_sessions = int(await asyncio.to_thread(purge_sessions) or 0)
             except Exception as exc:
                 _LOGGER.warning("Support expired session purge failed: reason=%s", type(exc).__name__)
+        if self.on_purge is not None:
+            try:
+                hook_result = self.on_purge()
+                if inspect.isawaitable(hook_result):
+                    await hook_result
+            except Exception as exc:
+                _LOGGER.warning("Support on_purge hook failed: reason=%s", type(exc).__name__)
         if deleted > 0 or auto_closed > 0 or expired_sessions > 0:
             _LOGGER.info(
                 "Support maintenance finished: deleted_events=%d auto_closed_replied=%d expired_sessions=%d",
@@ -102,7 +119,9 @@ class SupportPipeline:
             await self.purge_expired_now()
         except Exception as exc:
             _LOGGER.warning("Support startup expiry purge failed: reason=%s", type(exc).__name__)
-        self._last_purge_epoch = self.store.now()
+        now_epoch = self.store.now()
+        self._last_purge_epoch = now_epoch
+        self._last_stale_recovery_epoch = now_epoch
         self._scheduler_task = self._loop.create_task(self._scheduler_loop(), name="support-merge-scheduler")
 
         pending_immediate = await asyncio.to_thread(self.store.recover_immediate_batches)
@@ -123,29 +142,34 @@ class SupportPipeline:
         return recovered
 
     async def stop(self, *, drain_timeout_seconds: float = 5.0) -> None:
-        """Stop timers, briefly drain in-flight tasks, and cancel any still pending."""
+        """Stop timers, briefly drain scheduler and in-flight tasks within timeout, and cancel pending."""
         self._stop_requested = True
         if self._wakeup is not None:
             self._wakeup.set()
-        if self._scheduler_task is not None:
-            try:
-                await self._scheduler_task
-            except asyncio.CancelledError:
-                pass
-            self._scheduler_task = None
 
-        active = [task for _, task in self._active_tasks.values()]
-        if active:
-            done, pending = await asyncio.wait(
-                active, timeout=max(0.0, float(drain_timeout_seconds))
-            )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, float(drain_timeout_seconds))
+
+        tasks_to_drain: set[asyncio.Task[None]] = set()
+        if self._scheduler_task is not None:
+            tasks_to_drain.add(self._scheduler_task)
+        for _, task in self._active_tasks.values():
+            tasks_to_drain.add(task)
+        tasks_to_drain.update(self._draining_tasks)
+
+        if tasks_to_drain:
+            remaining = max(0.0, deadline - loop.time())
+            done, pending = await asyncio.wait(tasks_to_drain, timeout=remaining)
             if done:
                 await asyncio.gather(*done, return_exceptions=True)
             for task in pending:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+
+        self._scheduler_task = None
         self._active_tasks.clear()
+        self._draining_tasks.clear()
         self._wakeup = None
         self._loop = None
 
@@ -245,30 +269,38 @@ class SupportPipeline:
         if self._flush_lock is None:
             self._flush_lock = asyncio.Lock()
         async with self._flush_lock:
+            if self._stop_requested:
+                return []
             outcomes = await asyncio.to_thread(self.store.flush_due_batches)
             for outcome in outcomes:
+                if self._stop_requested:
+                    break
                 await self._dispatch_flushed_outcome(outcome, run_triage=True)
             return outcomes
 
     async def wait_for_idle(self, timeout: float = 5.0) -> None:
-        """Await any currently running immediate generation tasks (primarily for testing/shutdown)."""
+        """Await any currently running or draining immediate generation tasks (for testing/shutdown)."""
         deadline = asyncio.get_running_loop().time() + timeout
-        while self._active_tasks:
-            tasks = [task for _, task in self._active_tasks.values()]
+        while self._active_tasks or self._draining_tasks:
+            tasks = {task for _, task in self._active_tasks.values()} | set(self._draining_tasks)
             remaining = max(0.0, deadline - asyncio.get_running_loop().time())
             if remaining == 0.0:
                 raise asyncio.TimeoutError("Timed out waiting for immediate tasks")
             await asyncio.wait(tasks, timeout=remaining)
 
-    def _cancel_batch_task(
-        self, batch_id: int, *, only_if_generation_lt: int | None = None
-    ) -> None:
+    def _track_draining_task(self, task: asyncio.Task[None]) -> None:
+        if task.done():
+            return
+        if task not in self._draining_tasks:
+            self._draining_tasks.add(task)
+            task.add_done_callback(self._draining_tasks.discard)
+
+    def _cancel_batch_task(self, batch_id: int) -> None:
         existing = self._active_tasks.get(batch_id)
         if existing is not None:
-            current_gen, task = existing
-            if only_if_generation_lt is not None and current_gen >= only_if_generation_lt:
-                return
+            _, task = existing
             if not task.done():
+                self._track_draining_task(task)
                 task.cancel()
 
     def _spawn_immediate_task(self, batch_id: int, expected_generation: int) -> None:
@@ -288,12 +320,53 @@ class SupportPipeline:
             if expected_generation == current_gen and not existing_task.done():
                 return
             if not existing_task.done():
+                self._track_draining_task(existing_task)
                 existing_task.cancel()
         task = self._loop.create_task(
             self._run_immediate_task(batch_id, expected_generation),
             name=f"support-immediate-{batch_id}-g{expected_generation}",
         )
         self._active_tasks[batch_id] = (expected_generation, task)
+
+    async def recover_stale_processing_now(self, *, min_age_seconds: float | None = None) -> int:
+        """Respawn tasks for `processing` batches (or orphaned `queued` batches) with no active task."""
+        if self._stop_requested or self._loop is None or self._loop.is_closed():
+            return 0
+        grace = (
+            self.stale_processing_grace_seconds
+            if min_age_seconds is None
+            else max(0.0, float(min_age_seconds))
+        )
+        pending = await asyncio.to_thread(self.store.recover_immediate_batches)
+        now_epoch = self.store.now()
+        respawned = 0
+        for batch in pending:
+            existing = self._active_tasks.get(batch.batch_id)
+            if existing is not None:
+                current_gen, task = existing
+                if current_gen >= batch.generation and not task.done():
+                    continue
+            age = now_epoch - batch.last_received_at_epoch
+            if grace > 0.0 and age < grace:
+                continue
+            _LOGGER.warning(
+                "Support recovering stale processing batch: batch_id=%d gen=%d age_s=%.1f",
+                batch.batch_id,
+                batch.generation,
+                age,
+            )
+            self._spawn_immediate_task(batch.batch_id, batch.generation)
+            respawned += 1
+        return respawned
+
+    async def _call_store_with_sqlite_retry(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except sqlite3.OperationalError:
+            if self._stop_requested:
+                raise
+            await asyncio.sleep(0.05)
+            return await asyncio.to_thread(fn, *args, **kwargs)
 
     async def _run_triage(self, outcome: FlushOutcome) -> Any:
         if outcome.route_stage == "ready_for_triage" and self.triage_fn is not None:
@@ -338,7 +411,7 @@ class SupportPipeline:
 
     async def _run_immediate_task(self, batch_id: int, expected_generation: int) -> None:
         try:
-            prepared = await asyncio.to_thread(
+            prepared = await self._call_store_with_sqlite_retry(
                 self.store.prepare_immediate_generation, batch_id, expected_generation
             )
             if prepared is None:
@@ -359,7 +432,7 @@ class SupportPipeline:
                     type(exc).__name__,
                 )
 
-            committed, promoted = await asyncio.to_thread(
+            committed, promoted = await self._call_store_with_sqlite_retry(
                 self.store.commit_batch_generation,
                 batch_id,
                 expected_generation,
@@ -433,6 +506,24 @@ class SupportPipeline:
             if self._stop_requested:
                 break
 
+            now_epoch = self.store.now()
+            if (
+                self.stale_recovery_interval_seconds > 0
+                and now_epoch - self._last_stale_recovery_epoch >= self.stale_recovery_interval_seconds
+            ):
+                try:
+                    await self.recover_stale_processing_now()
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "Support scheduler stale processing recovery failed: reason=%s",
+                        type(exc).__name__,
+                    )
+                self._last_stale_recovery_epoch = self.store.now()
+                now_epoch = self._last_stale_recovery_epoch
+
+            if self._stop_requested:
+                break
+
             deadline_failed = False
             next_deadline: float | None = None
             try:
@@ -452,6 +543,13 @@ class SupportPipeline:
                         0.0, (self._last_purge_epoch + self.purge_interval_seconds) - now_epoch
                     )
                     delay = next_purge_delay if delay is None else min(delay, next_purge_delay)
+                if self.stale_recovery_interval_seconds > 0:
+                    next_stale_delay = max(
+                        0.0,
+                        (self._last_stale_recovery_epoch + self.stale_recovery_interval_seconds)
+                        - now_epoch,
+                    )
+                    delay = next_stale_delay if delay is None else min(delay, next_stale_delay)
 
             if delay is None:
                 await self._wakeup.wait()

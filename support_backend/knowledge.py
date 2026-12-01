@@ -632,7 +632,9 @@ class Tier2KnowledgeResponder:
                 model_router=router,
                 require_llm=False,
             )
-        except KnowledgeError:
+        except KnowledgeError as exc:
+            if exc.code == "rag_config_invalid":
+                raise
             resolved_cfg = None
 
         if resolved_cfg is not None:
@@ -694,6 +696,55 @@ class Tier2KnowledgeResponder:
             )
         return str(getattr(resp.message, "content", None) or resp)
 
+    def _refresh_embed_model_if_needed_locked(self, router: UnifiedModelRouter | None) -> None:
+        """Hot-refresh embedding client when the live ModelRegistry version advances (e.g. API key rotation)."""
+        if router is None or not hasattr(router, "registry"):
+            return
+        current_version = router.registry.version
+        if current_version == getattr(self, "_router_version", None):
+            return
+        env_map = os.environ if getattr(self, "_env", None) is None else self._env
+        try:
+            resolved_cfg = _resolve_knowledge_config(
+                env_map,
+                model_router=router,
+                require_llm=False,
+            )
+        except KnowledgeError as exc:
+            if exc.code == "rag_config_invalid":
+                raise
+            return
+
+        candidate_sig = (
+            resolved_cfg.embedding_api_base,
+            resolved_cfg.embedding_api_key,
+            resolved_cfg.embedding_model,
+        )
+        if candidate_sig != getattr(self, "_embed_signature", None):
+            from llama_index.embeddings.openai_like import OpenAILikeEmbedding
+
+            new_embed = OpenAILikeEmbedding(
+                model_name=resolved_cfg.embedding_model,
+                api_base=resolved_cfg.embedding_api_base,
+                api_key=resolved_cfg.embedding_api_key,
+                timeout=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
+                max_retries=0,
+            )
+            try:
+                from llama_index.core import Settings
+
+                Settings.embed_model = new_embed
+            except ModuleNotFoundError:
+                pass
+            self._embed_model = new_embed
+            self._embed_signature = candidate_sig
+            if hasattr(self._retriever, "_embed_model"):
+                self._retriever._embed_model = new_embed
+            retriever_index = getattr(self._retriever, "_index", None)
+            if retriever_index is not None and hasattr(retriever_index, "_embed_model"):
+                retriever_index._embed_model = new_embed
+        self._router_version = current_version
+
     def query(
         self,
         question: str,
@@ -708,6 +759,7 @@ class Tier2KnowledgeResponder:
         search_query = f"{clarification_context}\n{question}".strip() if clarification_context else question.strip()
         router = getattr(self, "_model_router", None)
         with self._lock:
+            self._refresh_embed_model_if_needed_locked(router)
             try:
                 retrieved = self._retriever.retrieve(search_query)
             except Exception:

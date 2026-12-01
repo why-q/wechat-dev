@@ -72,45 +72,48 @@ _INVALID_EXACT_TOKENS = frozenset(
     }
 )
 
-# Non-physical lock/account words must never trip the softer physical trapped rule.
-_LOCK_NON_EMERGENCY_CONTEXT_RE = re.compile(
-    r"(?:储物柜|存包柜|柜子|账号|账户|密码|借阅卡|借书证|校园卡|读者证|一卡通|门禁卡|系统|电脑|手机)"
+# Minimal, high-precision offline hard emergency rules.
+# Ambiguous or nuanced physical/safety incidents are handled by Tier 1b Decision Model (`route="emergency"`).
+_HARD_EMERGENCY_RE = re.compile(
+    r"(?:救命|快来人|快打\s*1(?:10|19|20)|需要\s*1(?:10|19|20)|"
+    r"(?<!门禁)(?<!防盗门)(?<!闸机)(?<!安全门)报警|打\s*1(?:19|20)|叫救护车|"
+    r"(?:着火|起火|失火|冒烟|浓烟|爆管|大量漏水|漏电|触电)(?:了|！|!)?|"
+    r"(?:楼|馆|室|区|厕所|洗手间|卫生间|现场|这里).{0,6}(?:着火|起火|失火|火灾|冒烟|浓烟|爆管|大量漏水|漏电|触电)|"
+    r"(?:有人|同学|读者|朋友|这边|现场).{0,6}(?:晕倒|昏倒|昏迷|休克|抽搐|大出血|流血|受伤|摔伤|打架|斗殴|持刀|袭击|骚扰|偷拍|猝死|心脏病|呼吸困难)|"
+    r"我(?:现在|突然|刚才|快|要|这边|在.{0,3})?(?:晕倒|昏倒|昏迷|休克|抽搐|大出血|流血|受伤|摔伤|呼吸困难|心脏病)|"
+    r"突发(?:心脏病|疾病|晕倒|昏迷))"
 )
-# Explicit human-trapped phrasing overrides mentions of access cards or phones (e.g. "门禁卡刷不开，手机快没电了").
-_EXPLICIT_PHYSICAL_TRAPPED_RE = re.compile(
-    r"(?:(?:被锁在|反锁在)(?!.{0,6}(?:储物柜|存包柜|柜子))|"
-    r"(?:我|人|同学|我们)(?!的).{0,4}锁在(?!.{0,6}(?:储物柜|存包柜|柜子)).{0,8}里面|"
-    r"锁在(?!.{0,6}(?:储物柜|存包柜|柜子)).{0,8}里面.{0,12}(?:出不去|出不来|打不开门|救|帮)|"
-    r"(?:被困在|困在|关在)(?:图书馆|电梯|馆里|馆内|自习室|研讨室|楼里|里面|楼梯|厕所|洗手间)|"
-    r"闭馆.{0,16}(?:还在馆|出不去|出不来|锁在)|"
+_HARD_EMERGENCY_BOOK_LOOKUP_RE = re.compile(
+    r"(?:(?:书|书籍|文献|论文|教材|知识|科普|预防|手册|目录|借|查).{0,8}(?:火灾|消防|急救|触电|漏电|晕倒)|"
+    r"(?:火灾|消防|急救|逃生|触电|漏电).{0,6}(?:的书|书籍|知识|科普|预防|防护|演练|讲座|手册|箱)|"
+    r"《[^》]{1,30}》)"
+)
+_HARD_EMERGENCY_LIVE_OVERRIDE_RE = re.compile(
+    r"(?:救命|快来人|快打\s*1(?:10|19|20)|需要\s*1(?:10|19|20)|打\s*1(?:19|20)|叫救护车|"
+    r"(?:有人|同学|读者|朋友|这边|现场).{0,6}(?:晕倒|昏倒|昏迷|休克|抽搐|大出血|流血|受伤|摔伤|打架|斗殴|持刀|袭击|骚扰|偷拍|猝死|心脏病|呼吸困难)|"
+    r"突发(?:心脏病|疾病|晕倒|昏迷)|"
+    r"(?:[一二三四五六七八九十0-9]楼|图书馆|馆内|馆里|阅览室|自习室|期刊室|研讨室|洗手间|卫生间|厕所|电梯|楼梯|图书区|阅览区|现场|这里)"
+    r"[^关于有关？?《》]{0,6}(?:着火|起火|失火|冒烟|浓烟|爆管|大量漏水|漏电|触电))"
+)
+
+_EXPLICIT_HUMAN_TRAPPED_RE = re.compile(
+    r"(?:(?:我|人|同学|我们)(?:被?反锁|被锁|被困|被关|困在|关在|出不去|出不来)|"
+    r"(?:我|人|同学|我们)(?:现在|刚才|还|被)?(?:被?锁在|反锁在|困在|关在)(?:图书馆|馆里|馆内|自习室|研讨室|洗手间|卫生间|厕所|电梯|楼梯|楼里|里面))"
+)
+_HARD_PHYSICAL_TRAPPED_RE = re.compile(
+    r"(?:锁在图书馆|"
+    r"(?:被锁在|反锁在).{0,10}(?:图书馆|里面|馆里|馆内|自习室|研讨室|洗手间|卫生间|厕所|电梯|楼梯|楼里)|"
+    r"(?:被困在|困在|关在)(?:图书馆|馆里|馆内|电梯|自习室|研讨室|洗手间|卫生间|厕所|楼梯|楼里|里面)|"
     r"(?:打不开门|门(?:反锁|打不开|锁住|锁死)).{0,12}(?:出不去|出不来)|"
-    r"(?:出不去|出不来).{0,12}(?:打不开门|门(?:反锁|打不开|锁住|锁死)|被锁|反锁|闭馆))"
+    r"(?:出不去|出不来).{0,12}(?:打不开门|门(?:反锁|打不开|锁住|锁死)|被锁|反锁|闭馆|图书馆|电梯|自习室|卫生间|洗手间|厕所)|"
+    r"闭馆.{0,12}(?:还在馆|出不去|出不来|被锁|反锁)|"
+    r"(?:图书馆|馆里|馆内|自习室|研讨室|洗手间|卫生间|厕所|电梯).{0,10}(?:出不去|出不来))"
 )
-_PHYSICAL_TRAPPED_RE = re.compile(
-    r"(?:被锁在(?:图书馆|馆里|馆内|自习室|研讨室|楼里|楼内|楼梯|里面|洗手间|厕所|馆内了)|"
-    r"锁在(?:图书馆|馆里|馆内|自习室|研讨室|楼里|里面|厕所|洗手间)|"
-    r"关在(?:图书馆|电梯|馆里|里面)|"
-    r"(?:被困在|困在)(?:图书馆|电梯|自习室|里面|楼梯|厕所)|"
-    r"闭馆.{0,8}(?:还在馆|出不去|锁在里面)|"
-    r"门(?:反锁|打不开).{0,8}(?:出不去|出不来))"
+_NON_HUMAN_LOCK_SUBJECT_RE = re.compile(
+    r"(?:书包|包包|包|东西|物品|图书(?!馆)|书本|电脑|手机|雨伞|水杯|耳机|钥匙|校园卡|借阅卡|借书证|读者证|一卡通|门禁卡|账号|账户|密码).{0,8}(?:还)?(?:被|反)?锁"
 )
-_GENERAL_EMERGENCY_RE = re.compile(
-    r"(?:救命|晕倒|昏倒|昏迷|突发疾病|呼吸困难|大量出血|严重受伤|急救|"
-    r"着火|失火|起火|火灾|冒烟|浓烟|火警|"
-    r"大量漏水|爆管|跑水|漏电|触电|"
-    r"打架|持刀|袭击|恶意偷拍|正在骚扰)"
-)
-_LIBRARY_LOOKUP_NON_EMERGENCY_RE = re.compile(
-    r"(?:(?:预防|知识|常识|手册|指南|教程|教材|方面|相关|关于|培训|课程|演练|演习|逃生|安全|科普|题材|主题).{0,6}(?:书|书籍|图书(?!馆)|文献|资料|期刊|论文|杂志|小说|视频|讲座)|"
-    r"(?:的书|本书|书籍|图书(?!馆)|书目|馆藏|找书|推荐书|小说|教材|论文|文献|期刊|资料|科普|知识|课程|培训|演练|演习)|"
-    r"《[^》]{1,30}》|"
-    r"(?:急救箱|急救包|医药箱|灭火器).{0,8}(?:在哪|哪里|哪儿|哪楼|几楼|怎么借|能借|可借|外借|借用|借吗|位置)|"
-    r"(?:在哪|哪里|哪儿|哪楼|几楼|怎么借|能借|可借|外借|借用).{0,6}(?:急救箱|急救包|医药箱|灭火器))"
-)
-_LIVE_EMERGENCY_OVERRIDE_RE = re.compile(
-    r"(?:救命|有人.{0,6}(?:晕倒|昏倒|昏迷|受伤|出血|流血|打架|持刀|袭击|骚扰|偷拍|触电)|"
-    r"(?:晕倒|昏倒|昏迷|突发疾病|呼吸困难|大量出血|严重受伤|冒烟|浓烟|爆管|大量漏水|跑水|恶意偷拍|正在骚扰|持刀|袭击)|"
-    r"(?:发生|突然|现在|刚刚|正在|快|紧急|着火了|起火了|失火了|漏电了|触电了|打起来了))"
+_LOCKER_OR_MACHINE_CONTEXT_RE = re.compile(
+    r"(?:储物柜|存包柜|寄包柜|寄存柜|电子柜|柜子|借还机)"
 )
 
 _PURCHASE_RECOMMENDATION_RE = re.compile(r"(?:荐购|推荐购买|推荐买|增订期刊|购买新书)")
@@ -237,6 +240,26 @@ def _extract_cjk_bigrams(text: str) -> set[str]:
     return bigrams
 
 
+def _is_hard_safety_or_medical_emergency(normalized_text: str) -> bool:
+    if not _HARD_EMERGENCY_RE.search(normalized_text):
+        return False
+    if _HARD_EMERGENCY_LIVE_OVERRIDE_RE.search(normalized_text):
+        return True
+    return not _HARD_EMERGENCY_BOOK_LOOKUP_RE.search(normalized_text)
+
+
+def _is_hard_physical_trapped_emergency(normalized_text: str) -> bool:
+    if _EXPLICIT_HUMAN_TRAPPED_RE.search(normalized_text):
+        return True
+    if not _HARD_PHYSICAL_TRAPPED_RE.search(normalized_text):
+        return False
+    if _NON_HUMAN_LOCK_SUBJECT_RE.search(normalized_text):
+        return False
+    if _LOCKER_OR_MACHINE_CONTEXT_RE.search(normalized_text):
+        return False
+    return True
+
+
 def classify_message(
     msg_type: str,
     content: str = "",
@@ -274,16 +297,10 @@ def classify_message(
     if core_token in _INVALID_EXACT_TOKENS or is_reader_closing_ack(without_emoji):
         return FilterDecision(category="invalid", reason="noise_or_greeting", normalized_text=trimmed_text)
 
-    if _GENERAL_EMERGENCY_RE.search(normalized_text) and (
-        _LIVE_EMERGENCY_OVERRIDE_RE.search(normalized_text)
-        or not _LIBRARY_LOOKUP_NON_EMERGENCY_RE.search(normalized_text)
-    ):
+    if _is_hard_safety_or_medical_emergency(normalized_text):
         return FilterDecision(category="emergency", reason="safety_or_medical_keyword", normalized_text=trimmed_text)
 
-    if _EXPLICIT_PHYSICAL_TRAPPED_RE.search(normalized_text):
-        return FilterDecision(category="emergency", reason="physical_trapped", normalized_text=trimmed_text)
-
-    if _PHYSICAL_TRAPPED_RE.search(normalized_text) and not _LOCK_NON_EMERGENCY_CONTEXT_RE.search(normalized_text):
+    if _is_hard_physical_trapped_emergency(normalized_text):
         return FilterDecision(category="emergency", reason="physical_trapped", normalized_text=trimmed_text)
 
     if (
