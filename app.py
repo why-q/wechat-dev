@@ -47,6 +47,19 @@ def _env_float(name: str, default: float, *, min_value: float, max_value: float)
     return parsed
 
 
+def _env_int(name: str, default: int, *, min_value: int, max_value: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    if parsed < min_value or parsed > max_value:
+        return max(min_value, min(max_value, parsed))
+    return parsed
+
+
 def _validate_forward_url(url: str, *, env_name: str = "WECHAT_FORWARD_URL") -> str:
     cleaned = url.strip()
     if not cleaned:
@@ -111,11 +124,23 @@ _ARTICLE_API_TIMEOUT_SECONDS = _env_float(
     "WECHAT_ARTICLE_API_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=60.0
 )
 _RAG_DEBUG_TOKEN = os.environ.get("RAG_DEBUG_TOKEN", "")
+_SIGNATURE_MAX_AGE_SECONDS = _env_int(
+    "WECHAT_SIGNATURE_MAX_AGE_SECONDS", 300, min_value=0, max_value=86400
+)
 if not _TOKEN and not _CLOUD_PUSH_ENABLED:
     raise RuntimeError("WECHAT_TOKEN must be set unless Cloud Hosting push mode is enabled")
 
 MAX_BODY_BYTES = 256 * 1024
+MAX_DEBUG_BODY_BYTES = 64 * 1024
+MAX_SYNC_BODY_BYTES = 64 * 1024
+MAX_UPSTREAM_JSON_BYTES = 1 * 1024 * 1024
+MAX_UPSTREAM_RESPONSE_BYTES = 16 * 1024 * 1024
 _HEADERS = {"Cache-Control": "no-store"}
+_DASHBOARD_HEADERS = {
+    **_HEADERS,
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+}
 _LOGGER = logging.getLogger("uvicorn.error")
 _HTTP_TIMEOUT_SECONDS = 5
 
@@ -309,20 +334,35 @@ def _recent_messages() -> list[dict[str, str]]:
         ]
 
 
+def _read_bounded_response(response, max_bytes: int) -> bytes:
+    raw = response.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"upstream response exceeded {max_bytes} bytes")
+    return raw
+
+
 def _request_json(
     url: str,
     payload: dict[str, object] | None = None,
     *,
     timeout: float = _HTTP_TIMEOUT_SECONDS,
+    max_bytes: int | None = None,
 ) -> dict[str, object]:
     headers = {"Accept": "application/json"}
     data = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
+    if max_bytes is None:
+        parsed_path = urlsplit(url).path
+        if parsed_path.startswith(("/cgi-bin/freepublish/", "/cgi-bin/material/")):
+            max_bytes = MAX_UPSTREAM_RESPONSE_BYTES
+        else:
+            max_bytes = MAX_UPSTREAM_JSON_BYTES
     request = URLRequest(url, data=data, headers=headers)
     with urlopen(request, timeout=timeout) as response:
-        result = json.loads(response.read().decode("utf-8"))
+        raw = _read_bounded_response(response, max_bytes)
+        result = json.loads(raw.decode("utf-8"))
     if not isinstance(result, dict):
         raise ValueError("WeChat API returned a non-object response")
     return result
@@ -356,7 +396,8 @@ def _get_access_token() -> str:
             "secret": _APP_SECRET,
         })
         result = _request_json(f"https://api.weixin.qq.com/cgi-bin/token?{query}")
-        if result.get("errcode", 0) != 0:
+        errcode = result.get("errcode", 0)
+        if isinstance(errcode, bool) or errcode != 0:
             raise ValueError("WeChat access token request was rejected")
         token = result.get("access_token")
         expires_in = result.get("expires_in")
@@ -627,6 +668,11 @@ def _verify_signature(request: Request) -> None:
     expected = hashlib.sha1("".join(sorted((_TOKEN, timestamp, nonce))).encode("utf-8")).hexdigest()
     if not hmac.compare_digest(expected.encode("ascii"), signature.encode("utf-8")):
         raise HTTPException(403, "invalid signature")
+    if _SIGNATURE_MAX_AGE_SECONDS > 0:
+        if not timestamp.isascii() or not timestamp.isdigit() or len(timestamp) > 15:
+            raise HTTPException(403, "invalid signature timestamp")
+        if abs(time.time() - int(timestamp)) > _SIGNATURE_MAX_AGE_SECONDS:
+            raise HTTPException(403, "expired signature timestamp")
     if request.query_params.get("encrypt_type") not in (None, "raw"):
         raise HTTPException(400, "only plaintext messages are supported")
 
@@ -715,6 +761,17 @@ def _safe_msg_type(msg_type: str) -> str:
     return msg_type if msg_type in _KNOWN_WECHAT_TYPES else "unknown"
 
 
+def _extract_wx_headers(request: Request) -> dict[str, str]:
+    wx_headers: dict[str, str] = {}
+    for key, value in request.headers.items():
+        lowered = key.lower()
+        if lowered.startswith("x-wx-"):
+            wx_headers[lowered[:128]] = value[:512]
+            if len(wx_headers) >= 32:
+                break
+    return wx_headers
+
+
 def _build_forward_envelope(
     *,
     raw_body: bytes,
@@ -722,13 +779,7 @@ def _build_forward_envelope(
     cloud_push: bool,
     request: Request,
 ) -> dict[str, object]:
-    wx_headers: dict[str, str] = {}
-    for key, value in request.headers.items():
-        lowered = key.lower()
-        if lowered.startswith("x-wx-"):
-            wx_headers[lowered] = value[:512]
-            if len(wx_headers) >= 32:
-                break
+    wx_headers = _extract_wx_headers(request)
     return {
         "schema_version": 1,
         "transport": "cloud" if cloud_push else "signed",
@@ -767,7 +818,7 @@ def _forward_callback(envelope: dict[str, object]) -> tuple[bool, dict[str, obje
     try:
         with urlopen(req, timeout=_FORWARD_TIMEOUT_SECONDS) as response:
             status = getattr(response, "status", 200)
-            response_body = response.read()
+            response_body = _read_bounded_response(response, MAX_UPSTREAM_JSON_BYTES)
     except HTTPError as exc:
         duration_ms = round((time.monotonic() - started_at) * 1000)
         _LOGGER.warning(
@@ -930,7 +981,7 @@ def _fetch_wechat_articles_page(
         ):
             _invalidate_access_token_if_matches(access_token)
             continue
-        if errcode != 0:
+        if isinstance(errcode, bool) or errcode != 0:
             safe_msg = _safe_errmsg(result.get("errmsg")) or "wechat api error"
             parsed_errcode = errcode if type(errcode) is int else None
             raise _WeChatArticleSyncError(
@@ -960,11 +1011,17 @@ def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[
     try:
         with urlopen(req, timeout=_ARTICLE_SYNC_TIMEOUT_SECONDS) as response:
             status = getattr(response, "status", 200)
-            raw_body = response.read()
+            raw_body = _read_bounded_response(response, MAX_UPSTREAM_JSON_BYTES)
     except HTTPError as exc:
         raise _WeChatArticleSyncError(
             f"Backend article ingest rejected batch with HTTP {exc.code}",
             code="backend_ingest_http_error",
+            status_code=502,
+        ) from None
+    except ValueError:
+        raise _WeChatArticleSyncError(
+            "Backend article ingest response exceeded size limit",
+            code="backend_ingest_invalid_response",
             status_code=502,
         ) from None
     except Exception as exc:
@@ -1063,6 +1120,14 @@ def _sync_wechat_articles(
         str(dry_run).lower(),
     )
 
+    bounded_wx_headers: dict[str, str] = {}
+    if wx_headers:
+        for key, value in wx_headers.items():
+            if isinstance(key, str) and isinstance(value, str):
+                bounded_wx_headers[key.lower()[:128]] = value[:512]
+                if len(bounded_wx_headers) >= 32:
+                    break
+
     while pages_fetched < max_pages:
         page = _fetch_wechat_articles_page(
             source=source,
@@ -1093,8 +1158,8 @@ def _sync_wechat_articles(
                     "total_count": total_count,
                     "items": chunk,
                 }
-                if wx_headers:
-                    batch_payload["wx_headers"] = wx_headers
+                if bounded_wx_headers:
+                    batch_payload["wx_headers"] = bounded_wx_headers
                 ingest_result = _forward_article_batch(ingest_url, batch_payload)
                 batches_forwarded += 1
                 created += _int_counter(ingest_result, "created")
@@ -1149,11 +1214,28 @@ def _sync_wechat_articles(
     }
 
 
+async def _read_bounded_body(
+    request: Request,
+    max_bytes: int,
+    *,
+    too_large_detail: str | None = None,
+) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > max_bytes:
+            limit_kib = max(1, max_bytes // 1024)
+            raise HTTPException(
+                413, too_large_detail or f"request body exceeds {limit_kib} KiB"
+            )
+        body.extend(chunk)
+    return bytes(body)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def dashboard() -> HTMLResponse:
     if not _DASHBOARD_ENABLED:
         raise HTTPException(404, "not found")
-    return HTMLResponse(_DASHBOARD_HTML, headers=_HEADERS)
+    return HTMLResponse(_DASHBOARD_HTML, headers=_DASHBOARD_HEADERS)
 
 
 @app.get("/messages", response_class=JSONResponse)
@@ -1185,9 +1267,12 @@ async def debug_rag_query(request: Request) -> JSONResponse:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    raw_body = await _read_bounded_body(
+        request, MAX_DEBUG_BODY_BYTES, too_large_detail="request body too large"
+    )
     try:
-        payload = await request.json()
-    except ValueError:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         raise HTTPException(400, "invalid JSON") from None
     if not isinstance(payload, dict):
         raise HTTPException(422, "JSON object required")
@@ -1236,9 +1321,9 @@ async def sync_wechat_articles(request: Request) -> JSONResponse:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    raw_body = await request.body()
-    if len(raw_body) > 64 * 1024:
-        raise HTTPException(413, "sync request body too large")
+    raw_body = await _read_bounded_body(
+        request, MAX_SYNC_BODY_BYTES, too_large_detail="sync request body too large"
+    )
     if raw_body.strip():
         try:
             payload = json.loads(raw_body.decode("utf-8"))
@@ -1274,11 +1359,7 @@ async def sync_wechat_articles(request: Request) -> JSONResponse:
     if use_open_api is not None and type(use_open_api) is not bool:
         raise HTTPException(422, "use_open_api must be a boolean or null")
 
-    wx_headers = {
-        key.lower(): value
-        for key, value in request.headers.items()
-        if key.lower().startswith("x-wx-")
-    }
+    wx_headers = _extract_wx_headers(request)
 
     try:
         summary = await asyncio.to_thread(
@@ -1341,13 +1422,9 @@ async def receive_callback(
     )
     if not cloud_push:
         _verify_signature(request)
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_BODY_BYTES:
-            raise HTTPException(413, "message exceeds 256 KiB")
-        body.extend(chunk)
-
-    raw_body = bytes(body)
+    raw_body = await _read_bounded_body(
+        request, MAX_BODY_BYTES, too_large_detail="message exceeds 256 KiB"
+    )
     if cloud_push:
         parsed_fields = _parse_cloud_callback_fields(raw_body)
         if parsed_fields is None:
@@ -1386,6 +1463,9 @@ async def receive_callback(
                 background_tasks.add_task(_send_forward_test_reply, from_user, test_reply)
     if msg_type == "text":
         if not _AUTO_REPLY_ENABLED:
+            return PlainTextResponse("success", headers=_HEADERS)
+        if not question.strip() or not from_user.strip():
+            _LOGGER.warning("WeChat reply task skipped: reason=empty_question_or_sender")
             return PlainTextResponse("success", headers=_HEADERS)
         responder = getattr(app.state, "rag_responder", None)
         if responder is None:

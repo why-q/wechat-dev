@@ -681,6 +681,212 @@ class RelayReceiverTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIsNotNone(captured_kwargs.get("model_router"))
 
+    def test_send_test_and_support_case_field_length_bounds(self):
+        token = "bounds-token"
+        auth = {"authorization": f"Bearer {token}"}
+        with patch.object(relay_receiver, "_AUTH_TOKEN", token):
+            too_long_user = self.client.request(
+                "POST",
+                "/relay/send-test",
+                body=json.dumps({"to_user": "u" * 129, "text": "hello"}).encode("utf-8"),
+                headers=auth,
+            )
+        self.assertEqual(too_long_user.status_code, 422)
+
+        db_path = Path(self.tmpdir.name) / "relay" / "bounds.db"
+
+        async def run_case_bounds():
+            with (
+                patch.object(relay_receiver, "_AUTH_TOKEN", token),
+                patch.object(relay_receiver, "_INGEST_TOKEN", ""),
+                patch.object(relay_receiver, "_ADMIN_TOKEN", ""),
+                patch.object(relay_receiver, "_LOG_PATH", self.log_path),
+                patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(db_path)),
+                patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", False),
+                patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+            ):
+                async with relay_receiver._lifespan(relay_receiver.app):
+                    async def post_case(payload: dict) -> int:
+                        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                        sent = False
+                        status_holder = []
+
+                        async def receive():
+                            nonlocal sent
+                            if not sent:
+                                sent = True
+                                return {"type": "http.request", "body": raw, "more_body": False}
+                            return {"type": "http.disconnect"}
+
+                        async def send(msg):
+                            if msg["type"] == "http.response.start":
+                                status_holder.append(msg["status"])
+
+                        scope = {
+                            "type": "http",
+                            "asgi": {"version": "3.0", "spec_version": "2.3"},
+                            "http_version": "1.1",
+                            "method": "POST",
+                            "scheme": "http",
+                            "path": "/relay/support/cases",
+                            "raw_path": b"/relay/support/cases",
+                            "query_string": b"",
+                            "root_path": "",
+                            "headers": [
+                                (b"host", b"testserver"),
+                                (b"authorization", f"Bearer {token}".encode("utf-8")),
+                            ],
+                            "client": ("127.0.0.1", 12345),
+                            "server": ("127.0.0.1", 8090),
+                            "state": {},
+                        }
+                        await relay_receiver.app(scope, receive, send)
+                        return status_holder[0]
+
+                    self.assertEqual(
+                        await post_case({"reader_id": "r" * 129, "summary": "ok"}), 422
+                    )
+                    self.assertEqual(
+                        await post_case({"reader_id": "r1", "summary": "s" * 513}), 422
+                    )
+                    self.assertEqual(
+                        await post_case(
+                            {"reader_id": "r1", "summary": "ok", "latest_message": "m" * 4097}
+                        ),
+                        422,
+                    )
+                    self.assertEqual(
+                        await post_case(
+                            {"reader_id": "r" * 128, "summary": "s" * 512, "latest_message": "m" * 4096}
+                        ),
+                        200,
+                    )
+
+        asyncio.run(run_case_bounds())
+
+    def test_articles_ingest_allows_missing_wx_appid_and_validates_wx_env(self):
+        articles_dir = Path(self.tmpdir.name) / "articles"
+        relay_receiver.app.state.article_store = relay_receiver.ArticleArchiveStore(articles_dir)
+        base_payload = {
+            "origin_source": "freepublish",
+            "items": [
+                {
+                    "article_id": "pub-env-1",
+                    "update_time": 1764460800,
+                    "content": {
+                        "news_item": [
+                            {
+                                "title": "测试文章",
+                                "content": "<p>正文</p>",
+                                "url": "https://mp.weixin.qq.com/s/env-test",
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+        with (
+            patch.object(relay_receiver, "_AUTH_TOKEN", "admin-tok"),
+            patch.object(relay_receiver, "_CLOUD_EXPECTED_ENV", "prod-env"),
+            patch.object(relay_receiver, "_CLOUD_EXPECTED_APPID", "wx-app-1"),
+            patch.object(relay_receiver, "_CLOUD_EXPECTED_SOURCE", "other"),
+        ):
+            auth = {"authorization": "Bearer admin-tok"}
+            # Admin-triggered /sync/articles over Cloud Hosting HTTP has x-wx-env without x-wx-appid.
+            ok_cloud_http = self.client.request(
+                "POST",
+                "/relay/articles/ingest",
+                body=json.dumps(
+                    {**base_payload, "wx_headers": {"x-wx-env": "prod-env", "x-wx-source": "http"}},
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(ok_cloud_http.status_code, 200)
+
+            # Direct admin ingest without wx_headers also succeeds.
+            ok_direct = self.client.request(
+                "POST",
+                "/relay/articles/ingest",
+                body=json.dumps(base_payload, ensure_ascii=False).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(ok_direct.status_code, 200)
+
+            # Mismatched x-wx-env is rejected with 403.
+            bad_env = self.client.request(
+                "POST",
+                "/relay/articles/ingest",
+                body=json.dumps(
+                    {**base_payload, "wx_headers": {"x-wx-env": "wrong-env"}},
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(bad_env.status_code, 403)
+
+    def test_upstream_read_cap_and_boolean_errcode_rejection(self):
+        class OversizedResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size: int = -1):
+                data = b"x" * 2048
+                return data if size < 0 else data[:size]
+
+        with patch.object(relay_receiver, "urlopen", return_value=OversizedResponse()):
+            with self.assertRaises(ValueError):
+                relay_receiver._request_json("https://api.weixin.qq.com/cgi-bin/token", max_bytes=128)
+
+        client = relay_receiver._WeChatDirectClient()
+        with (
+            patch.object(relay_receiver, "_APP_ID", "wx-id"),
+            patch.object(relay_receiver, "_APP_SECRET", "wx-sec"),
+            patch.object(
+                relay_receiver,
+                "_request_json",
+                return_value={"errcode": False, "access_token": "tok", "expires_in": 7200},
+            ),
+        ):
+            with self.assertRaises(relay_receiver.WeChatTransportError):
+                client._get_access_token()
+
+    def test_lifespan_finally_clears_all_app_state_attributes(self):
+        db_path = Path(self.tmpdir.name) / "relay" / "lifespan.db"
+
+        async def run_lifespan():
+            with (
+                patch.object(relay_receiver, "_AUTH_TOKEN", "lifespan-token"),
+                patch.object(relay_receiver, "_INGEST_TOKEN", ""),
+                patch.object(relay_receiver, "_ADMIN_TOKEN", ""),
+                patch.object(relay_receiver, "_LOG_PATH", self.log_path),
+                patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(db_path)),
+                patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", False),
+                patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+            ):
+                async with relay_receiver._lifespan(relay_receiver.app):
+                    relay_receiver.app.state.eval_workspace = object()
+                    self.assertIsNotNone(relay_receiver.app.state.article_store)
+                    self.assertIsNotNone(relay_receiver.app.state.relay_store)
+                    self.assertIsNotNone(relay_receiver.app.state.rag_promotion_manager)
+
+        asyncio.run(run_lifespan())
+        for attr in (
+            "article_store",
+            "relay_store",
+            "rag_promotion_manager",
+            "service_monitor",
+            "model_registry",
+            "model_router",
+            "eval_workspace",
+            "support_responder",
+            "support_pipeline",
+        ):
+            self.assertIsNone(getattr(relay_receiver.app.state, attr, None), msg=f"{attr} not cleared")
+
 
 if __name__ == "__main__":
     unittest.main()

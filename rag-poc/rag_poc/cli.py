@@ -301,8 +301,13 @@ def source_reference(number: int, metadata: Mapping[str, object], corpus_dir: Pa
         display_path = Path("unknown source")
 
     label = display_path.as_posix()
-    page = metadata.get("page_label") or metadata.get("page_number") or metadata.get("page")
-    if page is not None and str(page).strip():
+    page = None
+    for key in ("page_label", "page_number", "page"):
+        candidate = metadata.get(key)
+        if candidate is not None and not isinstance(candidate, bool) and str(candidate).strip():
+            page = candidate
+            break
+    if page is not None:
         label += f" — 第 {page} 页"
     section = metadata.get("section") or metadata.get("heading") or metadata.get("header_path")
     if section is not None and str(section).strip():
@@ -633,22 +638,20 @@ class RagResponder:
                 cause=exc,
             ) from None
         try:
-            from llama_index.core import Settings
             from llama_index.core.prompts import PromptTemplate
             from llama_index.core.query_engine import CitationQueryEngine
 
-            embedding = _embedding_model(
+            self._embed_model = _embedding_model(
                 config, timeout=RAG_REQUEST_TIMEOUT_SECONDS, max_retries=0
             )
-            llm = _llm_model(
+            self._llm = _llm_model(
                 config, timeout=RAG_REQUEST_TIMEOUT_SECONDS, max_retries=0
             )
-            Settings.embed_model = embedding
-            Settings.llm = llm
-            index = load_index(self.index_dir, embedding)
+            index = load_index(self.index_dir, self._embed_model)
             self.query_engine = CitationQueryEngine.from_args(
                 index,
-                llm=llm,
+                llm=self._llm,
+                embed_model=self._embed_model,
                 similarity_top_k=top_k,
                 citation_chunk_size=DEFAULT_CHUNK_SIZE,
                 citation_chunk_overlap=DEFAULT_CHUNK_OVERLAP,
@@ -680,8 +683,8 @@ class RagResponder:
             ) from None
 
     def answer(self, question: str) -> str:
-        if not question.strip():
-            raise PoCError("问题不能为空。")
+        if not isinstance(question, str) or not question.strip():
+            raise RagStageError("empty_question", "Question must not be empty")
         try:
             from llama_index.core.schema import QueryBundle
         except Exception as exc:
@@ -701,9 +704,12 @@ class RagResponder:
             ) from None
 
         with self._query_lock:
-            response = synthesize_if_supported(
-                self.query_engine, query_bundle, self.min_score
-            )
+            query_engine = self.query_engine
+            min_score = self.min_score
+            corpus_dir = self.corpus_dir
+        response = synthesize_if_supported(
+            query_engine, query_bundle, min_score
+        )
         if response is None:
             return ABSTENTION_TEXT
 
@@ -722,7 +728,7 @@ class RagResponder:
 
         try:
             references = citation_source_references(
-                getattr(response, "source_nodes", None), self.corpus_dir
+                getattr(response, "source_nodes", None), corpus_dir
             )
         except PoCError as exc:
             raise RagStageError(

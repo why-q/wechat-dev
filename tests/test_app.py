@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import unittest
 from types import ModuleType
 from unittest.mock import AsyncMock, patch
@@ -23,11 +24,11 @@ import app as wechat_app
 _TOKEN = "test-only-token"
 
 
-def _signed_query(**extra: str) -> str:
-    timestamp = "1792000000"
+def _signed_query(*, timestamp: str | None = None, **extra: str) -> str:
+    ts = str(int(time.time())) if timestamp is None else timestamp
     nonce = "test-nonce"
-    signature = hashlib.sha1("".join(sorted((_TOKEN, timestamp, nonce))).encode()).hexdigest()
-    values = {"timestamp": timestamp, "nonce": nonce, "signature": signature}
+    signature = hashlib.sha1("".join(sorted((_TOKEN, ts, nonce))).encode()).hexdigest()
+    values = {"timestamp": ts, "nonce": nonce, "signature": signature}
     values.update(extra)
     return urlencode(values)
 
@@ -629,8 +630,9 @@ class CallbackDashboardTests(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb):
                 return False
 
-            def read(self):
-                return b'{"ok":true}'
+            def read(self, size: int = -1):
+                data = b'{"ok":true}'
+                return data if size < 0 else data[:size]
 
         def fake_urlopen(req, timeout=None):
             captured_requests.append((req, timeout))
@@ -824,8 +826,8 @@ class CallbackDashboardTests(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb):
                 return False
 
-            def read(self):
-                return self._payload
+            def read(self, size: int = -1):
+                return self._payload if size < 0 else self._payload[:size]
 
         body = json.dumps(
             {
@@ -1192,6 +1194,211 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertEqual(json_err.exception.status_code, 502)
         self.assertEqual(json_err.exception.code, "wechat_api_invalid_response")
         self.assertNotIn("secret raw response body", str(json_err.exception))
+
+    def test_dashboard_sets_x_frame_options_deny(self):
+        response = self.client.request("GET", "/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(response.headers.get("x-content-type-options"), "nosniff")
+
+    def test_signature_replay_window_rejects_expired_future_and_non_digit_timestamps(self):
+        now = int(time.time())
+        stale = self.client.request(
+            "GET", "/wechat", query=_signed_query(timestamp=str(now - 600), echostr="hi")
+        )
+        self.assertEqual(stale.status_code, 403)
+
+        future = self.client.request(
+            "GET", "/wechat", query=_signed_query(timestamp=str(now + 600), echostr="hi")
+        )
+        self.assertEqual(future.status_code, 403)
+
+        non_digit = self.client.request(
+            "GET", "/wechat", query=_signed_query(timestamp="abc123", echostr="hi")
+        )
+        self.assertEqual(non_digit.status_code, 403)
+
+        fresh = self.client.request(
+            "GET", "/wechat", query=_signed_query(timestamp=str(now), echostr="ok")
+        )
+        self.assertEqual((fresh.status_code, fresh.text), (200, "ok"))
+
+        with patch.object(wechat_app, "_SIGNATURE_MAX_AGE_SECONDS", 0):
+            disabled = self.client.request(
+                "GET", "/wechat", query=_signed_query(timestamp="1700000000", echostr="ok")
+            )
+            self.assertEqual((disabled.status_code, disabled.text), (200, "ok"))
+
+    def test_debug_rag_and_sync_articles_enforce_bounded_streaming_body(self):
+        async def stream_request(path: str, chunks: list[bytes], token: str) -> tuple[int, int]:
+            response_start = {}
+            chunks_delivered = 0
+
+            async def receive():
+                nonlocal chunks_delivered
+                if chunks_delivered < len(chunks):
+                    chunk = chunks[chunks_delivered]
+                    chunks_delivered += 1
+                    return {
+                        "type": "http.request",
+                        "body": chunk,
+                        "more_body": chunks_delivered < len(chunks),
+                    }
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    response_start.update(message)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": b"",
+                "root_path": "",
+                "headers": [
+                    (b"host", b"testserver"),
+                    (b"content-type", b"application/json"),
+                    (b"authorization", f"Bearer {token}".encode("ascii")),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8000),
+                "state": {},
+            }
+            await wechat_app.app(scope, receive, send)
+            return response_start["status"], chunks_delivered
+
+        # 10 chunks of 16 KiB = 160 KiB (> 64 KiB cap): must abort with 413 before reading all chunks.
+        big_chunks = [b"x" * (16 * 1024) for _ in range(10)]
+        with patch.object(wechat_app, "_RAG_DEBUG_TOKEN", "debug-tok"):
+            debug_status, debug_reads = asyncio.run(
+                stream_request("/debug/rag/query", big_chunks, "debug-tok")
+            )
+            bad_debug = self.client.request(
+                "POST",
+                "/debug/rag/query",
+                body=b"{invalid json",
+                headers={"authorization": "Bearer debug-tok"},
+            )
+        self.assertEqual(debug_status, 413)
+        self.assertLess(debug_reads, len(big_chunks))
+        self.assertEqual(bad_debug.status_code, 400)
+
+        with patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-tok"):
+            sync_status, sync_reads = asyncio.run(
+                stream_request("/sync/articles", big_chunks, "sync-tok")
+            )
+            bad_sync = self.client.request(
+                "POST",
+                "/sync/articles",
+                body=b"{invalid json",
+                headers={"authorization": "Bearer sync-tok"},
+            )
+        self.assertEqual(sync_status, 413)
+        self.assertLess(sync_reads, len(big_chunks))
+        self.assertEqual(bad_sync.status_code, 400)
+
+    def test_upstream_response_cap_and_boolean_errcode_rejection(self):
+        class OversizedResponse:
+            status = 200
+
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size: int = -1):
+                return self._payload if size < 0 else self._payload[:size]
+
+        oversized = b"x" * (1024 + 5)
+        with patch.object(wechat_app, "urlopen", return_value=OversizedResponse(oversized)):
+            with self.assertRaises(ValueError):
+                wechat_app._request_json("https://api.weixin.qq.com/cgi-bin/token", max_bytes=1024)
+
+        with (
+            patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"),
+            patch.object(wechat_app, "MAX_UPSTREAM_JSON_BYTES", 64),
+            patch.object(wechat_app, "urlopen", return_value=OversizedResponse(b"a" * 100)),
+        ):
+            ok, parsed = wechat_app._forward_callback({"msg_type": "text", "transport": "cloud"})
+        self.assertFalse(ok)
+        self.assertIsNone(parsed)
+
+        with (
+            patch.object(wechat_app, "MAX_UPSTREAM_JSON_BYTES", 64),
+            patch.object(wechat_app, "urlopen", return_value=OversizedResponse(b"a" * 100)),
+        ):
+            with self.assertRaises(wechat_app._WeChatArticleSyncError) as batch_err:
+                wechat_app._forward_article_batch("https://receiver.invalid/relay/articles/ingest", {})
+        self.assertEqual(batch_err.exception.code, "backend_ingest_invalid_response")
+
+        # Boolean errcode=False must NOT be accepted as 0.
+        with (
+            patch.object(wechat_app, "_APP_ID", "app-id"),
+            patch.object(wechat_app, "_APP_SECRET", "app-secret"),
+            patch.object(
+                wechat_app,
+                "_request_json",
+                return_value={"errcode": False, "access_token": "tok", "expires_in": 7200},
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                wechat_app._get_access_token()
+
+        with patch.object(
+            wechat_app,
+            "_request_json",
+            return_value={"errcode": False, "item": []},
+        ):
+            with self.assertRaises(wechat_app._WeChatArticleSyncError) as bool_err:
+                wechat_app._fetch_wechat_articles_page(
+                    source="freepublish", offset=0, count=5, use_open_api=True
+                )
+        self.assertEqual(bool_err.exception.code, "wechat_api_rejected")
+
+    def test_standalone_rag_skips_blank_question_or_empty_sender(self):
+        class SpyResponder:
+            def answer(self, question):
+                raise AssertionError("responder must not be called")
+
+        wechat_app.app.state.rag_responder = SpyResponder()
+        blank_body = _message_xml("text", reader="reader-1", text="   \t\n ", message_id="blank-1")
+        empty_sender_body = _message_xml("text", reader="", text="你好", message_id="blank-2")
+        with patch.object(wechat_app, "_answer_then_send", new=AsyncMock()) as answer_task:
+            r1 = self.client.request("POST", "/wechat", query=_signed_query(), body=blank_body)
+            r2 = self.client.request("POST", "/wechat", query=_signed_query(), body=empty_sender_body)
+        self.assertEqual((r1.status_code, r1.text), (200, "success"))
+        self.assertEqual((r2.status_code, r2.text), (200, "success"))
+        answer_task.assert_not_awaited()
+        self.assertEqual(wechat_app._recent_messages(), [])
+
+    def test_sync_articles_bounds_forwarded_wx_headers(self):
+        captured_wx_headers = {}
+
+        def fake_sync(**kwargs):
+            captured_wx_headers.update(kwargs.get("wx_headers") or {})
+            return {"ok": True}
+
+        headers = {"authorization": "Bearer sync-tok"}
+        for idx in range(40):
+            headers[f"x-wx-custom-{idx}"] = "v" * 700
+
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-tok"),
+            patch.object(wechat_app, "_sync_wechat_articles", side_effect=fake_sync),
+        ):
+            res = self.client.request("POST", "/sync/articles", body=b"{}", headers=headers)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(captured_wx_headers), 32)
+        self.assertTrue(all(len(val) <= 512 for val in captured_wx_headers.values()))
 
 
 if __name__ == "__main__":
