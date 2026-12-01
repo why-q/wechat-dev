@@ -29,11 +29,11 @@ from .knowledge import (
     DEFAULT_MIN_SCORE,
     DEFAULT_RAG_TIMEOUT_SECONDS,
     DEFAULT_TOP_K,
-    KnowledgeApiConfig,
     KnowledgeError,
     Tier2KnowledgeResponder,
     _configure_nltk_if_present,
-    load_knowledge_api_config,
+    _is_explicit_file_config_active,
+    _resolve_knowledge_config,
 )
 from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_EVAL_JUDGE, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
@@ -115,18 +115,11 @@ def _build_retrieval_retriever(
     top_k: int,
     model_router: UnifiedModelRouter | None = None,
 ) -> Any:
-    config: KnowledgeApiConfig | None = None
-    if model_router is not None:
-        emb_candidates = model_router.registry.resolve_slot(SLOT_RAG_EMBEDDING)
-        if emb_candidates:
-            emb_primary = emb_candidates[0]
-            config = KnowledgeApiConfig(
-                embedding_api_base=emb_primary.provider.base_url.strip(),
-                embedding_api_key=emb_primary.provider.api_key.strip(),
-                embedding_model=emb_primary.model.model_name.strip(),
-            )
-    if config is None:
-        config = load_knowledge_api_config(env, require_llm=False)
+    config = _resolve_knowledge_config(
+        env,
+        model_router=model_router,
+        require_llm=False,
+    )
     _configure_nltk_if_present()
     index_path = Path(index_dir)
     if not index_path.is_dir() or not any(index_path.iterdir()):
@@ -465,6 +458,8 @@ def _maybe_build_knowledge_responder(
         return None
     if model_router is not None:
         if not model_router.is_slot_ready(SLOT_TIER2_RAG_CHAT):
+            return None
+        if _is_explicit_file_config_active(model_router) and not model_router.is_slot_ready(SLOT_RAG_EMBEDDING):
             return None
         try:
             return Tier2KnowledgeResponder(index_dir=index_path, env=env, model_router=model_router)

@@ -1766,6 +1766,137 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_disabled_models_json_embedding_blocks_env_fallback_and_clears_stale_client(self):
+        from unittest.mock import MagicMock
+        from llama_index.core.embeddings import MockEmbedding
+        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder, build_tier2_index
+        from support_backend.llm_client import UnifiedModelRouter
+        from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
+
+        root = Path(self.tmpdir.name)
+        corpus_dir = root / "corpus_dis"
+        corpus_dir.mkdir()
+        (corpus_dir / "0. 测试.md").write_text(
+            "---\ntitle: 测试\nsource: https://www.lib.stu.edu.cn/test\n---\n\n## 规则\n\n测试正文。\n",
+            encoding="utf-8",
+        )
+        index_dir = root / "index_dis"
+        index_dir.mkdir()
+        (index_dir / "docstore.json").write_text("{}", encoding="utf-8")
+
+        legacy_env = {
+            "RAG_EMBEDDING_API_BASE": "https://legacy-emb.example.com/v1",
+            "RAG_EMBEDDING_API_KEY": "sk-legacy-emb",
+            "RAG_EMBEDDING_MODEL": "legacy-emb-model",
+        }
+        registry = ModelRegistry(root / "models_dis.json", env={})
+        registry.upsert_provider(
+            provider_id="emb_p",
+            name="Embed Provider",
+            protocol="openai_chat",
+            base_url="https://embed.example.com/v1",
+            api_key="sk-key-active",
+        )
+        registry.upsert_model(
+            {
+                "id": "emb_m",
+                "provider_id": "emb_p",
+                "model_name": "text-embedding-v1",
+                "capabilities": ["embedding"],
+            }
+        )
+        registry.upsert_model(
+            {
+                "id": "chat_m",
+                "provider_id": "emb_p",
+                "model_name": "chat-v1",
+                "capabilities": ["chat"],
+            }
+        )
+        registry.update_slots(
+            {
+                SLOT_RAG_EMBEDDING: {"primary": "emb_m", "fallbacks": []},
+                SLOT_TIER2_RAG_CHAT: {"primary": "chat_m", "fallbacks": []},
+            }
+        )
+        router = UnifiedModelRouter(registry)
+
+        embed_calls: list[dict[str, object]] = []
+
+        def fake_embed_ctor(**kwargs):
+            embed_calls.append(kwargs)
+            emb = MockEmbedding(embed_dim=8)
+            return emb
+
+        fake_retriever = MagicMock()
+        fake_retriever._embed_model = None
+        fake_retriever.retrieve.return_value = []
+
+        def fake_load_index(storage_context, embed_model):
+            fake_retriever._embed_model = embed_model
+            idx = MagicMock()
+            idx.as_retriever.return_value = fake_retriever
+            return idx
+
+        with (
+            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("llama_index.embeddings.openai_like.OpenAILikeEmbedding", side_effect=fake_embed_ctor),
+            patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
+            patch("llama_index.core.load_index_from_storage", side_effect=fake_load_index),
+        ):
+            t2 = Tier2KnowledgeResponder(index_dir=index_dir, env=legacy_env, model_router=router)
+            self.assertEqual(embed_calls[-1]["api_key"], "sk-key-active")
+
+            # Disable provider in models.json while legacy .env still holds RAG_EMBEDDING_*.
+            registry.upsert_provider(
+                provider_id="emb_p",
+                name="Embed Provider",
+                protocol="openai_chat",
+                base_url="https://embed.example.com/v1",
+                api_key="sk-key-active",
+                enabled=False,
+            )
+
+            # 1) build_tier2_index must fail closed with rag_config_missing (never use legacy .env)
+            with self.assertRaises(KnowledgeError) as build_ctx:
+                build_tier2_index(
+                    corpus_dir=corpus_dir,
+                    index_dir=root / "index_out",
+                    env=legacy_env,
+                    model_router=router,
+                )
+            self.assertEqual(build_ctx.exception.code, "rag_config_missing")
+
+            # 2) query() must propagate rag_config_missing, drop stale embed client, and never invoke retriever
+            for _ in range(2):
+                with self.assertRaises(KnowledgeError) as query_ctx:
+                    t2.query("图书馆几点关门")
+                self.assertEqual(query_ctx.exception.code, "rag_config_missing")
+            fake_retriever.retrieve.assert_not_called()
+            self.assertIsNone(t2._embed_model)
+            self.assertIsNone(fake_retriever._embed_model)
+
+            # 3) reload_from_dir() must also propagate rag_config_missing
+            with self.assertRaises(KnowledgeError) as reload_ctx:
+                t2.reload_from_dir(index_dir)
+            self.assertEqual(reload_ctx.exception.code, "rag_config_missing")
+
+            # 4) Re-enabling provider with rotated key transparently recovers live query()
+            registry.upsert_provider(
+                provider_id="emb_p",
+                name="Embed Provider",
+                protocol="openai_chat",
+                base_url="https://embed.example.com/v1",
+                api_key="sk-key-reenabled",
+                enabled=True,
+            )
+            res = t2.query("图书馆几点关门")
+            self.assertEqual(res.outcome, "unsupported")
+            self.assertEqual(embed_calls[-1]["api_key"], "sk-key-reenabled")
+            self.assertIsNotNone(t2._embed_model)
+            self.assertIs(fake_retriever._embed_model, t2._embed_model)
+            fake_retriever.retrieve.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

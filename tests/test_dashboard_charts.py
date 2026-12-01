@@ -15,6 +15,7 @@ from support_backend.dashboard_charts import (
     render_micro_bar,
     render_sparkline,
     render_stack_hbar_list,
+    render_triage_audit_panel,
 )
 
 
@@ -438,6 +439,39 @@ class DashboardChartsTests(unittest.TestCase):
             for svg in svgs:
                 root = ET.fromstring(svg)
                 self.assertEqual(root.tag, "svg")
+
+    def test_triage_audit_panel_renders_decision_emergency_as_urgent_and_abnormal(self):
+        rows = [
+            {
+                "run_id": 102,
+                "time_utc8": "14:25",
+                "stage_path": "decision_emergency",
+                "stage_label": "decision_emergency",
+                "severity": "muted",
+                "decision_route": "emergency",
+                "decision_confidence": 0.96,
+                "decision_duration_ms": 180,
+                "reader_text": "四楼天井好像有焦味，工作人员快来看看",
+                "reply_preview": "已记录您的紧急情况。",
+                "staff_case_id": 42,
+            },
+            {
+                "run_id": 101,
+                "time_utc8": "14:10",
+                "stage_path": "exact_alias",
+                "stage_label": "Tier 1 精确别名",
+                "severity": "good",
+                "decision_route": "skipped",
+                "reader_text": "开馆时间",
+                "reply_preview": "每日 8:00-22:30 开放。",
+            },
+        ]
+        html_out = render_triage_audit_panel(rows)
+        self.assertIn("仅看兜底与异常 (1)", html_out)
+        self.assertIn('<span class="badge urgent">决策紧急上报</span>', html_out)
+        self.assertIn("紧急上报 · 0.96", html_out)
+        self.assertIn('<li class="triage-item" data-abnormal="1">', html_out)
+        self.assertNotIn("其他处理", html_out)
 
 
 if __name__ == "__main__":

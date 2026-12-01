@@ -89,6 +89,22 @@ def _is_valid_http_base(url: str, *, allow_private: bool | None = None) -> bool:
     return True
 
 
+_MAX_RESPONSE_BYTES = 1 * 1024 * 1024
+_MAX_ERROR_BYTES = 4096
+
+
+class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so Authorization bearer tokens are never forwarded elsewhere."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib_error.HTTPError(req.full_url, code, "redirect_not_allowed", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib_request.build_opener(_NoRedirectHandler)
+
+
 def _extract_json_dict(raw_content: str) -> dict[str, Any]:
     try:
         return extract_json_object(raw_content)
@@ -140,8 +156,14 @@ class OpenAICompatiblePresetLLM:
             },
             method="POST",
         )
-        with urllib_request.urlopen(req, timeout=self.timeout_seconds) as resp:
-            return resp.read().decode("utf-8", errors="replace")
+        with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_seconds) as resp:
+            try:
+                raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
+            except TypeError:
+                raw_bytes = resp.read()
+        if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+            raise RuntimeError("LLM 响应体超过大小上限")
+        return raw_bytes.decode("utf-8", errors="replace")
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
         if not self.is_configured:
@@ -164,15 +186,28 @@ class OpenAICompatiblePresetLLM:
         except urllib_error.HTTPError as exc:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", errors="replace")[:200]
+                try:
+                    err_bytes = exc.read(_MAX_ERROR_BYTES)
+                except TypeError:
+                    err_bytes = exc.read()
+                detail = err_bytes.decode("utf-8", errors="replace")[:200]
             except Exception:
                 detail = str(exc.reason)
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             if exc.code in {400, 422} and any(
                 tok in detail.lower() for tok in ("response_format", "json_object", "unsupported")
             ):
                 try:
                     raw_body = self._post_completion(base_payload)
                 except urllib_error.HTTPError as retry_exc:
+                    try:
+                        retry_exc.close()
+                    except Exception:
+                        pass
                     raise RuntimeError(f"LLM HTTP 错误 {retry_exc.code}: {retry_exc.reason}") from retry_exc
                 except (urllib_error.URLError, TimeoutError, OSError) as retry_exc:
                     raise RuntimeError(f"LLM 请求失败：{retry_exc}") from retry_exc

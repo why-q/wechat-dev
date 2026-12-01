@@ -504,6 +504,8 @@ def map_pipeline_outcome_to_action(
             return "case_ack_close", False
         return "ignore", False
 
+    if stage_path == "decision_emergency":
+        return "emergency", False
     if stage_path in {"exact_alias", "decision_preset", "tier2_short", "tier2_long"}:
         return "answer", False
     if stage_path in {"decision_clarify", "tier2_clarify"}:

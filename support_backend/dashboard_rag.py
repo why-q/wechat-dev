@@ -42,6 +42,8 @@ from .presets import (
     _fallback_parse_yaml_mapping,
     normalize_alias_text,
     render_preset_markdown,
+    restore_dynamic_preset_files,
+    snapshot_dynamic_preset_files,
     split_frontmatter,
     write_dynamic_preset,
 )
@@ -2360,14 +2362,49 @@ def save_edited_preset_markdown(
     if not validation.ok:
         return False, validation
 
-    write_dynamic_preset(
-        dynamic_presets_dir,
-        preset_id=validation.preset_id,
-        title=validation.title,
-        aliases=validation.aliases,
-        applicability=validation.applicability,
-        body=validation.body,
-    )
+    snapshot = snapshot_dynamic_preset_files(dynamic_presets_dir, validation.preset_id)
+    written_path: Path | None = None
+    try:
+        written_path = write_dynamic_preset(
+            dynamic_presets_dir,
+            preset_id=validation.preset_id,
+            title=validation.title,
+            aliases=validation.aliases,
+            applicability=validation.applicability,
+            body=validation.body,
+        )
+        PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
+    except ValueError:
+        try:
+            restore_dynamic_preset_files(
+                dynamic_presets_dir,
+                validation.preset_id,
+                snapshot,
+                written_path,
+            )
+        except OSError:
+            pass
+        return False, dataclass_replace(
+            validation,
+            ok=False,
+            errors=validation.errors
+            + ("保存后检测到预设卡片 ID 或触发别名冲突，已自动回滚，请刷新后重试。",),
+        )
+    except OSError:
+        try:
+            restore_dynamic_preset_files(
+                dynamic_presets_dir,
+                validation.preset_id,
+                snapshot,
+                written_path,
+            )
+        except OSError:
+            pass
+        return False, dataclass_replace(
+            validation,
+            ok=False,
+            errors=validation.errors + ("写入或校验动态预设目录时发生磁盘异常，已自动回滚，请稍后重试。",),
+        )
     return True, validation
 
 

@@ -20,6 +20,7 @@ from .decision_client import (
 )
 from .eval_export import export_eval_candidates
 from .eval_runner import (
+    _maybe_build_knowledge_responder,
     _safe_error_tag,
     _seed_case_fixture,
     load_env_map,
@@ -35,9 +36,7 @@ from .eval_schema import (
     validate_eval_cases,
 )
 from .filters import classify_message
-from .knowledge import KnowledgeError, Tier2KnowledgeResponder
 from .llm_client import UnifiedModelRouter
-from .model_config import SLOT_TIER2_RAG_CHAT
 from .presets import PresetCatalog
 from .responder import SupportResponder
 from .shared import atomic_write_text
@@ -605,30 +604,12 @@ class EvalWorkspace:
                     )
             kr = knowledge_responder
             active_idx = self.active_index_dir()
-            if kr is None and active_idx.is_dir() and any(active_idx.iterdir()):
-                if self.model_router is not None:
-                    if self.model_router.is_slot_ready(SLOT_TIER2_RAG_CHAT):
-                        try:
-                            kr = Tier2KnowledgeResponder(
-                                index_dir=active_idx,
-                                env=env_map,
-                                model_router=self.model_router,
-                            )
-                        except KnowledgeError as exc:
-                            if exc.code != "rag_config_missing":
-                                raise
-                elif all(
-                    env_map.get(k, "").strip()
-                    for k in (
-                        "RAG_EMBEDDING_API_BASE",
-                        "RAG_EMBEDDING_API_KEY",
-                        "RAG_EMBEDDING_MODEL",
-                        "RAG_LLM_API_BASE",
-                        "RAG_LLM_API_KEY",
-                        "RAG_LLM_MODEL",
-                    )
-                ):
-                    kr = Tier2KnowledgeResponder(index_dir=active_idx, env=env_map)
+            if kr is None:
+                kr = _maybe_build_knowledge_responder(
+                    index_dir=active_idx,
+                    env=env_map,
+                    model_router=self.model_router,
+                )
 
             with tempfile.TemporaryDirectory(prefix="eval-sandbox-") as tmp:
                 store = SupportStore(Path(tmp) / "sandbox.db", merge_enabled=False)
