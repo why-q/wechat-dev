@@ -2917,6 +2917,206 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 t2.reload_from_dir(index_dir)
             self.assertEqual(ctx_ssrf.exception.code, "rag_config_invalid")
 
+    def test_tier2_query_concurrent_embeddings_nonblocking_reload_and_safe_swap(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder, build_tier2_index
+        from support_backend.llm_client import ModelRouterError, UnifiedModelRouter
+        from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
+
+        root = Path(self.tmpdir.name)
+        corpus_dir = root / "corpus_conc"
+        corpus_dir.mkdir()
+        (corpus_dir / "0. 借阅规则.md").write_text(
+            "---\ntitle: 借阅规则\nsource: https://www.lib.stu.edu.cn/borrow\n---\n\n"
+            "## 书刊借阅\n\n本科生一次最多可借 20 册图书，借期 30 天。\n",
+            encoding="utf-8",
+        )
+        index_dir = root / "index_conc"
+
+        registry = ModelRegistry(root / "models_conc.json", env={})
+        registry.upsert_provider(
+            provider_id="emb_p",
+            name="Embed Provider",
+            protocol="openai_chat",
+            base_url="https://emb.example.com/v1",
+            api_key="sk-key-v1",
+            max_concurrency=4,
+        )
+        registry.upsert_model(
+            {
+                "id": "emb_m",
+                "provider_id": "emb_p",
+                "model_name": "BAAI/bge-m3",
+                "capabilities": ["embedding"],
+            }
+        )
+        registry.upsert_model(
+            {
+                "id": "chat_m",
+                "provider_id": "emb_p",
+                "model_name": "deepseek-chat",
+                "capabilities": ["chat"],
+            }
+        )
+        registry.update_slots(
+            {
+                SLOT_RAG_EMBEDDING: {"primary": "emb_m", "fallbacks": []},
+                SLOT_TIER2_RAG_CHAT: {"primary": "chat_m", "fallbacks": []},
+            }
+        )
+
+        mode: dict[str, object] = {"kind": "fast"}
+        barrier = threading.Barrier(2, timeout=3.0)
+        in_embed = threading.Event()
+        release_embed = threading.Event()
+        seen_keys: list[str] = []
+
+        def embed_caller(resolved, texts, *, timeout_seconds):
+            seen_keys.append(resolved.provider.api_key)
+            kind = mode["kind"]
+            if kind == "barrier":
+                barrier.wait()
+            elif kind == "hold":
+                in_embed.set()
+                self.assertTrue(release_embed.wait(timeout=3.0))
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def chat_caller(resolved, messages, *, json_mode, temperature, timeout_seconds):
+            return json.dumps(
+                {
+                    "outcome": "answered",
+                    "source_index": 1,
+                    "short_conclusion": "本科生一次最多可借 20 册图书，借期 30 天。",
+                    "answer": "本科生一次最多可借 20 册图书，借期 30 天。",
+                },
+                ensure_ascii=False,
+            )
+
+        router = UnifiedModelRouter(
+            registry,
+            chat_caller=chat_caller,
+            embedding_caller=embed_caller,
+            sleep_fn=lambda _: None,
+        )
+        build_tier2_index(corpus_dir=corpus_dir, index_dir=index_dir, env={}, model_router=router)
+        t2 = Tier2KnowledgeResponder(index_dir=index_dir, env={}, model_router=router)
+
+        # 1) Two Tier 2 queries overlap concurrently inside embedding retrieval (deadlocks if self._lock held).
+        mode["kind"] = "barrier"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(t2.query, "借书上限是多少？")
+            f2 = pool.submit(t2.query, "借期是几天？")
+            r1, r2 = f1.result(timeout=5.0), f2.result(timeout=5.0)
+        self.assertEqual(r1.outcome, "answered")
+        self.assertEqual(r2.outcome, "answered")
+
+        # 2) Hot-reload completes immediately while an in-flight embedding call is stalled.
+        mode["kind"] = "hold"
+        in_embed.clear()
+        release_embed.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(t2.query, "借书规则是什么？")
+            self.assertTrue(in_embed.wait(timeout=3.0))
+            t2.reload_from_dir(index_dir)  # Must not block on stalled query!
+            release_embed.set()
+            res_hold = fut.result(timeout=5.0)
+        self.assertEqual(res_hold.outcome, "answered")
+
+        # 3) Rotating embed config swaps in a fresh retriever without mutating the previous retriever in place.
+        mode["kind"] = "fast"
+        old_retriever = t2._retriever
+        old_embed = old_retriever._embed_model
+        registry.upsert_provider(
+            provider_id="emb_p",
+            name="Embed Provider",
+            protocol="openai_chat",
+            base_url="https://emb.example.com/v1",
+            api_key="sk-key-v2",
+            max_concurrency=4,
+        )
+        res_rot = t2.query("借期多久？")
+        self.assertEqual(res_rot.outcome, "answered")
+        self.assertEqual(seen_keys[-1], "sk-key-v2")
+        self.assertIsNot(t2._retriever, old_retriever)
+        self.assertIs(old_retriever._embed_model, old_embed)
+        self.assertIs(t2._retriever._embed_model, t2._embed_model)
+
+        # 4) Stale slot_unconfigured from an older retriever does not clear a newer reloaded retriever.
+        in_embed.clear()
+        release_embed.clear()
+        stale_retriever = t2._retriever
+
+        def _stale_retrieve(q: str):
+            in_embed.set()
+            self.assertTrue(release_embed.wait(timeout=3.0))
+            raise ModelRouterError("slot_unconfigured", "disabled")
+
+        with patch.object(stale_retriever, "retrieve", side_effect=_stale_retrieve):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                stale_fut = pool.submit(t2.query, "旧检索器请求")
+                self.assertTrue(in_embed.wait(timeout=3.0))
+                t2.reload_from_dir(index_dir)
+                new_retriever = t2._retriever
+                release_embed.set()
+                with self.assertRaises(KnowledgeError) as stale_ctx:
+                    stale_fut.result(timeout=5.0)
+        self.assertEqual(stale_ctx.exception.code, "rag_config_missing")
+        self.assertIs(t2._retriever, new_retriever)
+        self.assertIsNotNone(t2._embed_model)
+
+        # 5) Legacy non-router mode (router is None) also releases self._lock across llm.chat().
+        legacy_barrier = threading.Barrier(2, timeout=3.0)
+
+        class _LegacyStubNode:
+            metadata = {
+                "doc_title": "借阅规则",
+                "section_title": "书刊借阅",
+                "source": "https://www.lib.stu.edu.cn/borrow",
+                "header_path": "/书刊借阅/",
+            }
+
+            def get_content(self) -> str:
+                return "本科生一次最多可借 20 册图书。"
+
+        class _LegacyStubRetriever:
+            def retrieve(self, q: str):
+                return [SimpleNamespace(node=_LegacyStubNode(), score=0.9)]
+
+        class _LegacyStubLLM:
+            def chat(self, messages, **kwargs):
+                legacy_barrier.wait()
+                return SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=json.dumps(
+                            {
+                                "outcome": "answered",
+                                "source_index": 1,
+                                "short_conclusion": "本科生最多借20册。",
+                                "answer": "本科生最多借20册。",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+
+        legacy_t2 = Tier2KnowledgeResponder.__new__(Tier2KnowledgeResponder)
+        legacy_t2._lock = threading.Lock()
+        legacy_t2._model_router = None
+        legacy_t2._index = None
+        legacy_t2._retriever = _LegacyStubRetriever()
+        legacy_t2._llm = _LegacyStubLLM()
+        legacy_t2.top_k = 4
+        legacy_t2.min_score = 0.2
+        legacy_t2.long_threshold = 220
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lf1 = pool.submit(legacy_t2.query, "问题一")
+            lf2 = pool.submit(legacy_t2.query, "问题二")
+            lr1, lr2 = lf1.result(timeout=5.0), lf2.result(timeout=5.0)
+        self.assertEqual(lr1.outcome, "answered")
+        self.assertEqual(lr2.outcome, "answered")
+
 
 if __name__ == "__main__":
     unittest.main()

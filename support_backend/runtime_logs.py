@@ -12,7 +12,9 @@ Provides:
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import logging
 from pathlib import Path
@@ -149,6 +151,21 @@ _MAX_DETAIL_ITEMS = 40
 _MAX_RING_BUFFER = 500
 
 _LOGGER = logging.getLogger("uvicorn.error")
+_LOG_STORE_OVERRIDE_UNSET = object()
+_LOG_STORE_OVERRIDE: ContextVar[Any] = ContextVar(
+    "support_backend_log_store_override",
+    default=_LOG_STORE_OVERRIDE_UNSET,
+)
+
+
+@contextmanager
+def override_log_store(store: Any | None = None) -> Iterator[None]:
+    """Temporarily override the fallback log store for this context (None suppresses DB writes)."""
+    token = _LOG_STORE_OVERRIDE.set(store)
+    try:
+        yield
+    finally:
+        _LOG_STORE_OVERRIDE.reset(token)
 
 
 def normalize_log_level(level: str | int | None) -> str:
@@ -427,7 +444,14 @@ class RuntimeLogHub:
                 reply_id=safe_reply,
             )
 
-            target_store = store if store is not None else self._store
+            override = _LOG_STORE_OVERRIDE.get()
+            has_override = override is not _LOG_STORE_OVERRIDE_UNSET
+            if store is not None:
+                target_store = store
+            elif has_override:
+                target_store = override
+            else:
+                target_store = self._store
             snapshot: SystemLogSnapshot | None = None
             if target_store is not None and hasattr(target_store, "record_system_log"):
                 try:
@@ -448,17 +472,16 @@ class RuntimeLogHub:
                     )
                 except sqlite3.ProgrammingError:
                     # Handle closed database gracefully during teardown/test switches.
-                    if store is None:
+                    if store is None and not has_override:
                         self.detach_store(target_store)
                 except Exception:
                     snapshot = None
 
             if snapshot is None:
                 now_val = float(time.time() if created_at_epoch is None else created_at_epoch)
-                with self._lock:
-                    self._mem_seq += 1
+                if has_override:
                     snapshot = SystemLogSnapshot(
-                        log_id=-self._mem_seq,
+                        log_id=0,
                         level=clean_level,
                         component=clean_component,
                         event=clean_event,
@@ -474,7 +497,27 @@ class RuntimeLogHub:
                         created_at_epoch=now_val,
                         created_at_utc=utc_iso(now_val),
                     )
-                    self._buffer.append(snapshot)
+                else:
+                    with self._lock:
+                        self._mem_seq += 1
+                        snapshot = SystemLogSnapshot(
+                            log_id=-self._mem_seq,
+                            level=clean_level,
+                            component=clean_component,
+                            event=clean_event,
+                            flow_stage=clean_flow,
+                            summary=clean_summary,
+                            detail=clean_detail,
+                            seq=safe_seq,
+                            batch_id=safe_batch,
+                            case_id=safe_case,
+                            reply_id=safe_reply,
+                            trace_id=clean_trace,
+                            duration_ms=safe_duration,
+                            created_at_epoch=now_val,
+                            created_at_utc=utc_iso(now_val),
+                        )
+                        self._buffer.append(snapshot)
 
             if also_stdlib:
                 self._forward_to_stdlib(snapshot)

@@ -35,6 +35,7 @@ from .filters import classify_message
 from .llm_client import UnifiedModelRouter
 from .presets import PresetCatalog
 from .responder import SupportResponder
+from .runtime_logs import override_log_store
 from .shared import atomic_write_text
 
 _UTC8 = timezone(timedelta(hours=8))
@@ -396,12 +397,13 @@ class EvalWorkspace:
 
         cases, _ = self.load_merged_cases(split=split)
         if layer == "deterministic":
-            summary = run_deterministic_eval(
-                cases,
-                corpus_dir=self.corpus_dir,
-                dynamic_corpus_dir=self.dynamic_corpus_dir,
-                dynamic_presets_dir=self.dynamic_presets_dir,
-            )
+            with override_log_store(None):
+                summary = run_deterministic_eval(
+                    cases,
+                    corpus_dir=self.corpus_dir,
+                    dynamic_corpus_dir=self.dynamic_corpus_dir,
+                    dynamic_presets_dir=self.dynamic_presets_dir,
+                )
             report = summary.to_dict()
             report_id = self._save_report_with_meta(report, layer=layer, split=split)
             with self._lock:
@@ -492,47 +494,48 @@ class EvalWorkspace:
                 )
 
         def _worker() -> None:
-            try:
-                env_map = self._active_env()
-                active_idx = self.active_index_dir()
-                if layer == "retrieval":
-                    report = run_retrieval_eval(
-                        cases,
-                        index_dir=active_idx,
-                        env=env_map,
-                        model_router=self.model_router,
-                        retry_errors=max(0, min(2, int(retry_errors))),
-                        request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
-                        on_progress=_on_progress,
-                    )
-                else:
-                    report = run_e2e_eval(
-                        cases,
-                        corpus_dir=self.corpus_dir,
-                        index_dir=active_idx,
-                        env=env_map,
-                        dynamic_corpus_dir=self.dynamic_corpus_dir,
-                        dynamic_presets_dir=self.dynamic_presets_dir,
-                        concurrency=max(1, min(4, int(concurrency))),
-                        retry_errors=max(0, min(2, int(retry_errors))),
-                        request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
-                        use_judge=bool(use_judge),
-                        model_router=self.model_router,
-                        on_progress=_on_progress,
-                    )
-                report_id = self._save_report_with_meta(report, layer=layer, split=split)
-                with self._lock:
-                    self._last_finished_report_id = report_id
-                    if self._running_job is not None and self._running_job.get("job_id") == job_id:
-                        self._running_job = None
-            except Exception as exc:
-                with self._lock:
-                    if self._running_job is not None and self._running_job.get("job_id") == job_id:
-                        self._running_job = {
-                            **self._running_job,
-                            "status": "failed",
-                            "error": _safe_eval_error(exc),
-                        }
+            with override_log_store(None):
+                try:
+                    env_map = self._active_env()
+                    active_idx = self.active_index_dir()
+                    if layer == "retrieval":
+                        report = run_retrieval_eval(
+                            cases,
+                            index_dir=active_idx,
+                            env=env_map,
+                            model_router=self.model_router,
+                            retry_errors=max(0, min(2, int(retry_errors))),
+                            request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
+                            on_progress=_on_progress,
+                        )
+                    else:
+                        report = run_e2e_eval(
+                            cases,
+                            corpus_dir=self.corpus_dir,
+                            index_dir=active_idx,
+                            env=env_map,
+                            dynamic_corpus_dir=self.dynamic_corpus_dir,
+                            dynamic_presets_dir=self.dynamic_presets_dir,
+                            concurrency=max(1, min(4, int(concurrency))),
+                            retry_errors=max(0, min(2, int(retry_errors))),
+                            request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
+                            use_judge=bool(use_judge),
+                            model_router=self.model_router,
+                            on_progress=_on_progress,
+                        )
+                    report_id = self._save_report_with_meta(report, layer=layer, split=split)
+                    with self._lock:
+                        self._last_finished_report_id = report_id
+                        if self._running_job is not None and self._running_job.get("job_id") == job_id:
+                            self._running_job = None
+                except Exception as exc:
+                    with self._lock:
+                        if self._running_job is not None and self._running_job.get("job_id") == job_id:
+                            self._running_job = {
+                                **self._running_job,
+                                "status": "failed",
+                                "error": _safe_eval_error(exc),
+                            }
 
         thread = threading.Thread(target=_worker, name=f"eval-{job_id}", daemon=True)
         try:
@@ -584,89 +587,90 @@ class EvalWorkspace:
             return base
 
         env_map = self._active_env()
-        try:
-            preset_catalog = PresetCatalog.from_corpus_dirs(
-                self.corpus_dir, self.dynamic_presets_dir
-            )
-            dc = decision_client
-            if dc is None and self.model_router is None:
-                dc = _maybe_build_decision_client(env_map)
-            kr = knowledge_responder
-            active_idx = self.active_index_dir()
-            if kr is None:
-                kr = _maybe_build_knowledge_responder(
-                    index_dir=active_idx,
-                    env=env_map,
-                    model_router=self.model_router,
+        with override_log_store(None):
+            try:
+                preset_catalog = PresetCatalog.from_corpus_dirs(
+                    self.corpus_dir, self.dynamic_presets_dir
                 )
-
-            with tempfile.TemporaryDirectory(prefix="eval-sandbox-") as tmp:
-                store = SupportStore(Path(tmp) / "sandbox.db", merge_enabled=False)
-                try:
-                    account_id = "sandbox_acc"
-                    reader_id = "sandbox_reader"
-                    _seed_case_fixture(
-                        store,
-                        account_id=account_id,
-                        reader_id=reader_id,
-                        fixture=active_fixture,
-                    )
-
-                    responder = SupportResponder(
-                        store=store,
-                        preset_catalog=preset_catalog,
-                        decision_client=dc,
+                dc = decision_client
+                if dc is None and self.model_router is None:
+                    dc = _maybe_build_decision_client(env_map)
+                kr = knowledge_responder
+                active_idx = self.active_index_dir()
+                if kr is None:
+                    kr = _maybe_build_knowledge_responder(
+                        index_dir=active_idx,
+                        env=env_map,
                         model_router=self.model_router,
-                        knowledge_responder=kr,
-                        clarify_generator=(kr.generate_clarify_question if kr is not None else None),
-                        corpus_dir=self.corpus_dir,
-                        dynamic_corpus_dir=self.dynamic_corpus_dir,
-                        dynamic_presets_dir=self.dynamic_presets_dir,
-                        runtime_index_dir=self.runtime_index_dir,
                     )
-                    now = time.time()
-                    batch = BatchSnapshot(
-                        batch_id=1,
-                        account_id=account_id,
-                        reader_id=reader_id,
-                        status="flushed",
-                        first_received_at_epoch=now,
-                        last_received_at_epoch=now,
-                        quiet_deadline_epoch=now,
-                        max_deadline_epoch=now,
-                        flush_at_epoch=now,
-                        message_count=1,
-                        merged_text=decision.normalized_text or question,
-                        flushed_at_epoch=now,
-                        route_stage="ready_for_triage",
-                        staff_case_id=None,
+
+                with tempfile.TemporaryDirectory(prefix="eval-sandbox-") as tmp:
+                    store = SupportStore(Path(tmp) / "sandbox.db", merge_enabled=False)
+                    try:
+                        account_id = "sandbox_acc"
+                        reader_id = "sandbox_reader"
+                        _seed_case_fixture(
+                            store,
+                            account_id=account_id,
+                            reader_id=reader_id,
+                            fixture=active_fixture,
+                        )
+
+                        responder = SupportResponder(
+                            store=store,
+                            preset_catalog=preset_catalog,
+                            decision_client=dc,
+                            model_router=self.model_router,
+                            knowledge_responder=kr,
+                            clarify_generator=(kr.generate_clarify_question if kr is not None else None),
+                            corpus_dir=self.corpus_dir,
+                            dynamic_corpus_dir=self.dynamic_corpus_dir,
+                            dynamic_presets_dir=self.dynamic_presets_dir,
+                            runtime_index_dir=self.runtime_index_dir,
+                        )
+                        now = time.time()
+                        batch = BatchSnapshot(
+                            batch_id=1,
+                            account_id=account_id,
+                            reader_id=reader_id,
+                            status="flushed",
+                            first_received_at_epoch=now,
+                            last_received_at_epoch=now,
+                            quiet_deadline_epoch=now,
+                            max_deadline_epoch=now,
+                            flush_at_epoch=now,
+                            message_count=1,
+                            merged_text=decision.normalized_text or question,
+                            flushed_at_epoch=now,
+                            route_stage="ready_for_triage",
+                            staff_case_id=None,
+                        )
+                        outcome = FlushOutcome(
+                            batch=batch,
+                            event_seqs=(1,),
+                            route_stage="ready_for_triage",
+                        )
+                        plan = asyncio.run(responder.triage(outcome))
+                    finally:
+                        store.close()
+                    base.update(
+                        {
+                            "stage_path": plan.stage_path,
+                            "decision_route": plan.decision_route,
+                            "decision_error_code": plan.decision_error_code,
+                            "tier2_error_code": plan.tier2_error_code,
+                            "decision_preset_id": plan.decision_preset_id,
+                            "decision_confidence": plan.decision_confidence,
+                            "decision_duration_ms": plan.decision_duration_ms,
+                            "preset_id": plan.preset_id,
+                            "source_url": plan.source_url,
+                            "section_title": plan.section_title,
+                            "reply_text": plan.reply_text,
+                            "create_staff_todo": bool(plan.create_staff_todo),
+                        }
                     )
-                    outcome = FlushOutcome(
-                        batch=batch,
-                        event_seqs=(1,),
-                        route_stage="ready_for_triage",
-                    )
-                    plan = asyncio.run(responder.triage(outcome))
-                finally:
-                    store.close()
-                base.update(
-                    {
-                        "stage_path": plan.stage_path,
-                        "decision_route": plan.decision_route,
-                        "decision_error_code": plan.decision_error_code,
-                        "tier2_error_code": plan.tier2_error_code,
-                        "decision_preset_id": plan.decision_preset_id,
-                        "decision_confidence": plan.decision_confidence,
-                        "decision_duration_ms": plan.decision_duration_ms,
-                        "preset_id": plan.preset_id,
-                        "source_url": plan.source_url,
-                        "section_title": plan.section_title,
-                        "reply_text": plan.reply_text,
-                        "create_staff_todo": bool(plan.create_staff_todo),
-                    }
-                )
-        except Exception as exc:
-            base["error"] = _safe_eval_error(exc)
+            except Exception as exc:
+                base["error"] = _safe_eval_error(exc)
         base["total_ms"] = int(round((time.perf_counter() - started) * 1000))
         return base
 
