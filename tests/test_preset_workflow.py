@@ -817,6 +817,32 @@ class ResponderHotReloadTests(unittest.TestCase):
         )
         self.assertTrue(any("邮箱" in r for r in personal_bad))
 
+        # Numbers separated by newlines MUST NOT false-match as mobile phone numbers.
+        newline_ok = deterministic_preset_guardrails(
+            mode="create",
+            target_preset_id="",
+            preset_id="preset_newline_nums",
+            title="分馆楼层与书架编号",
+            aliases=["书架编号规则"],
+            applicability="仅适用于查询书架与楼层编号分布说明。",
+            body="南区书架起始编号 138\n1234 区为文学类\n5678 区为历史类。",
+            catalog=catalog,
+        )
+        self.assertEqual(newline_ok, [])
+
+        # Tab-separated mobile on the SAME line MUST still be caught.
+        tab_bad = deterministic_preset_guardrails(
+            mode="create",
+            target_preset_id="",
+            preset_id="preset_tab_mobile",
+            title="联系方式说明",
+            aliases=["联系方式说明"],
+            applicability="仅适用于咨询图书馆公开联系方式。",
+            body="如需咨询请联系 138\t1234\t5678 办理。",
+            catalog=catalog,
+        )
+        self.assertTrue(any("手机号" in r for r in tab_bad))
+
 
 if __name__ == "__main__":
     unittest.main()

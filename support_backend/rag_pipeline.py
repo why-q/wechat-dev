@@ -21,14 +21,21 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import threading
 import time
 from typing import Any
 
 import yaml
 
-from .articles import _COLLAPSE_DASH_RE, _SAFE_SLUG_STRIP_RE, _normalize_article_url
-from .dashboard_rag import delete_staged_markdown_files
+from .articles import (
+    ArticleArchiveError,
+    ArticleArchiveStore,
+    _COLLAPSE_DASH_RE,
+    _SAFE_SLUG_STRIP_RE,
+    _normalize_article_url,
+)
+from .dashboard_rag import _has_real_staged_body, mark_staged_files_promoted
 from .db import SupportStore
 from .knowledge import KnowledgeError, build_tier2_index
 from .preset_workflow import generate_preset_proposal
@@ -383,6 +390,23 @@ class RagPromotionManager:
                 errors=("数据库未就绪，无法创建 1. 固定答案草稿",),
             )
 
+        manifest_path = self.staged_dir / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                ArticleArchiveStore(self.staged_dir).load_manifest()
+            except ArticleArchiveError as exc:
+                _LOGGER.error("Staged manifest pre-flight check failed: %s", exc)
+                return PromotionOutcome(
+                    ok=False,
+                    target=clean_target,
+                    promoted_count=0,
+                    skipped_count=len(filenames),
+                    target_files=(),
+                    draft_ids=(),
+                    rebuild_triggered=False,
+                    errors=("暂存目录 manifest.json 损坏或无法读取，已中止分流，请先修复 manifest.json",),
+                )
+
         promoted_staged_names: list[str] = []
         target_files: list[str] = []
         draft_ids: list[int] = []
@@ -411,12 +435,11 @@ class RagPromotionManager:
                 errors.append(f"Frontmatter YAML 解析失败：{clean_name}")
                 continue
 
+            title = str(fm.get("title") or staged_file.stem).strip() or staged_file.stem
             clean_body = body.strip()
-            if not clean_body:
+            if not _has_real_staged_body(clean_body, title):
                 errors.append(f"空正文/纯图文档无法分流：{clean_name}")
                 continue
-
-            title = str(fm.get("title") or staged_file.stem).strip() or staged_file.stem
             source_url = _normalize_article_url(fm.get("source"))
             author = str(fm.get("author") or "").strip()
             published = str(fm.get("published") or fm.get("update_time") or "").strip()
@@ -482,7 +505,7 @@ class RagPromotionManager:
                         ai_generation_note=proposal.note or f"由暂存文档 {clean_name} 自动分流生成",
                         created_by=actor,
                     )
-                except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
+                except (sqlite3.Error, ValueError, OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
                     errors.append(f"生成模板草稿失败：{clean_name}（{type(exc).__name__}）")
                     continue
                 draft_id = int(created.get("draft_id") or created.get("id") or 0)
@@ -505,7 +528,7 @@ class RagPromotionManager:
                     _LOGGER.warning("Promotion audit append failed: draft_id=%d reason=%s", draft_id, type(exc).__name__)
 
         if promoted_staged_names:
-            delete_staged_markdown_files(self.staged_dir, promoted_staged_names)
+            mark_staged_files_promoted(self.staged_dir, promoted_staged_names)
 
         rebuild_triggered = False
         if clean_target == "tier2" and promoted_staged_names:
@@ -557,15 +580,22 @@ class RagPromotionManager:
         except OSError:
             return False, False
 
-        _append_audit_jsonl(
-            self.dynamic_corpus_dir / "promotion-log.jsonl",
-            {
-                "ts": _now_utc8_iso(),
-                "action": "delete_dynamic_corpus",
-                "actor": actor,
-                "file": clean_name,
-            },
-        )
+        try:
+            _append_audit_jsonl(
+                self.dynamic_corpus_dir / "promotion-log.jsonl",
+                {
+                    "ts": _now_utc8_iso(),
+                    "action": "delete_dynamic_corpus",
+                    "actor": actor,
+                    "file": clean_name,
+                },
+            )
+        except OSError as exc:
+            _LOGGER.warning(
+                "Dynamic corpus delete audit append failed: file=%s reason=%s",
+                clean_name,
+                type(exc).__name__,
+            )
         rebuild_triggered = False
         if clean_name.startswith("0."):
             self.trigger_index_rebuild(

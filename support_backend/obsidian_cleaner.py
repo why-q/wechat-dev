@@ -255,6 +255,7 @@ def clean_obsidian_clipper_markdown(
                 if parsed_dt and not published:
                     published = parsed_dt
                 seen_byline = True
+                seen_body = False
                 removed_chrome_lines += 1
                 continue
 
@@ -286,13 +287,11 @@ def clean_obsidian_clipper_markdown(
             break
         role, sep, _ = credit
         trailing_credits.append((rev_idx, role, sep))
-    if len(trailing_credits) >= 2:
+    if trailing_credits and any(
+        sep in {"|", "｜"} or role in _UNAMBIGUOUS_CREDIT_ROLES
+        for _, role, sep in trailing_credits
+    ):
         for rev_idx, _, _ in trailing_credits:
-            cleaned_lines[rev_idx] = ""
-            removed_chrome_lines += 1
-    elif len(trailing_credits) == 1:
-        rev_idx, role, sep = trailing_credits[0]
-        if sep in {"|", "｜"} or role in _UNAMBIGUOUS_CREDIT_ROLES:
             cleaned_lines[rev_idx] = ""
             removed_chrome_lines += 1
 

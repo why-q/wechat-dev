@@ -12,8 +12,15 @@ from typing import Any, Awaitable, Callable
 
 from .db import DEFAULT_AUTO_CLOSE_REPLIED_SECONDS, FlushOutcome, SupportStore
 from .decision_client import DecisionClientError, SystemOneClient
-from .filters import default_same_case_matcher
-from .knowledge import KnowledgeError, Tier2KnowledgeResponder, strip_model_urls
+from .filters import EMERGENCY_CONTACT_REPLY, default_same_case_matcher
+from .knowledge import (
+    DEFAULT_LONG_ANSWER_CHARS,
+    DEFAULT_MIN_SCORE,
+    DEFAULT_TOP_K,
+    KnowledgeError,
+    Tier2KnowledgeResponder,
+    strip_model_urls,
+)
 from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_TIER1_DECISION
 from .presets import PresetCatalog
@@ -35,7 +42,7 @@ UNKNOWN_SCOPE_TEMPLATE_REPLY = (
     "• 东海岸校区服务台：0754-8650 2999"
 )
 
-_VALID_DECISION_ROUTES = frozenset({"public_qa", "clarify", "staff_action", "unknown"})
+_VALID_DECISION_ROUTES = frozenset({"emergency", "public_qa", "clarify", "staff_action", "unknown"})
 
 REOPENED_CASE_FOLLOWUP_REPLY = (
     "已收到您的补充追问，已自动关联至原咨询记录并重新提交馆员跟进，请稍候回复。"
@@ -48,6 +55,7 @@ DEFAULT_CLARIFY_QUESTION = (
 DEFAULT_PRESET_MIN_CONFIDENCE = 0.65
 DEFAULT_CASE_RELATION_MIN_CONFIDENCE = 0.65
 DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS = DEFAULT_AUTO_CLOSE_REPLIED_SECONDS
+DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS = 72 * 3600.0
 
 ClarifyGeneratorFn = Callable[[str, str], Awaitable[str] | str]
 DeliverReplyFn = Callable[..., Awaitable[int]]
@@ -75,6 +83,7 @@ class TriagePlan:
     set_clarification_prompt: str = ""
     create_staff_todo: bool = False
     staff_summary: str = ""
+    staff_case_kind: str = "staff_todo"
     target_staff_case_id: int | None = None
     append_to_staff_case: bool = False
     close_case_on_ack: bool = False
@@ -95,7 +104,11 @@ class SupportResponder:
         preset_min_confidence: float = DEFAULT_PRESET_MIN_CONFIDENCE,
         case_relation_min_confidence: float = DEFAULT_CASE_RELATION_MIN_CONFIDENCE,
         replied_continuity_window_seconds: float = DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS,
+        closed_reopen_window_seconds: float = DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
         clarify_ttl_seconds: float = 1800.0,
+        tier2_top_k: int | None = None,
+        tier2_min_score: float | None = None,
+        tier2_long_threshold: int | None = None,
         corpus_dir: Path | None = None,
         dynamic_corpus_dir: Path | None = None,
         dynamic_presets_dir: Path | None = None,
@@ -110,7 +123,23 @@ class SupportResponder:
         self.preset_min_confidence = float(preset_min_confidence)
         self.case_relation_min_confidence = float(case_relation_min_confidence)
         self.replied_continuity_window_seconds = float(replied_continuity_window_seconds)
+        self.closed_reopen_window_seconds = float(closed_reopen_window_seconds)
         self.clarify_ttl_seconds = float(clarify_ttl_seconds)
+        self.tier2_top_k = (
+            int(tier2_top_k)
+            if tier2_top_k is not None
+            else int(getattr(knowledge_responder, "top_k", DEFAULT_TOP_K))
+        )
+        self.tier2_min_score = (
+            float(tier2_min_score)
+            if tier2_min_score is not None
+            else float(getattr(knowledge_responder, "min_score", DEFAULT_MIN_SCORE))
+        )
+        self.tier2_long_threshold = (
+            int(tier2_long_threshold)
+            if tier2_long_threshold is not None
+            else int(getattr(knowledge_responder, "long_threshold", DEFAULT_LONG_ANSWER_CHARS))
+        )
         self.corpus_dir = Path(corpus_dir) if corpus_dir is not None else None
         self.dynamic_corpus_dir = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
@@ -137,8 +166,18 @@ class SupportResponder:
             self.runtime_index_dir = target
             return True
         try:
-            reloaded = Tier2KnowledgeResponder(index_dir=target, model_router=self.model_router)
-        except Exception:
+            reloaded = Tier2KnowledgeResponder(
+                index_dir=target,
+                top_k=self.tier2_top_k,
+                min_score=self.tier2_min_score,
+                long_threshold=self.tier2_long_threshold,
+                model_router=self.model_router,
+            )
+        except Exception as exc:
+            _LOGGER.warning(
+                "Tier 2 knowledge cold-init reload failed: reason=%s",
+                getattr(exc, "code", type(exc).__name__),
+            )
             return False
         self.knowledge_responder = reloaded
         if self.clarify_generator is None:
@@ -168,6 +207,7 @@ class SupportResponder:
         decision_duration_ms: int | None,
         create_staff_todo: bool = True,
         reply_text: str | None = None,
+        consume_clarification: bool | None = None,
     ) -> TriagePlan:
         effective_reply = (
             reply_text
@@ -184,7 +224,9 @@ class SupportResponder:
             decision_preset_id=decision_preset_id,
             decision_confidence=decision_confidence,
             decision_duration_ms=decision_duration_ms,
-            consume_clarification=clarified_already,
+            consume_clarification=(
+                clarified_already if consume_clarification is None else bool(consume_clarification)
+            ),
             create_staff_todo=create_staff_todo,
             staff_summary=combined_question[:120] if create_staff_todo else "",
         )
@@ -230,20 +272,32 @@ class SupportResponder:
             )
 
         # Tier 1b: `/v1/systemone` multi-question `Choice` decision (default 3.0s bounded).
-        # When the reader has an active (`open` or recent `replied`) staff case, we fold
-        # `case_relation` into the exact same single `/v1/systemone` request (zero extra RTT).
+        # When the reader has an active (`open`, recent `replied`, or recently `closed`) staff case,
+        # we fold `case_relation` into the exact same single `/v1/systemone` request (zero extra RTT).
         active_case: dict[str, Any] | None = None
         if reader_id:
+            lookup_kwargs: dict[str, Any] = {
+                "replied_window_seconds": self.replied_continuity_window_seconds,
+            }
+            try:
+                sig = inspect.signature(self.store.get_latest_active_staff_case)
+                if "closed_window_seconds" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    lookup_kwargs["closed_window_seconds"] = self.closed_reopen_window_seconds
+            except (TypeError, ValueError):
+                pass
             active_case = await asyncio.to_thread(
                 self.store.get_latest_active_staff_case,
                 account_id,
                 reader_id,
-                replied_window_seconds=self.replied_continuity_window_seconds,
+                **lookup_kwargs,
             )
 
         decision_route = "unconfigured"
         decision_preset_id = ""
         decision_confidence: float | None = None
+        route_confidence: float | None = None
         decision_duration_ms: int | None = None
         case_relation = ""
         case_relation_confidence: float | None = None
@@ -266,6 +320,7 @@ class SupportResponder:
                 case_rel_ans = answers.get("case_relation")
                 raw_route = (route_ans.choice or "").strip() if route_ans and isinstance(route_ans.choice, str) else ""
                 decision_route = raw_route if raw_route in _VALID_DECISION_ROUTES else "error"
+                route_confidence = route_ans.confidence if route_ans else None
                 raw_preset = (preset_ans.choice or "").strip() if preset_ans and isinstance(preset_ans.choice, str) else ""
                 decision_preset_id = raw_preset or "none"
                 decision_confidence = preset_ans.confidence if preset_ans else None
@@ -287,14 +342,38 @@ class SupportResponder:
                     type(exc).__name__,
                 )
 
-        if active_case is not None and case_relation:
-            rel_conf_ok = (
-                case_relation_confidence is None
-                or case_relation_confidence >= self.case_relation_min_confidence
+        rel_conf_ok = (
+            case_relation_confidence is None
+            or case_relation_confidence >= self.case_relation_min_confidence
+        )
+        is_same_case_ack = (
+            active_case is not None
+            and case_relation == "same_case_ack"
+            and rel_conf_ok
+        )
+        if decision_route == "emergency" and not is_same_case_ack:
+            return TriagePlan(
+                stage_path="decision_emergency",
+                clarified_already=clarified_already,
+                combined_question=combined_question,
+                reply_text=EMERGENCY_CONTACT_REPLY,
+                trigger_kind="emergency",
+                decision_route=decision_route,
+                decision_preset_id=decision_preset_id,
+                decision_confidence=(
+                    route_confidence if route_confidence is not None else decision_confidence
+                ),
+                decision_duration_ms=decision_duration_ms,
+                consume_clarification=clarified_already,
+                create_staff_todo=True,
+                staff_summary=combined_question[:120],
+                staff_case_kind="emergency",
             )
+
+        if active_case is not None and case_relation:
             active_case_id = int(active_case["case_id"])
             active_status = str(active_case.get("status") or "").strip().lower()
-            if case_relation == "same_case_ack" and rel_conf_ok and active_status == "replied":
+            if case_relation == "same_case_ack" and rel_conf_ok and active_status in ("replied", "closed"):
                 return TriagePlan(
                     stage_path="decision_case_ack_close",
                     clarified_already=clarified_already,
@@ -307,14 +386,16 @@ class SupportResponder:
                     decision_duration_ms=decision_duration_ms,
                     consume_clarification=clarified_already,
                     target_staff_case_id=active_case_id,
-                    close_case_on_ack=True,
+                    close_case_on_ack=(active_status == "replied"),
                 )
             if case_relation == "same_case_followup" and rel_conf_ok:
                 return TriagePlan(
                     stage_path="decision_case_followup",
                     clarified_already=clarified_already,
                     combined_question=combined_question,
-                    reply_text=(REOPENED_CASE_FOLLOWUP_REPLY if active_status == "replied" else ""),
+                    reply_text=(
+                        REOPENED_CASE_FOLLOWUP_REPLY if active_status in ("replied", "closed") else ""
+                    ),
                     trigger_kind="staff_case_reopened",
                     decision_route=decision_route,
                     decision_preset_id=decision_preset_id,
@@ -327,19 +408,31 @@ class SupportResponder:
         elif active_case is not None and decision_route in ("timeout", "error", "unconfigured"):
             # Layer 2 conservative fallback when decision model is unavailable:
             # only explicit follow-up markers or clear keyword overlap attach to the active case.
+            active_status = str(active_case.get("status") or "").strip().lower()
+            continuation_window = (
+                0.0
+                if active_status == "open"
+                else (
+                    self.closed_reopen_window_seconds
+                    if active_status == "closed"
+                    else self.replied_continuity_window_seconds
+                )
+            )
             is_same, _ = default_same_case_matcher(
                 merged_text,
                 active_case,
                 now_epoch=self.store.now(),
+                continuation_window_seconds=continuation_window,
             )
             if is_same:
                 active_case_id = int(active_case["case_id"])
-                active_status = str(active_case.get("status") or "").strip().lower()
                 return TriagePlan(
                     stage_path="fallback_case_followup",
                     clarified_already=clarified_already,
                     combined_question=combined_question,
-                    reply_text=(REOPENED_CASE_FOLLOWUP_REPLY if active_status == "replied" else ""),
+                    reply_text=(
+                        REOPENED_CASE_FOLLOWUP_REPLY if active_status in ("replied", "closed") else ""
+                    ),
                     trigger_kind="staff_case_reopened",
                     decision_route=decision_route,
                     decision_preset_id=decision_preset_id,
@@ -395,7 +488,7 @@ class SupportResponder:
                     account_id=account_id,
                     reader_id=reader_id,
                     merged_text=merged_text,
-                    reopen_window_seconds=1800.0,
+                    reopen_window_seconds=self.closed_reopen_window_seconds,
                 )
                 if recent_match is not None:
                     return self._fallback_plan(
@@ -504,6 +597,7 @@ class SupportResponder:
                 "recent_messages": list(active_case.get("recent_messages") or []),
             }
         route_criteria = {
+            "emergency": "读者正在经历或目击馆内真实突发安全、消防、医疗、治安或人身受困事件（如起火、漏电、爆管漏水、有人晕倒受伤、人身被反锁在馆内/电梯出不去）；查找消防/急救/安全类图书或论文、询问急救箱位置、储物柜/书包被锁或门禁卡/账号锁定一律不算 emergency。",
             "public_qa": "公开信息咨询、借还续借预约/开闭馆规则查询或通用功能排障；只要业务意图明确（未说明校区或图书类别时默认按常规普通规则理解），直接匹配预设或进 Tier 2 检索，不要轻易反问澄清。",
             "clarify": "仅当留言过于简略或存在根本歧义（例如只发「预约」「办证」「那个用不了」），不追问就无法判断对应哪种馆内业务时才选。"
             if not clarified_already
@@ -532,11 +626,11 @@ class SupportResponder:
         if active_case is not None:
             questions["case_relation"] = {
                 "type": "choice",
-                "instructions": "结合 state.active_staff_case（读者当前活跃人工工单及馆员最近回复）与最新留言 state.question，判断最新留言与该工单的关系。",
+                "instructions": "结合 state.active_staff_case（读者当前或近期关联人工工单，状态可能为 open、replied 或近期 closed，含馆员最近回复）与最新留言 state.question，判断最新留言与该工单的关系。",
                 "criteria": {
-                    "same_case_followup": "最新留言是对该活跃工单同一事项的追问、补充说明、确认细节、反馈操作结果或继续求助（例如问馆员刚提到的流程/小程序/时间细节、表示试了还是不行等）。",
+                    "same_case_followup": "最新留言是对该工单（open、replied 或近期 closed）同一事项的追问、补充说明、确认细节、反馈操作结果或继续求助（例如问馆员刚提到的流程/小程序/时间细节、表示试了还是不行等）。",
                     "same_case_ack": "最新留言表示该工单问题已解决、向馆员致谢或确认收到，无需继续人工跟进（例如「约上了」「找到了」「明白了谢谢」「已解决」）。",
-                    "new_topic": "最新留言是一个全新的、与该活跃工单无关的独立咨询或问题（例如原工单问静音舱，最新留言问打印/借书/开馆时间/WiFi 等）。",
+                    "new_topic": "最新留言是一个全新的、与该工单无关的独立咨询或问题（例如原工单问静音舱，最新留言问打印/借书/开馆时间/WiFi 等）。",
                 },
             }
         if self.decision_client is not None:
@@ -675,6 +769,7 @@ class SupportResponder:
                 decision_confidence=None,
                 decision_duration_ms=None,
                 create_staff_todo=True,
+                consume_clarification=True,
             )
         account_id = outcome.batch.account_id
         reader_id = outcome.batch.reader_id
@@ -719,14 +814,17 @@ class SupportResponder:
             reopened_existing = bool(plan.reply_text)
         elif plan.create_staff_todo and reader_id:
             # Prefer reopening a recently closed matching case to preserve continuous conversation context.
-            reopened = await asyncio.to_thread(
-                self.store.reopen_recent_closed_staff_case_if_matching,
-                account_id=account_id,
-                reader_id=reader_id,
-                merged_text=plan.combined_question,
-                source_batch_id=batch_id,
-                source_event_seq=source_event_seq,
-            )
+            reopened = None
+            if plan.staff_case_kind == "staff_todo":
+                reopened = await asyncio.to_thread(
+                    self.store.reopen_recent_closed_staff_case_if_matching,
+                    account_id=account_id,
+                    reader_id=reader_id,
+                    merged_text=plan.combined_question,
+                    source_batch_id=batch_id,
+                    source_event_seq=source_event_seq,
+                    reopen_window_seconds=self.closed_reopen_window_seconds,
+                )
             if reopened is not None:
                 created_case_id = reopened.case_id
                 reopened_existing = True
@@ -740,9 +838,11 @@ class SupportResponder:
                     latest_message=plan.combined_question,
                     source_batch_id=batch_id,
                     source_event_seq=source_event_seq,
-                    case_kind="staff_todo",
+                    case_kind=plan.staff_case_kind,
                 )
                 created_case_id = case.case_id
+        elif plan.target_staff_case_id is not None:
+            created_case_id = plan.target_staff_case_id
 
         reply_to_send = (
             REOPENED_CASE_FOLLOWUP_REPLY

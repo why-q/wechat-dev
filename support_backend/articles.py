@@ -102,6 +102,7 @@ _HIDDEN_STYLE_RE = re.compile(
     re.IGNORECASE,
 )
 _FONT_SIZE_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?|\.\d+)\s*([a-z%]*)$")
+_CSS_IMPORTANT_RE = re.compile(r"!\s*important\b", re.IGNORECASE)
 _RELATIVE_FONT_UNITS = frozenset({"em", "%", "ex", "ch", "lh"})
 _INHERIT_FONT_KEYWORDS = frozenset({"inherit", "unset", "smaller", "larger"})
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
@@ -363,10 +364,9 @@ def _inline_font_size_state(style: object) -> str | None:
         val_clean = raw_val.strip().lower()
         if not val_clean:
             continue
-        is_important = False
-        if "!important" in val_clean:
-            val_clean = val_clean.replace("!important", "").strip()
-            is_important = True
+        stripped_val, important_hits = _CSS_IMPORTANT_RE.subn("", val_clean)
+        is_important = important_hits > 0
+        val_clean = stripped_val.strip()
         if not val_clean:
             continue
         if is_important or not chosen_important:
@@ -395,6 +395,7 @@ def _strip_zero_font_size_content(root: Tag) -> None:
     descendants reset ``font-size`` to a positive value.
     """
     stack: list[tuple[Tag, bool, bool]] = [(root, False, False)]
+    strip_style_nodes: list[Tag] = []
     while stack:
         node, effective_zero, visited = stack.pop()
         if visited:
@@ -416,11 +417,17 @@ def _strip_zero_font_size_content(root: Tag) -> None:
                 fs_state = _inline_font_size_state(child.get("style"))
                 if fs_state == "zero":
                     child_zero = True
+                    strip_style_nodes.append(child)
                 elif fs_state == "positive":
                     child_zero = False
+                    strip_style_nodes.append(child)
                 else:
                     child_zero = effective_zero
                 stack.append((child, child_zero, False))
+
+    for node in strip_style_nodes:
+        if node.parent is not None:
+            node.attrs.pop("style", None)
 
 
 def _is_wechat_chrome_text(text: str) -> bool:

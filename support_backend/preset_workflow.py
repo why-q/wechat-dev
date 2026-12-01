@@ -22,9 +22,9 @@ LlmJsonFn = Callable[[str, str], dict[str, Any]]
 
 _PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
 _URL_RE = re.compile(r"https?://[^\s<>()\]\"']+")
-_LIB_PHONE_AREA_RE = re.compile(r"(?<!\d)0754[-\s]*\d{4}[-\s]*\d{4}(?!\d)")
-_LIB_PHONE_LOCAL_RE = re.compile(r"(?<!\d)8650[-\s]?\d{4}(?!\d)")
-_MOBILE_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d(?:[-\s]?\d{4}){2}(?!\d)")
+_LIB_PHONE_AREA_RE = re.compile(r"(?<!\d)0754[- \t]*\d{4}[- \t]*\d{4}(?!\d)")
+_LIB_PHONE_LOCAL_RE = re.compile(r"(?<!\d)8650[- \t]?\d{4}(?!\d)")
+_MOBILE_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d(?:[- \t]?\d{4}){2}(?!\d)")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _OFFICIAL_LIBRARY_EMAILS = frozenset(
     {
