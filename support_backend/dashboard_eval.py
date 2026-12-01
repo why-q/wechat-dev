@@ -8,7 +8,6 @@ semantic HTML5, and full reuse of ``docs/dashboard-demo/dashboard.css`` tokens.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-import html
 import math
 import re
 from typing import Any
@@ -21,6 +20,7 @@ from .eval_schema import (
     VALID_SPLITS,
     EvalCase,
 )
+from .shared import escape_html, render_notice_html
 
 _VALID_TABS = frozenset({"runs", "cases", "sandbox", "candidates"})
 _VALID_STATUS_FILTERS = frozenset({"all", "fail", "infra_error", "corpus_gap"})
@@ -84,14 +84,6 @@ _ABSTAIN_REASON_LABELS: dict[str, str] = {
     "": "无（非拒答题）",
     "corpus_gap": "语料缺口 (corpus_gap)",
     "permanent_abstain": "永久超范围 (permanent_abstain)",
-}
-
-_NOTICE_CLASS_BY_KIND: dict[str, tuple[str, str]] = {
-    "error": ("form-notice form-notice--error", "alert"),
-    "warn": ("form-notice form-notice--warn", "status"),
-    "warning": ("form-notice form-notice--warn", "status"),
-    "info": ("form-notice", "status"),
-    "success": ("form-notice", "status"),
 }
 
 _CASE_ID_PREFIX_RE = re.compile(r"^([A-Za-z0-9_.-]+)")
@@ -1002,8 +994,7 @@ EVAL_EXTRA_CSS: str = """
 """
 
 
-def _esc(value: object) -> str:
-    return html.escape(str(value if value is not None else ""), quote=True)
+_esc = escape_html
 
 
 def _url_q(value: object) -> str:
@@ -1042,13 +1033,7 @@ def _is_safe_http_url(url: str) -> bool:
     return clean.startswith("https://") or clean.startswith("http://")
 
 
-def _render_notice(notice: str, notice_kind: str = "info") -> str:
-    clean = str(notice or "").strip()
-    if not clean:
-        return ""
-    kind = str(notice_kind or "info").strip().lower()
-    css_class, role = _NOTICE_CLASS_BY_KIND.get(kind, ("form-notice", "status"))
-    return f'<p class="{css_class}" role="{role}">{_esc(clean)}</p>'
+_render_notice = render_notice_html
 
 
 def _normalize_str_list(raw: Any) -> list[str]:
@@ -1911,6 +1896,10 @@ def _render_runs_tab(
             "</div>"
         )
 
+    dev_count = sum(1 for c in cases if c.split == "dev")
+    holdout_count = sum(1 for c in cases if c.split == "holdout")
+    total_case_count = len(cases)
+
     action_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-run-bar-title">'
         '<div class="panel-head">'
@@ -1927,9 +1916,9 @@ def _render_runs_tab(
         "</select></label>"
         '<label class="eval-field">评测集切分 (split)'
         '<select class="form-control" name="split">'
-        '<option value="dev" selected>dev · 调参集 (30 题)</option>'
-        '<option value="holdout">holdout · 冻结验收集 (30 题)</option>'
-        '<option value="all">all · 全量 60 题</option>'
+        f'<option value="dev" selected>dev · 调参集 ({dev_count} 题)</option>'
+        f'<option value="holdout">holdout · 冻结验收集 ({holdout_count} 题)</option>'
+        f'<option value="all">all · 全量 {total_case_count} 题</option>'
         "</select></label>"
         '<label class="eval-field">异常自动重试 (retry_errors)'
         '<select class="form-control" name="retry_errors">'

@@ -44,6 +44,17 @@ from .shared import atomic_write_text
 
 _UTC8 = timezone(timedelta(hours=8))
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
+_REPORT_SUFFIX_RE = re.compile(r"^(.*)-(\d+)$")
+DEFAULT_MAX_REPORTS = 100
+
+
+def _report_sort_key(path: Path) -> tuple[str, int]:
+    """Sort report files newest-first naturally, handling `-2`, `-10` same-second suffixes."""
+    stem = path.stem
+    match = _REPORT_SUFFIX_RE.match(stem)
+    if match is not None:
+        return (match.group(1), int(match.group(2)))
+    return (stem, 1)
 
 
 def _safe_eval_error(exc: Exception) -> str:
@@ -112,6 +123,7 @@ class EvalWorkspace:
         db_path: Path | None = None,
         env_map: Mapping[str, str] | None = None,
         model_router: UnifiedModelRouter | None = None,
+        max_reports: int = DEFAULT_MAX_REPORTS,
     ) -> None:
         self.static_cases_path = Path(static_cases_path)
         self.runtime_dir = Path(runtime_dir)
@@ -123,6 +135,7 @@ class EvalWorkspace:
         self.db_path = Path(db_path) if db_path else None
         self._env_override = dict(env_map) if env_map is not None else None
         self.model_router = model_router
+        self.max_reports = max(1, int(max_reports))
         self._lock = threading.RLock()
         self._running_job: dict[str, Any] | None = None
         self._last_finished_report_id: str = ""
@@ -235,7 +248,7 @@ class EvalWorkspace:
         """List saved JSON evaluation reports newest-first."""
         if not self.reports_dir.is_dir():
             return []
-        files = sorted(self.reports_dir.glob("*.json"), reverse=True)[: max(1, limit)]
+        files = sorted(self.reports_dir.glob("*.json"), key=_report_sort_key, reverse=True)[: max(1, limit)]
         summaries: list[dict[str, Any]] = []
         for path in files:
             try:
@@ -286,7 +299,7 @@ class EvalWorkspace:
                 return data if isinstance(data, dict) else None
             except (OSError, ValueError):
                 return None
-        files = sorted(self.reports_dir.glob("*.json"), reverse=True)
+        files = sorted(self.reports_dir.glob("*.json"), key=_report_sort_key, reverse=True)
         for path in files:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -321,22 +334,53 @@ class EvalWorkspace:
             "latest_report_id": latest_id,
         }
 
+    def _prune_old_reports(self, *, keep_path: Path | None = None) -> None:
+        """Delete oldest `*.json` report files exceeding `self.max_reports`."""
+        if not self.reports_dir.is_dir():
+            return
+        files = sorted(self.reports_dir.glob("*.json"), key=_report_sort_key, reverse=True)
+        if len(files) <= self.max_reports:
+            return
+        kept: list[Path] = []
+        if keep_path is not None and keep_path in files:
+            kept.append(keep_path)
+        for path in files:
+            if len(kept) >= self.max_reports:
+                break
+            if path not in kept:
+                kept.append(path)
+        kept_set = set(kept)
+        for old_path in files:
+            if old_path in kept_set:
+                continue
+            try:
+                old_path.unlink()
+            except OSError:
+                pass
+
     def _save_report_with_meta(self, report: dict[str, Any], *, layer: str, split: str) -> str:
         with self._lock:
             self._ensure_dirs()
             now_utc8 = datetime.now(_UTC8)
             stamp = now_utc8.strftime("%Y%m%d-%H%M%S")
             base_id = f"{stamp}-{split}-{layer}"
-            report_id = base_id
-            suffix = 2
-            while (self.reports_dir / f"{report_id}.json").exists():
-                report_id = f"{base_id}-{suffix}"
-                suffix += 1
+            max_suffix = 0
+            for existing in self.reports_dir.glob(f"{base_id}*.json"):
+                stem = existing.stem
+                if stem == base_id:
+                    max_suffix = max(max_suffix, 1)
+                elif stem.startswith(f"{base_id}-"):
+                    tail = stem[len(base_id) + 1 :]
+                    if tail.isdigit():
+                        max_suffix = max(max_suffix, int(tail))
+            report_id = base_id if max_suffix == 0 else f"{base_id}-{max_suffix + 1}"
             enriched = dict(report)
             enriched["report_id"] = report_id
             enriched["split"] = split
             enriched["created_at_utc8"] = now_utc8.strftime("%Y-%m-%d %H:%M:%S")
-            write_eval_report(enriched, self.reports_dir / f"{report_id}.json")
+            target_path = self.reports_dir / f"{report_id}.json"
+            write_eval_report(enriched, target_path)
+            self._prune_old_reports(keep_path=target_path)
             return report_id
 
     def run_sync_or_start_job(

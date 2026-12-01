@@ -1059,6 +1059,65 @@ class DashboardRagTests(unittest.TestCase):
         self.assertNotIn(".rag-doc-meta", RAG_DOCS_EXTRA_CSS)
         self.assertNotIn(".rag-applicability", RAG_DOCS_EXTRA_CSS)
 
+    def test_long_docs_bound_raw_markdown_drawer_without_duplicating_full_text(self):
+        long_tier2_body = (
+            "## 第一节 借阅指南\n\n"
+            + ("桑浦山与东海岸馆区借阅规定详情说明。" * 45)
+            + "\n\n## 第二节 尾部补充\n\nTIER2_TAIL_MARKER_9876\n"
+        )
+        (self.corpus_dir / "0. 长篇制度汇编.md").write_text(
+            '---\ntitle: "长篇制度汇编"\nsource: "https://www.lib.stu.edu.cn/rules"\n---\n\n'
+            + long_tier2_body,
+            encoding="utf-8",
+        )
+        long_bg_body = ("本馆馆史沿革背景资料。" * 450) + "\nBG_TAIL_MARKER_1111\n"
+        (self.corpus_dir / "9. 长篇馆史.md").write_text(
+            '---\ntitle: "长篇馆史"\n---\n\n' + long_bg_body,
+            encoding="utf-8",
+        )
+        long_staged_md = (
+            '---\ntitle: "长篇暂存推文"\nsource: "https://mp.weixin.qq.com/s/long-staged"\n---\n\n'
+            "## 活动详情\n\n"
+            + ("图书馆专题展览与学术沙龙活动详细介绍内容。" * 40)
+            + "\n\n## 报名方式\n\nSTAGED_TAIL_MARKER_5432\n"
+        ).encode("utf-8")
+        outcome = save_uploaded_markdown_files(
+            self.staged_dir,
+            [("long_staged.md", long_staged_md)],
+            clean_obsidian=False,
+        )
+        self.assertEqual(outcome["saved"], 1)
+
+        page = self.client.https_request("GET", "/dashboard/admin/rag", headers=self.admin_auth)
+        self.assertEqual(page.status_code, 200)
+        html_text = page.text
+
+        # Tier 2 and Staged tail markers appear exactly once (in chunk cards), not duplicated in raw MD drawer.
+        self.assertEqual(html_text.count("TIER2_TAIL_MARKER_9876"), 1)
+        self.assertEqual(html_text.count("STAGED_TAIL_MARKER_5432"), 1)
+        self.assertIn("仅预览前段，已省略", html_text)
+        self.assertIn("进入编辑页面", html_text)
+        # Solo-pane huge background doc is also bounded.
+        self.assertNotIn("BG_TAIL_MARKER_1111", html_text)
+
+        # Server-side full-text search still matches tail content beyond the bounded preview.
+        searched = self.client.https_request(
+            "GET",
+            "/dashboard/admin/rag",
+            query="tab=tier2&q=TIER2_TAIL_MARKER_9876",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(searched.status_code, 200)
+        self.assertIn("长篇制度汇编", searched.text)
+        self.assertNotIn("0. 常见问题.md", searched.text)
+        self.assertNotIn(
+            "TIER2_TAIL_MARKER_9876",
+            "".join(
+                seg.split("</pre>", 1)[0]
+                for seg in searched.text.split('<pre class="rag-md-pre">')[1:]
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

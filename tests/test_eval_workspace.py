@@ -341,6 +341,75 @@ class TestEvalWorkspace(unittest.TestCase):
                     ws.run_sync_or_start_job(layer="retrieval", split="dev")
             self.assertIsNone(ws.get_running_job())
 
+    def test_save_report_prunes_oldest_files_beyond_max_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_default = EvalWorkspace(
+                static_cases_path=V1_CASES,
+                runtime_dir=Path(tmp) / "eval_default",
+                corpus_dir=CORPUS_DIR,
+                index_dir=Path(tmp) / "no_index",
+                env_map={},
+            )
+            self.assertEqual(ws_default.max_reports, 100)
+
+            ws = EvalWorkspace(
+                static_cases_path=V1_CASES,
+                runtime_dir=Path(tmp) / "eval_prune",
+                corpus_dir=CORPUS_DIR,
+                index_dir=Path(tmp) / "no_index",
+                env_map={},
+                max_reports=3,
+            )
+            tz = timezone(timedelta(hours=8))
+            saved_ids: list[str] = []
+            for idx in range(5):
+                fake_now = datetime(2026, 12, 1, 10, 0, idx, tzinfo=tz)
+                with patch("support_backend.eval_workspace.datetime") as mock_dt:
+                    mock_dt.now.return_value = fake_now
+                    rid = ws._save_report_with_meta(
+                        {"layer": "deterministic", "passed": True, "seq": idx},
+                        layer="deterministic",
+                        split="dev",
+                    )
+                saved_ids.append(rid)
+
+            remaining_stems = sorted(p.stem for p in ws.reports_dir.glob("*.json"))
+            self.assertEqual(remaining_stems, saved_ids[-3:])
+            self.assertIsNone(ws.load_report(saved_ids[0]))
+            self.assertIsNone(ws.load_report(saved_ids[1]))
+            self.assertEqual(ws.load_report(saved_ids[-1])["seq"], 4)
+
+            # Same-second burst exceeding max_reports keeps newest reports without deleting freshly written one.
+            burst_now = datetime(2026, 12, 1, 11, 0, 0, tzinfo=tz)
+            burst_ids: list[str] = []
+            with patch("support_backend.eval_workspace.datetime") as mock_dt:
+                mock_dt.now.return_value = burst_now
+                for idx in range(5):
+                    burst_ids.append(
+                        ws._save_report_with_meta(
+                            {"layer": "deterministic", "passed": True, "burst": idx},
+                            layer="deterministic",
+                            split="dev",
+                        )
+                    )
+            remaining_burst = [item["report_id"] for item in ws.list_reports(limit=10)]
+            self.assertEqual(remaining_burst, list(reversed(burst_ids[-3:])))
+            self.assertEqual(ws.load_report(burst_ids[-1])["burst"], 4)
+
+            # OSError during unlink is silently ignored.
+            next_now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=tz)
+            with (
+                patch("support_backend.eval_workspace.datetime") as mock_dt,
+                patch.object(Path, "unlink", side_effect=OSError("permission denied")),
+            ):
+                mock_dt.now.return_value = next_now
+                final_id = ws._save_report_with_meta(
+                    {"layer": "deterministic", "passed": True},
+                    layer="deterministic",
+                    split="dev",
+                )
+            self.assertIsNotNone(ws.load_report(final_id))
+
 
 if __name__ == "__main__":
     unittest.main()

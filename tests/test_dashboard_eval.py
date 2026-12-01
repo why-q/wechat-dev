@@ -788,6 +788,53 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertIn("border-radius: var(--radius-medium);", EVAL_EXTRA_CSS)
         self.assertNotIn(".eval-demo-", EVAL_EXTRA_CSS)
 
+    def test_runs_tab_split_select_uses_dynamic_case_counts(self) -> None:
+        custom_cases = [
+            EvalCase(
+                case_id="dyn_dev_1",
+                split="dev",
+                category="answer",
+                intent_group="g1",
+                question="问题1",
+                expected_action="answer",
+            ),
+            EvalCase(
+                case_id="dyn_dev_2",
+                split="dev",
+                category="answer",
+                intent_group="g2",
+                question="问题2",
+                expected_action="answer",
+            ),
+            EvalCase(
+                case_id="dyn_dev_3",
+                split="dev",
+                category="staff",
+                intent_group="g3",
+                question="问题3",
+                expected_action="staff",
+            ),
+            EvalCase(
+                case_id="dyn_hold_1",
+                split="holdout",
+                category="abstain",
+                intent_group="g4",
+                question="问题4",
+                expected_action="abstain",
+            ),
+        ]
+        html_out = render_eval_workbench(active_tab="runs", cases=custom_cases)
+        self.assertIn('<option value="dev" selected>dev · 调参集 (3 题)</option>', html_out)
+        self.assertIn('<option value="holdout">holdout · 冻结验收集 (1 题)</option>', html_out)
+        self.assertIn('<option value="all">all · 全量 4 题</option>', html_out)
+        self.assertNotIn("(30 题)", html_out)
+        self.assertNotIn("全量 60 题", html_out)
+
+        empty_html = render_eval_workbench(active_tab="runs", cases=())
+        self.assertIn('<option value="dev" selected>dev · 调参集 (0 题)</option>', empty_html)
+        self.assertIn('<option value="holdout">holdout · 冻结验收集 (0 题)</option>', empty_html)
+        self.assertIn('<option value="all">all · 全量 0 题</option>', empty_html)
+
 
 if __name__ == "__main__":
     unittest.main()
