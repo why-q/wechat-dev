@@ -1,20 +1,39 @@
-"""Shared lightweight parsing, UTF-8 bounding, and log-redaction helpers."""
+"""Shared lightweight parsing, URL validation, atomic I/O, UTF-8 bounding, and log-redaction helpers."""
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import os
 import re
+import socket
+import tempfile
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
 _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.IGNORECASE | re.DOTALL)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
+_METADATA_HOSTNAMES = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.tencentyun.com",
+        "metadata.aliyun.com",
+        "instance-data",
+    }
+)
+_ALIBABA_METADATA_IP = ipaddress.ip_address("100.100.100.200")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
-def _scan_json_dicts(text: str) -> list[dict[str, Any]]:
+
+def _scan_json_dicts_with_spans(text: str) -> list[tuple[dict[str, Any], int, int]]:
     decoder = json.JSONDecoder(strict=False)
-    found: list[dict[str, Any]] = []
+    found: list[tuple[dict[str, Any], int, int]] = []
     pos = 0
     length = len(text)
     while pos < length:
@@ -27,7 +46,7 @@ def _scan_json_dicts(text: str) -> list[dict[str, Any]]:
             pos = brace + 1
             continue
         if isinstance(obj, dict):
-            found.append(obj)
+            found.append((obj, brace, end))
             pos = end
         else:
             pos = brace + 1
@@ -36,7 +55,8 @@ def _scan_json_dicts(text: str) -> list[dict[str, Any]]:
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Robustly extract a JSON object from LLM output (tolerates <think>, fences, prose, control chars, trailing commas)."""
-    cleaned = _THINK_BLOCK_RE.sub("", str(raw_text or "")).strip()
+    cleaned = _THINK_BLOCK_RE.sub("", str(raw_text or ""))
+    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
     if not cleaned:
         raise ValueError("empty LLM output")
 
@@ -55,14 +75,21 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     candidates.append(cleaned)
 
     for candidate in candidates:
-        dicts = _scan_json_dicts(candidate)
-        if dicts:
-            return dicts[-1]
+        raw_hits = _scan_json_dicts_with_spans(candidate)
         repaired = _TRAILING_COMMA_RE.sub(r"\1", candidate)
-        if repaired != candidate:
-            dicts = _scan_json_dicts(repaired)
-            if dicts:
-                return dicts[-1]
+        rep_hits = _scan_json_dicts_with_spans(repaired) if repaired != candidate else []
+        if raw_hits and rep_hits:
+            raw_obj, raw_start, raw_end = raw_hits[-1]
+            rep_obj, rep_start, rep_end = rep_hits[-1]
+            # Prefer repaired outer dict when a trailing comma forced raw_decode into a nested dict
+            # or prevented parsing a later JSON object.
+            if rep_start < raw_start or rep_end > raw_end:
+                return rep_obj
+            return raw_obj
+        if raw_hits:
+            return raw_hits[-1][0]
+        if rep_hits:
+            return rep_hits[-1][0]
 
     raise ValueError("no valid JSON object found")
 
@@ -76,7 +103,7 @@ def env_bool(name: str, default: bool = False) -> bool:
 
 
 def env_float(name: str, default: float) -> float:
-    """Parse a strictly positive float environment variable with fallback."""
+    """Parse a strictly positive finite float environment variable with fallback."""
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
@@ -84,7 +111,7 @@ def env_float(name: str, default: float) -> float:
         value = float(raw.strip())
     except ValueError:
         return default
-    return value if value > 0 else default
+    return value if math.isfinite(value) and value > 0 else default
 
 
 def env_int(name: str, default: int) -> int:
@@ -106,9 +133,9 @@ def parse_allowlist(raw: str) -> frozenset[str]:
 
 
 def safe_token(value: str, *, allow_colon: bool = False) -> str:
-    """Sanitize a short operational token before writing it to logs."""
+    """Sanitize a short ASCII operational token before writing it to logs."""
     allowed = {"-", "_", "."} | ({":"} if allow_colon else set())
-    return "".join(ch for ch in value if ch.isalnum() or ch in allowed)[:64]
+    return "".join(ch for ch in value if ch.isascii() and (ch.isalnum() or ch in allowed))[:64]
 
 
 def safe_errmsg(value: object) -> str:
@@ -128,7 +155,8 @@ def truncate_utf8(text: str, byte_limit: int) -> str:
     if len(text.encode("utf-8")) <= byte_limit:
         return text
     ellipsis = "…"
-    remaining = max(0, byte_limit - len(ellipsis.encode("utf-8")))
+    use_ellipsis = byte_limit >= len(ellipsis.encode("utf-8"))
+    remaining = byte_limit - len(ellipsis.encode("utf-8")) if use_ellipsis else byte_limit
     prefix: list[str] = []
     for character in text:
         size = len(character.encode("utf-8"))
@@ -136,4 +164,168 @@ def truncate_utf8(text: str, byte_limit: int) -> str:
             break
         prefix.append(character)
         remaining -= size
-    return "".join(prefix) + ellipsis if byte_limit >= 3 else "".join(prefix)
+    return "".join(prefix) + ellipsis if use_ellipsis else "".join(prefix)
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    stripped = host.strip("[]")
+    try:
+        addr = ipaddress.ip_address(stripped)
+    except ValueError:
+        # Also catch alternate IPv4 notations such as decimal/hex/octal (e.g. 2130706433, 0x7f000001).
+        if stripped and all(ch in "0123456789abcdefABCDEFxX." for ch in stripped):
+            try:
+                packed = socket.inet_aton(stripped)
+                addr = ipaddress.IPv4Address(packed)
+            except OSError:
+                return None
+        else:
+            return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _check_host_ssrf(host: str, *, field_name: str, allow_private: bool) -> None:
+    lower_host = host.lower().rstrip(".")
+    if not lower_host:
+        raise ValueError(f"{field_name} must include a hostname")
+
+    if lower_host in _METADATA_HOSTNAMES:
+        raise ValueError(f"{field_name} points to a blocked cloud metadata host")
+
+    addr = _parse_ip_literal(lower_host)
+    if addr is not None:
+        # Always block link-local & cloud metadata IPs even when private LAN is enabled.
+        if addr.is_link_local or addr == _ALIBABA_METADATA_IP:
+            raise ValueError(f"{field_name} points to a blocked link-local or metadata IP")
+        if not allow_private:
+            if (
+                addr.is_loopback
+                or addr.is_private
+                or addr.is_unspecified
+                or addr.is_multicast
+                or addr.is_reserved
+                or (isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET)
+            ):
+                raise ValueError(
+                    f"{field_name} must not target loopback or private IP addresses "
+                    "(set SUPPORT_ALLOW_PRIVATE_MODEL_URLS=true to allow LAN hosts)"
+                )
+        return
+
+    if not allow_private:
+        if (
+            lower_host == "localhost"
+            or lower_host.endswith(".localhost")
+            or lower_host.endswith(".local")
+            or lower_host.endswith(".internal")
+        ):
+            raise ValueError(
+                f"{field_name} must not target localhost or internal hostnames "
+                "(set SUPPORT_ALLOW_PRIVATE_MODEL_URLS=true to allow LAN hosts)"
+            )
+
+
+def validate_http_base_url(
+    url: str,
+    *,
+    field_name: str = "base_url",
+    allow_private: bool | None = None,
+    strip_trailing_slash: bool = True,
+) -> str:
+    """Validate an http(s) base URL, blocking credentials, control chars, metadata and SSRF hosts."""
+    if not isinstance(url, str):
+        raise ValueError(f"{field_name} must be a string")
+    raw = url.strip()
+    if strip_trailing_slash:
+        raw = raw.rstrip("/")
+    if not raw:
+        raise ValueError(f"{field_name} is required")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"{field_name} must not contain whitespace or control characters")
+
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"{field_name} must be a valid http(s) URL")
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{field_name} must not embed credentials")
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError(f"{field_name} must include a valid hostname")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field_name} has an invalid port") from exc
+
+    effective_allow_private = (
+        env_bool("SUPPORT_ALLOW_PRIVATE_MODEL_URLS", False)
+        if allow_private is None
+        else bool(allow_private)
+    )
+    _check_host_ssrf(hostname, field_name=field_name, allow_private=effective_allow_private)
+    return raw
+
+
+def normalized_url_origin(url: str) -> tuple[str, str, int]:
+    """Return canonical (scheme, lower_host, effective_port) for comparing base URL origins."""
+    parsed = urlparse(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    mode: int = 0o600,
+    dir_mode: int = 0o700,
+    encoding: str = "utf-8",
+) -> Path:
+    """Atomically write UTF-8 text via sibling temp file with fchmod, fsync, and os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, dir_mode)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    file_obj = None
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        file_obj = os.fdopen(fd, "w", encoding=encoding)
+        fd = -1
+        file_obj.write(content)
+        file_obj.flush()
+        os.fsync(file_obj.fileno())
+        file_obj.close()
+        file_obj = None
+        os.replace(tmp_path, target)
+    except BaseException:
+        if file_obj is not None:
+            try:
+                file_obj.close()
+            except OSError:
+                pass
+        elif fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
