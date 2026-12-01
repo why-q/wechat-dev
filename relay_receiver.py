@@ -49,6 +49,18 @@ from support_backend.dashboard import router as _dashboard_router
 from support_backend.llm_client import UnifiedModelRouter
 from support_backend.model_config import ModelRegistry
 from support_backend.rag_pipeline import RagPromotionManager
+from support_backend.runtime_logs import (
+    attach_log_store,
+    detach_log_store,
+    format_exception_detail,
+    install_stdlib_log_handler,
+    log_debug,
+    log_error,
+    log_info,
+    log_warning,
+    mask_reader_id,
+    uninstall_stdlib_log_handler,
+)
 
 from support_backend.shared import (
     atomic_write_text as _atomic_write_text,
@@ -108,6 +120,9 @@ _SUPPORT_MONITOR_RETENTION_DAYS = max(
     1,
     _env_int("SUPPORT_MONITOR_RETENTION_DAYS", DEFAULT_MONITOR_RETENTION_DAYS),
 )
+_SUPPORT_LOG_RETENTION_DAYS = max(1, _env_int("SUPPORT_LOG_RETENTION_DAYS", 7))
+_SUPPORT_LOG_DEBUG_RETENTION_DAYS = max(1, _env_int("SUPPORT_LOG_DEBUG_RETENTION_DAYS", 3))
+_SUPPORT_LOG_MAX_ROWS = max(100, _env_int("SUPPORT_LOG_MAX_ROWS", 50000))
 _APP_ID = os.environ.get("WECHAT_APP_ID", "")
 _APP_SECRET = os.environ.get("WECHAT_APP_SECRET", "")
 _CLOUD_EXPECTED_SOURCE = os.environ.get("WECHAT_CLOUD_EXPECTED_SOURCE", "").strip()
@@ -589,6 +604,8 @@ async def _lifespan(application: FastAPI):
             max_preempts=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
             defer_case_routing_to_triage=True,
         )
+        attach_log_store(support_store)
+        install_stdlib_log_handler()
         corpus_dir = Path(_SUPPORT_CORPUS_DIR_RAW)
         dynamic_corpus_raw = os.environ.get("SUPPORT_DYNAMIC_CORPUS_DIR", "").strip()
         dynamic_corpus_dir = (
@@ -640,10 +657,21 @@ async def _lifespan(application: FastAPI):
             except Exception as exc:
                 frames = traceback.extract_tb(exc.__traceback__)
                 loc = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "-"
+                reason = getattr(exc, "code", type(exc).__name__)
+                log_warning(
+                    "tier2",
+                    "tier2.init_skipped",
+                    f"Tier 2 知识库初始化跳过（reason={reason}）",
+                    flow_stage="系统启动 → Tier 2 初始化跳过",
+                    detail={"reason": reason, "loc": loc},
+                    store=support_store,
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Tier 2 knowledge initialization skipped: reason=%s loc=%s",
-                    getattr(exc, "code", type(exc).__name__),
+                    reason,
                     loc,
+                    extra={"_runtime_log_recorded": True},
                 )
 
         responder = SupportResponder(
@@ -688,6 +716,9 @@ async def _lifespan(application: FastAPI):
             gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
             triage_fn=responder.triage,
             on_purge=_compact_relay_log,
+            log_retention_seconds=_SUPPORT_LOG_RETENTION_DAYS * 86400.0,
+            log_debug_retention_seconds=_SUPPORT_LOG_DEBUG_RETENTION_DAYS * 86400.0,
+            log_max_rows=_SUPPORT_LOG_MAX_ROWS,
         )
         pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
             outcome, plan, deliver_reply_fn=pipeline.deliver_reply
@@ -722,6 +753,32 @@ async def _lifespan(application: FastAPI):
         application.state.service_monitor = service_monitor
         await pipeline.start()
         await service_monitor.start()
+        effective_allowlist_count = len(pipeline.auto_reply_allowlist | support_store.allowlist_reader_ids())
+        log_info(
+            "system",
+            "system.ready",
+            f"中继与客服后端服务就绪（presets={len(preset_catalog.presets)}，decision={responder.has_decision_router}，tier2={knowledge_responder is not None}）",
+            flow_stage="系统启动 → 服务就绪",
+            detail={
+                "merge_enabled": _SUPPORT_MERGE_ENABLED,
+                "max_preempts": _SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+                "presets": len(preset_catalog.presets),
+                "decision_ready": responder.has_decision_router,
+                "tier2_ready": knowledge_responder is not None,
+                "has_direct_creds": bool(_APP_ID and _APP_SECRET),
+                "auto_reply": _SUPPORT_AUTO_REPLY_ENABLED,
+                "allowlist_count": effective_allowlist_count,
+                "gray_enroll": bool(pipeline.gray_enroll_keyword),
+                "monitor_enabled": _SUPPORT_MONITOR_ENABLED,
+                "monitor_interval_s": _SUPPORT_MONITOR_INTERVAL_SECONDS,
+                "cloud_header_checks": bool(_CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID),
+                "log_retention_days": _SUPPORT_LOG_RETENTION_DAYS,
+                "log_debug_retention_days": _SUPPORT_LOG_DEBUG_RETENTION_DAYS,
+                "log_max_rows": _SUPPORT_LOG_MAX_ROWS,
+            },
+            store=support_store,
+            also_stdlib=False,
+        )
         _LOGGER.info(
             "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%d presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s monitor_enabled=%s monitor_interval=%.0fs cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
             _LOG_PATH,
@@ -734,21 +791,33 @@ async def _lifespan(application: FastAPI):
             str(knowledge_responder is not None).lower(),
             str(bool(_APP_ID and _APP_SECRET)).lower(),
             str(_SUPPORT_AUTO_REPLY_ENABLED).lower(),
-            len(pipeline.auto_reply_allowlist | support_store.allowlist_reader_ids()),
+            effective_allowlist_count,
             str(bool(pipeline.gray_enroll_keyword)).lower(),
             str(_SUPPORT_MONITOR_ENABLED).lower(),
             _SUPPORT_MONITOR_INTERVAL_SECONDS,
             str(bool(_CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID)).lower(),
             str(bool(_DIRECT_ECHO_TEXT)).lower(),
             str(bool(_CLOUD_ECHO_TEXT)).lower(),
+            extra={"_runtime_log_recorded": True},
         )
         yield
     finally:
+        if support_store is not None:
+            log_info(
+                "system",
+                "system.shutdown",
+                "中继与客服后端服务正在停止",
+                flow_stage="系统关闭 → 优雅停机",
+                store=support_store,
+                also_stdlib=False,
+            )
         if service_monitor is not None:
             await service_monitor.stop()
         if pipeline is not None:
             await pipeline.stop()
         if support_store is not None:
+            uninstall_stdlib_log_handler()
+            detach_log_store(support_store)
             support_store.close()
         application.state.service_monitor = None
         application.state.support_responder = None
@@ -768,6 +837,30 @@ app = FastAPI(
     redirect_slashes=False,
     lifespan=_lifespan,
 )
+
+
+@app.middleware("http")
+async def _log_unhandled_http_errors(request: Request, call_next):
+    try:
+        return await call_next(request)
+    except Exception as exc:
+        pipeline = _get_support_pipeline(request.app)
+        store = pipeline.store if pipeline is not None else None
+        log_error(
+            "relay",
+            "http.unhandled_error",
+            f"HTTP 请求未捕获异常：{request.method} {request.url.path} ({type(exc).__name__})",
+            flow_stage="HTTP 请求 → 未捕获异常",
+            detail={
+                **format_exception_detail(exc),
+                "method": request.method,
+                "path": request.url.path,
+            },
+            store=store,
+        )
+        raise
+
+
 app.include_router(_dashboard_router)
 
 
@@ -794,9 +887,18 @@ def _verify_cloud_headers(payload: dict[str, Any]) -> None:
             or not actual
             or not hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8"))
         ):
+            log_warning(
+                "relay",
+                "wechat.cloud_header_rejected",
+                f"云托管回调头校验未通过：{header_name}",
+                flow_stage="微信云托管 → 校验拒绝",
+                detail={"reason": "header_mismatch", "header": header_name},
+                also_stdlib=False,
+            )
             _LOGGER.warning(
                 "Relay cloud callback rejected: reason=header_mismatch header=%s",
                 header_name,
+                extra={"_runtime_log_recorded": True},
             )
             raise HTTPException(403, "invalid cloud push source")
 
@@ -811,8 +913,17 @@ def _verify_cloud_env_header(payload: dict[str, Any]) -> None:
         or not actual
         or not hmac.compare_digest(actual.encode("utf-8"), _CLOUD_EXPECTED_ENV.encode("utf-8"))
     ):
+        log_warning(
+            "relay",
+            "articles.cloud_env_rejected",
+            "公众号文章同步请求云托管环境头校验未通过",
+            flow_stage="微信云托管 → 校验拒绝",
+            detail={"reason": "header_mismatch", "header": "x-wx-env"},
+            also_stdlib=False,
+        )
         _LOGGER.warning(
-            "Relay cloud article ingest rejected: reason=header_mismatch header=x-wx-env"
+            "Relay cloud article ingest rejected: reason=header_mismatch header=x-wx-env",
+            extra={"_runtime_log_recorded": True},
         )
         raise HTTPException(403, "invalid cloud env header")
 
@@ -833,25 +944,66 @@ async def receive_forwarded_wechat(
     store = _get_store(request.app)
     duplicate, seq = await asyncio.to_thread(store.record_event, payload, client_ip=client_ip)
     pipeline = _get_support_pipeline(request.app)
-    if pipeline is not None:
-        ingest_result = await asyncio.to_thread(pipeline.ingest_sync, payload, client_ip=client_ip)
-        background_tasks.add_task(pipeline.process_ingest_side_effects, ingest_result, payload)
+    support_store_ref = pipeline.store if pipeline is not None else None
 
     wx_headers = payload.get("wx_headers")
     wx_source = ""
     if isinstance(wx_headers, dict) and isinstance(wx_headers.get("x-wx-source"), str):
         wx_source = _safe_token(wx_headers["x-wx-source"])
     transport = payload.get("transport") if isinstance(payload.get("transport"), str) else "unknown"
+    from_user = payload.get("from_user") if isinstance(payload.get("from_user"), str) else ""
+    content_raw = payload.get("content") if isinstance(payload.get("content"), str) else ""
+    event_raw = payload.get("event") if isinstance(payload.get("event"), str) else ""
+    raw_msg_id = payload.get("msg_id")
+    has_msg_id = bool(isinstance(raw_msg_id, str) and raw_msg_id.strip()) or (type(raw_msg_id) is int)
+    wx_header_keys = sorted(str(k) for k in wx_headers.keys()) if isinstance(wx_headers, dict) else []
+    safe_msg_type = _safe_token(msg_type) or "unknown"
+    safe_transport = _safe_token(transport) or "unknown"
+
+    log_info(
+        "relay",
+        "wechat.inbound",
+        f"接收微信回调（seq={seq}，type={safe_msg_type}，duplicate={str(duplicate).lower()}）",
+        flow_stage="微信云托管 → 入站接收",
+        seq=seq,
+        detail={
+            "msg_type": safe_msg_type,
+            "transport": safe_transport,
+            "duplicate": duplicate,
+            "wx_source": wx_source or "-",
+            "reader_hash": mask_reader_id(from_user),
+            "text_len": len(content_raw),
+        },
+        store=support_store_ref,
+        also_stdlib=False,
+    )
+    log_debug(
+        "relay",
+        "wechat.inbound.detail",
+        f"微信回调元信息详情（seq={seq}）",
+        seq=seq,
+        detail={
+            "event": _safe_token(event_raw),
+            "has_msg_id": has_msg_id,
+            "wx_header_keys": wx_header_keys,
+            "client_ip": client_ip,
+        },
+        store=support_store_ref,
+    )
     _LOGGER.info(
         "Relay event accepted: seq=%d msg_type=%s transport=%s duplicate=%s wx_source=%s",
         seq,
-        _safe_token(msg_type) or "unknown",
-        _safe_token(transport) or "unknown",
+        safe_msg_type,
+        safe_transport,
         str(duplicate).lower(),
         wx_source or "-",
+        extra={"_runtime_log_recorded": True},
     )
 
-    from_user = payload.get("from_user") if isinstance(payload.get("from_user"), str) else ""
+    if pipeline is not None:
+        ingest_result = await asyncio.to_thread(pipeline.ingest_sync, payload, client_ip=client_ip)
+        background_tasks.add_task(pipeline.process_ingest_side_effects, ingest_result, payload)
+
     if not duplicate and msg_type == "text" and _DIRECT_ECHO_TEXT and from_user:
         background_tasks.add_task(_run_direct_echo, seq, from_user, _DIRECT_ECHO_TEXT)
 
@@ -908,18 +1060,79 @@ async def send_test_reply(request: Request) -> JSONResponse:
     else:
         raise HTTPException(422, "either seq or to_user is required")
 
+    pipeline = _get_support_pipeline(request.app)
+    support_store_ref = pipeline.store if pipeline is not None else None
     try:
         result = await asyncio.to_thread(_DIRECT_CLIENT.send_text, target_user, text)
     except WeChatCredentialsMissingError:
+        log_error(
+            "outbound",
+            "send_test.credentials_missing",
+            "测试发送失败：微信直连凭据未配置",
+            flow_stage="测试发送 → 凭据缺失",
+            seq=resolved_seq,
+            detail={"reader_hash": mask_reader_id(target_user), "text_len": len(text)},
+            store=support_store_ref,
+            also_stdlib=False,
+        )
         raise HTTPException(503, "WeChat API credentials are not configured") from None
     except WeChatTransportError as exc:
+        reason = str(exc) or "transport_error"
+        log_error(
+            "outbound",
+            "send_test.transport_error",
+            f"测试发送传输异常：{reason}",
+            flow_stage="测试发送 → 传输异常",
+            seq=resolved_seq,
+            detail={"reason": reason, "reader_hash": mask_reader_id(target_user), "text_len": len(text)},
+            store=support_store_ref,
+            also_stdlib=False,
+        )
         _LOGGER.warning(
             "Relay send-test transport error: seq=%s reason=%s",
             resolved_seq if resolved_seq is not None else "-",
-            str(exc) or "transport_error",
+            reason,
+            extra={"_runtime_log_recorded": True},
         )
         raise HTTPException(502, {"code": "wechat_api_transport_error", "reason": str(exc)}) from None
 
+    if result["ok"]:
+        log_info(
+            "outbound",
+            "send_test.sent",
+            "手动测试发送微信消息成功",
+            flow_stage="测试发送 → 微信出站成功",
+            seq=resolved_seq,
+            duration_ms=result["duration_ms"],
+            detail={
+                "ok": True,
+                "errcode": result["errcode"],
+                "mode": result.get("mode", "direct_https"),
+                "reader_hash": mask_reader_id(target_user),
+                "text_len": len(text),
+            },
+            store=support_store_ref,
+            also_stdlib=False,
+        )
+    else:
+        log_warning(
+            "outbound",
+            "send_test.rejected",
+            f"手动测试发送被微信接口拒收（errcode={result['errcode']}）",
+            flow_stage="测试发送 → 接口拒收",
+            seq=resolved_seq,
+            duration_ms=result["duration_ms"],
+            detail={
+                "ok": False,
+                "errcode": result["errcode"],
+                "errmsg": result["errmsg"] or "-",
+                "mode": result.get("mode", "direct_https"),
+                "reader_hash": mask_reader_id(target_user),
+                "text_len": len(text),
+            },
+            store=support_store_ref,
+            also_stdlib=False,
+        )
     _LOGGER.info(
         "Relay send-test finished: seq=%s ok=%s errcode=%d errmsg=%s duration_ms=%d",
         resolved_seq if resolved_seq is not None else "-",
@@ -927,6 +1140,7 @@ async def send_test_reply(request: Request) -> JSONResponse:
         result["errcode"],
         result["errmsg"] or "-",
         result["duration_ms"],
+        extra={"_runtime_log_recorded": True},
     )
     return JSONResponse({"seq": resolved_seq, **result}, headers=_HEADERS)
 
@@ -1152,11 +1366,40 @@ async def ingest_wechat_articles(request: Request) -> JSONResponse:
         raise HTTPException(422, "either items or articles must be a JSON list")
 
     store = _get_article_store(request.app)
+    pipeline = _get_support_pipeline(request.app)
+    support_store_ref = pipeline.store if pipeline is not None else None
     try:
         summary = await asyncio.to_thread(store.ingest_payload, payload)
-    except ArticleArchiveError:
-        _LOGGER.warning("Relay articles ingest failed: reason=article_manifest_corrupt")
+    except ArticleArchiveError as exc:
+        log_error(
+            "articles",
+            "articles.manifest_corrupt",
+            "公众号文章同步失败：manifest.json 损坏",
+            flow_stage="公众号同步 → 清单损坏",
+            detail=format_exception_detail(exc),
+            store=support_store_ref,
+            also_stdlib=False,
+        )
+        _LOGGER.warning(
+            "Relay articles ingest failed: reason=article_manifest_corrupt",
+            extra={"_runtime_log_recorded": True},
+        )
         raise HTTPException(503, "article manifest corrupt", headers=_HEADERS) from None
+    log_info(
+        "articles",
+        "articles.ingested",
+        f"公众号文章同步完成：新增 {summary.created}、更新 {summary.updated}、总存 {summary.total_stored}",
+        flow_stage="公众号同步 → 暂存入库",
+        detail={
+            "created": summary.created,
+            "updated": summary.updated,
+            "unchanged": summary.unchanged,
+            "skipped": summary.skipped,
+            "total_stored": summary.total_stored,
+        },
+        store=support_store_ref,
+        also_stdlib=False,
+    )
     _LOGGER.info(
         "Relay articles ingest finished: created=%d updated=%d unchanged=%d skipped=%d total_stored=%d",
         summary.created,
@@ -1164,6 +1407,7 @@ async def ingest_wechat_articles(request: Request) -> JSONResponse:
         summary.unchanged,
         summary.skipped,
         summary.total_stored,
+        extra={"_runtime_log_recorded": True},
     )
     return JSONResponse(summary.to_dict(), headers=_HEADERS)
 

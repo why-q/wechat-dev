@@ -34,6 +34,12 @@ from .model_config import (
     ModelRegistry,
     ResolvedModel,
 )
+from .runtime_logs import (
+    format_exception_detail,
+    log_debug,
+    log_error,
+    log_warning,
+)
 from .schema import utc_iso
 from .shared import safe_errmsg, validate_http_base_url
 
@@ -652,11 +658,90 @@ class ServiceMonitor:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    _LOGGER.warning("ServiceMonitor cycle failed: reason=%s", type(exc).__name__)
+                    log_error(
+                        "monitor",
+                        "monitor.cycle_failed",
+                        f"服务监控巡检异常：{type(exc).__name__}",
+                        flow_stage="服务监控 → 巡检异常",
+                        detail=format_exception_detail(exc),
+                        store=self.store,
+                        also_stdlib=False,
+                    )
+                    _LOGGER.warning(
+                        "ServiceMonitor cycle failed: reason=%s",
+                        type(exc).__name__,
+                        extra={"_runtime_log_recorded": True},
+                    )
                 if await self._wait_or_stop(self.interval_seconds):
                     break
         except asyncio.CancelledError:
             raise
+
+    def _emit_probe_logs(self, results: Sequence[Mapping[str, Any]], *, mode: str) -> None:
+        has_issue = False
+        for item in results:
+            status = str(item.get("status") or "").strip().lower()
+            service_key = str(item.get("service_key") or "")
+            latency_ms = item.get("latency_ms") if isinstance(item.get("latency_ms"), int) else None
+            http_status = item.get("http_status") if isinstance(item.get("http_status"), int) else None
+            error_code = str(item.get("error_code") or "")
+            summary = str(item.get("summary") or "")
+            if status == "down":
+                has_issue = True
+                log_error(
+                    "monitor",
+                    "monitor.service_down",
+                    f"服务监控检测到依赖不可用：{service_key}（{error_code or 'down'}）",
+                    flow_stage="服务监控 → 依赖不可用",
+                    duration_ms=latency_ms,
+                    detail={
+                        "service_key": service_key,
+                        "mode": mode,
+                        "latency_ms": latency_ms,
+                        "http_status": http_status,
+                        "error_code": error_code,
+                        "summary": summary,
+                    },
+                    store=self.store,
+                )
+            elif status == "degraded":
+                has_issue = True
+                log_warning(
+                    "monitor",
+                    "monitor.service_degraded",
+                    f"服务监控检测到依赖降级：{service_key}（{error_code or 'degraded'}）",
+                    flow_stage="服务监控 → 依赖降级",
+                    duration_ms=latency_ms,
+                    detail={
+                        "service_key": service_key,
+                        "mode": mode,
+                        "latency_ms": latency_ms,
+                        "error_code": error_code,
+                        "summary": summary,
+                    },
+                    store=self.store,
+                )
+        if not has_issue:
+            latencies = [
+                int(item["latency_ms"])
+                for item in results
+                if isinstance(item.get("latency_ms"), int)
+            ]
+            avg_latency_ms = round(sum(latencies) / len(latencies)) if latencies else None
+            ok_count = sum(1 for item in results if str(item.get("status") or "").lower() == "ok")
+            log_debug(
+                "monitor",
+                "monitor.cycle_ok",
+                f"服务健康巡检正常（mode={mode}，检测 {len(results)} 项，正常 {ok_count} 项）",
+                duration_ms=avg_latency_ms,
+                detail={
+                    "mode": mode,
+                    "checked_count": len(results),
+                    "ok_count": ok_count,
+                    "avg_latency_ms": avg_latency_ms,
+                },
+                store=self.store,
+            )
 
     # ------------------------------------------------------------------
     # Public probe entry points
@@ -706,6 +791,8 @@ class ServiceMonitor:
                 saved = await asyncio.to_thread(
                     self.store.record_service_health_checks, list(raw_results)
                 )
+                result_dicts = [item.to_dict() for item in saved]
+                self._emit_probe_logs(result_dicts, mode=clean_mode)
                 if is_full_cycle:
                     now_epoch = self.store.now()
                     self._last_cycle_at_epoch = now_epoch
@@ -714,7 +801,7 @@ class ServiceMonitor:
                         self.store.purge_expired_health_checks,
                         retention_seconds=self.retention_days * 86400.0,
                     )
-                return [item.to_dict() for item in saved]
+                return result_dicts
             finally:
                 self._probe_in_progress = False
 
@@ -739,7 +826,9 @@ class ServiceMonitor:
                 saved = await asyncio.to_thread(
                     self.store.record_service_health_checks, [raw_result]
                 )
-                return saved[0].to_dict()
+                result_dict = saved[0].to_dict()
+                self._emit_probe_logs([result_dict], mode=clean_mode)
+                return result_dict
             finally:
                 self._probe_in_progress = False
 

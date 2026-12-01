@@ -1,0 +1,929 @@
+"""End-to-end tests for structured 4-level backend logging instrumentation and privacy redaction."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("WECHAT_TOKEN", "test-only-token")
+
+import relay_receiver
+from support_backend.db import SupportStore
+from support_backend.decision_client import DecisionAnswer, DecisionClientError
+from support_backend.knowledge import Tier2KnowledgeResponder, Tier2Result
+from support_backend.llm_client import ModelRouterError, UnifiedModelRouter
+from support_backend.model_config import (
+    ModelConfig,
+    ModelRegistry,
+    ModelsConfig,
+    ProviderConfig,
+    SLOT_TIER1_DECISION,
+    SLOT_TIER2_RAG_CHAT,
+    SlotConfig,
+)
+from support_backend.monitor import HttpProbeResponse, ServiceMonitor
+from support_backend.pipeline import SupportPipeline
+from support_backend.presets import PresetCatalog, PresetDocument
+from support_backend.rag_pipeline import RagPromotionManager
+from support_backend.responder import SupportResponder
+from support_backend.runtime_logs import (
+    attach_log_store,
+    detach_log_store,
+    mask_reader_id,
+)
+
+
+async def _async_asgi_request(
+    application,
+    method: str,
+    path: str,
+    *,
+    query: str = "",
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, str, BaseException | None]:
+    raw_headers = [
+        (key.lower().encode("latin-1"), value.encode("latin-1"))
+        for key, value in (headers or {}).items()
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": query.encode("latin-1"),
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 80),
+        "state": {},
+    }
+    delivered = False
+    status_code = 500
+    chunks: list[bytes] = []
+    raised: BaseException | None = None
+
+    async def receive():
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    try:
+        await application(scope, receive, send)
+    except BaseException as exc:
+        raised = exc
+    return status_code, b"".join(chunks).decode("utf-8"), raised
+
+
+class _FakeClock:
+    def __init__(self, start: float = 1_764_600_000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+class _StubDecisionClient:
+    def __init__(self, handler) -> None:
+        self._handler = handler
+
+    def evaluate(self, *, state, questions):
+        return self._handler(state, questions)
+
+
+class _StubKnowledgeResponder:
+    def __init__(self, result: Tier2Result) -> None:
+        self._result = result
+
+    def query(self, question: str, *, clarification_context: str = "", allow_clarify: bool = True) -> Tier2Result:
+        return self._result
+
+
+@dataclass
+class _StubNode:
+    text: str
+    metadata: dict[str, str]
+
+    def get_content(self) -> str:
+        return self.text
+
+
+@dataclass
+class _StubRetrievedItem:
+    node: _StubNode
+    score: float
+
+
+class _StubRetriever:
+    def __init__(self, items: list[_StubRetrievedItem]) -> None:
+        self._items = items
+
+    def retrieve(self, query: str) -> list[_StubRetrievedItem]:
+        return list(self._items)
+
+
+def _dump_all_logs_text(items) -> str:
+    parts: list[str] = []
+    for item in items:
+        parts.append(item.summary)
+        parts.append(item.flow_stage)
+        parts.append(item.event)
+        parts.append(item.trace_id)
+        parts.append(json.dumps(item.detail, ensure_ascii=False))
+    return "\n".join(parts)
+
+
+def _sample_catalog() -> PresetCatalog:
+    return PresetCatalog(
+        [
+            PresetDocument(
+                preset_id="opening_hours",
+                title="图书馆开闭馆时间",
+                aliases=("开馆时间", "几点开门"),
+                applicability="查询图书馆日常开闭馆时间",
+                body="桑浦山与东海岸校区图书馆每日 08:00-22:30 开放。",
+                source_path=Path("1. 开闭馆时间.md"),
+            )
+        ]
+    )
+
+
+def _build_two_candidate_router(
+    tmp_path: Path,
+    *,
+    chat_caller=None,
+    systemone_caller=None,
+) -> UnifiedModelRouter:
+    cfg = ModelsConfig(
+        providers=(
+            ProviderConfig(
+                id="p_chat",
+                name="Chat Provider",
+                protocol="openai_chat",
+                base_url="https://api.example.com/v1",
+                api_key="sk-secret-chat-key-9999",
+            ),
+            ProviderConfig(
+                id="p_sys1",
+                name="SystemOne Provider",
+                protocol="systemone",
+                base_url="https://decision.example.com/v1",
+                api_key="sk-secret-decision-key-8888",
+            ),
+        ),
+        models=(
+            ModelConfig(id="m_chat_1", name="Chat Primary", provider_id="p_chat", model_name="gpt-a", capabilities=("chat",)),
+            ModelConfig(id="m_chat_2", name="Chat Backup", provider_id="p_chat", model_name="gpt-b", capabilities=("chat",)),
+            ModelConfig(id="m_sys_1", name="Dec Primary", provider_id="p_sys1", model_name="sys1-a", capabilities=("decision",)),
+        ),
+        slots={
+            SLOT_TIER2_RAG_CHAT: SlotConfig(primary="m_chat_1", fallbacks=("m_chat_2",)),
+            SLOT_TIER1_DECISION: SlotConfig(primary="m_sys_1", fallbacks=("m_chat_2",)),
+        },
+    )
+    reg = ModelRegistry(tmp_path / "models.json")
+    reg.save_config(cfg)
+    return UnifiedModelRouter(
+        reg,
+        chat_caller=chat_caller,
+        systemone_caller=systemone_caller,
+    )
+
+
+class LogsInstrumentationFlowTests(unittest.TestCase):
+    def test_end_to_end_flows_tier1a_tier2_and_staff_fallback_with_privacy_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            store = SupportStore(root / "support.db", merge_enabled=False, defer_case_routing_to_triage=True)
+            attach_log_store(store)
+            try:
+                sent_messages: list[tuple[str, str]] = []
+
+                def fake_send(to_user: str, text: str) -> dict[str, object]:
+                    sent_messages.append((to_user, text))
+                    return {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 28, "mode": "direct_https"}
+
+                # Fake Tier 2 responder backed by real Tier2KnowledgeResponder.query() logic + failover chat router.
+                chat_calls = {"n": 0}
+
+                def failover_chat_caller(resolved, messages, **kwargs) -> str:
+                    chat_calls["n"] += 1
+                    if resolved.id == "m_chat_1":
+                        raise TimeoutError("primary timed out")
+                    return json.dumps(
+                        {
+                            "outcome": "answered",
+                            "source_index": 1,
+                            "short_conclusion": "本科生可一次借阅 20 册图书，借期 30 天。",
+                            "answer": "本科生可一次借阅 20 册图书，借期 30 天。",
+                        },
+                        ensure_ascii=False,
+                    )
+
+                router = _build_two_candidate_router(root, chat_caller=failover_chat_caller)
+                real_tier2 = Tier2KnowledgeResponder.__new__(Tier2KnowledgeResponder)
+                real_tier2._lock = __import__("threading").Lock()
+                real_tier2._model_router = router
+                real_tier2._env = {}
+                real_tier2._embed_model = object()
+                real_tier2._embed_signature = ()
+                real_tier2._router_version = router.registry.version
+                real_tier2._timeout_seconds = 10.0
+                real_tier2.top_k = 4
+                real_tier2.min_score = 0.2
+                real_tier2.long_threshold = 220
+                real_tier2._llm = None
+                real_tier2._retriever = _StubRetriever(
+                    [
+                        _StubRetrievedItem(
+                            node=_StubNode(
+                                text="本科生可借阅 20 册普通图书，借期 30 天。",
+                                metadata={
+                                    "doc_title": "借阅规则",
+                                    "section_title": "借阅册数与期限",
+                                    "source": "https://www.lib.stu.edu.cn/rules",
+                                    "header_path": "/借阅规则/借阅册数与期限/",
+                                },
+                            ),
+                            score=0.88,
+                        )
+                    ]
+                )
+
+                def decision_handler(state, questions):
+                    q = state["question"]
+                    if "扣费异常" in q:
+                        return {
+                            "route": DecisionAnswer("staff_action", 0.94),
+                            "preset_id": DecisionAnswer("none", 0.95),
+                        }, 45
+                    return {
+                        "route": DecisionAnswer("public_qa", 0.91),
+                        "preset_id": DecisionAnswer("none", 0.89),
+                    }, 38
+
+                responder = SupportResponder(
+                    store=store,
+                    preset_catalog=_sample_catalog(),
+                    decision_client=_StubDecisionClient(decision_handler),
+                    knowledge_responder=real_tier2,
+                )
+                pipeline = SupportPipeline(
+                    store,
+                    send_text_fn=fake_send,
+                    auto_reply_enabled=True,
+                    auto_reply_allowlist={"o_secret_vip_reader_1", "o_secret_vip_reader_2"},
+                    gray_enroll_keyword="SECRET_GRAY_KW_7788",
+                    triage_fn=responder.triage,
+                )
+                pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
+                    outcome, plan, deliver_reply_fn=pipeline.deliver_reply
+                )
+
+                async def run_flows() -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
+                    await pipeline.start()
+                    try:
+                        # Flow 1: Tier 1a exact alias (live sent)
+                        p1 = {
+                            "to_user": "gh_lib",
+                            "from_user": "o_secret_vip_reader_1",
+                            "msg_type": "text",
+                            "msg_id": "m_t1a_1",
+                            "content": "开馆时间？",
+                        }
+                        r1 = pipeline.ingest_sync(p1)
+                        await pipeline.process_ingest_side_effects(r1, p1)
+                        await pipeline.wait_for_idle(timeout=3.0)
+
+                        # Flow 2: Tier 1b decision -> Tier 2 RAG (with LLM candidate failover)
+                        p2 = {
+                            "to_user": "gh_lib",
+                            "from_user": "o_secret_vip_reader_2",
+                            "msg_type": "text",
+                            "msg_id": "m_t2_1",
+                            "content": "本科生最多可以借几本书秘密文本A？",
+                        }
+                        r2 = pipeline.ingest_sync(p2)
+                        await pipeline.process_ingest_side_effects(r2, p2)
+                        await pipeline.wait_for_idle(timeout=3.0)
+
+                        # Flow 3: Staff action fallback -> case created + shadow outbound (reader not in allowlist)
+                        p3 = {
+                            "to_user": "gh_lib",
+                            "from_user": "o_secret_shadow_reader_3",
+                            "msg_type": "text",
+                            "msg_id": "m_staff_1",
+                            "content": "我账号扣费异常需要查一下秘密文本B",
+                        }
+                        r3 = pipeline.ingest_sync(p3)
+                        await pipeline.process_ingest_side_effects(r3, p3)
+                        await pipeline.wait_for_idle(timeout=3.0)
+
+                        assert r1.batch is not None and r2.batch is not None and r3.batch is not None
+                        return (
+                            (r1.seq, r1.batch.batch_id),
+                            (r2.seq, r2.batch.batch_id),
+                            (r3.seq, r3.batch.batch_id),
+                        )
+                    finally:
+                        await pipeline.stop()
+
+                (seq1, batch1), (seq2, batch2), (seq3, batch3) = asyncio.run(run_flows())
+
+                # Verify Flow 1 (Tier 1a exact alias, immediate mode runs triage before generation commit)
+                f1_info = store.query_system_logs(batch_id=batch1, level="info", order="asc")["items"]
+                f1_info_events = [x.event for x in f1_info]
+                self.assertEqual(
+                    f1_info_events,
+                    ["filter.classified", "tier1a.exact_alias", "batch.flushed", "outbound.sent"],
+                )
+                self.assertEqual(f1_info[0].flow_stage, "Filter → 进入提问队列")
+                self.assertEqual(f1_info[1].flow_stage, "Tier 1a 别名 → 固定答案直返")
+                self.assertEqual(f1_info[2].flow_stage, "队列 → 提交分诊")
+                self.assertEqual(f1_info[3].flow_stage, "自动回复 → 微信出站成功")
+                self.assertEqual(f1_info[3].duration_ms, 28)
+
+                f1_debug = store.query_system_logs(batch_id=batch1, level="debug", order="asc")["items"]
+                f1_debug_events = {x.event for x in f1_debug}
+                self.assertTrue({"ingest.detail", "triage.start", "triage.committed", "outbound.gate"}.issubset(f1_debug_events))
+                self.assertGreaterEqual(store.query_system_logs(seq=seq1)["total"], 7)
+
+                # Verify Flow 2 (Tier 1b -> Tier 2 RAG + LLM failover)
+                f2_info = store.query_system_logs(batch_id=batch2, level="info", order="asc")["items"]
+                self.assertEqual(
+                    [x.event for x in f2_info],
+                    ["filter.classified", "tier1b.decided", "tier2.completed", "batch.flushed", "outbound.sent"],
+                )
+                self.assertIn("Tier 2 RAG", f2_info[1].flow_stage)
+                self.assertEqual(f2_info[2].flow_stage, "Tier 2 RAG → 知识库作答")
+
+                f2_debug_events = {x.event for x in store.query_system_logs(batch_id=batch2, level="debug")["items"]}
+                self.assertTrue({"ingest.detail", "triage.start", "tier1a.alias_miss", "tier1b.detail", "tier2.start", "outbound.gate"}.issubset(f2_debug_events))
+
+                # Tier2KnowledgeResponder & UnifiedModelRouter logs persisted via attached store
+                all_events = {x.event for x in store.query_system_logs(limit=200)["items"]}
+                self.assertTrue({"tier2.retrieved", "tier2.synthesized", "llm.candidate_failed", "llm.failover_ok", "llm.call_ok"}.issubset(all_events))
+                retrieved_entry = store.query_system_logs(component="tier2", q="tier2.retrieved")["items"][0]
+                self.assertEqual(retrieved_entry.detail["passed_count"], 1)
+                self.assertEqual(retrieved_entry.detail["candidates"][0]["section_title"], "借阅册数与期限")
+
+                # Verify Flow 3 (Fallback -> staff case + shadow mode)
+                f3_info = store.query_system_logs(batch_id=batch3, level="info", order="asc")["items"]
+                self.assertEqual(
+                    [x.event for x in f3_info],
+                    [
+                        "filter.classified",
+                        "tier1b.decided",
+                        "triage.routed",
+                        "batch.flushed",
+                        "case.transition",
+                        "outbound.shadow",
+                    ],
+                )
+                case_entry = [x for x in f3_info if x.event == "case.transition"][0]
+                self.assertIsNotNone(case_entry.case_id)
+                self.assertEqual(case_entry.flow_stage, "工单流转 → 创建馆员待办")
+                shadow_entry = f3_info[-1]
+                self.assertEqual(shadow_entry.case_id, case_entry.case_id)
+                self.assertEqual(shadow_entry.seq, seq3)
+                self.assertEqual(shadow_entry.flow_stage, "自动回复 → 影子模式留存")
+
+                # Queryable by case_id and seq
+                case_logs = store.query_system_logs(case_id=case_entry.case_id)["items"]
+                self.assertTrue({"case.transition", "outbound.shadow"}.issubset({x.event for x in case_logs}))
+
+                # Strict privacy check across EVERY persisted log row
+                every_log = store.query_system_logs(limit=200)["items"]
+                dumped = _dump_all_logs_text(every_log)
+                for forbidden in (
+                    "o_secret_vip_reader_1",
+                    "o_secret_vip_reader_2",
+                    "o_secret_shadow_reader_3",
+                    "开馆时间？",
+                    "秘密文本A",
+                    "秘密文本B",
+                    "SECRET_GRAY_KW_7788",
+                    "sk-secret-chat-key-9999",
+                    "sk-secret-decision-key-8888",
+                ):
+                    self.assertNotIn(forbidden, dumped)
+                # Hashed reader correlation IS present
+                self.assertIn(mask_reader_id("o_secret_vip_reader_1"), dumped)
+                self.assertEqual(len(sent_messages), 2)
+            finally:
+                detach_log_store(store)
+                store.close()
+
+            # Also verify debounce mode (`merge_enabled=True`) produces `filter.classified` -> `batch.flushed` -> `tier1a.exact_alias` -> `outbound.shadow`
+            clock = _FakeClock()
+            deb_store = SupportStore(root / "debounce.db", clock=clock, merge_enabled=True, quiet_seconds=1.0)
+            try:
+                deb_responder = SupportResponder(store=deb_store, preset_catalog=_sample_catalog())
+                deb_pipeline = SupportPipeline(
+                    deb_store,
+                    auto_reply_enabled=False,
+                    triage_fn=deb_responder.triage,
+                )
+                deb_pipeline.commit_handler = lambda outcome, plan: deb_responder.apply_committed_plan(
+                    outcome, plan, deliver_reply_fn=deb_pipeline.deliver_reply
+                )
+
+                async def run_debounce() -> int:
+                    p = {
+                        "to_user": "gh_lib",
+                        "from_user": "o_deb_reader_1",
+                        "msg_type": "text",
+                        "msg_id": "m_deb_1",
+                        "content": "几点开门",
+                    }
+                    r = deb_pipeline.ingest_sync(p)
+                    clock.advance(2.0)
+                    await deb_pipeline.flush_due_now()
+                    assert r.batch is not None
+                    return r.batch.batch_id
+
+                deb_batch_id = asyncio.run(run_debounce())
+                deb_info = deb_store.query_system_logs(batch_id=deb_batch_id, level="info", order="asc")["items"]
+                self.assertEqual(
+                    [x.event for x in deb_info],
+                    ["filter.classified", "batch.flushed", "tier1a.exact_alias", "outbound.shadow"],
+                )
+            finally:
+                deb_store.close()
+
+    def test_warning_paths_decision_timeout_wechat_rejection_and_monitor_degraded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            store = SupportStore(root / "support.db", merge_enabled=False, defer_case_routing_to_triage=True)
+            try:
+                def timeout_decision(state, questions):
+                    raise DecisionClientError("timeout")
+
+                def reject_send(to_user: str, text: str) -> dict[str, object]:
+                    return {
+                        "ok": False,
+                        "errcode": 45015,
+                        "errmsg": "response out of time limit",
+                        "duration_ms": 62,
+                        "mode": "direct_https",
+                    }
+
+                responder = SupportResponder(
+                    store=store,
+                    preset_catalog=_sample_catalog(),
+                    decision_client=_StubDecisionClient(timeout_decision),
+                    knowledge_responder=_StubKnowledgeResponder(
+                        Tier2Result(
+                            outcome="answered",
+                            reply_text="自助打印机位于二楼大厅。",
+                            section_title="自助打印",
+                            source_url="https://www.lib.stu.edu.cn/print",
+                        )
+                    ),
+                )
+                pipeline = SupportPipeline(
+                    store,
+                    send_text_fn=reject_send,
+                    auto_reply_enabled=True,
+                    triage_fn=responder.triage,
+                )
+                pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
+                    outcome, plan, deliver_reply_fn=pipeline.deliver_reply
+                )
+
+                async def run_warnings() -> int:
+                    await pipeline.start()
+                    try:
+                        payload = {
+                            "to_user": "gh_lib",
+                            "from_user": "o_warn_reader_99",
+                            "msg_type": "text",
+                            "msg_id": "m_warn_1",
+                            "content": "打印机在哪里",
+                        }
+                        res = pipeline.ingest_sync(payload)
+                        await pipeline.process_ingest_side_effects(res, payload)
+                        await pipeline.wait_for_idle(timeout=3.0)
+                        assert res.batch is not None
+                        return res.batch.batch_id
+                    finally:
+                        await pipeline.stop()
+
+                batch_id = asyncio.run(run_warnings())
+
+                # Verify ServiceMonitor degraded warning too
+                def degraded_http(method: str, url: str, **kwargs):
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"data": [{"id": "other-model"}]}).encode("utf-8"),
+                        latency_ms=85,
+                    )
+
+                monitor = ServiceMonitor(
+                    store,
+                    env={
+                        "SUPPORT_DECISION_BASE_URL": "https://decision.example.com/v1",
+                        "SUPPORT_DECISION_API_KEY": "sk-monitor-secret-1234",
+                        "SUPPORT_DECISION_MODEL": "decision-model-preview",
+                    },
+                    http_request_fn=degraded_http,
+                    enabled=False,
+                )
+                asyncio.run(monitor.probe_all(mode="light", service_keys=["decision_api"]))
+
+                warnings = store.query_system_logs(level="warning", limit=50)["items"]
+                warn_by_event = {x.event: x for x in warnings}
+                self.assertIn("tier1b.degraded", warn_by_event)
+                self.assertEqual(warn_by_event["tier1b.degraded"].batch_id, batch_id)
+                self.assertEqual(warn_by_event["tier1b.degraded"].detail["reason_code"], "timeout")
+
+                self.assertIn("outbound.rejected", warn_by_event)
+                self.assertEqual(warn_by_event["outbound.rejected"].batch_id, batch_id)
+                self.assertEqual(warn_by_event["outbound.rejected"].detail["errcode"], 45015)
+                self.assertEqual(warn_by_event["outbound.rejected"].flow_stage, "微信出站 → 接口拒收")
+
+                self.assertIn("monitor.service_degraded", warn_by_event)
+                self.assertEqual(warn_by_event["monitor.service_degraded"].detail["service_key"], "decision_api")
+                self.assertEqual(warn_by_event["monitor.service_degraded"].flow_stage, "服务监控 → 依赖降级")
+
+                dumped = _dump_all_logs_text(warnings)
+                self.assertNotIn("o_warn_reader_99", dumped)
+                self.assertNotIn("打印机在哪里", dumped)
+                self.assertNotIn("sk-monitor-secret-1234", dumped)
+            finally:
+                store.close()
+
+    def test_error_paths_llm_exhausted_triage_crash_monitor_down_and_relay_500(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            store = SupportStore(root / "support.db", merge_enabled=False, defer_case_routing_to_triage=True)
+            attach_log_store(store)
+            try:
+                # 1. LLM all-candidates-exhausted
+                def failing_chat(resolved, messages, **kwargs):
+                    raise RuntimeError("upstream_502")
+
+                router = _build_two_candidate_router(root, chat_caller=failing_chat)
+                with self.assertRaises(ModelRouterError):
+                    router.chat_text(SLOT_TIER2_RAG_CHAT, [{"role": "user", "content": "hi"}])
+
+                # 2. Triage crash escalation
+                def crashing_triage(outcome):
+                    raise RuntimeError("triage_exploded token=abc999")
+
+                pipeline = SupportPipeline(store, triage_fn=crashing_triage)
+
+                async def run_crash() -> int:
+                    await pipeline.start()
+                    try:
+                        payload = {
+                            "to_user": "gh_lib",
+                            "from_user": "o_crash_reader_7",
+                            "msg_type": "text",
+                            "msg_id": "m_crash_1",
+                            "content": "我要投诉机密内容",
+                        }
+                        res = pipeline.ingest_sync(payload)
+                        await pipeline.process_ingest_side_effects(res, payload)
+                        await pipeline.wait_for_idle(timeout=3.0)
+                        assert res.batch is not None
+                        return res.batch.batch_id
+                    finally:
+                        await pipeline.stop()
+
+                crash_batch_id = asyncio.run(run_crash())
+
+                # 3. ServiceMonitor down
+                def down_http(method: str, url: str, **kwargs):
+                    return HttpProbeResponse(status_code=503, body=b"unavailable", latency_ms=120)
+
+                monitor = ServiceMonitor(
+                    store,
+                    env={"WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com"},
+                    http_request_fn=down_http,
+                    enabled=False,
+                )
+                asyncio.run(monitor.probe_all(mode="light", service_keys=["cloud_hosting"]))
+
+                errors = store.query_system_logs(level="error", limit=50)["items"]
+                err_by_event = {x.event: x for x in errors}
+                self.assertIn("llm.all_failed", err_by_event)
+                self.assertEqual(err_by_event["llm.all_failed"].detail["slot"], SLOT_TIER2_RAG_CHAT)
+                self.assertEqual(err_by_event["llm.all_failed"].detail["total_candidates"], 2)
+
+                self.assertIn("batch.triage_failed", err_by_event)
+                self.assertEqual(err_by_event["batch.triage_failed"].batch_id, crash_batch_id)
+                self.assertEqual(err_by_event["batch.triage_failed"].flow_stage, "分诊异常 → 升级人工兜底")
+                self.assertNotIn("abc999", json.dumps(err_by_event["batch.triage_failed"].detail))
+
+                self.assertIn("monitor.service_down", err_by_event)
+                self.assertEqual(err_by_event["monitor.service_down"].detail["service_key"], "cloud_hosting")
+                self.assertEqual(err_by_event["monitor.service_down"].detail["http_status"], 503)
+
+                # Staff escalation case was created despite crash
+                self.assertEqual(len(store.list_staff_cases(limit=10)), 1)
+            finally:
+                detach_log_store(store)
+                store.close()
+
+            # 4. Relay HTTP unhandled 500 error + lifespan + /relay/wechat + /relay/send-test + /relay/articles/ingest
+            log_path = root / "relay-events.jsonl"
+            db_path = root / "relay-support.db"
+            articles_dir = root / "articles"
+
+            async def run_relay_http() -> None:
+                auth = {"authorization": "Bearer relay-test-token"}
+                with (
+                    patch.object(relay_receiver, "_AUTH_TOKEN", "relay-test-token"),
+                    patch.object(relay_receiver, "_LOG_PATH", log_path),
+                    patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(db_path)),
+                    patch.object(relay_receiver, "_SUPPORT_ARTICLES_DIR_RAW", str(articles_dir)),
+                    patch.object(relay_receiver, "_SUPPORT_INDEX_DIR_RAW", str(root / "no_idx")),
+                    patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+                    patch.object(relay_receiver, "_SUPPORT_MERGE_ENABLED", False),
+                    patch.object(relay_receiver, "_CLOUD_EXPECTED_SOURCE", "cloudbase"),
+                    patch.object(
+                        relay_receiver._DIRECT_CLIENT,
+                        "send_text",
+                        side_effect=[
+                            {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 15, "mode": "direct_https"},
+                            {"ok": False, "errcode": 48001, "errmsg": "api unauthorized", "duration_ms": 18, "mode": "direct_https"},
+                        ],
+                    ),
+                ):
+                    async with relay_receiver._lifespan(relay_receiver.app):
+                        live_store: SupportStore = relay_receiver.app.state.support_pipeline.store
+
+                        # Cloud header mismatch -> warning
+                        c_rej, _, _ = await _async_asgi_request(
+                            relay_receiver.app,
+                            "POST",
+                            "/relay/wechat",
+                            body=json.dumps({"msg_type": "text", "from_user": "o_bad", "content": "hi"}).encode("utf-8"),
+                            headers=auth,
+                        )
+                        self.assertEqual(c_rej, 403)
+
+                        # Valid inbound -> wechat.inbound + wechat.inbound.detail (no duplicate!)
+                        c_ok, _, _ = await _async_asgi_request(
+                            relay_receiver.app,
+                            "POST",
+                            "/relay/wechat",
+                            body=json.dumps(
+                                {
+                                    "transport": "cloud",
+                                    "msg_type": "text",
+                                    "msg_id": "relay_m_1",
+                                    "from_user": "o_relay_secret_user",
+                                    "to_user": "gh_lib",
+                                    "content": "秘密测试提问内容",
+                                    "wx_headers": {"x-wx-source": "cloudbase"},
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8"),
+                            headers=auth,
+                        )
+                        self.assertEqual(c_ok, 200)
+                        await relay_receiver.app.state.support_pipeline.wait_for_idle(timeout=3.0)
+
+                        # /relay/send-test ok + rejected
+                        c_s1, _, _ = await _async_asgi_request(
+                            relay_receiver.app,
+                            "POST",
+                            "/relay/send-test",
+                            body=json.dumps({"seq": 1, "text": "test ok"}).encode("utf-8"),
+                            headers=auth,
+                        )
+                        self.assertEqual(c_s1, 200)
+                        c_s2, _, _ = await _async_asgi_request(
+                            relay_receiver.app,
+                            "POST",
+                            "/relay/send-test",
+                            body=json.dumps({"seq": 1, "text": "test reject"}).encode("utf-8"),
+                            headers=auth,
+                        )
+                        self.assertEqual(c_s2, 200)
+
+                        # /relay/articles/ingest success + corrupt manifest
+                        c_a1, _, _ = await _async_asgi_request(
+                            relay_receiver.app,
+                            "POST",
+                            "/relay/articles/ingest",
+                            body=json.dumps(
+                                {
+                                    "articles": [
+                                        {
+                                            "title": "开馆通知",
+                                            "url": "https://mp.weixin.qq.com/s/test1",
+                                            "content_html": "<p>测试正文内容足够长度</p>",
+                                        }
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8"),
+                            headers=auth,
+                        )
+                        self.assertEqual(c_a1, 200)
+                        (articles_dir / "manifest.json").write_text("{corrupt", encoding="utf-8")
+                        c_a2, _, _ = await _async_asgi_request(
+                            relay_receiver.app,
+                            "POST",
+                            "/relay/articles/ingest",
+                            body=json.dumps({"articles": []}).encode("utf-8"),
+                            headers=auth,
+                        )
+                        self.assertEqual(c_a2, 503)
+
+                        # Unhandled 500 inside route -> middleware logs http.unhandled_error without query leak
+                        with patch.object(
+                            relay_receiver.app.state.relay_store,
+                            "recent_events",
+                            side_effect=RuntimeError("unexpected_db_boom"),
+                        ):
+                            c_500, _, raised = await _async_asgi_request(
+                                relay_receiver.app,
+                                "GET",
+                                "/relay/events",
+                                query="token=super_secret_query_val",
+                                headers=auth,
+                            )
+                        self.assertEqual(c_500, 500)
+                        self.assertIsInstance(raised, RuntimeError)
+
+                        all_logs = live_store.query_system_logs(limit=200)["items"]
+                        events = [x.event for x in all_logs]
+                        self.assertIn("system.ready", events)
+                        self.assertIn("wechat.cloud_header_rejected", events)
+                        self.assertEqual(events.count("wechat.inbound"), 1)
+                        self.assertEqual(events.count("wechat.inbound.detail"), 1)
+                        # Verify legacy stdlib handler did NOT duplicate Relay event accepted
+                        self.assertFalse(any(x.event == "stdlib.relay_receiver" and "Relay event accepted" in x.summary for x in all_logs))
+                        self.assertIn("send_test.sent", events)
+                        self.assertIn("send_test.rejected", events)
+                        self.assertIn("articles.ingested", events)
+                        self.assertIn("articles.manifest_corrupt", events)
+
+                        http_errs = [x for x in all_logs if x.event == "http.unhandled_error"]
+                        self.assertEqual(len(http_errs), 1)
+                        self.assertEqual(http_errs[0].level, "error")
+                        self.assertEqual(http_errs[0].flow_stage, "HTTP 请求 → 未捕获异常")
+                        self.assertEqual(http_errs[0].detail["path"], "/relay/events")
+                        dumped = _dump_all_logs_text(all_logs)
+                        self.assertNotIn("super_secret_query_val", dumped)
+                        self.assertNotIn("o_relay_secret_user", dumped)
+                        self.assertNotIn("秘密测试提问内容", dumped)
+
+                # Re-open DB after lifespan exit and confirm system.shutdown was persisted
+                after_store = SupportStore(db_path)
+                try:
+                    shutdown_logs = after_store.query_system_logs(component="system", q="system.shutdown")["items"]
+                    self.assertEqual(len(shutdown_logs), 1)
+                    self.assertEqual(shutdown_logs[0].flow_stage, "系统关闭 → 优雅停机")
+                finally:
+                    after_store.close()
+
+            asyncio.run(run_relay_http())
+
+    def test_rag_pipeline_logs_promote_rebuild_and_corrupt_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            store = SupportStore(root / "support.db")
+            attach_log_store(store)
+            try:
+                corpus_dir = root / "corpus"
+                dyn_dir = root / "dyn_corpus"
+                idx_dir = root / "runtime_idx"
+                staged_dir = root / "staged"
+                for d in (corpus_dir, dyn_dir, idx_dir, staged_dir):
+                    d.mkdir(parents=True, exist_ok=True)
+                (staged_dir / "notice.md").write_text(
+                    "---\ntitle: 寒假开馆安排\nsource: https://mp.weixin.qq.com/s/winter\n---\n\n寒假期间桑浦山校区图书馆每日 08:30-17:30 开放阅览室。\n",
+                    encoding="utf-8",
+                )
+
+                mgr = RagPromotionManager(
+                    corpus_dir=corpus_dir,
+                    dynamic_corpus_dir=dyn_dir,
+                    runtime_index_dir=idx_dir,
+                    staged_dir=staged_dir,
+                    build_index_fn=lambda **kw: (1, 3),
+                    reload_index_fn=lambda path: True,
+                )
+                outcome = mgr.promote_staged_files(
+                    ["notice.md"],
+                    target="tier2",
+                    actor="admin",
+                    store=store,
+                    synchronous_rebuild=True,
+                )
+                self.assertTrue(outcome.ok)
+
+                # Trigger failing rebuild
+                fail_mgr = RagPromotionManager(
+                    corpus_dir=corpus_dir,
+                    dynamic_corpus_dir=dyn_dir,
+                    runtime_index_dir=idx_dir,
+                    staged_dir=staged_dir,
+                    build_index_fn=lambda **kw: (_ for _ in ()).throw(RuntimeError("embed_down")),
+                )
+                fail_mgr.trigger_index_rebuild(reason="manual_test", synchronous=True)
+
+                # Corrupt manifest
+                (staged_dir / "manifest.json").write_text("{bad-json", encoding="utf-8")
+                corrupt_out = mgr.promote_staged_files(["notice.md"], target="background", actor="admin", store=store)
+                self.assertFalse(corrupt_out.ok)
+
+                rag_logs = store.query_system_logs(component="rag", order="asc")["items"]
+                rag_events = {x.event: x for x in rag_logs}
+                self.assertIn("rag.rebuild_start", rag_events)
+                self.assertIn("rag.rebuild_ok", rag_events)
+                self.assertEqual(rag_events["rag.rebuild_ok"].flow_stage, "知识库 → 索引热重载完成")
+                self.assertIn("rag.promoted", rag_events)
+                self.assertEqual(rag_events["rag.promoted"].flow_stage, "知识库 → 暂存文档分流")
+                self.assertIn("rag.rebuild_failed", rag_events)
+                self.assertEqual(rag_events["rag.rebuild_failed"].level, "error")
+                self.assertIn("rag.manifest_corrupt", rag_events)
+                self.assertEqual(rag_events["rag.manifest_corrupt"].level, "error")
+            finally:
+                detach_log_store(store)
+                store.close()
+
+    def test_maintenance_purge_cleans_expired_system_logs(self) -> None:
+        clock = _FakeClock()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db", clock=clock)
+            try:
+                now = clock()
+                store.record_system_log(
+                    level="debug",
+                    component="tier2",
+                    event="old.debug",
+                    summary="expired debug",
+                    created_at_epoch=now - 4 * 86400,
+                )
+                store.record_system_log(
+                    level="debug",
+                    component="tier2",
+                    event="fresh.debug",
+                    summary="fresh debug",
+                    created_at_epoch=now - 1 * 86400,
+                )
+                store.record_system_log(
+                    level="info",
+                    component="relay",
+                    event="old.info",
+                    summary="expired info",
+                    created_at_epoch=now - 8 * 86400,
+                )
+                store.record_system_log(
+                    level="info",
+                    component="relay",
+                    event="fresh.info",
+                    summary="fresh info",
+                    created_at_epoch=now - 2 * 86400,
+                )
+
+                pipeline = SupportPipeline(
+                    store,
+                    log_retention_seconds=7 * 86400.0,
+                    log_debug_retention_seconds=3 * 86400.0,
+                    log_max_rows=50000,
+                )
+                asyncio.run(pipeline.purge_expired_now())
+
+                remaining = store.query_system_logs(limit=50, now_epoch=now)["items"]
+                remaining_events = {x.event for x in remaining}
+                self.assertNotIn("old.debug", remaining_events)
+                self.assertNotIn("old.info", remaining_events)
+                self.assertIn("fresh.debug", remaining_events)
+                self.assertIn("fresh.info", remaining_events)
+                self.assertIn("maintenance.purged", remaining_events)
+                purged_entry = [x for x in remaining if x.event == "maintenance.purged"][0]
+                self.assertEqual(purged_entry.detail["purged_logs"], 2)
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

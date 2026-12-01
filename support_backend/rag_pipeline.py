@@ -40,6 +40,7 @@ from .db import SupportStore
 from .knowledge import KnowledgeError, build_tier2_index
 from .preset_workflow import generate_preset_proposal
 from .presets import PresetCatalog, split_frontmatter
+from .runtime_logs import format_exception_detail, log_error, log_info
 from .shared import atomic_write_text
 
 
@@ -204,6 +205,13 @@ class RagPromotionManager:
                     trigger_reason=reason,
                     pending_rerun=self._pending_rerun,
                 )
+            log_info(
+                "rag",
+                "rag.rebuild_start",
+                f"启动 Tier 2 向量索引重建（reason={reason}）",
+                flow_stage="知识库 → 启动向量索引重建",
+                detail={"reason": reason},
+            )
             try:
                 build_kwargs: dict[str, Any] = {
                     "corpus_dir": self.corpus_dir,
@@ -230,12 +238,22 @@ class RagPromotionManager:
                         )
                 duration_ms = round((time.monotonic() - started_mono) * 1000)
                 finished_iso = _now_utc8_iso()
+                log_info(
+                    "rag",
+                    "rag.rebuild_ok",
+                    f"Tier 2 向量索引重建并热重载完成（docs={doc_count}，chunks={chunk_count}）",
+                    flow_stage="知识库 → 索引热重载完成",
+                    duration_ms=duration_ms,
+                    detail={"reason": reason, "doc_count": doc_count, "chunk_count": chunk_count},
+                    also_stdlib=False,
+                )
                 _LOGGER.info(
                     "Tier 2 vector index rebuilt and hot-reloaded: reason=%s docs=%d chunks=%d duration_ms=%d",
                     reason,
                     doc_count,
                     chunk_count,
                     duration_ms,
+                    extra={"_runtime_log_recorded": True},
                 )
                 with self._lock:
                     rerun = self._pending_rerun
@@ -265,11 +283,21 @@ class RagPromotionManager:
                     if isinstance(exc, KnowledgeError)
                     else f"{type(exc).__name__}: 索引重建失败，请检查日志与 Embedding 配置"
                 )
+                log_error(
+                    "rag",
+                    "rag.rebuild_failed",
+                    f"Tier 2 向量索引重建失败（reason={reason}：{type(exc).__name__}）",
+                    flow_stage="知识库 → 索引重建失败",
+                    duration_ms=duration_ms,
+                    detail={**format_exception_detail(exc), "reason": reason},
+                    also_stdlib=False,
+                )
                 _LOGGER.warning(
                     "Tier 2 vector index rebuild failed: reason=%s error_type=%s duration_ms=%d",
                     reason,
                     type(exc).__name__,
                     duration_ms,
+                    extra={"_runtime_log_recorded": True},
                 )
                 with self._lock:
                     rerun = self._pending_rerun
@@ -395,7 +423,20 @@ class RagPromotionManager:
             try:
                 ArticleArchiveStore(self.staged_dir).load_manifest()
             except ArticleArchiveError as exc:
-                _LOGGER.error("Staged manifest pre-flight check failed: %s", exc)
+                log_error(
+                    "rag",
+                    "rag.manifest_corrupt",
+                    "暂存目录 manifest.json 损坏或无法读取，已中止分流",
+                    flow_stage="知识库 → 清单文件损坏",
+                    detail={**format_exception_detail(exc), "target": clean_target},
+                    store=store,
+                    also_stdlib=False,
+                )
+                _LOGGER.error(
+                    "Staged manifest pre-flight check failed: %s",
+                    exc,
+                    extra={"_runtime_log_recorded": True},
+                )
                 return PromotionOutcome(
                     ok=False,
                     target=clean_target,
@@ -539,6 +580,23 @@ class RagPromotionManager:
             rebuild_triggered = True
 
         skipped = max(0, len(seen) - len(promoted_staged_names))
+        if promoted_staged_names:
+            log_info(
+                "rag",
+                "rag.promoted",
+                f"暂存文档分流完成：target={clean_target}，成功 {len(promoted_staged_names)} 篇，跳过 {skipped} 篇",
+                flow_stage="知识库 → 暂存文档分流",
+                detail={
+                    "target": clean_target,
+                    "actor": actor,
+                    "promoted_count": len(promoted_staged_names),
+                    "skipped_count": skipped,
+                    "target_files": target_files,
+                    "draft_ids": draft_ids,
+                    "rebuild_triggered": rebuild_triggered,
+                },
+                store=store,
+            )
         return PromotionOutcome(
             ok=len(promoted_staged_names) > 0,
             target=clean_target,
