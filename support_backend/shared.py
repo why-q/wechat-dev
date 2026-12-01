@@ -9,12 +9,13 @@ import math
 import os
 import re
 import socket
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_INNER_THINK_BLOCK_RE = re.compile(r"<think>(?:(?!</?think>).)*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
 _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.IGNORECASE | re.DOTALL)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
@@ -54,10 +55,19 @@ def _scan_json_dicts_with_spans(text: str) -> list[tuple[dict[str, Any], int, in
     return found
 
 
+def _strip_think_blocks(raw_text: str) -> str:
+    cleaned = str(raw_text or "")
+    while True:
+        updated = _INNER_THINK_BLOCK_RE.sub("", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return _UNCLOSED_THINK_RE.sub("", cleaned).strip()
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Robustly extract a JSON object from LLM output (tolerates <think>, fences, prose, control chars, trailing commas)."""
-    cleaned = _THINK_BLOCK_RE.sub("", str(raw_text or ""))
-    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
+    cleaned = _strip_think_blocks(raw_text)
     if not cleaned:
         raise ValueError("empty LLM output")
 
@@ -77,7 +87,8 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 
     for candidate in candidates:
         raw_hits = _scan_json_dicts_with_spans(candidate)
-        repaired = _TRAILING_COMMA_RE.sub(r"\1", candidate)
+        # Preserve exact character offsets so span comparisons stay in one coordinate space.
+        repaired = _TRAILING_COMMA_RE.sub(lambda m: " " + m.group(0)[1:], candidate)
         rep_hits = _scan_json_dicts_with_spans(repaired) if repaired != candidate else []
         if raw_hits and rep_hits:
             raw_obj, raw_start, raw_end = raw_hits[-1]
@@ -187,10 +198,24 @@ def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
     return addr
 
 
-def _check_host_ssrf(host: str, *, field_name: str, allow_private: bool) -> None:
-    lower_host = host.lower().rstrip(".")
+def _normalize_hostname(host: str, *, field_name: str = "base_url") -> str:
+    lower_host = host.strip().lower().rstrip(".")
     if not lower_host:
         raise ValueError(f"{field_name} must include a hostname")
+    if ":" in lower_host and not lower_host.startswith("["):
+        return lower_host
+    if not lower_host.isascii():
+        try:
+            lower_host = lower_host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError as exc:
+            raise ValueError(f"{field_name} contains an invalid hostname") from exc
+    if not lower_host:
+        raise ValueError(f"{field_name} must include a hostname")
+    return lower_host
+
+
+def _check_host_ssrf(host: str, *, field_name: str, allow_private: bool) -> None:
+    lower_host = _normalize_hostname(host, field_name=field_name)
 
     if lower_host in _METADATA_HOSTNAMES:
         raise ValueError(f"{field_name} points to a blocked cloud metadata host")
@@ -235,7 +260,7 @@ def validate_http_base_url(
     allow_private: bool | None = None,
     strip_trailing_slash: bool = True,
 ) -> str:
-    """Validate an http(s) base URL, blocking credentials, control chars, metadata and SSRF hosts."""
+    """Validate an http(s) base URL, blocking credentials, query/fragment, control chars, metadata and SSRF hosts."""
     if not isinstance(url, str):
         raise ValueError(f"{field_name} must be a string")
     raw = url.strip()
@@ -251,6 +276,8 @@ def validate_http_base_url(
         raise ValueError(f"{field_name} must be a valid http(s) URL")
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         raise ValueError(f"{field_name} must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{field_name} must not contain query or fragment parameters")
 
     hostname = parsed.hostname
     if not hostname:
@@ -270,10 +297,11 @@ def validate_http_base_url(
 
 
 def normalized_url_origin(url: str) -> tuple[str, str, int]:
-    """Return canonical (scheme, lower_host, effective_port) for comparing base URL origins."""
+    """Return canonical (scheme, lower_ascii_host, effective_port) for comparing base URL origins."""
     parsed = urlparse(url.strip())
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower().rstrip(".")
+    raw_host = parsed.hostname or ""
+    host = _normalize_hostname(raw_host) if raw_host else ""
     port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
     return (scheme, host, port)
 
@@ -288,11 +316,16 @@ def atomic_write_text(
 ) -> Path:
     """Atomically write UTF-8 text via sibling temp file with fchmod, fsync, and os.replace."""
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(target.parent, dir_mode)
-    except OSError:
-        pass
+    parent = target.parent
+    parent_existed = parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    if not parent_existed and parent != parent.parent:
+        try:
+            st = parent.stat()
+            if not (st.st_mode & stat.S_ISVTX):
+                os.chmod(parent, dir_mode)
+        except OSError:
+            pass
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent),
         prefix=f".{target.name}.",

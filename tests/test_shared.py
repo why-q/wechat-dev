@@ -38,6 +38,20 @@ class SharedHelpersTests(unittest.TestCase):
         mixed = '<think>plan</think> {"route": "ok"} <think>tail {"route": "bad"}'
         self.assertEqual(extract_json_object(mixed), {"route": "ok"})
 
+    def test_extract_json_object_preserves_offsets_and_nested_think(self) -> None:
+        # Must not corrupt valid JSON string values when earlier prose had trailing comma.
+        raw_prose = 'Avoid [foo, ] -> {"route": "preset", "reason": "contains {a, }"}'
+        self.assertEqual(
+            extract_json_object(raw_prose),
+            {"route": "preset", "reason": "contains {a, }"},
+        )
+        # Must select the later repaired object even when earlier valid object had commas.
+        two_objs = '{"first": "note ,                 }"} {"second": 1,}'
+        self.assertEqual(extract_json_object(two_objs), {"second": 1})
+        # Nested <think> must be fully stripped.
+        with self.assertRaises(ValueError):
+            extract_json_object('<think>outer <think>inner</think> scratchpad {"route": "wrong"}</think>')
+
     def test_env_float_rejects_inf_and_nan(self) -> None:
         with patch.dict(os.environ, {"TEST_F": "inf"}):
             self.assertEqual(env_float("TEST_F", 3.5), 3.5)
@@ -92,21 +106,30 @@ class SharedHelpersTests(unittest.TestCase):
             "http://10.0.0.5/v1",
             "http://192.168.1.10/v1",
             "http://2130706433/v1",
+            "http://169\u3002254\u3002169\u3002254/latest",
+            "http://100\u3002100\u3002100\u3002200/latest",
+            "http://127\u30020\u30020\u30021:8090/v1",
+            "http://metadata\u3002tencentyun\u3002com/latest",
+            "https://api.example.com/v1?secret=1",
+            "https://api.example.com/v1#frag",
         ]
         for bad in blocked:
             with self.subTest(url=bad):
                 with self.assertRaises(ValueError):
                     validate_http_base_url(bad)
 
-        # allow_private=True permits LAN/loopback, but NEVER cloud metadata/link-local.
+        # allow_private=True permits LAN/loopback, but NEVER cloud metadata/link-local (even via IDNA).
         self.assertEqual(
             validate_http_base_url("http://127.0.0.1:11434/v1/", allow_private=True),
             "http://127.0.0.1:11434/v1",
         )
         for meta in (
             "http://169.254.169.254/latest",
+            "http://169\u3002254\u3002169\u3002254/latest",
             "http://100.100.100.200/latest",
+            "http://100\u3002100\u3002100\u3002200/latest",
             "http://metadata.google.internal/",
+            "http://metadata\u3002tencentyun\u3002com/latest",
             "http://[fe80::1]/",
         ):
             with self.subTest(meta=meta):
@@ -119,7 +142,15 @@ class SharedHelpersTests(unittest.TestCase):
             atomic_write_text(target, '{"ok": true}\n', mode=0o600)
             self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": true}\n')
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(target.parent.stat().st_mode), 0o700)
             self.assertEqual(list(target.parent.glob("*.tmp")), [])
+
+            # Pre-existing parent directory must keep its original permissions (e.g. 0o755 or /tmp 0o1777).
+            existing = Path(tmp) / "shared_dir"
+            existing.mkdir(mode=0o755)
+            os.chmod(existing, 0o755)
+            atomic_write_text(existing / "out.json", '{"a": 1}\n', mode=0o600, dir_mode=0o700)
+            self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o755)
 
     def test_escape_html_and_render_notice_html(self) -> None:
         self.assertEqual(escape_html('<a "x">'), "&lt;a &quot;x&quot;&gt;")
