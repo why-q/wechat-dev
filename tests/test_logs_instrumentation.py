@@ -924,6 +924,119 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_relay_wechat_inbound_logs_share_sqlite_seq_after_store_divergence(self) -> None:
+        """`wechat.inbound` and downstream logs must share SQLite `inbound_events.seq` even when JSONL resets."""
+        from support_backend.filters import classify_message
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            log_path = root / "relay-events.jsonl"
+            db_path = root / "support.db"
+            articles_dir = root / "articles"
+            token = "seq-corr-token"
+            auth = {"authorization": f"Bearer {token}"}
+
+            # Simulate 3 historical events purged after a 7-day quiet period:
+            # SQLite AUTOINCREMENT continues at seq=4 while empty JSONL restarts relay_seq at 1.
+            seed_store = SupportStore(db_path)
+            try:
+                old_epoch = 1_700_000_000.0
+                for idx in range(1, 4):
+                    seed_payload = {
+                        "transport": "cloud",
+                        "msg_type": "event",
+                        "event": "VIEW",
+                        "msg_id": f"old_msg_{idx}",
+                        "from_user": f"o_old_{idx}",
+                        "to_user": "gh_lib",
+                        "content": "",
+                    }
+                    decision = classify_message(msg_type="event", content="", event="VIEW")
+                    res = seed_store.ingest_event(seed_payload, decision, received_at_epoch=old_epoch)
+                    self.assertEqual(res.seq, idx)
+                seed_store.record_system_log(
+                    level="info",
+                    component="filter",
+                    event="historical.marker",
+                    summary="历史 seq=1 记录",
+                    seq=1,
+                )
+                self.assertEqual(seed_store.purge_expired_events(now_epoch=old_epoch + 10 * 86400), 3)
+            finally:
+                seed_store.close()
+
+            async def run_scenario() -> None:
+                with (
+                    patch.object(relay_receiver, "_AUTH_TOKEN", token),
+                    patch.object(relay_receiver, "_INGEST_TOKEN", ""),
+                    patch.object(relay_receiver, "_ADMIN_TOKEN", ""),
+                    patch.object(relay_receiver, "_LOG_PATH", log_path),
+                    patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(db_path)),
+                    patch.object(relay_receiver, "_SUPPORT_ARTICLES_DIR_RAW", str(articles_dir)),
+                    patch.object(relay_receiver, "_SUPPORT_INDEX_DIR_RAW", str(root / "no_idx")),
+                    patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+                    patch.object(relay_receiver, "_SUPPORT_MERGE_ENABLED", False),
+                    patch.object(relay_receiver, "_CLOUD_EXPECTED_SOURCE", ""),
+                    patch.object(relay_receiver, "_CLOUD_EXPECTED_ENV", ""),
+                    patch.object(relay_receiver, "_CLOUD_EXPECTED_APPID", ""),
+                ):
+                    async with relay_receiver._lifespan(relay_receiver.app):
+                        live_store: SupportStore = relay_receiver.app.state.support_pipeline.store
+                        inbound_body = json.dumps(
+                            {
+                                "transport": "cloud",
+                                "msg_type": "text",
+                                "msg_id": "post_holiday_1",
+                                "from_user": "o_fresh_reader",
+                                "to_user": "gh_lib",
+                                "content": "请问图书馆几点开门",
+                            },
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+
+                        c1, body1, err1 = await _async_asgi_request(
+                            relay_receiver.app, "POST", "/relay/wechat", body=inbound_body, headers=auth
+                        )
+                        self.assertIsNone(err1)
+                        self.assertEqual(c1, 200)
+                        self.assertEqual(json.loads(body1), {"ok": True, "accepted": True, "duplicate": False, "seq": 1})
+                        await relay_receiver.app.state.support_pipeline.wait_for_idle(timeout=3.0)
+
+                        seq4_logs = live_store.query_system_logs(seq=4, limit=50, order="asc")["items"]
+                        seq4_by_event = {item.event: item for item in seq4_logs}
+                        self.assertIn("wechat.inbound", seq4_by_event)
+                        self.assertIn("wechat.inbound.detail", seq4_by_event)
+                        self.assertIn("filter.classified", seq4_by_event)
+                        self.assertIn("ingest.detail", seq4_by_event)
+                        self.assertEqual(seq4_by_event["wechat.inbound"].seq, seq4_by_event["filter.classified"].seq)
+                        self.assertEqual(seq4_by_event["wechat.inbound"].detail.get("relay_seq"), 1)
+                        self.assertEqual(seq4_by_event["wechat.inbound.detail"].detail.get("relay_seq"), 1)
+                        self.assertIn("seq=4", seq4_by_event["wechat.inbound"].summary)
+                        self.assertIn("seq=4", seq4_by_event["wechat.inbound.detail"].summary)
+
+                        # Historical seq=1 trace must not be polluted by the new message's relay_seq=1.
+                        seq1_logs = live_store.query_system_logs(seq=1, limit=50, order="asc")["items"]
+                        self.assertEqual([item.event for item in seq1_logs], ["historical.marker"])
+
+                        # Duplicate redelivery must also correlate under SQLite seq=4.
+                        c2, body2, err2 = await _async_asgi_request(
+                            relay_receiver.app, "POST", "/relay/wechat", body=inbound_body, headers=auth
+                        )
+                        self.assertIsNone(err2)
+                        self.assertEqual(c2, 200)
+                        self.assertEqual(json.loads(body2), {"ok": True, "accepted": True, "duplicate": True, "seq": 1})
+                        await relay_receiver.app.state.support_pipeline.wait_for_idle(timeout=3.0)
+
+                        seq4_after = live_store.query_system_logs(seq=4, limit=50, order="asc")["items"]
+                        seq4_events = [item.event for item in seq4_after]
+                        self.assertEqual(seq4_events.count("wechat.inbound"), 2)
+                        self.assertEqual(seq4_events.count("wechat.inbound.detail"), 2)
+                        self.assertEqual(seq4_events.count("filter.duplicate"), 1)
+                        seq1_after = live_store.query_system_logs(seq=1, limit=50, order="asc")["items"]
+                        self.assertEqual([item.event for item in seq1_after], ["historical.marker"])
+
+            asyncio.run(run_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
