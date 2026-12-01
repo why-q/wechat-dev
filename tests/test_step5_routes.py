@@ -139,6 +139,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
 
         def fake_generator(sys_p: str, user_p: str) -> dict[str, object]:
             return {
+                "should_create_draft": True,
                 "mode": "create",
                 "target_preset_id": "",
                 "preset_id": "preset_silent_pod",
@@ -696,7 +697,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             router_calls.append("called")
             return _json.dumps(
                 {
-                    "should_create": True,
+                    "should_create_draft": True,
                     "mode": "create",
                     "target_preset_id": "",
                     "preset_id": "preset_night_study",

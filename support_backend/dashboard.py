@@ -1683,7 +1683,7 @@ def _admin_dashboard(
     current_path: str = "/dashboard/admin",
 ) -> str:
     metrics = store.overview_metrics()
-    analytics = store.dashboard_admin_analytics()
+    analytics = store.dashboard_admin_analytics(include_triage_content=True)
     notice = _ADMIN_RESULT_NOTICES.get(result, "")
     date_range = str(analytics.get("date_range_label") or "近 7 日")
     snapshot = str(analytics.get("snapshot_at_utc8") or "")
@@ -2883,8 +2883,7 @@ def create_dashboard_router(
         if target is None:
             return _redirect_librarian("not-found", view=view, show_closed=show_closed)
 
-        cases = store.list_staff_cases(limit=200)
-        matched = next((c for c in cases if int(c["case_id"]) == case_id), None)
+        matched = await asyncio.to_thread(store.get_staff_case_with_messages, case_id)
         staff_reply = ""
         if matched is not None:
             staff_msgs = [str(m.get("content") or "").strip() for m in matched.get("messages", []) if m.get("sender_role") == "staff" and str(m.get("content") or "").strip()]
@@ -4006,7 +4005,10 @@ def create_dashboard_router(
             reasons=audit.reasons,
             suggestion=audit.suggestion,
             reviewed_by=principal.username,
+            expected_updated_at_epoch=float(updated["updated_at_epoch"]),
         )
+        if reviewed is None:
+            return _redirect_presets("conflict", tab="draft")
         if not audit.passed:
             return _redirect_presets("ai-rejected", tab="draft")
 
@@ -4017,7 +4019,7 @@ def create_dashboard_router(
         latest = store.get_preset_draft(draft_id)
         if latest is None:
             return _redirect_presets("not-found", tab="draft")
-        if reviewed is None or not _preset_draft_unchanged(latest, reviewed):
+        if not _preset_draft_unchanged(latest, reviewed):
             return _redirect_presets("conflict", tab="draft")
 
         await asyncio.to_thread(
@@ -4032,7 +4034,13 @@ def create_dashboard_router(
         responder = _responder_from_request(request)
         if responder is not None and hasattr(responder, "reload_presets"):
             await asyncio.to_thread(responder.reload_presets)
-        store.mark_preset_draft_published(draft_id, reviewed_by=principal.username)
+        published = store.mark_preset_draft_published(
+            draft_id,
+            reviewed_by=principal.username,
+            expected_updated_at_epoch=float(reviewed["updated_at_epoch"]),
+        )
+        if published is None:
+            return _redirect_presets("conflict", tab="draft")
         return _redirect_presets("published", tab="published")
 
     async def mutate_allowlist(request: Request, *, operation: str) -> Response:
@@ -4152,8 +4160,8 @@ def create_dashboard_router(
         if isinstance(existing, EvalWorkspace):
             if store is not None or responder is not None or (runtime_index_dir / "docstore.json").is_file():
                 existing.index_dir = resolved_index_dir
-                if hasattr(existing, "dynamic_corpus_dir"):
-                    existing.dynamic_corpus_dir = dynamic_corpus_dir
+                existing.runtime_index_dir = runtime_index_dir
+                existing.dynamic_corpus_dir = dynamic_corpus_dir
             return existing
 
         _, model_router = _model_registry_and_router_from_request(request)
@@ -4180,7 +4188,9 @@ def create_dashboard_router(
             static_cases_path=static_cases_path,
             runtime_dir=runtime_dir,
             corpus_dir=resolved_corpus_dir,
+            dynamic_corpus_dir=dynamic_corpus_dir,
             index_dir=resolved_index_dir,
+            runtime_index_dir=runtime_index_dir,
             dynamic_presets_dir=dyn_presets,
             db_path=db_path,
             model_router=model_router,
@@ -4281,6 +4291,7 @@ def create_dashboard_router(
                 validate_eval_cases,
                 cases,
                 corpus_dir=ws.corpus_dir,
+                dynamic_corpus_dir=ws.dynamic_corpus_dir,
                 dynamic_presets_dir=ws.dynamic_presets_dir,
             )
             corpus_gap_warnings = validation.corpus_gap_warnings

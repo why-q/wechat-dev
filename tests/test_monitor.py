@@ -637,11 +637,15 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
             store = SupportStore(tmp_path / "support.db", clock=lambda: now)
             try:
                 # Insert an expired record (>14 days old) to verify full-cycle pruning
-                store.record_service_health_check(
-                    service_key="wechat_api",
-                    status="ok",
-                    latency_ms=100,
-                    checked_at_epoch=now - 16 * 86400,
+                store.record_service_health_checks(
+                    [
+                        {
+                            "service_key": "wechat_api",
+                            "status": "ok",
+                            "latency_ms": 100,
+                            "checked_at_epoch": now - 16 * 86400,
+                        }
+                    ]
                 )
 
                 index_dir = tmp_path / "index_v2"
@@ -801,7 +805,9 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(payload_deg["summary_counts"]["degraded"], 1)
 
                 # Now record a down check -> overall_status becomes down
-                store.record_service_health_check(service_key="rag_llm_api", status="down", error_code="timeout")
+                store.record_service_health_checks(
+                    [{"service_key": "rag_llm_api", "status": "down", "error_code": "timeout"}]
+                )
                 payload_down = monitor.get_dashboard_payload()
                 self.assertEqual(payload_down["overall_status"], "down")
                 self.assertEqual(payload_down["summary_counts"]["down"], 1)
@@ -838,7 +844,7 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                         "SUPPORT_DECISION_MODEL": "decision-model-preview",
                     },
                 )
-                with patch("support_backend.decision_client.urlopen", side_effect=fake_urlopen):
+                with patch("support_backend.decision_client._NO_REDIRECT_OPENER.open", side_effect=fake_urlopen):
                     res = await monitor.probe_one("decision_api", mode="deep")
                 self.assertEqual(res["status"], "ok")
                 self.assertEqual(res["detail"]["choice"], "ok")

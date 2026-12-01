@@ -28,3 +28,8 @@
 4. `SupportStore.poll_manual_reply_notifications(...)` 返回包含 `"has_more": bool`，截断时 `latest_id` 为本批最后一条 `notification_id`。
 5. `SupportPipeline.deliver_staff_reply(..., trigger_kind="staff_case_reply")` 用于工单回复，`"staff_dashboard_reply"` 用于收件箱直接回复。
 6. `EvalWorkspace(..., dynamic_corpus_dir: Path | None = None)`；`validate_eval_cases(..., dynamic_corpus_dir: Path | None = None)`。
+
+## 完成状态（2026-12-01）
+
+- 全部 6 个并行 `git worktree` 分支已完成单测并无冲突合入 `master`，临时 worktree 均已清理。
+- 回归验证：`rag-poc/.venv/bin/python -m unittest discover -s tests` **351/351 OK**，`PYTHONPATH=rag-poc rag-poc/.venv/bin/python -m unittest discover -s rag-poc/tests` **31/31 OK**，`rag-poc/.venv/bin/python -m support_backend eval --layer deterministic` **60/60 Filter, 54/54 Alias, 0 Validation Errors**。

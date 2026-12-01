@@ -513,7 +513,7 @@ class CloudArticleSyncTests(unittest.TestCase):
         self.assertEqual(disabled.status_code, 404)
 
         with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", ""),
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
             patch.object(wechat_app, "_FORWARD_TOKEN", "shared-token"),
             patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True),
             patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
@@ -521,7 +521,12 @@ class CloudArticleSyncTests(unittest.TestCase):
             unauth = self.cloud_client.request("POST", "/sync/articles")
             self.assertEqual(unauth.status_code, 401)
 
-            auth = {"authorization": "Bearer shared-token"}
+            wrong_tok = self.cloud_client.request(
+                "POST", "/sync/articles", headers={"authorization": "Bearer shared-token"}
+            )
+            self.assertEqual(wrong_tok.status_code, 401)
+
+            auth = {"authorization": "Bearer sync-secret-token"}
             bad_source = self.cloud_client.request(
                 "POST",
                 "/sync/articles",
@@ -570,6 +575,7 @@ class CloudArticleSyncTests(unittest.TestCase):
 
     def test_sync_articles_surfaces_wechat_api_errcode(self):
         with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
             patch.object(wechat_app, "_FORWARD_TOKEN", "shared-token"),
             patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
             patch.object(
@@ -582,7 +588,7 @@ class CloudArticleSyncTests(unittest.TestCase):
                 "POST",
                 "/sync/articles",
                 body=b'{"dry_run":true}',
-                headers={"authorization": "Bearer shared-token"},
+                headers={"authorization": "Bearer sync-secret-token"},
             )
         self.assertEqual(res.status_code, 502)
         detail = json.loads(res.text)["detail"]
@@ -690,7 +696,7 @@ class CloudArticleSyncTests(unittest.TestCase):
                 with (
                     patch.object(wechat_app, "_FORWARD_URL", forward_url),
                     patch.object(wechat_app, "_FORWARD_TOKEN", auth_token),
-                    patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", ""),
+                    patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", auth_token),
                     patch.object(wechat_app, "_ARTICLE_INGEST_URL", ""),
                     patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
                     patch.object(wechat_app, "_request_json", side_effect=fake_wechat_api),
