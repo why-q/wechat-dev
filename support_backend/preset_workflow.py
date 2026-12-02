@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import difflib
 import hashlib
+from http.client import HTTPException
 import json
 import os
 import re
@@ -16,12 +17,12 @@ from urllib import request as urllib_request
 from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_PRESET_WORKFLOW
 from .presets import PresetCatalog, normalize_alias_text
-from .shared import extract_json_object, validate_http_base_url
+from .shared import build_ssrf_safe_opener, extract_json_object, validate_http_base_url
 
 LlmJsonFn = Callable[[str, str], dict[str, Any]]
 
 _PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
-_URL_RE = re.compile(r"https?://[^\s<>()\]\"']+")
+_URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]!$&'+;=%-]+", re.IGNORECASE)
 _LIB_PHONE_AREA_RE = re.compile(r"(?<!\d)0754[- \t]*\d{4}[- \t]*\d{4}(?!\d)")
 _LIB_PHONE_LOCAL_RE = re.compile(r"(?<!\d)8650[- \t]?\d{4}(?!\d)")
 _MOBILE_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d(?:[- \t]?\d{4}){2}(?!\d)")
@@ -93,16 +94,7 @@ _MAX_RESPONSE_BYTES = 1 * 1024 * 1024
 _MAX_ERROR_BYTES = 4096
 
 
-class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
-    """Refuse HTTP 3xx redirects so Authorization bearer tokens are never forwarded elsewhere."""
-
-    def http_error_302(self, req, fp, code, msg, headers):
-        raise urllib_error.HTTPError(req.full_url, code, "redirect_not_allowed", headers, fp)
-
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-
-_NO_REDIRECT_OPENER = urllib_request.build_opener(_NoRedirectHandler)
+_NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True)
 
 
 def _extract_json_dict(raw_content: str) -> dict[str, Any]:
@@ -156,6 +148,7 @@ class OpenAICompatiblePresetLLM:
             },
             method="POST",
         )
+        req._ssrf_allow_private = self._allow_private
         with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_seconds) as resp:
             try:
                 raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
@@ -209,11 +202,11 @@ class OpenAICompatiblePresetLLM:
                     except Exception:
                         pass
                     raise RuntimeError(f"LLM HTTP 错误 {retry_exc.code}: {retry_exc.reason}") from retry_exc
-                except (urllib_error.URLError, TimeoutError, OSError) as retry_exc:
+                except (urllib_error.URLError, TimeoutError, OSError, HTTPException) as retry_exc:
                     raise RuntimeError(f"LLM 请求失败：{retry_exc}") from retry_exc
             else:
                 raise RuntimeError(f"LLM HTTP 错误 {exc.code}: {detail}") from exc
-        except (urllib_error.URLError, TimeoutError, OSError) as exc:
+        except (urllib_error.URLError, TimeoutError, OSError, HTTPException) as exc:
             raise RuntimeError(f"LLM 请求失败：{exc}") from exc
 
         try:
@@ -307,6 +300,8 @@ def deterministic_preset_guardrails(
 
     if not _PRESET_ID_RE.match(clean_id):
         reasons.append("preset_id 格式不合法，须为 3-64 位字母、数字、下划线或短横线。")
+    elif clean_id.lower() == "none":
+        reasons.append("preset_id「none」为系统保留标识（表示未命中任何固定答案），请更换其他 ID。")
 
     if len(clean_title) < 2:
         reasons.append("标题不能为空且至少包含 2 个字符。")
@@ -417,7 +412,7 @@ def _build_fallback_proposal(question: str, staff_reply: str, catalog: PresetCat
 
 def _normalize_generated_preset_id(raw_id: str, question: str, staff_reply: str, catalog: PresetCatalog) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_id.strip().lower()).strip("_")
-    if len(cleaned) < 3 or not _PRESET_ID_RE.match(cleaned):
+    if len(cleaned) < 3 or cleaned == "none" or not _PRESET_ID_RE.match(cleaned):
         return _make_fallback_preset_id(question, staff_reply, catalog)
     cleaned = cleaned[:64]
     if catalog.get_by_id(cleaned) is None:

@@ -2638,6 +2638,111 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_recover_stale_processing_skips_pending_promoted_batch_during_commit_dispatch(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                clock = FakeClock()
+                store = SupportStore(
+                    Path(tmp) / "promoted_race.db",
+                    merge_enabled=False,
+                    max_preempts=0,
+                    clock=clock,
+                )
+                triage1_entered = asyncio.Event()
+                release_triage1 = asyncio.Event()
+                dispatch1_entered = asyncio.Event()
+                release_dispatch1 = asyncio.Event()
+                batch2_triage_count = [0]
+                batch2_saw_case: list[bool] = []
+                committed_order: list[str] = []
+
+                async def staged_triage(outcome):
+                    text = outcome.batch.merged_text or ""
+                    if text == "第一条消息":
+                        triage1_entered.set()
+                        await release_triage1.wait()
+                    elif text == "第二条排队消息":
+                        batch2_triage_count[0] += 1
+                        active_case = store.get_latest_active_staff_case("gh_lib", "o_prom_race")
+                        batch2_saw_case.append(active_case is not None)
+                    return text
+
+                async def staged_commit(outcome, plan):
+                    if plan == "第一条消息":
+                        dispatch1_entered.set()
+                        await release_dispatch1.wait()
+                        store.create_staff_case(
+                            account_id="gh_lib",
+                            reader_id="o_prom_race",
+                            summary="第一条工单",
+                            latest_message="第一条消息",
+                            source_batch_id=outcome.batch.batch_id,
+                        )
+                    committed_order.append(str(plan))
+
+                pipeline = SupportPipeline(
+                    store,
+                    triage_fn=staged_triage,
+                    commit_handler=staged_commit,
+                    stale_processing_grace_seconds=5.0,
+                    purge_interval_seconds=0.0,
+                )
+                await pipeline.start()
+                try:
+                    p1 = {
+                        "to_user": "gh_lib",
+                        "from_user": "o_prom_race",
+                        "msg_type": "text",
+                        "msg_id": "prom_r1",
+                        "content": "第一条消息",
+                    }
+                    p2 = {
+                        "to_user": "gh_lib",
+                        "from_user": "o_prom_race",
+                        "msg_type": "text",
+                        "msg_id": "prom_r2",
+                        "content": "第二条排队消息",
+                    }
+                    r1 = pipeline.ingest_sync(p1)
+                    await pipeline.process_ingest_side_effects(r1, p1)
+                    await asyncio.wait_for(triage1_entered.wait(), timeout=2.0)
+
+                    r2 = pipeline.ingest_sync(p2)
+                    self.assertEqual(r2.batch.status, "queued")
+                    await pipeline.process_ingest_side_effects(r2, p2)
+
+                    # Advance clock well past stale_processing_grace_seconds before Batch #1 commits.
+                    clock.advance(30.0)
+                    release_triage1.set()
+                    await asyncio.wait_for(dispatch1_entered.wait(), timeout=2.0)
+
+                    # Batch #2 is now `processing` in SQLite, but guarded by _pending_promoted_batches.
+                    self.assertEqual(store.get_batch(r2.batch.batch_id).status, "processing")
+                    self.assertIn(r2.batch.batch_id, pipeline._pending_promoted_batches)
+
+                    # Stale recovery running mid-dispatch MUST skip the pending promoted batch!
+                    respawned = await pipeline.recover_stale_processing_now()
+                    self.assertEqual(respawned, 0)
+                    await asyncio.sleep(0.03)
+                    self.assertEqual(batch2_triage_count[0], 0)
+
+                    # Release Batch #1 dispatch -> Batch #2 spawns once AFTER Batch #1 commits and sees its state.
+                    release_dispatch1.set()
+                    await pipeline.wait_for_idle(timeout=2.0)
+                    self.assertEqual(committed_order, ["第一条消息", "第二条排队消息"])
+                    self.assertEqual(batch2_triage_count[0], 1)
+                    self.assertEqual(batch2_saw_case, [True])
+                    self.assertEqual(pipeline._pending_promoted_batches, set())
+
+                    # Verify stop() clears _pending_promoted_batches even if populated.
+                    pipeline._pending_promoted_batches.add(999999)
+                finally:
+                    await pipeline.stop()
+                    self.assertEqual(pipeline._pending_promoted_batches, set())
+                    store.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

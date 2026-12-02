@@ -941,6 +941,173 @@ class ResponderHotReloadTests(unittest.TestCase):
         )
         self.assertTrue(any("手机号" in r for r in tab_bad))
 
+    def test_url_regex_blocks_adjacent_pii_and_reserved_none_preset_id(self) -> None:
+        catalog = PresetCatalog.from_corpus_dir(Path("rag-poc/corpus"))
+
+        # 1) URL immediately followed by Chinese text or comma + phone / email / student ID MUST NOT bypass PII checks.
+        for body, expected_token in (
+            ("详见https://www.lib.stu.edu.cn/guide请联系13812345678咨询", "手机号"),
+            ("参考https://www.lib.stu.edu.cn/guide,personal.reader@gmail.com发送邮件", "邮箱"),
+            ("详情见https://www.lib.stu.edu.cn/guide学号2023102488核实", "学号"),
+            ("详见https://www.lib.stu.edu.cn/guide,13812345678", "手机号"),
+        ):
+            reasons = deterministic_preset_guardrails(
+                mode="create",
+                target_preset_id="",
+                preset_id="preset_url_pii_bypass",
+                title="借阅指南测试",
+                aliases=["借阅指南测试"],
+                applicability="仅用于测试 URL 紧邻敏感信息拦截。",
+                body=body,
+                catalog=catalog,
+            )
+            self.assertTrue(
+                any(expected_token in r for r in reasons),
+                f"expected {expected_token!r} rejection for {body!r}, got {reasons}",
+            )
+
+        # 2) Valid URL containing 8+ digits followed immediately by Chinese punctuation MUST still pass.
+        valid_url_reasons = deterministic_preset_guardrails(
+            mode="create",
+            target_preset_id="",
+            preset_id="preset_url_valid_digits",
+            title="电子资源访问说明",
+            aliases=["电子资源访问说明"],
+            applicability="仅适用于咨询校外访问图书馆电子资源入口与规则。",
+            body="请访问https://www.lib.stu.edu.cn/article-20260101.html，按页面说明使用校园统一身份认证登录。",
+            catalog=catalog,
+        )
+        self.assertEqual(valid_url_reasons, [])
+
+        # 3) Reserved preset_id 'none' (any case) MUST be rejected deterministically and avoided by proposal normalizer.
+        for bad_id in ("none", "None", "NONE"):
+            none_reasons = deterministic_preset_guardrails(
+                mode="create",
+                target_preset_id="",
+                preset_id=bad_id,
+                title="常规服务咨询",
+                aliases=["常规服务咨询"],
+                applicability="仅适用于读者咨询常规公开服务流程说明。",
+                body="请登录图书馆主页查看常规服务指南与开放时间。",
+                catalog=catalog,
+            )
+            self.assertTrue(
+                any("保留" in r and "none" in r.lower() for r in none_reasons),
+                f"expected reserved-none rejection for {bad_id!r}, got {none_reasons}",
+            )
+
+        proposal = generate_preset_proposal(
+            question="怎么借阅期刊？",
+            staff_reply="请携带校园卡到现刊阅览室按规定登记借阅。",
+            catalog=catalog,
+            llm_fn=lambda _s, _u: {
+                "mode": "create",
+                "target_preset_id": "",
+                "preset_id": "none",
+                "title": "期刊借阅规则",
+                "aliases": ["期刊借阅"],
+                "applicability": "仅适用于读者咨询图书馆现刊借阅基本规则。",
+                "body": "请携带校园卡到现刊阅览室按规定登记借阅。",
+                "note": "",
+            },
+        )
+        self.assertNotEqual(proposal.preset_id.lower(), "none")
+        self.assertTrue(proposal.preset_id.startswith("preset_draft_"))
+
+    def test_openai_compatible_preset_llm_ssrf_pinning_env_allow_private_and_http_exception(self) -> None:
+        import http.client
+        import io
+        import socket
+        from urllib import error as urllib_error
+
+        # 1) DNS rebinding to loopback is blocked at connection time.
+        with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "0"}, clear=False):
+            rebind_client = OpenAICompatiblePresetLLM(
+                api_base="https://rebind.example.com/v1",
+                api_key="sk-test",
+                model="test-chat",
+                timeout_seconds=3.0,
+            )
+            fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+            with (
+                patch("support_backend.shared.socket.getaddrinfo", return_value=fake_dns),
+                patch("support_backend.shared.socket.create_connection") as mock_connect,
+            ):
+                with self.assertRaises(RuntimeError) as ctx_ssrf:
+                    rebind_client.complete_json("sys", "usr")
+            self.assertIn("LLM 请求失败", str(ctx_ssrf.exception))
+            mock_connect.assert_not_called()
+
+        # 2) Explicit env SUPPORT_ALLOW_PRIVATE_MODEL_URLS=1 works even when os.environ sets it to 0.
+        class OkHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                encoded = json.dumps(
+                    {"choices": [{"message": {"content": '{"passed": true}'}}]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), OkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "0"}, clear=False):
+                env_client = OpenAICompatiblePresetLLM(
+                    env={
+                        "RAG_LLM_API_BASE": f"http://127.0.0.1:{port}/v1",
+                        "RAG_LLM_API_KEY": "sk-local",
+                        "RAG_LLM_MODEL": "local-chat",
+                        "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "1",
+                    },
+                    timeout_seconds=3.0,
+                )
+                self.assertTrue(env_client.is_configured)
+                self.assertEqual(env_client.complete_json("sys", "usr"), {"passed": True})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 3) http.client.HTTPException (IncompleteRead / BadStatusLine) becomes RuntimeError on both initial & retry.
+        llm = OpenAICompatiblePresetLLM(
+            api_base="https://api.example.com/v1",
+            api_key="sk-test",
+            model="test-chat",
+            timeout_seconds=3.0,
+        )
+        for exc_obj in (
+            http.client.IncompleteRead(b"partial"),
+            http.client.BadStatusLine("garbage"),
+        ):
+            with patch("support_backend.preset_workflow._NO_REDIRECT_OPENER.open", side_effect=exc_obj):
+                with self.assertRaises(RuntimeError) as ctx_init:
+                    llm.complete_json("sys", "usr")
+            self.assertIn("LLM 请求失败", str(ctx_init.exception))
+
+        err_400 = urllib_error.HTTPError(
+            "https://api.example.com/v1/chat/completions",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b"response_format json_object unsupported"),
+        )
+        with patch(
+            "support_backend.preset_workflow._NO_REDIRECT_OPENER.open",
+            side_effect=[err_400, http.client.IncompleteRead(b"truncated")],
+        ):
+            with self.assertRaises(RuntimeError) as ctx_retry:
+                llm.complete_json("sys", "usr")
+        self.assertIn("LLM 请求失败", str(ctx_retry.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
