@@ -1,0 +1,51 @@
+# 管理后台、权限体系与前端规范
+
+后台路由位于 `/dashboard/*`，由自建后端纯服务端渲染（零前端框架、严苛 SHA-256 CSP、仅允许 HTTPS 公开源、响应 `Cache-Control: no-store`）。
+
+## 1. 认证与细粒度 RBAC
+
+- **登录方式**：`/dashboard/login`（`HttpOnly; Secure; SameSite=Lax` Session Cookie）并兼容 `Authorization: Basic`；环境变量 `SUPPORT_DASHBOARD_ADMIN_PASSWORD` 保留为兜底超级管理员。
+- **安全护栏**：PBKDF2-HMAC-SHA256 在线程与存储锁外校验（防阻塞事件循环），含哑哈希防用户名枚举与按 IP/账号 LRU 限流；所有表单变更强制校验同源 `Origin`。
+- **独立馆员账号与权限位**（`dashboard_users` / `dashboard_sessions`）：管理员可在 `/dashboard/users` 增删改账号、启停与重置密码，按需勾选 5 项权限：
+  - `view_workbench`：访问馆员工作台与只读服务监控页
+  - `reply_reader`：通过面板直连 `custom/send` 回复读者
+  - `close_case`：手工结案工单
+  - `draft_preset`：创建/编辑 `1.*` 模板草稿
+  - `review_preset`：审核并热发布 `1.*` 模板
+- 所有回复、结案、草稿与审核动作均记录 `operator_username`。
+
+## 2. 馆员工作台、工单三态与直连回复
+
+- **工单三态**：
+  - `open`：待回复（默认视图仅展示未结案，支持切换「显示全部」查看全部工单）；
+  - `replied`：馆员已回复、等待读者反馈（脱离默认待回复队列；同主题追问自动翻回 `open`，简短致谢或超 24h 无追问自动结案为 `auto:reader_ack` / `auto:timeout`）；
+  - `closed`：已结案（72h 内同主题追问可由决策模型语义识别后自动重开）。
+- **面板直连回复**：支持工单与 48h 内私信流直接补答；前端仅传 `case_id` / `event_seq`（绝不暴露 OpenID），后端实时计算 48h 窗口与 `x/5` 客服消息额度，超窗或满额提示改走公众号后台。馆员回复不受自动回复灰度白名单门控。
+- **自动模板草稿扫描**：每次馆员回复后，后台异步调用 `preset_workflow` 评估回复是否含可复用公共知识，自动生成待审 `1.*` 草稿。
+
+## 3. `1.*` 标准模板 AI 双审与热重载（`/dashboard/presets`）
+
+- **运行时叠加层**：只读仓库 `rag-poc/corpus/` 保持不动；已发布模板原子写入 `SUPPORT_DYNAMIC_PRESETS_DIR`（默认 `/var/lib/private/wechat-relay/presets/`），文件名带 `preset_id` 防同名覆盖。`PresetCatalog` 合并加载（同 `preset_id` 动态优先）并即刻热刷新运行时 `SupportResponder`。
+- **AI 生成与合并**：支持新建（`create`）或并入已有同类模板（`merge`，展示新旧 Diff）。
+- **双审门控**：发布前依次通过确定性护栏（别名冲突、单字泛化词、手机号/邮箱/学号/个案措辞检查）+ 独立 AI 审核器复核；同时以 `asyncio.Lock` 与 `preset_drafts` 乐观锁防止并发覆盖或绕过驳回。
+
+## 4. 浏览器桌面通知与实时提醒（`notifications.py`）
+
+- **增量轮询接口**：`GET /dashboard/notifications/poll`（要求管理员或 `view_workbench`，严格脱敏不返回 OpenID/`account_id`），同时跟踪两路游标：
+  1. **人工回复提醒**（`after_id` -> `staff_case_messages.item_id`）：仅推送仍为 `open` 的读者消息，自动归类「紧急事项 / 智能客服兜底 / 需人工跟进 / 读者追问 / 待人工回复」。
+  2. **服务宕机告警**（`after_monitor_id` -> `monitor_alerts`）：仅在内置依赖首次转入 `down` 且无备用模型候选兜底时触发，跳转 `/dashboard/admin/monitor`。
+- **前端体验**：侧边栏常驻通知开关与测试按钮；支持 `Notification` API 时弹窗（紧急项 `requireInteraction: true`），不支持或被拒时降级为页内 Toast 与侧边栏待办角标；通过 `localStorage` + `tag` 实现多标签去重与游标防倒退，点击直达对应工单并自动展开。
+
+## 5. 「阅览室」视觉规范与宋体子集
+
+- **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`228px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
+- **样式与字体挂载**：样式位于 [docs/dashboard-demo/dashboard.css](dashboard-demo/dashboard.css)，自托管 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）位于 `docs/dashboard-demo/fonts/`，由 `wechat-relay.service` 只读挂载至 `/srv/wechat-relay/`。动态读者文本强制使用无衬线字体，避免缺字混排。
+- **新增标题文案后重建字体子集**：
+  ```bash
+  uv run --with fonttools --with brotli python docs/dashboard-demo/fonts/build_font_subset.py
+  ```
+- **截图回归工具**：
+  ```bash
+  uv run python docs/dashboard-demo/render_snapshots.py .tmp/snapshots
+  docs/dashboard-demo/shoot.sh .tmp/snapshots 1440 900
+  ```

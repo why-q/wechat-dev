@@ -1,0 +1,44 @@
+# 模型配置、协议路由与并发控制
+
+模型端点、密钥、推理强度与业务槽位主备链统一收口至受限配置文件 `/var/lib/private/wechat-relay/models.json`（权限 `0600`，可用 `SUPPORT_MODELS_CONFIG_PATH` 覆盖），由管理员在 `/dashboard/admin/models` 热管理、免重启生效。
+
+> [!NOTE]
+> 新部署默认无模型冷启动（`deploy/wechat-relay.env.example` 已移除模型端点与密钥变量），管理员在后台录入后即刻生效；代码层仍保留旧环境变量派生兼容入口。
+
+## 1. 配置文件结构（`models.json`）
+
+- **`providers[]`**：`id`、`name`、`protocol`（`openai_chat` | `openai_responses` | `systemone`）、`base_url`、`api_key`、`default_timeout_seconds`、`max_concurrency`（默认 `2`，范围 `1..64`）、`enabled`。
+- **`models[]`**：`id`、`name`、`provider_id`、`model_name`、`capabilities`（`chat` / `decision` / `embedding`）、`reasoning_effort`（`default` | `none` | `low` | `medium` | `high`）、`reasoning_style`（`openai_reasoning_effort` | `deepseek_thinking` | `none`）、`timeout_seconds`、`temperature`、`enabled`。
+- **`slots`**（每个业务槽位配置 `primary` + `fallbacks[]`）：
+  - `tier1_decision`：Tier 1b 决策与工单续接（支持 `systemone` + `openai_chat` + `openai_responses` 跨协议混排回退）
+  - `tier2_rag_chat`：Tier 2 检索合成与澄清生成
+  - `preset_workflow`：`1.*` 模板草稿生成与 AI 双审
+  - `eval_judge`：评测 `--judge` 语义裁判
+  - `rag_embedding`：向量检索与建库（**严禁跨不同 `model_name` 运行时回退**，仅允许同模型镜像线路，保护 `index_v2` 向量空间一致）
+
+## 2. 统一调用与故障转移（`llm_client.py` / `model_config.py`）
+
+- **协议支持**：
+  - `openai_chat` / `openai_responses`：基于官方 `openai` Python SDK 调用；自动规范化结尾路径，遇 `400/422` 不支持推理参数或 `temperature` 时渐进剥离降级重试一次。
+  - `systemone`：对接 `/v1/systemone` 多题 `Choice` 协议；超时或报错时无缝回退至槽位中的 `openai_chat` / `openai_responses` 候选，以结构化 JSON 完成同等决策。
+- **并发闸门与退避重试**：
+  - 按 `(origin, api_key_hash)` 共享 `_DynamicConcurrencyGate`（上限取提供商 `max_concurrency`，环境变量 `SUPPORT_LLM_MAX_CONCURRENCY` 兜底），线上客服、评测与模板工作流共享限流。
+  - 多候选槽位优先切换备用候选；全部候选遇瞬态失败（`429`/`502`/`503`/`504`）后锁外退避重试（尊重 `Retry-After`）。
+  - 单候选槽位遇 `timeout` / 传输异常增加 1 次短退避重试（决策 `0.5s`、对话与向量 `1.0s`）。
+- **精准错误码透出**：全链路保留上游原因码（`DecisionClientError.reason_code`、`KnowledgeError.full_code`、`TriagePlan.*_error_code`），供日志与评测诊断区分真实业务兜底与上游异常。
+
+## 3. 安全护栏
+
+- **密钥隔离**：前端与接口永不明文回显 `api_key`（仅展示掩码）；留空编辑仅在 `base_url` 主机与协议未变更时沿用旧 Key，跨主机或换协议必须重填 Key，防止窃取。
+- **SSRF 防护**：默认拒绝内网/环回地址及 IDNA 绕过，禁用 HTTP 重定向；仅接入校内私有模型服务时才开启 `SUPPORT_ALLOW_PRIVATE_MODEL_URLS=true`。
+
+## 4. 后台管理与建库命令
+
+- 管理页面 `/dashboard/admin/models` 按「服务提供商 → 模型列表 → 业务模型路由」组织，支持留空 ID 自动生成 slug、新增模型时内联创建自定义提供商及单模型一键连通测试。
+- 命令行重建 `0.*` 索引默认自动探测 `models.json`：
+  ```bash
+  rag-poc/.venv/bin/python -m support_backend build-index \
+    --corpus rag-poc/corpus \
+    --index-dir rag-poc/index_v2 \
+    --models-config /var/lib/private/wechat-relay/models.json
+  ```

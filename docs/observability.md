@@ -1,0 +1,31 @@
+# 服务监控与结构化运行日志
+
+## 1. 内置服务与 API 监控（`/dashboard/admin/monitor`）
+
+模块：[monitor.py](../support_backend/monitor.py)、[dashboard_monitor.py](../support_backend/dashboard_monitor.py)。
+
+- **权限**：管理员全权限（可手动探活/深度验证）；拥有 `view_workbench` 权限的馆员可只读查看状态页与 `/dashboard/admin/monitor/status`。
+- **监控对象（仅 8 项内置依赖，不开放自定义 URL 以防 SSRF）**：
+  - **外部 API**：`wechat_api`（微信 Token + `get_api_domain_ip`）、`decision_api`（Tier 1b 决策）、`rag_llm_api`（Tier 2 对话）、`rag_embedding_api`（Tier 2 向量）、`cloud_hosting`（云托管 `/healthz`，配置 `WECHAT_CLOUD_HOSTING_URL` 时启用）。
+  - **本地组件**：`sqlite_store`（连接/可写/`PRAGMA quick_check`）、`rag_index`（运行时 `index_v2` 与预设状态）、`relay_pipeline`（调度协程、积压批次与近 24h 发信失败）。
+- **四态与轮询**：状态分为 `ok` / `degraded` / `down` / `unconfigured`。后台默认每 `300s`（`SUPPORT_MONITOR_INTERVAL_SECONDS`）执行轻量探活，历史存入 `service_health_checks` 表并默认留存 `14` 天（`SUPPORT_MONITOR_RETENTION_DAYS`）。
+- **深度验证与通知联动**：管理员可触发单服务或全部 AI 的真实最小推理探测（兼容 `openai_chat`、`openai_responses` 与 `systemone`）。依赖首次转入 `down` 且对应模型槽位无备用候选兜底时，自动通过 `/dashboard/notifications/poll` 推送浏览器宕机告警。
+
+## 2. 四级结构化运行日志（`/dashboard/admin/logs`）
+
+模块：[runtime_logs.py](../support_backend/runtime_logs.py)、[dashboard_logs.py](../support_backend/dashboard_logs.py)，仅管理员可访问。
+
+### 日志分级语义
+
+| 等级 | 定位 | 典型记录 |
+|---|---|---|
+| `info` | 重要信息流 | 带 `flow_stage` 标注的消息全链路（入站 → Filter → 合批/抢占 → Tier 1/2 → 工单流转 → 出站/影子）、模型主备接管、索引热重载、模板发布、登录审计 |
+| `debug` | 详细上下文 | 去重判定、合批参数、Tier 1b 各题置信度、Tier 2 召回块与相似度、槽位耗时、探活心跳 |
+| `warning` | 可恢复告警 | 单候选失败重试、超时降级、微信非 0 `errcode`、云托管头拒收、登录限流、依赖 `degraded`、预设审核拦截 |
+| `error` | 严重故障 | 槽位候选耗尽、Triage/Commit 崩溃、索引重建失败、`manifest.json` 损坏、依赖 `down`、未捕获 HTTP 500 |
+
+### 存储、脱敏与检索导出
+
+- **存储与清理**：写入 SQLite `system_logs` 表（同步落盘防丢日志，无库时退回 500 条内存环形缓冲），并桥接 `uvicorn.error` 与 `support_backend` 标准库 logger。默认留存普通日志 `7` 天（`SUPPORT_LOG_RETENTION_DAYS`）、`debug` 日志 `3` 天（`SUPPORT_LOG_DEBUG_RETENTION_DAYS`）、总上限 `50,000` 条（`SUPPORT_LOG_MAX_ROWS`），随 `SupportPipeline.purge_expired_now()` 自动清理。
+- **隐私脱敏**：永不落盘明文 OpenID、私信正文、密钥、Token、Cookie 或 URL query；误入的 OpenID 自动转为不可逆短哈希 `r#<8hex>`。
+- **检索与导出**：支持按等级、模块、时间窗、关键词筛选，点击 `seq`/`batch`/`case` 一键串联追踪整条消息链路，支持 5 秒可开关实时增量刷新（`/dashboard/admin/logs/feed`）及受 CSRF 保护的清理（`/dashboard/admin/logs/purge`）。操作栏与链路追踪横幅均支持按当前筛选条件导出 **JSONL / CSV（UTF-8 BOM + 防公式注入）/ TXT**（`/dashboard/admin/logs/export`，单次上限 10,000 条）。

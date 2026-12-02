@@ -1,166 +1,111 @@
-# 汕头大学图书馆公众号 AI 客服后端与云托管转发管道
+# 汕头大学图书馆公众号 AI 客服系统
 
-本项目为汕头大学图书馆微信公众号/服务号 AI 自动客服与工单转接系统，采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
+本项目为汕头大学图书馆微信公众号/服务号 AI 自动客服、工单协同与运维评测系统，采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
 
-- **微信云托管入口（[app.py](app.py) / [Dockerfile](Dockerfile)）**：只负责接收微信云托管消息推送（`/wechat`，含 `CheckContainerPath` 探测），以最小 `2` 项环境变量配置同步转发到自建服务器，不运行大模型检索也不存储读者数据。
-- **自建服务器后端（[relay_receiver.py](relay_receiver.py) + [support_backend/](support_backend/)）**：运行于 `wechat-relay.service`（Nginx HTTPS 域名 `wechat-dev.997881.xyz`），完成来源头校验、Filter 预分类、SQLite WAL 持久化（`SCHEMA_VERSION=4`）、即时抢占 / 可选防抖合并、Tier 1 精确别名与 `/v1/systemone` 决策路由、Tier 2 仅 `0.` 公开语料 RAG 引用生成、单次澄清上限、紧急热线/`Fallback` 馆员待办兜底，以及直连微信客服消息 API（`custom/send`）回复。
+- **微信云托管入口（[app.py](app.py) / [Dockerfile](Dockerfile)）**：仅负责接收微信 `/wechat` 推送（含 `CheckContainerPath` 探测），以最小 `2` 项环境变量同步转发至自建后端，不运行大模型也不存储读者数据。
+- **自建服务器全栈（[relay_receiver.py](relay_receiver.py) + [support_backend/](support_backend/)）**：运行于 `wechat-relay.service`（Nginx HTTPS 域名 `wechat-dev.997881.xyz`），承载前置过滤、SQLite WAL（`SCHEMA_VERSION=7`）、即时抢占/防抖调度、Tier 1 别名与多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、直连微信 `custom/send` 回发，以及含 RBAC、工单直复、模板双审、RAG 文档库、模型热配、评测工作台、服务监控与四级日志的完整后台。
 
 > [!NOTE]
-> 早期直接在云托管内运行 `RagResponder` 的方案及旧单机服务（`wechat-dev-test.service`）仅保留作应急回滚；离线 PoC CLI 说明见 [rag-poc/README.md](rag-poc/README.md)。
+> 旧单机回滚服务（`wechat-dev-test.service`）与离线 PoC CLI（[rag-poc/README.md](rag-poc/README.md)）仅保留作应急回滚与参考，不参与日常流量。
 
----
-
-## 核心架构与请求链路
+## 核心架构
 
 ```mermaid
 flowchart LR
     U(["读者公众号私信"]) --> WX["微信云托管 /wechat · app.py"]
     WX -->|"HTTPS POST + Bearer Token"| NG["Nginx · wechat-dev.997881.xyz"]
     NG -->|"127.0.0.1:8090"| RL["relay_receiver.py"]
-    RL --> HDR["来源头校验 x-wx-* & JSONL 审计"]
-    HDR --> FLT["前置过滤 · 5 类分流"]
+    RL --> FLT["前置过滤 · 7 类分流"]
     FLT -->|"unsupported / invalid"| IGN(["仅入库审计"])
-    FLT -->|emergency| EMG["立即写 staff_cases + 热线回复"]
-    FLT -->|feedback| FB["立即写 feedback_records + 回执"]
-    FLT -->|question| MRG["即时抢占 / 可选防抖合批"]
-    MRG -->|已有未结待办且同事项| APP(["追加待办等待人工"])
-    MRG -->|新问题| T1["Tier 1a 1.* 精确别名 -> Tier 1b /v1/systemone"]
-    T1 -->|未直接命中| T2["Tier 2 0.* index_v2 RAG & 可核对引用"]
-    T1 & T2 -->|"staff_action / 缺证据 / 2次澄清"| FBK["写 staff_todo + 兜底模板"]
-    T1 -->|unknown| UNK["仅回复兜底模板"]
-    EMG & FB & T1 & T2 & FBK & UNK --> OUT["custom/send 直连实发或 shadow 审计"]
+    FLT -->|greeting| GRT["零延迟直返问候"]
+    FLT -->|emergency| EMG["写 emergency 工单 + 热线回复"]
+    FLT -->|feedback| FB["写 feedback_records + 回执"]
+    FLT -->|question| T1["调度合批 -> Tier 1a 1.* 别名 -> Tier 1b 决策/工单续接"]
+    T1 -->|未直接命中| T2["Tier 2 0.* 向量检索 RAG & 可核对引用"]
+    T1 & T2 -->|"需人工 / 无依据 / 2次澄清"| FBK["先建 staff_todo + 兜底模板"]
+    GRT & EMG & FB & T1 & T2 & FBK --> OUT["custom/send 实发或 shadow 审计"]
+    OUT <--> DASH["HTTPS 管理后台 /dashboard/*"]
 ```
-
----
 
 ## 目录结构
 
 | 路径 | 职责 |
 |---|---|
-| [app.py](app.py) | 微信云托管入口；检测到 `WECHAT_FORWARD_URL` 且无 `WECHAT_TOKEN` 时自动进入纯转发模式。 |
-| [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 服务：Bearer 鉴权、`x-wx-*` 校验、JSONL 备份、`/relay/send-test` 与 `/relay/support/*` 管理接口。 |
-| [support_backend/dashboard.py](support_backend/dashboard.py) | HTTPS-only server-rendered librarian inbox and administrator operations/allowlist UI. |
-| [support_backend/schema.py](support_backend/schema.py) | SQLite DDL（`SCHEMA_VERSION=4`）与序列化工单/批次/澄清快照结构。 |
-| [support_backend/db.py](support_backend/db.py) | 线程安全 SQLite WAL 存储（`inbound_events`、`merge_batches`、`staff_cases`、`feedback_records`、`clarification_states`、`triage_runs`、`outbound_replies`、`auto_reply_allowlist`）。 |
-| [support_backend/filters.py](support_backend/filters.py) | 前置消息分类器（含灰度口令 `gray_enroll`）及 `Same Unresolved Staff Case?` 未结工单续接判定。 |
-| [support_backend/pipeline.py](support_backend/pipeline.py) | 异步调度器：支持默认即时抢占重跑（`SUPPORT_MERGE_ENABLED=false`）与传统 3s/10s 防抖模式（`true`）、重启恢复及白名单发信。 |
-| [support_backend/presets.py](support_backend/presets.py) | 解析 `1.*.md` YAML frontmatter、`NFKC` 归一化整句匹配与别名冲突检查。 |
-| [support_backend/decision_client.py](support_backend/decision_client.py) | `decision-model-preview` `/v1/systemone` HTTP 客户端（默认超时 `3.0s`）。 |
-| [support_backend/knowledge.py](support_backend/knowledge.py) | 仅收录 `0.*.md` 的建库 CLI（`rag-poc/index_v2/`）、段落/小节元数据保留、NLTK 单硬链隔离及可核对长短引用格式化。 |
-| [support_backend/responder.py](support_backend/responder.py) | Tier 1a -> Tier 1b -> Tier 2 -> 澄清上限与待办兜底编排，`generation` 提交屏障前只计算、提交后写库发信。 |
-| [support_backend/shared.py](support_backend/shared.py) | 环境变量解析、UTF-8 边界截断与日志脱敏公共辅助函数。 |
-| [rag-poc/](rag-poc/) | 语料库（11 份文档：`0.*` 5 份、`1.*` 3 份、`9.*` 3 份）、`uv.lock` 运行环境及离线 PoC CLI。 |
-| [data/Questions.md](data/Questions.md) | 脱敏整理的近一个月公众号私信样本（86 条；运行期原始 `relay-events.jsonl` 等仍忽略）。 |
-| [deploy/](deploy/) | Nginx 反代配置（[nginx-wechat-dev-test.conf](deploy/nginx-wechat-dev-test.conf)）与服务器环境模板（[wechat-relay.env.example](deploy/wechat-relay.env.example)）。 |
-| [docs/](docs/) | 设计蓝图、各阶段实施文档与数据集规划（详见下文文档索引）。 |
-
----
+| [app.py](app.py) | 微信云托管极简转发入口（含连续 3 次转发失败静态维护兜底与备用 `/sync/articles`） |
+| [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 主服务：Token 鉴权、`x-wx-*` 校验、元数据审计日志与 `/relay/*` 接口 |
+| [support_backend/](support_backend/) | 核心业务模块：SQLite 存储（`schema.py`/`db.py`）、过滤与调度（`filters.py`/`pipeline.py`）、问答与检索（`presets.py`/`decision_client.py`/`knowledge.py`/`responder.py`）、模型路由（`model_config.py`/`llm_client.py`）、评测（`eval_*.py`）、语料清洗与热重载（`articles.py`/`obsidian_cleaner.py`/`rag_pipeline.py`）、监控与日志（`monitor.py`/`runtime_logs.py`）、通知（`notifications.py`）与后台页面（`dashboard*.py`） |
+| [rag-poc/](rag-poc/) | 静态基线语料（`corpus/`：`0.*` 5 份、`1.*` 3 份、`9.*` 3 份）、`uv.lock` 虚拟环境与离线 PoC CLI |
+| [data/](data/) | 脱敏真实样本（[Questions.md](data/Questions.md)）、60 题版本化评测集（[eval/eval_cases.v1.jsonl](data/eval/eval_cases.v1.jsonl)） |
+| [deploy/](deploy/) | Nginx 反代配置（[nginx-wechat-dev-test.conf](deploy/nginx-wechat-dev-test.conf)）与环境变量模板（[wechat-relay.env.example](deploy/wechat-relay.env.example)） |
+| [docs/](docs/) | 精简主题文档与后台共享样式/字体（[dashboard-demo/](docs/dashboard-demo/)） |
 
 ## 环境变量与部署
 
-### 1. 微信云托管（仅保留 2 项）
+### 1. 微信云托管（仅 2 项）
 
-在微信云托管绑定 GitHub 仓库（分支 `main`、端口 `8080`、路径 `/wechat`、消息格式 JSON）后，控制台只需配置：
+绑定仓库分支 `main`、端口 `8080`、路径 `/wechat`、消息格式 JSON 后，只需配置：
 
 ```ini
 WECHAT_FORWARD_URL=https://wechat-dev.997881.xyz/relay/wechat
-WECHAT_FORWARD_TOKEN=<与服务器 RELAY_AUTH_TOKEN 一致>
+WECHAT_FORWARD_TOKEN=<与服务器 RELAY_INGEST_TOKEN 或 RELAY_AUTH_TOKEN 一致>
 ```
 
-云托管端无需设置 `WECHAT_TOKEN`、`WECHAT_APP_ID`、`WECHAT_APP_SECRET`、`WECHAT_CLOUD_PUSH_ENABLED`、`WECHAT_AUTO_REPLY_ENABLED`、`DASHBOARD_ENABLED`、`WECHAT_CLOUD_EXPECTED_*` 或 `RAG_*`。
+### 2. 自建服务器（`/etc/wechat-relay.env`，权限 `0600`）
 
-### 2. 自建服务器（统一配置 `/etc/wechat-relay.env`）
+[wechat-relay.service](wechat-relay.service) 使用 `DynamicUser=yes` 与只读挂载，运行态数据落在 `/var/lib/private/wechat-relay/`。完整模板见 [deploy/wechat-relay.env.example](deploy/wechat-relay.env.example)：
 
-生产服务 [wechat-relay.service](wechat-relay.service) 使用 `DynamicUser=yes` 与只读挂载，并从唯一 `EnvironmentFile=/etc/wechat-relay.env`（权限 `0600`）读取全部密钥与运行参数；完整模板见 [deploy/wechat-relay.env.example](deploy/wechat-relay.env.example)：
-
-| 分组 | 关键环境变量 |
+| 分组 | 关键配置 |
 |---|---|
-| 转发鉴权与云来源校验 | `RELAY_AUTH_TOKEN`、`WECHAT_CLOUD_EXPECTED_SOURCE`、`WECHAT_CLOUD_EXPECTED_ENV`、`WECHAT_CLOUD_EXPECTED_APPID` |
-| 微信客服 API 凭证 | `WECHAT_APP_ID`、`WECHAT_APP_SECRET` |
-| 模型与向量检索 | 推荐统一在 `/dashboard/admin/models` 页面配置并落盘到 `models.json`（冷启动无模型配置，由管理员后台添加；`/etc/wechat-relay.env` 无需保留模型密钥） |
-| 调度与发信灰度开关 | `SUPPORT_AUTO_REPLY_ENABLED`、`SUPPORT_AUTO_REPLY_ALLOWLIST`、`SUPPORT_GRAY_ENROLL_KEYWORD`（默认为空关闭）、`SUPPORT_MERGE_ENABLED`（默认 `false`）、`SUPPORT_IMMEDIATE_MAX_PREEMPTS`（默认 `2`） |
-| Dashboard 鉴权与可信来源 | `SUPPORT_DASHBOARD_ADMIN_PASSWORD`、`SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD`、`SUPPORT_DASHBOARD_PUBLIC_ORIGIN` |
+| 转发鉴权与云来源校验 | `RELAY_INGEST_TOKEN` / `RELAY_ADMIN_TOKEN`（未拆分时回退 `RELAY_AUTH_TOKEN`）、`WECHAT_CLOUD_EXPECTED_SOURCE` / `ENV` / `APPID` |
+| 微信直连回发 | `WECHAT_APP_ID`、`WECHAT_APP_SECRET` |
+| AI 模型与路由 | 统一在 `/dashboard/admin/models` 录入并落盘至 `models.json`（`0600`），冷启动无需在 `.env` 配置模型密钥 |
+| 调度、灰度与续聊 | `SUPPORT_AUTO_REPLY_ENABLED`、`SUPPORT_AUTO_REPLY_ALLOWLIST`、`SUPPORT_GRAY_ENROLL_KEYWORD`、`SUPPORT_MERGE_ENABLED`（默认 `false`）、`SUPPORT_MAX_CONCURRENT_TRIAGE`（默认 `4`）、`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS`（默认 `259200`） |
+| 后台认证与公网源 | `SUPPORT_DASHBOARD_ADMIN_PASSWORD`、`SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD`、`SUPPORT_DASHBOARD_PUBLIC_ORIGIN` |
+| 监控与日志留存 | `SUPPORT_MONITOR_INTERVAL_SECONDS`（`300`）、`SUPPORT_MONITOR_RETENTION_DAYS`（`14`）、`SUPPORT_LOG_RETENTION_DAYS`（`7`）、`SUPPORT_LOG_DEBUG_RETENTION_DAYS`（`3`） |
 
-### 3. Dashboard 部署与权限
+## 核心路由一览
 
-设置管理员与普通馆员各自独立的 Basic Authentication 密码，并将公开 origin 固定为 `https://wechat-dev.997881.xyz`。配置值示例见环境模板；取消注释并替换密码后才会启用对应角色，未配置的角色返回 `404`。用户名固定为 `admin` 或 `librarian`。管理员可访问两个工作视图及白名单修改；普通馆员只能访问 `/dashboard/librarian`。Dashboard 不使用或暴露 `RELAY_AUTH_TOKEN`。
+- **管理后台（`/dashboard/*`，仅 HTTPS + Session Cookie / Basic Auth + 同源 `Origin` 校验）**：
+  - `/dashboard/login`：登录与会话管理
+  - `/dashboard/librarian`：馆员工作台（紧急置顶、待办/全部工单三态流转、48h 直连回复、私信补答与反馈）
+  - `/dashboard/admin`：管理员总览、运营图表、动态白名单与分诊审计纠偏
+  - `/dashboard/presets` & `/dashboard/users`：`1.*` 标准模板 AI 双审热重载、独立馆员账号与细粒度权限管理
+  - `/dashboard/admin/rag` & `/dashboard/admin/models`：四层 RAG 文档库可视化/上传分流热重载、多提供商模型与槽位主备配置
+  - `/dashboard/eval` & `/dashboard/admin/monitor` & `/dashboard/admin/logs`：分层评测工作台、内置依赖健康监控（馆员只读可见）、四级结构化运行日志与导出
+  - `/dashboard/notifications/poll`：脱敏增量轮询（人工待回复 + 服务宕机无备选告警）
+- **转发与运维接口（`/relay/*`，Bearer Token 鉴权；`GET /healthz` 公开探活）**：
+  - `POST /relay/wechat`、`GET /relay/events`、`POST /relay/send-test`
+  - `GET /relay/support/{overview,events,batches,feedbacks,cases,replies,triage-runs,allowlist,presets}`
+  - `POST /relay/support/{cases,cases/{id}/close,allowlist/remove,allowlist/clear,flush-due,purge-expired}`
+  - `POST /relay/articles/ingest`、`GET /relay/articles`
 
-Nginx 只将 `/dashboard/` 的 HTTP 请求重定向到 HTTPS；`/wechat`、`/healthz` 与现有 `/relay/*` 的 HTTP 行为保持不变，并反代 Dashboard 路径。应用还会校验 HTTPS scheme、精确 Host 与管理员表单的同源 `Origin`。Dashboard 响应设置 `no-store`、`strict-origin`（仅发送 origin，不发送路径），代理访问日志关闭。systemd 将共享样式只读挂载到 `support_backend/dashboard.css`，无需复制 demo CSS。请勿绕过 HTTPS 直接开放 `8090`。
-
-馆员页展示数据库中的读者私信，影子回复不会自动结案；此页不发送回复，也不结案工单。管理员页的动态名单支持新增与逐条删除，展示最近 200 条，较旧条目可按账户 ID 与 OpenID 精确删除。静态 `SUPPORT_AUTO_REPLY_ALLOWLIST` 仅显示计数，不会由界面修改。动态名单变化仅在实际白名单门控启用时影响实发资格；自动回复关闭时消息仍保持影子模式。
-
-### 4. 日常运维与重建 `0.` 索引
+## 日常运维与测试
 
 ```bash
-# 仅对 0.*.md 语料重建 Tier 2 向量索引（优先读取 models.json，也保留 --env-file 入口）
+# 重建 0.* 向量索引（自动读取 models.json，也支持 --env-file rag-poc/.env）
 rag-poc/.venv/bin/python -m support_backend build-index \
   --corpus rag-poc/corpus \
   --index-dir rag-poc/index_v2 \
   --models-config /var/lib/private/wechat-relay/models.json
-# 或离线载入 .env：
-# rag-poc/.venv/bin/python -m support_backend build-index --corpus rag-poc/corpus --index-dir rag-poc/index_v2 --env-file rag-poc/.env
 
-# 重启并检查线上主服务（改过 unit 文件时需先执行 sudo systemctl daemon-reload）
+# 重启服务并检查健康状态
 sudo systemctl restart wechat-relay.service
-curl -fsS -H "Authorization: Bearer $RELAY_AUTH_TOKEN" \
+curl -fsS -H "Authorization: Bearer $RELAY_ADMIN_TOKEN" \
   "https://wechat-dev.997881.xyz/relay/support/overview"
-```
 
----
-
-## 接口清单（[relay_receiver.py](relay_receiver.py) 与 [support_backend/dashboard.py](support_backend/dashboard.py)）
-
-除 `GET /healthz` 外，所有 `/relay/*` 接口均强制校验 `Authorization: Bearer <RELAY_AUTH_TOKEN>`；`/dashboard/*` 使用单独的角色密码与 HTTPS 校验：
-
-| 方法与路径 | 用途 |
-|---|---|
-| `GET /healthz` | 存活探针，返回 `ok` |
-| `POST /relay/wechat` | 接收云托管转发包、校验 `wx_headers`、写 JSONL 与 SQLite 并异步处理 |
-| `GET /relay/events` | 查看最近原始转发记录（`limit=1..100`） |
-| `POST /relay/send-test` | 按 `seq` 或 `to_user` 测试直连 `custom/send` |
-| `GET /relay/support/overview` | 运营汇总计数（脱敏：不含 OpenID 与正文） |
-| `GET /relay/support/events` / `batches` / `feedbacks` / `cases` / `replies` / `triage-runs` / `allowlist` | 分表结构化检索（支持 `limit=1..200` 及分类/状态筛选） |
-| `POST /relay/support/cases` / `cases/{case_id}/close` | 创建或结案馆员待办 |
-| `POST /relay/support/allowlist/remove` / `allowlist/clear` | 从动态灰度白名单移除指定 `reader_id` 或清空全部动态白名单 |
-| `POST /relay/support/flush-due` | 手工冲刷已到期 debounce 批次 |
-| `GET /relay/support/presets` | 查看已加载的 `1.` 固定答案及别名清单 |
-| `GET /dashboard/librarian` | 普通馆员与管理员查看实际读者私信；消息保持未结。 |
-| `GET /dashboard/admin` | 管理员查看 SQLite 运营汇总与动态白名单。 |
-| `POST /dashboard/admin/allowlist/add` / `allowlist/remove` | 管理员逐条新增或精确移除动态白名单，要求同源表单。 |
-| `GET /dashboard/static/dashboard.css` | 提供共享 demo 样式，不含业务数据。 |
-
----
-
-## 安全与数据边界
-
-- **只支持明文转发与直连直发**：云托管 `CheckContainerPath` 直接返回 `200 success` 不外发；自建后端校验 `RELAY_AUTH_TOKEN` 及 `x-wx-source` / `x-wx-env` / `x-wx-appid`。
-- **日志脱敏**：运行日志不打印 OpenID、消息正文、凭据或模型完整异常；发信错误仅保留 ASCII 安全 `errmsg`。
-- **Dashboard 隐私与权限**：每个角色使用独立 `SUPPORT_DASHBOARD_*_PASSWORD`；公开 origin 必须精确匹配 HTTPS `Host`，表单修改必须有同源 `Origin`。动态名单条目可能影响自动回复实发，环境变量静态名单只读；`/dashboard/librarian` 始终只读。
-- **灰度保护**：`SUPPORT_AUTO_REPLY_ALLOWLIST` 或 `SUPPORT_GRAY_ENROLL_KEYWORD` 任一非空时即启用白名单门控（仅允许静态白名单及通过环境变量口令持久化入组的 OpenID 真实调用微信客服 API；未配置口令时默认关闭且代码不硬编码口令），其余读者消息全链路处理并留痕于 `outbound_replies(status='shadow')`。
-- **原始数据留存**：`inbound_events` 自动写入 `7` 天过期基准 `expires_at_epoch`，所有 SQLite 文件（`/var/lib/private/wechat-relay/`）与 `.env` 均处于 `.gitignore` 与版本库之外。
-
----
-
-## 本地测试与回滚
-
-```bash
-# 完整支持层 + 云入口测试（含 llama-index 环境）
+# 运行全量单元测试与离线确定性评测
 rag-poc/.venv/bin/python -m unittest discover -s tests -v
-
-# rag-poc 离线 PoC CLI 测试
 PYTHONPATH=rag-poc rag-poc/.venv/bin/python -m unittest discover -s rag-poc/tests
+rag-poc/.venv/bin/python -m support_backend eval --layer deterministic --split all
 ```
-
-旧版单机服务 [wechat-dev-test.service](wechat-dev-test.service)（监听 `127.0.0.1:8000`、`location = /wechat`）仅作为应急回滚路径，不参与当前日常流量。
-
----
 
 ## 文档索引
 
-- 系统设计蓝图：[DESIGN.md](docs/DESIGN.md)
-- Step 1 · 云托管极简转发与自建环境收敛：[STEP1-CLOUD-FORWARD-PIPELINE.md](docs/STEP1-CLOUD-FORWARD-PIPELINE.md)
-- Step 2 · Filter、SQLite 与消息合并/即时抢占管道：[STEP2-FILTER-AND-MERGE-PIPELINE.md](docs/STEP2-FILTER-AND-MERGE-PIPELINE.md)
-- Step 3 · Tier 1 `/v1/systemone`、Tier 2 仅 `0.` 检索与澄清/兜底：[STEP3-TIER1-AND-TIER2-RAG.md](docs/STEP3-TIER1-AND-TIER2-RAG.md)
-- 数据集与评测规划：[RAG-DATASET-TEST-PLAN.md](docs/RAG-DATASET-TEST-PLAN.md)
-- 项目背景与演进决策记录：[BACKGROUND.md](BACKGROUND.md)、[PROGRESS.jsonl](PROGRESS.jsonl)
-- 历史参考（归档）：[rag-poc/README.md](rag-poc/README.md)
+- [系统架构与消息处理链路](docs/architecture.md) — 转发、Filter、调度合批、工单续接、Tier 1/2 RAG、Fallback 与 SQLite 表结构
+- [管理后台、权限体系与前端规范](docs/dashboard.md) — RBAC、直连回复、模板双审热重载、浏览器通知与阅览室视觉/字体规范
+- [模型配置、协议路由与并发控制](docs/model-config.md) — `models.json`、`openai_chat`/`openai_responses`/`systemone` 路由与限流退避
+- [全链路分层评测与样本回流](docs/evaluation.md) — 三层评测引擎、60 题基准集、`/dashboard/eval` 与只读脱敏导出
+- [服务监控与结构化运行日志](docs/observability.md) — 8 项内置依赖监控与四级脱敏日志检索/导出
+- [语料管理、公众号文章清洗与索引热重载](docs/knowledge-sync.md) — 语料三分法、`/dashboard/admin/rag`、Obsidian 清洗与备用同步链路
+- [待办与暂缓事项清单](docs/backlog.md) — 语料补齐、值班出站告警、阈值校准等后续计划
+- [项目背景与演进记录](BACKGROUND.md)、[动作流水日志](PROGRESS.jsonl)、[离线 PoC 参考](rag-poc/README.md)
