@@ -23,13 +23,19 @@ import relay_receiver
 from support_backend.articles import (
     ArticleArchiveError,
     ArticleArchiveStore,
+    _EMPTY_MD_LINK_RE,
+    _MD_IMAGE_RE,
+    _coerce_int,
     clean_wechat_html_to_markdown,
     get_article_archive_lock,
     normalize_wechat_article_items,
     render_article_markdown,
     safe_article_filename,
 )
-from test_app import _ASGIClient
+try:
+    from tests.test_app import _ASGIClient
+except ImportError:
+    from test_app import _ASGIClient
 
 
 def _parse_frontmatter(md_text: str) -> tuple[dict, str]:
@@ -235,6 +241,55 @@ class ArticleCleanerTests(unittest.TestCase):
         self.assertNotIn("带空格important隐藏文本", cleaned)
         self.assertNotIn("被important覆盖的隐藏文本", cleaned)
         self.assertIn("带空格important可见正文", cleaned)
+
+    def test_markdown_image_and_empty_link_regexes_linear_on_adversarial_input(self):
+        # Normal image and empty link are still stripped cleanly.
+        self.assertEqual(_MD_IMAGE_RE.sub("", "前文![海报](https://example.com/a.png)后文"), "前文后文")
+        self.assertEqual(_EMPTY_MD_LINK_RE.sub("", "前文[   ](https://example.com/empty)后文"), "前文后文")
+
+        # Adversarial unclosed brackets/parens must complete in linear time (no quadratic backtracking).
+        adv_img = "![" * 25000 + "tail"
+        adv_link = "[](" * 25000 + "tail"
+        t0 = time.monotonic()
+        self.assertEqual(_MD_IMAGE_RE.sub("", adv_img), adv_img)
+        self.assertEqual(_EMPTY_MD_LINK_RE.sub("", adv_link), adv_link)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_coerce_int_rejects_unicode_digits_and_oversized_strings(self):
+        self.assertEqual(_coerce_int(" 1764288000 "), 1764288000)
+        self.assertEqual(_coerce_int("0", default=9), 0)
+        self.assertEqual(_coerce_int(42, default=9), 42)
+        self.assertEqual(_coerce_int(True, default=9), 9)
+        # Unicode superscript/Arabic-Indic digits must not raise ValueError.
+        self.assertEqual(_coerce_int("²", default=7), 7)
+        self.assertEqual(_coerce_int("١٢٣", default=7), 7)
+        # Oversized digit strings (>20 chars / >4300 int_max_str_digits limit) return default safely.
+        self.assertEqual(_coerce_int("1" * 21, default=5), 5)
+        self.assertEqual(_coerce_int("9" * 5000, default=5), 5)
+
+        normalized = normalize_wechat_article_items(
+            {
+                "origin_source": "freepublish",
+                "items": [
+                    {
+                        "article_id": "unicode-ts",
+                        "update_time": "²",
+                        "content": {
+                            "news_item": [
+                                {
+                                    "title": "Unicode 数字时间戳",
+                                    "content": "<p>正文</p>",
+                                    "url": "https://mp.weixin.qq.com/s/u",
+                                    "update_time": "9" * 5000,
+                                }
+                            ]
+                        },
+                    }
+                ],
+            }
+        )
+        self.assertEqual(len(normalized), 1)
+        self.assertEqual(normalized[0].update_timestamp, 0)
 
 
 class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):

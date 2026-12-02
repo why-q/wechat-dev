@@ -40,7 +40,7 @@ from .articles import (
 from .shared import atomic_write_text
 
 
-_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)??---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 # Obsidian Web Clipper WeChat byline: "汕头大学图书馆 *Nov 12, 2026, 2:57 PM*"
 _WECHAT_BYLINE_EN_RE = re.compile(
@@ -117,15 +117,34 @@ class CleanedObsidianArticle:
     removed_chrome_lines: int
 
 
-def _stringify_yaml_scalar(value: object) -> str:
-    if value is None:
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects alias expansion to prevent alias/cycle DoS."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.YAMLError("YAML aliases are not allowed in frontmatter")
+        return super().compose_node(parent, index)
+
+
+def _stringify_yaml_scalar(
+    value: object,
+    seen: set[int] | None = None,
+    depth: int = 0,
+) -> str:
+    if value is None or depth >= 16:
         return ""
     if isinstance(value, datetime):
         return value.date().isoformat()
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, list):
-        parts = [_stringify_yaml_scalar(item) for item in value]
+        if seen is None:
+            seen = set()
+        obj_id = id(value)
+        if obj_id in seen:
+            return ""
+        seen.add(obj_id)
+        parts = [_stringify_yaml_scalar(item, seen=seen, depth=depth + 1) for item in value]
         return ", ".join(p for p in parts if p)
     return " ".join(_ZERO_WIDTH_RE.sub("", str(value)).replace("\xa0", " ").split()).strip()
 
@@ -155,10 +174,10 @@ def _split_obsidian_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
     match = _FRONTMATTER_RE.match(normalized)
     if not match:
         return {}, normalized
-    fm_text = match.group(1)
+    fm_text = match.group(1) or ""
     body = normalized[match.end() :]
     try:
-        parsed = yaml.safe_load(fm_text)
+        parsed = yaml.load(fm_text, Loader=_NoAliasSafeLoader)
     except yaml.YAMLError:
         parsed = {}
     return (parsed if isinstance(parsed, dict) else {}), body
@@ -222,8 +241,7 @@ def clean_obsidian_clipper_markdown(
     text = raw_body.replace("\r\n", "\n").replace("\r", "\n")
     text = _ZERO_WIDTH_RE.sub("", text).replace("\xa0", " ")
 
-    removed_images = len(_MD_IMAGE_RE.findall(text))
-    text = _MD_IMAGE_RE.sub("", text)
+    text, removed_images = _MD_IMAGE_RE.subn("", text)
     text = _EMPTY_MD_LINK_RE.sub("", text)
 
     lines = [line.rstrip() for line in text.split("\n")]

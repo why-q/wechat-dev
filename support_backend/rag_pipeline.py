@@ -195,129 +195,152 @@ class RagPromotionManager:
 
     def _run_rebuild_loop(self, initial_reason: str) -> None:
         reason = initial_reason
-        while True:
-            started_mono = time.monotonic()
-            started_iso = _now_utc8_iso()
-            with self._lock:
-                self._status = IndexRebuildStatus(
-                    state="running",
-                    started_at=started_iso,
-                    trigger_reason=reason,
-                    pending_rerun=self._pending_rerun,
-                )
-            log_info(
-                "rag",
-                "rag.rebuild_start",
-                f"启动 Tier 2 向量索引重建（reason={reason}）",
-                flow_stage="知识库 → 启动向量索引重建",
-                detail={"reason": reason},
-            )
-            try:
-                build_kwargs: dict[str, Any] = {
-                    "corpus_dir": self.corpus_dir,
-                    "index_dir": self.runtime_index_dir,
-                    "dynamic_corpus_dir": self.dynamic_corpus_dir,
-                }
-                router = self._resolve_model_router()
-                if router is not None:
-                    try:
-                        sig = inspect.signature(self._build_index_fn)
-                        if "model_router" in sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                        ):
-                            build_kwargs["model_router"] = router
-                    except (TypeError, ValueError):
-                        pass
-                doc_count, chunk_count = self._build_index_fn(**build_kwargs)
-                if self._reload_index_fn is not None:
-                    reloaded = self._reload_index_fn(self.runtime_index_dir)
-                    if reloaded is False:
-                        raise KnowledgeError(
-                            "index_reload_failed",
-                            "向量索引已重建，但热加载到在线检索器失败，请检查索引目录与 Embedding 配置",
-                        )
-                duration_ms = round((time.monotonic() - started_mono) * 1000)
-                finished_iso = _now_utc8_iso()
+        started_mono = time.monotonic()
+        started_iso = _now_utc8_iso()
+        completed_cleanly = False
+        try:
+            while True:
+                started_mono = time.monotonic()
+                started_iso = _now_utc8_iso()
+                with self._lock:
+                    self._status = IndexRebuildStatus(
+                        state="running",
+                        started_at=started_iso,
+                        trigger_reason=reason,
+                        pending_rerun=self._pending_rerun,
+                    )
                 log_info(
                     "rag",
-                    "rag.rebuild_ok",
-                    f"Tier 2 向量索引重建并热重载完成（docs={doc_count}，chunks={chunk_count}）",
-                    flow_stage="知识库 → 索引热重载完成",
-                    duration_ms=duration_ms,
-                    detail={"reason": reason, "doc_count": doc_count, "chunk_count": chunk_count},
-                    also_stdlib=False,
+                    "rag.rebuild_start",
+                    f"启动 Tier 2 向量索引重建（reason={reason}）",
+                    flow_stage="知识库 → 启动向量索引重建",
+                    detail={"reason": reason},
                 )
-                _LOGGER.info(
-                    "Tier 2 vector index rebuilt and hot-reloaded: reason=%s docs=%d chunks=%d duration_ms=%d",
-                    reason,
-                    doc_count,
-                    chunk_count,
-                    duration_ms,
-                    extra={"_runtime_log_recorded": True},
-                )
+                try:
+                    build_kwargs: dict[str, Any] = {
+                        "corpus_dir": self.corpus_dir,
+                        "index_dir": self.runtime_index_dir,
+                        "dynamic_corpus_dir": self.dynamic_corpus_dir,
+                    }
+                    router = self._resolve_model_router()
+                    if router is not None:
+                        try:
+                            sig = inspect.signature(self._build_index_fn)
+                            if "model_router" in sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                            ):
+                                build_kwargs["model_router"] = router
+                        except (TypeError, ValueError):
+                            pass
+                    doc_count, chunk_count = self._build_index_fn(**build_kwargs)
+                    if self._reload_index_fn is not None:
+                        reloaded = self._reload_index_fn(self.runtime_index_dir)
+                        if reloaded is False:
+                            raise KnowledgeError(
+                                "index_reload_failed",
+                                "向量索引已重建，但热加载到在线检索器失败，请检查索引目录与 Embedding 配置",
+                            )
+                    duration_ms = round((time.monotonic() - started_mono) * 1000)
+                    finished_iso = _now_utc8_iso()
+                    log_info(
+                        "rag",
+                        "rag.rebuild_ok",
+                        f"Tier 2 向量索引重建并热重载完成（docs={doc_count}，chunks={chunk_count}）",
+                        flow_stage="知识库 → 索引热重载完成",
+                        duration_ms=duration_ms,
+                        detail={"reason": reason, "doc_count": doc_count, "chunk_count": chunk_count},
+                        also_stdlib=False,
+                    )
+                    _LOGGER.info(
+                        "Tier 2 vector index rebuilt and hot-reloaded: reason=%s docs=%d chunks=%d duration_ms=%d",
+                        reason,
+                        doc_count,
+                        chunk_count,
+                        duration_ms,
+                        extra={"_runtime_log_recorded": True},
+                    )
+                    with self._lock:
+                        rerun = self._pending_rerun
+                        next_reason = self._pending_reason or "coalesced_update"
+                        self._pending_rerun = False
+                        self._pending_reason = ""
+                        if not rerun:
+                            self._running = False
+                            self._worker_thread = None
+                            self._status = IndexRebuildStatus(
+                                state="succeeded",
+                                started_at=started_iso,
+                                finished_at=finished_iso,
+                                duration_ms=duration_ms,
+                                doc_count=doc_count,
+                                chunk_count=chunk_count,
+                                trigger_reason=reason,
+                                pending_rerun=False,
+                            )
+                            completed_cleanly = True
+                            return
+                        reason = next_reason
+                except Exception as exc:
+                    duration_ms = round((time.monotonic() - started_mono) * 1000)
+                    finished_iso = _now_utc8_iso()
+                    safe_error = (
+                        exc.message
+                        if isinstance(exc, KnowledgeError)
+                        else f"{type(exc).__name__}: 索引重建失败，请检查日志与 Embedding 配置"
+                    )
+                    log_error(
+                        "rag",
+                        "rag.rebuild_failed",
+                        f"Tier 2 向量索引重建失败（reason={reason}：{type(exc).__name__}）",
+                        flow_stage="知识库 → 索引重建失败",
+                        duration_ms=duration_ms,
+                        detail={**format_exception_detail(exc), "reason": reason},
+                        also_stdlib=False,
+                    )
+                    _LOGGER.warning(
+                        "Tier 2 vector index rebuild failed: reason=%s error_type=%s duration_ms=%d",
+                        reason,
+                        type(exc).__name__,
+                        duration_ms,
+                        extra={"_runtime_log_recorded": True},
+                    )
+                    with self._lock:
+                        rerun = self._pending_rerun
+                        next_reason = self._pending_reason or "coalesced_retry"
+                        self._pending_rerun = False
+                        self._pending_reason = ""
+                        if not rerun:
+                            self._running = False
+                            self._worker_thread = None
+                            self._status = IndexRebuildStatus(
+                                state="failed",
+                                started_at=started_iso,
+                                finished_at=finished_iso,
+                                duration_ms=duration_ms,
+                                trigger_reason=reason,
+                                error_message=safe_error,
+                                pending_rerun=False,
+                            )
+                            completed_cleanly = True
+                            return
+                        reason = next_reason
+        finally:
+            if not completed_cleanly:
                 with self._lock:
-                    rerun = self._pending_rerun
-                    next_reason = self._pending_reason or "coalesced_update"
+                    self._running = False
+                    self._worker_thread = None
                     self._pending_rerun = False
                     self._pending_reason = ""
-                    if not rerun:
-                        self._running = False
-                        self._worker_thread = None
-                        self._status = IndexRebuildStatus(
-                            state="succeeded",
-                            started_at=started_iso,
-                            finished_at=finished_iso,
-                            duration_ms=duration_ms,
-                            doc_count=doc_count,
-                            chunk_count=chunk_count,
-                            trigger_reason=reason,
-                            pending_rerun=False,
-                        )
-                        return
-                    reason = next_reason
-            except Exception as exc:
-                duration_ms = round((time.monotonic() - started_mono) * 1000)
-                finished_iso = _now_utc8_iso()
-                safe_error = (
-                    exc.message
-                    if isinstance(exc, KnowledgeError)
-                    else f"{type(exc).__name__}: 索引重建失败，请检查日志与 Embedding 配置"
-                )
-                log_error(
-                    "rag",
-                    "rag.rebuild_failed",
-                    f"Tier 2 向量索引重建失败（reason={reason}：{type(exc).__name__}）",
-                    flow_stage="知识库 → 索引重建失败",
-                    duration_ms=duration_ms,
-                    detail={**format_exception_detail(exc), "reason": reason},
-                    also_stdlib=False,
-                )
-                _LOGGER.warning(
-                    "Tier 2 vector index rebuild failed: reason=%s error_type=%s duration_ms=%d",
-                    reason,
-                    type(exc).__name__,
-                    duration_ms,
-                    extra={"_runtime_log_recorded": True},
-                )
-                with self._lock:
-                    rerun = self._pending_rerun
-                    next_reason = self._pending_reason or "coalesced_retry"
-                    self._pending_rerun = False
-                    self._pending_reason = ""
-                    if not rerun:
-                        self._running = False
-                        self._worker_thread = None
+                    if self._status.state == "running":
                         self._status = IndexRebuildStatus(
                             state="failed",
-                            started_at=started_iso,
-                            finished_at=finished_iso,
-                            duration_ms=duration_ms,
-                            trigger_reason=reason,
-                            error_message=safe_error,
+                            started_at=self._status.started_at or started_iso,
+                            finished_at=_now_utc8_iso(),
+                            duration_ms=round((time.monotonic() - started_mono) * 1000),
+                            trigger_reason=self._status.trigger_reason or reason,
+                            error_message="后台索引重建任务异常中断",
                             pending_rerun=False,
                         )
-                        return
-                    reason = next_reason
 
     def trigger_index_rebuild(
         self,
@@ -342,12 +365,13 @@ class RagPromotionManager:
                     pending_rerun=True,
                 )
                 return self._status
+            started_iso = _now_utc8_iso()
             self._running = True
             self._pending_rerun = False
             self._pending_reason = ""
             self._status = IndexRebuildStatus(
                 state="running",
-                started_at=_now_utc8_iso(),
+                started_at=started_iso,
                 trigger_reason=reason,
                 pending_rerun=False,
             )
@@ -359,7 +383,22 @@ class RagPromotionManager:
                     daemon=True,
                 )
                 self._worker_thread = worker
-                worker.start()
+                try:
+                    worker.start()
+                except BaseException:
+                    self._running = False
+                    self._worker_thread = None
+                    self._pending_rerun = False
+                    self._pending_reason = ""
+                    self._status = IndexRebuildStatus(
+                        state="failed",
+                        started_at=started_iso,
+                        finished_at=_now_utc8_iso(),
+                        trigger_reason=reason,
+                        error_message="后台索引重建线程启动失败",
+                        pending_rerun=False,
+                    )
+                    raise
                 return self._status
 
         self._run_rebuild_loop(reason)
