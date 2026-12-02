@@ -249,6 +249,9 @@ class DashboardLogsRoutesTest(unittest.TestCase):
         self.assertEqual(headers.get("cache-control"), "no-store")
         self.assertEqual(headers.get("x-frame-options"), "DENY")
 
+        from support_backend.dashboard import _SOFT_NAV_SCRIPT_SHA256
+        from support_backend.notifications import NOTICE_TOAST_SCRIPT_SHA256
+
         theme_sha = base64.b64encode(
             hashlib.sha256(_THEME_SWITCH_SCRIPT.encode("utf-8")).digest()
         ).decode("ascii")
@@ -256,7 +259,8 @@ class DashboardLogsRoutesTest(unittest.TestCase):
             hashlib.sha256(LOGS_SCRIPT.encode("utf-8")).digest()
         ).decode("ascii")
         expected_script_src = (
-            f"script-src 'sha256-{theme_sha}' 'sha256-{NOTIFICATION_SCRIPT_SHA256}' 'sha256-{logs_sha}'"
+            f"script-src 'sha256-{theme_sha}' 'sha256-{_SOFT_NAV_SCRIPT_SHA256}' "
+            f"'sha256-{NOTICE_TOAST_SCRIPT_SHA256}' 'sha256-{NOTIFICATION_SCRIPT_SHA256}' 'sha256-{logs_sha}'"
         )
         csp = headers.get("content-security-policy", "")
         self.assertIn(expected_script_src, csp)

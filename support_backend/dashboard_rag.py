@@ -124,6 +124,7 @@ RAG_DRAWER_SCRIPT: str = (
     "p.hidden=!show;"
     "}"
     "});"
+    "function initStaged(){"
     "var allCb=document.getElementById('rag-staged-select-all');"
     "var checks=[].slice.call(document.querySelectorAll('.rag-staged-check'));"
     "var countEls=[].slice.call(document.querySelectorAll('.rag-staged-selected-count'));"
@@ -142,6 +143,9 @@ RAG_DRAWER_SCRIPT: str = (
     "checks.forEach(function(x){x.addEventListener('change',syncSel);});"
     "syncSel();"
     "}"
+    "}"
+    "if(typeof window!=='undefined'&&window.addEventListener)window.addEventListener('dashboard:content-swapped',initStaged);"
+    "initStaged();"
     "})();"
 )
 
@@ -233,47 +237,16 @@ RAG_DOCS_EXTRA_CSS: str = """
 .rag-toolbar {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
   gap: 12px 16px;
-  margin: 16px 0 14px;
-  border-bottom: 1px solid var(--rule);
-  padding-bottom: 2px;
+  margin: 16px 0 16px;
+  border-bottom: 1px solid var(--rule-strong);
 }
 
 .rag-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 18px;
-}
-
-.rag-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 2px 10px;
-  font-size: 13.5px;
-  color: var(--muted);
-  text-decoration: none;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -3px;
-  transition: color 0.15s var(--ease), border-color 0.15s var(--ease);
-}
-
-.rag-tab:hover {
-  color: var(--ink);
-}
-
-.rag-tab[aria-current="page"] {
-  color: var(--green);
-  font-weight: 600;
-  border-bottom-color: var(--green);
-}
-
-.rag-tab-count {
-  font-size: 12px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
+  margin-bottom: 0;
+  border-bottom: 0;
 }
 
 .rag-search-form {
@@ -2702,13 +2675,13 @@ def render_admin_rag_page(
     tabs_html = "".join(
         f'<a class="rag-tab" href="{_tab_href(t_key)}"'
         + (' aria-current="page"' if tab == t_key else "")
-        + f">{_esc(t_label)}<span class=\"rag-tab-count\">{t_count}</span></a>"
+        + f">{_esc(t_label)} <span class=\"view-tab-count rag-tab-count\">{t_count}</span></a>"
         for t_key, t_label, t_count in tab_defs
     )
 
     toolbar = (
         '<div class="rag-toolbar">'
-        f'<nav class="rag-tabs" aria-label="文档分类筛选">{tabs_html}</nav>'
+        f'<nav class="view-tabs rag-tabs" aria-label="文档分类筛选">{tabs_html}</nav>'
         '<form class="rag-search-form" method="get" action="/dashboard/admin/rag">'
         f'<input type="hidden" name="tab" value="{_esc(tab)}">'
         f'<input class="rag-search-input" type="search" name="q" value="{_esc(clean_query)}" placeholder="搜索标题、文件名或正文…">'

@@ -111,6 +111,7 @@ def render_notification_toast_region() -> str:
 
 NOTICE_TOAST_SCRIPT: Final[str] = (
     "(function(){"
+    "function promote(){"
     "var toastBox=document.getElementById('dashboard-notif-toasts');"
     "var mainEl=document.getElementById('main-content');"
     "if(!toastBox||!mainEl)return;"
@@ -119,7 +120,7 @@ NOTICE_TOAST_SCRIPT: Final[str] = (
     "var skipSel='section,article,form,.panel,.eval-progress-card,details';"
     "for(var i=0;i<nodes.length;i++){"
     "var el=nodes[i];"
-    "if(!el||el.hidden)continue;"
+    "if(!el||el.hidden||el.getAttribute('data-promoted-toast')==='1')continue;"
     "if(typeof el.closest==='function'&&el.closest(skipSel))continue;"
     "var text=String(el.textContent||'').trim();"
     "if(!text)continue;"
@@ -154,6 +155,9 @@ NOTICE_TOAST_SCRIPT: Final[str] = (
     "(function(c,ms){setTimeout(function(){if(c.parentNode)c.parentNode.removeChild(c);},ms);})(card,isWarn?12000:8000);"
     "}"
     "}"
+    "}"
+    "if(typeof window!=='undefined'&&window.addEventListener)window.addEventListener('dashboard:content-swapped',promote);"
+    "promote();"
     "})();"
 )
 

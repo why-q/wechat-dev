@@ -1707,19 +1707,47 @@ textarea.form-control {
   animation: inbox-fade-in 160ms var(--ease);
 }
 
+/* Unified smooth partial-swap loading & entrance transitions */
+#main-content > .dashboard-grid,
+#main-content > .logs-page,
+#main-content > .eval-grid,
+#main-content > .rag-section,
+#main-content > .panel {
+  transition: opacity 140ms var(--ease);
+}
+
+#main-content.view-swap-loading > .dashboard-grid,
+#main-content.view-swap-loading > .logs-page .logs-stream-panel,
+#main-content.view-swap-loading > .logs-page .logs-paging,
+#main-content.view-swap-loading > .eval-grid,
+#main-content.view-swap-loading > .rag-section,
+#main-content.view-swap-loading > .panel {
+  opacity: 0.58;
+}
+
+.view-swap-enter {
+  animation: inbox-fade-in 160ms var(--ease);
+}
+
 @media (prefers-reduced-motion: reduce) {
   #inbox .case-list,
   #inbox > .queue-panel > .panel-note,
   .panel--queue-main .queue-list,
   .panel--queue-main > .panel-note,
-  .panel--queue-main .closed-cases-section {
+  .panel--queue-main .closed-cases-section,
+  #main-content > .dashboard-grid,
+  #main-content > .logs-page,
+  #main-content > .eval-grid,
+  #main-content > .rag-section,
+  #main-content > .panel {
     transition: none;
   }
   #inbox.inbox-enter .case-list,
   #inbox.inbox-enter > .queue-panel > .panel-note,
   .panel--queue-main.inbox-enter .queue-list,
   .panel--queue-main.inbox-enter > .panel-note,
-  .panel--queue-main.inbox-enter .closed-cases-section {
+  .panel--queue-main.inbox-enter .closed-cases-section,
+  .view-swap-enter {
     animation: none;
   }
 }
