@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request as URLRequest, urlopen
 
@@ -227,6 +228,8 @@ class _WeChatDirectClient:
             )
             return token
 
+    _TRANSIENT_SEND_RETRY_DELAY_SECONDS = 0.5
+
     def send_text(self, to_user: str, content: str) -> dict[str, Any]:
         payload = {
             "touser": to_user,
@@ -242,6 +245,12 @@ class _WeChatDirectClient:
                     f"https://api.weixin.qq.com/cgi-bin/message/custom/send?{query}",
                     payload,
                 )
+            except (TimeoutError, URLError, OSError) as exc:
+                if attempt == 0:
+                    if self._TRANSIENT_SEND_RETRY_DELAY_SECONDS > 0:
+                        time.sleep(self._TRANSIENT_SEND_RETRY_DELAY_SECONDS)
+                    continue
+                raise WeChatTransportError(type(exc).__name__) from None
             except Exception as exc:
                 raise WeChatTransportError(type(exc).__name__) from None
             errcode = result.get("errcode")

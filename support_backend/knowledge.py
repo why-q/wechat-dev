@@ -1259,8 +1259,12 @@ class Tier2KnowledgeResponder:
             return res
 
         outcome = str(parsed.get("outcome") or "").strip().lower()
-        if outcome not in {"answered", "need_clarify", "staff_action", "unsupported"}:
+        if outcome not in {"answered", "need_clarify", "staff_action", "emergency", "unsupported"}:
             return _finish_synthesized(Tier2Result(outcome="unsupported"))
+
+        if outcome == "emergency":
+            reason = strip_model_urls(str(parsed.get("staff_reason") or "突发紧急求助"))
+            return _finish_synthesized(Tier2Result(outcome="emergency", staff_reason=reason))
 
         if outcome == "unsupported":
             return _finish_synthesized(Tier2Result(outcome="unsupported"))
@@ -1339,14 +1343,15 @@ class Tier2KnowledgeResponder:
             f"Reader Question:\n{question}\n{extra_ctx}\n"
             "Return ONE valid JSON object with fields:\n"
             "{\n"
-            '  "outcome": "answered" | "need_clarify" | "staff_action" | "unsupported",\n'
+            '  "outcome": "answered" | "need_clarify" | "staff_action" | "emergency" | "unsupported",\n'
             '  "source_index": integer (1..' + str(source_count) + ', required when outcome is "answered"),\n'
             '  "short_conclusion": "1-2 concise sentences directly stating the core conclusion in Chinese",\n'
             '  "answer": "clear complete grounded answer in Chinese without raw URLs or citations",\n'
             '  "clarify_question": "one concise Chinese clarifying question when outcome is need_clarify",\n'
-            '  "staff_reason": "short Chinese reason when outcome is staff_action"\n'
+            '  "staff_reason": "short Chinese reason when outcome is staff_action or emergency"\n'
             "}\n"
             "Rules:\n"
+            "- If the reader is experiencing or witnessing an active on-site safety, fire, medical, security, or physical entrapment emergency (NOT looking up safety/first-aid books or locked lockers/cards), choose outcome='emergency'.\n"
             "- Only choose outcome='answered' when the Sources explicitly support the complete answer.\n"
             f"{clarify_rule}\n"
             "- If the question requires checking personal borrowing status, waiving fines, handling active complaints, or fixing broken hardware/accounts, choose outcome='staff_action'.\n"

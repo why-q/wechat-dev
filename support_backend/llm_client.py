@@ -36,6 +36,10 @@ DEFAULT_BACKOFF_BASE_SECONDS = 1.5
 DEFAULT_BACKOFF_MAX_SECONDS = 6.0
 
 
+def _is_network_retryable_code(code: str) -> bool:
+    return code == "timeout" or code.startswith("transport_") or code in {"APIConnectionError", "APITimeoutError"}
+
+
 def _parse_retry_after_seconds(exc: BaseException) -> float | None:
     """Extract numeric Retry-After seconds from DecisionClientError or OpenAI/httpx response headers."""
     if isinstance(exc, DecisionClientError):
@@ -787,8 +791,10 @@ class UnifiedModelRouter:
         pending: list[tuple[int, ResolvedModel]] = list(enumerate(candidates))
         for retry_round in range(self._transient_retries + 1):
             retryable_next: list[tuple[int, ResolvedModel]] = []
+            network_retryable_next: list[tuple[int, ResolvedModel]] = []
             max_retry_after: float | None = None
             last_retryable_code = ""
+            last_network_code = ""
             for idx, resolved in pending:
                 t0 = time.monotonic()
                 try:
@@ -878,6 +884,9 @@ class UnifiedModelRouter:
                         ra = _parse_retry_after_seconds(exc)
                         if ra is not None and (max_retry_after is None or ra > max_retry_after):
                             max_retry_after = ra
+                    elif _is_network_retryable_code(code):
+                        network_retryable_next.append((idx, resolved))
+                        last_network_code = code
                     attempts.append(
                         {
                             "model_id": resolved.id,
@@ -916,11 +925,22 @@ class UnifiedModelRouter:
                         dur_ms,
                         extra={"_runtime_log_recorded": True},
                     )
-            if not retryable_next or retry_round >= self._transient_retries:
+            next_pending = retryable_next
+            next_base = self._backoff_base_seconds
+            next_code = last_retryable_code or last_code
+            if (
+                not next_pending
+                and network_retryable_next
+                and len(candidates) == 1
+            ):
+                next_pending = network_retryable_next
+                next_base = min(self._backoff_base_seconds, 1.0)
+                next_code = last_network_code or last_code
+            if not next_pending or retry_round >= self._transient_retries:
                 break
             delay = _compute_backoff_delay(
                 retry_round,
-                base_seconds=self._backoff_base_seconds,
+                base_seconds=next_base,
                 max_seconds=self._backoff_max_seconds,
                 retry_after=max_retry_after,
             )
@@ -928,10 +948,10 @@ class UnifiedModelRouter:
                 slot_name=slot_name,
                 retry_round=retry_round,
                 delay=delay,
-                last_code=last_retryable_code or last_code,
-                candidate_count=len(retryable_next),
+                last_code=next_code,
+                candidate_count=len(next_pending),
             )
-            pending = retryable_next
+            pending = next_pending
 
         log_error(
             "llm",
@@ -995,8 +1015,10 @@ class UnifiedModelRouter:
         pending: list[tuple[int, ResolvedModel]] = list(enumerate(candidates))
         for retry_round in range(self._transient_retries + 1):
             retryable_next: list[tuple[int, ResolvedModel]] = []
+            network_retryable_next: list[tuple[int, ResolvedModel]] = []
             max_retry_after: float | None = None
             last_retryable_code = ""
+            last_network_code = ""
             for idx, resolved in pending:
                 t0 = time.monotonic()
                 try:
@@ -1072,6 +1094,9 @@ class UnifiedModelRouter:
                         ra = _parse_retry_after_seconds(exc)
                         if ra is not None and (max_retry_after is None or ra > max_retry_after):
                             max_retry_after = ra
+                    elif _is_network_retryable_code(code):
+                        network_retryable_next.append((idx, resolved))
+                        last_network_code = code
                     attempts.append(
                         {
                             "model_id": resolved.id,
@@ -1110,11 +1135,22 @@ class UnifiedModelRouter:
                         dur_ms,
                         extra={"_runtime_log_recorded": True},
                     )
-            if not retryable_next or retry_round >= self._transient_retries:
+            next_pending = retryable_next
+            next_base = self._backoff_base_seconds
+            next_code = last_retryable_code or last_code
+            if (
+                not next_pending
+                and network_retryable_next
+                and len(candidates) == 1
+            ):
+                next_pending = network_retryable_next
+                next_base = min(self._backoff_base_seconds, 1.0)
+                next_code = last_network_code or last_code
+            if not next_pending or retry_round >= self._transient_retries:
                 break
             delay = _compute_backoff_delay(
                 retry_round,
-                base_seconds=self._backoff_base_seconds,
+                base_seconds=next_base,
                 max_seconds=self._backoff_max_seconds,
                 retry_after=max_retry_after,
             )
@@ -1122,10 +1158,10 @@ class UnifiedModelRouter:
                 slot_name=slot_name,
                 retry_round=retry_round,
                 delay=delay,
-                last_code=last_retryable_code or last_code,
-                candidate_count=len(retryable_next),
+                last_code=next_code,
+                candidate_count=len(next_pending),
             )
-            pending = retryable_next
+            pending = next_pending
 
         log_error(
             "llm",
@@ -1164,8 +1200,10 @@ class UnifiedModelRouter:
         decision_cap = min(self._backoff_max_seconds, 4.0)
         for retry_round in range(self._transient_retries + 1):
             retryable_next: list[tuple[int, ResolvedModel]] = []
+            network_retryable_next: list[tuple[int, ResolvedModel]] = []
             max_retry_after: float | None = None
             last_retryable_code = ""
+            last_network_code = ""
             for idx, resolved in pending:
                 t0 = time.monotonic()
                 try:
@@ -1282,6 +1320,9 @@ class UnifiedModelRouter:
                         ra = _parse_retry_after_seconds(exc)
                         if ra is not None and (max_retry_after is None or ra > max_retry_after):
                             max_retry_after = ra
+                    elif _is_network_retryable_code(last_reason):
+                        network_retryable_next.append((idx, resolved))
+                        last_network_code = last_reason
                     attempts.append(
                         {
                             "model_id": resolved.id,
@@ -1328,6 +1369,9 @@ class UnifiedModelRouter:
                         ra = _parse_retry_after_seconds(exc)
                         if ra is not None and (max_retry_after is None or ra > max_retry_after):
                             max_retry_after = ra
+                    elif _is_network_retryable_code(last_reason):
+                        network_retryable_next.append((idx, resolved))
+                        last_network_code = last_reason
                     attempts.append(
                         {
                             "model_id": resolved.id,
@@ -1365,11 +1409,22 @@ class UnifiedModelRouter:
                         last_reason,
                         extra={"_runtime_log_recorded": True},
                     )
-            if not retryable_next or retry_round >= self._transient_retries:
+            next_pending = retryable_next
+            next_base = decision_base
+            next_code = last_retryable_code or last_reason
+            if (
+                not next_pending
+                and network_retryable_next
+                and len(candidates) == 1
+            ):
+                next_pending = network_retryable_next
+                next_base = min(decision_base, 0.5)
+                next_code = last_network_code or last_reason
+            if not next_pending or retry_round >= self._transient_retries:
                 break
             delay = _compute_backoff_delay(
                 retry_round,
-                base_seconds=decision_base,
+                base_seconds=next_base,
                 max_seconds=decision_cap,
                 retry_after=max_retry_after,
             )
@@ -1377,10 +1432,10 @@ class UnifiedModelRouter:
                 slot_name=slot_name,
                 retry_round=retry_round,
                 delay=delay,
-                last_code=last_retryable_code or last_reason,
-                candidate_count=len(retryable_next),
+                last_code=next_code,
+                candidate_count=len(next_pending),
             )
-            pending = retryable_next
+            pending = next_pending
 
         log_error(
             "llm",

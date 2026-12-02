@@ -763,7 +763,7 @@ class SupportPipeline:
             merged_text = (outcome.batch.merged_text or "").strip()
             summary = merged_text[:120] or "自动分流异常待人工核查"
             source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
-            await asyncio.to_thread(
+            created_case = await asyncio.to_thread(
                 create_case,
                 account_id=outcome.batch.account_id,
                 reader_id=outcome.batch.reader_id,
@@ -773,6 +773,32 @@ class SupportPipeline:
                 source_event_seq=source_seq,
                 case_kind="staff_todo",
             )
+            created_case_id = getattr(created_case, "case_id", None) if created_case is not None else None
+            try:
+                from .responder import FALLBACK_TEMPLATE_REPLY
+
+                await self._deliver_reply(
+                    account_id=outcome.batch.account_id,
+                    reader_id=outcome.batch.reader_id,
+                    trigger_kind="fallback_tier2_error",
+                    trigger_ref_id=created_case_id if created_case_id is not None else outcome.batch.batch_id,
+                    content=FALLBACK_TEMPLATE_REPLY,
+                    case_id=created_case_id,
+                    batch_id=outcome.batch.batch_id,
+                    seq=source_seq,
+                )
+            except Exception as reply_exc:
+                log_warning(
+                    "pipeline",
+                    "batch.escalation_reply_failed",
+                    f"兜底建单后补发提示失败（batch #{outcome.batch.batch_id}：{type(reply_exc).__name__}）",
+                    flow_stage="分诊异常 → 兜底补发失败",
+                    seq=source_seq,
+                    batch_id=outcome.batch.batch_id,
+                    case_id=created_case_id,
+                    detail=format_exception_detail(reply_exc),
+                    store=self.store,
+                )
         except Exception as exc:
             log_error(
                 "pipeline",
@@ -1505,6 +1531,17 @@ class SupportPipeline:
                 type(exc).__name__,
                 extra={"_runtime_log_recorded": True},
             )
+            await self._escalate_failed_outbound(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_kind=trigger_kind,
+                case_id=case_id,
+                batch_id=batch_id,
+                seq=seq,
+                reply_id=reply_id,
+                reason=type(exc).__name__,
+                reply_content=content,
+            )
             return reply_id
 
         ok = bool(result.get("ok"))
@@ -1578,4 +1615,81 @@ class SupportPipeline:
             duration_ms if duration_ms is not None else "-",
             extra={"_runtime_log_recorded": True},
         )
+        if not ok:
+            await self._escalate_failed_outbound(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_kind=trigger_kind,
+                case_id=case_id,
+                batch_id=batch_id,
+                seq=seq,
+                reply_id=reply_id,
+                reason=f"errcode_{errcode}" if errcode is not None else "rejected",
+                reply_content=content,
+            )
         return reply_id
+
+    async def _escalate_failed_outbound(
+        self,
+        *,
+        account_id: str,
+        reader_id: str,
+        trigger_kind: str,
+        case_id: int | None,
+        batch_id: int | None,
+        seq: int | None,
+        reply_id: int,
+        reason: str,
+        reply_content: str,
+    ) -> None:
+        """Create a staff_todo when an automated reader reply fails to deliver and has no open case."""
+        if case_id is not None or not reader_id:
+            return
+        if trigger_kind in {
+            "gray_enroll",
+            "greeting",
+            "feedback",
+            "vague_complaint",
+            "fallback_unknown",
+            "case_ack_close",
+        }:
+            return
+        create_case = getattr(self.store, "create_staff_case", None)
+        if not callable(create_case):
+            return
+        try:
+            reader_text = ""
+            if batch_id is not None:
+                get_batch = getattr(self.store, "get_batch", None)
+                if callable(get_batch):
+                    latest = await asyncio.to_thread(get_batch, batch_id)
+                    if latest is not None:
+                        if latest.staff_case_id is not None:
+                            return
+                        reader_text = (latest.merged_text or "").strip()
+            prefix = f"[自动回复送达失败:{reason}] "
+            base_summary = reader_text or reply_content.strip() or f"reply #{reply_id}"
+            summary = f"{prefix}{base_summary}"[:120]
+            latest_msg = reader_text or f"{prefix}{reply_content.strip()[:200]}"
+            await asyncio.to_thread(
+                create_case,
+                account_id=account_id,
+                reader_id=reader_id,
+                summary=summary,
+                latest_message=latest_msg,
+                source_batch_id=batch_id,
+                source_event_seq=seq,
+                case_kind="staff_todo",
+            )
+        except Exception as exc:
+            log_warning(
+                "outbound",
+                "outbound.escalation_failed",
+                f"出站失败补建待办异常（reply #{reply_id}：{type(exc).__name__}）",
+                flow_stage="微信出站 → 补建待办失败",
+                seq=seq,
+                batch_id=batch_id,
+                reply_id=reply_id,
+                detail=format_exception_detail(exc),
+                store=self.store,
+            )

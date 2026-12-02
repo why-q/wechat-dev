@@ -1,0 +1,337 @@
+"""Tests for fallback chain hardening (#1, #3, #4, #5, #6)."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import URLError
+
+from fastapi.testclient import TestClient
+
+from support_backend.db import SupportStore
+from support_backend.decision_client import DecisionAnswer, DecisionClientError
+from support_backend.eval_schema import map_pipeline_outcome_to_action
+from support_backend.filters import EMERGENCY_CONTACT_REPLY, classify_message
+from support_backend.knowledge import Tier2Result
+from support_backend.llm_client import UnifiedModelRouter
+from support_backend.model_config import (
+    ModelConfig,
+    ModelRegistry,
+    ModelsConfig,
+    ProviderConfig,
+    SLOT_RAG_EMBEDDING,
+    SLOT_TIER1_DECISION,
+    SLOT_TIER2_RAG_CHAT,
+    SlotConfig,
+)
+from support_backend.pipeline import SupportPipeline
+from support_backend.presets import PresetCatalog
+from support_backend.responder import FALLBACK_TEMPLATE_REPLY, SupportResponder
+from support_backend.schema import FlushOutcome
+
+
+class FallbackHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "support.db"
+        self.catalog = PresetCatalog(())
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_1a_wechat_direct_client_retries_once_on_transient_network_error(self):
+        import relay_receiver
+
+        client = relay_receiver._WeChatDirectClient()
+        client._TRANSIENT_SEND_RETRY_DELAY_SECONDS = 0.0
+        calls = {"n": 0}
+
+        def fake_request_json(url, payload):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("timed out")
+            return {"errcode": 0, "errmsg": "ok"}
+
+        with patch.object(client, "_get_access_token", return_value="tok_123"):
+            with patch.object(relay_receiver, "_request_json", side_effect=fake_request_json):
+                res = client.send_text("o_reader_1", "hello")
+        self.assertTrue(res["ok"])
+        self.assertEqual(calls["n"], 2)
+
+        calls["n"] = 0
+
+        def always_url_error(url, payload):
+            calls["n"] += 1
+            raise URLError("reset")
+
+        with patch.object(client, "_get_access_token", return_value="tok_123"):
+            with patch.object(relay_receiver, "_request_json", side_effect=always_url_error):
+                with self.assertRaises(relay_receiver.WeChatTransportError):
+                    client.send_text("o_reader_1", "hello")
+        self.assertEqual(calls["n"], 2)
+
+    def test_1b_pipeline_failed_outbound_escalates_to_staff_todo_once(self):
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            res = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_outfail",
+                    "msg_type": "text",
+                    "msg_id": "of1",
+                    "content": "请问如何借阅外文图书？",
+                },
+                classify_message("text", "请问如何借阅外文图书？"),
+            )
+            assert res.batch is not None
+            pipeline = SupportPipeline(
+                store=store,
+                auto_reply_enabled=True,
+                send_text_fn=lambda to_user, text: {"ok": False, "errcode": 45015, "errmsg": "out of 48h"},
+            )
+            asyncio.run(
+                pipeline._deliver_reply(
+                    account_id="gh_lib",
+                    reader_id="o_outfail",
+                    trigger_kind="tier2_short",
+                    trigger_ref_id=res.batch.batch_id,
+                    content="外文图书借阅规则说明。",
+                    batch_id=res.batch.batch_id,
+                    seq=res.seq,
+                )
+            )
+            cases = store.list_staff_cases(status="open")
+            self.assertEqual(len(cases), 1)
+            self.assertEqual(cases[0]["case_kind"], "staff_todo")
+            self.assertIn("45015", cases[0]["summary"])
+
+            # Greeting failure should NOT create a staff_todo.
+            asyncio.run(
+                pipeline._deliver_reply(
+                    account_id="gh_lib",
+                    reader_id="o_outfail_2",
+                    trigger_kind="greeting",
+                    trigger_ref_id=99,
+                    content="您好",
+                )
+            )
+            self.assertEqual(len(store.list_staff_cases(status="open")), 1)
+        finally:
+            store.close()
+
+    def test_3_tier2_emergency_outcome_routes_to_emergency_case_and_reply(self):
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            class FakeTier2:
+                def query(self, question, *, clarification_context="", allow_clarify=True):
+                    return Tier2Result(outcome="emergency", staff_reason="馆内有人持续尾随威胁安全")
+
+            class TimeoutDecision:
+                def evaluate(self, *, state, questions):
+                    raise DecisionClientError("timeout")
+
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                decision_client=TimeoutDecision(),
+                knowledge_responder=FakeTier2(),
+            )
+            res = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_em2",
+                    "msg_type": "text",
+                    "msg_id": "em2",
+                    "content": "三楼有个陌生人一直尾随我让我很害怕",
+                },
+                classify_message("text", "三楼有个陌生人一直尾随我让我很害怕"),
+            )
+            assert res.batch is not None
+            plan = asyncio.run(
+                responder.triage(FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage"))
+            )
+            self.assertEqual(plan.stage_path, "tier2_emergency")
+            self.assertEqual(plan.trigger_kind, "emergency")
+            self.assertTrue(plan.create_staff_todo)
+            self.assertEqual(plan.staff_case_kind, "emergency")
+            self.assertEqual(plan.reply_text, EMERGENCY_CONTACT_REPLY)
+            action, is_infra = map_pipeline_outcome_to_action(
+                filter_category="question",
+                stage_path="tier2_emergency",
+                decision_route="public_qa",
+            )
+            self.assertEqual((action, is_infra), ("emergency", False))
+        finally:
+            store.close()
+
+    def test_4_single_candidate_timeout_retries_once_and_recovers(self):
+        cfg = ModelsConfig(
+            providers=(
+                ProviderConfig(
+                    id="p1",
+                    name="P1",
+                    protocol="openai_chat",
+                    base_url="https://example.com/v1",
+                    api_key="sk-test",
+                    enabled=True,
+                ),
+            ),
+            models=(
+                ModelConfig(
+                    id="m_chat",
+                    name="Chat",
+                    provider_id="p1",
+                    model_name="gpt-test",
+                    capabilities=("chat",),
+                    enabled=True,
+                ),
+                ModelConfig(
+                    id="m_emb",
+                    name="Emb",
+                    provider_id="p1",
+                    model_name="emb-test",
+                    capabilities=("embedding",),
+                    enabled=True,
+                ),
+            ),
+            slots={
+                SLOT_TIER2_RAG_CHAT: SlotConfig(primary="m_chat"),
+                SLOT_TIER1_DECISION: SlotConfig(primary="m_chat"),
+                SLOT_RAG_EMBEDDING: SlotConfig(primary="m_emb"),
+            },
+        )
+        registry = ModelRegistry(config_path=Path(self._tmp.name) / "models.json", env={})
+        registry.save_config(cfg)
+
+        chat_calls = {"n": 0}
+        emb_calls = {"n": 0}
+        dec_calls = {"n": 0}
+        sleeps: list[float] = []
+
+        def fake_chat(resolved, messages, **kwargs):
+            if kwargs.get("json_mode") and "route" in str(messages):
+                dec_calls["n"] += 1
+                if dec_calls["n"] == 1:
+                    raise TimeoutError("timed out")
+                return json.dumps({"route": {"choice": "public_qa", "confidence": 0.9}})
+            chat_calls["n"] += 1
+            if chat_calls["n"] == 1:
+                raise TimeoutError("timed out")
+            return "recovered"
+
+        def fake_embed(resolved, texts, **kwargs):
+            emb_calls["n"] += 1
+            if emb_calls["n"] == 1:
+                raise TimeoutError("timed out")
+            return [[0.1, 0.2] for _ in texts]
+
+        router = UnifiedModelRouter(
+            registry,
+            chat_caller=fake_chat,
+            embedding_caller=fake_embed,
+            sleep_fn=sleeps.append,
+            transient_retries=1,
+            backoff_base_seconds=1.5,
+            backoff_max_seconds=6.0,
+        )
+        res = router.chat_text(SLOT_TIER2_RAG_CHAT, [{"role": "user", "content": "hi"}])
+        self.assertEqual(res.content, "recovered")
+        self.assertEqual(chat_calls["n"], 2)
+
+        vecs = router.embed_texts(SLOT_RAG_EMBEDDING, ["a"])
+        self.assertEqual(vecs, [[0.1, 0.2]])
+        self.assertEqual(emb_calls["n"], 2)
+
+        answers, _ = router.evaluate_decision(
+            state={"question": "test"},
+            questions={"route": {"type": "choice", "instructions": "r", "criteria": {"public_qa": "qa"}}},
+        )
+        self.assertEqual(answers["route"].choice, "public_qa")
+        self.assertEqual(dec_calls["n"], 2)
+        self.assertEqual(sleeps, [1.0, 1.0, 0.5])
+
+    def test_5_app_cloud_forward_sends_maintenance_reply_on_third_failure(self):
+        env_patch = {
+            "WECHAT_FORWARD_URL": "https://relay.example.com/relay/wechat",
+            "WECHAT_FORWARD_TOKEN": "tok",
+            "WECHAT_FORWARD_FAIL_OPEN": "false",
+            "WECHAT_TOKEN": "",
+        }
+        with patch.dict(os.environ, env_patch, clear=False):
+            import app as app_mod
+
+            app_mod = importlib.reload(app_mod)
+            app_mod._FORWARD_FAIL_COUNTS.clear()
+            sent_replies: list[tuple[str, str]] = []
+
+            def fake_send(to_user, content):
+                sent_replies.append((to_user, content))
+                return True
+
+            client = TestClient(app_mod.app)
+            payload = {
+                "ToUserName": "gh_lib",
+                "FromUserName": "o_cloud_user",
+                "CreateTime": 1700000000,
+                "MsgType": "text",
+                "Content": "开馆时间",
+                "MsgId": 99887766,
+            }
+            headers = {"x-wx-source": "other"}
+            with patch.object(app_mod, "_forward_callback", return_value=(False, None)):
+                with patch.object(app_mod, "_send_customer_message", side_effect=fake_send):
+                    r1 = client.post("/wechat", json=payload, headers=headers)
+                    r2 = client.post("/wechat", json=payload, headers=headers)
+                    r3 = client.post("/wechat", json=payload, headers=headers)
+            self.assertEqual(r1.status_code, 502)
+            self.assertEqual(r2.status_code, 502)
+            self.assertEqual(r3.status_code, 200)
+            self.assertEqual(r3.text, "success")
+            self.assertEqual(len(sent_replies), 1)
+            self.assertEqual(sent_replies[0][0], "o_cloud_user")
+            self.assertIn("0754-8650 3247", sent_replies[0][1])
+
+    def test_6_escalate_failed_batch_sends_fallback_reply_after_creating_case(self):
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            sent: list[tuple[str, str]] = []
+
+            def fake_send(to_user, content):
+                sent.append((to_user, content))
+                return {"ok": True, "errcode": 0, "errmsg": "ok"}
+
+            pipeline = SupportPipeline(
+                store=store,
+                auto_reply_enabled=True,
+                send_text_fn=fake_send,
+            )
+            res = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_esc6",
+                    "msg_type": "text",
+                    "msg_id": "esc6",
+                    "content": "系统崩溃测试问题",
+                },
+                classify_message("text", "系统崩溃测试问题"),
+            )
+            assert res.batch is not None
+            outcome = FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage")
+            asyncio.run(pipeline._escalate_failed_batch(outcome))
+
+            cases = store.list_staff_cases(status="open")
+            self.assertEqual(len(cases), 1)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0], ("o_esc6", FALLBACK_TEMPLATE_REPLY))
+        finally:
+            store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

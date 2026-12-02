@@ -82,6 +82,7 @@ _ROUTING_CLARIFY = frozenset({"decision_clarify", "tier2_clarify"})
 _ROUTING_STAFF_FALLBACK = frozenset(
     {
         "decision_emergency",
+        "tier2_emergency",
         "decision_staff",
         "tier2_staff",
         "clarify_limit_fallback",
@@ -2982,6 +2983,7 @@ class SupportStore:
                 "decision_clarify": ("Tier 1 澄清", "ochre"),
                 "tier2_clarify": ("Tier 2 澄清", "ochre"),
                 "decision_emergency": ("决策紧急上报", "urgent"),
+                "tier2_emergency": ("检索紧急上报", "urgent"),
                 "decision_staff": ("决策转人工", "ochre"),
                 "tier2_staff": ("检索转人工", "ochre"),
                 "staff_case_appended": ("追加已有待办", "muted"),

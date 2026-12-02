@@ -1188,6 +1188,35 @@ class SupportResponder:
                 **fallback_kwargs,
             )
 
+        if result.outcome == "emergency":
+            log_warning(
+                "tier2",
+                "tier2.emergency",
+                f"Tier 2 RAG 识别为突发紧急求助，下发急救热线并创建紧急待办（batch #{batch_id}）",
+                flow_stage="Tier 2 RAG → 紧急求助上报",
+                seq=seq,
+                batch_id=batch_id,
+                detail={"outcome": result.outcome, "stage_path": "tier2_emergency"},
+                store=self.store,
+            )
+            return TriagePlan(
+                stage_path="tier2_emergency",
+                clarified_already=clarified_already,
+                combined_question=combined_question,
+                reply_text=EMERGENCY_CONTACT_REPLY,
+                trigger_kind="emergency",
+                decision_route=decision_route,
+                decision_error_code=decision_error_code,
+                decision_preset_id=decision_preset_id,
+                decision_confidence=decision_confidence,
+                decision_duration_ms=decision_duration_ms,
+                consume_clarification=clarified_already,
+                create_staff_todo=True,
+                staff_summary=combined_question[:120],
+                staff_case_kind="emergency",
+                allow_closed_case_reopen=False,
+            )
+
         if result.outcome == "answered":
             stage = "tier2_long" if result.is_long_formatted else "tier2_short"
             log_info(

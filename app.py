@@ -11,7 +11,7 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1398,6 +1398,57 @@ async def verify_callback(request: Request) -> PlainTextResponse:
     return PlainTextResponse(echoes[0], headers=_HEADERS)
 
 
+_FORWARD_FALLBACK_MAX_RETRIES = 3
+_FORWARD_FAIL_TRACKER_MAX_SIZE = 500
+_FORWARD_FAIL_TRACKER_LOCK = threading.Lock()
+_FORWARD_FAIL_COUNTS: OrderedDict[str, int] = OrderedDict()
+_FORWARD_MAINTENANCE_FALLBACK_REPLY = (
+    "抱歉，图书馆智能客服系统当前正在维护或网络波动，暂时无法处理您的消息。\n"
+    "请稍后重试，或直接致电人工咨询：\n"
+    "• 咨询台：0754-8650 3247（服务时间：8:15–11:45、14:30–17:00，节假日及寒暑假除外）\n"
+    "• 桑浦山校区总服务台：0754-8650 2958\n"
+    "• 东海岸校区服务台：0754-8650 2999"
+)
+
+
+def _record_forward_failure(message_id: str) -> int:
+    key = (message_id or "").strip()
+    if not key:
+        return 1
+    with _FORWARD_FAIL_TRACKER_LOCK:
+        count = _FORWARD_FAIL_COUNTS.get(key, 0) + 1
+        _FORWARD_FAIL_COUNTS[key] = count
+        _FORWARD_FAIL_COUNTS.move_to_end(key)
+        while len(_FORWARD_FAIL_COUNTS) > _FORWARD_FAIL_TRACKER_MAX_SIZE:
+            _FORWARD_FAIL_COUNTS.popitem(last=False)
+        return count
+
+
+def _clear_forward_failure(message_id: str) -> None:
+    key = (message_id or "").strip()
+    if not key:
+        return
+    with _FORWARD_FAIL_TRACKER_LOCK:
+        _FORWARD_FAIL_COUNTS.pop(key, None)
+
+
+async def _send_forward_maintenance_reply(to_user: str) -> None:
+    try:
+        sent = await asyncio.to_thread(
+            _send_customer_message, to_user, _FORWARD_MAINTENANCE_FALLBACK_REPLY
+        )
+    except Exception as exc:
+        _LOGGER.warning(
+            "WeChat forward maintenance fallback failed: error_type=%s",
+            type(exc).__name__,
+        )
+        return
+    _LOGGER.info(
+        "WeChat forward maintenance fallback finished: sent=%s",
+        str(sent).lower(),
+    )
+
+
 async def _send_forward_test_reply(to_user: str, content: str) -> None:
     try:
         sent = await asyncio.to_thread(_send_customer_message, to_user, content)
@@ -1451,7 +1502,22 @@ async def receive_callback(
             request=request,
         )
         forwarded, forward_response = await asyncio.to_thread(_forward_callback, envelope)
-        if not forwarded and not _FORWARD_FAIL_OPEN:
+        if forwarded:
+            _clear_forward_failure(message_id)
+        elif not _FORWARD_FAIL_OPEN:
+            fail_count = _record_forward_failure(message_id)
+            if (
+                fail_count >= _FORWARD_FALLBACK_MAX_RETRIES
+                and msg_type == "text"
+                and from_user
+            ):
+                _clear_forward_failure(message_id)
+                _LOGGER.warning(
+                    "WeChat forward failed %d times; sending static maintenance fallback",
+                    fail_count,
+                )
+                background_tasks.add_task(_send_forward_maintenance_reply, from_user)
+                return PlainTextResponse("success", headers=_HEADERS)
             raise HTTPException(502, "callback forward failed")
         if (
             forwarded
