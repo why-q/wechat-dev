@@ -158,6 +158,35 @@ def env_int(name: str, default: int) -> int:
     return value if value >= 0 else default
 
 
+def load_env_map(env_file: Path | None = None) -> dict[str, str]:
+    """Merge ``os.environ`` with an optional ``.env`` file without ever logging secrets."""
+    merged: dict[str, str] = dict(os.environ)
+    if env_file is None:
+        return merged
+
+    env_path = Path(env_file)
+    if not env_path.is_file():
+        raise FileNotFoundError(f"Env file not found: {env_path}")
+
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value = raw_value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        merged[key] = value
+    return merged
+
+
 def parse_allowlist(raw: str) -> frozenset[str]:
     """Parse comma/semicolon/newline-separated identifiers into a stripped set."""
     normalized = raw.replace(";", ",").replace("\n", ",")

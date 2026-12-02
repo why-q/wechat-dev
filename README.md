@@ -77,7 +77,7 @@ WECHAT_FORWARD_TOKEN=<与服务器 RELAY_AUTH_TOKEN 一致>
 |---|---|
 | 转发鉴权与云来源校验 | `RELAY_AUTH_TOKEN`、`WECHAT_CLOUD_EXPECTED_SOURCE`、`WECHAT_CLOUD_EXPECTED_ENV`、`WECHAT_CLOUD_EXPECTED_APPID` |
 | 微信客服 API 凭证 | `WECHAT_APP_ID`、`WECHAT_APP_SECRET` |
-| 模型与向量检索 | `SUPPORT_DECISION_BASE_URL`、`SUPPORT_DECISION_API_KEY`、`RAG_LLM_*`、`RAG_EMBEDDING_*` |
+| 模型与向量检索 | 推荐统一在 `/dashboard/admin/models` 页面配置并落盘到 `models.json`（冷启动无模型配置，由管理员后台添加；`/etc/wechat-relay.env` 无需保留模型密钥） |
 | 调度与发信灰度开关 | `SUPPORT_AUTO_REPLY_ENABLED`、`SUPPORT_AUTO_REPLY_ALLOWLIST`、`SUPPORT_GRAY_ENROLL_KEYWORD`（默认为空关闭）、`SUPPORT_MERGE_ENABLED`（默认 `false`）、`SUPPORT_IMMEDIATE_MAX_PREEMPTS`（默认 `2`） |
 | Dashboard 鉴权与可信来源 | `SUPPORT_DASHBOARD_ADMIN_PASSWORD`、`SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD`、`SUPPORT_DASHBOARD_PUBLIC_ORIGIN` |
 
@@ -92,11 +92,13 @@ Nginx 只将 `/dashboard/` 的 HTTP 请求重定向到 HTTPS；`/wechat`、`/hea
 ### 4. 日常运维与重建 `0.` 索引
 
 ```bash
-# 仅对 0.*.md 语料重建 Tier 2 向量索引（离线载入 rag-poc/.env）
+# 仅对 0.*.md 语料重建 Tier 2 向量索引（优先读取 models.json，也保留 --env-file 入口）
 rag-poc/.venv/bin/python -m support_backend build-index \
   --corpus rag-poc/corpus \
   --index-dir rag-poc/index_v2 \
-  --env-file rag-poc/.env
+  --models-config /var/lib/private/wechat-relay/models.json
+# 或离线载入 .env：
+# rag-poc/.venv/bin/python -m support_backend build-index --corpus rag-poc/corpus --index-dir rag-poc/index_v2 --env-file rag-poc/.env
 
 # 重启并检查线上主服务（改过 unit 文件时需先执行 sudo systemctl daemon-reload）
 sudo systemctl restart wechat-relay.service

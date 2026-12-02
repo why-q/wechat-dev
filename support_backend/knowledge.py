@@ -16,10 +16,10 @@ import threading
 from typing import Any, Mapping, Sequence
 
 from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
-from .model_config import CHAT_COMPATIBLE_PROTOCOLS, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
+from .model_config import CHAT_COMPATIBLE_PROTOCOLS, ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .presets import split_frontmatter
 from .runtime_logs import log_debug, log_warning
-from .shared import build_ssrf_safe_httpx_client, extract_json_object, validate_http_base_url
+from .shared import build_ssrf_safe_httpx_client, extract_json_object, load_env_map, validate_http_base_url
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -1365,6 +1365,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     build_p.add_argument("--corpus", type=Path, default=Path("rag-poc/corpus"))
     build_p.add_argument("--index-dir", type=Path, default=Path("rag-poc/index_v2"))
     build_p.add_argument("--env-file", type=Path, default=None, help="Optional .env file to load before indexing")
+    build_p.add_argument(
+        "--models-config",
+        type=Path,
+        default=None,
+        help="Optional models.json path for UnifiedModelRouter (preferred over --env-file; auto-uses SUPPORT_MODELS_CONFIG_PATH when neither is set)",
+    )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.cmd == "inspect-chunks":
@@ -1399,14 +1405,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.cmd == "build-index":
-        if args.env_file is not None and args.env_file.is_file():
-            try:
-                from dotenv import load_dotenv
-
-                load_dotenv(args.env_file)
-            except ModuleNotFoundError:
-                pass
-        files_n, chunks_n = build_tier2_index(corpus_dir=args.corpus, index_dir=args.index_dir)
+        if args.models_config is not None and not args.models_config.is_file():
+            parser.error(f"--models-config file not found: {args.models_config}")
+        if args.env_file is not None and not args.env_file.is_file():
+            parser.error(f"--env-file not found: {args.env_file}")
+        env_map = load_env_map(args.env_file)
+        models_cfg_path: Path | None = args.models_config
+        if models_cfg_path is None and args.env_file is None:
+            env_models_raw = str(env_map.get("SUPPORT_MODELS_CONFIG_PATH") or "").strip()
+            if env_models_raw and Path(env_models_raw).is_file():
+                models_cfg_path = Path(env_models_raw)
+        model_router = (
+            UnifiedModelRouter(ModelRegistry(models_cfg_path, env=env_map))
+            if models_cfg_path is not None
+            else None
+        )
+        files_n, chunks_n = build_tier2_index(
+            corpus_dir=args.corpus,
+            index_dir=args.index_dir,
+            env=env_map,
+            model_router=model_router,
+        )
         for item in Path(args.index_dir).rglob("*"):
             if item.is_file():
                 item.chmod(0o644)

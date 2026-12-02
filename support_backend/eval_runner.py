@@ -44,7 +44,7 @@ from .preset_workflow import OpenAICompatiblePresetLLM
 from .presets import PresetCatalog
 from .responder import SupportResponder
 from .runtime_logs import override_log_store
-from .shared import atomic_write_text
+from .shared import atomic_write_text, load_env_map
 
 RETRIEVAL_HIT_RATE_GATE = 0.90
 E2E_ANSWER_PASS_RATE_GATE = 0.80
@@ -60,35 +60,6 @@ _REQUIRED_TIER2_ENV_KEYS = (
     "RAG_LLM_API_KEY",
     "RAG_LLM_MODEL",
 )
-
-
-def load_env_map(env_file: Path | None = None) -> dict[str, str]:
-    """Merge ``os.environ`` with an optional ``.env`` file without ever logging secrets."""
-    merged: dict[str, str] = dict(os.environ)
-    if env_file is None:
-        return merged
-
-    env_path = Path(env_file)
-    if not env_path.is_file():
-        raise FileNotFoundError(f"Env file not found: {env_path}")
-
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[7:].strip()
-        if "=" not in line:
-            continue
-        key, raw_value = line.split("=", 1)
-        key = key.strip()
-        if not key:
-            continue
-        value = raw_value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-            value = value[1:-1]
-        merged[key] = value
-    return merged
 
 
 def _percentile(values: Sequence[float | int], pct: float) -> float | None:

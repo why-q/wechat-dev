@@ -49,6 +49,13 @@
 ## 重建 `0.` 语料索引命令
 
 ```bash
+# 读取最新 models.json（推荐）
+rag-poc/.venv/bin/python -m support_backend build-index \
+  --corpus rag-poc/corpus \
+  --index-dir rag-poc/index_v2 \
+  --models-config /var/lib/private/wechat-relay/models.json
+
+# 或沿用离线 .env
 rag-poc/.venv/bin/python -m support_backend build-index \
   --corpus rag-poc/corpus \
   --index-dir rag-poc/index_v2 \

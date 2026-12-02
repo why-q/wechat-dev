@@ -681,6 +681,83 @@ class RelayReceiverTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIsNotNone(captured_kwargs.get("model_router"))
 
+        # build-index CLI supports --models-config, --env-file, and SUPPORT_MODELS_CONFIG_PATH auto-detect
+        from support_backend import knowledge as sb_knowledge
+
+        index_dir = Path(self.tmpdir.name) / "idx_cli"
+        index_dir.mkdir()
+        env_file = Path(self.tmpdir.name) / "cli.env"
+        env_file.write_text(
+            "RAG_EMBEDDING_API_BASE=https://emb.example.com/v1\n"
+            "RAG_EMBEDDING_API_KEY=sk-emb-cli-1234\n"
+            "RAG_EMBEDDING_MODEL=text-embedding-3-small\n",
+            encoding="utf-8",
+        )
+        build_calls: list[dict] = []
+
+        def fake_build_tier2_index(**kwargs):
+            build_calls.append(dict(kwargs))
+            return (5, 67)
+
+        # 1) --models-config wires UnifiedModelRouter backed by models.json
+        with (
+            patch.object(sb_knowledge, "build_tier2_index", side_effect=fake_build_tier2_index),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc_mc = sb_main.main(
+                [
+                    "build-index",
+                    "--index-dir",
+                    str(index_dir),
+                    "--models-config",
+                    str(models_path),
+                ]
+            )
+        self.assertEqual(rc_mc, 0)
+        self.assertIsNotNone(build_calls[-1]["model_router"])
+        self.assertEqual(build_calls[-1]["model_router"].registry.config_path, models_path)
+
+        # 2) --env-file loads env vars cleanly without forcing model_router or mutating os.environ
+        with (
+            patch.dict(os.environ, {"SUPPORT_MODELS_CONFIG_PATH": str(models_path)}, clear=False),
+            patch.object(sb_knowledge, "build_tier2_index", side_effect=fake_build_tier2_index),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc_env = sb_main.main(
+                [
+                    "build-index",
+                    "--index-dir",
+                    str(index_dir),
+                    "--env-file",
+                    str(env_file),
+                ]
+            )
+        self.assertEqual(rc_env, 0)
+        self.assertIsNone(build_calls[-1]["model_router"])
+        self.assertEqual(build_calls[-1]["env"]["RAG_EMBEDDING_MODEL"], "text-embedding-3-small")
+        self.assertNotIn("RAG_EMBEDDING_API_KEY", os.environ)
+
+        # 3) Neither flag -> auto-uses existing SUPPORT_MODELS_CONFIG_PATH
+        with (
+            patch.dict(os.environ, {"SUPPORT_MODELS_CONFIG_PATH": str(models_path)}, clear=False),
+            patch.object(sb_knowledge, "build_tier2_index", side_effect=fake_build_tier2_index),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc_auto = sb_main.main(["build-index", "--index-dir", str(index_dir)])
+        self.assertEqual(rc_auto, 0)
+        self.assertIsNotNone(build_calls[-1]["model_router"])
+        self.assertEqual(build_calls[-1]["model_router"].registry.config_path, models_path)
+
+        # 4) Missing --models-config or --env-file fails fast with exit code 2
+        for bad_build_args in (
+            ["build-index", "--models-config", str(Path(self.tmpdir.name) / "no-such-models.json")],
+            ["build-index", "--env-file", str(Path(self.tmpdir.name) / "no-such.env")],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    sb_main.main(bad_build_args)
+            self.assertEqual(caught.exception.code, 2)
+
     def test_send_test_and_support_case_field_length_bounds(self):
         token = "bounds-token"
         auth = {"authorization": f"Bearer {token}"}
