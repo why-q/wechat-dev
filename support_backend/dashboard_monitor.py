@@ -60,12 +60,14 @@ MONITOR_SCRIPT: str = (
     "if(fb){"
     "var btns=[].slice.call(fb.querySelectorAll('[data-filter]'));"
     "var rows=[].slice.call(document.querySelectorAll('.monitor-log-row'));"
+    "var filterInputs=[].slice.call(document.querySelectorAll('form[data-probe-form=\"1\"] input[name=\"filter\"]'));"
     "var emptyRow=document.getElementById('monitor-log-empty-filter');"
     "btns.forEach(function(btn){"
     "btn.addEventListener('click',function(){"
     "var mode=btn.getAttribute('data-filter')||'all';"
     "var vis=0;"
     "btns.forEach(function(x){x.setAttribute('aria-pressed',x===btn?'true':'false');});"
+    "filterInputs.forEach(function(inp){inp.value=mode;});"
     "rows.forEach(function(r){"
     "var hide=(mode==='abnormal'&&r.getAttribute('data-abnormal')!=='1');"
     "r.hidden=hide;"
@@ -1108,12 +1110,15 @@ def _render_probe_form(
     *,
     btn_class: str = "button button--xs button--quiet",
     title: str = "",
+    filter_mode: str = "all",
 ) -> str:
+    clean_filter = "abnormal" if str(filter_mode or "").strip().lower() == "abnormal" else "all"
     title_attr = f' title="{_escape(title)}"' if title else ""
     return (
         f'<form method="post" action="{PROBE_ACTION_PATH}" class="monitor-probe-form" data-probe-form="1">'
         f'<input type="hidden" name="service_key" value="{_escape(service_key)}" />'
         f'<input type="hidden" name="mode" value="{_escape(mode)}" />'
+        f'<input type="hidden" name="filter" value="{_escape(clean_filter)}" />'
         f'<button type="submit" class="{_escape(btn_class)}"{title_attr}>{_escape(label)}</button>'
         "</form>"
     )
@@ -1122,7 +1127,7 @@ def _render_probe_form(
 _render_notice = render_notice_html
 
 
-def _render_hero(payload: Mapping[str, Any]) -> str:
+def _render_hero(payload: Mapping[str, Any], *, filter_mode: str = "all") -> str:
     overall = _normalize_status(payload.get("overall_status"))
     hero_mod = overall if overall in ("ok", "degraded", "down") else "unknown"
     heading = _OVERALL_HEADINGS.get(hero_mod, _OVERALL_HEADINGS["unknown"])
@@ -1146,13 +1151,14 @@ def _render_hero(payload: Mapping[str, Any]) -> str:
     )
 
     actions_html = (
-        _render_probe_form("all", "light", "立即全部探活", btn_class="button")
+        _render_probe_form("all", "light", "立即全部探活", btn_class="button", filter_mode=filter_mode)
         + _render_probe_form(
             "ai_all",
             "deep",
             "深度验证全部 AI",
             btn_class="button button--quiet",
             title="向全部 AI 接口发送最小真实校验请求，将消耗极少量 token",
+            filter_mode=filter_mode,
         )
     )
 
@@ -1306,7 +1312,7 @@ def _render_service_diagnostics(latest: Mapping[str, Any] | None) -> str:
     )
 
 
-def _render_service_card(service: Mapping[str, Any]) -> str:
+def _render_service_card(service: Mapping[str, Any], *, filter_mode: str = "all") -> str:
     key = str(service.get("key") or "").strip()
     name = str(service.get("name") or key or "未命名服务").strip()
     description = str(service.get("description") or "").strip()
@@ -1390,13 +1396,14 @@ def _render_service_card(service: Mapping[str, Any]) -> str:
 
     desc_html = f'<p class="monitor-card-desc">{_escape(description)}</p>' if description else ""
 
-    actions_html = _render_probe_form(key, "light", "探活")
+    actions_html = _render_probe_form(key, "light", "探活", filter_mode=filter_mode)
     if supports_deep:
         actions_html += _render_probe_form(
             key,
             "deep",
             "深度验证",
             title="发送最小真实校验请求验证可用性",
+            filter_mode=filter_mode,
         )
 
     hb_html = render_heartbeat_strip(history, max_bars=36)
@@ -1433,7 +1440,11 @@ def _render_service_card(service: Mapping[str, Any]) -> str:
     )
 
 
-def _render_service_groups(services: Sequence[Mapping[str, Any]]) -> str:
+def _render_service_groups(
+    services: Sequence[Mapping[str, Any]],
+    *,
+    filter_mode: str = "all",
+) -> str:
     grouped: dict[str, list[Mapping[str, Any]]] = {
         "external_api": [],
         "local_runtime": [],
@@ -1457,7 +1468,7 @@ def _render_service_groups(services: Sequence[Mapping[str, Any]]) -> str:
             and isinstance(s.get("latest"), Mapping)
             and _normalize_status(s["latest"].get("status")) == "ok"
         )
-        cards_html = "".join(_render_service_card(s) for s in items)
+        cards_html = "".join(_render_service_card(s, filter_mode=filter_mode) for s in items)
         sections.append(
             f'<section class="panel monitor-section" data-monitor-group="{_escape(grp_key)}">'
             '<div class="panel-head">'
@@ -1654,9 +1665,9 @@ def render_admin_monitor_page(
 
     parts = [
         _render_notice(notice, notice_kind),
-        _render_hero(data),
+        _render_hero(data, filter_mode=filter_mode),
         _render_kpi_strip(data, services),
-        _render_service_groups(services),
+        _render_service_groups(services, filter_mode=filter_mode),
         _render_recent_logs_panel(data, services, filter_mode=filter_mode),
     ]
     return f'<div class="monitor-page">{"".join(p for p in parts if p)}</div>'

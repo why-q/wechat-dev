@@ -478,6 +478,37 @@ class DashboardMonitorRenderTests(unittest.TestCase):
         self.assertIn('class="monitor-log-row" data-abnormal="0" hidden', html_out)
         self.assertNotIn('class="monitor-log-row" data-abnormal="1" hidden', html_out)
 
+    def test_probe_forms_preserve_filter_mode_and_script_syncs_hidden_inputs(self) -> None:
+        payload = _sample_rich_payload()
+
+        # Default / all filter embeds hidden filter="all" in EVERY probe form (hero + cards)
+        html_all = render_admin_monitor_page(payload, filter_mode="all")
+        forms_all = re.findall(
+            r'<form\b[^>]*data-probe-form="1"[^>]*>(.*?)</form>',
+            html_all,
+            flags=re.DOTALL,
+        )
+        self.assertGreaterEqual(len(forms_all), 8)
+        for form_body in forms_all:
+            self.assertIn('<input type="hidden" name="filter" value="all" />', form_body)
+            self.assertNotIn('name="filter" value="abnormal"', form_body)
+
+        # filter_mode="abnormal" embeds hidden filter="abnormal" in EVERY probe form (hero + cards)
+        html_abn = render_admin_monitor_page(payload, filter_mode="abnormal")
+        forms_abn = re.findall(
+            r'<form\b[^>]*data-probe-form="1"[^>]*>(.*?)</form>',
+            html_abn,
+            flags=re.DOTALL,
+        )
+        self.assertEqual(len(forms_abn), len(forms_all))
+        for form_body in forms_abn:
+            self.assertIn('<input type="hidden" name="filter" value="abnormal" />', form_body)
+            self.assertNotIn('name="filter" value="all"', form_body)
+
+        # MONITOR_SCRIPT syncs all probe form hidden filter inputs on filter button click
+        self.assertIn('form[data-probe-form="1"] input[name="filter"]', MONITOR_SCRIPT)
+        self.assertIn("inp.value=mode", MONITOR_SCRIPT)
+
     def test_xss_escaping_across_all_dynamic_fields(self) -> None:
         xss = '<script>alert("xss")</script>&"quoted"'
         payload = {

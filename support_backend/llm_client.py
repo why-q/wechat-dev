@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -25,7 +26,7 @@ from .model_config import (
     normalize_openai_base_url,
 )
 from .runtime_logs import log_debug, log_error, log_info, log_warning
-from .shared import extract_json_object, normalized_url_origin
+from .shared import build_ssrf_safe_httpx_client, extract_json_object, normalized_url_origin
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -67,27 +68,58 @@ def _compute_backoff_delay(
     return min(max(0.0, float(max_seconds)), desired)
 
 
-def _endpoint_concurrency_key(resolved: ResolvedModel) -> str:
-    """Share concurrency cap across providers pointing at the same upstream origin and API key."""
-    origin = normalized_url_origin(resolved.provider.base_url) or resolved.provider.id
-    key_hash = hashlib.sha256(resolved.provider.api_key.encode("utf-8")).hexdigest()[:16]
+def _provider_concurrency_key(provider: Any) -> str:
+    """Compute shared concurrency key for a provider's upstream origin and API key."""
+    origin = normalized_url_origin(provider.base_url) or provider.id
+    key_hash = hashlib.sha256(provider.api_key.encode("utf-8")).hexdigest()[:16]
     return f"{origin}#{key_hash}"
 
 
+def _endpoint_concurrency_key(resolved: ResolvedModel) -> str:
+    """Share concurrency cap across providers pointing at the same upstream origin and API key."""
+    return _provider_concurrency_key(resolved.provider)
+
+
 class _DynamicConcurrencyGate:
-    """Thread-safe per-endpoint concurrency gate that respects hot-reloaded provider caps."""
+    """Thread-safe FIFO per-endpoint concurrency gate that respects hot-reloaded provider caps."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._in_flight: dict[str, int] = {}
+        self._limits: dict[str, int] = {}
+        self._waiters: dict[str, deque[object]] = {}
 
     @contextmanager
     def slot(self, key: str, limit: int) -> Iterator[None]:
         cap = max(1, int(limit or DEFAULT_PROVIDER_MAX_CONCURRENCY))
+        token = object()
         with self._cond:
-            while self._in_flight.get(key, 0) >= cap:
-                self._cond.wait()
-            self._in_flight[key] = self._in_flight.get(key, 0) + 1
+            prev_cap = self._limits.get(key)
+            self._limits[key] = cap
+            if prev_cap is not None and cap > prev_cap:
+                self._cond.notify_all()
+            queue = self._waiters.setdefault(key, deque())
+            queue.append(token)
+            try:
+                while queue[0] is not token or self._in_flight.get(key, 0) >= self._limits.get(key, cap):
+                    self._cond.wait()
+                queue.popleft()
+                if not queue and self._waiters.get(key) is queue:
+                    self._waiters.pop(key, None)
+                self._in_flight[key] = self._in_flight.get(key, 0) + 1
+                if queue and self._in_flight[key] < self._limits.get(key, cap):
+                    self._cond.notify_all()
+            except BaseException:
+                try:
+                    queue.remove(token)
+                except ValueError:
+                    pass
+                if not queue and self._waiters.get(key) is queue:
+                    self._waiters.pop(key, None)
+                    if self._in_flight.get(key, 0) <= 0:
+                        self._limits.pop(key, None)
+                self._cond.notify_all()
+                raise
         try:
             yield
         finally:
@@ -95,6 +127,8 @@ class _DynamicConcurrencyGate:
                 rem = self._in_flight.get(key, 1) - 1
                 if rem <= 0:
                     self._in_flight.pop(key, None)
+                    if not self._waiters.get(key):
+                        self._limits.pop(key, None)
                 else:
                     self._in_flight[key] = rem
                 self._cond.notify_all()
@@ -204,12 +238,19 @@ def _safe_exc_code(exc: BaseException) -> str:
 
 
 @contextmanager
-def _open_openai_client(resolved: ResolvedModel, timeout_seconds: float) -> Iterator[Any]:
-    """Build a non-redirecting OpenAI SDK client and guarantee both SDK and httpx pools close."""
-    import httpx
+def _open_openai_client(
+    resolved: ResolvedModel,
+    timeout_seconds: float,
+    *,
+    allow_private: bool | None = None,
+) -> Iterator[Any]:
+    """Build a non-redirecting SSRF-safe OpenAI SDK client and guarantee both SDK and httpx pools close."""
     from openai import OpenAI
 
-    with httpx.Client(follow_redirects=False, timeout=timeout_seconds) as http_client:
+    with build_ssrf_safe_httpx_client(
+        timeout=timeout_seconds,
+        allow_private=allow_private,
+    ) as http_client:
         client = OpenAI(
             api_key=resolved.provider.api_key,
             base_url=normalize_openai_base_url(resolved.provider.base_url, resolved.protocol),
@@ -341,6 +382,7 @@ def _default_openai_responses_caller(
     json_mode: bool,
     temperature: float | None,
     timeout_seconds: float,
+    allow_private: bool | None = None,
 ) -> str:
     """Invoke an OpenAI Responses API endpoint (`POST /responses`) using the official `openai` Python SDK."""
     # Keep system/developer turns inside `input` (valid EasyInputMessageParam) so OpenAI's json_object
@@ -360,7 +402,7 @@ def _default_openai_responses_caller(
     json_kwargs: dict[str, Any] = {"text": {"format": {"type": "json_object"}}} if json_mode else {}
     candidate_variants = _build_compat_variants(base_kwargs, reasoning_kwargs, json_kwargs)
 
-    with _open_openai_client(resolved, timeout_seconds) as client:
+    with _open_openai_client(resolved, timeout_seconds, allow_private=allow_private) as client:
         return _call_with_compat_fallback(
             candidate_variants,
             lambda kwargs: _extract_responses_output_text(client.responses.create(**kwargs)),
@@ -374,6 +416,7 @@ def _default_openai_chat_caller(
     json_mode: bool,
     temperature: float | None,
     timeout_seconds: float,
+    allow_private: bool | None = None,
 ) -> str:
     """Invoke an OpenAI-compatible chat or responses endpoint using the official `openai` Python SDK."""
     if resolved.protocol == PROTOCOL_OPENAI_RESPONSES:
@@ -383,6 +426,7 @@ def _default_openai_chat_caller(
             json_mode=json_mode,
             temperature=temperature,
             timeout_seconds=timeout_seconds,
+            allow_private=allow_private,
         )
 
     base_kwargs: dict[str, Any] = {
@@ -408,7 +452,7 @@ def _default_openai_chat_caller(
             raise RuntimeError("empty_content")
         return content
 
-    with _open_openai_client(resolved, timeout_seconds) as client:
+    with _open_openai_client(resolved, timeout_seconds, allow_private=allow_private) as client:
         return _call_with_compat_fallback(
             candidate_variants,
             lambda kwargs: _invoke(client, kwargs),
@@ -447,10 +491,11 @@ def _default_openai_embedding_caller(
     texts: Sequence[str],
     *,
     timeout_seconds: float,
+    allow_private: bool | None = None,
 ) -> list[list[float]]:
     """Invoke an OpenAI-compatible embeddings endpoint using the non-redirecting SDK client."""
     text_list = [str(t) for t in texts]
-    with _open_openai_client(resolved, timeout_seconds) as client:
+    with _open_openai_client(resolved, timeout_seconds, allow_private=allow_private) as client:
         resp = client.embeddings.create(
             model=resolved.model.model_name,
             input=text_list,
@@ -570,13 +615,62 @@ class UnifiedModelRouter:
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.registry = registry
-        self._chat_caller = chat_caller or _default_openai_chat_caller
-        self._embedding_caller = embedding_caller or _default_openai_embedding_caller
         self._transient_retries = max(0, int(transient_retries))
         self._backoff_base_seconds = max(0.0, float(backoff_base_seconds))
         self._backoff_max_seconds = max(0.0, float(backoff_max_seconds))
         self._sleep_fn = sleep_fn
         self._concurrency_gate = _DynamicConcurrencyGate()
+
+        if chat_caller is not None:
+            self._chat_caller = chat_caller
+        else:
+            def _bound_chat_caller(
+                resolved: ResolvedModel,
+                messages: Sequence[Mapping[str, str]],
+                *,
+                json_mode: bool,
+                temperature: float | None,
+                timeout_seconds: float,
+            ) -> str:
+                allow_priv = (
+                    self.registry.allow_private_urls()
+                    if isinstance(self.registry, ModelRegistry)
+                    else None
+                )
+                return _default_openai_chat_caller(
+                    resolved,
+                    messages,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    timeout_seconds=timeout_seconds,
+                    allow_private=allow_priv,
+                )
+
+            self._chat_caller = _bound_chat_caller
+
+        if embedding_caller is not None:
+            self._embedding_caller = embedding_caller
+        else:
+            def _bound_embedding_caller(
+                resolved: ResolvedModel,
+                texts: Sequence[str],
+                *,
+                timeout_seconds: float,
+            ) -> list[list[float]]:
+                allow_priv = (
+                    self.registry.allow_private_urls()
+                    if isinstance(self.registry, ModelRegistry)
+                    else None
+                )
+                return _default_openai_embedding_caller(
+                    resolved,
+                    texts,
+                    timeout_seconds=timeout_seconds,
+                    allow_private=allow_priv,
+                )
+
+            self._embedding_caller = _bound_embedding_caller
+
         if systemone_caller is not None:
             self._systemone_caller = systemone_caller
         else:
@@ -599,6 +693,29 @@ class UnifiedModelRouter:
                 )
 
             self._systemone_caller = _bound_systemone_caller
+
+    def _effective_concurrency_limit(self, resolved: ResolvedModel) -> tuple[str, int]:
+        """Return (endpoint_key, min_cap) across enabled providers sharing the same (origin, api_key)."""
+        key = _endpoint_concurrency_key(resolved)
+        fallback_cap = max(1, int(resolved.provider.max_concurrency or DEFAULT_PROVIDER_MAX_CONCURRENCY))
+        sibling_caps: list[int] = []
+        get_cfg = getattr(self.registry, "get_config", None)
+        if callable(get_cfg):
+            try:
+                cfg = get_cfg()
+                providers = getattr(cfg, "providers", ()) or ()
+                for prov in providers:
+                    if not getattr(prov, "enabled", True):
+                        continue
+                    if _provider_concurrency_key(prov) == key:
+                        raw_cap = getattr(prov, "max_concurrency", None)
+                        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0:
+                            sibling_caps.append(raw_cap)
+            except Exception:
+                pass
+        if not sibling_caps:
+            return key, fallback_cap
+        return key, min(sibling_caps)
 
     def _sleep_backoff(
         self,
@@ -675,10 +792,7 @@ class UnifiedModelRouter:
             for idx, resolved in pending:
                 t0 = time.monotonic()
                 try:
-                    with self._concurrency_gate.slot(
-                        _endpoint_concurrency_key(resolved),
-                        resolved.provider.max_concurrency,
-                    ):
+                    with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
                         content = self._chat_caller(
                             resolved,
                             messages,
@@ -886,10 +1000,7 @@ class UnifiedModelRouter:
             for idx, resolved in pending:
                 t0 = time.monotonic()
                 try:
-                    with self._concurrency_gate.slot(
-                        _endpoint_concurrency_key(resolved),
-                        resolved.provider.max_concurrency,
-                    ):
+                    with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
                         raw_vectors = self._embedding_caller(
                             resolved,
                             text_list,
@@ -1059,10 +1170,7 @@ class UnifiedModelRouter:
                 t0 = time.monotonic()
                 try:
                     if resolved.protocol == "systemone":
-                        with self._concurrency_gate.slot(
-                            _endpoint_concurrency_key(resolved),
-                            resolved.provider.max_concurrency,
-                        ):
+                        with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
                             answers, duration_ms = self._systemone_caller(
                                 resolved,
                                 state=state,
@@ -1108,10 +1216,7 @@ class UnifiedModelRouter:
                         state=state,
                         questions=questions,
                     )
-                    with self._concurrency_gate.slot(
-                        _endpoint_concurrency_key(resolved),
-                        resolved.provider.max_concurrency,
-                    ):
+                    with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
                         raw = self._chat_caller(
                             resolved,
                             [
@@ -1306,17 +1411,18 @@ class UnifiedModelRouter:
         t0 = time.monotonic()
         try:
             if resolved.protocol == "systemone":
-                answers, dur = self._systemone_caller(
-                    resolved,
-                    state={"question": "图书馆几点开门？"},
-                    questions={
-                        "route": {
-                            "type": "choice",
-                            "instructions": "选择路由",
-                            "criteria": {"public_qa": "公开咨询", "unknown": "其他"},
-                        }
-                    },
-                )
+                with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+                    answers, dur = self._systemone_caller(
+                        resolved,
+                        state={"question": "图书馆几点开门？"},
+                        questions={
+                            "route": {
+                                "type": "choice",
+                                "instructions": "选择路由",
+                                "criteria": {"public_qa": "公开咨询", "unknown": "其他"},
+                            }
+                        },
+                    )
                 route_ans = answers.get("route")
                 choice = route_ans.choice if route_ans else ""
                 return {
@@ -1332,32 +1438,35 @@ class UnifiedModelRouter:
                 }
 
             if "embedding" in resolved.model.capabilities and "chat" not in resolved.model.capabilities:
-                with _open_openai_client(resolved, min(15.0, resolved.effective_timeout_seconds)) as client:
-                    resp = client.embeddings.create(
-                        model=resolved.model.model_name,
-                        input="图书馆开馆时间测试",
+                with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+                    raw_vectors = self._embedding_caller(
+                        resolved,
+                        ["图书馆开馆时间测试"],
+                        timeout_seconds=min(15.0, resolved.effective_timeout_seconds),
                     )
-                dim = len(resp.data[0].embedding) if resp.data else 0
+                vectors = _validate_embedding_vectors(raw_vectors, 1)
+                dim = len(vectors[0])
                 dur = int(round((time.monotonic() - t0) * 1000))
                 return {
-                    "ok": dim > 0,
+                    "ok": True,
                     "model_id": resolved.id,
                     "provider_id": resolved.provider.id,
                     "model_name": resolved.model.model_name,
                     "protocol": resolved.protocol,
                     "duration_ms": dur,
-                    "code": "ok" if dim > 0 else "empty_embedding",
-                    "message": f"Embedding 连通正常（向量维度 {dim}）" if dim > 0 else "返回空向量",
+                    "code": "ok",
+                    "message": f"Embedding 连通正常（向量维度 {dim}）",
                     "preview": f"dim={dim}",
                 }
 
-            reply = self._chat_caller(
-                resolved,
-                [{"role": "user", "content": "Reply with one word: ok"}],
-                json_mode=False,
-                temperature=0.0,
-                timeout_seconds=min(15.0, resolved.effective_timeout_seconds),
-            )
+            with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+                reply = self._chat_caller(
+                    resolved,
+                    [{"role": "user", "content": "Reply with one word: ok"}],
+                    json_mode=False,
+                    temperature=0.0,
+                    timeout_seconds=min(15.0, resolved.effective_timeout_seconds),
+                )
             dur = int(round((time.monotonic() - t0) * 1000))
             proto_label = (
                 "OpenAI Responses"

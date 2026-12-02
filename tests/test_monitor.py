@@ -35,9 +35,15 @@ from support_backend.monitor import (
     ServiceMonitor,
     ServiceSpec,
     _MAX_HTTP_RESPONSE_BYTES,
-    _NoRedirectHandler,
+    _NO_REDIRECT_OPENER,
     _default_http_request,
     sanitize_endpoint_url,
+)
+from support_backend.shared import (
+    SSRFBlockedError,
+    _NoRedirectHandler as SharedNoRedirectHandler,
+    _SSRFSafeHTTPHandler,
+    _SSRFSafeHTTPSHandler,
 )
 
 
@@ -863,9 +869,11 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                 store.close()
 
     async def test_ssrf_blocking_no_redirect_httperror_close_and_large_models_payload(self) -> None:
-        # 1. No-redirect handler refuses redirects and closes HTTPError
-        handler = _NoRedirectHandler()
-        self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))
+        # 1. Shared SSRF-safe no-redirect opener is wired in and closes HTTPError
+        handler_types = tuple(type(h) for h in _NO_REDIRECT_OPENER.handlers)
+        self.assertIn(SharedNoRedirectHandler, handler_types)
+        self.assertIn(_SSRFSafeHTTPHandler, handler_types)
+        self.assertIn(_SSRFSafeHTTPSHandler, handler_types)
 
         fake_fp = io.BytesIO(b"redirected")
         err_302 = HTTPError(
@@ -1159,6 +1167,284 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(restarted_payload["last_cycle_at_utc"], full_cycle_utc)
                 finally:
                     await mon2.stop()
+            finally:
+                store.close()
+
+    async def test_default_http_request_blocks_dns_rebinding_and_refuses_loopback_redirect(self) -> None:
+        import os as _os
+        import socket as _socket
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.error import URLError
+
+        fake_loopback = [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+        fake_metadata = [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]
+
+        with patch.dict(_os.environ, {}, clear=False):
+            _os.environ.pop("SUPPORT_ALLOW_PRIVATE_MODEL_URLS", None)
+            with patch("socket.getaddrinfo", return_value=fake_loopback):
+                with self.assertRaises(URLError) as ctx_lb:
+                    _default_http_request("GET", "http://rebind.example.com/v1/models", timeout=2.0)
+                self.assertIsInstance(ctx_lb.exception.reason, SSRFBlockedError)
+
+        # Metadata IP stays blocked even when allow_private=True
+        with patch("socket.getaddrinfo", return_value=fake_metadata):
+            with self.assertRaises(URLError) as ctx_meta:
+                _default_http_request(
+                    "GET",
+                    "http://rebind.example.com/v1/models",
+                    timeout=2.0,
+                    allow_private=True,
+                )
+            self.assertIsInstance(ctx_meta.exception.reason, SSRFBlockedError)
+
+        # Real loopback redirect is refused without following Location
+        followed: list[str] = []
+
+        class _RedirHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    self.send_response(302)
+                    self.send_header("Location", "/steal")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                followed.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _RedirHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            resp = _default_http_request(
+                "GET",
+                f"http://127.0.0.1:{port}/v1/models",
+                timeout=2.0,
+                allow_private=True,
+            )
+            self.assertEqual(resp.status_code, 302)
+            self.assertEqual(followed, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    async def test_periodic_purge_runs_on_probe_one_and_partial_probe_when_background_disabled(self) -> None:
+        clock_now = [1_764_700_000.0]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            store = SupportStore(tmp_path / "support.db", clock=lambda: clock_now[0])
+            try:
+                index_dir = tmp_path / "index_v2"
+                _write_sample_index(index_dir)
+
+                def ok_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    return HttpProbeResponse(status_code=200, body=b'{"ok":true}', latency_ms=10)
+
+                mon = ServiceMonitor(
+                    store,
+                    env={"WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com"},
+                    pipeline=_FakePipeline(running=True),
+                    responder=_FakeResponder(knowledge_responder=object(), presets=["p1"]),
+                    index_dir=index_dir,
+                    enabled=False,
+                    retention_days=14,
+                    http_request_fn=ok_http,
+                )
+
+                def _insert_expired(service_key: str, age_days: float = 20.0) -> None:
+                    store.record_service_health_checks(
+                        [
+                            {
+                                "service_key": service_key,
+                                "status": "ok",
+                                "latency_ms": 15,
+                                "checked_at_epoch": clock_now[0] - age_days * 86400.0,
+                            }
+                        ]
+                    )
+
+                def _count_rows(service_key: str) -> int:
+                    snap = store.dashboard_service_monitor_snapshot([service_key], history_limit=50, recent_limit=50)
+                    return len(snap["history_by_service"].get(service_key, []))
+
+                try:
+                    # 1) First probe_one purges expired rows even when background scheduler is disabled
+                    _insert_expired("wechat_api")
+                    self.assertEqual(_count_rows("wechat_api"), 1)
+                    await mon.probe_one("cloud_hosting")
+                    self.assertEqual(_count_rows("wechat_api"), 0)
+                    self.assertEqual(mon._last_purge_at_epoch, clock_now[0])
+
+                    # 2) Within 3600s, probe_one and partial probe_all skip purge
+                    _insert_expired("wechat_api")
+                    clock_now[0] += 1800.0
+                    await mon.probe_one("cloud_hosting")
+                    self.assertEqual(_count_rows("wechat_api"), 1)
+                    await mon.probe_all(mode="light", service_keys=("cloud_hosting",))
+                    self.assertEqual(_count_rows("wechat_api"), 1)
+
+                    # 3) Once >= 3600s elapses, probe_one purges expired rows again
+                    clock_now[0] += 1900.0
+                    await mon.probe_one("cloud_hosting")
+                    self.assertEqual(_count_rows("wechat_api"), 0)
+                    self.assertEqual(mon._last_purge_at_epoch, clock_now[0])
+
+                    # 4) Full probe_all forces immediate purge even within 3600s
+                    _insert_expired("wechat_api")
+                    clock_now[0] += 60.0
+                    await mon.probe_all(mode="light")
+                    # wechat_api gets 1 fresh unconfigured check from full cycle; expired row is gone
+                    snap_after = store.dashboard_service_monitor_snapshot(["wechat_api"], history_limit=50, recent_limit=50)
+                    wx_hist = snap_after["history_by_service"]["wechat_api"]
+                    self.assertEqual(len(wx_hist), 1)
+                    self.assertGreaterEqual(wx_hist[0]["checked_at_epoch"], clock_now[0] - 5.0)
+                finally:
+                    await mon.stop()
+            finally:
+                store.close()
+
+    async def test_openai_chat_deep_probe_reasoning_model_param_compat_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            try:
+                env = {
+                    "RAG_LLM_API_BASE": "https://reasoning.example.com/v1",
+                    "RAG_LLM_API_KEY": "sk-reason-1234",
+                    "RAG_LLM_MODEL": "o3-mini",
+                }
+
+                # 1) HTTP 400 rejecting max_tokens / temperature retries ONCE with bare payload and succeeds
+                sent_payloads: list[dict[str, Any]] = []
+
+                def compat_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    sent_payloads.append(dict(json_body or {}))
+                    if len(sent_payloads) == 1:
+                        return HttpProbeResponse(
+                            status_code=400,
+                            body=json.dumps(
+                                {
+                                    "error": {
+                                        "message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+                                        "code": "unsupported_parameter",
+                                    }
+                                }
+                            ).encode("utf-8"),
+                            latency_ms=80,
+                        )
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"choices": [{"message": {"content": "pong"}}]}).encode("utf-8"),
+                        latency_ms=150,
+                    )
+
+                mon_ok = ServiceMonitor(store, env=env, http_request_fn=compat_http)
+                res_ok = await mon_ok.probe_one("rag_llm_api", mode="deep")
+                self.assertEqual(res_ok["status"], "ok")
+                self.assertEqual(len(sent_payloads), 2)
+                self.assertIn("max_tokens", sent_payloads[0])
+                self.assertIn("temperature", sent_payloads[0])
+                self.assertEqual(
+                    sent_payloads[1],
+                    {"model": "o3-mini", "messages": [{"role": "user", "content": "ping"}]},
+                )
+
+                # 2) HTTP 422 with Chinese '不支持' message also retries once with bare payload
+                sent_422: list[dict[str, Any]] = []
+
+                def compat_422_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    sent_422.append(dict(json_body or {}))
+                    if len(sent_422) == 1:
+                        return HttpProbeResponse(
+                            status_code=422,
+                            body="该推理模型不支持 temperature 参数".encode("utf-8"),
+                            latency_ms=60,
+                        )
+                    return HttpProbeResponse(
+                        status_code=200,
+                        body=json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8"),
+                        latency_ms=110,
+                    )
+
+                mon_422 = ServiceMonitor(store, env=env, http_request_fn=compat_422_http)
+                res_422 = await mon_422.probe_one("rag_llm_api", mode="deep")
+                self.assertEqual(res_422["status"], "ok")
+                self.assertEqual(len(sent_422), 2)
+
+                # 3) Unrelated HTTP 400 (not param-related) does NOT retry
+                unrelated_calls: list[dict[str, Any]] = []
+
+                def unrelated_400_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    unrelated_calls.append(dict(json_body or {}))
+                    return HttpProbeResponse(
+                        status_code=400,
+                        body=json.dumps({"error": {"message": "model_not_found"}}).encode("utf-8"),
+                        latency_ms=40,
+                    )
+
+                mon_400 = ServiceMonitor(store, env=env, http_request_fn=unrelated_400_http)
+                res_400 = await mon_400.probe_one("rag_llm_api", mode="deep")
+                self.assertEqual(res_400["status"], "down")
+                self.assertEqual(res_400["error_code"], "http_400")
+                self.assertEqual(len(unrelated_calls), 1)
+
+                # 4) Persistent param 400 retries strictly ONCE (2 calls total), then marks down
+                always_400_calls: list[dict[str, Any]] = []
+
+                def always_param_400(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    always_400_calls.append(dict(json_body or {}))
+                    return HttpProbeResponse(
+                        status_code=400,
+                        body=b'{"error": "unsupported_value: temperature"}',
+                        latency_ms=45,
+                    )
+
+                mon_retry_fail = ServiceMonitor(store, env=env, http_request_fn=always_param_400)
+                res_rf = await mon_retry_fail.probe_one("rag_llm_api", mode="deep")
+                self.assertEqual(res_rf["status"], "down")
+                self.assertEqual(res_rf["error_code"], "http_400")
+                self.assertEqual(len(always_400_calls), 2)
+
+                # 5) openai_responses branch stays completely untouched (no chat bare-body retry)
+                models_path = Path(tmpdir) / "models_resp.json"
+                reg = ModelRegistry(models_path, env={})
+                reg.upsert_provider(
+                    provider_id="p_resp",
+                    name="Resp GW",
+                    protocol="openai_responses",
+                    base_url="https://resp.example.com/v1",
+                    api_key="sk-resp-1234",
+                )
+                reg.upsert_model(
+                    {
+                        "id": "m_resp",
+                        "provider_id": "p_resp",
+                        "model_name": "gpt-5-mini",
+                        "capabilities": ["chat"],
+                    }
+                )
+                reg.update_slots({SLOT_TIER2_RAG_CHAT: {"primary": "m_resp", "fallbacks": []}})
+                resp_calls: list[tuple[str, dict[str, Any]]] = []
+
+                def resp_400_http(method: str, url: str, *, headers=None, json_body=None, timeout=6.0):
+                    resp_calls.append((url, dict(json_body or {})))
+                    return HttpProbeResponse(
+                        status_code=400,
+                        body=b'{"error": "unsupported_parameter: max_output_tokens"}',
+                        latency_ms=50,
+                    )
+
+                mon_resp = ServiceMonitor(store, env={}, model_registry=reg, http_request_fn=resp_400_http)
+                res_resp = await mon_resp.probe_one("rag_llm_api", mode="deep")
+                self.assertEqual(res_resp["status"], "down")
+                self.assertEqual(len(resp_calls), 1)
+                self.assertTrue(resp_calls[0][0].endswith("/responses"))
+
+                for m in (mon_ok, mon_422, mon_400, mon_retry_fail, mon_resp):
+                    await m.stop()
             finally:
                 store.close()
 
