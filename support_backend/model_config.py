@@ -158,6 +158,14 @@ def validate_http_base_url(
     return validated
 
 
+def normalize_openai_base_url(base_url: str, protocol: str) -> str:
+    """Strip a trailing `/responses` suffix for Responses providers so callers never hit `/responses/responses`."""
+    clean = str(base_url or "").rstrip("/")
+    if protocol == PROTOCOL_OPENAI_RESPONSES and clean.endswith("/responses"):
+        return clean[: -len("/responses")]
+    return clean
+
+
 def _parse_max_concurrency(raw: object, *, field_label: str) -> int:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return DEFAULT_PROVIDER_MAX_CONCURRENCY

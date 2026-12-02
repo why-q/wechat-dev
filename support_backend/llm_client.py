@@ -22,6 +22,7 @@ from .model_config import (
     VALID_PROTOCOLS,
     ModelRegistry,
     ResolvedModel,
+    normalize_openai_base_url,
 )
 from .runtime_logs import log_debug, log_error, log_info, log_warning
 from .shared import extract_json_object, normalized_url_origin
@@ -202,14 +203,6 @@ def _safe_exc_code(exc: BaseException) -> str:
     return name
 
 
-def _effective_openai_base_url(resolved: ResolvedModel) -> str:
-    """Strip a trailing `/responses` suffix for Responses providers so the SDK never hits `/responses/responses`."""
-    base = resolved.provider.base_url.rstrip("/")
-    if resolved.protocol == PROTOCOL_OPENAI_RESPONSES and base.endswith("/responses"):
-        return base[: -len("/responses")]
-    return base
-
-
 @contextmanager
 def _open_openai_client(resolved: ResolvedModel, timeout_seconds: float) -> Iterator[Any]:
     """Build a non-redirecting OpenAI SDK client and guarantee both SDK and httpx pools close."""
@@ -219,7 +212,7 @@ def _open_openai_client(resolved: ResolvedModel, timeout_seconds: float) -> Iter
     with httpx.Client(follow_redirects=False, timeout=timeout_seconds) as http_client:
         client = OpenAI(
             api_key=resolved.provider.api_key,
-            base_url=_effective_openai_base_url(resolved),
+            base_url=normalize_openai_base_url(resolved.provider.base_url, resolved.protocol),
             timeout=timeout_seconds,
             max_retries=0,
             http_client=http_client,
@@ -283,29 +276,6 @@ def _call_with_compat_fallback(
     raise last_exc
 
 
-def _split_responses_messages(
-    messages: Sequence[Mapping[str, str]],
-) -> tuple[str | None, list[dict[str, str]]]:
-    """Split system/developer turns into top-level `instructions` and remaining turns into `input`."""
-    instructions_parts: list[str] = []
-    input_items: list[dict[str, str]] = []
-    for m in messages:
-        role = str(m.get("role") or "user").strip().lower()
-        content = str(m.get("content") or "")
-        if role in {"system", "developer"}:
-            if content.strip():
-                instructions_parts.append(content)
-        else:
-            input_items.append({"role": role or "user", "content": content})
-    if not input_items:
-        return None, [
-            {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
-            for m in messages
-        ]
-    instructions = "\n\n".join(instructions_parts) if instructions_parts else None
-    return instructions, input_items
-
-
 def _has_responses_error(err: Any) -> bool:
     """Return True when a Responses API `error` field carries a concrete error payload."""
     if not err:
@@ -319,51 +289,49 @@ def _has_responses_error(err: Any) -> bool:
 
 def _extract_responses_output_text(resp: Any) -> str:
     """Extract assistant text from an OpenAI Responses SDK object or JSON dict, skipping reasoning blocks."""
-    if isinstance(resp, Mapping):
-        if _has_responses_error(resp.get("error")):
-            raise RuntimeError("responses_api_error")
-        status = resp.get("status")
-        raw_out_text = resp.get("output_text")
-        output_items = resp.get("output")
-    else:
-        if _has_responses_error(getattr(resp, "error", None)):
-            raise RuntimeError("responses_api_error")
-        status = getattr(resp, "status", None)
-        raw_out_text = getattr(resp, "output_text", None)
-        output_items = getattr(resp, "output", None)
+    def _field(obj: Any, key: str) -> Any:
+        return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
 
+    if _has_responses_error(_field(resp, "error")):
+        raise RuntimeError("responses_api_error")
+    status = _field(resp, "status")
     if isinstance(status, str) and status.strip().lower() == "failed":
         raise RuntimeError("responses_api_failed")
-    if isinstance(raw_out_text, str) and raw_out_text.strip():
-        return raw_out_text
 
+    # Walk `output` before reading SDK `resp.output_text`: openai's property crashes with TypeError
+    # when a proxy omits `output` or returns a message with `content: null`.
     texts: list[str] = []
+    output_items = _field(resp, "output")
     if isinstance(output_items, Sequence) and not isinstance(output_items, (str, bytes)):
         for item in output_items:
-            item_type = item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
+            item_type = _field(item, "type")
             if item_type == "message" or item_type is None:
-                content = item.get("content") if isinstance(item, Mapping) else getattr(item, "content", None)
+                content = _field(item, "content")
                 if isinstance(content, str):
                     if content:
                         texts.append(content)
                 elif isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
                     for part in content:
-                        part_type = (
-                            part.get("type") if isinstance(part, Mapping) else getattr(part, "type", None)
-                        )
-                        if part_type in {"output_text", "text", None}:
-                            txt = part.get("text") if isinstance(part, Mapping) else getattr(part, "text", None)
+                        if _field(part, "type") in {"output_text", "text", None}:
+                            txt = _field(part, "text")
                             if isinstance(txt, str) and txt:
                                 texts.append(txt)
             elif item_type in {"output_text", "text"}:
-                txt = item.get("text") if isinstance(item, Mapping) else getattr(item, "text", None)
+                txt = _field(item, "text")
                 if isinstance(txt, str) and txt:
                     texts.append(txt)
 
     joined = "".join(texts)
-    if not joined.strip():
-        raise RuntimeError("empty_content")
-    return joined
+    if joined.strip():
+        return joined
+
+    try:
+        raw_out_text = _field(resp, "output_text")
+    except (AttributeError, TypeError):
+        raw_out_text = None
+    if isinstance(raw_out_text, str) and raw_out_text.strip():
+        return raw_out_text
+    raise RuntimeError("empty_content")
 
 
 def _default_openai_responses_caller(
@@ -375,13 +343,15 @@ def _default_openai_responses_caller(
     timeout_seconds: float,
 ) -> str:
     """Invoke an OpenAI Responses API endpoint (`POST /responses`) using the official `openai` Python SDK."""
-    instructions, input_items = _split_responses_messages(messages)
+    # Keep system/developer turns inside `input` (valid EasyInputMessageParam) so OpenAI's json_object
+    # validator always sees "json" in input messages instead of rejecting with 400.
     base_kwargs: dict[str, Any] = {
         "model": resolved.model.model_name,
-        "input": input_items,
+        "input": [
+            {"role": str(m.get("role") or "user").strip().lower() or "user", "content": str(m.get("content") or "")}
+            for m in messages
+        ],
     }
-    if instructions:
-        base_kwargs["instructions"] = instructions
     eff_temp = temperature if temperature is not None else resolved.model.temperature
     if eff_temp is not None:
         base_kwargs["temperature"] = float(eff_temp)

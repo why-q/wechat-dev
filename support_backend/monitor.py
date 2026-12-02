@@ -35,6 +35,7 @@ from .model_config import (
     SLOT_TIER2_RAG_CHAT,
     ModelRegistry,
     ResolvedModel,
+    normalize_openai_base_url,
 )
 from .runtime_logs import (
     format_exception_detail,
@@ -44,13 +45,6 @@ from .runtime_logs import (
 )
 from .schema import utc_iso
 from .shared import safe_errmsg, validate_http_base_url
-
-def _normalize_openai_base(validated_base: str, protocol: str) -> str:
-    clean = validated_base.rstrip("/")
-    if protocol == PROTOCOL_OPENAI_RESPONSES and clean.endswith("/responses"):
-        return clean[: -len("/responses")]
-    return clean
-
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -885,7 +879,7 @@ class ServiceMonitor:
                         endpoint = sanitize_endpoint_url(base_url)
                 elif primary.protocol == PROTOCOL_OPENAI_RESPONSES:
                     endpoint = sanitize_endpoint_url(
-                        f"{_normalize_openai_base(base_url, primary.protocol)}/responses"
+                        f"{normalize_openai_base_url(base_url, primary.protocol)}/responses"
                     )
                 else:
                     endpoint = sanitize_endpoint_url(f"{base_url.rstrip('/')}/chat/completions")
@@ -1584,7 +1578,7 @@ class ServiceMonitor:
         extra_detail: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         is_responses = protocol == PROTOCOL_OPENAI_RESPONSES
-        eff_base = _normalize_openai_base(validated_base, protocol)
+        eff_base = normalize_openai_base_url(validated_base, protocol)
         target_url = f"{eff_base}/responses" if is_responses else f"{eff_base}/chat/completions"
         request_body: dict[str, Any] = (
             {
@@ -1783,8 +1777,8 @@ class ServiceMonitor:
                     summary=f"决策模型 {proto_label} Base URL 格式无效",
                     detail={"model": model, "protocol": protocol},
                 )
-            eff_base = _normalize_openai_base(validated_base, protocol)
             if mode == "light":
+                eff_base = normalize_openai_base_url(validated_base, protocol)
                 return self._probe_models_endpoint(
                     service_key="decision_api",
                     models_url=f"{eff_base}/models",
@@ -1796,7 +1790,7 @@ class ServiceMonitor:
             return self._probe_openai_chat_deep(
                 service_key="decision_api",
                 service_label=f"决策 API ({proto_label})",
-                validated_base=eff_base,
+                validated_base=validated_base,
                 api_key=api_key,
                 model=model,
                 protocol=protocol,
@@ -1994,8 +1988,8 @@ class ServiceMonitor:
                 detail={"model": model},
             )
 
-        eff_base = _normalize_openai_base(validated_base, protocol)
         if mode == "light":
+            eff_base = normalize_openai_base_url(validated_base, protocol)
             return self._probe_models_endpoint(
                 service_key="rag_llm_api",
                 models_url=f"{eff_base}/models",
@@ -2008,7 +2002,7 @@ class ServiceMonitor:
         return self._probe_openai_chat_deep(
             service_key="rag_llm_api",
             service_label="RAG LLM",
-            validated_base=eff_base,
+            validated_base=validated_base,
             api_key=api_key,
             model=model,
             protocol=protocol,
@@ -2057,7 +2051,7 @@ class ServiceMonitor:
                 detail={"model": model},
             )
 
-        eff_base = _normalize_openai_base(validated_base, protocol)
+        eff_base = normalize_openai_base_url(validated_base, protocol)
         if mode == "light":
             return self._probe_models_endpoint(
                 service_key="rag_embedding_api",

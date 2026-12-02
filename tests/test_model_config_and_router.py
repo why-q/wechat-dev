@@ -1504,8 +1504,14 @@ class TestUnifiedModelRouter(unittest.TestCase):
             self.assertEqual(out, '{"answer": "ok"}')
             self.assertEqual(seen_base_urls, ["https://resp.example.com/v1"])
             self.assertEqual(len(seen_kwargs), 2)
-            self.assertEqual(seen_kwargs[0]["instructions"], "Return strict JSON.")
-            self.assertEqual(seen_kwargs[0]["input"], [{"role": "user", "content": "hello"}])
+            self.assertNotIn("instructions", seen_kwargs[0])
+            self.assertEqual(
+                seen_kwargs[0]["input"],
+                [
+                    {"role": "system", "content": "Return strict JSON."},
+                    {"role": "user", "content": "hello"},
+                ],
+            )
             self.assertEqual(seen_kwargs[0]["reasoning"], {"effort": "medium"})
             self.assertEqual(seen_kwargs[0]["text"], {"format": {"type": "json_object"}})
             self.assertIn("temperature", seen_kwargs[0])
@@ -1603,31 +1609,65 @@ class TestUnifiedModelRouter(unittest.TestCase):
                     self.end_headers()
                     return
                 if self.path == "/v1/responses":
+                    if payload.get("model") == "missing-output":
+                        body = json.dumps({"id": "resp_missing", "object": "response", "status": "completed"}).encode("utf-8")
+                    elif payload.get("model") == "null-content-then-valid":
+                        body = json.dumps(
+                            {
+                                "id": "resp_null_content",
+                                "object": "response",
+                                "status": "completed",
+                                "output": [
+                                    {"id": "m0", "type": "message", "role": "assistant", "content": None},
+                                    {
+                                        "id": "m1",
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{"type": "output_text", "text": "recovered"}],
+                                    },
+                                ],
+                            }
+                        ).encode("utf-8")
+                    else:
+                        body = json.dumps(
+                            {
+                                "id": "resp_wire_1",
+                                "object": "response",
+                                "created_at": 1700000000,
+                                "status": "completed",
+                                "model": payload.get("model", "gpt-5-mini"),
+                                "output": [
+                                    {
+                                        "id": "msg_1",
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "status": "completed",
+                                        "content": [
+                                            {
+                                                "type": "output_text",
+                                                "text": '{"route": {"choice": "public_qa", "confidence": 0.96}}',
+                                                "annotations": [],
+                                            }
+                                        ],
+                                    }
+                                ],
+                                "parallel_tool_calls": True,
+                                "tool_choice": "auto",
+                                "tools": [],
+                            }
+                        ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/v1/embeddings":
                     body = json.dumps(
                         {
-                            "id": "resp_wire_1",
-                            "object": "response",
-                            "created_at": 1700000000,
-                            "status": "completed",
-                            "model": payload.get("model", "gpt-5-mini"),
-                            "output": [
-                                {
-                                    "id": "msg_1",
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "status": "completed",
-                                    "content": [
-                                        {
-                                            "type": "output_text",
-                                            "text": '{"route": {"choice": "public_qa", "confidence": 0.96}}',
-                                            "annotations": [],
-                                        }
-                                    ],
-                                }
-                            ],
-                            "parallel_tool_calls": True,
-                            "tool_choice": "auto",
-                            "tools": [],
+                            "object": "list",
+                            "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5, 0.75]}],
+                            "model": payload.get("model", "text-embedding-3-small"),
                         }
                     ).encode("utf-8")
                     self.send_response(200)
@@ -1643,6 +1683,8 @@ class TestUnifiedModelRouter(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            from support_backend.knowledge import _resolve_knowledge_config
+
             host, port = server.server_address
             with tempfile.TemporaryDirectory() as tmp:
                 reg = ModelRegistry(Path(tmp) / "models.json", env={}, allow_private=True)
@@ -1682,10 +1724,38 @@ class TestUnifiedModelRouter(unittest.TestCase):
                         "capabilities": ["chat"],
                     }
                 )
+                reg.upsert_model(
+                    {
+                        "id": "m_missing_out",
+                        "name": "Missing Output",
+                        "provider_id": "p_ok",
+                        "model_name": "missing-output",
+                        "capabilities": ["chat"],
+                    }
+                )
+                reg.upsert_model(
+                    {
+                        "id": "m_null_content",
+                        "name": "Null Content Then Valid",
+                        "provider_id": "p_ok",
+                        "model_name": "null-content-then-valid",
+                        "capabilities": ["chat"],
+                    }
+                )
+                reg.upsert_model(
+                    {
+                        "id": "m_emb",
+                        "name": "Local Emb",
+                        "provider_id": "p_ok",
+                        "model_name": "text-embedding-3-small",
+                        "capabilities": ["embedding"],
+                    }
+                )
                 reg.update_slots(
                     {
                         SLOT_TIER1_DECISION: {"primary": "m_ok", "fallbacks": []},
                         SLOT_TIER2_RAG_CHAT: {"primary": "m_redir", "fallbacks": ["m_ok"]},
+                        SLOT_RAG_EMBEDDING: {"primary": "m_emb", "fallbacks": []},
                     }
                 )
                 router = UnifiedModelRouter(reg, transient_retries=0)
@@ -1706,15 +1776,59 @@ class TestUnifiedModelRouter(unittest.TestCase):
                 self.assertTrue(res.fallback_used)
                 self.assertEqual(res.model_id, "m_ok")
 
+                # Real SDK Response with missing `output` raises RuntimeError("empty_content"), NOT TypeError
+                m_missing_resolved = reg.resolve_model("m_missing_out")
+                assert m_missing_resolved is not None
+                with self.assertRaisesRegex(RuntimeError, "empty_content"):
+                    _default_openai_responses_caller(
+                        m_missing_resolved,
+                        [{"role": "user", "content": "hi"}],
+                        json_mode=False,
+                        temperature=None,
+                        timeout_seconds=5.0,
+                    )
+
+                # Real SDK Response with `content: null` before a valid message recovers text cleanly
+                m_null_resolved = reg.resolve_model("m_null_content")
+                assert m_null_resolved is not None
+                recovered = _default_openai_responses_caller(
+                    m_null_resolved,
+                    [{"role": "user", "content": "hi"}],
+                    json_mode=False,
+                    temperature=None,
+                    timeout_seconds=5.0,
+                )
+                self.assertEqual(recovered, "recovered")
+
+                # Embedding slot on openai_responses provider with trailing /responses resolves & hits /v1/embeddings
+                kcfg = _resolve_knowledge_config({}, model_router=router)
+                self.assertTrue(kcfg.use_router_embedding)
+                self.assertEqual(kcfg.embedding_model, "text-embedding-3-small")
+                vecs = router.embed_texts(SLOT_RAG_EMBEDDING, ["开馆时间"])
+                self.assertEqual(vecs, [[0.25, 0.5, 0.75]])
+
             # Verify exact wire paths and payloads sent by official OpenAI SDK
             paths = [p for p, _ in received_requests]
-            self.assertEqual(paths, ["/v1/responses", "/redirect/v1/responses", "/v1/responses"])
+            self.assertEqual(
+                paths,
+                [
+                    "/v1/responses",
+                    "/redirect/v1/responses",
+                    "/v1/responses",
+                    "/v1/responses",
+                    "/v1/responses",
+                    "/v1/embeddings",
+                ],
+            )
             dec_payload = received_requests[0][1]
             self.assertEqual(dec_payload["model"], "gpt-5-mini")
             self.assertEqual(dec_payload["reasoning"], {"effort": "low"})
             self.assertEqual(dec_payload["text"], {"format": {"type": "json_object"}})
-            self.assertIn("instructions", dec_payload)
+            self.assertNotIn("instructions", dec_payload)
             self.assertIsInstance(dec_payload["input"], list)
+            self.assertEqual(dec_payload["input"][0]["role"], "system")
+            self.assertIn("json", dec_payload["input"][0]["content"].lower())
+            self.assertEqual(dec_payload["input"][1]["role"], "user")
         finally:
             server.shutdown()
             server.server_close()
