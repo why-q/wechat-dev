@@ -192,7 +192,7 @@ class DashboardModelsRenderTests(unittest.TestCase):
         )
 
         # Page header & metadata
-        self.assertIn("模型与回退配置", html_out)
+        self.assertIn("模型配置", html_out)
         self.assertIn("已落盘 models.json", html_out)
         self.assertNotIn("沿用环境变量 · 保存后生成配置文件", html_out)
         self.assertIn("/var/lib/private/wechat-relay/models.json", html_out)
@@ -200,9 +200,9 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertIn('<p class="form-notice" role="status">槽位组合已保存并热生效</p>', html_out)
 
         # All 3 sections present
-        self.assertIn("业务槽位主备组合", html_out)
-        self.assertIn("模型池与推理强度", html_out)
-        self.assertIn("提供商池（API 端点与密钥）", html_out)
+        self.assertIn("业务模型路由", html_out)
+        self.assertIn("模型列表", html_out)
+        self.assertIn("服务提供商", html_out)
 
         # Form actions exact match
         self.assertIn('action="/dashboard/admin/models/slots"', html_out)
@@ -565,9 +565,9 @@ class DashboardModelsRenderTests(unittest.TestCase):
         html_default = render_models_config_page(cfg)
 
         # Provider section appears first, followed by Model pool, then Business slots
-        pos_prov = html_default.index("提供商池（API 端点与密钥）")
-        pos_model = html_default.index("模型池与推理强度")
-        pos_slot = html_default.index("业务槽位主备组合")
+        pos_prov = html_default.index("服务提供商")
+        pos_model = html_default.index("模型列表")
+        pos_slot = html_default.index("业务模型路由")
         self.assertLess(pos_prov, pos_model)
         self.assertLess(pos_model, pos_slot)
 

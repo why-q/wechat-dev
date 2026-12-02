@@ -604,7 +604,7 @@ class TestDashboardEvalRenderer(unittest.TestCase):
             "results": [],
         }
         html_weird = render_eval_workbench(active_tab="runs", active_report=weird_report)
-        self.assertIn("评测执行与报告", html_weird)
+        self.assertIn("评测报告", html_weird)
 
     def test_retrieval_report_renders_question_stage_actions_and_backfills_legacy_reports(self) -> None:
         sample_case = EvalCase(
@@ -843,8 +843,8 @@ class TestDashboardEvalRenderer(unittest.TestCase):
             candidates=(),
             candidates_count=12,
         )
-        self.assertIn('评测执行与报告 <span class="view-tab-count">7</span>', html_out)
-        self.assertIn('线上失败样本回流 <span class="view-tab-count">12</span>', html_out)
+        self.assertIn('评测报告 <span class="view-tab-count">7</span>', html_out)
+        self.assertIn('异常样本 <span class="view-tab-count">12</span>', html_out)
 
 
 if __name__ == "__main__":

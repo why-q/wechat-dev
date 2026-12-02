@@ -767,15 +767,14 @@ def _render_page_header(
     return (
         '<section class="page-head page-head--compact models-page-head" aria-labelledby="models-page-title">'
         '<div class="page-title-group">'
-        '<h1 id="models-page-title">模型与回退配置</h1>'
-        '<span class="updated-at">支持在页面直接自定义提供商、Base URL 与 API Key · 主备故障转移 · 推理强度热生效</span>'
+        '<h1 id="models-page-title">模型配置</h1>'
         "</div>"
         '<div class="page-meta models-meta-bar">'
         f'{"".join(meta_chips)}'
         '<div class="models-quick-actions">'
-        f'<a class="button button--xs" href="{MODELS_BASE_PATH}?new_provider=1#provider-editor">新增自定义提供商</a>'
+        f'<a class="button button--xs" href="{MODELS_BASE_PATH}?new_provider=1#provider-editor">新增提供商</a>'
         f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}?new_model=1#model-editor">新增模型</a>'
-        '<a class="button button--quiet button--xs" href="#slots-section">槽位组合</a>'
+        '<a class="button button--quiet button--xs" href="#slots-section">模型路由</a>'
         "</div>"
         "</div>"
         "</section>"
@@ -952,8 +951,7 @@ def _render_slots_section(
         '<section class="panel panel--span-12 models-section" id="slots-section" aria-labelledby="models-slots-title">'
         '<div class="panel-head">'
         "<div>"
-        '<h2 id="models-slots-title">3. 业务槽位主备组合</h2>'
-        '<p class="panel-note">按业务场景绑定主模型与最多 2 级故障转移回退链，保存后原子写入配置并即时热生效。</p>'
+        '<h2 id="models-slots-title">业务模型路由</h2>'
         "</div>"
         f'<span class="period-chip">共 {len(CANONICAL_SLOTS)} 个业务槽位</span>'
         "</div>"
@@ -1273,8 +1271,7 @@ def _render_models_section(
         '<section class="panel panel--span-12 models-section" aria-labelledby="models-pool-title">'
         '<div class="panel-head">'
         "<div>"
-        '<h2 id="models-pool-title">2. 模型池与推理强度</h2>'
-        '<p class="panel-note">管理各提供商下的具体模型、能力标签与推理强度参数；支持直接内联新建自定义提供商，并支持一键连通测试。</p>'
+        '<h2 id="models-pool-title">模型列表</h2>'
         "</div>"
         '<div class="panel-head-actions">'
         f'<span class="period-chip">共 {len(config.models)} 个模型</span>'
@@ -1486,8 +1483,7 @@ def _render_providers_section(
         '<section class="panel panel--span-12 models-section" aria-labelledby="models-providers-title">'
         '<div class="panel-head">'
         "<div>"
-        '<h2 id="models-providers-title">1. 提供商池（API 端点与密钥）</h2>'
-        '<p class="panel-note">直接在页面自定义提供商、Base URL 与 API Key，无需改环境变量；密钥落盘为 0600 权限且前端仅展示脱敏掩码。</p>'
+        '<h2 id="models-providers-title">服务提供商</h2>'
         "</div>"
         '<div class="panel-head-actions">'
         f'<span class="period-chip">共 {len(config.providers)} 个提供商</span>'

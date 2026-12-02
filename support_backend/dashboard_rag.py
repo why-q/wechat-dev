@@ -2582,24 +2582,24 @@ def render_admin_rag_page(
     kpi_strip = (
         '<section class="rag-kpi-strip" aria-label="知识库规模概览">'
         '<div class="rag-kpi">'
-        '<span class="rag-kpi-label">向量检索文档（0. 语料）</span>'
+        '<span class="rag-kpi-label">向量检索文档</span>'
         f'<span class="rag-kpi-value">{len(inventory.tier2_docs):,}</span>'
         f'<span class="rag-kpi-sub">{_esc(index_status_text)}</span>'
         "</div>"
         '<div class="rag-kpi">'
-        '<span class="rag-kpi-label">固定答案卡片（1. 预设）</span>'
+        '<span class="rag-kpi-label">标准答案卡片</span>'
         f'<span class="rag-kpi-value">{len(inventory.preset_cards):,}</span>'
-        f'<span class="rag-kpi-sub">内置 {len(inventory.preset_cards) - dynamic_preset_count} 张 · 动态热更 {dynamic_preset_count} 张</span>'
+        f'<span class="rag-kpi-sub">内置 {len(inventory.preset_cards) - dynamic_preset_count} · 动态 {dynamic_preset_count}</span>'
         "</div>"
         '<div class="rag-kpi">'
-        '<span class="rag-kpi-label">背景参考资料（9. 语料）</span>'
+        '<span class="rag-kpi-label">背景参考资料</span>'
         f'<span class="rag-kpi-value">{len(inventory.background_docs):,}</span>'
-        '<span class="rag-kpi-sub">仅作背景参考 · 不入向量库</span>'
+        '<span class="rag-kpi-sub">人工查阅参考</span>'
         "</div>"
         '<div class="rag-kpi">'
-        '<span class="rag-kpi-label">已上传 / 暂存文档</span>'
+        '<span class="rag-kpi-label">暂存文档</span>'
         f'<span class="rag-kpi-value">{len(inventory.staged_docs):,}</span>'
-        f'<span class="rag-kpi-sub">有效正文 {non_empty_staged} 篇 · 与线上索引隔离</span>'
+        f'<span class="rag-kpi-sub">有效正文 {non_empty_staged} 篇</span>'
         "</div>"
         "</section>"
     )
@@ -2640,7 +2640,6 @@ def render_admin_rag_page(
         '<div class="panel-head">'
         "<div>"
         '<h2 id="rag-upload-title">上传 Markdown 文档</h2>'
-        '<p class="panel-note">支持多选上传 <code>.md</code> 文件（单文件 ≤ 512 KiB，单次 ≤ 20 篇），存入独立暂存区供预览核对，不会直接改写线上向量索引。</p>'
         "</div>"
         "</div>"
         '<form class="rag-upload-form" method="post" action="/dashboard/admin/rag/upload" enctype="multipart/form-data">'
@@ -2652,7 +2651,7 @@ def render_admin_rag_page(
         '<div class="rag-upload-options">'
         '<label class="rag-check-label">'
         '<input type="checkbox" name="clean_obsidian" value="1" checked>'
-        "<span>自动按 Obsidian Web Clipper 规则清洗（回填作者与发布日期、移除图片与编审尾注、修复转义、提升小节标题）</span>"
+        "<span>自动清洗 Markdown 格式</span>"
         "</label>"
         "</div>"
         "</form>"
@@ -2667,10 +2666,10 @@ def render_admin_rag_page(
 
     tab_defs = (
         ("all", "全部文档", total_docs),
-        ("tier2", "向量检索 (0.)", len(inventory.tier2_docs)),
-        ("presets", "固定卡片 (1.)", len(inventory.preset_cards)),
-        ("background", "背景资料 (9.)", len(inventory.background_docs)),
-        ("staged", "已上传 / 暂存", len(inventory.staged_docs)),
+        ("tier2", "向量检索", len(inventory.tier2_docs)),
+        ("presets", "标准卡片", len(inventory.preset_cards)),
+        ("background", "背景资料", len(inventory.background_docs)),
+        ("staged", "暂存文档", len(inventory.staged_docs)),
     )
     tabs_html = "".join(
         f'<a class="rag-tab" href="{_tab_href(t_key)}"'
@@ -2752,8 +2751,7 @@ def render_admin_rag_page(
             '<section class="panel panel--span-12" aria-labelledby="rag-tier2-title">'
             '<div class="panel-head">'
             "<div>"
-            '<h2 id="rag-tier2-title">向量检索文档（0. Tier 2 语料）</h2>'
-            '<p class="panel-note">唯一进入 Tier 2 向量库的公开文档；展示实际切分后的检索分块卡片与原始 Markdown。</p>'
+            '<h2 id="rag-tier2-title">向量检索文档</h2>'
             "</div>"
             "</div>"
             f"{body_html}"
@@ -2811,8 +2809,7 @@ def render_admin_rag_page(
             '<section class="panel panel--span-12" aria-labelledby="rag-presets-title">'
             '<div class="panel-head">'
             "<div>"
-            '<h2 id="rag-presets-title">固定答案卡片（1. Tier 1 预设）</h2>'
-            '<p class="panel-note">用于精确别名匹配与决策路由直返，不入向量库；默认只读，点击「编辑」可手工修改并经 Markdown 校验后热重载生效。</p>'
+            '<h2 id="rag-presets-title">标准答案卡片</h2>'
             "</div>"
             "</div>"
             f"{body_html}"
@@ -2873,8 +2870,7 @@ def render_admin_rag_page(
             '<section class="panel panel--span-12" aria-labelledby="rag-bg-title">'
             '<div class="panel-head">'
             "<div>"
-            '<h2 id="rag-bg-title">背景参考资料（9. 语料）</h2>'
-            '<p class="panel-note">馆情背景资料，仅供人工查阅参考，不纳入自动客服检索。</p>'
+            '<h2 id="rag-bg-title">背景参考资料</h2>'
             "</div>"
             "</div>"
             f"{body_html}"
@@ -3002,8 +2998,7 @@ def render_admin_rag_page(
             '<section class="panel panel--span-12" aria-labelledby="rag-staged-title">'
             '<div class="panel-head">'
             "<div>"
-            '<h2 id="rag-staged-title">已上传 / 暂存文档</h2>'
-            f'<p class="panel-note">存放于独立暂存目录 <code>{_esc(inventory.staged_dir)}</code>；核对切块后可一键分流至 0./1./9. 分类。</p>'
+            '<h2 id="rag-staged-title">暂存文档</h2>'
             "</div>"
             "</div>"
             f"{body_html}"

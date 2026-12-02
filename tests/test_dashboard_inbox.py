@@ -133,7 +133,7 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn('<input type="hidden" name="show" value="all">', rendered)
                 self.assertIn('name="reply_text"', rendered)
                 self.assertNotIn('name="save_preset_draft"', rendered)
-                self.assertIn("后台自动扫描是否可沉淀为 1. 标准模板", rendered)
+                self.assertIn("自动检测可沉淀模板", rendered)
                 self.assertIn("发送微信回复", rendered)
                 self.assertNotIn("文本消息", rendered)
                 self.assertNotIn(secret_reader, rendered)
@@ -142,7 +142,7 @@ class InboxProjectionTests(unittest.TestCase):
 
                 no_draft = render_inbox(store, can_reply=True, can_draft_preset=False)
                 self.assertNotIn('name="save_preset_draft"', no_draft)
-                self.assertNotIn("后台自动扫描是否可沉淀为 1. 标准模板", no_draft)
+                self.assertNotIn("自动检测可沉淀模板", no_draft)
                 self.assertIn('<input type="hidden" name="show" value="open">', no_draft)
             finally:
                 store.close()

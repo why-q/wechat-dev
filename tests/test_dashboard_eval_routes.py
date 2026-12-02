@@ -348,8 +348,8 @@ class TestDashboardEvalRoutes(unittest.TestCase):
 
         get_sb = self.client.get("/dashboard/eval?tab=sandbox", headers=self.admin_headers)
         self.assertEqual(get_sb.status_code, 200)
-        self.assertIn('评测执行与报告 <span class="view-tab-count">1</span>', get_sb.text)
-        self.assertIn('线上失败样本回流 <span class="view-tab-count">2</span>', get_sb.text)
+        self.assertIn('评测报告 <span class="view-tab-count">1</span>', get_sb.text)
+        self.assertIn('异常样本 <span class="view-tab-count">2</span>', get_sb.text)
 
         post_sb = self.client.post(
             "/dashboard/eval/sandbox",
@@ -357,8 +357,8 @@ class TestDashboardEvalRoutes(unittest.TestCase):
             data={"question": "开馆时间", "msg_type": "text", "fixture_kind": "none"},
         )
         self.assertEqual(post_sb.status_code, 200)
-        self.assertIn('评测执行与报告 <span class="view-tab-count">1</span>', post_sb.text)
-        self.assertIn('线上失败样本回流 <span class="view-tab-count">2</span>', post_sb.text)
+        self.assertIn('评测报告 <span class="view-tab-count">1</span>', post_sb.text)
+        self.assertIn('异常样本 <span class="view-tab-count">2</span>', post_sb.text)
 
     def test_eval_run_form_renders_concurrency_and_forwards_selection_plus_error_badges(self) -> None:
         import json

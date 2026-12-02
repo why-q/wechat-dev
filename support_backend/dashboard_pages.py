@@ -141,7 +141,7 @@ def render_login_page(
         '        <button class="button login-submit" type="submit">登录工作台</button>\n'
         "      </form>\n"
         f"{switcher_block}"
-        '      <p class="login-footer">使用馆员独立账号或管理员账号登录 · 会话仅限 HTTPS 传输</p>\n'
+        '      <p class="login-footer">请使用馆员或管理员账号登录</p>\n'
         "    </main>\n"
         "  </div>\n"
         f"{script_block}"
@@ -165,10 +165,8 @@ def render_admin_users_page(
     create_panel = (
         '<section class="panel panel--span-12" aria-labelledby="user-create-title">'
         '<div class="panel-head">'
-        "<div>"
-        '<h2 id="user-create-title">新建馆员/管理员账号</h2>'
-        f'<p class="panel-note">当前操作账号：<code>{escape_html(clean_current)}</code> · 管理员角色默认拥有全部权限</p>'
-        "</div>"
+        '<h2 id="user-create-title">新建账号</h2>'
+        f'<span class="period-chip">当前账号：{escape_html(clean_current)}</span>'
         "</div>"
         '<form class="user-create-form" method="post" action="/dashboard/admin/users/create">'
         '<div class="user-form-fields">'
@@ -193,7 +191,6 @@ def render_admin_users_page(
         '<div class="user-perms-block">'
         '<span class="perm-label">权限配置</span>'
         f"{_render_permission_checkboxes(default_perms)}"
-        '<p class="panel-note">管理员角色默认拥有全部权限</p>'
         "</div>"
         '<div class="user-form-actions">'
         '<button class="button" type="submit">创建账号</button>'

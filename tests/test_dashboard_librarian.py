@@ -398,8 +398,8 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         # Default show_closed=False hides closed_cases section
         open_only = render_librarian_workbench(analytics, inbox_html="", show_closed=False)
         self.assertIn('class="case-filter-toggle"', open_only)
-        self.assertIn('href="/dashboard/librarian" aria-current="true">仅看未结案</a>', open_only)
-        self.assertIn('href="/dashboard/librarian?show=all">显示全部工单（含已结）</a>', open_only)
+        self.assertIn('href="/dashboard/librarian" aria-current="true">未结案</a>', open_only)
+        self.assertIn('href="/dashboard/librarian?show=all">全部工单</a>', open_only)
         self.assertNotIn("已结案工单-借阅权限咨询", open_only)
         self.assertNotIn('action="/dashboard/librarian/cases/401/reply"', open_only)
 
@@ -413,8 +413,8 @@ class LibrarianWorkbenchTests(unittest.TestCase):
             can_close=True,
             can_draft_preset=True,
         )
-        self.assertIn('href="/dashboard/librarian?view=cases">仅看未结案</a>', with_closed)
-        self.assertIn('href="/dashboard/librarian?view=cases&show=all" aria-current="true">显示全部工单（含已结）</a>', with_closed)
+        self.assertIn('href="/dashboard/librarian?view=cases">未结案</a>', with_closed)
+        self.assertIn('href="/dashboard/librarian?view=cases&show=all" aria-current="true">全部工单</a>', with_closed)
         self.assertIn("已处理工单-静音舱预约咨询", with_closed)
         self.assertIn('<span class="badge good">已处理 · 等待读者</span>', with_closed)
         self.assertIn("已结案工单-借阅权限咨询", with_closed)
@@ -428,7 +428,7 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn("生成模板草稿", with_closed)
         self.assertIn('<input type="hidden" name="show" value="all">', with_closed)
         self.assertNotIn('name="save_preset_draft"', with_closed)
-        self.assertIn("发送后标记为已处理，后台自动扫描是否可沉淀为 1. 标准模板", with_closed)
+        self.assertIn("自动检测可沉淀模板", with_closed)
         # Closed case must NOT have a close form
         self.assertNotIn('action="/dashboard/librarian/cases/401/close"', with_closed)
         # Open cases DO have single merged reply button (no reply_and_close)

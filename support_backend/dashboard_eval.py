@@ -1750,7 +1750,7 @@ def _render_kpi_strip(summary: Mapping[str, Any]) -> str:
         f'<p class="{infra_val_cls}">{_esc(infra_val_str)}</p>'
         "</div>"
         f'<div class="micro-bar" aria-hidden="true"><span class="{infra_bar_cls}" style="--w: {infra_bar_w:.1f}%"></span></div>'
-        '<p class="metric-note">上游超时/报错硬隔离，绝不混入业务通过率</p>'
+        '<p class="metric-note">接口异常独立统计</p>'
         "</article>"
     )
 
@@ -1905,8 +1905,7 @@ def _render_runs_tab(
     action_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-run-bar-title">'
         '<div class="panel-head">'
-        '<div><h2 id="eval-run-bar-title">发起分层评测</h2>'
-        '<p class="panel-note">每题独立临时 SQLite 沙盒执行 · 绝不写入生产库 · 绝不调用微信发信接口</p></div>'
+        '<div><h2 id="eval-run-bar-title">发起评测</h2></div>'
         f'<span class="period-chip">{_esc(summary["created_at"] or "按需触发")}</span>'
         "</div>"
         '<form class="eval-run-form" method="post" action="/dashboard/eval/run">'
@@ -2001,8 +2000,7 @@ def _render_runs_tab(
     cat_panel = (
         '<section class="panel panel--span-7" aria-labelledby="eval-cat-title">'
         '<div class="panel-head">'
-        '<div><h2 id="eval-cat-title">分类通过率拆解</h2>'
-        '<p class="panel-note">按 6 大评估维度（by_category）对比门控达成情况</p></div>'
+        '<div><h2 id="eval-cat-title">分类通过率</h2></div>'
         f'<span class="period-chip">{_esc(_SPLIT_LABELS.get(summary["split"], summary["split"] or "—"))}</span>'
         "</div>"
         f'{cat_body}{"".join(extra_notes)}'
@@ -2262,8 +2260,8 @@ def _render_runs_tab(
     diag_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-diag-title">'
         '<div class="panel-head">'
-        '<div><h2 id="eval-diag-title">逐题诊断明细</h2>'
-        f'<p class="panel-note">点击任意行展开完整路由路径、出处核对、回复预览与失败原因（当前显示 {len(filtered_rows)} / {cnt_all} 题）</p></div>'
+        '<div><h2 id="eval-diag-title">题目明细</h2>'
+        f'<span class="period-chip">{len(filtered_rows)} / {cnt_all} 题</span></div>'
         f"{filter_pills_html}"
         "</div>"
         f"{diag_body}"
@@ -2488,9 +2486,8 @@ def _render_cases_tab(
 
     editor_drawer = (
         f'<details class="eval-editor-drawer" id="eval-case-editor"{open_attr}>'
-        "<summary>新增 / 覆盖评测题（运行时动态叠加层）</summary>"
+        "<summary>新增 / 编辑评测题</summary>"
         '<form class="eval-editor-body" method="post" action="/dashboard/eval/cases/save">'
-        '<p class="panel-note">保存后写入运行时自定义题库叠加层，不修改 Git 冻结的 <code>eval_cases.v1.jsonl</code> 基线；同名 <code>case_id</code> 将覆盖基线定义并可随时删除恢复。</p>'
         '<div class="eval-form-grid">'
         '<label class="eval-field">题号 (case_id)*'
         f'<input class="form-control" name="case_id" value="{_esc(pf_case_id)}" required placeholder="如 eval_custom_001 或 eval_043">'
@@ -2706,8 +2703,7 @@ def _render_sandbox_tab(
     form_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-sandbox-title">'
         '<div class="panel-head">'
-        '<div><h2 id="eval-sandbox-title">单题实时沙盒试跑</h2>'
-        '<p class="panel-note">在临时内存/临时库中完整走一遍 Filter → Tier 1a → Tier 1b → Tier 2 编排，零写入生产库、不发微信</p></div>'
+        '<div><h2 id="eval-sandbox-title">单题试跑</h2></div>'
         '<span class="badge good">零写入 · 隔离执行</span>'
         "</div>"
         '<form class="eval-editor-body" style="padding:0" method="post" action="/dashboard/eval/sandbox">'
@@ -2913,8 +2909,7 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]]) -> str:
     scan_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-cand-scan-title">'
         '<div class="panel-head">'
-        '<div><h2 id="eval-cand-scan-title">线上失败样本只读脱敏扫描</h2>'
-        '<p class="panel-note">提取高频兜底、低置信度与重开工单样本，供人工审核后一键转为基准评测题</p></div>'
+        '<div><h2 id="eval-cand-scan-title">异常样本扫描</h2></div>'
         '<span class="badge good">SQLite ?mode=ro 只读</span>'
         "</div>"
         '<p class="status-note" role="status">'
@@ -3051,10 +3046,8 @@ def render_eval_workbench(
         '<section class="page-head page-head--compact" aria-labelledby="eval-page-title">'
         '<div class="page-title-group">'
         '<h1 id="eval-page-title">评测工作台</h1>'
-        '<span class="updated-at">三层离线/在线门控 · 题库管理 · 沙盒试跑 · 脱敏样本回流</span>'
         "</div>"
         '<div class="page-meta">'
-        '<span class="demo-tag">隔离沙盒 · 零写生产库</span>'
         f'<span class="updated-at">操作员：{_esc(clean_user)}</span>'
         "</div>"
         "</section>"
@@ -3071,10 +3064,10 @@ def render_eval_workbench(
         else sum(1 for c in candidates if isinstance(c, Mapping))
     )
     tabs_spec: tuple[tuple[str, str, str, int | None], ...] = (
-        ("runs", "/dashboard/eval?tab=runs", "评测执行与报告", resolved_history_count),
-        ("cases", "/dashboard/eval?tab=cases", "基准题库管理", len(cases)),
-        ("sandbox", "/dashboard/eval?tab=sandbox", "单题沙盒试跑", None),
-        ("candidates", "/dashboard/eval?tab=candidates", "线上失败样本回流", resolved_cand_count),
+        ("runs", "/dashboard/eval?tab=runs", "评测报告", resolved_history_count),
+        ("cases", "/dashboard/eval?tab=cases", "基准题库", len(cases)),
+        ("sandbox", "/dashboard/eval?tab=sandbox", "单题试跑", None),
+        ("candidates", "/dashboard/eval?tab=candidates", "异常样本", resolved_cand_count),
     )
     tab_links: list[str] = []
     for key, href, label, cnt in tabs_spec:

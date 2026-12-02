@@ -304,9 +304,9 @@ def _render_inbox_reply_control(
         if closed_page > 1:
             extra_hidden += f'<input type="hidden" name="closed_page" value="{int(closed_page)}">'
         hint_html = (
-            '<span class="panel-note">后台自动扫描是否可沉淀为 1. 标准模板</span>'
+            '<span class="panel-note">自动检测可沉淀模板</span>'
             if can_draft_preset
-            else '<span class="panel-note">直接通过微信客服接口发送给读者</span>'
+            else ""
         )
         return (
             '<details class="inbox-reply-details">'

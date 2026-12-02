@@ -307,8 +307,8 @@ def _render_case_filter_toggle(
     all_curr = ' aria-current="true"' if show_closed else ""
     return (
         '<div class="case-filter-toggle" role="group" aria-label="工单范围筛选">'
-        f'<a href="{open_href}"{open_curr}>仅看未结案</a>'
-        f'<a href="{all_href}"{all_curr}>显示全部工单（含已结）</a>'
+        f'<a href="{open_href}"{open_curr}>未结案</a>'
+        f'<a href="{all_href}"{all_curr}>全部工单</a>'
         "</div>"
     )
 
@@ -450,9 +450,9 @@ def _render_reply_form(
         inbox_page=inbox_page,
     )
     hint_html = (
-        '<span class="panel-note">发送后标记为已处理，后台自动扫描是否可沉淀为 1. 标准模板</span>'
+        '<span class="panel-note">自动检测可沉淀模板</span>'
         if can_draft_preset
-        else '<span class="panel-note">发送后标记为已处理，读者致谢或 24h 无追问自动结案</span>'
+        else ""
     )
     return (
         f"{badge_wrap}"

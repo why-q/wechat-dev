@@ -1398,7 +1398,7 @@ def render_admin_overview(analytics: dict[str, Any], *, reply_mode_text: str) ->
     panel_categories = (
         '<section class="panel panel--span-4" aria-labelledby="categories-title">'
         '<div class="panel-head">'
-        '<h2 id="categories-title">Filter 分类分布</h2>'
+        '<h2 id="categories-title">咨询分类分布</h2>'
         f'<span class="period-chip">7 日 · {_fmt_count(f_total)} 条</span>'
         "</div>"
         f"{render_stack_hbar_list(filter_items, denominator=f_total, wide_label=False, show_stack_bar=True, aria_label=filter_aria)}"
@@ -1431,7 +1431,7 @@ def render_admin_overview(analytics: dict[str, Any], *, reply_mode_text: str) ->
         f"{routing_badge}"
         "</div>"
         f"{render_stack_hbar_list(routing_items, denominator=r_total, wide_label=True, show_stack_bar=True, aria_label=routing_aria)}"
-        f'<p class="panel-footnote">分母为近 7 日 {_fmt_count(r_total)} 条 question</p>'
+        f'<p class="panel-footnote">统计口径：近 7 日共 {_fmt_count(r_total)} 条咨询</p>'
         "</section>"
     )
 

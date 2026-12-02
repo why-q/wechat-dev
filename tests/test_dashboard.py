@@ -1329,8 +1329,8 @@ class DashboardRouteTests(unittest.TestCase):
         ):
             r_cases = self.client.request("GET", "/dashboard/eval?tab=cases", headers=admin_auth)
             self.assertEqual(r_cases.status_code, 200)
-            self.assertIn('评测执行与报告 <span class="view-tab-count">1</span>', r_cases.text)
-            self.assertIn('线上失败样本回流 <span class="view-tab-count">2</span>', r_cases.text)
+            self.assertIn('评测报告 <span class="view-tab-count">1</span>', r_cases.text)
+            self.assertIn('异常样本 <span class="view-tab-count">2</span>', r_cases.text)
             r_sb = self.client.request("GET", "/dashboard/eval?tab=sandbox", headers=admin_auth)
             self.assertEqual(r_sb.status_code, 200)
 

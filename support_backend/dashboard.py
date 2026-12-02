@@ -2004,7 +2004,7 @@ def _page_frame(
         </div>
       </header>
       <main id="main-content">{main}</main>
-      <footer class="footer"><span>{escape_html(footer)}</span><span>仅授权馆员访问 · 页面不缓存</span></footer>
+      <footer class="footer"><span>{escape_html(footer)}</span><span>汕头大学图书馆智能客服</span></footer>
     </div>
   </div>
   {notif_toasts_html}
@@ -2013,18 +2013,19 @@ def _page_frame(
 </html>"""
 
 
-def _compact_page_head(*, title: str, subtitle: str, tag: str, snapshot: str = "") -> str:
-    snap_html = f'<span class="updated-at">快照 {escape_html(snapshot)}</span>' if snapshot else ""
+def _compact_page_head(*, title: str, subtitle: str = "", tag: str = "", snapshot: str = "") -> str:
+    sub_html = f'<span class="updated-at">{escape_html(subtitle)}</span>' if subtitle else ""
+    tag_html = f'<span class="demo-tag">{escape_html(tag)}</span>' if tag else ""
+    snap_html = f'<span class="updated-at">更新于 {escape_html(snapshot)}</span>' if snapshot else ""
+    meta_inner = f"{tag_html}{snap_html}"
+    meta_html = f'<div class="page-meta">{meta_inner}</div>' if meta_inner else ""
     return (
         '<section class="page-head page-head--compact" aria-labelledby="page-title">'
         '<div class="page-title-group">'
         f'<h1 id="page-title">{escape_html(title)}</h1>'
-        f'<span class="updated-at">{escape_html(subtitle)}</span>'
+        f"{sub_html}"
         "</div>"
-        '<div class="page-meta">'
-        f'<span class="demo-tag">{escape_html(tag)}</span>'
-        f"{snap_html}"
-        "</div>"
+        f"{meta_html}"
         "</section>"
     )
 
@@ -2109,31 +2110,29 @@ def _admin_allowlist_panel(store: SupportStore, pipeline: object, metrics: dict[
     )
     return (
         '<div class="dashboard-grid"><section class="panel panel--allowlist" aria-labelledby="allowlist-title">'
-        '<div class="panel-head"><div>'
-        '<h2 id="allowlist-title">动态自动回复名单</h2>'
-        f'<p class="panel-note">动态条目 {_count(dynamic_total)} 条，环境变量静态名单 {_count(static_total)} 条，只读。</p>'
-        "</div></div>"
-        '<p class="allowlist-explainer">添加或移除动态名单会影响后续回复。仅当自动回复与白名单门控开启时，名单成员才可能收到实发；关闭自动回复时仍为影子记录。静态环境变量名单不会在此页面修改。</p>'
+        '<div class="panel-head">'
+        '<h2 id="allowlist-title">自动回复白名单</h2>'
+        f'<span class="period-chip">动态 {_count(dynamic_total)} · 静态 {_count(static_total)}</span>'
+        "</div>"
         '<form class="allowlist-add-form" method="post" action="/dashboard/admin/allowlist/add">'
         '<label>账户 ID<input class="form-control" name="account_id" value="default" maxlength="255" required autocomplete="off"></label>'
         '<label>读者 OpenID<input class="form-control" name="reader_id" maxlength="255" required autocomplete="off"></label>'
-        '<button class="button" type="submit">加入动态名单</button>'
+        '<button class="button" type="submit">加入名单</button>'
         "</form>"
         f"{batch_form}"
         '<div class="allowlist-toolbar">'
-        '<h3 class="subsection-title">最近更新的动态条目 <span>展示最多 200 条 · 勾选可批量删除</span></h3>'
+        '<h3 class="subsection-title">动态名单条目</h3>'
         f"{batch_controls}"
         f"</div>{table}"
         '<details class="manual-remove-details">'
-        "<summary>按账户 ID 与 OpenID 手动移除列表外条目</summary>"
+        "<summary>手动移除指定条目</summary>"
         '<form class="allowlist-remove-known" method="post" action="/dashboard/admin/allowlist/remove">'
         '<label>账户 ID<input class="form-control" name="account_id" value="default" maxlength="255" required autocomplete="off"></label>'
         '<label>读者 OpenID<input class="form-control" name="reader_id" maxlength="255" required autocomplete="off"></label>'
-        '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> 确认只移除该账户下该读者</label>'
-        '<button class="button button--danger-quiet" type="submit">移除指定条目</button>'
+        '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> 确认移除该读者</label>'
+        '<button class="button button--danger-quiet" type="submit">移除条目</button>'
         "</form>"
         "</details>"
-        '<p class="panel-footnote">仅操作动态数据库名单，不修改静态环境变量配置。</p>'
         "</section></div>"
     )
 
@@ -2201,7 +2200,6 @@ def _admin_dashboard(
         _compact_page_head(
             title="服务总览",
             subtitle=f"近 7 日 {date_range}",
-            tag="实时存储数据",
             snapshot=snapshot,
         )
         + render_notice_html(notice)
@@ -2298,8 +2296,6 @@ def _librarian_dashboard(
     main = (
         _compact_page_head(
             title="待办咨询",
-            subtitle="值班队列 · 支持直连回复与 1. 模板沉淀",
-            tag="实时存储数据",
             snapshot=snapshot,
         )
         + _status_banner(_reply_mode(pipeline))
@@ -3929,8 +3925,6 @@ def create_dashboard_router(
         main = (
             _compact_page_head(
                 title="RAG 文档与知识卡片",
-                subtitle="全量查看 0. 向量分块、1. 固定卡片、9. 背景资料与暂存上传文档",
-                tag="管理员专属",
             )
             + render_admin_rag_page(
                 inventory,
@@ -4165,9 +4159,7 @@ def create_dashboard_router(
         clean_name, content = loaded
         main = (
             _compact_page_head(
-                title="编辑暂存 Markdown",
-                subtitle="先校验 Frontmatter 与 Markdown 格式，确认无误后再保存",
-                tag="管理员专属",
+                title="编辑暂存文档",
             )
             + render_staged_markdown_editor_page(
                 filename=clean_name,
@@ -4237,9 +4229,7 @@ def create_dashboard_router(
 
         main = (
             _compact_page_head(
-                title="编辑暂存 Markdown",
-                subtitle="先校验 Frontmatter 与 Markdown 格式，确认无误后再保存",
-                tag="管理员专属",
+                title="编辑暂存文档",
             )
             + render_staged_markdown_editor_page(
                 filename=clean_name,
@@ -4284,9 +4274,7 @@ def create_dashboard_router(
         preset, content, _ = loaded
         main = (
             _compact_page_head(
-                title="编辑固定答案卡片",
-                subtitle="先校验 Frontmatter 与 Markdown 格式，校验通过后保存并热重载",
-                tag="管理员专属",
+                title="编辑标准答案卡片",
             )
             + render_preset_markdown_editor_page(
                 preset=preset,
@@ -4396,9 +4384,7 @@ def create_dashboard_router(
 
         main = (
             _compact_page_head(
-                title="编辑固定答案卡片",
-                subtitle="先校验 Frontmatter 与 Markdown 格式，校验通过后保存并热重载",
-                tag="管理员专属",
+                title="编辑标准答案卡片",
             )
             + render_preset_markdown_editor_page(
                 preset=preset,
@@ -4441,8 +4427,6 @@ def create_dashboard_router(
         main = (
             _compact_page_head(
                 title="API 与服务运行监控",
-                subtitle="内置依赖定时轻量探活、24 小时可用率趋势与按需深度验证",
-                tag="管理员专属",
             )
             + render_admin_monitor_page(
                 payload,
@@ -4559,8 +4543,6 @@ def create_dashboard_router(
         main = (
             _compact_page_head(
                 title="系统运行日志",
-                subtitle="四级结构化日志（INFO 信息流 · DEBUG 详情 · WARNING 警告 · ERROR 严重错误）· 默认脱敏",
-                tag="管理员专属",
             )
             + render_admin_logs_page(
                 query_res,
@@ -4790,9 +4772,7 @@ def create_dashboard_router(
         )
         main = (
             _compact_page_head(
-                title="馆员账号与权限管理",
-                subtitle="独立账号登录 · 细粒度权限即时生效",
-                tag="管理员专属",
+                title="账号与权限",
             )
             + render_admin_users_page(
                 users,
@@ -4958,9 +4938,7 @@ def create_dashboard_router(
         )
         main = (
             _compact_page_head(
-                title="1. 标准模板审核与管理",
-                subtitle="AI 转换归类 · 确定性护栏 + AI 终审双保险 · 方案 A 热重载",
-                tag="热重载就绪",
+                title="标准模板管理",
             )
             + render_presets_review_page(
                 drafts,
