@@ -19,7 +19,10 @@ from support_backend.knowledge import list_tier2_source_files
 from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog
 from support_backend.rag_pipeline import RagPromotionManager, export_dynamic_corpus
-from test_dashboard_rag import _HttpsASGIClient, _PUBLIC_ORIGIN, _basic_header
+try:
+    from tests.test_dashboard_rag import _HttpsASGIClient, _PUBLIC_ORIGIN, _basic_header
+except ImportError:
+    from test_dashboard_rag import _HttpsASGIClient, _PUBLIC_ORIGIN, _basic_header
 
 
 class RagPromotionPipelineTests(unittest.TestCase):
@@ -464,6 +467,81 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_preset_drafts(status="draft", limit=50)), existing_drafts)
         self.assertTrue((self.staged_dir / "should_not_promote.md").exists())
         self.assertEqual((self.staged_dir / "manifest.json").read_text(encoding="utf-8"), corrupt_raw)
+
+    def test_trigger_index_rebuild_thread_start_failure_resets_running_state(self):
+        import threading
+        from unittest.mock import patch
+
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaises(RuntimeError):
+                self.manager.trigger_index_rebuild(reason="test_start_failure")
+
+        status = self.manager.get_rebuild_status()
+        self.assertEqual(status.state, "failed")
+        self.assertTrue(status.finished_at)
+        self.assertEqual(status.error_message, "后台索引重建线程启动失败")
+        self.assertFalse(self.manager._running)
+        self.assertIsNone(self.manager._worker_thread)
+        self.assertFalse(self.manager._pending_rerun)
+        self.assertEqual(self.manager._pending_reason, "")
+
+        # Subsequent rebuild must not be stuck and must succeed cleanly.
+        recovered = self.manager.trigger_index_rebuild(reason="after_start_failure", synchronous=True)
+        self.assertEqual(recovered.state, "succeeded")
+
+    def test_run_rebuild_loop_base_exception_clears_running_and_marks_failed(self):
+        import asyncio
+        import threading
+
+        # 1) Synchronous path with BaseException (CancelledError)
+        def abort_sync_build(*, corpus_dir: Path, index_dir: Path, dynamic_corpus_dir: Path | None = None):
+            raise asyncio.CancelledError("simulated abort")
+
+        orig_build = self.manager._build_index_fn
+        self.manager._build_index_fn = abort_sync_build
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                self.manager.trigger_index_rebuild(reason="sync_abort", synchronous=True)
+        finally:
+            self.manager._build_index_fn = orig_build
+
+        sync_status = self.manager.get_rebuild_status()
+        self.assertEqual(sync_status.state, "failed")
+        self.assertFalse(self.manager._running)
+        self.assertIsNone(self.manager._worker_thread)
+        self.assertFalse(self.manager._pending_rerun)
+        self.assertEqual(self.manager._pending_reason, "")
+
+        # 2) Async background thread path with BaseException + pending rerun queued mid-flight
+        entered = threading.Event()
+        proceed = threading.Event()
+
+        def abort_async_build(*, corpus_dir: Path, index_dir: Path, dynamic_corpus_dir: Path | None = None):
+            entered.set()
+            proceed.wait(timeout=5.0)
+            raise asyncio.CancelledError("background worker interrupted")
+
+        self.manager._build_index_fn = abort_async_build
+        try:
+            self.manager.trigger_index_rebuild(reason="async_abort")
+            self.assertTrue(entered.wait(timeout=5.0))
+            # Queue a coalesced rerun while worker is running to verify pending flags reset too.
+            queued = self.manager.trigger_index_rebuild(reason="coalesced_while_aborting")
+            self.assertTrue(queued.pending_rerun)
+            proceed.set()
+            final_status = self.manager.wait_for_idle(timeout=5.0)
+        finally:
+            self.manager._build_index_fn = orig_build
+
+        self.assertEqual(final_status.state, "failed")
+        self.assertFalse(self.manager._running)
+        self.assertIsNone(self.manager._worker_thread)
+        self.assertFalse(self.manager._pending_rerun)
+        self.assertEqual(self.manager._pending_reason, "")
+
+        # Manager remains usable for future rebuilds.
+        recovered = self.manager.trigger_index_rebuild(reason="post_abort_recovery", synchronous=True)
+        self.assertEqual(recovered.state, "succeeded")
 
 
 if __name__ == "__main__":

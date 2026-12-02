@@ -25,7 +25,10 @@ from support_backend.dashboard_rag import (
 from support_backend.db import SupportStore
 from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog
-from test_app import _ASGIClient
+try:
+    from tests.test_app import _ASGIClient
+except ImportError:
+    from test_app import _ASGIClient
 
 
 _PUBLIC_ORIGIN = "https://dashboard.example.test"
@@ -1263,6 +1266,82 @@ class DashboardRagTests(unittest.TestCase):
         expected_raw = (self.corpus_dir / conflict_cards[0].file_name).read_text(encoding="utf-8")
         self.assertTrue(conflict_cards[0].raw_markdown)
         self.assertEqual(conflict_cards[0].raw_markdown, expected_raw)
+
+    def test_save_edited_staged_file_blocks_toctou_resurrection_and_tombstone_clobber(self):
+        from unittest.mock import patch
+        import support_backend.dashboard_rag as dashboard_rag_mod
+
+        archive = ArticleArchiveStore(self.staged_dir)
+        fname = "2026-12-02_toctou_race.md"
+        original_md = (
+            "---\n"
+            'title: "并发删除竞态测试"\n'
+            'source: "https://mp.weixin.qq.com/s/toctou1"\n'
+            "---\n\n"
+            "原始正文内容。\n"
+        )
+        edited_md = (
+            "---\n"
+            'title: "并发删除竞态测试（修订）"\n'
+            'source: "https://mp.weixin.qq.com/s/toctou1"\n'
+            "---\n\n"
+            "修订后的正文内容。\n"
+        )
+        (self.staged_dir / fname).write_text(original_md, encoding="utf-8")
+        archive.upsert_staged_entries(
+            {
+                "freepublish:toctou1:0": {
+                    "doc_key": "freepublish:toctou1:0",
+                    "title": "并发删除竞态测试",
+                    "filename": fname,
+                    "state": "staged",
+                }
+            }
+        )
+
+        # 1) Simulate concurrent delete happening after pre-lock validation and before acquiring store.locked()
+        real_validate = dashboard_rag_mod.validate_staged_markdown
+
+        def validate_then_concurrent_delete(raw_markdown: str, *, filename: str = ""):
+            result = real_validate(raw_markdown, filename=filename)
+            self.assertTrue(delete_staged_markdown_file(self.staged_dir, fname))
+            return result
+
+        with patch.object(
+            dashboard_rag_mod,
+            "validate_staged_markdown",
+            side_effect=validate_then_concurrent_delete,
+        ):
+            ok, validation = save_edited_staged_markdown_file(self.staged_dir, fname, edited_md)
+
+        self.assertFalse(ok)
+        self.assertIsNone(validation)
+        # File must NOT be resurrected on disk and tombstone must stay "deleted".
+        self.assertFalse((self.staged_dir / fname).exists())
+        manifest_after = archive.load_manifest()
+        self.assertEqual(manifest_after["freepublish:toctou1:0"]["state"], "deleted")
+
+        # 2) Even if a file still exists on disk while manifest holds a promoted/deleted tombstone,
+        # save_edited_staged_markdown_file must refuse without overwriting file or clobbering tombstone.
+        for tombstone_state in ("promoted", "deleted"):
+            t_fname = f"2026-12-02_tombstone_{tombstone_state}.md"
+            t_key = f"freepublish:{tombstone_state}_doc:0"
+            (self.staged_dir / t_fname).write_text(original_md, encoding="utf-8")
+            archive.upsert_staged_entries(
+                {
+                    t_key: {
+                        "doc_key": t_key,
+                        "title": "墓碑文档",
+                        "filename": t_fname,
+                        "state": tombstone_state,
+                    }
+                }
+            )
+            ok2, val2 = save_edited_staged_markdown_file(self.staged_dir, t_fname, edited_md)
+            self.assertFalse(ok2)
+            self.assertIsNone(val2)
+            self.assertEqual((self.staged_dir / t_fname).read_text(encoding="utf-8"), original_md)
+            self.assertEqual(archive.load_manifest()[t_key]["state"], tombstone_state)
 
 
 if __name__ == "__main__":

@@ -234,6 +234,72 @@ created: 2026-11-30
         self.assertIn("审核：3个工作日内完成", res.body_markdown)
         self.assertIn("来源：读者服务手册", res.body_markdown)
 
+    def test_empty_frontmatter_does_not_swallow_body_up_to_horizontal_rule(self):
+        raw_lf = "---\n---\n第一段正文内容。\n\n---\n\n第二段正文内容。\n"
+        res_lf = clean_obsidian_clipper_markdown(raw_lf, fallback_title="空白头部测试")
+        self.assertEqual(res_lf.title, "空白头部测试")
+        self.assertIn("第一段正文内容。", res_lf.body_markdown)
+        self.assertIn("第二段正文内容。", res_lf.body_markdown)
+
+        raw_crlf_spaces = "---   \r\n--- \t\r\n保留的首段正文。\r\n---\r\n保留的次段正文。\r\n"
+        res_crlf = clean_obsidian_clipper_markdown(raw_crlf_spaces, fallback_title="空格分隔线")
+        self.assertIn("保留的首段正文。", res_crlf.body_markdown)
+        self.assertIn("保留的次段正文。", res_crlf.body_markdown)
+
+    def test_yaml_aliases_rejected_and_stringify_cycle_depth_guarded(self):
+        from support_backend.obsidian_cleaner import _split_obsidian_frontmatter, _stringify_yaml_scalar
+
+        # Billion-laughs YAML alias expansion must be rejected cleanly without blowing up.
+        alias_bomb = (
+            "---\n"
+            "a: &a [x, x, x, x, x]\n"
+            "b: &b [*a, *a, *a, *a, *a]\n"
+            "c: &c [*b, *b, *b, *b, *b]\n"
+            "title: *c\n"
+            "---\n"
+            "正文安全保留。\n"
+        )
+        fm, body = _split_obsidian_frontmatter(alias_bomb)
+        self.assertEqual(fm, {})
+        self.assertEqual(body.strip(), "正文安全保留。")
+
+        # Self-referential YAML alias must also be rejected cleanly.
+        cyclic_yaml = "---\ntitle: &self [*self]\n---\n正文内容。\n"
+        res = clean_obsidian_clipper_markdown(cyclic_yaml, fallback_title="安全标题")
+        self.assertEqual(res.title, "安全标题")
+        self.assertIn("正文内容。", res.body_markdown)
+
+        # Direct cycle, exponential DAG, and deep nesting guards on _stringify_yaml_scalar.
+        cyclic_list: list[object] = ["图书馆"]
+        cyclic_list.append(cyclic_list)
+        self.assertEqual(_stringify_yaml_scalar(cyclic_list), "图书馆")
+
+        dag: list[object] = ["条目"]
+        for _ in range(12):
+            dag = [dag] * 10
+        self.assertEqual(_stringify_yaml_scalar(dag), "条目")
+
+        deep: object = "深层叶子"
+        for _ in range(25):
+            deep = [deep]
+        self.assertEqual(_stringify_yaml_scalar(deep), "")
+
+    def test_single_pass_image_strip_counts_and_removes_images(self):
+        raw = (
+            "---\n"
+            'title: "多图文章"\n'
+            "---\n"
+            "第一段。\n\n"
+            "![图1](https://example.com/1.jpg)\n"
+            "![图2](https://example.com/2.jpg)\n"
+            "中间文字 ![图3](https://example.com/3.jpg) 结束。\n"
+        )
+        res = clean_obsidian_clipper_markdown(raw)
+        self.assertEqual(res.removed_images, 3)
+        self.assertNotIn("![", res.body_markdown)
+        self.assertIn("第一段。", res.body_markdown)
+        self.assertIn("中间文字", res.body_markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

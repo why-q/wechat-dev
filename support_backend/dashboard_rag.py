@@ -1916,10 +1916,19 @@ def save_edited_staged_markdown_file(
     root = Path(staged_dir).resolve()
     store = ArticleArchiveStore(root)
     with store.locked():
-        store.load_manifest()
-        atomic_write_text(target, final_markdown, mode=0o600)
+        manifest = store.load_manifest()
+        locked_target = _resolve_staged_file(staged_dir, target.name)
+        if locked_target is None:
+            return False, None
+        for entry in manifest.values():
+            if not isinstance(entry, dict) or entry.get("filename") != locked_target.name:
+                continue
+            entry_state = str(entry.get("state") or MANIFEST_STATE_STAGED).strip().lower()
+            if entry_state in _TOMBSTONE_STATES:
+                return False, None
+        atomic_write_text(locked_target, final_markdown, mode=0o600)
         store.mark_file_edited(
-            target.name,
+            locked_target.name,
             title=validation.title,
             source=validation.source,
             author=validation.author,

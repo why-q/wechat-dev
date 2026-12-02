@@ -106,8 +106,8 @@ _CSS_IMPORTANT_RE = re.compile(r"!\s*important\b", re.IGNORECASE)
 _RELATIVE_FONT_UNITS = frozenset({"em", "%", "ex", "ch", "lh"})
 _INHERIT_FONT_KEYWORDS = frozenset({"inherit", "unset", "smaller", "larger"})
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
-_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-_EMPTY_MD_LINK_RE = re.compile(r"\[\s*\]\([^)]*\)")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]\n\[]*\]\([^)\n(]*\)")
+_EMPTY_MD_LINK_RE = re.compile(r"\[\s*\]\([^)\n(]*\)")
 _EMPTY_EMPHASIS_LINE_RE = re.compile(r"^[*_~\s]+$")
 _ESCAPED_ORDERED_LIST_RE = re.compile(r"^(\s*\d+)\\\.(\s+)")
 _ADJACENT_BOLD_RE = re.compile(r"(?<!\*)\*\*\*\*(?!\*)")
@@ -172,8 +172,10 @@ def _coerce_int(value: object, default: int = 0) -> int:
         return default
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isascii() and stripped.isdigit() and len(stripped) <= 20:
+            return int(stripped)
     return default
 
 

@@ -397,6 +397,9 @@ class EvalWorkspace:
 
         cases, _ = self.load_merged_cases(split=split)
         if layer == "deterministic":
+            with self._lock:
+                if self._running_job is not None and self._running_job.get("status") == "running":
+                    raise RuntimeError("已有评测任务正在运行，请等待完成后再发起新任务。")
             with override_log_store(None):
                 summary = run_deterministic_eval(
                     cases,
@@ -408,6 +411,8 @@ class EvalWorkspace:
             report_id = self._save_report_with_meta(report, layer=layer, split=split)
             with self._lock:
                 self._last_finished_report_id = report_id
+                if self._running_job is not None and self._running_job.get("status") == "failed":
+                    self._running_job = None
             return report_id, None
 
         expected_total = (
@@ -494,8 +499,8 @@ class EvalWorkspace:
                 )
 
         def _worker() -> None:
-            with override_log_store(None):
-                try:
+            try:
+                with override_log_store(None):
                     env_map = self._active_env()
                     active_idx = self.active_index_dir()
                     if layer == "retrieval":
@@ -528,14 +533,26 @@ class EvalWorkspace:
                         self._last_finished_report_id = report_id
                         if self._running_job is not None and self._running_job.get("job_id") == job_id:
                             self._running_job = None
-                except Exception as exc:
-                    with self._lock:
-                        if self._running_job is not None and self._running_job.get("job_id") == job_id:
-                            self._running_job = {
-                                **self._running_job,
-                                "status": "failed",
-                                "error": _safe_eval_error(exc),
-                            }
+            except Exception as exc:
+                with self._lock:
+                    if self._running_job is not None and self._running_job.get("job_id") == job_id:
+                        self._running_job = {
+                            **self._running_job,
+                            "status": "failed",
+                            "error": _safe_eval_error(exc),
+                        }
+            finally:
+                with self._lock:
+                    if (
+                        self._running_job is not None
+                        and self._running_job.get("job_id") == job_id
+                        and self._running_job.get("status") == "running"
+                    ):
+                        self._running_job = {
+                            **self._running_job,
+                            "status": "failed",
+                            "error": "评测后台任务异常中断",
+                        }
 
         thread = threading.Thread(target=_worker, name=f"eval-{job_id}", daemon=True)
         try:
