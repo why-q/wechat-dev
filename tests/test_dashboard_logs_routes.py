@@ -790,6 +790,67 @@ class DashboardLogsRoutesTest(unittest.TestCase):
         self.assertIn("常规 7 天 / DEBUG 3 天", fallback_body.decode("utf-8"))
         self.assertIn("50,000 条", fallback_body.decode("utf-8"))
 
+    def test_feed_returns_200_with_non_finite_and_legacy_nan_logs(self) -> None:
+        recorded = self.store.record_system_log(
+            level="warning",
+            component="tier2",
+            event="tier2.nan_recorded",
+            summary="recorded non-finite detail",
+            detail={"score": float("nan"), "inf": float("inf"), "ok": 1.5},
+            duration_ms=float("nan"),  # type: ignore[arg-type]
+            created_at_epoch=self.now_epoch - 30.0,
+        )
+        # Also inject a legacy row with unquoted NaN / Infinity directly in SQLite
+        with self.store._conn:
+            cur = self.store._conn.execute(
+                """
+                INSERT INTO system_logs (
+                    level, component, event, flow_stage, summary, detail_json,
+                    created_at_epoch, created_at_utc
+                ) VALUES ('error', 'tier2', 'tier2.legacy_nan', '', 'legacy NaN json row',
+                          '{"score": NaN, "limit": Infinity, "neg": -Infinity, "ok": true}',
+                          ?, '2026-12-01T04:39:40+00:00')
+                """,
+                (self.now_epoch - 20.0,),
+            )
+            legacy_id = int(cur.lastrowid)
+
+        status, _, raw = self.client.https_request(
+            "GET",
+            "/dashboard/admin/logs/feed",
+            query="after_id=0",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(status, 200)
+
+        def _reject_non_finite(token: str) -> None:
+            raise ValueError(f"unexpected non-finite JSON token: {token}")
+
+        payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite)
+        by_id = {item["log_id"]: item for item in payload["items"]}
+        self.assertIn(recorded.log_id, by_id)
+        self.assertIn(legacy_id, by_id)
+        self.assertEqual(by_id[recorded.log_id]["detail"], {"score": None, "inf": None, "ok": 1.5})
+        self.assertEqual(
+            by_id[legacy_id]["detail"],
+            {"score": None, "limit": None, "neg": None, "ok": True},
+        )
+
+        # Page render and JSONL export also succeed cleanly with HTTP 200
+        page_status, _, _ = self.client.https_request(
+            "GET", "/dashboard/admin/logs", headers=self.admin_headers
+        )
+        self.assertEqual(page_status, 200)
+        exp_status, _, exp_raw = self.client.https_request(
+            "GET",
+            "/dashboard/admin/logs/export",
+            query="format=jsonl",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(exp_status, 200)
+        for line in exp_raw.decode("utf-8").splitlines():
+            json.loads(line, parse_constant=_reject_non_finite)
+
 
 if __name__ == "__main__":
     unittest.main()

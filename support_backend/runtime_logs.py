@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
 import logging
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -119,11 +120,12 @@ _READER_ID_KEY_NAMES: frozenset[str] = frozenset(
     }
 )
 
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE)
+_BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE)
 _SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(access_token|api_key|apikey|appsecret|secret|password|passwd|token|authorization)"
-    r"(\s*[:=]\s*)([^\s,;\"'&]+)"
+    r"(?i)(?P<kq>['\"]?)\b(?P<key>access_token|api_key|apikey|appsecret|secret|password|passwd|token|authorization)\b(?P=kq)"
+    r"(?P<sep>\s*[:=]\s*)"
+    r"(?:(?P<dq>\")(?P<dval>(?:[^\"\\\r\n]|\\.)+)\"|(?P<sq>')(?P<sval>(?:[^'\\\r\n]|\\.)+)'|(?P<uval>[^\s,;\"'&}]+))"
 )
 _URL_RE = re.compile(r"https?://[^\s<>\"'()]+", re.IGNORECASE)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -230,6 +232,18 @@ def _strip_url_query(match: re.Match[str]) -> str:
     return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
+def _redact_kv_secret(match: re.Match[str]) -> str:
+    kq = match.group("kq") or ""
+    vq = match.group("dq") or match.group("sq") or ""
+    val = match.group("dval") or match.group("sval") or match.group("uval") or ""
+    if vq:
+        if val.lower() in {"bearer [redacted]", "basic [redacted]"}:
+            return match.group(0)
+    elif val.lower() in {"bearer", "basic"} and match.string[match.end() :].startswith(" [REDACTED]"):
+        return match.group(0)
+    return f"{kq}{match.group('key')}{kq}{match.group('sep')}{vq}[REDACTED]{vq}"
+
+
 def sanitize_log_text(text: Any, *, max_chars: int = _MAX_SUMMARY_CHARS) -> str:
     """Redact credentials, tokens, URL query strings, and control chars from a log string."""
     if text is None:
@@ -238,10 +252,10 @@ def sanitize_log_text(text: Any, *, max_chars: int = _MAX_SUMMARY_CHARS) -> str:
     s = _CONTROL_CHARS_RE.sub(" ", s).strip()
     if not s:
         return ""
-    s = _BEARER_RE.sub("Bearer [REDACTED]", s)
+    s = _BEARER_RE.sub(r"\1 [REDACTED]", s)
     s = _SK_KEY_RE.sub("sk-[REDACTED]", s)
     s = _URL_RE.sub(_strip_url_query, s)
-    s = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", s)
+    s = _KV_SECRET_RE.sub(_redact_kv_secret, s)
     if len(s) > max_chars:
         s = s[: max(1, max_chars - 1)] + "…"
     return s
@@ -266,7 +280,7 @@ def _sanitize_value(value: Any, *, key: str = "", depth: int = 0) -> Any:
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
-        return round(value, 4)
+        return round(value, 4) if math.isfinite(value) else None
     if isinstance(value, Path):
         return sanitize_log_text(str(value), max_chars=_MAX_DETAIL_STRING_CHARS)
     if isinstance(value, str):
@@ -435,7 +449,13 @@ class RuntimeLogHub:
             safe_batch = int(batch_id) if batch_id is not None and type(batch_id) is int else None
             safe_case = int(case_id) if case_id is not None and type(case_id) is int else None
             safe_reply = int(reply_id) if reply_id is not None and type(reply_id) is int else None
-            safe_duration = max(0, int(duration_ms)) if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) else None
+            safe_duration = (
+                max(0, int(duration_ms))
+                if isinstance(duration_ms, (int, float))
+                and not isinstance(duration_ms, bool)
+                and math.isfinite(duration_ms)
+                else None
+            )
             clean_trace = build_trace_id(
                 trace_id=trace_id,
                 seq=safe_seq,

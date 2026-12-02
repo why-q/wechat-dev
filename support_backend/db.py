@@ -140,6 +140,17 @@ def _parse_closed_epoch(closed_at_utc: str | None, updated_at_epoch: float) -> f
             pass
     return float(updated_at_epoch)
 
+
+def _sanitize_json_floats(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_floats(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_floats(v) for v in value]
+    return value
+
+
 SameCaseMatcher = Callable[[str, dict[str, Any], float], tuple[bool, str]]
 
 
@@ -1334,10 +1345,15 @@ class SupportStore:
                     """
                     SELECT batch_id FROM merge_batches
                     WHERE account_id = ? AND reader_id = ? AND status = 'queued'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM merge_batches AS active
+                          WHERE active.account_id = ? AND active.reader_id = ?
+                            AND active.status IN ('open', 'processing')
+                      )
                     ORDER BY batch_id ASC
                     LIMIT 1
                     """,
-                    (account_id, reader_id),
+                    (account_id, reader_id, account_id, reader_id),
                 ).fetchone()
                 if queued_row is not None:
                     queued_id = int(queued_row["batch_id"])
@@ -5073,7 +5089,7 @@ class SupportStore:
         detail: dict[str, Any] = {}
         if isinstance(raw_detail, str) and raw_detail.strip():
             try:
-                parsed = json.loads(raw_detail)
+                parsed = json.loads(raw_detail, parse_constant=lambda _: None)
                 if isinstance(parsed, dict):
                     detail = parsed
             except ValueError:
@@ -5122,17 +5138,23 @@ class SupportStore:
         clean_flow = str(flow_stage or "").strip()[:120]
         clean_summary = str(summary or clean_event).strip()[:500]
         clean_trace = str(trace_id or "").strip()[:64]
-        detail_dict = detail if isinstance(detail, dict) else {}
-        detail_json = json.dumps(detail_dict, ensure_ascii=False, separators=(",", ":"))
+        detail_dict = _sanitize_json_floats(detail) if isinstance(detail, dict) else {}
+        detail_json = json.dumps(detail_dict, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(detail_json.encode("utf-8")) > 4096:
             trimmed = {"_truncated": True, "preview": detail_json[:1800]}
             detail_dict = trimmed
-            detail_json = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+            detail_json = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         safe_seq = int(seq) if seq is not None else None
         safe_batch = int(batch_id) if batch_id is not None else None
         safe_case = int(case_id) if case_id is not None else None
         safe_reply = int(reply_id) if reply_id is not None else None
-        safe_duration = max(0, int(duration_ms)) if duration_ms is not None else None
+        safe_duration = (
+            max(0, int(duration_ms))
+            if duration_ms is not None
+            and not isinstance(duration_ms, bool)
+            and (not isinstance(duration_ms, float) or math.isfinite(duration_ms))
+            else None
+        )
         now_val = float(self._clock() if created_at_epoch is None else created_at_epoch)
         now_utc = _utc_iso(now_val)
         with self._lock:
