@@ -1309,6 +1309,116 @@ class Step5StoreTests(unittest.TestCase):
             self.assertEqual(principal.display_name, "降权馆员乙")
             self.assertEqual(principal.permissions, frozenset({PERM_VIEW_WORKBENCH}))
 
+    def test_commit_batch_generation_mode_switch_avoids_integrity_error(self):
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(
+            self.db_path,
+            clock=clock,
+            merge_enabled=False,
+            max_preempts=0,
+        ) as store:
+            # 1) Immediate mode: msg1 creates processing batch B1; msg2 hits max_preempts=0,
+            #    locks B1 (preempt_locked=1) and creates queued batch B2.
+            ing1 = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_switch_reader",
+                    "msg_type": "text",
+                    "msg_id": "m_sw_1",
+                    "content": "请问图书馆几点开门？",
+                },
+                classify_message("text", "请问图书馆几点开门？"),
+            )
+            assert ing1.batch is not None
+            b1_id = ing1.batch.batch_id
+            self.assertEqual(ing1.batch.status, "processing")
+
+            clock.advance(1.0)
+            ing2 = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_switch_reader",
+                    "msg_type": "text",
+                    "msg_id": "m_sw_2",
+                    "content": "顺便问下周末开馆吗？",
+                },
+                classify_message("text", "顺便问下周末开馆吗？"),
+            )
+            assert ing2.batch is not None
+            b2_id = ing2.batch.batch_id
+            self.assertEqual(ing2.batch.status, "queued")
+
+            # 2) Switch merge_enabled False -> True while B1 (processing, locked) and B2 (queued) exist.
+            #    msg3 creates a new open debounce batch B3 for the same reader.
+            store.merge_enabled = True
+            clock.advance(1.0)
+            ing3 = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_switch_reader",
+                    "msg_type": "text",
+                    "msg_id": "m_sw_3",
+                    "content": "还有自习室需要预约吗？",
+                },
+                classify_message("text", "还有自习室需要预约吗？"),
+            )
+            assert ing3.batch is not None
+            b3_id = ing3.batch.batch_id
+            self.assertEqual(ing3.batch.status, "open")
+
+            # 3) Committing B1 must NOT raise sqlite3.IntegrityError on idx_merge_active_reader!
+            clock.advance(1.0)
+            outcome, promoted = store.commit_batch_generation(
+                b1_id,
+                expected_generation=1,
+                route_stage="preset_exact",
+            )
+            self.assertIsNotNone(outcome)
+            assert outcome is not None
+            self.assertEqual(outcome.batch.batch_id, b1_id)
+            self.assertEqual(outcome.batch.status, "flushed")
+            self.assertIsNone(promoted)
+
+            b2_after = store.get_batch(b2_id)
+            b3_after = store.get_batch(b3_id)
+            assert b2_after is not None and b3_after is not None
+            self.assertEqual(b2_after.status, "queued")
+            self.assertEqual(b3_after.status, "open")
+
+            # 4) Once B3 flushes, recover_immediate_batches can safely promote B2.
+            flushed_b3 = store.flush_batch(b3_id)
+            self.assertIsNotNone(flushed_b3)
+            recovered = store.recover_immediate_batches()
+            self.assertEqual([b.batch_id for b in recovered], [b2_id])
+            self.assertEqual(recovered[0].status, "processing")
+
+            # 5) Normal immediate-mode promotion (no conflicting open batch) still promotes queued batch.
+            store.merge_enabled = False
+            clock.advance(1.0)
+            ing4 = store.ingest_event(
+                {
+                    "to_user": "gh_lib",
+                    "from_user": "o_switch_reader",
+                    "msg_type": "text",
+                    "msg_id": "m_sw_4",
+                    "content": "借书证怎么补办？",
+                },
+                classify_message("text", "借书证怎么补办？"),
+            )
+            assert ing4.batch is not None
+            b4_id = ing4.batch.batch_id
+            self.assertEqual(ing4.batch.status, "queued")
+            outcome2, promoted2 = store.commit_batch_generation(
+                b2_id,
+                expected_generation=1,
+                route_stage="preset_exact",
+            )
+            self.assertIsNotNone(outcome2)
+            self.assertIsNotNone(promoted2)
+            assert promoted2 is not None
+            self.assertEqual(promoted2.batch_id, b4_id)
+            self.assertEqual(promoted2.status, "processing")
+
 
 if __name__ == "__main__":
     unittest.main()

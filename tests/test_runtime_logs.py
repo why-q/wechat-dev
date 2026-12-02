@@ -187,6 +187,66 @@ class SystemLogsStoreTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_system_logs_non_finite_float_write_and_legacy_read(self) -> None:
+        import json
+
+        now = 1_764_600_000.0
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "nan_logs.db", clock=lambda: now)
+            try:
+                snap = store.record_system_log(
+                    level="warning",
+                    component="tier2",
+                    event="tier2.nan_metric",
+                    summary="non-finite metrics",
+                    detail={
+                        "score": float("nan"),
+                        "inf": float("inf"),
+                        "nested": {"ninf": float("-inf"), "arr": [float("nan"), 1.25]},
+                    },
+                    duration_ms=float("nan"),  # type: ignore[arg-type]
+                    created_at_epoch=now,
+                )
+                self.assertIsNone(snap.duration_ms)
+                self.assertIsNone(snap.detail["score"])
+                self.assertIsNone(snap.detail["inf"])
+                self.assertIsNone(snap.detail["nested"]["ninf"])
+                self.assertEqual(snap.detail["nested"]["arr"], [None, 1.25])
+
+                raw_row = store._conn.execute(
+                    "SELECT detail_json FROM system_logs WHERE log_id = ?",
+                    (snap.log_id,),
+                ).fetchone()
+                self.assertNotIn("NaN", raw_row["detail_json"])
+                self.assertNotIn("Infinity", raw_row["detail_json"])
+
+                # Simulate legacy row containing raw NaN / Infinity tokens in SQLite
+                with store._conn:
+                    cur = store._conn.execute(
+                        """
+                        INSERT INTO system_logs (
+                            level, component, event, flow_stage, summary, detail_json,
+                            created_at_epoch, created_at_utc
+                        ) VALUES ('info', 'tier2', 'tier2.legacy_nan', '', 'legacy row',
+                                  '{"score": NaN, "hi": Infinity, "lo": -Infinity, "ok": 42}',
+                                  ?, '2025-12-01T00:00:00+00:00')
+                        """,
+                        (now + 1.0,),
+                    )
+                    legacy_id = int(cur.lastrowid)
+
+                queried = store.query_system_logs(order="asc", now_epoch=now + 2.0)
+                by_id = {item.log_id: item for item in queried["items"]}
+                self.assertEqual(
+                    by_id[legacy_id].detail,
+                    {"score": None, "hi": None, "lo": None, "ok": 42},
+                )
+                # Strict RFC 8259 JSON serialization succeeds for both rows
+                for item in queried["items"]:
+                    json.dumps(item.detail, allow_nan=False)
+            finally:
+                store.close()
+
 
 class RuntimeLogHubAndRedactionTest(unittest.TestCase):
     def test_sanitization_redacts_secrets_queries_and_openids(self) -> None:
@@ -221,6 +281,95 @@ class RuntimeLogHubAndRedactionTest(unittest.TestCase):
         self.assertEqual(detail["token_count"], 128)
         self.assertEqual(detail["nested"]["cookie"], "[REDACTED]")
         self.assertEqual(detail["nested"]["endpoint"], "https://llm.example/v1/chat")
+
+    def test_sanitization_redacts_basic_auth_and_json_quoted_secrets(self) -> None:
+        basic_header = sanitize_log_text("Authorization: Basic dXNlcjpwYXNz")
+        self.assertNotIn("dXNlcjpwYXNz", basic_header)
+        self.assertEqual(basic_header, "Authorization: Basic [REDACTED]")
+
+        basic_inline = sanitize_log_text("Failed auth Basic dXNlcjpwYXNz from upstream")
+        self.assertNotIn("dXNlcjpwYXNz", basic_inline)
+        self.assertEqual(basic_inline, "Failed auth Basic [REDACTED] from upstream")
+
+        bearer_header = sanitize_log_text("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc")
+        self.assertNotIn("eyJhbGci", bearer_header)
+        self.assertEqual(bearer_header, "Authorization: Bearer [REDACTED]")
+
+        json_secrets = sanitize_log_text(
+            '{"api_key":"secret_key_1", "access_token": "wx_secret_123", '
+            '"Authorization": "Basic dXNlcjpwYXNz", "token_count": 128}'
+        )
+        self.assertNotIn("secret_key_1", json_secrets)
+        self.assertNotIn("wx_secret_123", json_secrets)
+        self.assertNotIn("dXNlcjpwYXNz", json_secrets)
+        self.assertIn('"api_key":"[REDACTED]"', json_secrets)
+        self.assertIn('"access_token": "[REDACTED]"', json_secrets)
+        self.assertIn('"Authorization": "Basic [REDACTED]"', json_secrets)
+        self.assertIn('"token_count": 128', json_secrets)
+
+        quoted_kv = sanitize_log_text(
+            'password="hunter2" token=\'my_tok\' secret="top secret value" api_key=raw_key_9'
+        )
+        self.assertNotIn("hunter2", quoted_kv)
+        self.assertNotIn("my_tok", quoted_kv)
+        self.assertNotIn("top secret value", quoted_kv)
+        self.assertNotIn("raw_key_9", quoted_kv)
+        self.assertIn('password="[REDACTED]"', quoted_kv)
+        self.assertIn("token='[REDACTED]'", quoted_kv)
+        self.assertIn('secret="[REDACTED]"', quoted_kv)
+        self.assertIn("api_key=[REDACTED]", quoted_kv)
+
+    def test_non_finite_floats_sanitized_in_detail_and_hub_emit(self) -> None:
+        import json
+
+        cleaned = sanitize_log_detail(
+            {
+                "nan_val": float("nan"),
+                "inf_val": float("inf"),
+                "ninf_val": float("-inf"),
+                "finite_val": 0.123456,
+                "nested": {"vals": [float("nan"), float("inf"), 3.14159]},
+            }
+        )
+        self.assertIsNone(cleaned["nan_val"])
+        self.assertIsNone(cleaned["inf_val"])
+        self.assertIsNone(cleaned["ninf_val"])
+        self.assertEqual(cleaned["finite_val"], 0.1235)
+        self.assertEqual(cleaned["nested"]["vals"], [None, None, 3.1416])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "emit_nan.db")
+            hub = RuntimeLogHub()
+            hub.attach_store(store)
+            try:
+                snap_nan = hub.emit(
+                    "warning",
+                    "tier2",
+                    "tier2.nan_duration",
+                    "nan duration should not crash",
+                    detail={"score": float("nan"), "ratio": float("inf")},
+                    duration_ms=float("nan"),  # type: ignore[arg-type]
+                    also_stdlib=False,
+                )
+                snap_inf = hub.emit(
+                    "warning",
+                    "tier2",
+                    "tier2.inf_duration",
+                    "inf duration should not crash",
+                    duration_ms=float("inf"),  # type: ignore[arg-type]
+                    also_stdlib=False,
+                )
+                self.assertIsNotNone(snap_nan)
+                self.assertIsNotNone(snap_inf)
+                assert snap_nan is not None and snap_inf is not None
+                self.assertIsNone(snap_nan.duration_ms)
+                self.assertIsNone(snap_inf.duration_ms)
+                self.assertIsNone(snap_nan.detail["score"])
+                self.assertIsNone(snap_nan.detail["ratio"])
+                json.dumps(snap_nan.detail, allow_nan=False)
+            finally:
+                hub.detach_store(store)
+                store.close()
 
     def test_hub_and_stdlib_bridge_without_duplication(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
