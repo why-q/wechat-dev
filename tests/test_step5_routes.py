@@ -1796,6 +1796,352 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             self.assertIn("result=ai-rejected", r_pub.headers["location"])
             self.assertEqual(self.store.get_preset_draft(did)["status"], "draft")
 
+    def test_env_account_session_invalidated_on_password_rotation_and_logout(self):
+        from support_backend.dashboard import _split_session_cookie
+
+        def _make_client(admin_pw: str, lib_pw: str) -> _CookieASGIClient:
+            app = FastAPI()
+            app.include_router(
+                create_dashboard_router(
+                    admin_password=admin_pw,
+                    librarian_password=lib_pw,
+                    public_origin="https://dashboard.example",
+                )
+            )
+            app.state.support_pipeline = self.pipeline
+            app.state.support_responder = self.responder
+            return _CookieASGIClient(app)
+
+        def _login_on(client: _CookieASGIClient, username: str, password: str) -> str:
+            resp = client.request(
+                "POST",
+                "/dashboard/login",
+                body=urlencode({"username": username, "password": password}).encode(),
+                headers=self.same_origin,
+            )
+            self.assertEqual(resp.status_code, 303)
+            cookie = _extract_cookie(resp.set_cookies, "library_dashboard_session")
+            self.assertTrue(cookie)
+            return cookie
+
+        client_v1 = _make_client("admin-pass-v1", "lib-pass-v1")
+
+        # Create a DB-backed librarian to ensure DB sessions stay untagged and survive env rotation
+        self.store.create_dashboard_user(
+            username="db_librarian",
+            password="db-user-pass-123",
+            display_name="数据库馆员",
+            role="librarian",
+            permissions=("view_workbench",),
+        )
+
+        admin_cookie_v1 = _login_on(client_v1, "admin", "admin-pass-v1")
+        lib_cookie_v1 = _login_on(client_v1, "librarian", "lib-pass-v1")
+        db_cookie = _login_on(client_v1, "db_librarian", "db-user-pass-123")
+
+        admin_val_v1 = admin_cookie_v1.split("=", 1)[1]
+        lib_val_v1 = lib_cookie_v1.split("=", 1)[1]
+        db_val = db_cookie.split("=", 1)[1]
+        self.assertIn(".", admin_val_v1)
+        self.assertIn(".", lib_val_v1)
+        self.assertNotIn(".", db_val)
+
+        # All cookies work before rotation
+        self.assertEqual(
+            client_v1.request("GET", "/dashboard/admin", headers={"cookie": admin_cookie_v1}).status_code,
+            200,
+        )
+        self.assertEqual(
+            client_v1.request("GET", "/dashboard/librarian", headers={"cookie": lib_cookie_v1}).status_code,
+            200,
+        )
+        self.assertEqual(
+            client_v1.request("GET", "/dashboard/librarian", headers={"cookie": db_cookie}).status_code,
+            200,
+        )
+
+        # Logout with tagged env cookie deletes the raw_token row from SQLite
+        lib_raw_logout, _ = _split_session_cookie(lib_val_v1)
+        self.assertIsNotNone(self.store.get_dashboard_session(lib_raw_logout))
+        logout_resp = client_v1.request(
+            "POST",
+            "/dashboard/logout",
+            headers={**self.same_origin, "cookie": lib_cookie_v1},
+        )
+        self.assertEqual(logout_resp.status_code, 303)
+        self.assertIsNone(self.store.get_dashboard_session(lib_raw_logout))
+        self.assertEqual(
+            client_v1.request("GET", "/dashboard/librarian", headers={"cookie": lib_cookie_v1}).status_code,
+            401,
+        )
+
+        # Re-login as env librarian, then simulate server restart with rotated env passwords
+        lib_cookie_v1_fresh = _login_on(client_v1, "librarian", "lib-pass-v1")
+        admin_raw_v1, _ = _split_session_cookie(admin_val_v1)
+        lib_raw_v1, _ = _split_session_cookie(lib_cookie_v1_fresh.split("=", 1)[1])
+
+        client_v2 = _make_client("admin-pass-v2", "lib-pass-v2")
+
+        # Old env admin & env librarian cookies immediately fail and purge their DB session rows
+        self.assertEqual(
+            client_v2.request("GET", "/dashboard/admin", headers={"cookie": admin_cookie_v1}).status_code,
+            401,
+        )
+        self.assertIsNone(self.store.get_dashboard_session(admin_raw_v1))
+
+        self.assertEqual(
+            client_v2.request("GET", "/dashboard/librarian", headers={"cookie": lib_cookie_v1_fresh}).status_code,
+            401,
+        )
+        self.assertIsNone(self.store.get_dashboard_session(lib_raw_v1))
+
+        # Untagged raw token for env account is also rejected
+        forged_raw = self.store.create_dashboard_session("admin", "admin", ttl_seconds=600)
+        self.assertEqual(
+            client_v2.request(
+                "GET",
+                "/dashboard/admin",
+                headers={"cookie": f"library_dashboard_session={forged_raw}"},
+            ).status_code,
+            401,
+        )
+        self.assertIsNone(self.store.get_dashboard_session(forged_raw))
+
+        # DB-backed user session continues working seamlessly across env password rotation
+        self.assertEqual(
+            client_v2.request("GET", "/dashboard/librarian", headers={"cookie": db_cookie}).status_code,
+            200,
+        )
+
+        # Break-glass env_admin when DB 'admin' row is inactive:
+        # 1) Old untagged DB admin cookie must NOT be upgraded to env_admin once DB admin is disabled
+        self.store.create_dashboard_user(
+            username="admin",
+            password="db-admin-password-1",
+            display_name="DB管理员",
+            role="admin",
+        )
+        db_admin_cookie = _login_on(client_v2, "admin", "db-admin-password-1")
+        self.assertNotIn(".", db_admin_cookie.split("=", 1)[1])
+        self.store.update_dashboard_user("admin", is_active=False)
+        self.assertEqual(
+            client_v2.request("GET", "/dashboard/admin", headers={"cookie": db_admin_cookie}).status_code,
+            401,
+        )
+
+        # 2) Break-glass login with current env admin_password works, and invalidates when rotated again
+        breakglass_cookie_v2 = _login_on(client_v2, "admin", "admin-pass-v2")
+        self.assertIn(".", breakglass_cookie_v2.split("=", 1)[1])
+        self.assertEqual(
+            client_v2.request("GET", "/dashboard/admin", headers={"cookie": breakglass_cookie_v2}).status_code,
+            200,
+        )
+        client_v3 = _make_client("admin-pass-v3", "lib-pass-v2")
+        bg_raw_v2, _ = _split_session_cookie(breakglass_cookie_v2.split("=", 1)[1])
+        self.assertEqual(
+            client_v3.request("GET", "/dashboard/admin", headers={"cookie": breakglass_cookie_v2}).status_code,
+            401,
+        )
+        self.assertIsNone(self.store.get_dashboard_session(bg_raw_v2))
+
+    def test_concurrent_staff_replies_serialized_per_reader_against_quota(self):
+        import threading
+        from support_backend.dashboard import _ReaderReplyLockPool
+
+        # Seed reader A with an inbox message, an open staff case, and 4 prior sent replies (1 slot left of 5)
+        ev_a = self.store.ingest_event(
+            {
+                "to_user": "gh_lib",
+                "from_user": "o_reader_race_a",
+                "msg_type": "text",
+                "msg_id": "m_race_a",
+                "content": "请问静音舱怎么预约？",
+            },
+            FilterDecision(category="question", reason="q", normalized_text="请问静音舱怎么预约"),
+        )
+        case_a = self.store.create_staff_case(
+            account_id="gh_lib",
+            reader_id="o_reader_race_a",
+            summary="静音舱咨询",
+            latest_message="请问静音舱怎么预约？",
+            source_event_seq=ev_a.seq,
+        )
+        for i in range(4):
+            self.store.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="o_reader_race_a",
+                trigger_kind="staff_case_reply",
+                trigger_ref_id=case_a.case_id,
+                content=f"历史回复 {i}",
+                delivery_mode="direct_https",
+                status="sent",
+            )
+        self.assertEqual(
+            self.store.get_reader_reply_quota("gh_lib", "o_reader_race_a")["quota_remaining"],
+            1,
+        )
+
+        # Seed reader B to verify different readers are NOT blocked by reader A's lock
+        ev_b = self.store.ingest_event(
+            {
+                "to_user": "gh_lib",
+                "from_user": "o_reader_race_b",
+                "msg_type": "text",
+                "msg_id": "m_race_b",
+                "content": "请问借书证怎么补办？",
+            },
+            FilterDecision(category="question", reason="q", normalized_text="请问借书证怎么补办"),
+        )
+        case_b = self.store.create_staff_case(
+            account_id="gh_lib",
+            reader_id="o_reader_race_b",
+            summary="借书证补办",
+            latest_message="请问借书证怎么补办？",
+            source_event_seq=ev_b.seq,
+        )
+
+        sent_calls: list[tuple[str, str]] = []
+        sent_lock = threading.Lock()
+        reader_a_entered = threading.Event()
+        allow_reader_a_finish = threading.Event()
+
+        def gated_send(to_user: str, content: str) -> dict[str, object]:
+            with sent_lock:
+                sent_calls.append((to_user, content))
+            if to_user == "o_reader_race_a":
+                reader_a_entered.set()
+                allow_reader_a_finish.wait(timeout=3.0)
+            return {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 10}
+
+        race_pipeline = SupportPipeline(
+            self.store,
+            send_text_fn=gated_send,
+            auto_reply_enabled=False,
+        )
+        race_app = FastAPI()
+        race_app.include_router(
+            create_dashboard_router(
+                admin_password="admin-secret-password",
+                public_origin="https://dashboard.example",
+            )
+        )
+        race_app.state.support_pipeline = race_pipeline
+        race_app.state.support_responder = self.responder
+
+        race_client = _CookieASGIClient(race_app)
+        login_resp = race_client.request(
+            "POST",
+            "/dashboard/login",
+            body=urlencode({"username": "admin", "password": "admin-secret-password"}).encode(),
+            headers=self.same_origin,
+        )
+        admin_cookie = _extract_cookie(login_resp.set_cookies, "library_dashboard_session")
+
+        async def _post_async(path: str, reply_text: str) -> tuple[int, dict[str, str]]:
+            body = urlencode({"reply_text": reply_text}).encode()
+            raw_headers = [
+                (b"host", b"dashboard.example"),
+                *[
+                    (k.lower().encode("ascii"), v.encode("utf-8"))
+                    for k, v in {**self.same_origin, "cookie": admin_cookie}.items()
+                ],
+            ]
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "https",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": b"",
+                "root_path": "",
+                "headers": raw_headers,
+                "client": ("127.0.0.1", 12345),
+                "server": ("dashboard.example", 443),
+                "state": {},
+            }
+            delivered = False
+            resp_start: dict[str, object] = {}
+
+            async def receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    resp_start.update(message)
+
+            await race_app(scope, receive, send)
+            hdrs = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in resp_start.get("headers", [])
+            }
+            return int(resp_start["status"]), hdrs
+
+        async def _scenario():
+            # Launch first reply to reader A (case route) and wait until it enters send_text_fn
+            t_a1 = asyncio.create_task(
+                _post_async(f"/dashboard/librarian/cases/{case_a.case_id}/reply", "回复A-1")
+            )
+            entered = await asyncio.to_thread(reader_a_entered.wait, 3.0)
+            self.assertTrue(entered)
+
+            # Concurrently launch inbox reply + second case reply for the SAME reader A
+            t_a2 = asyncio.create_task(
+                _post_async(f"/dashboard/librarian/inbox/{ev_a.seq}/reply", "回复A-2")
+            )
+            t_a3 = asyncio.create_task(
+                _post_async(f"/dashboard/librarian/cases/{case_a.case_id}/reply", "回复A-3")
+            )
+
+            # Reply to reader B MUST complete immediately even while reader A's lock is held
+            status_b, hdrs_b = await _post_async(
+                f"/dashboard/librarian/cases/{case_b.case_id}/reply",
+                "回复B-1",
+            )
+            self.assertEqual(status_b, 303)
+            self.assertIn("result=replied", hdrs_b.get("location", ""))
+
+            # Give t_a2 and t_a3 several ticks to confirm neither bypassed reader A's lock
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+            with sent_lock:
+                a_calls_while_locked = [c for c in sent_calls if c[0] == "o_reader_race_a"]
+            self.assertEqual(len(a_calls_while_locked), 1)
+
+            allow_reader_a_finish.set()
+            r1, r2, r3 = await asyncio.gather(t_a1, t_a2, t_a3)
+            return r1, r2, r3
+
+        (s1, h1), (s2, h2), (s3, h3) = asyncio.run(_scenario())
+        self.assertEqual((s1, s2, s3), (303, 303, 303))
+        self.assertIn("result=replied", h1.get("location", ""))
+        self.assertIn("result=quota-blocked", h2.get("location", ""))
+        self.assertIn("result=quota-blocked", h3.get("location", ""))
+
+        # Strictly 1 outbound send for reader A (quota never exceeded) and 1 for reader B
+        a_sent = [c for c in sent_calls if c[0] == "o_reader_race_a"]
+        b_sent = [c for c in sent_calls if c[0] == "o_reader_race_b"]
+        self.assertEqual(len(a_sent), 1)
+        self.assertEqual(len(b_sent), 1)
+        self.assertEqual(
+            self.store.get_reader_reply_quota("gh_lib", "o_reader_race_a")["quota_remaining"],
+            0,
+        )
+
+        # Verify _ReaderReplyLockPool drops entries back to 0 when no coroutines hold/wait on them
+        async def _verify_pool_cleanup():
+            pool = _ReaderReplyLockPool()
+            async with pool.acquire("gh_lib", "r1"):
+                self.assertEqual(len(pool._entries), 1)
+            self.assertEqual(len(pool._entries), 0)
+
+        asyncio.run(_verify_pool_cleanup())
+
 
 if __name__ == "__main__":
     unittest.main()

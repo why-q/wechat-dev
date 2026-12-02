@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace as dataclass_replace
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
@@ -1136,6 +1137,21 @@ def _verify_credentials(
     return None
 
 
+def _env_session_tag(password: str, raw_token: str) -> str:
+    return hmac.new(
+        password.encode("utf-8"),
+        f"env-session:{raw_token}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+
+
+def _split_session_cookie(cookie_value: str) -> tuple[str, str]:
+    if "." not in cookie_value:
+        return cookie_value, ""
+    raw_token, env_tag = cookie_value.split(".", 1)
+    return raw_token, env_tag
+
+
 def _principal_from_session(
     request: Request,
     *,
@@ -1144,10 +1160,13 @@ def _principal_from_session(
 ) -> DashboardPrincipal | None:
     if store is None:
         return None
-    token = (request.cookies.get(_SESSION_COOKIE_NAME) or "").strip()
-    if not token or len(token) > 256:
+    cookie_token = (request.cookies.get(_SESSION_COOKIE_NAME) or "").strip()
+    if not cookie_token or len(cookie_token) > 300:
         return None
-    sess = store.get_dashboard_session(token)
+    raw_token, env_tag = _split_session_cookie(cookie_token)
+    if not raw_token:
+        return None
+    sess = store.get_dashboard_session(raw_token)
     if sess is None:
         return None
     username = str(sess.get("username") or "").strip()
@@ -1158,14 +1177,17 @@ def _principal_from_session(
     if db_user is not None:
         if not db_user.get("is_active"):
             if username == "admin" and sess_role == "admin" and settings.admin_password:
-                return DashboardPrincipal(
-                    username="admin",
-                    display_name="超级管理员",
-                    role="admin",
-                    permissions=frozenset(ALL_LIBRARIAN_PERMISSIONS),
-                    source="env_admin",
-                )
-            store.delete_dashboard_session(token)
+                if env_tag and hmac.compare_digest(
+                    env_tag, _env_session_tag(settings.admin_password, raw_token)
+                ):
+                    return DashboardPrincipal(
+                        username="admin",
+                        display_name="超级管理员",
+                        role="admin",
+                        permissions=frozenset(ALL_LIBRARIAN_PERMISSIONS),
+                        source="env_admin",
+                    )
+            store.delete_dashboard_session(raw_token)
             return None
         role = str(db_user.get("role") or "librarian")
         perms = (
@@ -1181,6 +1203,11 @@ def _principal_from_session(
             source="db",
         )
     if username == "admin" and sess_role == "admin" and settings.admin_password:
+        if not env_tag or not hmac.compare_digest(
+            env_tag, _env_session_tag(settings.admin_password, raw_token)
+        ):
+            store.delete_dashboard_session(raw_token)
+            return None
         return DashboardPrincipal(
             username="admin",
             display_name="超级管理员",
@@ -1189,6 +1216,11 @@ def _principal_from_session(
             source="env_admin",
         )
     if username == "librarian" and sess_role == "librarian" and settings.librarian_password:
+        if not env_tag or not hmac.compare_digest(
+            env_tag, _env_session_tag(settings.librarian_password, raw_token)
+        ):
+            store.delete_dashboard_session(raw_token)
+            return None
         return DashboardPrincipal(
             username="librarian",
             display_name="值班馆员",
@@ -2256,14 +2288,21 @@ async def _read_multipart_uploads(
     return fields, uploads, 200
 
 
+def _parse_non_negative_notice_int(raw: str | None, *, default: int = 0) -> int:
+    text = str(raw or "").strip()
+    if not text or len(text) > 12 or not (text.isascii() and text.isdigit()):
+        return default
+    return int(text)
+
+
 def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
     result = (params.get("result") or "").strip().lower()
     if not result:
         return "", "info"
-    saved = params.get("saved", "0")
-    skipped = params.get("skipped", "0")
+    saved = _parse_non_negative_notice_int(params.get("saved"), default=0)
+    skipped = _parse_non_negative_notice_int(params.get("skipped"), default=0)
     if result == "uploaded":
-        if skipped.isdigit() and int(skipped) > 0:
+        if skipped > 0:
             return f"已成功导入 {saved} 篇 Markdown 文档到暂存区，跳过 {skipped} 个无效文件。", "warn"
         return f"已成功导入 {saved} 篇 Markdown 文档到暂存区（未自动改动线上向量索引）。", "success"
     if result == "upload-empty":
@@ -2279,18 +2318,18 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
     if result == "preset-no-dir":
         return "未配置动态预设目录，无法保存固定答案卡片。", "error"
     if result == "batch-deleted":
-        deleted_count = params.get("deleted", "0")
+        deleted_count = _parse_non_negative_notice_int(params.get("deleted"), default=0)
         return f"已从暂存区批量移除 {deleted_count} 篇文档。", "success"
     if result == "batch-empty":
         return "未勾选任何可删除的暂存文档。", "warn"
     if result == "promoted-tier2":
-        count = params.get("promoted", "1")
+        count = _parse_non_negative_notice_int(params.get("promoted"), default=1)
         return f"已分流 {count} 篇文档至 0. 向量检索语料，正在后台自动重建向量索引并热重载。", "success"
     if result == "promoted-preset":
-        count = params.get("promoted", "1")
+        count = _parse_non_negative_notice_int(params.get("promoted"), default=1)
         return f"已将 {count} 篇文档转为 1. 固定答案草稿，请前往「标准模板」页复核别名并发布热重载。", "success"
     if result == "promoted-background":
-        count = params.get("promoted", "1")
+        count = _parse_non_negative_notice_int(params.get("promoted"), default=1)
         return f"已分流 {count} 篇文档至 9. 背景参考资料（不入向量库）。", "success"
     if result == "promote-empty":
         return "没有可分流的有效文档（空正文/纯图文档不支持分流，或未勾选文件）。", "warn"
@@ -2574,6 +2613,39 @@ def _auto_scan_preset_draft_sync(
         return
 
 
+class _ReaderReplyLockPool:
+    """Event-loop-scoped per-(account_id, reader_id) async lock pool with refcount cleanup."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._entries: dict[tuple[int, str, str], tuple[asyncio.Lock, int]] = {}
+
+    @asynccontextmanager
+    async def acquire(self, account_id: str, reader_id: str):
+        key = (id(asyncio.get_running_loop()), account_id, reader_id)
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is None:
+                lock = asyncio.Lock()
+                self._entries[key] = (lock, 1)
+            else:
+                lock, count = entry
+                self._entries[key] = (lock, count + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            with self._guard:
+                current = self._entries.get(key)
+                if current is not None:
+                    cur_lock, count = current
+                    if cur_lock is lock:
+                        if count <= 1:
+                            self._entries.pop(key, None)
+                        else:
+                            self._entries[key] = (cur_lock, count - 1)
+
+
 def create_dashboard_router(
     *,
     admin_password: str = "",
@@ -2590,6 +2662,7 @@ def create_dashboard_router(
     )
     login_rate_limiter = _LoginRateLimiter()
     preset_publish_lock = asyncio.Lock()
+    reader_reply_locks = _ReaderReplyLockPool()
     router = APIRouter()
 
     async def _auth(
@@ -2798,11 +2871,17 @@ def create_dashboard_router(
                 headers=_THEME_SECURITY_HEADERS,
             )
         login_rate_limiter.record_success(client_ip=client_ip, username=principal.username)
-        token = store.create_dashboard_session(
+        raw_token = store.create_dashboard_session(
             principal.username,
             principal.role,
             ttl_seconds=_SESSION_TTL_SECONDS,
         )
+        if principal.source == "env_admin" and settings.admin_password:
+            cookie_val = f"{raw_token}.{_env_session_tag(settings.admin_password, raw_token)}"
+        elif principal.source == "env_librarian" and settings.librarian_password:
+            cookie_val = f"{raw_token}.{_env_session_tag(settings.librarian_password, raw_token)}"
+        else:
+            cookie_val = raw_token
         log_info(
             "auth",
             "auth.login_ok",
@@ -2815,7 +2894,7 @@ def create_dashboard_router(
         resp = RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
         resp.set_cookie(
             key=_SESSION_COOKIE_NAME,
-            value=token,
+            value=cookie_val,
             max_age=_SESSION_TTL_SECONDS,
             path="/dashboard/",
             secure=True,
@@ -2831,9 +2910,9 @@ def create_dashboard_router(
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         store = _store_from_request(request)
-        token = (request.cookies.get(_SESSION_COOKIE_NAME) or "").strip()
-        if store is not None and token:
-            store.delete_dashboard_session(token)
+        raw_token, _ = _split_session_cookie((request.cookies.get(_SESSION_COOKIE_NAME) or "").strip())
+        if store is not None and raw_token:
+            store.delete_dashboard_session(raw_token)
         resp = RedirectResponse("/dashboard/login", status_code=303, headers=_SECURITY_HEADERS)
         resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/dashboard/", secure=True, httponly=True, samesite="lax")
         return resp
@@ -3143,23 +3222,24 @@ def create_dashboard_router(
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
 
-        quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
-        if not quota.get("can_reply"):
-            return _redirect_librarian("quota-blocked", **redir_kw)
+        async with reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+            quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
+            if not quota.get("can_reply"):
+                return _redirect_librarian("quota-blocked", **redir_kw)
 
-        delivery = await pipeline.deliver_staff_reply(
-            account_id=target["account_id"],
-            reader_id=target["reader_id"],
-            trigger_ref_id=case_id,
-            content=reply_text,
-            operator_username=principal.username,
-            trigger_kind="staff_case_reply",
-            case_id=case_id,
-        )
-        if not delivery.get("ok"):
-            return _redirect_librarian("send-failed", **redir_kw)
+            delivery = await pipeline.deliver_staff_reply(
+                account_id=target["account_id"],
+                reader_id=target["reader_id"],
+                trigger_ref_id=case_id,
+                content=reply_text,
+                operator_username=principal.username,
+                trigger_kind="staff_case_reply",
+                case_id=case_id,
+            )
+            if not delivery.get("ok"):
+                return _redirect_librarian("send-failed", **redir_kw)
 
-        store.mark_staff_case_replied(case_id, reply_text, operator_username=principal.username)
+            store.mark_staff_case_replied(case_id, reply_text, operator_username=principal.username)
 
         if principal.has_permission(PERM_DRAFT_PRESET):
             catalog = _active_preset_catalog(request)
@@ -3341,38 +3421,39 @@ def create_dashboard_router(
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
 
-        quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
-        if not quota.get("can_reply"):
-            return _redirect_librarian("quota-blocked", **redir_kw)
+        async with reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+            quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
+            if not quota.get("can_reply"):
+                return _redirect_librarian("quota-blocked", **redir_kw)
 
-        linked_case_id: int | None = (
-            int(target["staff_case_id"]) if target.get("staff_case_id") else None
-        )
-        if linked_case_id is None:
-            latest_active = store.get_latest_active_staff_case(
-                target["account_id"], target["reader_id"]
+            linked_case_id: int | None = (
+                int(target["staff_case_id"]) if target.get("staff_case_id") else None
             )
-            if latest_active is not None and latest_active.get("status") == "open":
-                linked_case_id = int(latest_active["case_id"])
+            if linked_case_id is None:
+                latest_active = store.get_latest_active_staff_case(
+                    target["account_id"], target["reader_id"]
+                )
+                if latest_active is not None and latest_active.get("status") == "open":
+                    linked_case_id = int(latest_active["case_id"])
 
-        delivery = await pipeline.deliver_staff_reply(
-            account_id=target["account_id"],
-            reader_id=target["reader_id"],
-            trigger_ref_id=event_seq,
-            content=reply_text,
-            operator_username=principal.username,
-            seq=event_seq,
-            case_id=linked_case_id,
-        )
-        if not delivery.get("ok"):
-            return _redirect_librarian("send-failed", **redir_kw)
-
-        if linked_case_id is not None:
-            store.mark_staff_case_replied(
-                linked_case_id,
-                reply_text,
+            delivery = await pipeline.deliver_staff_reply(
+                account_id=target["account_id"],
+                reader_id=target["reader_id"],
+                trigger_ref_id=event_seq,
+                content=reply_text,
                 operator_username=principal.username,
+                seq=event_seq,
+                case_id=linked_case_id,
             )
+            if not delivery.get("ok"):
+                return _redirect_librarian("send-failed", **redir_kw)
+
+            if linked_case_id is not None:
+                store.mark_staff_case_replied(
+                    linked_case_id,
+                    reply_text,
+                    operator_username=principal.username,
+                )
 
         if principal.has_permission(PERM_DRAFT_PRESET):
             catalog = _active_preset_catalog(request)
