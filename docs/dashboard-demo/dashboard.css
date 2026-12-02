@@ -927,6 +927,10 @@ textarea:focus-visible {
   color: var(--ochre-ink);
 }
 
+.form-notice[hidden] {
+  display: none;
+}
+
 .form-notice--error {
   border-color: var(--rust-border);
   background: var(--rust-soft);
@@ -3947,6 +3951,17 @@ textarea.form-control {
   pointer-events: none;
 }
 
+@keyframes notif-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .notif-toast {
   pointer-events: auto;
   display: flex;
@@ -3959,9 +3974,22 @@ textarea.form-control {
   border-left: 3px solid var(--green);
   border-radius: var(--radius-medium);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+  animation: notif-toast-in 0.2s ease-out both;
 }
 
 .notif-toast--fallback {
+  border-left-color: var(--ochre);
+}
+
+.notif-toast--notice.notif-toast--success {
+  background: var(--green-soft);
+  border-color: var(--green-border);
+  border-left-color: var(--green);
+}
+
+.notif-toast--notice.notif-toast--fallback {
+  background: var(--ochre-soft);
+  border-color: var(--ochre-border);
   border-left-color: var(--ochre);
 }
 
@@ -4010,12 +4038,21 @@ textarea.form-control {
   margin: 0;
   font-size: 13px;
   font-weight: 600;
-  line-height: 1.35;
+  line-height: 1.4;
   color: var(--ink);
+  word-break: break-word;
 }
 
 .notif-toast--urgent .notif-toast-title {
   color: var(--rust-ink);
+}
+
+.notif-toast--notice.notif-toast--success .notif-toast-title {
+  color: var(--green-ink);
+}
+
+.notif-toast--notice.notif-toast--fallback .notif-toast-title {
+  color: var(--ochre-ink);
 }
 
 .notif-toast-body {

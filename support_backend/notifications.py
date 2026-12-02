@@ -102,11 +102,64 @@ def render_notification_sidebar_control(*, open_count: int = 0, emergency_count:
 
 
 def render_notification_toast_region() -> str:
-    """Render the accessible live region for in-page manual-reply alert toasts."""
+    """Render the accessible live region for in-page feedback and manual-reply alert toasts."""
     return (
         '<div class="notif-toast-stack" id="dashboard-notif-toasts" '
-        'role="region" aria-label="人工回复实时提醒" aria-live="polite"></div>'
+        'role="region" aria-label="页面反馈与人工回复提醒" aria-live="polite"></div>'
     )
+
+
+NOTICE_TOAST_SCRIPT: Final[str] = (
+    "(function(){"
+    "var toastBox=document.getElementById('dashboard-notif-toasts');"
+    "var mainEl=document.getElementById('main-content');"
+    "if(!toastBox||!mainEl)return;"
+    "var nodes=mainEl.querySelectorAll('p.form-notice');"
+    "if(!nodes||!nodes.length)return;"
+    "var skipSel='section,article,form,.panel,.eval-progress-card,details';"
+    "for(var i=0;i<nodes.length;i++){"
+    "var el=nodes[i];"
+    "if(!el||el.hidden)continue;"
+    "if(typeof el.closest==='function'&&el.closest(skipSel))continue;"
+    "var text=String(el.textContent||'').trim();"
+    "if(!text)continue;"
+    "var isErr=el.classList.contains('form-notice--error')||el.getAttribute('role')==='alert';"
+    "var isWarn=!isErr&&el.classList.contains('form-notice--warn');"
+    "while(toastBox.children.length>=4){toastBox.removeChild(toastBox.firstChild);}"
+    "var card=document.createElement('div');"
+    "card.className='notif-toast notif-toast--notice'+(isErr?' notif-toast--urgent':(isWarn?' notif-toast--fallback':' notif-toast--success'));"
+    "if(isErr){card.setAttribute('role','alert');}"
+    "var head=document.createElement('div');"
+    "head.className='notif-toast-head';"
+    "var badge=document.createElement('span');"
+    "badge.className=isErr?'badge urgent':(isWarn?'badge ochre':'badge good');"
+    "badge.textContent=isErr?'操作失败':(isWarn?'操作提示':'操作反馈');"
+    "head.appendChild(badge);"
+    "var closeBtn=document.createElement('button');"
+    "closeBtn.type='button';"
+    "closeBtn.className='notif-toast-close';"
+    "closeBtn.setAttribute('aria-label','关闭提示');"
+    "closeBtn.textContent='×';"
+    "closeBtn.addEventListener('click',(function(c){return function(){if(c.parentNode)c.parentNode.removeChild(c);};})(card));"
+    "head.appendChild(closeBtn);"
+    "card.appendChild(head);"
+    "var ttl=document.createElement('p');"
+    "ttl.className='notif-toast-title';"
+    "ttl.textContent=text;"
+    "card.appendChild(ttl);"
+    "toastBox.appendChild(card);"
+    "el.hidden=true;"
+    "el.setAttribute('data-promoted-toast','1');"
+    "if(!isErr){"
+    "(function(c,ms){setTimeout(function(){if(c.parentNode)c.parentNode.removeChild(c);},ms);})(card,isWarn?12000:8000);"
+    "}"
+    "}"
+    "})();"
+)
+
+NOTICE_TOAST_SCRIPT_SHA256: Final[str] = base64.b64encode(
+    hashlib.sha256(NOTICE_TOAST_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
 
 
 NOTIFICATION_SCRIPT: Final[str] = (

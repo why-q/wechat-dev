@@ -103,6 +103,8 @@ from .monitor import (
     ServiceMonitor,
 )
 from .notifications import (
+    NOTICE_TOAST_SCRIPT,
+    NOTICE_TOAST_SCRIPT_SHA256,
     NOTIFICATION_SCRIPT,
     NOTIFICATION_SCRIPT_SHA256,
     render_notification_sidebar_control,
@@ -631,13 +633,13 @@ def _csp_headers(*script_hashes: str) -> dict[str, str]:
 
 
 _THEME_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256)
-_PAGE_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256)
-_ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
-_LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
-_EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
-_RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
-_MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
-_LOGS_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LOGS_SCRIPT_SHA256)
+_PAGE_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256)
+_ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
+_LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
+_EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
+_RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
+_MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
+_LOGS_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LOGS_SCRIPT_SHA256)
 _TRASH_ICON_SVG = (
     '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
     'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -1578,7 +1580,10 @@ def _page_frame(
     style_tag = _inline_css_tag(extra_css=extra_css)
     font_preload = _font_preload_tag()
     font_preload_line = f"\n  {font_preload}" if font_preload else ""
-    script_parts = [f"<script>{_THEME_SWITCH_SCRIPT}</script>"]
+    script_parts = [
+        f"<script>{_THEME_SWITCH_SCRIPT}</script>",
+        f"<script>{NOTICE_TOAST_SCRIPT}</script>",
+    ]
     if can_notify:
         script_parts.append(f"<script>{NOTIFICATION_SCRIPT}</script>")
     if script:
@@ -1589,7 +1594,7 @@ def _page_frame(
         if can_notify
         else ""
     )
-    notif_toasts_html = render_notification_toast_region() if can_notify else ""
+    notif_toasts_html = render_notification_toast_region()
     user_label = principal.display_name or principal.username
     avatar_char = (user_label or "馆")[:1].upper()
     role_text = "管理员" if principal.is_admin else "馆员"

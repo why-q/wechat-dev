@@ -20,6 +20,8 @@ from support_backend.filters import FilterDecision
 from support_backend.notifications import (
     FALLBACK_STAGE_PATHS,
     FOLLOWUP_STAGE_PATHS,
+    NOTICE_TOAST_SCRIPT,
+    NOTICE_TOAST_SCRIPT_SHA256,
     NOTIFICATION_SCRIPT,
     NOTIFICATION_SCRIPT_SHA256,
     STAFF_ACTION_STAGE_PATHS,
@@ -865,6 +867,172 @@ eval(scriptSrc);
             out["clickNavUrls"],
             ["https://dashboard.example/dashboard/librarian?view=cases&focus_case=77#case-77"],
         )
+
+    def test_notice_toast_script_injected_and_csp_hashed_for_all_authenticated_pages(self):
+        notice_hash = f"'sha256-{NOTICE_TOAST_SCRIPT_SHA256}'"
+        for path in ("/dashboard/admin", "/dashboard/librarian", "/dashboard/presets", "/dashboard/admin/models"):
+            resp = self.client.request(
+                "GET",
+                path,
+                headers={"authorization": _basic_auth("admin", "admin-test-password")},
+            )
+            self.assertEqual(resp.status_code, 200, msg=path)
+            self.assertIn('id="dashboard-notif-toasts"', resp.text, msg=path)
+            self.assertIn(NOTICE_TOAST_SCRIPT, resp.text, msg=path)
+            self.assertIn(notice_hash, resp.headers["content-security-policy"], msg=path)
+
+        # Reviewer-only user also receives the in-page notice toast region & script (without polling script)
+        presets_page = self.client.request(
+            "GET",
+            "/dashboard/presets",
+            headers={"authorization": _basic_auth("reviewer_only", "reviewer-password")},
+        )
+        self.assertEqual(presets_page.status_code, 200)
+        self.assertIn('id="dashboard-notif-toasts"', presets_page.text)
+        self.assertIn(NOTICE_TOAST_SCRIPT, presets_page.text)
+        self.assertIn(notice_hash, presets_page.headers["content-security-policy"])
+        self.assertNotIn(NOTIFICATION_SCRIPT, presets_page.text)
+
+        # Login page keeps inline form error without notice toast script
+        login_page = self.client.request("GET", "/dashboard/login")
+        self.assertEqual(login_page.status_code, 200)
+        self.assertNotIn(NOTICE_TOAST_SCRIPT, login_page.text)
+
+    def test_notice_toast_client_js_promotes_page_notices_without_browser_notification(self):
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to execute NOTICE_TOAST_SCRIPT test")
+
+        harness = r"""
+const fs = require('fs');
+const scriptSrc = fs.readFileSync(0, 'utf8');
+
+function mkEl(tag) {
+  const attrs = {};
+  const listeners = {};
+  return {
+    tagName: (tag || 'div').toUpperCase(),
+    className: '',
+    textContent: '',
+    hidden: false,
+    children: [],
+    parentNode: null,
+    get firstChild() { return this.children[0] || null; },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) {
+      const idx = this.children.indexOf(c);
+      if (idx >= 0) this.children.splice(idx, 1);
+      c.parentNode = null;
+      return c;
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    trigger(ev) { (listeners[ev] || []).forEach((fn) => fn({})); },
+    classList: {
+      contains(cls) { return false; },
+    },
+  };
+}
+
+function mkNotice(classes, role, text, insideCard) {
+  const clsSet = new Set(classes);
+  const el = mkEl('p');
+  el.className = classes.join(' ');
+  el.textContent = text;
+  if (role) el.setAttribute('role', role);
+  el.classList = { contains: (c) => clsSet.has(c) };
+  el.closest = (sel) => (insideCard ? { tagName: 'SECTION' } : null);
+  return el;
+}
+
+const okNotice = mkNotice(['form-notice'], 'status', '模型配置已保存并立即热生效。', false);
+const warnNotice = mkNotice(['form-notice', 'form-notice--warn'], 'status', '部分字段已使用默认值。', false);
+const errNotice = mkNotice(['form-notice', 'form-notice--error'], 'alert', '保存失败：模型名称不能为空。', false);
+const inlineCardNotice = mkNotice(['form-notice', 'form-notice--error'], 'alert', '沙盒执行异常：timeout', true);
+
+const toasts = mkEl('div');
+const mainEl = {
+  querySelectorAll(sel) {
+    if (sel === 'p.form-notice') return [okNotice, warnNotice, errNotice, inlineCardNotice];
+    return [];
+  },
+};
+
+let nativeNotifCalls = 0;
+const timers = [];
+
+global.window = {
+  Notification: function () { nativeNotifCalls += 1; },
+};
+global.document = {
+  getElementById(id) {
+    if (id === 'dashboard-notif-toasts') return toasts;
+    if (id === 'main-content') return mainEl;
+    return null;
+  },
+  createElement(tag) { return mkEl(tag); },
+};
+global.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+
+eval(scriptSrc);
+
+const cards = toasts.children.map((card) => ({
+  className: card.className,
+  role: card.getAttribute('role'),
+  badgeClass: card.children[0].children[0].className,
+  badgeText: card.children[0].children[0].textContent,
+  title: card.children[1].textContent,
+}));
+
+// Click close button on error card (index 2)
+toasts.children[2].children[0].children[1].trigger('click');
+const afterCloseCount = toasts.children.length;
+
+// Fire auto-dismiss timers for ok & warn cards
+timers.forEach((t) => t.fn());
+const afterTimersCount = toasts.children.length;
+
+console.log(JSON.stringify({
+  nativeNotifCalls,
+  cards,
+  timerDelays: timers.map((t) => t.ms),
+  promotedFlags: [
+    okNotice.hidden && okNotice.getAttribute('data-promoted-toast') === '1',
+    warnNotice.hidden && warnNotice.getAttribute('data-promoted-toast') === '1',
+    errNotice.hidden && errNotice.getAttribute('data-promoted-toast') === '1',
+  ],
+  inlineCardUntouched: !inlineCardNotice.hidden && inlineCardNotice.getAttribute('data-promoted-toast') === null,
+  afterCloseCount,
+  afterTimersCount,
+}));
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=NOTICE_TOAST_SCRIPT,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["nativeNotifCalls"], 0)
+        self.assertEqual(len(out["cards"]), 3)
+        self.assertEqual(out["cards"][0]["className"], "notif-toast notif-toast--notice notif-toast--success")
+        self.assertEqual(out["cards"][0]["badgeText"], "操作反馈")
+        self.assertEqual(out["cards"][0]["title"], "模型配置已保存并立即热生效。")
+        self.assertEqual(out["cards"][1]["className"], "notif-toast notif-toast--notice notif-toast--fallback")
+        self.assertEqual(out["cards"][1]["badgeText"], "操作提示")
+        self.assertEqual(out["cards"][2]["className"], "notif-toast notif-toast--notice notif-toast--urgent")
+        self.assertEqual(out["cards"][2]["role"], "alert")
+        self.assertEqual(out["cards"][2]["badgeText"], "操作失败")
+        self.assertEqual(out["timerDelays"], [8000, 12000])
+        self.assertEqual(out["promotedFlags"], [True, True, True])
+        self.assertTrue(out["inlineCardUntouched"])
+        self.assertEqual(out["afterCloseCount"], 2)
+        self.assertEqual(out["afterTimersCount"], 0)
 
 
 if __name__ == "__main__":
