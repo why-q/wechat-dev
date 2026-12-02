@@ -10,7 +10,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from support_backend.shared import (
+    SSRFBlockedError,
     atomic_write_text,
+    build_ssrf_safe_httpx_client,
+    build_ssrf_safe_opener,
     env_bool,
     env_float,
     env_int,
@@ -18,6 +21,7 @@ from support_backend.shared import (
     extract_json_object,
     normalized_url_origin,
     render_notice_html,
+    resolve_and_validate_ssrf_ips,
     safe_errmsg,
     safe_token,
     truncate_utf8,
@@ -131,10 +135,65 @@ class SharedHelpersTests(unittest.TestCase):
             "http://metadata.google.internal/",
             "http://metadata\u3002tencentyun\u3002com/latest",
             "http://[fe80::1]/",
+            "http://127.0.0.%31:8090/v1",
+            "http://169.254.169.%32%35%34/v1",
+            "http://100.100.100.%32%30%30/v1",
+            "http://%6c%6f%63%61%6c%68%6f%73%74:8090/v1",
+            "http://user%3apass%40127.0.0.1/v1",
+            "http://[64:ff9b::169.254.169.254]/v1",
+            "http://[64:ff9b:1::169.254.169.254]/v1",
+            "http://[2002:a9fe:a9fe::]/v1",
+            "http://[::ffff:0:169.254.169.254]/v1",
+            "http://[::169.254.169.254]/v1",
+            "http://[2001:0000:4136:e378:8000:63bf:5601:5601]/v1",
         ):
             with self.subTest(meta=meta):
                 with self.assertRaises(ValueError):
                     validate_http_base_url(meta, allow_private=True)
+
+    def test_dns_ssrf_validation_and_pinned_transports(self) -> None:
+        import socket
+        from urllib.error import URLError
+        from urllib.request import Request as URLRequest
+
+        fake_loopback = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+        fake_meta = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))]
+        fake_public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+        with patch("support_backend.shared.socket.getaddrinfo", return_value=fake_loopback):
+            with self.assertRaises(SSRFBlockedError):
+                resolve_and_validate_ssrf_ips("127.0.0.1.nip.io", 443, allow_private=False)
+            self.assertEqual(
+                resolve_and_validate_ssrf_ips("127.0.0.1.nip.io", 443, allow_private=True),
+                ("127.0.0.1",),
+            )
+
+        with patch("support_backend.shared.socket.getaddrinfo", return_value=fake_meta):
+            with self.assertRaises(SSRFBlockedError):
+                resolve_and_validate_ssrf_ips("169.254.169.254.nip.io", 443, allow_private=True)
+
+        with patch("support_backend.shared.socket.getaddrinfo", return_value=fake_public):
+            self.assertEqual(
+                resolve_and_validate_ssrf_ips("api.example.com", 443, allow_private=False),
+                ("93.184.216.34",),
+            )
+
+        # urllib opener blocks DNS resolving to private/metadata IPs at connect time
+        opener = build_ssrf_safe_opener(allow_private=False)
+        with patch("support_backend.shared.socket.getaddrinfo", return_value=fake_loopback):
+            with self.assertRaises((SSRFBlockedError, URLError)):
+                opener.open(URLRequest("http://rebind.example/v1"), timeout=1.0)
+
+        # httpx client blocks DNS resolving to private/metadata IPs at connect time
+        with patch("support_backend.shared.socket.getaddrinfo", return_value=fake_meta):
+            with build_ssrf_safe_httpx_client(timeout=1.0, allow_private=True) as client:
+                with self.assertRaises(Exception) as ctx:
+                    client.get("http://meta.example/v1")
+                self.assertTrue(
+                    isinstance(ctx.exception, SSRFBlockedError)
+                    or "metadata" in str(ctx.exception).lower()
+                    or "blocked" in str(ctx.exception).lower()
+                )
 
     def test_atomic_write_text_mode_and_contents(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

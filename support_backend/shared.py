@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import html
+import http.client
 import ipaddress
 import json
 import math
 import os
 import re
 import socket
+import ssl
 import stat
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import urlparse
+from urllib.request import (
+    HTTPHandler,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    OpenerDirector,
+    build_opener,
+)
 
 _INNER_THINK_BLOCK_RE = re.compile(r"<think>(?:(?!</?think>).)*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
@@ -31,6 +41,16 @@ _METADATA_HOSTNAMES = frozenset(
 )
 _ALIBABA_METADATA_IP = ipaddress.ip_address("100.100.100.200")
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
+_SIIT_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
+_IPV6_UNSPECIFIED = ipaddress.IPv6Address("::")
+_IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
+_DISALLOWED_NETLOC_CHARS = frozenset({"%", "\\", ";"})
+
+
+class SSRFBlockedError(OSError):
+    """Raised at connection time when DNS resolution targets a blocked IP address."""
 
 
 def _scan_json_dicts_with_spans(text: str) -> list[tuple[dict[str, Any], int, int]]:
@@ -182,20 +202,66 @@ def truncate_utf8(text: str, byte_limit: int) -> str:
 def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     stripped = host.strip("[]")
     try:
-        addr = ipaddress.ip_address(stripped)
+        return ipaddress.ip_address(stripped)
     except ValueError:
         # Also catch alternate IPv4 notations such as decimal/hex/octal (e.g. 2130706433, 0x7f000001).
         if stripped and all(ch in "0123456789abcdefABCDEFxX." for ch in stripped):
             try:
                 packed = socket.inet_aton(stripped)
-                addr = ipaddress.IPv4Address(packed)
+                return ipaddress.IPv4Address(packed)
             except OSError:
                 return None
-        else:
-            return None
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped
-    return addr
+        return None
+
+
+def _extract_embedded_ipv4s(addr: ipaddress.IPv6Address) -> tuple[ipaddress.IPv4Address, ...]:
+    """Extract IPv4 addresses embedded inside IPv6 transition encodings (NAT64, 6to4, Teredo, SIIT, mapped, compatible)."""
+    embedded: list[ipaddress.IPv4Address] = []
+    if addr.ipv4_mapped is not None:
+        embedded.append(addr.ipv4_mapped)
+    if addr.sixtofour is not None:
+        embedded.append(addr.sixtofour)
+    if addr.teredo is not None:
+        embedded.extend(addr.teredo)
+    addr_int = int(addr)
+    if addr in _NAT64_WELL_KNOWN_NET or addr in _SIIT_NET:
+        embedded.append(ipaddress.IPv4Address(addr_int & 0xFFFFFFFF))
+    elif addr in _NAT64_LOCAL_NET:
+        embedded.append(ipaddress.IPv4Address(addr_int & 0xFFFFFFFF))
+        embedded.append(ipaddress.IPv4Address((addr_int >> 32) & 0xFFFFFFFF))
+    elif addr_int <= 0xFFFFFFFF and addr not in (_IPV6_UNSPECIFIED, _IPV6_LOOPBACK):
+        embedded.append(ipaddress.IPv4Address(addr_int))
+    return tuple(dict.fromkeys(embedded))
+
+
+def _check_ip_ssrf(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    field_name: str,
+    allow_private: bool,
+) -> None:
+    targets: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...] = (
+        (addr, *_extract_embedded_ipv4s(addr))
+        if isinstance(addr, ipaddress.IPv6Address)
+        else (addr,)
+    )
+    for item in targets:
+        # Always block link-local & cloud metadata IPs even when private LAN is enabled.
+        if item.is_link_local or item == _ALIBABA_METADATA_IP:
+            raise ValueError(f"{field_name} points to a blocked link-local or metadata IP")
+        if not allow_private:
+            if (
+                item.is_loopback
+                or item.is_private
+                or item.is_unspecified
+                or item.is_multicast
+                or item.is_reserved
+                or (isinstance(item, ipaddress.IPv4Address) and item in _CGNAT_NET)
+            ):
+                raise ValueError(
+                    f"{field_name} must not target loopback or private IP addresses "
+                    "(set SUPPORT_ALLOW_PRIVATE_MODEL_URLS=true to allow LAN hosts)"
+                )
 
 
 def _normalize_hostname(host: str, *, field_name: str = "base_url") -> str:
@@ -222,22 +288,7 @@ def _check_host_ssrf(host: str, *, field_name: str, allow_private: bool) -> None
 
     addr = _parse_ip_literal(lower_host)
     if addr is not None:
-        # Always block link-local & cloud metadata IPs even when private LAN is enabled.
-        if addr.is_link_local or addr == _ALIBABA_METADATA_IP:
-            raise ValueError(f"{field_name} points to a blocked link-local or metadata IP")
-        if not allow_private:
-            if (
-                addr.is_loopback
-                or addr.is_private
-                or addr.is_unspecified
-                or addr.is_multicast
-                or addr.is_reserved
-                or (isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET)
-            ):
-                raise ValueError(
-                    f"{field_name} must not target loopback or private IP addresses "
-                    "(set SUPPORT_ALLOW_PRIVATE_MODEL_URLS=true to allow LAN hosts)"
-                )
+        _check_ip_ssrf(addr, field_name=field_name, allow_private=allow_private)
         return
 
     if not allow_private:
@@ -274,6 +325,8 @@ def validate_http_base_url(
     parsed = urlparse(raw)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         raise ValueError(f"{field_name} must be a valid http(s) URL")
+    if any(ch in parsed.netloc for ch in _DISALLOWED_NETLOC_CHARS):
+        raise ValueError(f"{field_name} contains disallowed authority characters")
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         raise ValueError(f"{field_name} must not embed credentials")
     if parsed.query or parsed.fragment:
@@ -294,6 +347,207 @@ def validate_http_base_url(
     )
     _check_host_ssrf(hostname, field_name=field_name, allow_private=effective_allow_private)
     return raw
+
+
+def resolve_and_validate_ssrf_ips(
+    host: str,
+    port: int,
+    *,
+    field_name: str = "base_url",
+    allow_private: bool | None = None,
+) -> tuple[str, ...]:
+    """Resolve `host` once, verify every resulting IP against SSRF rules, and return pinned IP strings."""
+    effective_allow_private = (
+        env_bool("SUPPORT_ALLOW_PRIVATE_MODEL_URLS", False)
+        if allow_private is None
+        else bool(allow_private)
+    )
+    if any(ch in host for ch in _DISALLOWED_NETLOC_CHARS):
+        raise SSRFBlockedError(f"{field_name} contains disallowed host characters")
+    try:
+        lower_host = _normalize_hostname(host, field_name=field_name)
+        _check_host_ssrf(lower_host, field_name=field_name, allow_private=effective_allow_private)
+    except ValueError as exc:
+        raise SSRFBlockedError(str(exc)) from None
+
+    literal = _parse_ip_literal(lower_host)
+    if literal is not None:
+        return (str(literal),)
+
+    infos = socket.getaddrinfo(lower_host, port, type=socket.SOCK_STREAM)
+    validated: list[str] = []
+    seen: set[str] = set()
+    for _, _, _, _, sockaddr in infos:
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+            _check_ip_ssrf(addr, field_name=field_name, allow_private=effective_allow_private)
+        except ValueError as exc:
+            raise SSRFBlockedError(str(exc)) from None
+        ip_str = str(addr)
+        if ip_str not in seen:
+            seen.add(ip_str)
+            validated.append(ip_str)
+    if not validated:
+        raise SSRFBlockedError(f"{field_name} resolved to no usable IP addresses")
+    return tuple(validated)
+
+
+def _connect_pinned_socket(
+    host: str,
+    port: int,
+    *,
+    timeout: float | None,
+    source_address: tuple[str, int] | None = None,
+    allow_private: bool | None = None,
+) -> socket.socket:
+    ips = resolve_and_validate_ssrf_ips(host, port, allow_private=allow_private)
+    last_exc: OSError | None = None
+    for ip_str in ips:
+        try:
+            return socket.create_connection(
+                (ip_str, port),
+                timeout=timeout,
+                source_address=source_address,
+            )
+        except OSError as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so bearer tokens and SSRF checks cannot be bypassed via redirect."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise HTTPError(req.full_url, code, "redirect_not_allowed", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+class _SSRFSafeHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, ssrf_allow_private: bool | None = None, **kwargs: Any) -> None:
+        self._ssrf_allow_private = ssrf_allow_private
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        self.sock = _connect_pinned_socket(
+            self.host,
+            self.port,
+            timeout=self.timeout,
+            source_address=self.source_address,
+            allow_private=self._ssrf_allow_private,
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _SSRFSafeHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, ssrf_allow_private: bool | None = None, **kwargs: Any) -> None:
+        self._ssrf_allow_private = ssrf_allow_private
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        sock = _connect_pinned_socket(
+            self.host,
+            self.port,
+            timeout=self.timeout,
+            source_address=self.source_address,
+            allow_private=self._ssrf_allow_private,
+        )
+        server_hostname = self.host
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+class _SSRFSafeHTTPHandler(HTTPHandler):
+    def __init__(self, *, allow_private: bool | None = None) -> None:
+        super().__init__()
+        self._allow_private = allow_private
+
+    def http_open(self, req):
+        eff = getattr(req, "_ssrf_allow_private", self._allow_private)
+        return self.do_open(
+            lambda host, **kw: _SSRFSafeHTTPConnection(host, ssrf_allow_private=eff, **kw),
+            req,
+        )
+
+
+class _SSRFSafeHTTPSHandler(HTTPSHandler):
+    def __init__(self, *, context: ssl.SSLContext | None = None, allow_private: bool | None = None) -> None:
+        super().__init__(context=context)
+        self._allow_private = allow_private
+
+    def https_open(self, req):
+        eff = getattr(req, "_ssrf_allow_private", self._allow_private)
+        return self.do_open(
+            lambda host, **kw: _SSRFSafeHTTPSConnection(host, ssrf_allow_private=eff, **kw),
+            req,
+            context=self._context,
+        )
+
+
+def build_ssrf_safe_opener(
+    *,
+    no_redirect: bool = True,
+    allow_private: bool | None = None,
+) -> OpenerDirector:
+    """Build a urllib opener that pins DNS-validated IPs against SSRF/rebinding and blocks redirects."""
+    handlers: list[Any] = [
+        _SSRFSafeHTTPHandler(allow_private=allow_private),
+        _SSRFSafeHTTPSHandler(allow_private=allow_private),
+    ]
+    if no_redirect:
+        handlers.append(_NoRedirectHandler())
+    return build_opener(*handlers)
+
+
+def build_ssrf_safe_httpx_client(
+    *,
+    timeout: float,
+    allow_private: bool | None = None,
+) -> Any:
+    """Build a non-redirecting httpx.Client whose TCP connections validate & pin resolved DNS IPs."""
+    import httpcore
+    import httpx
+
+    class _SSRFSafeSyncBackend(httpcore.SyncBackend):
+        def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Any = None,
+        ) -> Any:
+            ips = resolve_and_validate_ssrf_ips(host, port, allow_private=allow_private)
+            last_exc: Exception | None = None
+            for ip_str in ips:
+                try:
+                    return super().connect_tcp(
+                        ip_str,
+                        port,
+                        timeout=timeout,
+                        local_address=local_address,
+                        socket_options=socket_options,
+                    )
+                except Exception as exc:
+                    last_exc = exc
+            assert last_exc is not None
+            raise last_exc
+
+    transport = httpx.HTTPTransport()
+    pool = getattr(transport, "_pool", None)
+    if pool is not None and hasattr(pool, "_network_backend"):
+        pool._network_backend = _SSRFSafeSyncBackend()
+    return httpx.Client(
+        follow_redirects=False,
+        timeout=timeout,
+        transport=transport,
+    )
 
 
 def normalized_url_origin(url: str) -> tuple[str, str, int]:
