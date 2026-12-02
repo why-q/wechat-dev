@@ -62,6 +62,7 @@ class TestDashboardModelsRoutes(unittest.TestCase):
         }
 
     def tearDown(self) -> None:
+        self.store.close()
         self._tmp.cleanup()
 
     def test_rbac_and_csrf_protection(self) -> None:

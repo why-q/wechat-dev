@@ -68,6 +68,7 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         }
 
     def tearDown(self) -> None:
+        self.store.close()
         self._tmp.cleanup()
 
     def test_rbac_blocks_librarian_and_allows_admin_on_all_tabs(self) -> None:
