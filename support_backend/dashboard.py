@@ -3286,11 +3286,29 @@ def create_dashboard_router(
             return _plain_error(400, "invalid notification limit")
         limit = max(1, min(50, limit))
 
+        after_mon_values = request.query_params.getlist("after_monitor_id")
+        if len(after_mon_values) > 1:
+            return _plain_error(400, "invalid monitor cursor")
+        after_monitor_id: int | None = None
+        if after_mon_values and after_mon_values[0].strip() != "":
+            try:
+                after_monitor_id = int(after_mon_values[0].strip())
+            except ValueError:
+                return _plain_error(400, "invalid monitor cursor")
+            if after_monitor_id < 0 or after_monitor_id > _MAX_SQLITE_INTEGER:
+                return _plain_error(400, "invalid monitor cursor")
+
         payload = await asyncio.to_thread(
             store.poll_manual_reply_notifications,
             after_id=after_id,
             limit=limit,
         )
+        mon_payload = await asyncio.to_thread(
+            store.poll_service_down_notifications,
+            after_check_id=after_monitor_id,
+        )
+        payload["monitor_latest_id"] = mon_payload["latest_check_id"]
+        payload["monitor_alerts"] = mon_payload["items"]
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian")

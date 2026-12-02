@@ -516,6 +516,30 @@ class ServiceMonitor:
             return None
         return candidates[0] if candidates else None
 
+    def _slot_has_fallback(self, slot_name: str) -> bool:
+        if self.model_registry is None:
+            return False
+        try:
+            candidates = self.model_registry.resolve_slot(slot_name)
+        except Exception:
+            return False
+        return len(candidates) > 1
+
+    def _annotate_fallback(self, raw: dict[str, Any]) -> dict[str, Any]:
+        slot_map = {
+            "decision_api": SLOT_TIER1_DECISION,
+            "rag_llm_api": SLOT_TIER2_RAG_CHAT,
+            "rag_embedding_api": SLOT_RAG_EMBEDDING,
+        }
+        slot_name = slot_map.get(str(raw.get("service_key") or "").strip())
+        if not slot_name or not self._slot_has_fallback(slot_name):
+            return raw
+        enriched = dict(raw)
+        detail = dict(raw.get("detail") or {}) if isinstance(raw.get("detail"), Mapping) else {}
+        detail["has_fallback"] = True
+        enriched["detail"] = detail
+        return enriched
+
     def _known_secrets(self, extra: Sequence[str] = ()) -> list[str]:
         secrets: list[str] = []
         for env_key in (
@@ -829,12 +853,15 @@ class ServiceMonitor:
             try:
                 loop = asyncio.get_running_loop()
                 executor = self._get_executor()
-                raw_results = await asyncio.gather(
-                    *(
-                        loop.run_in_executor(executor, self._run_single_probe, key, clean_mode)
-                        for key in targets
+                raw_results = [
+                    self._annotate_fallback(r)
+                    for r in await asyncio.gather(
+                        *(
+                            loop.run_in_executor(executor, self._run_single_probe, key, clean_mode)
+                            for key in targets
+                        )
                     )
-                )
+                ]
                 saved = await asyncio.to_thread(
                     self.store.record_service_health_checks, list(raw_results)
                 )
@@ -867,8 +894,10 @@ class ServiceMonitor:
             try:
                 loop = asyncio.get_running_loop()
                 executor = self._get_executor()
-                raw_result = await loop.run_in_executor(
-                    executor, self._run_single_probe, clean_key, clean_mode
+                raw_result = self._annotate_fallback(
+                    await loop.run_in_executor(
+                        executor, self._run_single_probe, clean_key, clean_mode
+                    )
                 )
                 saved = await asyncio.to_thread(
                     self.store.record_service_health_checks, [raw_result]

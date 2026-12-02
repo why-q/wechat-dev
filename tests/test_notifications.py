@@ -1034,6 +1034,74 @@ console.log(JSON.stringify({
         self.assertEqual(out["afterCloseCount"], 2)
         self.assertEqual(out["afterTimersCount"], 0)
 
+    def test_service_down_notifications_skip_degraded_fallback_and_dedupe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "support.db")
+            try:
+                # 1) Initial ok & degraded -> cursor init returns no items
+                store.record_service_health_checks([
+                    {"service_key": "cloud_hosting", "status": "ok", "summary": "ok"},
+                    {"service_key": "rag_llm_api", "status": "degraded", "summary": "slow"},
+                ])
+                init = store.poll_service_down_notifications(after_check_id=None)
+                self.assertEqual(init["items"], [])
+                cur = init["latest_check_id"]
+                self.assertGreater(cur, 0)
+
+                # 2) Degraded + down-with-fallback -> NO alert
+                store.record_service_health_checks([
+                    {"service_key": "wechat_api", "status": "degraded", "summary": "slow"},
+                    {
+                        "service_key": "rag_llm_api",
+                        "status": "down",
+                        "error_code": "http_502",
+                        "summary": "primary down",
+                        "detail": {"has_fallback": True},
+                    },
+                ])
+                r1 = store.poll_service_down_notifications(after_check_id=cur)
+                self.assertEqual(r1["items"], [])
+                cur = r1["latest_check_id"]
+
+                # 3) Truly down (no fallback) -> triggers 1 alert
+                store.record_service_health_checks([
+                    {
+                        "service_key": "cloud_hosting",
+                        "status": "down",
+                        "error_code": "http_503",
+                        "summary": "cloud 503",
+                    },
+                ])
+                r2 = store.poll_service_down_notifications(after_check_id=cur)
+                self.assertEqual(len(r2["items"]), 1)
+                self.assertEqual(r2["items"][0]["service_key"], "cloud_hosting")
+                self.assertEqual(r2["items"][0]["target_url"], "/dashboard/admin/monitor")
+                cur = r2["latest_check_id"]
+
+                # 4) Consecutive down for same service -> deduplicated (0 alerts)
+                store.record_service_health_checks([
+                    {
+                        "service_key": "cloud_hosting",
+                        "status": "down",
+                        "error_code": "http_503",
+                        "summary": "still down",
+                    },
+                ])
+                r3 = store.poll_service_down_notifications(after_check_id=cur)
+                self.assertEqual(r3["items"], [])
+                cur = r3["latest_check_id"]
+
+                # 5) Recovery (ok) then down again -> triggers new alert
+                store.record_service_health_checks([
+                    {"service_key": "cloud_hosting", "status": "ok", "summary": "recovered"},
+                    {"service_key": "cloud_hosting", "status": "down", "error_code": "timeout", "summary": "down again"},
+                ])
+                r4 = store.poll_service_down_notifications(after_check_id=cur)
+                self.assertEqual(len(r4["items"]), 1)
+                self.assertEqual(r4["items"][0]["error_code"], "timeout")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

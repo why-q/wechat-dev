@@ -5081,6 +5081,110 @@ class SupportStore:
             "items": items,
         }
 
+    def poll_service_down_notifications(
+        self,
+        *,
+        after_check_id: int | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Return incremental service-down alerts (transitions into `down` without fallback).
+
+        - Only `status = 'down'` emits alerts; `degraded` / `ok` / `unconfigured` never notify.
+        - Checks with `detail.has_fallback == True` are skipped (fallback covers the outage).
+        - Consecutive `down` checks for the same `service_key` are deduplicated so each outage
+          notifies once on transition into `down`.
+        """
+        clamped_limit = max(1, min(20, int(limit)))
+        service_names = {
+            "wechat_api": "微信公众平台 API",
+            "decision_api": "决策路由 API",
+            "rag_llm_api": "RAG 问答模型 API",
+            "rag_embedding_api": "RAG Embedding API",
+            "cloud_hosting": "微信云托管转发服务",
+            "sqlite_store": "SQLite 存储",
+            "rag_index": "RAG 向量索引",
+            "relay_pipeline": "消息合批与调度管道",
+        }
+        with self._lock:
+            latest_row = self._conn.execute(
+                "SELECT COALESCE(MAX(check_id), 0) AS latest_check_id FROM service_health_checks"
+            ).fetchone()
+            latest_check_id = int(latest_row["latest_check_id"]) if latest_row is not None else 0
+
+            items: list[dict[str, Any]] = []
+            if after_check_id is not None:
+                cursor_val = max(0, int(after_check_id))
+                rows = self._conn.execute(
+                    """
+                    SELECT
+                        check_id,
+                        service_key,
+                        status,
+                        error_code,
+                        summary,
+                        detail_json,
+                        checked_at_epoch,
+                        checked_at_utc
+                    FROM service_health_checks
+                    WHERE check_id > ?
+                      AND status = 'down'
+                    ORDER BY check_id ASC
+                    LIMIT ?
+                    """,
+                    (cursor_val, clamped_limit * 3),
+                ).fetchall()
+                for row in rows:
+                    if len(items) >= clamped_limit:
+                        break
+                    check_id = int(row["check_id"])
+                    service_key = str(row["service_key"] or "").strip()
+                    raw_detail = row["detail_json"] if "detail_json" in row.keys() else "{}"
+                    detail: dict[str, Any] = {}
+                    if isinstance(raw_detail, str) and raw_detail.strip():
+                        try:
+                            parsed = json.loads(raw_detail)
+                            if isinstance(parsed, dict):
+                                detail = parsed
+                        except ValueError:
+                            detail = {}
+                    if detail.get("has_fallback"):
+                        continue
+                    prev_row = self._conn.execute(
+                        """
+                        SELECT status
+                        FROM service_health_checks
+                        WHERE service_key = ? AND check_id < ?
+                        ORDER BY check_id DESC
+                        LIMIT 1
+                        """,
+                        (service_key, check_id),
+                    ).fetchone()
+                    if prev_row is not None and str(prev_row["status"] or "").strip().lower() == "down":
+                        continue
+                    checked_dt = _epoch_to_utc8(float(row["checked_at_epoch"]))
+                    svc_name = service_names.get(service_key, service_key or "未知服务")
+                    summary = truncate_notification_text(
+                        str(row["summary"] or row["error_code"] or f"{svc_name} 不可用"),
+                        limit=120,
+                    )
+                    items.append(
+                        {
+                            "check_id": check_id,
+                            "service_key": service_key,
+                            "service_name": svc_name,
+                            "error_code": str(row["error_code"] or ""),
+                            "summary": summary,
+                            "checked_hm": checked_dt.strftime("%H:%M"),
+                            "checked_at_utc": str(row["checked_at_utc"] or ""),
+                            "target_url": "/dashboard/admin/monitor",
+                        }
+                    )
+
+        return {
+            "latest_check_id": latest_check_id,
+            "items": items,
+        }
+
     # --- Structured 4-level runtime system logs ---
 
     @staticmethod
