@@ -554,24 +554,38 @@ class ModelsConfig:
         source: str = "file",
         allow_private: bool | None = None,
     ) -> ModelsConfig:
-        providers = tuple(
-            ProviderConfig.from_dict(item, allow_private=allow_private)
-            for item in (raw.get("providers") or ())
-            if isinstance(item, Mapping)
-        )
-        models = tuple(
-            ModelConfig.from_dict(item)
-            for item in (raw.get("models") or ())
-            if isinstance(item, Mapping)
-        )
+        if not isinstance(raw, Mapping):
+            raise ValueError("models 配置根节点必须为 JSON 对象")
+        raw_providers = raw.get("providers")
+        if raw_providers is None:
+            raw_providers = ()
+        elif not isinstance(raw_providers, (list, tuple)):
+            raise ValueError("providers 字段必须为数组")
+        providers_list: list[ProviderConfig] = []
+        for item in raw_providers:
+            if not isinstance(item, Mapping):
+                raise ValueError("providers 数组项必须为对象")
+            providers_list.append(ProviderConfig.from_dict(item, allow_private=allow_private))
+
+        raw_models = raw.get("models")
+        if raw_models is None:
+            raw_models = ()
+        elif not isinstance(raw_models, (list, tuple)):
+            raise ValueError("models 字段必须为数组")
+        models_list: list[ModelConfig] = []
+        for item in raw_models:
+            if not isinstance(item, Mapping):
+                raise ValueError("models 数组项必须为对象")
+            models_list.append(ModelConfig.from_dict(item))
+
         raw_slots = raw.get("slots") if isinstance(raw.get("slots"), Mapping) else {}
         slots: dict[str, SlotConfig] = {}
         for name in CANONICAL_SLOTS:
             slots[name] = SlotConfig.from_dict(raw_slots.get(name))
         cfg = cls(
             schema_version=int(raw.get("schema_version") or MODELS_CONFIG_SCHEMA_VERSION),
-            providers=providers,
-            models=models,
+            providers=tuple(providers_list),
+            models=tuple(models_list),
             slots=slots,
             source=source,
         )

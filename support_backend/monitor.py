@@ -17,7 +17,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener
+from urllib.request import Request as URLRequest
 
 from .db import SupportStore
 from .decision_client import (
@@ -43,7 +43,7 @@ from .runtime_logs import (
     log_warning,
 )
 from .schema import utc_iso
-from .shared import safe_errmsg, validate_http_base_url
+from .shared import build_ssrf_safe_opener, safe_errmsg, validate_http_base_url
 
 def _normalize_openai_base(validated_base: str, protocol: str) -> str:
     clean = validated_base.rstrip("/")
@@ -202,14 +202,27 @@ def sanitize_endpoint_url(url: str) -> str:
     return urlunsplit((scheme, netloc, parsed.path, "", ""))
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    """Disable 3xx redirect following to prevent SSRF bypasses and Authorization header leaks."""
+_NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True)
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        return None
+_CHAT_DEEP_PARAM_COMPAT_KEYWORDS: tuple[str, ...] = (
+    "temperature",
+    "max_tokens",
+    "max_completion_tokens",
+    "unsupported_parameter",
+    "unsupported_value",
+    "not supported",
+    "does not support",
+    "unknown parameter",
+    "不支持",
+)
 
 
-_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
+def _is_chat_deep_param_rejection(resp: HttpProbeResponse) -> bool:
+    """Return True when HTTP 400/422 explicitly rejects optional chat completion parameters."""
+    if resp.status_code not in (400, 422):
+        return False
+    body_text = resp.body.decode("utf-8", errors="ignore").lower()
+    return any(tok in body_text for tok in _CHAT_DEEP_PARAM_COMPAT_KEYWORDS)
 
 
 def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
@@ -258,6 +271,7 @@ def _default_http_request(
     headers: Mapping[str, str] | None = None,
     json_body: Any | None = None,
     timeout: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
+    allow_private: bool | None = None,
 ) -> HttpProbeResponse:
     req_headers: dict[str, str] = {
         "Accept": "application/json",
@@ -273,6 +287,8 @@ def _default_http_request(
         req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
 
     req = URLRequest(url, data=data, headers=req_headers, method=method.upper())
+    if allow_private is not None:
+        setattr(req, "_ssrf_allow_private", allow_private)
     started = time.monotonic()
     try:
         with _NO_REDIRECT_OPENER.open(req, timeout=float(timeout)) as resp:
@@ -448,6 +464,8 @@ class ServiceMonitor:
 
         self._executor_lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
+        self._purge_lock = threading.Lock()
+        self._last_purge_at_epoch: float = 0.0
 
     def _get_executor(self) -> ThreadPoolExecutor:
         with self._executor_lock:
@@ -576,13 +594,23 @@ class ServiceMonitor:
     ) -> HttpProbeResponse:
         started = time.monotonic()
         try:
-            raw = self._http_request_fn(
-                method,
-                url,
-                headers=headers,
-                json_body=json_body,
-                timeout=timeout,
-            )
+            if self._http_request_fn is _default_http_request:
+                raw = _default_http_request(
+                    method,
+                    url,
+                    headers=headers,
+                    json_body=json_body,
+                    timeout=timeout,
+                    allow_private=self._allow_private_urls(),
+                )
+            else:
+                raw = self._http_request_fn(
+                    method,
+                    url,
+                    headers=headers,
+                    json_body=json_body,
+                    timeout=timeout,
+                )
         except HTTPError as exc:
             try:
                 try:
@@ -756,6 +784,22 @@ class ServiceMonitor:
     # Public probe entry points
     # ------------------------------------------------------------------
 
+    def _maybe_purge_expired_health_checks(self, *, force: bool = False) -> None:
+        """Purge expired health checks on full cycles or at most once per hour on partial/single probes."""
+        with self._purge_lock:
+            now = float(self.store.now())
+            if (
+                not force
+                and self._last_purge_at_epoch > 0.0
+                and (now - self._last_purge_at_epoch) < 3600.0
+            ):
+                return
+            self.store.purge_expired_health_checks(
+                retention_seconds=self.retention_days * 86400.0,
+                now_epoch=now,
+            )
+            self._last_purge_at_epoch = now
+
     async def probe_all(
         self,
         *,
@@ -806,10 +850,10 @@ class ServiceMonitor:
                     now_epoch = self.store.now()
                     self._last_cycle_at_epoch = now_epoch
                     self._last_cycle_at_utc = utc_iso(now_epoch)
-                    await asyncio.to_thread(
-                        self.store.purge_expired_health_checks,
-                        retention_seconds=self.retention_days * 86400.0,
-                    )
+                await asyncio.to_thread(
+                    self._maybe_purge_expired_health_checks,
+                    force=is_full_cycle,
+                )
                 return result_dicts
             finally:
                 self._probe_in_progress = False
@@ -837,6 +881,10 @@ class ServiceMonitor:
                 )
                 result_dict = saved[0].to_dict()
                 self._emit_probe_logs([result_dict], mode=clean_mode)
+                await asyncio.to_thread(
+                    self._maybe_purge_expired_health_checks,
+                    force=False,
+                )
                 return result_dict
             finally:
                 self._probe_in_progress = False
@@ -1613,6 +1661,17 @@ class ServiceMonitor:
                 json_body=request_body,
                 timeout=self.deep_timeout_seconds,
             )
+            if not is_responses and _is_chat_deep_param_rejection(resp):
+                resp = self._perform_http(
+                    "POST",
+                    target_url,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json_body={
+                        "model": model,
+                        "messages": [{"role": "user", "content": "ping"}],
+                    },
+                    timeout=self.deep_timeout_seconds,
+                )
         except Exception as exc:
             latency_ms = round((time.monotonic() - started) * 1000)
             if _is_timeout_error(exc):

@@ -174,6 +174,12 @@ def _eval_cli(argv: list[str]) -> int:
         parser.error("--top-k must be greater than 0")
     if not math.isfinite(args.min_score) or not (0.0 <= args.min_score <= 1.0):
         parser.error("--min-score must be between 0 and 1")
+    if not math.isfinite(args.delay) or args.delay < 0.0:
+        parser.error("--delay must be a finite number >= 0")
+    if args.concurrency <= 0:
+        parser.error("--concurrency must be greater than 0")
+    if args.retry_errors < 0:
+        parser.error("--retry-errors must be >= 0")
     if args.models_config is not None and not args.models_config.is_file():
         parser.error(f"--models-config file not found: {args.models_config}")
     cases = load_eval_cases(args.cases, split=args.split)
