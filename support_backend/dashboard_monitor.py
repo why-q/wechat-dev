@@ -1127,7 +1127,12 @@ def _render_probe_form(
 _render_notice = render_notice_html
 
 
-def _render_hero(payload: Mapping[str, Any], *, filter_mode: str = "all") -> str:
+def _render_hero(
+    payload: Mapping[str, Any],
+    *,
+    filter_mode: str = "all",
+    can_probe: bool = True,
+) -> str:
     overall = _normalize_status(payload.get("overall_status"))
     hero_mod = overall if overall in ("ok", "degraded", "down") else "unknown"
     heading = _OVERALL_HEADINGS.get(hero_mod, _OVERALL_HEADINGS["unknown"])
@@ -1150,17 +1155,20 @@ def _render_hero(payload: Mapping[str, Any], *, filter_mode: str = "all") -> str
         f"<span>{_escape(item)}</span>" for item in meta_items
     )
 
-    actions_html = (
-        _render_probe_form("all", "light", "立即全部探活", btn_class="button", filter_mode=filter_mode)
-        + _render_probe_form(
-            "ai_all",
-            "deep",
-            "深度验证全部 AI",
-            btn_class="button button--quiet",
-            title="向全部 AI 接口发送最小真实校验请求，将消耗极少量 token",
-            filter_mode=filter_mode,
+    actions_block = ""
+    if can_probe:
+        actions_html = (
+            _render_probe_form("all", "light", "立即全部探活", btn_class="button", filter_mode=filter_mode)
+            + _render_probe_form(
+                "ai_all",
+                "deep",
+                "深度验证全部 AI",
+                btn_class="button button--quiet",
+                title="向全部 AI 接口发送最小真实校验请求，将消耗极少量 token",
+                filter_mode=filter_mode,
+            )
         )
-    )
+        actions_block = f'<div class="monitor-hero-actions">{actions_html}</div>'
 
     return (
         f'<section class="monitor-hero monitor-hero--{hero_mod}" aria-label="系统总体运行状态">'
@@ -1171,7 +1179,7 @@ def _render_hero(payload: Mapping[str, Any], *, filter_mode: str = "all") -> str
         "</div>"
         f'<p class="monitor-hero-meta">{meta_html}</p>'
         "</div>"
-        f'<div class="monitor-hero-actions">{actions_html}</div>'
+        f"{actions_block}"
         "</section>"
     )
 
@@ -1312,7 +1320,12 @@ def _render_service_diagnostics(latest: Mapping[str, Any] | None) -> str:
     )
 
 
-def _render_service_card(service: Mapping[str, Any], *, filter_mode: str = "all") -> str:
+def _render_service_card(
+    service: Mapping[str, Any],
+    *,
+    filter_mode: str = "all",
+    can_probe: bool = True,
+) -> str:
     key = str(service.get("key") or "").strip()
     name = str(service.get("name") or key or "未命名服务").strip()
     description = str(service.get("description") or "").strip()
@@ -1410,6 +1423,13 @@ def _render_service_card(service: Mapping[str, Any], *, filter_mode: str = "all"
     spark_html = render_latency_sparkline_svg(history)
     diag_html = _render_service_diagnostics(latest)
 
+    foot_parts = []
+    if can_probe and actions_html:
+        foot_parts.append(f'<div class="monitor-card-actions">{actions_html}</div>')
+    if diag_html:
+        foot_parts.append(diag_html)
+    foot_html = f'<div class="monitor-card-foot">{"".join(foot_parts)}</div>' if foot_parts else ""
+
     return (
         f'<article class="monitor-card monitor-card--{_escape(status)}" '
         f'data-service-key="{_escape(key)}">'
@@ -1432,10 +1452,7 @@ def _render_service_card(service: Mapping[str, Any], *, filter_mode: str = "all"
         "</div>"
         f'<div class="monitor-viz-row">{hb_html}{spark_html}</div>'
         "</div>"
-        '<div class="monitor-card-foot">'
-        f'<div class="monitor-card-actions">{actions_html}</div>'
-        f"{diag_html}"
-        "</div>"
+        f"{foot_html}"
         "</article>"
     )
 
@@ -1444,6 +1461,7 @@ def _render_service_groups(
     services: Sequence[Mapping[str, Any]],
     *,
     filter_mode: str = "all",
+    can_probe: bool = True,
 ) -> str:
     grouped: dict[str, list[Mapping[str, Any]]] = {
         "external_api": [],
@@ -1468,7 +1486,9 @@ def _render_service_groups(
             and isinstance(s.get("latest"), Mapping)
             and _normalize_status(s["latest"].get("status")) == "ok"
         )
-        cards_html = "".join(_render_service_card(s, filter_mode=filter_mode) for s in items)
+        cards_html = "".join(
+            _render_service_card(s, filter_mode=filter_mode, can_probe=can_probe) for s in items
+        )
         sections.append(
             f'<section class="panel monitor-section" data-monitor-group="{_escape(grp_key)}">'
             '<div class="panel-head">'
@@ -1653,6 +1673,7 @@ def render_admin_monitor_page(
     notice: str = "",
     notice_kind: str = "info",
     filter_mode: str = "all",
+    can_probe: bool = True,
 ) -> str:
     """Render the Reading Room SSR HTML body for ``/dashboard/admin/monitor``."""
     data = payload if isinstance(payload, Mapping) else {}
@@ -1665,9 +1686,9 @@ def render_admin_monitor_page(
 
     parts = [
         _render_notice(notice, notice_kind),
-        _render_hero(data, filter_mode=filter_mode),
+        _render_hero(data, filter_mode=filter_mode, can_probe=can_probe),
         _render_kpi_strip(data, services),
-        _render_service_groups(services, filter_mode=filter_mode),
+        _render_service_groups(services, filter_mode=filter_mode, can_probe=can_probe),
         _render_recent_logs_panel(data, services, filter_mode=filter_mode),
     ]
     return f'<div class="monitor-page">{"".join(p for p in parts if p)}</div>'

@@ -1877,7 +1877,7 @@ def _page_frame(
         nav_items.append(("librarian", "/dashboard/librarian", "馆员工作台"))
     if principal.is_admin:
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
-    if principal.is_admin:
+    if principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH):
         nav_items.append(("monitor", "/dashboard/admin/monitor", "服务监控"))
     if principal.is_admin:
         nav_items.append(("logs", "/dashboard/admin/logs", "运行日志"))
@@ -4411,9 +4411,9 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin/monitor")
     async def admin_monitor_page(request: Request) -> Response:
-        principal, error = await _auth(request, require_admin=True)
+        principal, error = await _auth(request, any_permissions=(PERM_VIEW_WORKBENCH,))
         if error is not None or principal is None:
-            return error or _plain_error(403, "administrator access required")
+            return error or _plain_error(403, "permission denied")
         monitor = _monitor_from_request(request)
         if monitor is None:
             return _plain_error(503, "dashboard data unavailable")
@@ -4433,6 +4433,7 @@ def create_dashboard_router(
                 notice=notice,
                 notice_kind=notice_kind,
                 filter_mode=filter_mode,
+                can_probe=principal.is_admin,
             )
         )
         return _response(
@@ -4502,7 +4503,7 @@ def create_dashboard_router(
 
     @router.get("/dashboard/admin/monitor/status")
     async def admin_monitor_status(request: Request) -> Response:
-        _, error = await _auth(request, require_admin=True)
+        _, error = await _auth(request, any_permissions=(PERM_VIEW_WORKBENCH,))
         if error is not None:
             return error
         monitor = _monitor_from_request(request)

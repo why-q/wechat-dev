@@ -213,23 +213,39 @@ class DashboardMonitorRoutesTest(unittest.TestCase):
         status, _, _ = self.client.https_request("GET", "/dashboard/admin/monitor")
         self.assertEqual(status, 401)
 
-        # Librarian forbidden
-        status, _, _ = self.client.https_request(
+        # Librarian can view monitor page & status (read-only: no probe buttons, POST probe still 403)
+        status, _, lib_mon_body = self.client.https_request(
             "GET", "/dashboard/admin/monitor", headers=self.lib_headers
         )
-        self.assertEqual(status, 403)
+        self.assertEqual(status, 200)
+        lib_mon_html = lib_mon_body.decode("utf-8")
+        self.assertIn("API 与服务运行监控", lib_mon_html)
+        self.assertNotIn('action="/dashboard/admin/monitor/probe"', lib_mon_html)
         status, _, _ = self.client.https_request(
             "GET", "/dashboard/admin/monitor/status", headers=self.lib_headers
         )
+        self.assertEqual(status, 200)
+        status, _, _ = self.client.https_request(
+            "POST",
+            "/dashboard/admin/monitor/probe",
+            body=b"service_key=all&mode=light",
+            headers={
+                **self.lib_headers,
+                "Origin": _PUBLIC_ORIGIN,
+                "Sec-Fetch-Site": "same-origin",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
         self.assertEqual(status, 403)
 
-        # Admin gets 200 with strict SHA-256 CSP
+        # Admin gets 200 with strict SHA-256 CSP and probe actions
         status, headers, body = self.client.https_request(
             "GET", "/dashboard/admin/monitor", headers=self.admin_headers
         )
         self.assertEqual(status, 200)
         html_text = body.decode("utf-8")
         self.assertIn("API 与服务运行监控", html_text)
+        self.assertIn('action="/dashboard/admin/monitor/probe"', html_text)
         self.assertIn("/dashboard/admin/monitor", html_text)
         self.assertIn("服务监控", html_text)
         theme_sha = base64.b64encode(
@@ -242,12 +258,12 @@ class DashboardMonitorRoutesTest(unittest.TestCase):
         self.assertIn(f"'sha256-{theme_sha}'", csp)
         self.assertIn(f"'sha256-{mon_sha}'", csp)
 
-        # Librarian workbench should NOT display monitor nav link
+        # Librarian workbench displays monitor nav link
         status, _, lib_body = self.client.https_request(
             "GET", "/dashboard/librarian", headers=self.lib_headers
         )
         self.assertEqual(status, 200)
-        self.assertNotIn("/dashboard/admin/monitor", lib_body.decode("utf-8"))
+        self.assertIn("/dashboard/admin/monitor", lib_body.decode("utf-8"))
 
     def test_probe_post_csrf_all_ai_single_and_status_json(self) -> None:
         # Missing origin -> CSRF 403
