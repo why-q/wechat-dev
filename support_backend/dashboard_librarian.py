@@ -1090,6 +1090,46 @@ def render_librarian_queue_panel(
     )
 
 
+def render_librarian_emergency_banners(
+    analytics: Mapping[str, Any],
+    *,
+    active_view: str = "all",
+    show_closed: bool = False,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
+    can_reply: bool = True,
+    can_close: bool = True,
+    can_draft_preset: bool = False,
+) -> str:
+    """Render only the emergency banners HTML for partial fragment updates."""
+    view = active_view if active_view in _VALID_VIEWS else "all"
+    data = analytics if isinstance(analytics, Mapping) else {}
+    raw_emergency = data.get("open_emergency")
+    open_emergency = (
+        [item for item in raw_emergency if isinstance(item, Mapping)]
+        if isinstance(raw_emergency, Sequence) and not isinstance(raw_emergency, (str, bytes))
+        else []
+    )
+    if not open_emergency:
+        return ""
+    return _render_emergency_banners(
+        open_emergency,
+        active_view=view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        page_size=normalize_page_size(page_size),
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+        can_reply=can_reply,
+        can_close=can_close,
+        can_draft_preset=can_draft_preset,
+    )
+
+
 def _render_wait_donut_panel(
     *,
     open_total: int,
@@ -1396,22 +1436,25 @@ def render_librarian_workbench(
     safe_page_size = normalize_page_size(page_size)
     parts: list[str] = []
 
-    if show_cases and open_emergency:
-        parts.append(
-            _render_emergency_banners(
-                open_emergency,
-                active_view=view,
-                show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
-                page_size=safe_page_size,
-                cases_page=cases_page,
-                closed_page=closed_page,
-                inbox_page=inbox_page,
-                can_reply=can_reply,
-                can_close=can_close,
-                can_draft_preset=can_draft_preset,
-            )
+    urgent_inner = (
+        _render_emergency_banners(
+            open_emergency,
+            active_view=view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            page_size=safe_page_size,
+            cases_page=cases_page,
+            closed_page=closed_page,
+            inbox_page=inbox_page,
+            can_reply=can_reply,
+            can_close=can_close,
+            can_draft_preset=can_draft_preset,
         )
+        if show_cases and open_emergency
+        else ""
+    )
+    urgent_hidden = "" if show_cases else " hidden"
+    parts.append(f'<div id="urgent-banners"{urgent_hidden}>{urgent_inner}</div>')
 
     notice_html = render_notice_html(notice, notice_kind)
     if notice_html:

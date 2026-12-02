@@ -446,7 +446,7 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var maxSeen=truncated?maxItemId:(latestId>maxItemId?latestId:maxItemId);"
     "cursor=maxSeen;"
     "writeStore(CURSOR_KEY,cursor);"
-    "if(fresh.length){notifyItems(fresh);}"
+    "if(fresh.length){notifyItems(fresh);try{window.dispatchEvent(new CustomEvent('dashboard:new-messages'));}catch(e){}}"
     "})"
     ".catch(function(){})"
     ".then(function(){inFlight=false;scheduleNext();});"

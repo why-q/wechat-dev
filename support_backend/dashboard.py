@@ -43,7 +43,11 @@ from .auth import (
 from .dashboard_charts import render_admin_overview
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
-from .dashboard_librarian import render_librarian_queue_panel, render_librarian_workbench
+from .dashboard_librarian import (
+    render_librarian_emergency_banners,
+    render_librarian_queue_panel,
+    render_librarian_workbench,
+)
 from .dashboard_logs import (
     DEFAULT_LOG_EXPORT_LIMIT,
     LOGS_EXTRA_CSS,
@@ -177,6 +181,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var nav=document.querySelector('.view-tabs');"
     "var grid=document.querySelector('.dashboard-grid');"
     "var ib=document.getElementById('inbox');"
+    "var ubWrap=document.getElementById('urgent-banners');"
     "var q=grid?grid.querySelector('.panel--queue-main'):null;"
     "var fb=document.getElementById('feedback');"
     "var cl=grid?grid.querySelector('.panel--recent-closed'):null;"
@@ -188,7 +193,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "function applyView(v){"
     "var sc=v==='all'||v==='cases',si=v==='all'||v==='inbox',sf=v==='all'||v==='feedback';"
-    "if(q)q.hidden=!sc;if(cl)cl.hidden=!sc;ib.hidden=!si;fb.hidden=!sf;"
+    "if(q)q.hidden=!sc;if(cl)cl.hidden=!sc;if(ubWrap)ubWrap.hidden=!sc;ib.hidden=!si;fb.hidden=!sf;"
     "document.querySelectorAll('.urgent-banner').forEach(function(ub){ub.hidden=!sc;});"
     "grid.classList.toggle('dashboard-grid--workbench',v==='all');"
     "links.forEach(function(a){"
@@ -277,24 +282,83 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var tab=nav.querySelector('a[href*=\"view=inbox\"] .view-tab-count, a[href*=\"view=inbox\"] .count');"
     "if(tab&&cnt!==null)tab.textContent=cnt;"
     "}"
-    "function swapFragment(html,f){"
+    "function syncCasesCount(openTotal){"
+    "if(!nav||typeof openTotal!=='number'||!isFinite(openTotal))return;"
+    "var tab=nav.querySelector('a[href*=\"view=cases\"] .view-tab-count, a[href*=\"view=cases\"] .count');"
+    "if(tab)tab.textContent=String(Math.max(0,openTotal));"
+    "}"
+    "function isPanelBusy(el){"
+    "if(!el)return false;"
+    "var ae=document.activeElement;"
+    "if(ae&&el.contains(ae)&&/^(TEXTAREA|INPUT|SELECT)$/.test(ae.tagName))return true;"
+    "var fields=el.querySelectorAll('textarea,input[type=\"text\"],input[type=\"search\"]');"
+    "for(var i=0;i<fields.length;i++){if(String(fields[i].value||'').trim())return true;}"
+    "if(el.querySelector('input[type=\"checkbox\"]:checked'))return true;"
+    "return false;"
+    "}"
+    "function captureOpenCases(root){"
+    "var map=Object.create(null);"
+    "if(!root)return map;"
+    "root.querySelectorAll('[id^=\"case-\"]').forEach(function(el){"
+    "var cid=el.id;"
+    "var qd=el.querySelector('details.queue-details');"
+    "if(qd&&qd.open)map[cid+':q']=1;"
+    "var cd=el.querySelector('details.case-close-details');"
+    "if(cd&&cd.open)map[cid+':c']=1;"
+    "});"
+    "return map;"
+    "}"
+    "function restoreOpenCases(root,map){"
+    "if(!root||!map)return;"
+    "root.querySelectorAll('[id^=\"case-\"]').forEach(function(el){"
+    "var cid=el.id;"
+    "var qd=el.querySelector('details.queue-details');"
+    "if(qd&&map[cid+':q'])qd.open=true;"
+    "var cd=el.querySelector('details.case-close-details');"
+    "if(cd&&map[cid+':c'])cd.open=true;"
+    "});"
+    "}"
+    "function captureOpenInbox(root){"
+    "var map=Object.create(null);"
+    "if(!root)return map;"
+    "root.querySelectorAll('details.inbox-reply-details[open]').forEach(function(d){"
+    "var fm=d.querySelector('form[action]');"
+    "if(fm)map[fm.getAttribute('action')||'']=1;"
+    "});"
+    "return map;"
+    "}"
+    "function restoreOpenInbox(root,map){"
+    "if(!root||!map)return;"
+    "root.querySelectorAll('details.inbox-reply-details').forEach(function(d){"
+    "var fm=d.querySelector('form[action]');"
+    "if(fm&&map[fm.getAttribute('action')||''])d.open=true;"
+    "});"
+    "}"
+    "var lastQueueHtml=null,lastInboxHtml=null,lastUrgentHtml=null;"
+    "function swapFragment(html,f,silent){"
     "if(!ib)return false;"
+    "var openMap=silent?captureOpenInbox(ib):null;"
     "var doc=new DOMParser().parseFromString(html,'text/html');"
     "var node=doc.body&&doc.body.firstElementChild;"
     "if(!node)return false;"
     "while(ib.firstChild)ib.removeChild(ib.firstChild);"
     "ib.appendChild(node);"
+    "if(openMap)restoreOpenInbox(ib,openMap);"
+    "lastInboxHtml=html;"
     "ib.classList.remove('is-loading');"
     "ib.removeAttribute('aria-busy');"
     "syncLinks(f);"
     "syncCount();"
+    "if(!silent){"
     "clearTimeout(enterTimer);"
     "ib.classList.add('inbox-enter');"
     "enterTimer=setTimeout(function(){ib.classList.remove('inbox-enter');},180);"
+    "}"
     "return true;"
     "}"
-    "function swapQueuePanel(html){"
+    "function swapQueuePanel(html,silent){"
     "if(!q||!html)return false;"
+    "var openMap=silent?captureOpenCases(q):null;"
     "var doc=new DOMParser().parseFromString(html,'text/html');"
     "var node=doc.body&&doc.body.firstElementChild;"
     "if(!node)return false;"
@@ -302,12 +366,32 @@ _LIBRARIAN_TABS_SCRIPT = (
     "q.className=node.className;"
     "while(q.firstChild)q.removeChild(q.firstChild);"
     "while(node.firstChild)q.appendChild(node.firstChild);"
+    "if(openMap)restoreOpenCases(q,openMap);"
+    "lastQueueHtml=html;"
     "q.hidden=wasHidden;"
     "q.classList.remove('is-loading');"
     "q.removeAttribute('aria-busy');"
+    "if(!silent){"
     "clearTimeout(qEnterTimer);"
     "q.classList.add('inbox-enter');"
     "qEnterTimer=setTimeout(function(){q.classList.remove('inbox-enter');},180);"
+    "}"
+    "return true;"
+    "}"
+    "function swapUrgentBanners(html,silent){"
+    "if(!ubWrap||typeof html!=='string')return false;"
+    "if(silent&&isPanelBusy(ubWrap))return false;"
+    "if(silent&&lastUrgentHtml===html)return false;"
+    "var openMap=silent?captureOpenCases(ubWrap):null;"
+    "var doc=new DOMParser().parseFromString(html,'text/html');"
+    "while(ubWrap.firstChild)ubWrap.removeChild(ubWrap.firstChild);"
+    "while(doc.body&&doc.body.firstChild)ubWrap.appendChild(doc.body.firstChild);"
+    "if(openMap)restoreOpenCases(ubWrap,openMap);"
+    "lastUrgentHtml=html;"
+    "var v=curSp().get('view')||'all';"
+    "var sc=v==='all'||v==='cases';"
+    "ubWrap.hidden=!sc;"
+    "ubWrap.querySelectorAll('.urgent-banner').forEach(function(ub){ub.hidden=!sc;});"
     "return true;"
     "}"
     "function loadLists(opts){"
@@ -356,6 +440,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(myId!==listReqId)return;"
     "listsCache[key]={data:data,ts:Date.now()};"
     "if(!onlyInbox&&data.queue_html){swapQueuePanel(data.queue_html);queueDirty=false;}"
+    "if(!onlyInbox&&typeof data.urgent_html==='string'){swapUrgentBanners(data.urgent_html,false);}"
+    "if(!onlyInbox&&typeof data.open_total==='number'){syncCasesCount(data.open_total);}"
     "if(!onlyQueue&&data.inbox_html){"
     "cache[cacheKey(f,'','',String(sz))]={html:data.inbox_html,ts:Date.now()};"
     "swapFragment(data.inbox_html,f);"
@@ -463,6 +549,67 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(!hit)location.assign(urls.pageUrl);"
     "});"
     "});"
+    "var autoTimer=null,autoInFlight=false,autoStopped=false,lastAutoAt=0;"
+    "function scheduleAuto(){"
+    "if(autoStopped)return;"
+    "if(autoTimer)clearTimeout(autoTimer);"
+    "if(document.hidden)return;"
+    "autoTimer=setTimeout(autoRefresh,10000);"
+    "}"
+    "function autoRefresh(){"
+    "if(autoStopped||autoInFlight||document.hidden)return;"
+    "var sp=curSp(),v=sp.get('view')||'all';"
+    "if(v==='feedback'){scheduleAuto();return;}"
+    "var sh=sp.get('show')||'',f=curFilter(),sz=clampSize(curSize());"
+    "var cp=sp.get('cases_page')||'',clp=sp.get('closed_page')||'',ip=curPage(),bf=curBefore();"
+    "var onlyQ=v==='cases',onlyI=v==='inbox';"
+    "var qBusy=onlyI||!q||isPanelBusy(q);"
+    "var iBusy=onlyQ||!ib||isPanelBusy(ib);"
+    "var uBusy=onlyI||!ubWrap||isPanelBusy(ubWrap);"
+    "if(qBusy&&iBusy&&uBusy){scheduleAuto();return;}"
+    "var fp=new URLSearchParams();"
+    "if(v&&v!=='all')fp.set('view',v);"
+    "if(sh==='all')fp.set('show','all');"
+    "if(f==='unreplied')fp.set('inbox_filter','unreplied');"
+    "if(sz!==50)fp.set('page_size',String(sz));"
+    "if(cp&&cp!=='1')fp.set('cases_page',cp);"
+    "if(clp&&clp!=='1')fp.set('closed_page',clp);"
+    "if(bf)fp.set('before',bf);else if(ip&&ip!=='1')fp.set('inbox_page',ip);"
+    "if(onlyQ)fp.set('only','queue');else if(onlyI)fp.set('only','inbox');"
+    "var url='/dashboard/librarian/lists-fragment'+(fp.toString()?'?'+fp.toString():'');"
+    "autoInFlight=true;lastAutoAt=Date.now();"
+    "fetch(url,{credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}})"
+    ".then(function(res){"
+    "if(res.status===401||res.status===403){autoStopped=true;return null;}"
+    "return res.ok?res.json():null;"
+    "})"
+    ".then(function(data){"
+    "if(!data||typeof data!=='object')return;"
+    "if(!onlyI){"
+    "if(typeof data.open_total==='number')syncCasesCount(data.open_total);"
+    "if(typeof data.urgent_html==='string')swapUrgentBanners(data.urgent_html,true);"
+    "if(data.queue_html&&q&&!isPanelBusy(q)&&data.queue_html!==lastQueueHtml){"
+    "swapQueuePanel(data.queue_html,true);"
+    "}"
+    "}"
+    "if(!onlyQ&&data.inbox_html&&ib&&!isPanelBusy(ib)){"
+    "cache[cacheKey(f,bf,ip,String(sz))]={html:data.inbox_html,ts:Date.now()};"
+    "if(data.inbox_html!==lastInboxHtml){"
+    "swapFragment(data.inbox_html,f,true);"
+    "}"
+    "}"
+    "})"
+    ".catch(function(){})"
+    ".then(function(){autoInFlight=false;scheduleAuto();});"
+    "}"
+    "if(document.addEventListener)document.addEventListener('visibilitychange',function(){"
+    "if(document.hidden){if(autoTimer){clearTimeout(autoTimer);autoTimer=null;}return;}"
+    "if(!autoStopped&&(Date.now()-lastAutoAt)>5000)autoRefresh();else scheduleAuto();"
+    "});"
+    "if(window.addEventListener)window.addEventListener('dashboard:new-messages',function(){"
+    "if(!autoStopped&&!document.hidden)autoRefresh();"
+    "});"
+    "scheduleAuto();"
     "})();"
 )
 _LIBRARIAN_SCRIPT_SHA256 = base64.b64encode(
@@ -3136,10 +3283,30 @@ def create_dashboard_router(
 
         def _build_payload() -> dict[str, Any]:
             queue_html = ""
+            urgent_html = ""
             inbox_html = ""
+            open_total: int | None = None
             if only != "inbox":
                 analytics = store.dashboard_librarian_analytics(include_closed=show_closed)
+                open_counts = analytics.get("open_counts") if isinstance(analytics.get("open_counts"), Mapping) else {}
+                try:
+                    open_total = max(0, int(open_counts.get("total", 0)))
+                except (TypeError, ValueError):
+                    open_total = 0
                 queue_html = render_librarian_queue_panel(
+                    analytics,
+                    active_view=active_view,
+                    show_closed=show_closed,
+                    hide_auto_replied=hide_auto_replied,
+                    page_size=page_size,
+                    cases_page=cases_page,
+                    closed_page=closed_page,
+                    inbox_page=inbox_page,
+                    can_reply=can_reply,
+                    can_close=can_close,
+                    can_draft_preset=can_draft,
+                )
+                urgent_html = render_librarian_emergency_banners(
                     analytics,
                     active_view=active_view,
                     show_closed=show_closed,
@@ -3169,7 +3336,9 @@ def create_dashboard_router(
             return {
                 "page_size": page_size,
                 "queue_html": queue_html,
+                "urgent_html": urgent_html,
                 "inbox_html": inbox_html,
+                "open_total": open_total,
             }
 
         payload = await asyncio.to_thread(_build_payload)
