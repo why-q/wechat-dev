@@ -1483,6 +1483,7 @@ class ServiceMonitor:
         model: str,
         timeout: float,
         unsupported_summary: str,
+        require_model_listed: bool = True,
     ) -> dict[str, Any]:
         safe_endpoint = sanitize_endpoint_url(models_url)
         started = time.monotonic()
@@ -1572,7 +1573,8 @@ class ServiceMonitor:
             "model": model,
             "model_count": len(model_ids),
         }
-        if model_ids and model not in model_ids:
+        model_listed = bool(model_ids and model in model_ids)
+        if model_ids and not model_listed and require_model_listed:
             detail["model_listed"] = False
             return self._make_result(
                 service_key=service_key,
@@ -1585,7 +1587,7 @@ class ServiceMonitor:
                 detail=detail,
             )
 
-        detail["model_listed"] = bool(model_ids)
+        detail["model_listed"] = model_listed
         if latency_ms > 3000:
             return self._make_result(
                 service_key=service_key,
@@ -1598,11 +1600,12 @@ class ServiceMonitor:
                 detail=detail,
             )
 
-        summary = (
-            f"网关可达，已确认模型 {model}（共 {len(model_ids)} 个模型）"
-            if model_ids
-            else f"网关可达（{safe_endpoint}）"
-        )
+        if model_listed:
+            summary = f"网关可达，已确认模型 {model}（共 {len(model_ids)} 个模型）"
+        elif model_ids:
+            summary = "网关与鉴权正常（/models 未列决策模型，可按需深度验证）"
+        else:
+            summary = f"网关可达（{safe_endpoint}）"
         return self._make_result(
             service_key=service_key,
             probe_mode="light",
@@ -1882,6 +1885,7 @@ class ServiceMonitor:
                 model=model,
                 timeout=self.probe_timeout_seconds,
                 unsupported_summary="网关可达但未开放 /v1/models，请用深度验证",
+                require_model_listed=False,
             )
 
         # Deep mode: invoke SystemOneClient.evaluate (or injected decision_probe_fn)

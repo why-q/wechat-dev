@@ -536,8 +536,8 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                 # Verify ServiceMonitor degraded warning too
                 def degraded_http(method: str, url: str, **kwargs):
                     return HttpProbeResponse(
-                        status_code=200,
-                        body=json.dumps({"data": [{"id": "other-model"}]}).encode("utf-8"),
+                        status_code=404,
+                        body=b"not found",
                         latency_ms=85,
                     )
 

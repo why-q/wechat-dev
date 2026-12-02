@@ -281,7 +281,7 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r1["http_status"], 200)
                 self.assertTrue(r1["detail"]["model_listed"])
 
-                # 2. Light 200 with model missing -> degraded
+                # 2. SystemOne light 200 with model omitted from /models -> ok (gateways like OpenRouter omit decision models)
                 def http_models_missing(*args, **kwargs):
                     return HttpProbeResponse(
                         status_code=200,
@@ -291,8 +291,9 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
 
                 mon_missing = ServiceMonitor(store, env=base_env, http_request_fn=http_models_missing)
                 r2 = await mon_missing.probe_one("decision_api", mode="light")
-                self.assertEqual(r2["status"], "degraded")
-                self.assertEqual(r2["error_code"], "model_not_listed")
+                self.assertEqual(r2["status"], "ok")
+                self.assertEqual(r2["error_code"], "")
+                self.assertFalse(r2["detail"]["model_listed"])
 
                 # 3. Light 404 -> degraded models_endpoint_unsupported
                 def http_404(*args, **kwargs):
