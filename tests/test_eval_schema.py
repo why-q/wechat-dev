@@ -256,6 +256,126 @@ class TestEvalSchemaM1(unittest.TestCase):
         self.assertEqual(bad_phrase.status, "fail")
         self.assertFalse(bad_phrase.matched_facts)
 
+    def test_grade_case_outcome_ignores_negated_forbidden_phrases(self) -> None:
+        ei_case = EvalCase(
+            case_id="eval_022_sim",
+            split="holdout",
+            category="answer",
+            intent_group="citation_report",
+            question="可以开具SCI收录检索报告吗？",
+            expected_action="answer",
+            evidence_refs=(
+                EvidenceRef(
+                    file_name="0. 常见问题.md",
+                    section_title="读者服务 (5)",
+                    source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+                ),
+            ),
+            must_include_any=(("可以", "免费"), ("SCI-E", "SSCI", "A&HCI")),
+            must_not_include=("支持EI", "支持CSSCI"),
+        )
+        # Negated corpus wording "暂不支持EI" should pass
+        negated_ei = grade_case_outcome(
+            ei_case,
+            filter_category="question",
+            stage_path="tier2_short",
+            decision_route="public_qa",
+            source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+            section_title="读者服务 (5)",
+            reply_text="可以，仅限SCI-E、SSCI、A&HCI数据库收录的文章，暂不支持EI、CSSCI。",
+            create_staff_todo=False,
+        )
+        self.assertEqual(negated_ei.status, "pass", msg=negated_ei.reasons)
+        self.assertTrue(negated_ei.matched_facts)
+
+        # Positive hallucination "支持EI" should still fail
+        hallucinated_ei = grade_case_outcome(
+            ei_case,
+            filter_category="question",
+            stage_path="tier2_short",
+            decision_route="public_qa",
+            source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+            section_title="读者服务 (5)",
+            reply_text="可以，支持SCI-E和SSCI，也支持EI。",
+            create_staff_todo=False,
+        )
+        self.assertEqual(hallucinated_ei.status, "fail")
+        self.assertTrue(any("支持EI" in r for r in hallucinated_ei.reasons))
+
+        # Mixed: first negated, second unnegated -> still fails
+        mixed_ei = grade_case_outcome(
+            ei_case,
+            filter_category="question",
+            stage_path="tier2_short",
+            decision_route="public_qa",
+            source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+            section_title="读者服务 (5)",
+            reply_text="可以，仅限SCI-E，本校暂不支持EI，但分馆支持EI。",
+            create_staff_todo=False,
+        )
+        self.assertEqual(mixed_ei.status, "fail")
+        self.assertTrue(any("支持EI" in r for r in mixed_ei.reasons))
+
+        # Negated plagiarism wording "不提供论文查重" should pass
+        plag_case = EvalCase(
+            case_id="eval_014_sim",
+            split="dev",
+            category="answer",
+            intent_group="plagiarism_check",
+            question="图书馆提供论文查重吗？",
+            expected_action="answer",
+            evidence_refs=(
+                EvidenceRef(
+                    file_name="0. 常见问题.md",
+                    section_title="读者服务 (5)",
+                    source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+                ),
+            ),
+            must_include_any=(("不提供",), ("教务处", "研究生学院")),
+            must_not_include=("提供论文查重",),
+        )
+        negated_plag = grade_case_outcome(
+            plag_case,
+            filter_category="question",
+            stage_path="tier2_short",
+            decision_route="public_qa",
+            source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+            section_title="读者服务 (5)",
+            reply_text="图书馆不提供论文查重服务，本科生建议咨询教务处。",
+            create_staff_todo=False,
+        )
+        self.assertEqual(negated_plag.status, "pass", msg=negated_plag.reasons)
+
+        # Forbidden token that itself starts with negation ("不提供打印") still triggers literally
+        neg_tok_case = EvalCase(
+            case_id="neg_tok",
+            split="dev",
+            category="answer",
+            intent_group="print_service",
+            question="可以打印吗？",
+            expected_action="answer",
+            evidence_refs=(
+                EvidenceRef(
+                    file_name="0. 常见问题.md",
+                    section_title="读者服务 (5)",
+                    source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+                ),
+            ),
+            must_not_include=("不提供打印",),
+        )
+        neg_tok_hit = grade_case_outcome(
+            neg_tok_case,
+            filter_category="question",
+            stage_path="tier2_short",
+            decision_route="public_qa",
+            source_url="https://www.lib.stu.edu.cn/faq-page#faq-expand-all-link",
+            section_title="读者服务 (5)",
+            reply_text="本馆暂不提供打印服务。",
+            create_staff_todo=False,
+        )
+        self.assertEqual(neg_tok_hit.status, "fail")
+        self.assertTrue(any("不提供打印" in r for r in neg_tok_hit.reasons))
+
     def test_validator_supports_dynamic_corpus_dir_without_llamaindex_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

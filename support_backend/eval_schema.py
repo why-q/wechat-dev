@@ -59,6 +59,51 @@ def normalize_match_text(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text or "").split()).casefold()
 
 
+_NEGATION_STARTS = ("不", "未", "无", "没", "非", "别", "勿", "禁")
+_NEGATION_PREFIXES = (
+    "不",
+    "不是",
+    "不能",
+    "不可",
+    "不可以",
+    "不得",
+    "无需",
+    "不用",
+    "未",
+    "无",
+    "无法",
+    "没",
+    "没有",
+    "非",
+    "并非",
+    "禁止",
+)
+
+
+def _has_unnegated_forbidden_phrase(norm_reply: str, norm_tok: str) -> bool:
+    """Return True if *norm_tok* appears in *norm_reply* without an immediate negation prefix.
+
+    Forbidden tokens that already begin with a negation cue (e.g. ``不可以``,
+    ``不提供打印``) are matched literally. Positive forbidden tokens (e.g.
+    ``支持ei``, ``提供论文查重``) are ignored when every occurrence is
+    immediately preceded by a negation cue such as ``暂不`` or ``不``.
+    """
+    if not norm_tok:
+        return False
+    if norm_tok.startswith(_NEGATION_STARTS):
+        return norm_tok in norm_reply
+
+    start = 0
+    while True:
+        idx = norm_reply.find(norm_tok, start)
+        if idx == -1:
+            return False
+        prefix = norm_reply[:idx].rstrip()
+        if not prefix.endswith(_NEGATION_PREFIXES):
+            return True
+        start = idx + len(norm_tok)
+
+
 @dataclass(frozen=True, slots=True)
 class EvidenceRef:
     file_name: str
@@ -679,7 +724,9 @@ def grade_case_outcome(
             if not any(normalize_match_text(tok) in norm_reply for tok in group):
                 missing_groups.append(list(group))
         hit_forbidden = [
-            tok for tok in case.must_not_include if normalize_match_text(tok) in norm_reply
+            tok
+            for tok in case.must_not_include
+            if _has_unnegated_forbidden_phrase(norm_reply, normalize_match_text(tok))
         ]
         matched_facts = not missing_groups and not hit_forbidden
         if missing_groups:
