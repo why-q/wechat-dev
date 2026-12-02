@@ -1841,6 +1841,7 @@ class TestUnifiedModelRouter(unittest.TestCase):
                         json_mode=False,
                         temperature=None,
                         timeout_seconds=5.0,
+                        allow_private=True,
                     )
 
                 # Real SDK Response with `content: null` before a valid message recovers text cleanly
@@ -1852,6 +1853,7 @@ class TestUnifiedModelRouter(unittest.TestCase):
                     json_mode=False,
                     temperature=None,
                     timeout_seconds=5.0,
+                    allow_private=True,
                 )
                 self.assertEqual(recovered, "recovered")
 
