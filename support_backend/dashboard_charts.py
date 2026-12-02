@@ -1183,11 +1183,12 @@ def render_admin_overview(analytics: dict[str, Any], *, reply_mode_text: str) ->
     filter_7d = _dict(data, "filter_7d")
     f_question = _nonneg_int(filter_7d.get("question", 0))
     f_feedback = _nonneg_int(filter_7d.get("feedback", 0))
+    f_greeting = _nonneg_int(filter_7d.get("greeting", 0))
     f_invalid = _nonneg_int(filter_7d.get("invalid", 0))
     f_unsupported = _nonneg_int(filter_7d.get("unsupported", 0))
     f_emergency = _nonneg_int(filter_7d.get("emergency", 0))
     f_gray = _nonneg_int(filter_7d.get("gray_enroll", 0))
-    f_sum = f_question + f_feedback + f_invalid + f_unsupported + f_emergency
+    f_sum = f_question + f_feedback + f_greeting + f_invalid + f_unsupported + f_emergency
     f_total = _nonneg_int(filter_7d.get("total_non_gray", f_sum))
     if f_total == 0 and f_sum > 0:
         f_total = f_sum
@@ -1381,13 +1382,15 @@ def render_admin_overview(analytics: dict[str, Any], *, reply_mode_text: str) ->
     filter_items = [
         ("问答", "c-green", f_question),
         ("意见反馈", "c-teal", f_feedback),
+        ("问候", "c-teal", f_greeting),
         ("无效输入", "c-slate", f_invalid),
         ("不支持", "c-muted", f_unsupported),
         ("紧急情况", "c-rust", f_emergency),
     ]
     filter_aria = (
         f"近7日Filter分类：问答{_fmt_count(f_question)}条，意见反馈{_fmt_count(f_feedback)}条，"
-        f"无效输入{_fmt_count(f_invalid)}条，不支持{_fmt_count(f_unsupported)}条，紧急情况{_fmt_count(f_emergency)}条"
+        f"问候{_fmt_count(f_greeting)}条，无效输入{_fmt_count(f_invalid)}条，"
+        f"不支持{_fmt_count(f_unsupported)}条，紧急情况{_fmt_count(f_emergency)}条"
     )
     filter_notes: list[str] = [
         f"不含灰度口令入组（{_fmt_count(f_gray)} 条）" if f_gray > 0 else "不含灰度口令入组"

@@ -23,6 +23,7 @@ from .filters import (
     FEEDBACK_RECEIVED_REPLY,
     GRAY_ENROLL_ADDED_REPLY,
     GRAY_ENROLL_ALREADY_REPLY,
+    GREETING_REPLY,
     classify_message,
 )
 from .runtime_logs import (
@@ -409,6 +410,15 @@ class SupportPipeline:
                     "reader_hash": reader_hash,
                     "text_len": len(content),
                 }
+            elif category == "greeting":
+                flow_stage = "Filter → 问候直返"
+                summary = "Filter 识别为问候消息并下发欢迎引导"
+                detail = {
+                    "category": category,
+                    "reason": safe_reason,
+                    "reader_hash": reader_hash,
+                    "text_len": len(content),
+                }
             elif category == "gray_enroll":
                 flow_stage = "Filter → 动态灰度入组"
                 summary = f"Filter 命中动态灰度入组口令（enrolled={bool(result.allowlist_enrolled)}）"
@@ -503,6 +513,15 @@ class SupportPipeline:
                 trigger_kind="feedback",
                 trigger_ref_id=result.feedback_id,
                 content=FEEDBACK_RECEIVED_REPLY,
+                seq=result.seq,
+            )
+        elif category == "greeting" and reader_id:
+            await self._deliver_reply(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_kind="greeting",
+                trigger_ref_id=result.seq,
+                content=GREETING_REPLY,
                 seq=result.seq,
             )
         elif category == "gray_enroll" and reader_id:

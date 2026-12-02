@@ -1074,6 +1074,30 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertFalse(unknown_plan.create_staff_todo)
             self.assertEqual(unknown_plan.reply_text, UNKNOWN_SCOPE_TEMPLATE_REPLY)
             self.assertNotIn("登记至馆员待办队列", unknown_plan.reply_text)
+
+            # Explicit greeting route replies with friendly welcome without creating staff todo.
+            from support_backend.filters import GREETING_REPLY
+            from support_backend.responder import VAGUE_COMPLAINT_REPLY
+
+            responder.decision_client = MalformedRouteClient("greeting")
+            greeting_plan = asyncio.run(
+                responder.triage(FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage"))
+            )
+            self.assertEqual(greeting_plan.stage_path, "decision_greeting")
+            self.assertEqual(greeting_plan.trigger_kind, "greeting")
+            self.assertFalse(greeting_plan.create_staff_todo)
+            self.assertEqual(greeting_plan.reply_text, GREETING_REPLY)
+
+            # Explicit vague_complaint route comforts reader and guides detailed feedback without creating staff todo.
+            responder.decision_client = MalformedRouteClient("vague_complaint")
+            vague_plan = asyncio.run(
+                responder.triage(FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage"))
+            )
+            self.assertEqual(vague_plan.stage_path, "decision_vague_complaint")
+            self.assertEqual(vague_plan.trigger_kind, "vague_complaint")
+            self.assertFalse(vague_plan.create_staff_todo)
+            self.assertEqual(vague_plan.reply_text, VAGUE_COMPLAINT_REPLY)
+            self.assertIn("反馈：", vague_plan.reply_text)
         finally:
             store.close()
 

@@ -48,6 +48,8 @@ _AUTO_REPLY_KIND_LABELS = {
     "fallback_unsupported": "暂不支持转人工",
     "emergency": "紧急自动回复",
     "feedback": "反馈确认",
+    "greeting": "问候回复",
+    "vague_complaint": "抱怨引导回复",
     "gray_enroll": "灰度入组确认",
     "triage_reply": "智能回复",
 }

@@ -544,6 +544,8 @@ def map_pipeline_outcome_to_action(
         return "emergency", False
     if filter_category == "feedback":
         return "feedback", False
+    if filter_category == "greeting":
+        return "greeting", False
     if filter_category in {"invalid", "unsupported"}:
         if active_case_status == "replied" and is_reader_closing_ack(text):
             return "case_ack_close", False
@@ -551,6 +553,10 @@ def map_pipeline_outcome_to_action(
 
     if stage_path == "decision_emergency":
         return "emergency", False
+    if stage_path == "decision_greeting":
+        return "greeting", False
+    if stage_path == "decision_vague_complaint":
+        return "vague_complaint", False
     if stage_path in {"exact_alias", "decision_preset", "tier2_short", "tier2_long"}:
         return "answer", False
     if stage_path in {"decision_clarify", "tier2_clarify"}:

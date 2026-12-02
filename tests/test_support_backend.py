@@ -106,9 +106,17 @@ class FilterClassificationTests(unittest.TestCase):
         self.assertEqual(mixed.category, "question")
 
     def test_invalid_noise_and_bare_greetings(self):
-        for content in ("", "   ", "？", "...", "[微笑]", "/::)", "你好", "在吗", "hello", "1"):
+        for content in ("", "   ", "？", "...", "[微笑]", "/::)", "1", "测试", "嗯"):
             decision = classify_message("text", content)
             self.assertEqual(decision.category, "invalid", f"expected invalid for {content!r}")
+
+        for content in ("你好", "您好", "在吗", "hello", "Hi!", "哈喽"):
+            decision = classify_message("text", content)
+            self.assertEqual(
+                (decision.category, decision.reason),
+                ("greeting", "reader_greeting"),
+                f"expected greeting for {content!r}",
+            )
 
         greet_with_question = classify_message("text", "你好，请问图书馆几点关门？")
         self.assertEqual(greet_with_question.category, "question")
@@ -1448,6 +1456,7 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                 {
                     "question": 0,
                     "feedback": 0,
+                    "greeting": 0,
                     "invalid": 0,
                     "unsupported": 0,
                     "emergency": 0,
@@ -1660,7 +1669,8 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                 {
                     "question": 2,
                     "feedback": 1,
-                    "invalid": 1,
+                    "greeting": 1,
+                    "invalid": 0,
                     "unsupported": 1,
                     "emergency": 1,
                     "gray_enroll": 1,

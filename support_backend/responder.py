@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable
 
 from .db import DEFAULT_AUTO_CLOSE_REPLIED_SECONDS, FlushOutcome, SupportStore
 from .decision_client import DecisionClientError, SystemOneClient
-from .filters import EMERGENCY_CONTACT_REPLY, default_same_case_matcher
+from .filters import EMERGENCY_CONTACT_REPLY, GREETING_REPLY, default_same_case_matcher
 from .knowledge import (
     DEFAULT_LONG_ANSWER_CHARS,
     DEFAULT_MIN_SCORE,
@@ -50,7 +50,16 @@ UNKNOWN_SCOPE_TEMPLATE_REPLY = (
     "• 东海岸校区服务台：0754-8650 2999"
 )
 
-_VALID_DECISION_ROUTES = frozenset({"emergency", "public_qa", "clarify", "staff_action", "unknown"})
+VAGUE_COMPLAINT_REPLY = (
+    "非常抱歉给您带来不好的体验！您目前的描述较简略，暂无法定位具体问题。\n"
+    "欢迎补充具体情况（如所在校区/楼层、使用设备或报错现象），"
+    "直接以「反馈：……」开头发送即可登记至服务台反馈看板，供馆员核查改进；"
+    "如需人工核实处理，也可直接说明具体问题。"
+)
+
+_VALID_DECISION_ROUTES = frozenset(
+    {"emergency", "public_qa", "clarify", "staff_action", "greeting", "vague_complaint", "unknown"}
+)
 
 REOPENED_CASE_FOLLOWUP_REPLY = (
     "已收到您的补充追问，已自动关联至原咨询记录并重新提交馆员跟进，请稍候回复。"
@@ -744,6 +753,54 @@ class SupportResponder:
                 allow_closed_case_reopen=allow_closed_case_reopen,
             )
 
+        if decision_route == "greeting":
+            log_info(
+                "responder",
+                "triage.routed",
+                f"智能分诊判定为读者问候，下发欢迎引导（batch #{batch_id}）",
+                flow_stage="智能分诊 → 问候回复",
+                seq=source_seq,
+                batch_id=batch_id,
+                detail={"stage_path": "decision_greeting", "decision_route": decision_route},
+                store=self.store,
+            )
+            return self._fallback_plan(
+                stage_path="decision_greeting",
+                trigger_kind="greeting",
+                clarified_already=clarified_already,
+                combined_question=combined_question,
+                decision_route=decision_route,
+                decision_preset_id=decision_preset_id,
+                decision_confidence=decision_confidence,
+                decision_duration_ms=decision_duration_ms,
+                create_staff_todo=False,
+                reply_text=GREETING_REPLY,
+            )
+
+        if decision_route == "vague_complaint":
+            log_info(
+                "responder",
+                "triage.routed",
+                f"智能分诊判定为模糊抱怨，下发反馈引导模板（batch #{batch_id}）",
+                flow_stage="智能分诊 → 模糊抱怨引导回复",
+                seq=source_seq,
+                batch_id=batch_id,
+                detail={"stage_path": "decision_vague_complaint", "decision_route": decision_route},
+                store=self.store,
+            )
+            return self._fallback_plan(
+                stage_path="decision_vague_complaint",
+                trigger_kind="vague_complaint",
+                clarified_already=clarified_already,
+                combined_question=combined_question,
+                decision_route=decision_route,
+                decision_preset_id=decision_preset_id,
+                decision_confidence=decision_confidence,
+                decision_duration_ms=decision_duration_ms,
+                create_staff_todo=False,
+                reply_text=VAGUE_COMPLAINT_REPLY,
+            )
+
         if decision_route == "unknown":
             log_info(
                 "responder",
@@ -951,7 +1008,9 @@ class SupportResponder:
             if not clarified_already
             else "已澄清过一次仍缺少核心业务意图（调用方将按单次澄清上限转 Fallback 待办）。",
             "staff_action": "明确需要馆员后台核查个人账号/借阅/扣费记录、退费免罚、处置现场占座噪音投诉或人工干预。",
-            "unknown": "无明确语义、闲聊、或完全超出图书馆服务与资源范围。",
+            "greeting": "读者仅打招呼、问候或试探客服是否在线（如「早上好」「老师好」「图书馆你好」「请问有人在吗」），不含具体业务咨询、反馈或投诉。",
+            "vague_complaint": "读者在抱怨、吐槽或表达不满情绪，但内容过于笼统缺少具体地点、业务对象或报错细节（如「SB网络」「系统真垃圾」「空调太热」「太差了」），暂无法定位具体问题；若已说明具体占座/噪音/扣费/故障并要求处理则选 staff_action。",
+            "unknown": "无明确语义、纯闲聊、或完全超出图书馆服务与资源范围（非问候、非馆内体验抱怨）。",
         }
         preset_criteria = {
             p.preset_id: f"当读者询问的问题（含续借天数/次数/步骤、开闭馆时间或预约流程）被固定答案「{p.title}」正文与适用条件({p.applicability})覆盖且无报错/异常诉求时选此项。"

@@ -22,6 +22,11 @@ FEEDBACK_RECEIVED_REPLY = (
     "如需咨询具体馆藏或借阅问题，欢迎随时继续发送文字消息。"
 )
 
+GREETING_REPLY = (
+    "您好！这里是汕头大学图书馆智能客服，请问有什么可以帮您？"
+    "（支持咨询开闭馆时间、图书借还续借预约、电子资源及馆内服务等）"
+)
+
 DEFAULT_GRAY_ENROLL_KEYWORD = ""
 
 GRAY_ENROLL_ADDED_REPLY = (
@@ -38,7 +43,7 @@ _URL_ONLY_RE = re.compile(
 )
 _WECHAT_EMOJI_RE = re.compile(r"(?:\[[^\]]{1,12}\]|/::?[A-Za-z)!$]{1,4})")
 
-_INVALID_EXACT_TOKENS = frozenset(
+_GREETING_EXACT_TOKENS = frozenset(
     {
         "你好",
         "您好",
@@ -52,6 +57,12 @@ _INVALID_EXACT_TOKENS = frozenset(
         "hi",
         "hello",
         "hey",
+        "哈喽",
+    }
+)
+
+_INVALID_EXACT_TOKENS = frozenset(
+    {
         "test",
         "testing",
         "测试",
@@ -66,7 +77,6 @@ _INVALID_EXACT_TOKENS = frozenset(
         "嗯嗯",
         "哦",
         "哦哦",
-        "哈喽",
         "1",
         "0",
     }
@@ -199,7 +209,7 @@ def is_reader_closing_ack(text: str) -> bool:
 class FilterDecision:
     """Outcome of classifying one inbound WeChat message or event."""
 
-    category: str  # emergency | feedback | gray_enroll | unsupported | question | invalid
+    category: str  # emergency | feedback | greeting | gray_enroll | unsupported | question | invalid
     reason: str
     normalized_text: str
 
@@ -293,6 +303,9 @@ def classify_message(
     enroll_target = _normalize_keyword(gray_enroll_keyword)
     if enroll_target and _normalize_keyword(without_emoji) == enroll_target:
         return FilterDecision(category="gray_enroll", reason="gray_allowlist_keyword", normalized_text=trimmed_text)
+
+    if core_token in _GREETING_EXACT_TOKENS:
+        return FilterDecision(category="greeting", reason="reader_greeting", normalized_text=trimmed_text)
 
     if core_token in _INVALID_EXACT_TOKENS or is_reader_closing_ack(without_emoji):
         return FilterDecision(category="invalid", reason="noise_or_greeting", normalized_text=trimmed_text)

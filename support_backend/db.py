@@ -97,7 +97,7 @@ _ROUTING_STAFF_FALLBACK = frozenset(
 )
 _AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL = (
     "'preset_exact', 'preset_decision', 'tier2_short', 'tier2_long', "
-    "'clarify', 'fallback_unknown', 'triage_reply'"
+    "'clarify', 'greeting', 'vague_complaint', 'fallback_unknown', 'triage_reply'"
 )
 _AUTO_REPLY_CASE_TRIGGER_KINDS_SQL = (
     "'emergency', 'fallback_staff', 'fallback_clarify_limit', "
@@ -118,6 +118,7 @@ _INBOX_AUTO_REPLY_MATCH_SQL = (
     f"OR (ie.staff_case_id IS NULL AND ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id AND o.created_at_epoch >= ie.received_at_epoch AND NOT EXISTS (SELECT 1 FROM staff_cases sc WHERE sc.case_id = o.trigger_ref_id AND sc.account_id = o.account_id AND sc.reader_id = o.reader_id AND sc.created_at_epoch <= o.created_at_epoch AND sc.updated_at_epoch >= ie.received_at_epoch)) "
     "OR (ie.feedback_id IS NOT NULL AND o.trigger_kind = 'feedback' AND o.trigger_ref_id = ie.feedback_id) "
     "OR (o.trigger_kind = 'gray_enroll' AND o.trigger_ref_id = ie.seq)"
+    "OR (o.trigger_kind = 'greeting' AND ie.batch_id IS NULL AND o.trigger_ref_id = ie.seq)"
     ")"
 )
 
@@ -2691,6 +2692,7 @@ class SupportStore:
             filter_counts: dict[str, int] = {
                 "question": 0,
                 "feedback": 0,
+                "greeting": 0,
                 "invalid": 0,
                 "unsupported": 0,
                 "emergency": 0,
@@ -2988,6 +2990,8 @@ class SupportStore:
                 "fallback_case_followup": ("降级续接原工单", "ochre"),
                 "reopened_closed_case_followup": ("追问重开原工单", "ochre"),
                 "clarify_limit_fallback": ("澄清上限兜底", "ochre"),
+                "decision_greeting": ("智能问候", "good"),
+                "decision_vague_complaint": ("模糊抱怨引导", "ochre"),
                 "decision_unknown_fallback": ("超范围兜底", "ochre"),
                 "tier2_fallback": ("检索无据兜底", "ochre"),
                 "tier2_error_fallback": ("检索异常兜底", "urgent"),
