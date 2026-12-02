@@ -154,6 +154,22 @@ class PresetsAndKnowledgeTests(unittest.TestCase):
         self.assertNotIn("fake.example", long_out)
         self.assertIn("具体请参考 https://www.lib.stu.edu.cn/article-11.html 下的「预约图书」节。", long_out)
 
+    def test_strip_model_urls_preserves_adjacent_chinese_text(self):
+        from support_backend.knowledge import strip_model_urls
+
+        self.assertEqual(
+            strip_model_urls("详见https://fake.example/123，请携带校园卡办理"),
+            "详见[链接已核对省略]，请携带校园卡办理",
+        )
+        self.assertEqual(
+            strip_model_urls("访问www.fake.example/path了解详情"),
+            "访问[链接已核对省略]了解详情",
+        )
+        self.assertEqual(
+            strip_model_urls("（详见 https://fake.example/guide?a=1&b=2）。"),
+            "（详见 [链接已核对省略]）。",
+        )
+
 
 class SystemOneClientLoopbackTests(unittest.TestCase):
     def test_url_normalization(self):
@@ -221,6 +237,88 @@ class SystemOneClientLoopbackTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_systemone_ssrf_dns_pinning_allow_private_and_http_exception(self):
+        import http.client
+        import socket
+        from support_backend.decision_client import DecisionClientError
+
+        q = {"route": {"type": "choice", "instructions": "r", "criteria": {"public_qa": "qa"}}}
+
+        # 1) DNS rebinding to loopback is blocked at connection time when allow_private=False.
+        rebind_client = SystemOneClient(
+            base_url="https://rebind.example.com",
+            api_key="test-key",
+            allow_private=False,
+        )
+        fake_loopback_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+        with (
+            patch("support_backend.shared.socket.getaddrinfo", return_value=fake_loopback_dns),
+            patch("support_backend.shared.socket.create_connection") as mock_connect,
+        ):
+            with self.assertRaises(DecisionClientError) as ctx_ssrf:
+                rebind_client.evaluate(state="hello", questions=q)
+        self.assertTrue(ctx_ssrf.exception.reason_code.startswith("transport_"))
+        mock_connect.assert_not_called()
+
+        # 2) Metadata IP is blocked even when allow_private=True.
+        priv_rebind_client = SystemOneClient(
+            base_url="https://meta.example.com",
+            api_key="test-key",
+            allow_private=True,
+        )
+        fake_meta_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))]
+        with (
+            patch("support_backend.shared.socket.getaddrinfo", return_value=fake_meta_dns),
+            patch("support_backend.shared.socket.create_connection") as mock_meta_connect,
+        ):
+            with self.assertRaises(DecisionClientError) as ctx_meta:
+                priv_rebind_client.evaluate(state="hello", questions=q)
+        self.assertTrue(ctx_meta.exception.reason_code.startswith("transport_"))
+        mock_meta_connect.assert_not_called()
+
+        # 3) Explicit allow_private=True succeeds against loopback even if env disables private URLs.
+        class OkHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                encoded = json.dumps({"answers": {"route": {"choice": "public_qa", "confidence": 0.9}}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), OkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.dict(os.environ, {"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "0"}, clear=False):
+                priv_client = SystemOneClient(
+                    base_url=f"http://127.0.0.1:{port}",
+                    api_key="test-key",
+                    allow_private=True,
+                )
+                answers, _ = priv_client.evaluate(state="hello", questions=q)
+                self.assertEqual(answers["route"].choice, "public_qa")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 4) http.client.HTTPException (IncompleteRead / BadStatusLine) maps to DecisionClientError.
+        for exc_obj, expected_code in (
+            (http.client.IncompleteRead(b"partial"), "transport_IncompleteRead"),
+            (http.client.BadStatusLine("garbage"), "transport_BadStatusLine"),
+        ):
+            with patch("support_backend.decision_client._NO_REDIRECT_OPENER.open", side_effect=exc_obj):
+                with self.assertRaises(DecisionClientError) as ctx_http:
+                    rebind_client.evaluate(state="hello", questions=q)
+            self.assertEqual(ctx_http.exception.reason_code, expected_code)
 
 
 class Step3OrchestrationTests(unittest.TestCase):
@@ -3387,6 +3485,310 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             lr1, lr2 = lf1.result(timeout=5.0), lf2.result(timeout=5.0)
         self.assertEqual(lr1.outcome, "answered")
         self.assertEqual(lr2.outcome, "answered")
+
+    def test_tier2_query_drops_empty_markdown_link_and_non_finite_scores(self):
+        from types import SimpleNamespace
+        from support_backend.knowledge import Tier2KnowledgeResponder
+
+        class _StubNode:
+            def __init__(self, title: str, body: str) -> None:
+                self.metadata = {
+                    "doc_title": title,
+                    "section_title": "测试章节",
+                    "source": "https://www.lib.stu.edu.cn/test",
+                    "header_path": "/测试章节/",
+                }
+                self._body = body
+
+            def get_content(self) -> str:
+                return self._body
+
+        # 1) Empty Markdown link answer strips to empty -> MUST become outcome='unsupported'.
+        class _EmptyLinkLLM:
+            def chat(self, messages, **kwargs):
+                return SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=json.dumps(
+                            {
+                                "outcome": "answered",
+                                "source_index": 1,
+                                "short_conclusion": "[   ](https://fake.example/1)",
+                                "answer": "[ ](https://fake.example/1)",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+
+        t2 = Tier2KnowledgeResponder.__new__(Tier2KnowledgeResponder)
+        t2._lock = threading.Lock()
+        t2._model_router = None
+        t2._index = None
+        t2._retriever = SimpleNamespace(
+            retrieve=lambda _q: [SimpleNamespace(node=_StubNode("文档A", "正文内容"), score=0.88)]
+        )
+        t2._llm = _EmptyLinkLLM()
+        t2.top_k = 4
+        t2.min_score = 0.2
+        t2.long_threshold = 220
+
+        res_empty = t2.query("测试空链接")
+        self.assertEqual(res_empty.outcome, "unsupported")
+        self.assertEqual(res_empty.reply_text, "")
+
+        # 2) NaN / +Inf / -Inf scores are excluded from selected and recorded as None in debug logs.
+        logged_details: list[dict[str, object]] = []
+
+        def _capture_debug(category, event, summary, **kwargs):
+            if event == "tier2.retrieved":
+                logged_details.append(kwargs["detail"])
+
+        t2._retriever = SimpleNamespace(
+            retrieve=lambda _q: [
+                SimpleNamespace(node=_StubNode("NaN文档", "坏分数"), score=float("nan")),
+                SimpleNamespace(node=_StubNode("Inf文档", "正无穷"), score=float("inf")),
+                SimpleNamespace(node=_StubNode("NegInf文档", "负无穷"), score=float("-inf")),
+            ]
+        )
+        with patch("support_backend.knowledge.log_debug", side_effect=_capture_debug):
+            res_all_bad = t2.query("测试非有限分数")
+        self.assertEqual(res_all_bad.outcome, "unsupported")
+        self.assertEqual(len(logged_details), 1)
+        self.assertEqual(logged_details[0]["passed_count"], 0)
+        for cand in logged_details[0]["candidates"]:
+            self.assertIsNone(cand["score"])
+            self.assertFalse(cand["passed"])
+        # Strict JSON serialization MUST succeed (no NaN/Infinity tokens).
+        json.dumps(logged_details[0], allow_nan=False)
+
+        # Mixed finite + non-finite: only the finite score >= min_score enters context.
+        seen_prompts: list[str] = []
+
+        class _RecordingLLM:
+            def chat(self, messages, **kwargs):
+                seen_prompts.append(messages[0].content)
+                return SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=json.dumps(
+                            {
+                                "outcome": "answered",
+                                "source_index": 1,
+                                "short_conclusion": "有效答案。",
+                                "answer": "有效答案。",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                )
+
+        t2._llm = _RecordingLLM()
+        t2._retriever = SimpleNamespace(
+            retrieve=lambda _q: [
+                SimpleNamespace(node=_StubNode("Inf文档", "不应进入上下文"), score=float("inf")),
+                SimpleNamespace(node=_StubNode("正常文档", "正常正文内容"), score=0.75),
+            ]
+        )
+        logged_details.clear()
+        with patch("support_backend.knowledge.log_debug", side_effect=_capture_debug):
+            res_mixed = t2.query("测试混合分数")
+        self.assertEqual(res_mixed.outcome, "answered")
+        self.assertEqual(logged_details[0]["passed_count"], 1)
+        self.assertIsNone(logged_details[0]["candidates"][0]["score"])
+        self.assertFalse(logged_details[0]["candidates"][0]["passed"])
+        self.assertEqual(logged_details[0]["candidates"][1]["score"], 0.75)
+        self.assertTrue(logged_details[0]["candidates"][1]["passed"])
+        self.assertNotIn("不应进入上下文", seen_prompts[0])
+        self.assertIn("正常正文内容", seen_prompts[0])
+
+    def test_legacy_knowledge_clients_use_ssrf_safe_no_redirect_httpx_and_close(self):
+        from unittest.mock import MagicMock
+        import httpx
+        from support_backend.knowledge import KnowledgeApiConfig, Tier2KnowledgeResponder, _build_embed_model
+        from support_backend.shared import SSRFBlockedError
+
+        redirect_hits: list[str] = []
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                redirect_hits.append(self.path)
+                if "redirect" in self.path:
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/leaked")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1) _build_embed_model attaches a non-redirecting SSRF-safe httpx.Client.
+            cfg_block = KnowledgeApiConfig(
+                embedding_api_base=f"http://127.0.0.1:{port}/v1",
+                embedding_api_key="sk-test",
+                embedding_model="emb-1",
+                allow_private=False,
+            )
+            emb_block = _build_embed_model(cfg_block, timeout_seconds=2.0)
+            self.assertIsInstance(emb_block._http_client, httpx.Client)
+            self.assertFalse(emb_block._http_client.follow_redirects)
+            try:
+                with self.assertRaises(SSRFBlockedError):
+                    emb_block.get_query_embedding("ssrf test")
+                self.assertEqual(redirect_hits, [])
+            finally:
+                emb_block._http_client.close()
+
+            # 2) Redirects are refused even when allow_private=True.
+            cfg_redir = KnowledgeApiConfig(
+                embedding_api_base=f"http://127.0.0.1:{port}/redirect",
+                embedding_api_key="sk-test",
+                embedding_model="emb-1",
+                allow_private=True,
+            )
+            emb_redir = _build_embed_model(cfg_redir, timeout_seconds=2.0)
+            try:
+                with self.assertRaises(Exception):
+                    emb_redir.get_query_embedding("redirect test")
+                self.assertEqual(redirect_hits, ["/redirect/embeddings"])
+            finally:
+                emb_redir._http_client.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 3) Legacy Tier2KnowledgeResponder (model_router=None) passes SSRF-safe httpx.Client
+        #    to BOTH OpenAILikeEmbedding and OpenAILike, and close() closes both cleanly.
+        idx_dir = Path(self.tmpdir.name) / "legacy_idx"
+        idx_dir.mkdir()
+        (idx_dir / "docstore.json").write_text("{}", encoding="utf-8")
+        legacy_env = {
+            "RAG_EMBEDDING_API_BASE": "https://embed.example.com/v1",
+            "RAG_EMBEDDING_API_KEY": "sk-emb",
+            "RAG_EMBEDDING_MODEL": "emb-model",
+            "RAG_LLM_API_BASE": "https://llm.example.com/v1",
+            "RAG_LLM_API_KEY": "sk-llm",
+            "RAG_LLM_MODEL": "llm-model",
+        }
+        fake_index = MagicMock()
+        fake_index.as_retriever.return_value = MagicMock()
+        with (
+            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
+            patch("llama_index.core.load_index_from_storage", return_value=fake_index),
+        ):
+            t2_legacy = Tier2KnowledgeResponder(index_dir=idx_dir, env=legacy_env, model_router=None)
+        emb_client = t2_legacy._embed_model._http_client
+        llm_client = t2_legacy._llm._http_client
+        self.assertIsInstance(emb_client, httpx.Client)
+        self.assertIsInstance(llm_client, httpx.Client)
+        self.assertFalse(emb_client.follow_redirects)
+        self.assertFalse(llm_client.follow_redirects)
+        self.assertFalse(emb_client.is_closed)
+        self.assertFalse(llm_client.is_closed)
+        t2_legacy.close()
+        self.assertTrue(emb_client.is_closed)
+        self.assertTrue(llm_client.is_closed)
+
+    def test_prepare_nltk_data_cache_populates_empty_or_partial_dir_and_rejects_symlink_or_unowned(self):
+        import stat
+        from support_backend.knowledge import KnowledgeError, _prepare_nltk_data_cache
+
+        root = Path(self.tmpdir.name) / "nltk_cases"
+        root.mkdir()
+
+        # 1) Pre-existing EMPTY dir is populated with both resources and restrictive perms.
+        empty_dir = root / "empty_cache"
+        empty_dir.mkdir(mode=0o700)
+        _prepare_nltk_data_cache(empty_dir)
+        self.assertTrue((empty_dir / "corpora/stopwords/english").is_file())
+        self.assertTrue((empty_dir / "tokenizers/punkt_tab/english").is_dir())
+        self.assertEqual(stat.S_IMODE(empty_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((empty_dir / "corpora/stopwords/english").stat().st_mode), 0o600)
+
+        # 2) Pre-existing PARTIAL dir (unrelated file + empty punkt_tab subdir) gets missing resources copied.
+        partial_dir = root / "partial_cache"
+        (partial_dir / "tokenizers/punkt_tab").mkdir(parents=True)
+        marker = partial_dir / "keep_me.txt"
+        marker.write_text("keep", encoding="utf-8")
+        _prepare_nltk_data_cache(partial_dir)
+        self.assertTrue(marker.is_file())
+        self.assertTrue((partial_dir / "corpora/stopwords/english").is_file())
+        self.assertTrue((partial_dir / "tokenizers/punkt_tab/english").is_dir())
+        self.assertEqual(stat.S_IMODE((partial_dir / "corpora/stopwords").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((partial_dir / "tokenizers/punkt_tab").stat().st_mode), 0o700)
+
+        # 3) Symlink (both valid target and dangling) MUST be rejected with nltk_cache_unowned.
+        sym_real = root / "sym_real"
+        sym_real.symlink_to(empty_dir)
+        with self.assertRaises(KnowledgeError) as ctx_sym1:
+            _prepare_nltk_data_cache(sym_real)
+        self.assertEqual(ctx_sym1.exception.code, "nltk_cache_unowned")
+
+        sym_dangling = root / "sym_dangling"
+        sym_dangling.symlink_to(root / "nonexistent_target")
+        with self.assertRaises(KnowledgeError) as ctx_sym2:
+            _prepare_nltk_data_cache(sym_dangling)
+        self.assertEqual(ctx_sym2.exception.code, "nltk_cache_unowned")
+
+        # 4) Existing directory whose st_uid != os.geteuid() MUST be rejected with nltk_cache_unowned.
+        unowned_dir = root / "unowned_empty"
+        unowned_dir.mkdir(mode=0o700)
+        with patch("support_backend.knowledge.os.geteuid", return_value=os.geteuid() + 1):
+            with self.assertRaises(KnowledgeError) as ctx_uid:
+                _prepare_nltk_data_cache(unowned_dir)
+        self.assertEqual(ctx_uid.exception.code, "nltk_cache_unowned")
+
+    def test_reload_knowledge_index_respects_tier2_enabled_false(self):
+        from unittest.mock import MagicMock
+
+        root = Path(self.tmpdir.name)
+        baseline_dir = root / "baseline_idx"
+        runtime_dir = root / "runtime_idx"
+        new_dir = root / "new_idx"
+        for d in (baseline_dir, runtime_dir, new_dir):
+            d.mkdir()
+            (d / "docstore.json").write_text("{}", encoding="utf-8")
+
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            # Cold responder (knowledge_responder=None) with tier2_enabled=False
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                knowledge_responder=None,
+                baseline_index_dir=baseline_dir,
+                runtime_index_dir=runtime_dir,
+                tier2_enabled=False,
+            )
+            with patch(
+                "support_backend.responder.Tier2KnowledgeResponder",
+                side_effect=AssertionError("Tier2KnowledgeResponder must not be constructed when tier2_enabled=False"),
+            ):
+                # Reloading baseline_dir preserves existing distinct runtime_index_dir.
+                self.assertTrue(responder.reload_knowledge_index(baseline_dir))
+                self.assertEqual(responder.runtime_index_dir, runtime_dir)
+                self.assertIsNone(responder.knowledge_responder)
+
+                # Reloading a new runtime dir updates runtime_index_dir without constructing Tier 2.
+                self.assertTrue(responder.reload_knowledge_index(new_dir))
+                self.assertEqual(responder.runtime_index_dir, new_dir)
+                self.assertIsNone(responder.knowledge_responder)
+
+            # Warm responder (existing stub knowledge_responder) with tier2_enabled=False also skips reload_from_dir.
+            stub_t2 = MagicMock()
+            responder.knowledge_responder = stub_t2
+            self.assertTrue(responder.reload_knowledge_index(runtime_dir))
+            self.assertEqual(responder.runtime_index_dir, runtime_dir)
+            stub_t2.reload_from_dir.assert_not_called()
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":

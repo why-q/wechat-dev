@@ -103,6 +103,7 @@ class SupportPipeline:
         self._triage_sem_loop: asyncio.AbstractEventLoop | None = None
         self._active_tasks: dict[int, tuple[int, asyncio.Task[None]]] = {}
         self._draining_tasks: set[asyncio.Task[None]] = set()
+        self._pending_promoted_batches: set[int] = set()
         self._last_purge_epoch: float = 0.0
         self._last_stale_recovery_epoch: float = 0.0
 
@@ -315,6 +316,7 @@ class SupportPipeline:
         self._scheduler_task = None
         self._active_tasks.clear()
         self._draining_tasks.clear()
+        self._pending_promoted_batches.clear()
         self._wakeup = None
         self._loop = None
 
@@ -669,6 +671,8 @@ class SupportPipeline:
         now_epoch = self.store.now()
         respawned = 0
         for batch in pending:
+            if batch.batch_id in self._pending_promoted_batches:
+                continue
             existing = self._active_tasks.get(batch.batch_id)
             if existing is not None:
                 current_gen, task = existing
@@ -829,6 +833,8 @@ class SupportPipeline:
                 )
                 return
 
+            if promoted is not None:
+                self._pending_promoted_batches.add(promoted.batch_id)
             try:
                 await self._dispatch_flushed_outcome(
                     committed,
@@ -838,6 +844,7 @@ class SupportPipeline:
                 )
             finally:
                 if promoted is not None:
+                    self._pending_promoted_batches.discard(promoted.batch_id)
                     log_info(
                         "pipeline",
                         "batch.queued_promoted",

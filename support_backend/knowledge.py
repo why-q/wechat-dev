@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -18,7 +19,7 @@ from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
 from .model_config import CHAT_COMPATIBLE_PROTOCOLS, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .presets import split_frontmatter
 from .runtime_logs import log_debug, log_warning
-from .shared import extract_json_object, validate_http_base_url
+from .shared import build_ssrf_safe_httpx_client, extract_json_object, validate_http_base_url
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -31,7 +32,7 @@ DEFAULT_RAG_TIMEOUT_SECONDS = 25.0
 
 _HEADING_LINE_RE = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*$")
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
-_RAW_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_RAW_URL_RE = re.compile(r"(?:https?://|www\.)[A-Za-z0-9._~:/?#\[\]@!$&'+,;=%-]+", re.IGNORECASE)
 
 
 class KnowledgeError(RuntimeError):
@@ -60,6 +61,7 @@ class KnowledgeApiConfig:
     llm_model: str | None = None
     use_router_embedding: bool = False
     embed_signature: tuple[tuple[str, str, str, str], ...] = ()
+    allow_private: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +350,7 @@ def load_knowledge_api_config(env: Mapping[str, str], *, require_llm: bool) -> K
         llm_model=env.get("RAG_LLM_MODEL", "").strip() or None,
         use_router_embedding=False,
         embed_signature=(("env", embed_base, api_key, model_name),),
+        allow_private=allow_private,
     )
 
 
@@ -400,6 +403,7 @@ def _resolve_knowledge_config(
                 embedding_model=primary_model,
                 use_router_embedding=True,
                 embed_signature=tuple(validated_sig),
+                allow_private=allow_private,
             )
         if _is_explicit_file_config_active(model_router):
             raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用")
@@ -472,6 +476,27 @@ def _get_router_embedding_class() -> type[Any]:
         return _ROUTER_EMBEDDING_CLASS
 
 
+def _extract_legacy_http_client(obj: Any) -> Any | None:
+    """Return the underlying real httpx.Client attached to a legacy LlamaIndex client, if any."""
+    client = getattr(obj, "_http_client", None)
+    if client is None:
+        return None
+    try:
+        import httpx
+    except ModuleNotFoundError:
+        return None
+    return client if isinstance(client, httpx.Client) else None
+
+
+def _close_http_client_quietly(client: Any | None) -> None:
+    if client is None:
+        return
+    try:
+        client.close()
+    except Exception:
+        pass
+
+
 def _build_embed_model(
     config: KnowledgeApiConfig,
     *,
@@ -495,13 +520,30 @@ def _build_embed_model(
     except ModuleNotFoundError:
         raise KnowledgeError("llamaindex_missing", "缺少 llama_index 依赖") from None
 
-    return OpenAILikeEmbedding(
-        model_name=config.embedding_model,
-        api_base=config.embedding_api_base,
-        api_key=config.embedding_api_key,
+    http_client = build_ssrf_safe_httpx_client(
         timeout=timeout_seconds,
-        max_retries=0,
+        allow_private=config.allow_private,
     )
+    try:
+        return OpenAILikeEmbedding(
+            model_name=config.embedding_model,
+            api_base=config.embedding_api_base,
+            api_key=config.embedding_api_key,
+            timeout=timeout_seconds,
+            max_retries=0,
+            http_client=http_client,
+        )
+    except Exception:
+        _close_http_client_quietly(http_client)
+        raise
+
+
+def _check_owned_non_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise KnowledgeError("nltk_cache_unowned", "NLTK 本地缓存目录属主与当前进程不一致")
+    info = path.lstat()
+    if info.st_uid != os.geteuid():
+        raise KnowledgeError("nltk_cache_unowned", "NLTK 本地缓存目录属主与当前进程不一致")
 
 
 def _prepare_nltk_data_cache(cache_dir: Path | None = None) -> None:
@@ -518,25 +560,40 @@ def _prepare_nltk_data_cache(cache_dir: Path | None = None) -> None:
         default_cache = Path(__file__).resolve().parents[1] / "rag-poc" / ".cache" / "nltk_data"
         resolved_dir = (
             default_cache
-            if default_cache.exists() and default_cache.lstat().st_uid == os.geteuid()
+            if default_cache.exists()
+            and not default_cache.is_symlink()
+            and default_cache.lstat().st_uid == os.geteuid()
             else Path(tempfile.gettempdir()) / f"wechat-support-nltk-{os.geteuid()}"
         )
 
     package_cache = Path(core_utils.__file__).resolve().parent / "_static" / "nltk_cache"
-    resources = (Path("corpora/stopwords"), Path("tokenizers/punkt_tab"))
+    resources: tuple[tuple[Path, Path, bool], ...] = (
+        (Path("corpora/stopwords"), Path("corpora/stopwords/english"), False),
+        (Path("tokenizers/punkt_tab"), Path("tokenizers/punkt_tab/english"), True),
+    )
 
-    needs_copy = not (resolved_dir / "corpora/stopwords/english").is_file() or not (
-        resolved_dir / "tokenizers/punkt_tab/english"
-    ).is_dir()
+    def _resource_ready(base: Path, sentinel: Path, expect_dir: bool) -> bool:
+        target = base / sentinel
+        return target.is_dir() if expect_dir else target.is_file()
+
+    if resolved_dir.is_symlink():
+        raise KnowledgeError("nltk_cache_unowned", "NLTK 本地缓存目录属主与当前进程不一致")
+
+    needs_copy = any(
+        not _resource_ready(resolved_dir, sentinel, expect_dir)
+        for _, sentinel, expect_dir in resources
+    )
     if not needs_copy:
-        info = resolved_dir.lstat()
-        if info.st_uid != os.geteuid():
-            raise KnowledgeError("nltk_cache_unowned", "NLTK 本地缓存目录属主与当前进程不一致")
+        _check_owned_non_symlink(resolved_dir)
     else:
+        if resolved_dir.exists():
+            _check_owned_non_symlink(resolved_dir)
+            if not resolved_dir.is_dir():
+                raise KnowledgeError("nltk_cache_unowned", "NLTK 本地缓存目录属主与当前进程不一致")
         resolved_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix=".nltk-data-", dir=resolved_dir.parent))
         try:
-            for rel in resources:
+            for rel, _, _ in resources:
                 src = package_cache / rel
                 dst = stage / rel
                 dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -545,7 +602,54 @@ def _prepare_nltk_data_cache(cache_dir: Path | None = None) -> None:
                 item.chmod(0o700 if item.is_dir() else 0o600)
             stage.chmod(0o700)
             if not resolved_dir.exists():
-                stage.rename(resolved_dir)
+                try:
+                    stage.rename(resolved_dir)
+                except OSError:
+                    pass
+            if stage.exists():
+                _check_owned_non_symlink(resolved_dir)
+                try:
+                    resolved_dir.rmdir()
+                except OSError:
+                    pass
+                if not resolved_dir.exists():
+                    stage.rename(resolved_dir)
+                else:
+                    for rel, sentinel, expect_dir in resources:
+                        if _resource_ready(resolved_dir, sentinel, expect_dir):
+                            continue
+                        stage_rel = stage / rel
+                        target_rel = resolved_dir / rel
+                        cur = resolved_dir
+                        for part in rel.parent.parts:
+                            cur = cur / part
+                            if cur.is_symlink():
+                                raise KnowledgeError("nltk_cache_unowned", "NLTK 本地缓存目录属主与当前进程不一致")
+                            if cur.exists():
+                                _check_owned_non_symlink(cur)
+                                if not cur.is_dir():
+                                    raise KnowledgeError("nltk_cache_unowned", "NLTK 本地缓存目录属主与当前进程不一致")
+                            else:
+                                cur.mkdir(mode=0o700)
+                                cur.chmod(0o700)
+                        if target_rel.is_symlink():
+                            raise KnowledgeError("nltk_cache_unowned", "NLTK 本地缓存目录属主与当前进程不一致")
+                        if target_rel.exists():
+                            _check_owned_non_symlink(target_rel)
+                            if not target_rel.is_dir():
+                                raise KnowledgeError("nltk_cache_unowned", "NLTK 本地缓存目录属主与当前进程不一致")
+                            shutil.copytree(
+                                stage_rel,
+                                target_rel,
+                                symlinks=False,
+                                copy_function=shutil.copyfile,
+                                dirs_exist_ok=True,
+                            )
+                            for item in target_rel.rglob("*"):
+                                item.chmod(0o700 if item.is_dir() else 0o600)
+                            target_rel.chmod(0o700)
+                        else:
+                            stage_rel.rename(target_rel)
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
@@ -598,6 +702,7 @@ def build_tier2_index(
         model_router=model_router,
         timeout_seconds=DEFAULT_RAG_TIMEOUT_SECONDS,
     )
+    embed_http_client = _extract_legacy_http_client(embed_model)
     nodes = [
         TextNode(
             text=item.text,
@@ -638,6 +743,8 @@ def build_tier2_index(
     else:
         if backup_dir is not None and backup_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)
+    finally:
+        _close_http_client_quietly(embed_http_client)
 
     doc_files = len({item.file_name for item in previews})
     return doc_files, len(nodes)
@@ -667,6 +774,16 @@ def format_grounded_answer(
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return extract_json_object(raw_text)
+
+
+def _coerce_finite_score(raw_score: object) -> float | None:
+    if raw_score is None or isinstance(raw_score, bool):
+        return None
+    try:
+        val = float(raw_score)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
 
 
 def _is_real_index(obj: Any) -> bool:
@@ -725,22 +842,39 @@ class Tier2KnowledgeResponder:
             model_router=model_router,
             timeout_seconds=timeout_seconds,
         )
-        if model_router is None:
-            llm: Any = OpenAILike(
-                model=config.llm_model or "",
-                api_base=config.llm_api_base,
-                api_key=config.llm_api_key,
-                is_chat_model=True,
-                is_function_calling_model=False,
-                timeout=timeout_seconds,
-                max_retries=0,
-            )
-            Settings.llm = llm
-        else:
-            llm = None
-        Settings.embed_model = embed_model
-        storage_context = StorageContext.from_defaults(persist_dir=str(self.index_dir))
-        index = load_index_from_storage(storage_context, embed_model=embed_model)
+        legacy_http_clients: list[Any] = []
+        embed_http_client = _extract_legacy_http_client(embed_model)
+        if embed_http_client is not None:
+            legacy_http_clients.append(embed_http_client)
+        try:
+            if model_router is None:
+                llm_http_client = build_ssrf_safe_httpx_client(
+                    timeout=timeout_seconds,
+                    allow_private=config.allow_private,
+                )
+                legacy_http_clients.append(llm_http_client)
+                llm: Any = OpenAILike(
+                    model=config.llm_model or "",
+                    api_base=config.llm_api_base,
+                    api_key=config.llm_api_key,
+                    is_chat_model=True,
+                    is_function_calling_model=False,
+                    timeout=timeout_seconds,
+                    max_retries=0,
+                    http_client=llm_http_client,
+                )
+                Settings.llm = llm
+            else:
+                llm = None
+            Settings.embed_model = embed_model
+            storage_context = StorageContext.from_defaults(persist_dir=str(self.index_dir))
+            index = load_index_from_storage(storage_context, embed_model=embed_model)
+            retriever = index.as_retriever(similarity_top_k=self.top_k)
+        except Exception:
+            for client in legacy_http_clients:
+                _close_http_client_quietly(client)
+            raise
+        self._legacy_http_clients: list[Any] = legacy_http_clients
         self._embed_model = embed_model
         self._embed_signature: tuple[tuple[str, str, str, str], ...] | None = config.embed_signature
         self._router_version: int | None = (
@@ -749,8 +883,17 @@ class Tier2KnowledgeResponder:
             else None
         )
         self._index: Any = index if _is_real_index(index) else None
-        self._retriever = index.as_retriever(similarity_top_k=self.top_k)
+        self._retriever = retriever
         self._llm = llm
+
+    def close(self) -> None:
+        """Close any legacy httpx.Client instances created for non-router OpenAILike clients."""
+        with self._lock:
+            clients = list(getattr(self, "_legacy_http_clients", ()))
+            if hasattr(self, "_legacy_http_clients"):
+                self._legacy_http_clients.clear()
+        for client in clients:
+            _close_http_client_quietly(client)
 
     def reload_from_dir(self, index_dir: Path | None = None) -> None:
         """Thread-safely reload the vector retriever and refresh embedding config if changed."""
@@ -779,6 +922,7 @@ class Tier2KnowledgeResponder:
                 raise
             resolved_cfg = None
 
+        new_embed_client: Any | None = None
         if resolved_cfg is not None:
             candidate_sig = resolved_cfg.embed_signature
             current_version = (
@@ -794,16 +938,25 @@ class Tier2KnowledgeResponder:
                     model_router=router,
                     timeout_seconds=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
                 )
+                new_embed_client = _extract_legacy_http_client(embed_model)
                 new_sig = candidate_sig
                 new_version = current_version
 
         if embed_model is None:
             raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用")
 
-        storage_context = StorageContext.from_defaults(persist_dir=str(target))
-        index = load_index_from_storage(storage_context, embed_model=embed_model)
-        new_retriever = index.as_retriever(similarity_top_k=self.top_k)
+        try:
+            storage_context = StorageContext.from_defaults(persist_dir=str(target))
+            index = load_index_from_storage(storage_context, embed_model=embed_model)
+            new_retriever = index.as_retriever(similarity_top_k=self.top_k)
+        except Exception:
+            _close_http_client_quietly(new_embed_client)
+            raise
         with self._lock:
+            if new_embed_client is not None:
+                if not hasattr(self, "_legacy_http_clients"):
+                    self._legacy_http_clients = []
+                self._legacy_http_clients.append(new_embed_client)
             Settings.embed_model = embed_model
             self._embed_model = embed_model
             self._embed_signature = new_sig
@@ -892,6 +1045,11 @@ class Tier2KnowledgeResponder:
                 model_router=router,
                 timeout_seconds=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
             )
+            new_embed_client = _extract_legacy_http_client(new_embed)
+            if new_embed_client is not None:
+                if not hasattr(self, "_legacy_http_clients"):
+                    self._legacy_http_clients = []
+                self._legacy_http_clients.append(new_embed_client)
             try:
                 from llama_index.core import Settings
 
@@ -955,23 +1113,22 @@ class Tier2KnowledgeResponder:
                 detail_code=_safe_exc_code(exc),
             ) from None
 
-        selected = [
-            item
-            for item in retrieved
-            if getattr(item, "score", None) is not None and float(item.score) >= self.min_score
-        ]
+        selected: list[Any] = []
         candidates_meta: list[dict[str, Any]] = []
         for item in retrieved:
             node = getattr(item, "node", item)
             meta = getattr(node, "metadata", {}) or {}
-            raw_score = getattr(item, "score", None)
-            score_val = round(float(raw_score), 4) if raw_score is not None else None
+            finite_score = _coerce_finite_score(getattr(item, "score", None))
+            passed = finite_score is not None and finite_score >= self.min_score
+            if passed:
+                selected.append(item)
+            score_val = round(finite_score, 4) if finite_score is not None else None
             candidates_meta.append(
                 {
                     "doc_title": str(meta.get("doc_title") or meta.get("file_name") or "公开资料"),
                     "section_title": str(meta.get("section_title") or meta.get("header_path") or "正文"),
                     "score": score_val,
-                    "passed": score_val is not None and score_val >= self.min_score,
+                    "passed": passed,
                 }
             )
         log_debug(
@@ -1146,6 +1303,8 @@ class Tier2KnowledgeResponder:
             section_title=section_title,
             long_threshold=self.long_threshold,
         )
+        if not formatted.strip():
+            return _finish_synthesized(Tier2Result(outcome="unsupported"))
         return _finish_synthesized(
             Tier2Result(
                 outcome="answered",

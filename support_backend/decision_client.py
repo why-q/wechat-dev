@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.client import HTTPException
 import json
 import math
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener
+from urllib.request import Request as URLRequest
 
-from .shared import validate_http_base_url
+from .shared import build_ssrf_safe_opener, validate_http_base_url
 
 
 DEFAULT_DECISION_MODEL = "decision-model-preview"
@@ -30,16 +31,7 @@ def _validate_timeout_seconds(timeout_seconds: object) -> float:
     return float(timeout_seconds)
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    """Refuse HTTP 3xx redirects so Authorization bearer tokens are never forwarded elsewhere."""
-
-    def http_error_302(self, req, fp, code, msg, headers):
-        raise HTTPError(req.full_url, code, "redirect_not_allowed", headers, fp)
-
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-
-_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
+_NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True)
 
 
 def _parse_retry_after_header(headers: Any) -> float | None:
@@ -163,6 +155,7 @@ class SystemOneClient:
         self.api_key = api_key.strip()
         self.model = model.strip() or DEFAULT_DECISION_MODEL
         self.timeout_seconds = validated_timeout
+        self._allow_private = allow_private
 
     def evaluate(
         self,
@@ -194,6 +187,7 @@ class SystemOneClient:
             },
             method="POST",
         )
+        req._ssrf_allow_private = self._allow_private
         started_at = time.monotonic()
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=effective_timeout) as resp:
@@ -212,7 +206,7 @@ class SystemOneClient:
                 status_code=exc.code,
                 retry_after=retry_after,
             ) from None
-        except (TimeoutError, OSError, URLError) as exc:
+        except (TimeoutError, OSError, URLError, HTTPException) as exc:
             reason = getattr(exc, "reason", None)
             if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) or "timed out" in str(exc).lower():
                 raise DecisionClientError("timeout") from None

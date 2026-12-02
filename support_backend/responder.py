@@ -180,6 +180,10 @@ class SupportResponder:
                 and self.runtime_index_dir is not None
                 and self.runtime_index_dir != self.baseline_index_dir
             )
+            if not self.tier2_enabled:
+                if not preserve_runtime_dir:
+                    self.runtime_index_dir = target
+                return True
             if self.knowledge_responder is not None and hasattr(self.knowledge_responder, "reload_from_dir"):
                 try:
                     self.knowledge_responder.reload_from_dir(target)
