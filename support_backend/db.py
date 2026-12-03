@@ -3426,7 +3426,7 @@ class SupportStore:
                 rph = ",".join("?" for _ in all_refs)
                 for orow in self._conn.execute(
                     f"""
-                    SELECT trigger_kind, trigger_ref_id, status, delivery_mode
+                    SELECT trigger_kind, trigger_ref_id, status, delivery_mode, content
                     FROM outbound_replies
                     WHERE trigger_ref_id IN ({rph})
                     ORDER BY reply_id ASC
@@ -3441,6 +3441,25 @@ class SupportStore:
                         "status": str(orow["status"] or ""),
                         "delivery_mode": str(orow["delivery_mode"] or ""),
                         "trigger_kind": tk,
+                        "content": str(orow["content"] or ""),
+                    }
+
+            cases_by_id: dict[int, dict[str, str]] = {}
+            if case_refs_set:
+                sorted_cases = sorted(case_refs_set)
+                cph = ",".join("?" for _ in sorted_cases)
+                for crow in self._conn.execute(
+                    f"""
+                    SELECT case_id, case_kind, status, summary
+                    FROM staff_cases
+                    WHERE case_id IN ({cph})
+                    """,
+                    sorted_cases,
+                ).fetchall():
+                    cases_by_id[int(crow["case_id"])] = {
+                        "case_kind": str(crow["case_kind"] or ""),
+                        "status": str(crow["status"] or ""),
+                        "summary": str(crow["summary"] or ""),
                     }
 
             def _lookup_outbound(
@@ -3452,7 +3471,7 @@ class SupportStore:
                 fb_val: int | None,
             ) -> dict[str, str]:
                 if filter_cat in ("invalid", "unsupported"):
-                    return {"status": "", "delivery_mode": "", "trigger_kind": ""}
+                    return {"status": "", "delivery_mode": "", "trigger_kind": "", "content": ""}
                 candidates: list[tuple[str, int]] = []
                 if filter_cat == "greeting":
                     candidates.append(("greeting", seq_val))
@@ -3493,7 +3512,7 @@ class SupportStore:
                     hit = outbound_by_kind_ref.get(key)
                     if hit is not None:
                         return hit
-                return {"status": "", "delivery_mode": "", "trigger_kind": ""}
+                return {"status": "", "delivery_mode": "", "trigger_kind": "", "content": ""}
 
             items: list[dict[str, Any]] = []
             for row in event_rows:
@@ -3527,12 +3546,22 @@ class SupportStore:
                 raw_content = str(row["content"] or "").strip()
                 if not raw_content and b_info is not None:
                     raw_content = b_info["merged_text"]
-                excerpt = truncate_notification_text(raw_content, limit=48) if include_content else ""
-                reply_excerpt = (
-                    truncate_notification_text(t_info["reply_preview"], limit=80)
-                    if (include_content and t_info is not None and t_info["reply_preview"])
-                    else ""
-                )
+                if include_content:
+                    message_text = truncate_notification_text(raw_content, limit=400)
+                    excerpt = truncate_notification_text(raw_content, limit=64)
+                    raw_reply = (
+                        t_info["reply_preview"]
+                        if (t_info is not None and t_info["reply_preview"])
+                        else out_info.get("content", "")
+                    )
+                    reply_text = truncate_notification_text(raw_reply, limit=480) if raw_reply else ""
+                    reply_excerpt = truncate_notification_text(raw_reply, limit=96) if raw_reply else ""
+                else:
+                    message_text = ""
+                    excerpt = ""
+                    reply_text = ""
+                    reply_excerpt = ""
+                case_info = cases_by_id.get(case_id) if case_id is not None else None
                 duration_ms: int | None = None
                 if t_info is not None:
                     if t_info["decision_duration_ms"] is not None:
@@ -3549,7 +3578,9 @@ class SupportStore:
                         "time_utc8": rec_dt.strftime("%m-%d %H:%M"),
                         "reader_tag": mask_reader_id(str(row["reader_id"] or "")),
                         "msg_type": str(row["msg_type"] or "text").strip().lower() or "text",
+                        "message_text": message_text,
                         "excerpt": excerpt,
+                        "reply_text": reply_text,
                         "reply_excerpt": reply_excerpt,
                         "filter_category": fcat,
                         "filter_reason": freason,
@@ -3565,10 +3596,16 @@ class SupportStore:
                         "decision_confidence": t_info["decision_confidence"] if t_info is not None else None,
                         "duration_ms": duration_ms,
                         "preset_id": t_info["preset_id"] if t_info is not None else "",
+                        "source_url": t_info["source_url"] if t_info is not None else "",
                         "section_title": t_info["section_title"] if t_info is not None else "",
                         "learned_rule_id": t_info["learned_rule_id"] if t_info is not None else None,
                         "clarified_already": t_info["clarified_already"] if t_info is not None else False,
                         "staff_case_id": case_id,
+                        "case_kind": case_info["case_kind"] if case_info is not None else "",
+                        "case_status": case_info["status"] if case_info is not None else "",
+                        "case_summary": truncate_notification_text(case_info["summary"], limit=80)
+                        if (include_content and case_info is not None and case_info["summary"])
+                        else "",
                         "feedback_id": fb_id,
                         "outbound_status": out_info["status"],
                         "outbound_mode": out_info["delivery_mode"],

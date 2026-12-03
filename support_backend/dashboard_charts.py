@@ -1153,12 +1153,7 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
     )
 
 
-def render_admin_overview(
-    analytics: dict[str, Any],
-    *,
-    reply_mode_text: str,
-    flow_panel_html: str = "",
-) -> str:
+def render_admin_overview(analytics: dict[str, Any], *, reply_mode_text: str) -> str:
     """Render the Admin KPI strip, reply mode banner, and 6-panel chart grid.
 
     Returns a pure HTML fragment (no ``<html>``/``<body>`` wrapper) so
@@ -1478,7 +1473,6 @@ def render_admin_overview(
     panel_triage = render_triage_audit_panel(recent_triage_runs)
     grid = (
         '<div class="dashboard-grid dashboard-grid--admin" aria-label="运营图表">'
-        f"{flow_panel_html}"
         f"{panel_trend}{panel_hourly}{panel_outcomes}"
         f"{panel_categories}{panel_routing}{panel_operations}"
         f"{panel_triage}"

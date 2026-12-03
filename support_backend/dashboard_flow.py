@@ -1,9 +1,10 @@
-"""Live airport-style message routing flight-map visualizer for /dashboard/admin.
+"""Standalone live airport-style message routing flight-map page for /dashboard/flow.
 
 Pure server-rendered HTML + inline SVG airspace topology with strict escaping,
 Reading Room CSS custom properties (Light/Dark/System theme compatible),
-zero inline event handlers, and a compact SHA-256 CSP-hashable progressive
-enhancement flight-animation script using safe DOM APIs only (never innerHTML).
+zero inline event handlers, zero cross-tab navigation jumps, rich in-place
+message details, live speed regulation, and a compact SHA-256 CSP-hashable
+progressive enhancement script using safe DOM APIs only (never innerHTML).
 """
 
 from __future__ import annotations
@@ -18,26 +19,34 @@ from .shared import escape_html
 
 _escape = escape_html
 
-FLOW_FEED_PATH: Final[str] = "/dashboard/admin/flow/feed"
+FLOW_PAGE_PATH: Final[str] = "/dashboard/flow"
+FLOW_FEED_PATH: Final[str] = "/dashboard/flow/feed"
 
-# SVG airspace coordinate space (wide 16:6.4 panoramic ATC radar proportion)
+SPEED_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("0.25", "0.25×"),
+    ("0.5", "0.5×"),
+    ("1", "1×"),
+    ("2", "2×"),
+    ("4", "4×"),
+)
+
+# SVG airspace coordinate space (wide panoramic ATC radar proportion)
 _SVG_W: Final[int] = 1120
 _SVG_H: Final[int] = 448
 
 # 5 vertical airspace sectors matching the message routing pipeline
 FLOW_SECTORS: Final[tuple[dict[str, Any], ...]] = (
-    {"code": "SEC-01", "label": "入站空域", "x0": 16, "x1": 146, "cx": 81},
-    {"code": "SEC-02", "label": "前置过滤", "x0": 146, "x1": 290, "cx": 218},
-    {"code": "SEC-03", "label": "调度与快道", "x0": 290, "x1": 520, "cx": 405},
-    {"code": "SEC-04", "label": "决策与检索", "x0": 520, "x1": 818, "cx": 669},
-    {"code": "SEC-05", "label": "处理方法闸口", "x0": 818, "x1": 1104, "cx": 961},
+    {"code": "01", "label": "入站空域", "x0": 16, "x1": 146, "cx": 81},
+    {"code": "02", "label": "前置过滤", "x0": 146, "x1": 290, "cx": 218},
+    {"code": "03", "label": "调度与快道", "x0": 290, "x1": 520, "cx": 405},
+    {"code": "04", "label": "决策与检索", "x0": 520, "x1": 818, "cx": 669},
+    {"code": "05", "label": "处理方法闸口", "x0": 818, "x1": 1104, "cx": 961},
 )
 
 # Intermediate routing hubs / waypoints
 FLOW_HUBS: Final[tuple[dict[str, Any], ...]] = (
     {
         "id": "inbound",
-        "code": "IN",
         "label": "微信入站",
         "sub": "云托管转发",
         "x": 80,
@@ -47,7 +56,6 @@ FLOW_HUBS: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "filter",
-        "code": "FLT",
         "label": "前置过滤",
         "sub": "规则分流",
         "x": 218,
@@ -57,7 +65,6 @@ FLOW_HUBS: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "scheduler",
-        "code": "SCH",
         "label": "合批调度",
         "sub": "抢占 / 合批",
         "x": 366,
@@ -68,7 +75,6 @@ FLOW_HUBS: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "tier1a",
-        "code": "T1A",
         "label": "Tier 1a 快道",
         "sub": "别名 / 自学习",
         "x": 462,
@@ -78,7 +84,6 @@ FLOW_HUBS: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "tier1b",
-        "code": "T1B",
         "label": "Tier 1b 决策",
         "sub": "路由 / 续接",
         "x": 576,
@@ -89,7 +94,6 @@ FLOW_HUBS: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "tier2",
-        "code": "T2",
         "label": "Tier 2 RAG",
         "sub": "0.* 向量检索",
         "x": 720,
@@ -103,7 +107,6 @@ FLOW_HUBS: Final[tuple[dict[str, Any], ...]] = (
 FLOW_GATES: Final[tuple[dict[str, Any], ...]] = (
     {
         "id": "gate_silent",
-        "code": "G1",
         "label": "静默过滤 / 结案",
         "sub": "噪音 · 非文本 · 致谢结案",
         "x": 866,
@@ -112,7 +115,6 @@ FLOW_GATES: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "gate_instant",
-        "code": "G2",
         "label": "零延迟直返",
         "sub": "问候 · 反馈 · 1.* 别名 · 自学习",
         "x": 866,
@@ -121,7 +123,6 @@ FLOW_GATES: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "gate_preset",
-        "code": "G3",
         "label": "预设与引导答复",
         "sub": "决策预设 · 问候与超范围引导",
         "x": 866,
@@ -130,7 +131,6 @@ FLOW_GATES: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "gate_rag",
-        "code": "G4",
         "label": "RAG 知识答复",
         "sub": "0.* 公开语料短答与长答引文",
         "x": 866,
@@ -139,7 +139,6 @@ FLOW_GATES: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "gate_clarify",
-        "code": "G5",
         "label": "单次澄清追问",
         "sub": "补齐条件 · 30 分钟上下文",
         "x": 866,
@@ -148,7 +147,6 @@ FLOW_GATES: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "gate_staff",
-        "code": "G6",
         "label": "馆员人工工单",
         "sub": "人工核查 · 工单续接 · 异常兜底",
         "x": 866,
@@ -157,7 +155,6 @@ FLOW_GATES: Final[tuple[dict[str, Any], ...]] = (
     },
     {
         "id": "gate_emergency",
-        "code": "G7",
         "label": "紧急热线直通",
         "sub": "紧急工单登记 + 热线直返",
         "x": 866,
@@ -169,12 +166,8 @@ FLOW_GATES: Final[tuple[dict[str, Any], ...]] = (
 FLOW_HUB_BY_ID: Final[dict[str, dict[str, Any]]] = {h["id"]: h for h in FLOW_HUBS}
 FLOW_GATE_BY_ID: Final[dict[str, dict[str, Any]]] = {g["id"]: g for g in FLOW_GATES}
 FLOW_NODE_LABEL_BY_ID: Final[dict[str, str]] = {
-    **{h["id"]: h["label"] for h in FLOW_HUBS},
-    **{g["id"]: f'{g["code"]} {g["label"]}' for g in FLOW_GATES},
-}
-FLOW_NODE_CODE_BY_ID: Final[dict[str, str]] = {
-    **{h["id"]: str(h["code"]) for h in FLOW_HUBS},
-    **{g["id"]: str(g["code"]) for g in FLOW_GATES},
+    **{h["id"]: str(h["label"]) for h in FLOW_HUBS},
+    **{g["id"]: str(g["label"]) for g in FLOW_GATES},
 }
 
 # Smooth cubic-Bezier airway corridors connecting hubs and gates
@@ -327,7 +320,6 @@ FLOW_EDGES: Final[tuple[dict[str, Any], ...]] = (
 FLOW_EDGE_BY_ID: Final[dict[str, dict[str, Any]]] = {e["id"]: e for e in FLOW_EDGES}
 
 _STAGE_SPECS: Final[dict[str, tuple[str, str, str, tuple[str, ...], tuple[str, ...], str]]] = {
-    # stage_path: (label, severity, gate_id, waypoints, edges, tone)
     "exact_alias": (
         "Tier 1 精确别名",
         "good",
@@ -548,6 +540,20 @@ _FILTER_LABELS: Final[dict[str, str]] = {
     "unsupported": "非文本消息",
 }
 
+_FILTER_REASON_ZH: Final[dict[str, str]] = {
+    "valid_text": "有效提问文本",
+    "reader_greeting": "内置问候词精确匹配",
+    "learned_greeting": "自学习问候词命中",
+    "learned_invalid": "自学习噪音词命中",
+    "punctuation_only": "纯标点或空白字符",
+    "noise_or_greeting": "纯噪音或简短致谢",
+    "safety_or_medical_keyword": "安全/医疗紧急词硬规则",
+    "gray_allowlist_keyword": "灰度白名单口令命中",
+    "suggestion": "读者建议或表扬",
+    "non_text": "图片/语音等非文本消息",
+    "url_only": "纯链接输入",
+}
+
 _DECISION_ROUTE_ZH: Final[dict[str, str]] = {
     "public_qa": "公开咨询",
     "clarify": "补充澄清",
@@ -557,18 +563,29 @@ _DECISION_ROUTE_ZH: Final[dict[str, str]] = {
     "greeting": "读者问候",
     "vague_complaint": "模糊抱怨",
     "unknown": "超范围",
-    "skipped": "已前置命中",
+    "skipped": "前置规则已命中",
 }
 
 _OUTBOUND_STATUS_ZH: Final[dict[str, tuple[str, str]]] = {
-    "sent": ("实发", "good"),
-    "shadow": ("影子", "ochre"),
-    "failed": ("失败", "urgent"),
+    "sent": ("微信实发", "good"),
+    "shadow": ("影子留存", "ochre"),
+    "failed": ("发送失败", "urgent"),
+}
+
+_CASE_KIND_ZH: Final[dict[str, str]] = {
+    "emergency": "紧急工单",
+    "staff_todo": "馆员待办工单",
+}
+
+_CASE_STATUS_ZH: Final[dict[str, str]] = {
+    "open": "待人工处理",
+    "replied": "馆员已回复",
+    "closed": "已结案",
 }
 
 
 def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
-    """Map one sanitized inbound+triage record into a flight trajectory and gate assignment."""
+    """Map one sanitized inbound+triage record into a flight trajectory and rich detail record."""
     seq = int(raw_item.get("seq") or 0)
     fcat = str(raw_item.get("filter_category") or "").strip().lower()
     freason = str(raw_item.get("filter_reason") or "").strip().lower()
@@ -620,12 +637,10 @@ def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
         severity = "urgent"
         stage_label = "硬正则紧急热线"
     else:
-        # Question pipeline (Scheduler -> Tier 1a / Tier 1b -> Tier 2 -> Gate)
         spec = _STAGE_SPECS.get(stage_path)
         if spec is not None:
             stage_label, severity, gate_id, waypoints, edges, tone = spec
         elif stage_path:
-            # Unknown future stage code: infer gracefully without failing
             if "emergency" in stage_path:
                 stage_label, severity, gate_id, tone = "紧急上报", "urgent", "gate_emergency", "rust"
                 waypoints = ("inbound", "filter", "scheduler", "tier1b", "gate_emergency")
@@ -667,29 +682,66 @@ def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
                 edges = ("e_in_flt", "e_flt_sch")
 
     gate_meta = FLOW_GATE_BY_ID.get(gate_id)
-    gate_label = f'{gate_meta["code"]} {gate_meta["label"]}' if gate_meta else "在途分诊中"
+    gate_label = str(gate_meta["label"]) if gate_meta else "在途分诊中"
     outbound_status = str(raw_item.get("outbound_status") or "").strip().lower()
-    out_label, out_cls = _OUTBOUND_STATUS_ZH.get(outbound_status, ("静默" if gate_id == "gate_silent" else "—", "muted"))
+    out_label, out_cls = _OUTBOUND_STATUS_ZH.get(
+        outbound_status,
+        ("静默归档" if gate_id == "gate_silent" else ("等待发送" if status == "in_flight" else "未发送"), "muted"),
+    )
 
-    excerpt = str(raw_item.get("excerpt") or "").strip()
-    if not excerpt:
-        excerpt = f"[{msg_type}]" if msg_type != "text" else "（空文本）"
+    message_text = str(raw_item.get("message_text") or raw_item.get("excerpt") or "").strip()
+    if not message_text:
+        message_text = f"[{msg_type} 消息]" if msg_type != "text" else "（空文本）"
+    excerpt = str(raw_item.get("excerpt") or "").strip() or message_text[:64]
+    reply_text = str(raw_item.get("reply_text") or raw_item.get("reply_excerpt") or "").strip()
+    reply_excerpt = str(raw_item.get("reply_excerpt") or "").strip() or reply_text[:96]
 
     dec_route = str(raw_item.get("decision_route") or "").strip().lower()
     dec_route_label = _DECISION_ROUTE_ZH.get(dec_route, dec_route) if dec_route else ""
+    filter_reason_label = _FILTER_REASON_ZH.get(freason, freason) if freason else ""
+    case_kind = str(raw_item.get("case_kind") or "").strip().lower()
+    case_status = str(raw_item.get("case_status") or "").strip().lower()
+    case_kind_label = _CASE_KIND_ZH.get(case_kind, case_kind) if case_kind else ""
+    case_status_label = _CASE_STATUS_ZH.get(case_status, case_status) if case_status else ""
+
+    preset_id = str(raw_item.get("preset_id") or "").strip()
+    section_title = str(raw_item.get("section_title") or "").strip()
+    source_url = str(raw_item.get("source_url") or "").strip()
+    learned_rule_id = raw_item.get("learned_rule_id")
+    dec_conf = raw_item.get("decision_confidence")
+
+    # Compact human-readable routing evidence summary (no cryptic IDs)
+    detail_hints: list[str] = []
+    if dec_route_label:
+        conf_txt = f" {float(dec_conf):.2f}" if dec_conf is not None else ""
+        detail_hints.append(f"决策：{dec_route_label}{conf_txt}")
+    if preset_id:
+        detail_hints.append(f"命中模板：{preset_id}")
+    if learned_rule_id is not None:
+        detail_hints.append("命中自学习词库规则")
+    if section_title:
+        detail_hints.append(f"知识出处：《{section_title}》")
+    if case_id is not None:
+        ck = case_kind_label or "人工工单"
+        cs = f"（{case_status_label}）" if case_status_label else ""
+        detail_hints.append(f"{ck}{cs}")
+    if not detail_hints and filter_reason_label:
+        detail_hints.append(filter_reason_label)
 
     return {
         "seq": seq,
-        "callsign": f"FLT-{seq:04d}" if seq > 0 else "FLT-SIM",
         "time_hms": str(raw_item.get("time_hms") or "--:--:--"),
         "time_utc8": str(raw_item.get("time_utc8") or "--"),
         "reader_tag": str(raw_item.get("reader_tag") or ""),
         "msg_type": msg_type,
+        "message_text": message_text,
         "excerpt": excerpt,
-        "reply_excerpt": str(raw_item.get("reply_excerpt") or ""),
+        "reply_text": reply_text,
+        "reply_excerpt": reply_excerpt,
         "filter_category": fcat or "question",
         "filter_label": _FILTER_LABELS.get(fcat, fcat or "提问"),
         "filter_reason": freason,
+        "filter_reason_label": filter_reason_label,
         "batch_id": raw_item.get("batch_id"),
         "batch_status": batch_status,
         "batch_message_count": int(raw_item.get("batch_message_count") or 0),
@@ -699,13 +751,18 @@ def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
         "severity": severity,
         "decision_route": dec_route,
         "decision_route_label": dec_route_label,
-        "decision_confidence": raw_item.get("decision_confidence"),
+        "decision_confidence": dec_conf,
         "duration_ms": raw_item.get("duration_ms"),
-        "preset_id": str(raw_item.get("preset_id") or ""),
-        "section_title": str(raw_item.get("section_title") or ""),
-        "learned_rule_id": raw_item.get("learned_rule_id"),
+        "preset_id": preset_id,
+        "source_url": source_url,
+        "section_title": section_title,
+        "learned_rule_id": learned_rule_id,
         "clarified_already": bool(raw_item.get("clarified_already")),
         "staff_case_id": case_id,
+        "case_kind_label": case_kind_label,
+        "case_status_label": case_status_label,
+        "case_summary": str(raw_item.get("case_summary") or ""),
+        "detail_summary": " · ".join(detail_hints),
         "outbound_status": outbound_status,
         "outbound_label": out_label,
         "outbound_cls": out_cls,
@@ -714,7 +771,6 @@ def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
         "gate_id": gate_id,
         "gate_label": gate_label,
         "waypoints": list(waypoints),
-        "waypoint_codes": [FLOW_NODE_CODE_BY_ID.get(w, w) for w in waypoints],
         "waypoint_labels": [FLOW_NODE_LABEL_BY_ID.get(w, w) for w in waypoints],
         "edges": list(edges),
         "tone": tone,
@@ -764,7 +820,6 @@ def compute_corridor_counts(
         plan = resolve_flight_plan({"filter_category": "question", "stage_path": str(raw_stage)})
         _add_path(plan["edges"], plan["waypoints"], plan["gate_id"], cnt)
 
-    # Questions still in flight or pre-triage still traverse inbound -> filter -> scheduler
     extra_q = max(0, f_q - stage_total)
     if extra_q > 0:
         edge_counts["e_in_flt"] += extra_q
@@ -832,7 +887,9 @@ def _render_airspace_svg(payload: Mapping[str, Any]) -> str:
     for gx in range(76, _SVG_W, 64):
         grid_lines.append(f'<line class="flow-grid-line" x1="{gx}" y1="30" x2="{gx}" y2="{_SVG_H - 16}"/>')
     for gy in (54, 110, 166, 222, 278, 334, 390):
-        grid_lines.append(f'<line class="flow-grid-line flow-grid-line--h" x1="16" y1="{gy}" x2="{_SVG_W - 16}" y2="{gy}"/>')
+        grid_lines.append(
+            f'<line class="flow-grid-line flow-grid-line--h" x1="16" y1="{gy}" x2="{_SVG_W - 16}" y2="{gy}"/>'
+        )
 
     sector_parts: list[str] = []
     for idx, sec in enumerate(FLOW_SECTORS):
@@ -855,7 +912,7 @@ def _render_airspace_svg(payload: Mapping[str, Any]) -> str:
         "</g>"
     )
 
-    # 2. Bezier airway corridors (base + active flow overlay)
+    # 2. Bezier airway corridors
     edge_parts: list[str] = []
     for edge in FLOW_EDGES:
         eid = edge["id"]
@@ -887,7 +944,6 @@ def _render_airspace_svg(payload: Mapping[str, Any]) -> str:
             hold_cls = "flow-hold-orbit is-holding" if (hid == "scheduler" and active_total > 0) else "flow-hold-orbit"
             hold_ring = f'<circle class="{hold_cls}" data-hold-ring="{_escape(hid)}" cx="{hx}" cy="{hy}" r="22"/>'
 
-        # Position label plate cleanly separated from beacon halo and outgoing Bezier airways
         if hid == "tier1a":
             box_y = hy + 18
             lbl_y = box_y + 14
@@ -939,7 +995,7 @@ def _render_airspace_svg(payload: Mapping[str, Any]) -> str:
             "</g>"
         )
 
-    # 4. Destination handling gates (right column)
+    # 4. Destination handling gates (clean Chinese labels + semantic indicator dot, no code prefix)
     gate_parts: list[str] = []
     for gate in FLOW_GATES:
         gid = gate["id"]
@@ -950,22 +1006,21 @@ def _render_airspace_svg(payload: Mapping[str, Any]) -> str:
         gate_parts.append(
             f'<g class="flow-gate flow-gate--{_escape(tone)}" data-node="{_escape(gid)}" data-gate="{_escape(gid)}" '
             f'data-x="{gx}" data-y="{gy}" tabindex="0" role="button" '
-            f'aria-label="{_escape(gate["code"])} {_escape(gate["label"])}，近 7 日 {gcnt} 条（点击筛选航路）">'
+            f'aria-label="{_escape(gate["label"])}，近 7 日 {gcnt} 条（点击筛选航路）">'
             f'<rect class="flow-gate-card" x="{gx}" y="{gy - 21}" width="232" height="42" rx="7"/>'
             f'<circle class="flow-gate-dock" cx="{gx}" cy="{gy}" r="4.5"/>'
-            f'<rect class="flow-gate-code-bg" x="{gx + 11}" y="{gy - 11}" width="26" height="22" rx="4"/>'
-            f'<text class="flow-gate-code" x="{gx + 24}" y="{gy + 3.5}" text-anchor="middle">{_escape(gate["code"])}</text>'
-            f'<text class="flow-gate-title" x="{gx + 44}" y="{gy - 3}">{_escape(gate["label"])}</text>'
-            f'<text class="flow-gate-sub" x="{gx + 44}" y="{gy + 11}">{_escape(gate["sub"])}</text>'
-            f'<text class="flow-gate-count" data-gate-count="{_escape(gid)}" x="{gx + 221}" y="{gy + 4}" text-anchor="end">{gcnt:,}</text>'
+            f'<circle class="flow-gate-dot" cx="{gx + 16}" cy="{gy}" r="4"/>'
+            f'<text class="flow-gate-title" x="{gx + 28}" y="{gy - 3}">{_escape(gate["label"])}</text>'
+            f'<text class="flow-gate-sub" x="{gx + 28}" y="{gy + 11}">{_escape(gate["sub"])}</text>'
+            f'<text class="flow-gate-count" data-gate-count="{_escape(gid)}" x="{gx + 220}" y="{gy + 4}" text-anchor="end">{gcnt:,}</text>'
             "</g>"
         )
 
     return (
         f'<svg class="flow-radar-svg" id="flow-radar-svg" viewBox="0 0 {_SVG_W} {_SVG_H}" '
         'role="img" aria-labelledby="flow-radar-svg-title flow-radar-svg-desc">'
-        "<title id=\"flow-radar-svg-title\">实时消息分流航图</title>"
-        "<desc id=\"flow-radar-svg-desc\">展示微信读者消息从入站、前置过滤、合批调度、Tier 1a、Tier 1b 决策到 Tier 2 RAG 检索并最终分流至七个处理方法闸口的实时动态航路。</desc>"
+        '<title id="flow-radar-svg-title">实时消息分流航图</title>'
+        '<desc id="flow-radar-svg-desc">展示微信读者消息从入站、前置过滤、合批调度、Tier 1a、Tier 1b 决策到 Tier 2 RAG 检索并最终分流至七类处理方法的实时动态航路。</desc>'
         '<g class="flow-grid-layer" aria-hidden="true">'
         f'{"".join(grid_lines)}{"".join(sector_parts)}{vor_rings}'
         "</g>"
@@ -978,19 +1033,119 @@ def _render_airspace_svg(payload: Mapping[str, Any]) -> str:
     )
 
 
+def _render_detail_inspector_html(item: Mapping[str, Any] | None) -> str:
+    """Server-render the initial in-place message detail card (zero cross-tab links)."""
+    if not isinstance(item, Mapping):
+        return (
+            '<div class="flow-detail-empty">'
+            "点击航图中的任意节点可筛选关联航路，点击下方任意消息可在此原地查看完整分流详情并重放轨迹。"
+            "</div>"
+        )
+    time_full = str(item.get("time_utc8") or item.get("time_hms") or "--")
+    time_hms = str(item.get("time_hms") or "")
+    if time_hms and time_hms not in time_full:
+        time_display = f"{time_full} ({time_hms})"
+    else:
+        time_display = time_full
+
+    stage_label = str(item.get("stage_label") or "处理中")
+    sev = str(item.get("severity") or "muted")
+    if sev not in ("good", "ochre", "urgent", "muted"):
+        sev = "muted"
+    out_label = str(item.get("outbound_label") or "—")
+    out_cls = str(item.get("outbound_cls") or "muted")
+    if out_cls not in ("good", "ochre", "urgent", "muted"):
+        out_cls = "muted"
+    dur = item.get("duration_ms")
+    dur_html = f'<span class="flow-detail-dur">耗时 {int(dur)}ms</span>' if dur is not None else ""
+    sim_html = '<span class="badge muted">演示模拟</span>' if item.get("simulated") else ""
+
+    wp_labels = item.get("waypoint_labels")
+    wp_seq = [str(lbl) for lbl in (wp_labels if isinstance(wp_labels, Sequence) else ())]
+    steps_parts: list[str] = []
+    for idx, lbl in enumerate(wp_seq):
+        if idx > 0:
+            steps_parts.append('<span class="flow-step-sep" aria-hidden="true">→</span>')
+        last_cls = " flow-step-pill--dest" if idx == len(wp_seq) - 1 else ""
+        steps_parts.append(f'<span class="flow-step-pill{last_cls}">{_escape(lbl)}</span>')
+    steps_html = "".join(steps_parts)
+
+    msg_text = str(item.get("message_text") or item.get("excerpt") or "（空文本）")
+    reply_text = str(item.get("reply_text") or item.get("reply_excerpt") or "")
+    if not reply_text:
+        if item.get("status") == "in_flight":
+            reply_text = "（消息正在分诊处理中，尚未生成最终回复）"
+        elif item.get("gate_id") == "gate_silent":
+            reply_text = "（已按规则静默归档，未向读者发送自动回复）"
+        else:
+            reply_text = "（暂无回复正文记录）"
+
+    facts: list[tuple[str, str]] = [
+        ("前置过滤", f'{item.get("filter_label") or "—"}' + (f' · {item.get("filter_reason_label")}' if item.get("filter_reason_label") else "")),
+        ("最终去向", str(item.get("gate_label") or "在途分诊中")),
+    ]
+    if item.get("decision_route_label"):
+        conf = item.get("decision_confidence")
+        conf_s = f"（置信度 {float(conf):.2f}）" if conf is not None else ""
+        facts.append(("决策路由", f'{item["decision_route_label"]}{conf_s}'))
+    if item.get("preset_id"):
+        facts.append(("命中模板", str(item["preset_id"])))
+    if item.get("learned_rule_id") is not None:
+        facts.append(("自学习规则", f'已生效规则（免模型直返）'))
+    if item.get("section_title"):
+        sec_v = f'《{item["section_title"]}》'
+        if item.get("source_url"):
+            sec_v += f' · {item["source_url"]}'
+        facts.append(("知识库出处", sec_v))
+    if item.get("batch_message_count") and int(item.get("batch_message_count") or 0) > 1:
+        facts.append(("合批消息", f'合并 {int(item["batch_message_count"])} 条连续消息'))
+    if item.get("clarified_already"):
+        facts.append(("澄清上下文", "本轮属于读者补充澄清后的续判"))
+    if item.get("staff_case_id") is not None:
+        ck = str(item.get("case_kind_label") or "人工工单")
+        cs = str(item.get("case_status_label") or "")
+        facts.append(("人工工单", f"{ck} · {cs}" if cs else ck))
+
+    facts_html = "".join(
+        f'<div class="flow-fact"><dt>{_escape(k)}</dt><dd>{_escape(v)}</dd></div>'
+        for k, v in facts
+    )
+    seq = int(item.get("seq") or 0)
+    return (
+        '<div class="flow-detail-head">'
+        '<div class="flow-detail-badges">'
+        f'<time class="flow-detail-time">{_escape(time_display)}</time>'
+        f'<span class="badge {_escape(sev)}">{_escape(stage_label)}</span>'
+        f'<span class="badge {_escape(out_cls)}">{_escape(out_label)}</span>'
+        f"{dur_html}{sim_html}"
+        "</div>"
+        f'<button type="button" class="button button--quiet button--xs" data-detail-replay="{seq}">重放此消息轨迹</button>'
+        "</div>"
+        f'<div class="flow-detail-steps" aria-label="分流经过节点">{steps_html}</div>'
+        '<div class="flow-detail-grid">'
+        '<div class="flow-detail-col">'
+        '<span class="flow-detail-label">读者原始消息</span>'
+        f'<p class="flow-detail-text">{_escape(msg_text)}</p>'
+        f'<dl class="flow-detail-facts">{facts_html}</dl>'
+        "</div>"
+        '<div class="flow-detail-col">'
+        '<span class="flow-detail-label">系统处理与回复内容</span>'
+        f'<p class="flow-detail-text flow-detail-reply">{_escape(reply_text)}</p>'
+        "</div>"
+        "</div>"
+    )
+
+
 def _render_flight_strip_rows(flights: Sequence[Mapping[str, Any]]) -> str:
     rows: list[str] = []
-    for item in flights[:8]:
+    for idx, item in enumerate(flights[:12]):
         seq = int(item.get("seq") or 0)
-        callsign = str(item.get("callsign") or f"FLT-{seq:04d}")
         time_hms = str(item.get("time_hms") or "--:--:--")
-        excerpt = str(item.get("excerpt") or "")
-        wp_codes = item.get("waypoint_codes")
+        excerpt = str(item.get("excerpt") or item.get("message_text") or "")
         wp_labels = item.get("waypoint_labels")
-        route_chain = " › ".join(str(x) for x in (wp_codes if isinstance(wp_codes, Sequence) else ()))
-        route_title = " → ".join(str(x) for x in (wp_labels if isinstance(wp_labels, Sequence) else ()))
-        if not route_chain:
-            route_chain = route_title
+        route_text = " → ".join(str(x) for x in (wp_labels if isinstance(wp_labels, Sequence) else ()))
+        detail_summary = str(item.get("detail_summary") or "")
+        sub_line = f"{route_text} · {detail_summary}" if detail_summary else route_text
         dur = item.get("duration_ms")
         dur_text = f"{int(dur)}ms" if dur is not None else "—"
         stage_label = str(item.get("stage_label") or "")
@@ -1000,16 +1155,23 @@ def _render_flight_strip_rows(flights: Sequence[Mapping[str, Any]]) -> str:
         gate_id = str(item.get("gate_id") or "")
         out_label = str(item.get("outbound_label") or "—")
         out_cls = str(item.get("outbound_cls") or "muted")
+        if out_cls not in ("good", "ochre", "urgent", "muted"):
+            out_cls = "muted"
         status = str(item.get("status") or "landed")
-        in_flight_cls = " is-in-flight" if status == "in_flight" else ""
+        cls_parts = ["flow-strip-item"]
+        if status == "in_flight":
+            cls_parts.append("is-in-flight")
+        if idx == 0:
+            cls_parts.append("is-active")
 
         rows.append(
-            f'<li class="flow-strip-item{in_flight_cls}" data-seq="{seq}" data-gate="{_escape(gate_id)}">'
+            f'<li class="{" ".join(cls_parts)}" data-seq="{seq}" data-gate="{_escape(gate_id)}">'
             f'<button type="button" class="flow-strip-row" data-replay-seq="{seq}">'
-            f'<span class="flow-strip-callsign"><code>{_escape(callsign)}</code></span>'
             f'<time class="flow-strip-time">{_escape(time_hms)}</time>'
+            '<span class="flow-strip-body">'
             f'<span class="flow-strip-msg">{_escape(excerpt)}</span>'
-            f'<span class="flow-strip-chain" title="{_escape(route_title)}">{_escape(route_chain)}</span>'
+            f'<span class="flow-strip-sub">{_escape(sub_line)}</span>'
+            "</span>"
             f'<span class="flow-strip-dur">{_escape(dur_text)}</span>'
             f'<span class="flow-strip-stage"><span class="badge {_escape(severity)}">{_escape(stage_label)}</span></span>'
             f'<span class="flow-strip-out"><span class="badge {_escape(out_cls)}">{_escape(out_label)}</span></span>'
@@ -1020,7 +1182,7 @@ def _render_flight_strip_rows(flights: Sequence[Mapping[str, Any]]) -> str:
 
 
 def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
-    """Render the Reading Room Live Airport Flight-Map panel for /dashboard/admin."""
+    """Render the standalone Live Airport Flight-Map radar, speed control, detail card, and arrivals list."""
     payload = dict(flow_payload) if isinstance(flow_payload, Mapping) else {}
     flights = payload.get("items") if isinstance(payload.get("items"), Sequence) else ()
     active = payload.get("active_batches") if isinstance(payload.get("active_batches"), Mapping) else {}
@@ -1029,7 +1191,6 @@ def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
     latest_run_id = max(0, int(payload.get("latest_run_id") or 0))
     snapshot_at = str(payload.get("snapshot_at_utc8") or "")
 
-    # Keep inline seed payload compact (up to 16 recent flights, safe JSON)
     seed_obj = {
         "latest_seq": latest_seq,
         "latest_run_id": latest_run_id,
@@ -1041,10 +1202,17 @@ def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
             "active_total": active_total,
         },
         "counts": payload.get("counts") or {},
-        "items": list(flights[:16]),
+        "items": list(flights[:20]),
     }
     seed_json = json.dumps(seed_obj, ensure_ascii=False, separators=(",", ":"))
 
+    speed_btns = "".join(
+        f'<button type="button" class="flow-speed-btn" data-speed="{_escape(val)}" '
+        f'aria-pressed="{"true" if val == "1" else "false"}">{_escape(lbl)}</button>'
+        for val, lbl in SPEED_OPTIONS
+    )
+
+    first_item = flights[0] if flights and isinstance(flights[0], Mapping) else None
     rows_html = _render_flight_strip_rows(flights)
     empty_hidden = " hidden" if flights else ""
     list_hidden = "" if flights else " hidden"
@@ -1056,13 +1224,17 @@ def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
         f'data-seed="{_escape(seed_json)}">'
         '<div class="panel-head flow-panel-head">'
         '<div class="flow-title-group">'
-        '<h2 id="flow-radar-title">实时消息分流航图</h2>'
+        '<h2 id="flow-radar-title">实时空域分流视图</h2>'
         '<span class="flow-live-status" id="flow-live-status">'
         '<span class="flow-live-dot" aria-hidden="true"></span>'
         '<span id="flow-live-status-text">实时雷达待命</span>'
         "</span>"
         "</div>"
         '<div class="flow-controls" role="toolbar" aria-label="航图控制">'
+        '<div class="flow-speed-group" id="flow-speed-group" role="group" aria-label="航机飞行速度调节">'
+        '<span class="flow-speed-label">速度</span>'
+        f"{speed_btns}"
+        "</div>"
         '<button type="button" class="button button--quiet button--xs flow-ctrl-btn" '
         'id="flow-live-toggle" aria-pressed="true" title="开启或暂停 2.5 秒增量雷达轮询">实时追踪</button>'
         '<button type="button" class="button button--quiet button--xs flow-ctrl-btn" '
@@ -1077,14 +1249,12 @@ def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
         '<span class="flow-pan-hint" aria-hidden="true">左右滑动查看完整航图 →</span>'
         f"{_render_airspace_svg(payload)}"
         "</div>"
-        '<div class="flow-telemetry" id="flow-telemetry" aria-live="polite">'
-        '<span class="flow-telemetry-hint" id="flow-telemetry-hint">'
-        "点击任意节点/闸口可高亮对应航路；点击下方任意消息行可单机重放其分流路径。"
-        "</span>"
-        "</div>"
+        '<section class="flow-detail-card" id="flow-detail-card" aria-label="当前追踪消息详情" aria-live="polite">'
+        f"{_render_detail_inspector_html(first_item)}"
+        "</section>"
         '<div class="flow-strip-wrap">'
         '<div class="flow-strip-toolbar">'
-        '<h3 class="flow-strip-title">最近进港消息（航班动态）</h3>'
+        '<h3 class="flow-strip-title">最近进港消息明细（点击任意消息原地重放与查看详情）</h3>'
         '<div class="flow-strip-meta">'
         '<span class="flow-filter-chip" id="flow-node-filter-chip" hidden>'
         '<span id="flow-node-filter-text"></span>'
@@ -1094,7 +1264,7 @@ def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
         "</div>"
         "</div>"
         '<div class="flow-strip-head" aria-hidden="true">'
-        "<span>航班号</span><span>时间</span><span>读者消息</span><span>分流航路</span><span>耗时</span><span>分流方法</span><span>出站</span>"
+        "<span>时间</span><span>读者消息与分流路径</span><span>耗时</span><span>分流方法</span><span>出站</span>"
         "</div>"
         f'<ol class="flow-strip-list" id="flow-strip-list"{list_hidden}>{rows_html}</ol>'
         f'<p class="panel-note flow-empty-note" id="flow-empty-note"{empty_hidden}>'
@@ -1107,14 +1277,23 @@ def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
 
 FLOW_EXTRA_CSS: Final[str] = """
 /* ============================================================
-   Live Airport Flight-Map Visualizer (.flow-*)
+   Standalone Live Airport Flight-Map Page (.flow-*)
    Reading Room tokens only — Light / Dark / System compatible
    ============================================================ */
+.flow-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
 .flow-panel {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
   min-width: 0;
+  --flow-airway-dur: 3.6s;
+  --flow-orbit-dur: 6s;
 }
 
 .flow-panel--expanded {
@@ -1201,6 +1380,60 @@ FLOW_EXTRA_CSS: Final[str] = """
   gap: 6px;
 }
 
+.flow-speed-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px 2px 8px;
+  border-radius: var(--radius-small);
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
+  margin-right: 4px;
+}
+
+.flow-speed-label {
+  font-size: 11px;
+  color: var(--muted);
+  margin-right: 4px;
+  user-select: none;
+}
+
+.flow-speed-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--body-ink);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  padding: 5px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+@media (hover: hover) {
+  .flow-speed-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink);
+  }
+}
+
+.flow-speed-btn[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--green-ink);
+  border-color: var(--green-border);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.flow-speed-btn:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+}
+
 .flow-ctrl-btn[aria-pressed="true"] {
   background: var(--green-soft);
   color: var(--green-ink);
@@ -1218,6 +1451,19 @@ FLOW_EXTRA_CSS: Final[str] = """
   border: 1px solid var(--rule);
   border-radius: var(--radius-medium);
   padding: 6px 4px;
+}
+
+.flow-pan-hint {
+  display: none;
+}
+
+@media (max-width: 780px) {
+  .flow-pan-hint {
+    display: inline-block;
+    font-size: 11px;
+    color: var(--muted);
+    padding: 2px 8px 4px;
+  }
 }
 
 .flow-radar-svg {
@@ -1283,10 +1529,7 @@ FLOW_EXTRA_CSS: Final[str] = """
   transition: opacity 220ms var(--ease), stroke-width 220ms var(--ease), stroke 220ms var(--ease);
 }
 
-.flow-corridor.is-busy .flow-corridor-base {
-  opacity: 0.76;
-}
-
+.flow-corridor.is-busy .flow-corridor-base { opacity: 0.76; }
 .flow-corridor--green.is-busy .flow-corridor-base { stroke: var(--green-border); }
 .flow-corridor--teal.is-busy .flow-corridor-base { stroke: var(--teal-border); }
 .flow-corridor--ochre.is-busy .flow-corridor-base { stroke: var(--ochre-border); }
@@ -1304,7 +1547,7 @@ FLOW_EXTRA_CSS: Final[str] = """
 
 .flow-corridor.is-busy .flow-corridor-flow {
   opacity: 0.5;
-  animation: flowAirwayDrift 3.6s linear infinite;
+  animation: flowAirwayDrift var(--flow-airway-dur) linear infinite;
 }
 
 .flow-corridor--green.is-busy .flow-corridor-flow { stroke: var(--green); }
@@ -1339,10 +1582,7 @@ FLOW_EXTRA_CSS: Final[str] = """
 }
 
 /* Waypoint hubs */
-.flow-hub {
-  cursor: pointer;
-  outline: none;
-}
+.flow-hub { cursor: pointer; outline: none; }
 
 .flow-hub-halo {
   fill: var(--surface);
@@ -1374,16 +1614,8 @@ FLOW_EXTRA_CSS: Final[str] = """
   transition: stroke 180ms var(--ease), fill 180ms var(--ease);
 }
 
-.flow-hub-title {
-  fill: var(--ink);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.flow-hub-sub {
-  fill: var(--muted);
-  font-size: 9.5px;
-}
+.flow-hub-title { fill: var(--ink); font-size: 11.5px; font-weight: 600; }
+.flow-hub-sub { fill: var(--muted); font-size: 9.5px; }
 
 .flow-hub.is-lit .flow-hub-halo,
 .flow-hub.is-selected .flow-hub-halo,
@@ -1394,13 +1626,7 @@ FLOW_EXTRA_CSS: Final[str] = """
 
 .flow-hub.is-lit .flow-hub-plate,
 .flow-hub.is-selected .flow-hub-plate,
-.flow-hub:focus-visible .flow-hub-stem {
-  stroke: var(--rule-strong);
-  stroke-width: 1;
-  opacity: 0.72;
-}
-
-.flow-hub-plate {
+.flow-hub:focus-visible .flow-hub-plate {
   stroke: var(--teal);
   fill: var(--teal-soft);
 }
@@ -1418,7 +1644,7 @@ FLOW_EXTRA_CSS: Final[str] = """
 .flow-hold-orbit.is-holding {
   stroke: var(--teal);
   opacity: 0.85;
-  animation: flowOrbitSpin 6s linear infinite;
+  animation: flowOrbitSpin var(--flow-orbit-dur) linear infinite;
   transform-box: fill-box;
   transform-origin: center;
 }
@@ -1442,12 +1668,7 @@ FLOW_EXTRA_CSS: Final[str] = """
 }
 
 /* Terminal Handling Gates */
-.flow-gate {
-  cursor: pointer;
-  outline: none;
-  transition: opacity 180ms var(--ease);
-}
-
+.flow-gate { cursor: pointer; outline: none; transition: opacity 180ms var(--ease); }
 .flow-gate.is-dimmed { opacity: 0.38; }
 
 .flow-gate-card {
@@ -1463,56 +1684,23 @@ FLOW_EXTRA_CSS: Final[str] = """
   stroke-width: 1.5;
 }
 
-.flow-gate--green .flow-gate-dock { fill: var(--green); }
-.flow-gate--teal .flow-gate-dock { fill: var(--teal); }
-.flow-gate--ochre .flow-gate-dock { fill: var(--ochre); }
-.flow-gate--rust .flow-gate-dock { fill: var(--rust); }
+.flow-gate--green .flow-gate-dock,
+.flow-gate--green .flow-gate-dot { fill: var(--green); }
+.flow-gate--teal .flow-gate-dock,
+.flow-gate--teal .flow-gate-dot { fill: var(--teal); }
+.flow-gate--ochre .flow-gate-dock,
+.flow-gate--ochre .flow-gate-dot { fill: var(--ochre); }
+.flow-gate--rust .flow-gate-dock,
+.flow-gate--rust .flow-gate-dot { fill: var(--rust); }
+.flow-gate--slate .flow-gate-dot { fill: var(--slate); }
 
-.flow-gate-code-bg {
-  fill: var(--surface-tint);
-  stroke: var(--rule);
-  stroke-width: 0.85;
-}
-
-.flow-gate--green .flow-gate-code-bg { fill: var(--green-soft); stroke: var(--green-border); }
-.flow-gate--teal .flow-gate-code-bg { fill: var(--teal-soft); stroke: var(--teal-border); }
-.flow-gate--ochre .flow-gate-code-bg { fill: var(--ochre-soft); stroke: var(--ochre-border); }
-.flow-gate--rust .flow-gate-code-bg { fill: var(--rust-soft); stroke: var(--rust-border); }
-
-.flow-gate-code {
-  fill: var(--ink);
-  font-size: 10px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-
-.flow-gate--green .flow-gate-code { fill: var(--green-ink); }
-.flow-gate--ochre .flow-gate-code { fill: var(--ochre-ink); }
-.flow-gate--rust .flow-gate-code { fill: var(--rust-ink); }
-
-.flow-gate-title {
-  fill: var(--ink);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.flow-gate-sub {
-  fill: var(--muted);
-  font-size: 9.5px;
-}
-
-.flow-gate-count {
-  fill: var(--ink);
-  font-size: 13px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
+.flow-gate-title { fill: var(--ink); font-size: 11.5px; font-weight: 600; }
+.flow-gate-sub { fill: var(--muted); font-size: 9.5px; }
+.flow-gate-count { fill: var(--ink); font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
 
 .flow-gate.is-landing .flow-gate-card,
 .flow-gate.is-selected .flow-gate-card,
-.flow-gate:focus-visible .flow-gate-card {
-  stroke-width: 1.8;
-}
+.flow-gate:focus-visible .flow-gate-card { stroke-width: 1.8; }
 
 .flow-gate--green.is-landing .flow-gate-card,
 .flow-gate--green.is-selected .flow-gate-card { stroke: var(--green); fill: var(--green-soft); }
@@ -1527,18 +1715,10 @@ FLOW_EXTRA_CSS: Final[str] = """
 
 @media (hover: hover) {
   .flow-gate:hover .flow-gate-card,
-  .flow-hub:hover .flow-hub-stem {
-  stroke: var(--rule-strong);
-  stroke-width: 1;
-  opacity: 0.72;
+  .flow-hub:hover .flow-hub-plate { stroke: var(--rule-strong); }
 }
 
-.flow-hub-plate {
-    stroke: var(--rule-strong);
-  }
-}
-
-/* Aircraft, contrails, and radar pulse rings */
+/* Aircraft, contrails, rich two-line flight card, and radar pulse rings */
 .flow-contrail {
   fill: none;
   stroke-width: 2.6;
@@ -1568,83 +1748,176 @@ FLOW_EXTRA_CSS: Final[str] = """
 .flow-plane-tag-bg {
   fill: var(--surface);
   stroke: var(--rule-strong);
-  stroke-width: 0.9;
-  opacity: 0.95;
+  stroke-width: 0.95;
+  opacity: 0.96;
 }
 
-.flow-plane-tag-text {
+.flow-plane--green .flow-plane-tag-bg { stroke: var(--green-border); }
+.flow-plane--teal .flow-plane-tag-bg { stroke: var(--teal-border); }
+.flow-plane--ochre .flow-plane-tag-bg { stroke: var(--ochre-border); }
+.flow-plane--rust .flow-plane-tag-bg { stroke: var(--rust-border); }
+
+.flow-plane-tag-msg {
   fill: var(--ink);
-  font-size: 9.5px;
+  font-size: 9.8px;
   font-weight: 600;
+}
+
+.flow-plane-tag-sub {
+  fill: var(--muted);
+  font-size: 8.6px;
   font-variant-numeric: tabular-nums;
 }
 
-.flow-pulse-ring {
-  fill: none;
-  stroke-width: 1.8;
-}
+.flow-plane--green .flow-plane-tag-sub { fill: var(--green-ink); }
+.flow-plane--ochre .flow-plane-tag-sub { fill: var(--ochre-ink); }
+.flow-plane--rust .flow-plane-tag-sub { fill: var(--rust-ink); }
+.flow-plane--teal .flow-plane-tag-sub { fill: var(--teal); }
 
+.flow-pulse-ring { fill: none; stroke-width: 1.8; }
 .flow-pulse-ring--green { stroke: var(--green); }
 .flow-pulse-ring--teal { stroke: var(--teal); }
 .flow-pulse-ring--ochre { stroke: var(--ochre); }
 .flow-pulse-ring--rust { stroke: var(--rust); }
 .flow-pulse-ring--slate { stroke: var(--slate); }
 
-/* Active / Selected Flight Telemetry Bar */
-.flow-telemetry {
+/* In-place Detailed Message Inspector Card (Zero cross-tab jumps) */
+.flow-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-medium);
+  min-width: 0;
+}
+
+.flow-detail-empty {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.flow-detail-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 14px;
-  padding: 9px 12px;
-  background: var(--surface-tint);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-small);
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--body-ink);
-  min-height: 38px;
+  gap: 8px 12px;
 }
 
-.flow-telemetry-hint {
-  color: var(--muted);
-}
-
-.flow-telemetry-main {
+.flow-detail-badges {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 10px;
-  min-width: 0;
-  flex: 1 1 420px;
+  gap: 8px;
 }
 
-.flow-telemetry-code {
-  font-weight: 700;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-}
-
-.flow-telemetry-chain {
-  color: var(--ink);
-  font-weight: 500;
-}
-
-.flow-telemetry-meta {
+.flow-detail-time,
+.flow-detail-dur {
+  font-size: 12px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
-.flow-telemetry-actions {
+.flow-detail-steps {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
 }
 
-/* Airport Flight Strip (Live Arrivals List) */
+.flow-step-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  padding: 2px 10px;
+  line-height: 1.45;
+}
+
+.flow-step-sep {
+  color: var(--muted);
+  font-size: 11px;
+  user-select: none;
+}
+
+.flow-step-pill--dest {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+  color: var(--green-ink);
+  font-weight: 600;
+}
+
+.flow-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.flow-detail-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-small);
+  min-width: 0;
+}
+
+.flow-detail-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.flow-detail-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.flow-detail-reply {
+  color: var(--body-ink);
+}
+
+.flow-detail-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 6px 14px;
+  margin: 6px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+}
+
+.flow-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.flow-fact dt {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.flow-fact dd {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink);
+  word-break: break-word;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Detailed Recent Arrivals List */
 .flow-strip-wrap {
   display: flex;
   flex-direction: column;
@@ -1697,24 +1970,11 @@ FLOW_EXTRA_CSS: Final[str] = """
   padding: 0 2px;
 }
 
-.flow-pan-hint {
-  display: none;
-}
-
-@media (max-width: 780px) {
-  .flow-pan-hint {
-    display: inline-block;
-    font-size: 11px;
-    color: var(--muted);
-    padding: 2px 8px 4px;
-  }
-}
-
 .flow-strip-head {
   display: grid;
-  grid-template-columns: 78px 66px minmax(140px, 1.3fr) minmax(176px, 1.15fr) 58px 116px 54px;
-  gap: 8px;
-  padding: 4px 10px;
+  grid-template-columns: 72px minmax(260px, 1fr) 62px 124px 76px;
+  gap: 10px;
+  padding: 5px 10px;
   font-size: 11px;
   color: var(--muted);
   border-bottom: 1px solid var(--rule);
@@ -1726,17 +1986,12 @@ FLOW_EXTRA_CSS: Final[str] = """
   padding: 0;
   display: flex;
   flex-direction: column;
-  max-height: 304px;
+  max-height: 360px;
   overflow-y: auto;
 }
 
-.flow-strip-item {
-  border-bottom: 1px solid var(--rule);
-}
-
-.flow-strip-item:last-child {
-  border-bottom: none;
-}
+.flow-strip-item { border-bottom: 1px solid var(--rule); }
+.flow-strip-item:last-child { border-bottom: none; }
 
 .flow-strip-row {
   appearance: none;
@@ -1746,12 +2001,12 @@ FLOW_EXTRA_CSS: Final[str] = """
   text-align: left;
   cursor: pointer;
   display: grid;
-  grid-template-columns: 78px 66px minmax(140px, 1.3fr) minmax(176px, 1.15fr) 58px 116px 54px;
-  gap: 8px;
+  grid-template-columns: 72px minmax(260px, 1fr) 62px 124px 76px;
+  gap: 10px;
   align-items: center;
-  padding: 7px 10px;
+  padding: 9px 10px;
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--body-ink);
   transition: background-color 140ms var(--ease);
 }
@@ -1762,25 +2017,10 @@ FLOW_EXTRA_CSS: Final[str] = """
 }
 
 @media (hover: hover) {
-  .flow-strip-row:hover {
-    background: var(--surface-hover);
-  }
+  .flow-strip-row:hover { background: var(--surface-hover); }
 }
 
-.flow-strip-item.is-active .flow-strip-row {
-  background: var(--teal-soft);
-}
-
-.flow-strip-item.is-in-flight .flow-strip-callsign code {
-  color: var(--teal);
-  font-weight: 700;
-}
-
-.flow-strip-callsign code {
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  color: var(--ink);
-}
+.flow-strip-item.is-active .flow-strip-row { background: var(--teal-soft); }
 
 .flow-strip-time,
 .flow-strip-dur {
@@ -1790,24 +2030,29 @@ FLOW_EXTRA_CSS: Final[str] = """
   white-space: nowrap;
 }
 
-.flow-strip-msg,
-.flow-strip-chain {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.flow-strip-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
 .flow-strip-msg {
   color: var(--ink);
+  font-weight: 500;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.flow-strip-chain {
-  font-size: 11px;
-  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.01em;
+.flow-strip-sub {
+  font-size: 11.5px;
   color: var(--muted);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .flow-strip-stage,
@@ -1816,29 +2061,24 @@ FLOW_EXTRA_CSS: Final[str] = """
   align-items: center;
 }
 
-.flow-empty-note {
-  margin: 6px 0 2px;
-}
+.flow-empty-note { margin: 6px 0 2px; }
 
-@media (max-width: 960px) {
-  .flow-strip-head {
-    display: none;
+@media (max-width: 900px) {
+  .flow-detail-grid {
+    grid-template-columns: 1fr;
   }
+  .flow-strip-head { display: none; }
   .flow-strip-row {
-    grid-template-columns: auto auto 1fr;
-    gap: 4px 8px;
-    padding: 8px 6px;
+    grid-template-columns: auto 1fr auto;
+    gap: 5px 8px;
+    padding: 9px 6px;
   }
-  .flow-strip-msg {
+  .flow-strip-body {
     grid-column: 1 / -1;
-    white-space: normal;
   }
-  .flow-strip-chain {
-    grid-column: 1 / -1;
+  .flow-strip-msg,
+  .flow-strip-sub {
     white-space: normal;
-  }
-  .flow-strip-dur {
-    justify-self: end;
   }
 }
 
@@ -1855,15 +2095,16 @@ FLOW_EXTRA_CSS: Final[str] = """
 FLOW_SCRIPT: Final[str] = (
     "(function(){"
     "var NS='http://www.w3.org/2000/svg';"
+    "var SPEED_KEY='library_dashboard_flow_speed_v1';"
     "var PLANE_D='M 9.2 0 L 2.2 -2.1 L -3.4 -8.2 L -5.2 -7.4 L -2.1 -1.9 L -6.8 -1.4 L -8.6 -3.8 L -9.8 -3.3 L -8.4 0 L -9.8 3.3 L -8.6 3.8 L -6.8 1.4 L -2.1 1.9 L -5.2 7.4 L -3.4 8.2 L 2.2 2.1 Z';"
     "var SIM_FLIGHTS=["
-    "{seq:0,callsign:'SIM-01',time_hms:'试飞',excerpt:'你好在吗',filter_label:'问候直返',stage_label:'问候零延迟直返',severity:'good',outbound_label:'实发',outbound_cls:'good',duration_ms:12,gate_id:'gate_instant',gate_label:'G2 零延迟直返',waypoints:['inbound','filter','gate_instant'],waypoint_codes:['IN','FLT','G2'],waypoint_labels:['微信入站','前置过滤','G2 零延迟直返'],edges:['e_in_flt','e_flt_instant'],tone:'green',status:'landed',simulated:true},"
-    "{seq:0,callsign:'SIM-02',time_hms:'试飞',excerpt:'图书馆几点开门？',filter_label:'普通提问',stage_label:'Tier 1 精确别名',severity:'good',preset_id:'preset_hours',outbound_label:'实发',outbound_cls:'good',duration_ms:18,gate_id:'gate_instant',gate_label:'G2 零延迟直返',waypoints:['inbound','filter','scheduler','tier1a','gate_instant'],waypoint_codes:['IN','FLT','SCH','T1A','G2'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1a 快道','G2 零延迟直返'],edges:['e_in_flt','e_flt_sch','e_sch_t1a','e_t1a_instant'],tone:'green',status:'landed',simulated:true},"
-    "{seq:0,callsign:'SIM-03',time_hms:'试飞',excerpt:'手机上怎么把借的书延长借期',filter_label:'普通提问',stage_label:'Tier 1 决策预设',severity:'good',decision_route_label:'公开咨询',decision_confidence:0.94,preset_id:'preset_renew',outbound_label:'实发',outbound_cls:'good',duration_ms:860,gate_id:'gate_preset',gate_label:'G3 预设与引导答复',waypoints:['inbound','filter','scheduler','tier1b','gate_preset'],waypoint_codes:['IN','FLT','SCH','T1B','G3'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1b 决策','G3 预设与引导答复'],edges:['e_in_flt','e_flt_sch','e_sch_t1b','e_t1b_preset'],tone:'green',status:'landed',simulated:true},"
-    "{seq:0,callsign:'SIM-04',time_hms:'试飞',excerpt:'研讨室最多能预约几个小时？',filter_label:'普通提问',stage_label:'Tier 2 简短答复',severity:'good',decision_route_label:'公开咨询',decision_confidence:0.91,section_title:'研讨室预约规则',outbound_label:'实发',outbound_cls:'good',duration_ms:1420,gate_id:'gate_rag',gate_label:'G4 RAG 知识答复',waypoints:['inbound','filter','scheduler','tier1b','tier2','gate_rag'],waypoint_codes:['IN','FLT','SCH','T1B','T2','G4'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1b 决策','Tier 2 RAG','G4 RAG 知识答复'],edges:['e_in_flt','e_flt_sch','e_sch_t1b','e_t1b_t2','e_t2_rag'],tone:'teal',status:'landed',simulated:true},"
-    "{seq:0,callsign:'SIM-05',time_hms:'试飞',excerpt:'这个怎么办理啊',filter_label:'普通提问',stage_label:'Tier 1 单次澄清',severity:'ochre',decision_route_label:'补充澄清',decision_confidence:0.86,outbound_label:'实发',outbound_cls:'good',duration_ms:940,gate_id:'gate_clarify',gate_label:'G5 单次澄清追问',waypoints:['inbound','filter','scheduler','tier1b','gate_clarify'],waypoint_codes:['IN','FLT','SCH','T1B','G5'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1b 决策','G5 单次澄清追问'],edges:['e_in_flt','e_flt_sch','e_sch_t1b','e_t1b_clarify'],tone:'ochre',status:'landed',simulated:true},"
-    "{seq:0,callsign:'SIM-06',time_hms:'试飞',excerpt:'我的借阅证扣费有误麻烦查一下',filter_label:'普通提问',stage_label:'决策转人工',severity:'ochre',decision_route_label:'人工跟进',decision_confidence:0.95,outbound_label:'影子',outbound_cls:'ochre',duration_ms:980,gate_id:'gate_staff',gate_label:'G6 馆员人工工单',waypoints:['inbound','filter','scheduler','tier1b','gate_staff'],waypoint_codes:['IN','FLT','SCH','T1B','G6'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1b 决策','G6 馆员人工工单'],edges:['e_in_flt','e_flt_sch','e_sch_t1b','e_t1b_staff'],tone:'ochre',status:'landed',simulated:true},"
-    "{seq:0,callsign:'SIM-07',time_hms:'试飞',excerpt:'二楼东侧有同学晕倒需要急救',filter_label:'紧急热线',stage_label:'硬正则紧急热线',severity:'urgent',outbound_label:'实发',outbound_cls:'good',duration_ms:9,gate_id:'gate_emergency',gate_label:'G7 紧急热线直通',waypoints:['inbound','filter','gate_emergency'],waypoint_codes:['IN','FLT','G7'],waypoint_labels:['微信入站','前置过滤','G7 紧急热线直通'],edges:['e_in_flt','e_flt_emg'],tone:'rust',status:'landed',simulated:true}"
+    "{seq:0,time_hms:'演示',time_utc8:'演示试飞',message_text:'你好在吗',excerpt:'你好在吗',reply_text:'您好！请问有什么图书馆相关问题需要咨询？',filter_label:'问候直返',filter_reason_label:'内置问候词精确匹配',stage_label:'问候零延迟直返',severity:'good',outbound_label:'微信实发',outbound_cls:'good',duration_ms:12,gate_id:'gate_instant',gate_label:'零延迟直返',waypoints:['inbound','filter','gate_instant'],waypoint_labels:['微信入站','前置过滤','零延迟直返'],edges:['e_in_flt','e_flt_instant'],detail_summary:'内置问候词精确匹配',tone:'green',status:'landed',simulated:true},"
+    "{seq:0,time_hms:'演示',time_utc8:'演示试飞',message_text:'图书馆周末几点开门？',excerpt:'图书馆周末几点开门？',reply_text:'图书馆周一至周日 8:00–22:00 开放，法定节假日开放时间另行通知。',filter_label:'普通提问',filter_reason_label:'有效提问文本',stage_label:'Tier 1 精确别名',severity:'good',preset_id:'开馆时间',outbound_label:'微信实发',outbound_cls:'good',duration_ms:18,gate_id:'gate_instant',gate_label:'零延迟直返',waypoints:['inbound','filter','scheduler','tier1a','gate_instant'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1a 快道','零延迟直返'],edges:['e_in_flt','e_flt_sch','e_sch_t1a','e_t1a_instant'],detail_summary:'命中模板：开馆时间',tone:'green',status:'landed',simulated:true},"
+    "{seq:0,time_hms:'演示',time_utc8:'演示试飞',message_text:'手机上怎么把借的书延长借期',excerpt:'手机上怎么把借的书延长借期',reply_text:'关注服务号后进入「我的借阅」即可在线办理续借，每册图书可在到期前续借一次。',filter_label:'普通提问',filter_reason_label:'有效提问文本',stage_label:'Tier 1 决策预设',severity:'good',decision_route_label:'公开咨询',decision_confidence:0.94,preset_id:'图书续借',outbound_label:'微信实发',outbound_cls:'good',duration_ms:860,gate_id:'gate_preset',gate_label:'预设与引导答复',waypoints:['inbound','filter','scheduler','tier1b','gate_preset'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1b 决策','预设与引导答复'],edges:['e_in_flt','e_flt_sch','e_sch_t1b','e_t1b_preset'],detail_summary:'决策：公开咨询 0.94 · 命中模板：图书续借',tone:'green',status:'landed',simulated:true},"
+    "{seq:0,time_hms:'演示',time_utc8:'演示试飞',message_text:'研讨室最多能预约几个小时？',excerpt:'研讨室最多能预约几个小时？',reply_text:'研讨室单次最长可预约 4 小时，需提前在图书馆预约系统提交申请并按时签到。',filter_label:'普通提问',filter_reason_label:'有效提问文本',stage_label:'Tier 2 简短答复',severity:'good',decision_route_label:'公开咨询',decision_confidence:0.91,section_title:'研讨室预约规则',outbound_label:'微信实发',outbound_cls:'good',duration_ms:1420,gate_id:'gate_rag',gate_label:'RAG 知识答复',waypoints:['inbound','filter','scheduler','tier1b','tier2','gate_rag'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1b 决策','Tier 2 RAG','RAG 知识答复'],edges:['e_in_flt','e_flt_sch','e_sch_t1b','e_t1b_t2','e_t2_rag'],detail_summary:'决策：公开咨询 0.91 · 知识出处：《研讨室预约规则》',tone:'teal',status:'landed',simulated:true},"
+    "{seq:0,time_hms:'演示',time_utc8:'演示试飞',message_text:'这个怎么办理啊',excerpt:'这个怎么办理啊',reply_text:'请问您具体想咨询哪项业务（例如借阅证办理、图书预约、研讨室预约或电子资源访问）？',filter_label:'普通提问',filter_reason_label:'有效提问文本',stage_label:'Tier 1 单次澄清',severity:'ochre',decision_route_label:'补充澄清',decision_confidence:0.86,outbound_label:'微信实发',outbound_cls:'good',duration_ms:940,gate_id:'gate_clarify',gate_label:'单次澄清追问',waypoints:['inbound','filter','scheduler','tier1b','gate_clarify'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1b 决策','单次澄清追问'],edges:['e_in_flt','e_flt_sch','e_sch_t1b','e_t1b_clarify'],detail_summary:'决策：补充澄清 0.86',tone:'ochre',status:'landed',simulated:true},"
+    "{seq:0,time_hms:'演示',time_utc8:'演示试飞',message_text:'我的借阅证扣费有误麻烦查一下',excerpt:'我的借阅证扣费有误麻烦查一下',reply_text:'您的问题涉及个人借阅记录核查，已转交馆员人工跟进，工作人员将尽快回复您。',filter_label:'普通提问',filter_reason_label:'有效提问文本',stage_label:'决策转人工',severity:'ochre',decision_route_label:'人工跟进',decision_confidence:0.95,case_kind_label:'馆员待办工单',case_status_label:'待人工处理',staff_case_id:0,outbound_label:'影子留存',outbound_cls:'ochre',duration_ms:980,gate_id:'gate_staff',gate_label:'馆员人工工单',waypoints:['inbound','filter','scheduler','tier1b','gate_staff'],waypoint_labels:['微信入站','前置过滤','合批调度','Tier 1b 决策','馆员人工工单'],edges:['e_in_flt','e_flt_sch','e_sch_t1b','e_t1b_staff'],detail_summary:'决策：人工跟进 0.95 · 馆员待办工单',tone:'ochre',status:'landed',simulated:true},"
+    "{seq:0,time_hms:'演示',time_utc8:'演示试飞',message_text:'二楼东侧有同学晕倒需要急救',excerpt:'二楼东侧有同学晕倒需要急救',reply_text:'已收到您的紧急求助并同步值班馆员，请立即拨打校医院急救电话或联系附近保安工作人员！',filter_label:'紧急热线',filter_reason_label:'安全/医疗紧急词硬规则',stage_label:'硬正则紧急热线',severity:'urgent',case_kind_label:'紧急工单',case_status_label:'待人工处理',staff_case_id:0,outbound_label:'微信实发',outbound_cls:'good',duration_ms:9,gate_id:'gate_emergency',gate_label:'紧急热线直通',waypoints:['inbound','filter','gate_emergency'],waypoint_labels:['微信入站','前置过滤','紧急热线直通'],edges:['e_in_flt','e_flt_emg'],detail_summary:'安全/医疗紧急词硬规则 · 紧急工单',tone:'rust',status:'landed',simulated:true}"
     "];"
     "var pollTimer=null,rafId=0,simTimers=[],bootTimers=[],mountedPanel=null;"
     "function clearTimers(arr){while(arr.length){clearTimeout(arr.pop());}}"
@@ -1875,6 +2116,10 @@ FLOW_SCRIPT: Final[str] = (
     "function elNS(tag,cls){var n=document.createElementNS(NS,tag);if(cls)n.setAttribute('class',cls);return n;}"
     "function mk(tag,cls,txt){var n=document.createElement(tag);if(cls)n.className=cls;if(txt!==undefined&&txt!==null)n.textContent=String(txt);return n;}"
     "function reducedMotion(){try{return !!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);}catch(e){return false;}}"
+    "function measureTextPx(str,cjkPx,asciiPx){var w=0;for(var i=0;i<str.length;i++){w+=str.charCodeAt(i)>127?cjkPx:asciiPx;}return w;}"
+    "function trimChars(str,maxLen){var s=String(str||'').replace(/\\s+/g,' ').trim();return s.length<=maxLen?s:(s.slice(0,maxLen-1)+'…');}"
+    "function readSavedSpeed(){try{var v=parseFloat(window.localStorage?window.localStorage.getItem(SPEED_KEY):'1');return (v===0.25||v===0.5||v===1||v===2||v===4)?v:1;}catch(e){return 1;}}"
+    "function writeSavedSpeed(v){try{if(window.localStorage)window.localStorage.setItem(SPEED_KEY,String(v));}catch(e){}}"
     "function init(){"
     "var panel=document.getElementById('flow-radar-panel');"
     "if(!panel||panel===mountedPanel)return;"
@@ -1885,7 +2130,7 @@ FLOW_SCRIPT: Final[str] = (
     "var aircraftLayer=document.getElementById('flow-aircraft-layer');"
     "var stripList=document.getElementById('flow-strip-list');"
     "var emptyNote=document.getElementById('flow-empty-note');"
-    "var telemetryEl=document.getElementById('flow-telemetry');"
+    "var detailCard=document.getElementById('flow-detail-card');"
     "var statusWrap=document.getElementById('flow-live-status');"
     "var statusText=document.getElementById('flow-live-status-text');"
     "var summaryChip=document.getElementById('flow-strip-summary');"
@@ -1893,11 +2138,12 @@ FLOW_SCRIPT: Final[str] = (
     "var replayBtn=document.getElementById('flow-replay-btn');"
     "var demoBtn=document.getElementById('flow-demo-btn');"
     "var expandBtn=document.getElementById('flow-expand-btn');"
+    "var speedGroup=document.getElementById('flow-speed-group');"
     "var filterChip=document.getElementById('flow-node-filter-chip');"
     "var filterText=document.getElementById('flow-node-filter-text');"
     "var filterClear=document.getElementById('flow-node-filter-clear');"
     "if(!svg||!trailsLayer||!pulsesLayer||!aircraftLayer)return;"
-    "var feedUrl=panel.getAttribute('data-feed-url')||'/dashboard/admin/flow/feed';"
+    "var feedUrl=panel.getAttribute('data-feed-url')||'/dashboard/flow/feed';"
     "var seed={latest_seq:0,latest_run_id:0,active_batches:{active_total:0},counts:{gates:{},edges:{}},items:[]};"
     "try{var raw=panel.getAttribute('data-seed');if(raw)seed=JSON.parse(raw);}catch(e){}"
     "var latestSeq=Number(seed.latest_seq||0);"
@@ -1906,7 +2152,8 @@ FLOW_SCRIPT: Final[str] = (
     "var flightOrder=[];"
     "var activeFlights=[];"
     "var pulses=[];"
-    "var liveOn=true,inFlightPoll=false,selectedNode='',selectedSeq=null;"
+    "var liveOn=true,inFlightPoll=false,selectedNode='',selectedSeq=null,currentDetailItem=null;"
+    "var speedMult=readSavedSpeed(),lastTickNow=0;"
     "var pathCache=Object.create(null),nodePos=Object.create(null),edgeMeta=Object.create(null);"
     "[].slice.call(svg.querySelectorAll('.flow-corridor')).forEach(function(g){"
     "var eid=g.getAttribute('data-edge');"
@@ -1917,14 +2164,27 @@ FLOW_SCRIPT: Final[str] = (
     "var nid=g.getAttribute('data-node');"
     "if(nid)nodePos[nid]={g:g,x:parseFloat(g.getAttribute('data-x')||'0'),y:parseFloat(g.getAttribute('data-y')||'0')};"
     "});"
+    "function applySpeed(val){"
+    "var v=parseFloat(val);"
+    "if(!(v===0.25||v===0.5||v===1||v===2||v===4))v=1;"
+    "speedMult=v;writeSavedSpeed(v);"
+    "panel.style.setProperty('--flow-airway-dur',(3.6/v).toFixed(2)+'s');"
+    "panel.style.setProperty('--flow-orbit-dur',(6.0/v).toFixed(2)+'s');"
+    "if(speedGroup){"
+    "[].slice.call(speedGroup.querySelectorAll('.flow-speed-btn')).forEach(function(btn){"
+    "btn.setAttribute('aria-pressed',parseFloat(btn.getAttribute('data-speed')||'1')===v?'true':'false');"
+    "});"
+    "}"
+    "}"
     "function upsertFlight(item){"
     "if(!item||!item.seq)return;"
     "var k=String(item.seq);"
     "var existed=!!flightsBySeq[k];"
     "flightsBySeq[k]=item;"
-    "if(!existed){flightOrder.unshift(item.seq);if(flightOrder.length>32){var drop=flightOrder.pop();delete flightsBySeq[String(drop)];}}"
+    "if(!existed){flightOrder.unshift(item.seq);if(flightOrder.length>40){var drop=flightOrder.pop();delete flightsBySeq[String(drop)];}}"
     "}"
     "(seed.items||[]).forEach(function(it){if(it&&it.seq){flightsBySeq[String(it.seq)]=it;flightOrder.push(it.seq);}});"
+    "if(flightOrder.length){selectedSeq=flightOrder[0];currentDetailItem=flightsBySeq[String(flightOrder[0])]||null;}"
     "function setLiveState(kind,text){"
     "if(!statusWrap||!statusText)return;"
     "statusWrap.classList.toggle('is-paused',kind==='paused');"
@@ -1958,43 +2218,66 @@ FLOW_SCRIPT: Final[str] = (
     "if(summaryChip)summaryChip.textContent='在途 '+tot+' · 统计口径近 7 日';"
     "}"
     "}"
-    "function showTelemetry(item){"
-    "if(!telemetryEl||!item)return;"
-    "while(telemetryEl.firstChild)telemetryEl.removeChild(telemetryEl.firstChild);"
-    "var main=mk('div','flow-telemetry-main');"
-    "var cs=mk('code','flow-telemetry-code',item.callsign||('FLT-'+item.seq));"
-    "main.appendChild(cs);"
-    "var sev=item.severity||'muted';"
-    "if(sev!=='good'&&sev!=='ochre'&&sev!=='urgent')sev='muted';"
-    "main.appendChild(mk('span','badge '+sev,item.stage_label||'分流中'));"
-    "var chain=(item.waypoint_labels||[]).join(' → ');"
-    "if(chain)main.appendChild(mk('span','flow-telemetry-chain',chain));"
-    "var metaParts=[];"
-    "if(item.excerpt)metaParts.push('「'+item.excerpt+'」');"
+    "function renderDetail(item){"
+    "if(!detailCard||!item)return;"
+    "currentDetailItem=item;"
+    "while(detailCard.firstChild)detailCard.removeChild(detailCard.firstChild);"
+    "var head=mk('div','flow-detail-head');"
+    "var badges=mk('div','flow-detail-badges');"
+    "var tf=item.time_utc8||item.time_hms||'--';"
+    "if(item.time_hms&&String(tf).indexOf(item.time_hms)<0)tf=tf+' ('+item.time_hms+')';"
+    "badges.appendChild(mk('time','flow-detail-time',tf));"
+    "var sev=item.severity||'muted';if(sev!=='good'&&sev!=='ochre'&&sev!=='urgent')sev='muted';"
+    "badges.appendChild(mk('span','badge '+sev,item.stage_label||'分流中'));"
+    "var ocls=item.outbound_cls||'muted';if(ocls!=='good'&&ocls!=='ochre'&&ocls!=='urgent')ocls='muted';"
+    "badges.appendChild(mk('span','badge '+ocls,item.outbound_label||'—'));"
+    "if(item.duration_ms!==null&&item.duration_ms!==undefined)badges.appendChild(mk('span','flow-detail-dur','耗时 '+Number(item.duration_ms)+'ms'));"
+    "if(item.simulated)badges.appendChild(mk('span','badge muted','演示模拟'));"
+    "head.appendChild(badges);"
+    "var rBtn=mk('button','button button--quiet button--xs','重放此消息轨迹');"
+    "rBtn.type='button';"
+    "rBtn.addEventListener('click',function(){launchFlight(item,{focus:true});});"
+    "head.appendChild(rBtn);"
+    "detailCard.appendChild(head);"
+    "var steps=mk('div','flow-detail-steps');"
+    "var wps=item.waypoint_labels||[];"
+    "wps.forEach(function(lbl,idx){"
+    "if(idx>0){var sp=mk('span','flow-step-sep','→');sp.setAttribute('aria-hidden','true');steps.appendChild(sp);}"
+    "steps.appendChild(mk('span','flow-step-pill'+(idx===wps.length-1?' flow-step-pill--dest':''),lbl));"
+    "});"
+    "detailCard.appendChild(steps);"
+    "var grid=mk('div','flow-detail-grid');"
+    "var c1=mk('div','flow-detail-col');"
+    "c1.appendChild(mk('span','flow-detail-label','读者原始消息'));"
+    "c1.appendChild(mk('p','flow-detail-text',item.message_text||item.excerpt||'（空文本）'));"
+    "var dl=mk('dl','flow-detail-facts');"
+    "function addFact(k,v){if(!v)return;var d=mk('div','flow-fact');d.appendChild(mk('dt','',k));d.appendChild(mk('dd','',v));dl.appendChild(d);}"
+    "var fltVal=(item.filter_label||'—')+(item.filter_reason_label?' · '+item.filter_reason_label:'');"
+    "addFact('前置过滤',fltVal);"
+    "addFact('最终去向',item.gate_label||'在途分诊中');"
     "if(item.decision_route_label){"
-    "var dr=item.decision_route_label;"
-    "if(item.decision_confidence!==null&&item.decision_confidence!==undefined)dr+=' '+Number(item.decision_confidence).toFixed(2);"
-    "metaParts.push('决策:'+dr);"
+    "var dc=(item.decision_confidence!==null&&item.decision_confidence!==undefined)?('（置信度 '+Number(item.decision_confidence).toFixed(2)+'）'):'';"
+    "addFact('决策路由',item.decision_route_label+dc);"
     "}"
-    "if(item.preset_id)metaParts.push('预设:'+item.preset_id);"
-    "if(item.section_title)metaParts.push('出处《'+item.section_title+'》');"
-    "if(item.duration_ms!==null&&item.duration_ms!==undefined)metaParts.push(Number(item.duration_ms)+'ms');"
-    "if(item.outbound_label&&item.outbound_label!=='—')metaParts.push('出站:'+item.outbound_label);"
-    "if(item.simulated)metaParts.push('演示模拟航机');"
-    "if(metaParts.length)main.appendChild(mk('span','flow-telemetry-meta',metaParts.join(' · ')));"
-    "telemetryEl.appendChild(main);"
-    "if(!item.simulated&&item.seq>0){"
-    "var acts=mk('div','flow-telemetry-actions');"
-    "var logA=mk('a','button button--quiet button--xs','运行日志');"
-    "logA.setAttribute('href','/dashboard/admin/logs?seq='+encodeURIComponent(String(item.seq))+'&order=asc');"
-    "acts.appendChild(logA);"
-    "if(item.staff_case_id){"
-    "var cA=mk('a','button button--quiet button--xs','工单 #'+item.staff_case_id);"
-    "cA.setAttribute('href','/dashboard/librarian?view=cases&focus_case='+encodeURIComponent(String(item.staff_case_id))+'#case-'+encodeURIComponent(String(item.staff_case_id)));"
-    "acts.appendChild(cA);"
+    "if(item.preset_id)addFact('命中模板',item.preset_id);"
+    "if(item.learned_rule_id!==null&&item.learned_rule_id!==undefined)addFact('自学习规则','已生效规则（免模型直返）');"
+    "if(item.section_title)addFact('知识库出处','《'+item.section_title+'》'+(item.source_url?' · '+item.source_url:''));"
+    "if(item.batch_message_count&&Number(item.batch_message_count)>1)addFact('合批消息','合并 '+Number(item.batch_message_count)+' 条连续消息');"
+    "if(item.clarified_already)addFact('澄清上下文','本轮属于读者补充澄清后的续判');"
+    "if(item.case_kind_label||item.staff_case_id){addFact('人工工单',(item.case_kind_label||'人工工单')+(item.case_status_label?' · '+item.case_status_label:''));}"
+    "c1.appendChild(dl);"
+    "grid.appendChild(c1);"
+    "var c2=mk('div','flow-detail-col');"
+    "c2.appendChild(mk('span','flow-detail-label','系统处理与回复内容'));"
+    "var rep=item.reply_text||item.reply_excerpt||'';"
+    "if(!rep){"
+    "if(item.status==='in_flight')rep='（消息正在分诊处理中，尚未生成最终回复）';"
+    "else if(item.gate_id==='gate_silent')rep='（已按规则静默归档，未向读者发送自动回复）';"
+    "else rep='（暂无回复正文记录）';"
     "}"
-    "telemetryEl.appendChild(acts);"
-    "}"
+    "c2.appendChild(mk('p','flow-detail-text flow-detail-reply',rep));"
+    "grid.appendChild(c2);"
+    "detailCard.appendChild(grid);"
     "}"
     "function applyNodeSelection(nid){"
     "selectedNode=(selectedNode===nid)?'':nid;"
@@ -2035,27 +2318,46 @@ FLOW_SCRIPT: Final[str] = (
     "var c=elNS('circle','flow-pulse-ring flow-pulse-ring--'+(tone||'teal'));"
     "c.setAttribute('cx',String(np.x));c.setAttribute('cy',String(np.y));c.setAttribute('r','6');"
     "pulsesLayer.appendChild(c);"
-    "pulses.push({el:c,start:performance.now(),dur:680});"
+    "pulses.push({el:c,progress:0,dur:680});"
     "if(np.g.classList.contains('flow-gate')){"
     "np.g.classList.add('is-landing');"
-    "setTimeout(function(){np.g.classList.remove('is-landing');},950);"
+    "setTimeout(function(){np.g.classList.remove('is-landing');},Math.max(360,Math.round(920/speedMult)));"
     "}else{"
     "np.g.classList.add('is-lit');"
-    "setTimeout(function(){np.g.classList.remove('is-lit');},580);"
+    "setTimeout(function(){np.g.classList.remove('is-lit');},Math.max(260,Math.round(560/speedMult)));"
     "}"
     "ensureLoop();"
     "}"
-    "function tagLabel(item){"
-    "var cs=item.callsign||'FLT';"
-    "var codes=item.waypoint_codes;"
-    "var dest=(item.status==='in_flight')?'在途':(codes&&codes.length?codes[codes.length-1]:'');"
-    "return dest?(cs+' · '+dest):cs;"
+    "function buildPlaneTag(item){"
+    "var line1=trimChars(item.excerpt||item.message_text||'新消息',13);"
+    "var durPart=(item.duration_ms!==null&&item.duration_ms!==undefined)?(' · '+Number(item.duration_ms)+'ms'):'';"
+    "var line2=trimChars((item.stage_label||'分流中')+durPart,22);"
+    "var w1=measureTextPx(line1,10.0,6.0);"
+    "var w2=measureTextPx(line2,8.8,5.2);"
+    "var tagW=Math.max(100,Math.min(188,Math.ceil(Math.max(w1,w2)+18)));"
+    "var tagG=elNS('g','flow-plane-tag');"
+    "var bg=elNS('rect','flow-plane-tag-bg');"
+    "bg.setAttribute('x',String(-tagW/2));bg.setAttribute('y','-40');bg.setAttribute('width',String(tagW));bg.setAttribute('height','28');bg.setAttribute('rx','5');"
+    "var t1=elNS('text','flow-plane-tag-msg');t1.setAttribute('x','0');t1.setAttribute('y','-28');t1.setAttribute('text-anchor','middle');t1.textContent=line1;"
+    "var t2=elNS('text','flow-plane-tag-sub');t2.setAttribute('x','0');t2.setAttribute('y','-16.5');t2.setAttribute('text-anchor','middle');t2.textContent=line2;"
+    "tagG.appendChild(bg);tagG.appendChild(t1);tagG.appendChild(t2);"
+    "return {g:tagG,bg:bg,t1:t1,t2:t2};"
+    "}"
+    "function updatePlaneTag(tag,item){"
+    "var line1=trimChars(item.excerpt||item.message_text||'新消息',13);"
+    "var durPart=(item.duration_ms!==null&&item.duration_ms!==undefined)?(' · '+Number(item.duration_ms)+'ms'):'';"
+    "var line2=trimChars((item.stage_label||'分流中')+durPart,22);"
+    "var w1=measureTextPx(line1,10.0,6.0);"
+    "var w2=measureTextPx(line2,8.8,5.2);"
+    "var tagW=Math.max(100,Math.min(188,Math.ceil(Math.max(w1,w2)+18)));"
+    "tag.bg.setAttribute('x',String(-tagW/2));tag.bg.setAttribute('width',String(tagW));"
+    "tag.t1.textContent=line1;tag.t2.textContent=line2;"
     "}"
     "function launchFlight(item,opts){"
     "opts=opts||{};"
     "if(!item||!item.edges||!item.edges.length)return;"
-    "if(opts.focus){selectedSeq=item.seq||null;showTelemetry(item);renderStrip();}"
-    "if(reducedMotion()){highlightStaticRoute(item);if(!opts.quiet)showTelemetry(item);return;}"
+    "if(opts.focus){selectedSeq=item.seq||null;renderDetail(item);renderStrip();}"
+    "if(reducedMotion()){highlightStaticRoute(item);if(!opts.quiet)renderDetail(item);return;}"
     "if(item.seq){"
     "for(var i=0;i<activeFlights.length;i++){"
     "if(activeFlights[i].seq===item.seq&&!activeFlights[i].done&&item.status==='landed'){"
@@ -2067,15 +2369,15 @@ FLOW_SCRIPT: Final[str] = (
     "for(var j=af.edgesDone;j<item.edges.length;j++){"
     "var p=pathCache[item.edges[j]];if(p)nextSegs.push({eid:item.edges[j],path:p,len:p.getTotalLength(),to:(edgeMeta[item.edges[j]]&&edgeMeta[item.edges[j]].to)||''});"
     "}"
-    "af.segs=nextSegs;af.segIdx=0;af.segStart=performance.now();"
+    "af.segs=nextSegs;af.segIdx=0;af.segProgress=0;"
     "}else{"
     "for(var k=af.segs.length;k<item.edges.length;k++){"
     "var pk=pathCache[item.edges[k]];if(pk)af.segs.push({eid:item.edges[k],path:pk,len:pk.getTotalLength(),to:(edgeMeta[item.edges[k]]&&edgeMeta[item.edges[k]].to)||''});"
     "}"
     "}"
     "af.tone=item.tone||af.tone;af.updateTone(af.tone);"
-    "if(af.tagText)af.tagText.textContent=tagLabel(item);"
-    "showTelemetry(item);ensureLoop();return;"
+    "updatePlaneTag(af.tag,item);"
+    "renderDetail(item);ensureLoop();return;"
     "}"
     "}"
     "}"
@@ -2091,40 +2393,33 @@ FLOW_SCRIPT: Final[str] = (
     "var g=elNS('g','flow-plane flow-plane--'+tone);"
     "var body=elNS('path','flow-plane-shape');body.setAttribute('d',PLANE_D);"
     "var planeWrap=elNS('g','flow-plane-rot');planeWrap.appendChild(body);"
-    "var tagG=elNS('g','flow-plane-tag');"
-    "var labelStr=tagLabel(item);"
-    "var estW=14;for(var ci=0;ci<labelStr.length;ci++){estW+=labelStr.charCodeAt(ci)>127?10.0:6.0;}"
-    "var tagW=Math.max(62,Math.min(118,Math.ceil(estW)));"
-    "var tagBg=elNS('rect','flow-plane-tag-bg');"
-    "tagBg.setAttribute('x',String(-tagW/2));tagBg.setAttribute('y','-28');tagBg.setAttribute('width',String(tagW));tagBg.setAttribute('height','16');tagBg.setAttribute('rx','4');"
-    "var tagT=elNS('text','flow-plane-tag-text');"
-    "tagT.setAttribute('x','0');tagT.setAttribute('y','-17');tagT.setAttribute('text-anchor','middle');"
-    "tagT.textContent=labelStr;"
-    "tagG.appendChild(tagBg);tagG.appendChild(tagT);"
-    "g.appendChild(planeWrap);g.appendChild(tagG);"
+    "var tag=buildPlaneTag(item);"
+    "g.appendChild(planeWrap);g.appendChild(tag.g);"
     "aircraftLayer.appendChild(g);"
     "var fObj={"
-    "seq:item.seq||0,item:item,tone:tone,g:g,planeWrap:planeWrap,tagText:tagT,trail:trail,"
-    "segs:segs,segIdx:0,edgesDone:0,segStart:performance.now(),pts:[],"
-    "holding:false,holdStart:0,holdNode:item.hold_node||'',done:false,fadeStart:0,"
+    "seq:item.seq||0,item:item,tone:tone,g:g,planeWrap:planeWrap,tag:tag,trail:trail,"
+    "segs:segs,segIdx:0,edgesDone:0,segProgress:0,pts:[],"
+    "holding:false,holdAngle:0,holdNode:item.hold_node||'',done:false,fadeProgress:0,"
     "updateTone:function(t){g.setAttribute('class','flow-plane flow-plane--'+t);trail.setAttribute('class','flow-contrail flow-contrail--'+t);}"
     "};"
     "activeFlights.push(fObj);"
     "spawnPulse('inbound',tone);"
     "if(segs[0]&&edgeMeta[segs[0].eid])edgeMeta[segs[0].eid].g.classList.add('is-hot');"
-    "if(!opts.quiet)showTelemetry(item);"
+    "if(!opts.quiet)renderDetail(item);"
     "ensureLoop();"
     "}"
     "function tick(now){"
     "rafId=0;"
+    "var dt=lastTickNow?Math.min(80,Math.max(0,now-lastTickNow)):16;"
+    "lastTickNow=now;"
     "var hotEdges=Object.create(null);"
     "for(var i=activeFlights.length-1;i>=0;i--){"
     "var f=activeFlights[i];"
     "if(f.done){"
-    "var fp=Math.min(1,(now-f.fadeStart)/460);"
-    "f.g.setAttribute('opacity',String((1-fp).toFixed(3)));"
-    "f.trail.setAttribute('opacity',String((0.72*(1-fp)).toFixed(3)));"
-    "if(fp>=1){"
+    "f.fadeProgress=Math.min(1,f.fadeProgress+(dt/480)*Math.max(0.5,speedMult));"
+    "f.g.setAttribute('opacity',String((1-f.fadeProgress).toFixed(3)));"
+    "f.trail.setAttribute('opacity',String((0.72*(1-f.fadeProgress)).toFixed(3)));"
+    "if(f.fadeProgress>=1){"
     "if(f.g.parentNode)f.g.parentNode.removeChild(f.g);"
     "if(f.trail.parentNode)f.trail.parentNode.removeChild(f.trail);"
     "activeFlights.splice(i,1);"
@@ -2133,10 +2428,10 @@ FLOW_SCRIPT: Final[str] = (
     "}"
     "if(f.holding){"
     "var np=nodePos[f.holdNode||'scheduler'];"
-    "if(!np){f.done=true;f.fadeStart=now;continue;}"
-    "var ang=((now-f.holdStart)/1150)*Math.PI*2;"
-    "var ox=np.x+Math.cos(ang)*22,oy=np.y+Math.sin(ang)*22;"
-    "var deg=(ang+Math.PI/2)*(180/Math.PI);"
+    "if(!np){f.done=true;continue;}"
+    "f.holdAngle+=(dt/1250)*Math.PI*2*speedMult;"
+    "var ox=np.x+Math.cos(f.holdAngle)*22,oy=np.y+Math.sin(f.holdAngle)*22;"
+    "var deg=(f.holdAngle+Math.PI/2)*(180/Math.PI);"
     "f.g.setAttribute('transform','translate('+ox.toFixed(1)+','+oy.toFixed(1)+')');"
     "f.planeWrap.setAttribute('transform','rotate('+deg.toFixed(1)+') scale(0.92)');"
     "f.pts.push(ox.toFixed(1)+','+oy.toFixed(1));if(f.pts.length>18)f.pts.shift();"
@@ -2144,10 +2439,11 @@ FLOW_SCRIPT: Final[str] = (
     "continue;"
     "}"
     "var seg=f.segs[f.segIdx];"
-    "if(!seg){f.done=true;f.fadeStart=now;continue;}"
+    "if(!seg){f.done=true;continue;}"
     "hotEdges[seg.eid]=1;"
-    "var segDur=Math.max(460,Math.min(920,seg.len*2.15));"
-    "var t=Math.min(1,(now-f.segStart)/segDur);"
+    "var segDur=Math.max(520,Math.min(1040,seg.len*2.35));"
+    "f.segProgress=Math.min(1,f.segProgress+(dt/segDur)*speedMult);"
+    "var t=f.segProgress;"
     "var ease=t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;"
     "var dist=seg.len*ease;"
     "var pt=seg.path.getPointAtLength(dist);"
@@ -2161,29 +2457,29 @@ FLOW_SCRIPT: Final[str] = (
     "if(t>=1){"
     "f.edgesDone+=1;"
     "if(seg.to)spawnPulse(seg.to,f.tone);"
-    "f.segIdx+=1;"
+    "f.segIdx+=1;f.segProgress=0;"
     "if(f.segIdx>=f.segs.length){"
-    "if(f.item.status==='in_flight'&&f.holdNode){f.holding=true;f.holdStart=now;}"
-    "else{f.done=true;f.fadeStart=now;}"
-    "}else{f.segStart=now;}"
+    "if(f.item.status==='in_flight'&&f.holdNode){f.holding=true;f.holdAngle=0;}"
+    "else{f.done=true;f.fadeProgress=0;}"
+    "}"
     "}"
     "}"
     "Object.keys(edgeMeta).forEach(function(eid){edgeMeta[eid].g.classList.toggle('is-hot',!!hotEdges[eid]);});"
     "for(var pIdx=pulses.length-1;pIdx>=0;pIdx--){"
     "var pr=pulses[pIdx];"
-    "var ptFrac=Math.min(1,(now-pr.start)/pr.dur);"
-    "var pe=1-Math.pow(1-ptFrac,3);"
+    "pr.progress=Math.min(1,pr.progress+(dt/pr.dur)*Math.max(0.5,speedMult));"
+    "var pe=1-Math.pow(1-pr.progress,3);"
     "pr.el.setAttribute('r',(6+pe*20).toFixed(1));"
-    "pr.el.setAttribute('opacity',(0.78*(1-ptFrac)).toFixed(3));"
-    "if(ptFrac>=1){if(pr.el.parentNode)pr.el.parentNode.removeChild(pr.el);pulses.splice(pIdx,1);}"
+    "pr.el.setAttribute('opacity',(0.78*(1-pr.progress)).toFixed(3));"
+    "if(pr.progress>=1){if(pr.el.parentNode)pr.el.parentNode.removeChild(pr.el);pulses.splice(pIdx,1);}"
     "}"
-    "if(activeFlights.length||pulses.length){rafId=requestAnimationFrame(tick);}"
+    "if(activeFlights.length||pulses.length){rafId=requestAnimationFrame(tick);}else{lastTickNow=0;}"
     "}"
-    "function ensureLoop(){if(!rafId)rafId=requestAnimationFrame(tick);}"
+    "function ensureLoop(){if(!rafId){lastTickNow=0;rafId=requestAnimationFrame(tick);}}"
     "function renderStrip(){"
     "if(!stripList)return;"
     "var visible=[];"
-    "for(var i=0;i<flightOrder.length&&visible.length<8;i++){"
+    "for(var i=0;i<flightOrder.length&&visible.length<12;i++){"
     "var it=flightsBySeq[String(flightOrder[i])];"
     "if(!it)continue;"
     "if(selectedNode&&(it.waypoints||[]).indexOf(selectedNode)<0&&it.gate_id!==selectedNode)continue;"
@@ -2200,12 +2496,13 @@ FLOW_SCRIPT: Final[str] = (
     "var li=mk('li','flow-strip-item'+(it.status==='in_flight'?' is-in-flight':'')+(selectedSeq===it.seq?' is-active':''));"
     "li.setAttribute('data-seq',String(it.seq));"
     "var btn=mk('button','flow-strip-row');btn.type='button';btn.setAttribute('data-replay-seq',String(it.seq));"
-    "var csWrap=mk('span','flow-strip-callsign');csWrap.appendChild(mk('code','',it.callsign||('FLT-'+it.seq)));btn.appendChild(csWrap);"
     "btn.appendChild(mk('time','flow-strip-time',it.time_hms||'--:--:--'));"
-    "btn.appendChild(mk('span','flow-strip-msg',it.excerpt||''));"
-    "var chainEl=mk('span','flow-strip-chain',(it.waypoint_codes&&it.waypoint_codes.length?it.waypoint_codes.join(' › '):(it.waypoint_labels||[]).join(' → ')));"
-    "if(it.waypoint_labels&&it.waypoint_labels.length)chainEl.setAttribute('title',it.waypoint_labels.join(' → '));"
-    "btn.appendChild(chainEl);"
+    "var body=mk('span','flow-strip-body');"
+    "body.appendChild(mk('span','flow-strip-msg',it.excerpt||it.message_text||''));"
+    "var routeStr=(it.waypoint_labels||[]).join(' → ');"
+    "var subStr=it.detail_summary?(routeStr+' · '+it.detail_summary):routeStr;"
+    "body.appendChild(mk('span','flow-strip-sub',subStr));"
+    "btn.appendChild(body);"
     "btn.appendChild(mk('span','flow-strip-dur',it.duration_ms!==null&&it.duration_ms!==undefined?(Number(it.duration_ms)+'ms'):'—'));"
     "var stWrap=mk('span','flow-strip-stage');var sev=it.severity||'muted';if(sev!=='good'&&sev!=='ochre'&&sev!=='urgent')sev='muted';"
     "stWrap.appendChild(mk('span','badge '+sev,it.stage_label||''));btn.appendChild(stWrap);"
@@ -2220,14 +2517,16 @@ FLOW_SCRIPT: Final[str] = (
     "var list=[];"
     "for(var i=0;i<flightOrder.length&&list.length<5;i++){var it=flightsBySeq[String(flightOrder[i])];if(it)list.push(it);}"
     "if(!list.length){runDemoWave();return;}"
+    "var gap=Math.max(240,Math.round(780/speedMult));"
     "list.reverse().forEach(function(it,idx){"
-    "simTimers.push(setTimeout(function(){launchFlight(it,{quiet:idx<list.length-1});},idx*620));"
+    "simTimers.push(setTimeout(function(){launchFlight(it,{quiet:idx<list.length-1});},idx*gap));"
     "});"
     "}"
     "function runDemoWave(){"
     "clearTimers(simTimers);clearTimers(bootTimers);"
+    "var gap=Math.max(220,Math.round(680/speedMult));"
     "SIM_FLIGHTS.forEach(function(it,idx){"
-    "simTimers.push(setTimeout(function(){launchFlight(it,{quiet:false});},idx*540));"
+    "simTimers.push(setTimeout(function(){launchFlight(it,{quiet:false});},idx*gap));"
     "});"
     "}"
     "function pollFeed(){"
@@ -2244,9 +2543,10 @@ FLOW_SCRIPT: Final[str] = (
     "updateCountsUI(data.counts,data.active_batches);"
     "var arrived=data.items||[];"
     "if(arrived.length){"
+    "var gap=Math.max(160,Math.round(380/speedMult));"
     "arrived.forEach(function(it,idx){"
     "upsertFlight(it);"
-    "setTimeout(function(){launchFlight(it,{quiet:false});},idx*320);"
+    "setTimeout(function(){launchFlight(it,{focus:idx===arrived.length-1});},idx*gap);"
     "});"
     "renderStrip();"
     "}"
@@ -2255,6 +2555,11 @@ FLOW_SCRIPT: Final[str] = (
     "}).catch(function(){"
     "inFlightPoll=false;"
     "setLiveState('error','轮询异常，稍后重试');"
+    "});"
+    "}"
+    "if(speedGroup){"
+    "[].slice.call(speedGroup.querySelectorAll('.flow-speed-btn')).forEach(function(btn){"
+    "btn.addEventListener('click',function(){applySpeed(btn.getAttribute('data-speed')||'1');});"
     "});"
     "}"
     "Object.keys(nodePos).forEach(function(nid){"
@@ -2283,12 +2588,15 @@ FLOW_SCRIPT: Final[str] = (
     "if(expandBtn){expandBtn.setAttribute('aria-pressed','false');expandBtn.textContent='全屏雷达';}"
     "}"
     "});"
+    "applySpeed(speedMult);"
+    "if(currentDetailItem)renderDetail(currentDetailItem);"
     "renderStrip();"
     "setLiveState('live','实时追踪 · 2.5s');"
     "if(!reducedMotion()&&flightOrder.length){"
     "var boot=[];for(var b=0;b<flightOrder.length&&b<4;b++){var bi=flightsBySeq[String(flightOrder[b])];if(bi)boot.push(bi);}"
+    "var bootGap=Math.max(240,Math.round(700/speedMult));"
     "boot.reverse().forEach(function(it,idx){"
-    "bootTimers.push(setTimeout(function(){launchFlight(it,{quiet:idx<boot.length-1});},90+idx*560));"
+    "bootTimers.push(setTimeout(function(){launchFlight(it,{quiet:idx<boot.length-1});},100+idx*bootGap));"
     "});"
     "}"
     "pollTimer=setInterval(pollFeed,2500);"

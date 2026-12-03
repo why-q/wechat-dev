@@ -45,6 +45,7 @@ from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_flow import (
     FLOW_EXTRA_CSS,
     FLOW_FEED_PATH,
+    FLOW_PAGE_PATH,
     FLOW_SCRIPT,
     FLOW_SCRIPT_SHA256,
     build_flow_feed_payload,
@@ -988,14 +989,8 @@ def _csp_headers(*script_hashes: str) -> dict[str, str]:
 
 _THEME_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256)
 _PAGE_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256)
-_ADMIN_SECURITY_HEADERS = _csp_headers(
-    _THEME_SCRIPT_SHA256,
-    _SOFT_NAV_SCRIPT_SHA256,
-    NOTICE_TOAST_SCRIPT_SHA256,
-    NOTIFICATION_SCRIPT_SHA256,
-    _ADMIN_SCRIPT_SHA256,
-    FLOW_SCRIPT_SHA256,
-)
+_ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
+_FLOW_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, FLOW_SCRIPT_SHA256)
 _LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
 _EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
 _RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
@@ -1438,6 +1433,8 @@ def _is_path_allowed_for_principal(path: str, principal: DashboardPrincipal) -> 
         return principal.is_admin
     if clean_path == "/dashboard/librarian" or clean_path.startswith("/dashboard/librarian/"):
         return principal.has_permission(PERM_VIEW_WORKBENCH)
+    if clean_path == "/dashboard/flow" or clean_path.startswith("/dashboard/flow/"):
+        return principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH)
     if clean_path == "/dashboard/presets" or clean_path.startswith("/dashboard/presets/"):
         return principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET)
     if clean_path == "/dashboard/notifications/poll":
@@ -1773,6 +1770,18 @@ _NAV_ICONS = {
         '<polyline points="1.5 8.5 4.2 8.5 6.1 3.2 9.4 12.8 11.4 8.5 14.5 8.5"/>'
         "</svg>"
     ),
+    "flow": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<circle cx="3" cy="8" r="1.5"/>'
+        '<circle cx="13" cy="3.5" r="1.5"/>'
+        '<circle cx="13" cy="8" r="1.5"/>'
+        '<circle cx="13" cy="12.5" r="1.5"/>'
+        '<path d="M4.5 8h7"/>'
+        '<path d="M4.5 8c2.4 0 3.2-4.5 7-4.5"/>'
+        '<path d="M4.5 8c2.4 0 3.2 4.5 7 4.5"/>'
+        "</svg>"
+    ),
     "logs": (
         '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
         'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -1910,6 +1919,8 @@ def _page_frame(
         nav_items.append(("librarian", "/dashboard/librarian", "馆员工作台"))
     if principal.is_admin:
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
+    if principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH):
+        nav_items.append(("flow", FLOW_PAGE_PATH, "分流航图"))
     if principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH):
         nav_items.append(("monitor", "/dashboard/admin/monitor", "服务监控"))
     if principal.is_admin:
@@ -2229,7 +2240,6 @@ def _admin_dashboard(
 ) -> str:
     metrics = store.overview_metrics()
     analytics = store.dashboard_admin_analytics(include_triage_content=True)
-    flow_payload = build_flow_feed_payload(store.list_flow_events(limit=24, include_content=True))
     notice = _ADMIN_RESULT_NOTICES.get(result, "")
     date_range = str(analytics.get("date_range_label") or "近 7 日")
     snapshot = str(analytics.get("snapshot_at_utc8") or "")
@@ -2243,7 +2253,6 @@ def _admin_dashboard(
         + render_admin_overview(
             analytics,
             reply_mode_text=_reply_mode(pipeline),
-            flow_panel_html=render_flow_radar_panel(flow_payload),
         )
         + _admin_allowlist_panel(store, pipeline, metrics)
     )
@@ -2253,8 +2262,6 @@ def _admin_dashboard(
         main=main,
         footer="管理员工作视图",
         script=_ADMIN_ALLOWLIST_SCRIPT,
-        extra_scripts=(FLOW_SCRIPT,),
-        extra_css=FLOW_EXTRA_CSS,
         theme=theme,
         current_path=current_path,
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_cases"), store),
@@ -3969,11 +3976,51 @@ def create_dashboard_router(
             headers=_ADMIN_SECURITY_HEADERS,
         )
 
+    @router.get(FLOW_PAGE_PATH)
+    async def dashboard_flow_page(request: Request) -> Response:
+        principal, error = await _auth(request, any_permissions=(PERM_VIEW_WORKBENCH,))
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_flow = await asyncio.to_thread(
+            store.list_flow_events,
+            limit=24,
+            include_content=True,
+        )
+        flow_payload = build_flow_feed_payload(raw_flow)
+        snapshot = str(flow_payload.get("snapshot_at_utc8") or "")
+        main = (
+            _compact_page_head(
+                title="实时消息分流航图",
+                subtitle="动态航路可视化 · 原地详情检视",
+                snapshot=snapshot,
+            )
+            + '<div class="flow-page">'
+            + render_flow_radar_panel(flow_payload)
+            + "</div>"
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="flow",
+                main=main,
+                footer="分流航图",
+                script=FLOW_SCRIPT,
+                extra_css=FLOW_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default=FLOW_PAGE_PATH),
+                open_case_counts=_open_case_counts(store),
+            ),
+            headers=_FLOW_SECURITY_HEADERS,
+        )
+
     @router.get(FLOW_FEED_PATH)
-    async def admin_flow_feed(request: Request) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
+    async def dashboard_flow_feed(request: Request) -> Response:
+        principal, error = await _auth(request, any_permissions=(PERM_VIEW_WORKBENCH,))
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
