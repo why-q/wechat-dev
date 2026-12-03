@@ -3766,6 +3766,7 @@ def create_dashboard_router(
             after_check_id=after_monitor_id,
         )
         payload["monitor_latest_id"] = mon_payload["latest_check_id"]
+        payload["monitor_has_more"] = mon_payload["has_more"]
         payload["monitor_alerts"] = mon_payload["items"]
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 

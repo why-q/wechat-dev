@@ -132,18 +132,72 @@ _ROUTING_STAFF_FALLBACK = frozenset(
         "reopened_closed_case_followup",
     }
 )
-_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL = (
-    "'preset_exact', 'preset_learned', 'preset_decision', 'tier2_short', 'tier2_long', "
-    "'clarify', 'greeting', 'vague_complaint', 'fallback_unknown', 'triage_reply'"
+_AUTO_REPLY_BATCH_TRIGGER_KINDS: tuple[str, ...] = (
+    "preset_exact",
+    "preset_learned",
+    "preset_decision",
+    "tier2_short",
+    "tier2_long",
+    "clarify",
+    "vague_complaint",
+    "fallback_unknown",
+    "triage_reply",
+    "greeting",
 )
-_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL = (
-    "'emergency', 'fallback_staff', 'fallback_clarify_limit', "
-    "'fallback_tier2_unavailable', 'fallback_tier2_error', "
-    "'fallback_unsupported', 'case_ack_close', 'staff_case_reopened'"
+_AUTO_REPLY_CASE_TRIGGER_KINDS: tuple[str, ...] = (
+    "emergency",
+    "fallback_staff",
+    "fallback_clarify_limit",
+    "fallback_tier2_unavailable",
+    "fallback_tier2_error",
+    "fallback_unsupported",
+    "case_ack_close",
+    "staff_case_reopened",
 )
-_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL = (
-    "'fallback_staff', 'fallback_clarify_limit', "
-    "'fallback_tier2_unavailable', 'fallback_tier2_error', 'fallback_unsupported'"
+_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS: tuple[str, ...] = (
+    "fallback_staff",
+    "fallback_clarify_limit",
+    "fallback_tier2_unavailable",
+    "fallback_tier2_error",
+    "fallback_unsupported",
+)
+_AUTO_REPLY_BATCH_TRIGGER_KIND_SET = frozenset(_AUTO_REPLY_BATCH_TRIGGER_KINDS)
+_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL = ", ".join(f"'{k}'" for k in _AUTO_REPLY_BATCH_TRIGGER_KINDS)
+_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL = ", ".join(f"'{k}'" for k in _AUTO_REPLY_CASE_TRIGGER_KINDS)
+_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL = ", ".join(
+    f"'{k}'" for k in _AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS
+)
+_FLOW_STAGE_PREFERRED_TRIGGER_KINDS: dict[str, tuple[str, ...]] = {
+    "exact_alias": ("preset_exact",),
+    "learned_exact": ("preset_learned", "vague_complaint", "fallback_unknown", "greeting"),
+    "learned_regex": ("preset_learned", "vague_complaint", "fallback_unknown", "greeting"),
+    "decision_preset": ("preset_decision",),
+    "decision_greeting": ("greeting",),
+    "decision_vague_complaint": ("vague_complaint",),
+    "decision_unknown_fallback": ("fallback_unknown",),
+    "decision_clarify": ("clarify",),
+    "tier2_clarify": ("clarify",),
+    "tier2_short": ("tier2_short",),
+    "tier2_long": ("tier2_long",),
+    "decision_emergency": ("emergency",),
+    "tier2_emergency": ("emergency",),
+    "decision_staff": ("fallback_staff",),
+    "tier2_staff": ("fallback_staff",),
+    "clarify_limit_fallback": ("fallback_clarify_limit",),
+    "tier2_unavailable_fallback": ("fallback_tier2_unavailable",),
+    "tier2_error_fallback": ("fallback_tier2_error",),
+    "tier2_fallback": ("fallback_unsupported",),
+    "decision_case_ack_close": ("case_ack_close",),
+    "decision_case_followup": ("staff_case_reopened",),
+    "fallback_case_followup": ("staff_case_reopened",),
+    "reopened_closed_case_followup": ("staff_case_reopened",),
+}
+_FLOW_STAGE_STRICT_CASE_STAGES = frozenset(
+    {
+        "decision_case_ack_close",
+        "decision_case_followup",
+        "fallback_case_followup",
+    }
 )
 _INBOX_AUTO_REPLY_MATCH_SQL = (
     "o.account_id = ie.account_id "
@@ -3577,7 +3631,7 @@ class SupportStore:
             if not incremental:
                 event_rows = self._conn.execute(
                     """
-                    SELECT e.seq, e.received_at_epoch, e.received_at_utc, e.reader_id,
+                    SELECT e.seq, e.received_at_epoch, e.received_at_utc, e.account_id, e.reader_id,
                            e.msg_type, e.content, e.filter_category, e.filter_reason,
                            e.batch_id, e.staff_case_id, e.feedback_id
                     FROM inbound_events e
@@ -3602,7 +3656,7 @@ class SupportStore:
                 params.append(safe_limit)
                 event_rows = self._conn.execute(
                     f"""
-                    SELECT e.seq, e.received_at_epoch, e.received_at_utc, e.reader_id,
+                    SELECT e.seq, e.received_at_epoch, e.received_at_utc, e.account_id, e.reader_id,
                            e.msg_type, e.content, e.filter_category, e.filter_reason,
                            e.batch_id, e.staff_case_id, e.feedback_id
                     FROM inbound_events e
@@ -3677,9 +3731,11 @@ class SupportStore:
                         "created_at_epoch": float(trow["created_at_epoch"]),
                     }
 
-            # Batch-load outbound reply outcomes keyed by (ref_group, ref_id)
+            # Batch-load outbound reply outcomes scoped by (account_id, reader_id, trigger_kind, trigger_ref_id)
             seq_refs = sorted({int(r["seq"]) for r in event_rows})
             fb_refs = sorted({int(r["feedback_id"]) for r in event_rows if r["feedback_id"] is not None})
+            account_ids = sorted({str(r["account_id"] or "") for r in event_rows})
+            reader_ids = sorted({str(r["reader_id"] or "") for r in event_rows if r["reader_id"]})
             case_refs_set: set[int] = set()
             for r in event_rows:
                 if r["staff_case_id"] is not None:
@@ -3693,28 +3749,63 @@ class SupportStore:
                     if t_info and t_info["staff_case_id"] is not None:
                         case_refs_set.add(int(t_info["staff_case_id"]))
             all_refs = sorted(set(seq_refs) | set(fb_refs) | set(batch_ids) | case_refs_set)
-            outbound_by_kind_ref: dict[tuple[str, int], dict[str, str]] = {}
-            if all_refs:
+            outbound_by_key: dict[tuple[str, str, str, int], list[dict[str, Any]]] = {}
+            if all_refs and account_ids and reader_ids:
+                aph = ",".join("?" for _ in account_ids)
+                uph = ",".join("?" for _ in reader_ids)
                 rph = ",".join("?" for _ in all_refs)
                 for orow in self._conn.execute(
                     f"""
-                    SELECT trigger_kind, trigger_ref_id, status, delivery_mode, content
+                    SELECT account_id, reader_id, trigger_kind, trigger_ref_id,
+                           status, delivery_mode, content, created_at_epoch
                     FROM outbound_replies
-                    WHERE trigger_ref_id IN ({rph})
+                    WHERE account_id IN ({aph})
+                      AND reader_id IN ({uph})
+                      AND trigger_ref_id IN ({rph})
+                      AND trigger_kind NOT IN ('staff_dashboard_reply', 'staff_case_reply')
                     ORDER BY reply_id ASC
                     """,
-                    all_refs,
+                    account_ids + reader_ids + all_refs,
                 ).fetchall():
                     if orow["trigger_ref_id"] is None:
                         continue
                     tk = str(orow["trigger_kind"] or "")
-                    ref_id = int(orow["trigger_ref_id"])
-                    outbound_by_kind_ref[(tk, ref_id)] = {
-                        "status": str(orow["status"] or ""),
-                        "delivery_mode": str(orow["delivery_mode"] or ""),
-                        "trigger_kind": tk,
-                        "content": str(orow["content"] or ""),
-                    }
+                    key = (
+                        str(orow["account_id"] or ""),
+                        str(orow["reader_id"] or ""),
+                        tk,
+                        int(orow["trigger_ref_id"]),
+                    )
+                    outbound_by_key.setdefault(key, []).append(
+                        {
+                            "status": str(orow["status"] or ""),
+                            "delivery_mode": str(orow["delivery_mode"] or ""),
+                            "trigger_kind": tk,
+                            "content": str(orow["content"] or ""),
+                            "created_at_epoch": float(orow["created_at_epoch"]),
+                        }
+                    )
+
+            # Identify seq==batch_id filter greetings so batch greeting lookup never steals entries[0]
+            filter_greeting_keys: set[tuple[str, str, int]] = set()
+            greeting_batch_refs = sorted(
+                {ref_id for _, _, tk, ref_id in outbound_by_key if tk == "greeting" and ref_id in batches_by_id}
+            )
+            if greeting_batch_refs:
+                gph = ",".join("?" for _ in greeting_batch_refs)
+                for grow in self._conn.execute(
+                    f"""
+                    SELECT account_id, reader_id, seq
+                    FROM inbound_events
+                    WHERE seq IN ({gph})
+                      AND filter_category = 'greeting'
+                      AND batch_id IS NULL
+                    """,
+                    greeting_batch_refs,
+                ).fetchall():
+                    filter_greeting_keys.add(
+                        (str(grow["account_id"] or ""), str(grow["reader_id"] or ""), int(grow["seq"]))
+                    )
 
             cases_by_id: dict[int, dict[str, str]] = {}
             if case_refs_set:
@@ -3734,63 +3825,106 @@ class SupportStore:
                         "summary": str(crow["summary"] or ""),
                     }
 
+            def _ordered_kinds(base: tuple[str, ...], preferred: tuple[str, ...]) -> tuple[str, ...]:
+                if not preferred:
+                    return base
+                head = tuple(k for k in preferred if k in base)
+                if not head:
+                    return base
+                return head + tuple(k for k in base if k not in head)
+
             def _lookup_outbound(
                 *,
+                account_id: str,
+                reader_id: str,
                 seq_val: int,
+                rec_ep: float,
                 filter_cat: str,
                 batch_val: int | None,
                 case_val: int | None,
                 fb_val: int | None,
+                stage_path: str,
+                triage_reply_empty: bool,
             ) -> dict[str, str]:
-                if filter_cat in ("invalid", "unsupported"):
-                    return {"status": "", "delivery_mode": "", "trigger_kind": "", "content": ""}
-                candidates: list[tuple[str, int]] = []
+                empty = {"status": "", "delivery_mode": "", "trigger_kind": "", "content": ""}
+                if not reader_id or filter_cat in ("invalid", "unsupported"):
+                    return empty
+
+                def _pick(
+                    kinds: tuple[str, ...],
+                    ref_id: int | None,
+                    *,
+                    min_epoch: float | None = None,
+                    prefer_latest: bool = True,
+                    batch_greeting_guard: bool = False,
+                ) -> dict[str, str] | None:
+                    if ref_id is None:
+                        return None
+                    for tk in kinds:
+                        entries = outbound_by_key.get((account_id, reader_id, tk, ref_id))
+                        if not entries:
+                            continue
+                        eff_min = min_epoch
+                        if batch_greeting_guard and tk == "greeting":
+                            if (account_id, reader_id, ref_id) in filter_greeting_keys:
+                                entries = entries[1:]
+                                if not entries:
+                                    continue
+                            if eff_min is None:
+                                eff_min = rec_ep
+                        if eff_min is not None:
+                            matched = [e for e in entries if e["created_at_epoch"] >= eff_min]
+                            if not matched:
+                                continue
+                        else:
+                            matched = entries
+                        chosen = matched[-1] if prefer_latest else matched[0]
+                        return {
+                            "status": chosen["status"],
+                            "delivery_mode": chosen["delivery_mode"],
+                            "trigger_kind": chosen["trigger_kind"],
+                            "content": chosen["content"],
+                        }
+                    return None
+
                 if filter_cat == "greeting":
-                    candidates.append(("greeting", seq_val))
-                elif filter_cat == "gray_enroll":
-                    candidates.append(("gray_enroll", seq_val))
-                elif filter_cat == "feedback" and fb_val is not None:
-                    candidates.append(("feedback", fb_val))
-                elif filter_cat == "emergency" and case_val is not None:
-                    candidates.append(("emergency", case_val))
-                elif filter_cat == "question":
-                    triage_kinds = (
-                        "preset_exact",
-                        "preset_learned",
-                        "preset_decision",
-                        "tier2_short",
-                        "tier2_long",
-                        "clarify",
-                        "greeting",
-                        "vague_complaint",
-                        "fallback_unknown",
-                        "fallback_staff",
-                        "fallback_clarify_limit",
-                        "fallback_tier2_unavailable",
-                        "fallback_tier2_error",
-                        "fallback_unsupported",
-                        "emergency",
-                        "staff_case_reopened",
-                        "case_ack_close",
-                        "triage_reply",
-                    )
+                    return _pick(("greeting",), seq_val, prefer_latest=False) or empty
+                if filter_cat == "gray_enroll":
+                    return _pick(("gray_enroll",), seq_val) or empty
+                if filter_cat == "feedback":
+                    return _pick(("feedback",), fb_val) or empty
+                if filter_cat == "emergency":
+                    return _pick(("emergency",), case_val, min_epoch=rec_ep, prefer_latest=False) or empty
+                if filter_cat == "question":
+                    if stage_path in ("learned_invalid", "staff_case_appended"):
+                        return empty
+                    preferred = _FLOW_STAGE_PREFERRED_TRIGGER_KINDS.get(stage_path, ())
+                    # Batch-reply stages (even if failed outbound later escalated to a staff_case) own batch_val.
+                    if preferred and all(k in _AUTO_REPLY_BATCH_TRIGGER_KIND_SET for k in preferred):
+                        batch_kinds = _ordered_kinds(_AUTO_REPLY_BATCH_TRIGGER_KINDS, preferred)
+                        return _pick(batch_kinds, batch_val, batch_greeting_guard=True) or empty
                     if case_val is not None:
-                        for tk in triage_kinds:
-                            candidates.append((tk, case_val))
+                        if stage_path in _FLOW_STAGE_STRICT_CASE_STAGES:
+                            if triage_reply_empty:
+                                return empty
+                            case_kinds = preferred
+                        else:
+                            case_kinds = _ordered_kinds(_AUTO_REPLY_CASE_TRIGGER_KINDS, preferred)
+                        hit = _pick(case_kinds, case_val, min_epoch=rec_ep, prefer_latest=False)
+                        if hit is not None or stage_path != "":
+                            return hit or empty
                     if batch_val is not None:
-                        for tk in triage_kinds:
-                            candidates.append((tk, batch_val))
-                for key in candidates:
-                    hit = outbound_by_kind_ref.get(key)
-                    if hit is not None:
-                        return hit
-                return {"status": "", "delivery_mode": "", "trigger_kind": "", "content": ""}
+                        batch_kinds = _ordered_kinds(_AUTO_REPLY_BATCH_TRIGGER_KINDS, preferred)
+                        return _pick(batch_kinds, batch_val, batch_greeting_guard=True) or empty
+                return empty
 
             items: list[dict[str, Any]] = []
             for row in event_rows:
                 seq_val = int(row["seq"])
                 rec_ep = float(row["received_at_epoch"])
                 rec_dt = _epoch_to_utc8(rec_ep)
+                acct_id = str(row["account_id"] or "")
+                rdr_id = str(row["reader_id"] or "")
                 fcat = str(row["filter_category"] or "").strip().lower()
                 freason = str(row["filter_reason"] or "").strip()
                 bid = int(row["batch_id"]) if row["batch_id"] is not None else None
@@ -3808,11 +3942,16 @@ class SupportStore:
                     )
                 )
                 out_info = _lookup_outbound(
+                    account_id=acct_id,
+                    reader_id=rdr_id,
                     seq_val=seq_val,
+                    rec_ep=rec_ep,
                     filter_cat=fcat,
                     batch_val=bid,
                     case_val=case_id,
                     fb_val=fb_id,
+                    stage_path=t_info["stage_path"] if t_info is not None else "",
+                    triage_reply_empty=bool(t_info is not None and not t_info["reply_preview"]),
                 )
 
                 raw_content = str(row["content"] or "").strip()
@@ -5894,76 +6033,102 @@ class SupportStore:
             latest_check_id = int(latest_row["latest_check_id"]) if latest_row is not None else 0
 
             items: list[dict[str, Any]] = []
+            has_more = False
             if after_check_id is not None:
-                cursor_val = max(0, int(after_check_id))
-                rows = self._conn.execute(
-                    """
-                    SELECT
-                        check_id,
-                        service_key,
-                        status,
-                        error_code,
-                        summary,
-                        detail_json,
-                        checked_at_epoch,
-                        checked_at_utc
-                    FROM service_health_checks
-                    WHERE check_id > ?
-                      AND status = 'down'
-                    ORDER BY check_id ASC
-                    LIMIT ?
-                    """,
-                    (cursor_val, clamped_limit * 3),
-                ).fetchall()
-                for row in rows:
-                    if len(items) >= clamped_limit:
-                        break
-                    check_id = int(row["check_id"])
-                    service_key = str(row["service_key"] or "").strip()
-                    raw_detail = row["detail_json"] if "detail_json" in row.keys() else "{}"
-                    detail: dict[str, Any] = {}
-                    if isinstance(raw_detail, str) and raw_detail.strip():
-                        try:
-                            parsed = json.loads(raw_detail)
-                            if isinstance(parsed, dict):
-                                detail = parsed
-                        except ValueError:
-                            detail = {}
-                    if detail.get("has_fallback"):
-                        continue
-                    prev_row = self._conn.execute(
+                scan_cursor = max(0, int(after_check_id))
+                batch_size = 500
+                prev_status: dict[str, str] = {}
+                while scan_cursor < latest_check_id:
+                    rows = self._conn.execute(
                         """
-                        SELECT status
+                        SELECT
+                            check_id,
+                            service_key,
+                            status,
+                            error_code,
+                            summary,
+                            detail_json,
+                            checked_at_epoch,
+                            checked_at_utc
                         FROM service_health_checks
-                        WHERE service_key = ? AND check_id < ?
-                        ORDER BY check_id DESC
-                        LIMIT 1
+                        WHERE check_id > ?
+                          AND check_id <= ?
+                        ORDER BY check_id ASC
+                        LIMIT ?
                         """,
-                        (service_key, check_id),
-                    ).fetchone()
-                    if prev_row is not None and str(prev_row["status"] or "").strip().lower() == "down":
-                        continue
-                    checked_dt = _epoch_to_utc8(float(row["checked_at_epoch"]))
-                    svc_name = service_names.get(service_key, service_key or "未知服务")
-                    summary = truncate_notification_text(
-                        str(row["summary"] or row["error_code"] or f"{svc_name} 不可用"),
-                        limit=120,
-                    )
-                    items.append(
-                        {
-                            "check_id": check_id,
-                            "service_key": service_key,
-                            "service_name": svc_name,
-                            "error_code": str(row["error_code"] or ""),
-                            "summary": summary,
-                            "checked_hm": checked_dt.strftime("%H:%M"),
-                            "checked_at_utc": str(row["checked_at_utc"] or ""),
-                            "target_url": "/dashboard/admin/monitor",
-                        }
-                    )
+                        (scan_cursor, latest_check_id, batch_size),
+                    ).fetchall()
+                    if not rows:
+                        break
+                    for row in rows:
+                        check_id = int(row["check_id"])
+                        scan_cursor = check_id
+                        service_key = str(row["service_key"] or "").strip()
+                        status = str(row["status"] or "").strip().lower()
+                        if service_key not in prev_status:
+                            if status != "down":
+                                prev_status[service_key] = status
+                                continue
+                            # Seed prior status once per service_key to avoid per-row O(N^2) lookups.
+                            prev_row = self._conn.execute(
+                                """
+                                SELECT status
+                                FROM service_health_checks
+                                WHERE service_key = ? AND check_id < ?
+                                ORDER BY check_id DESC
+                                LIMIT 1
+                                """,
+                                (service_key, check_id),
+                            ).fetchone()
+                            prev_status[service_key] = (
+                                str(prev_row["status"] or "").strip().lower()
+                                if prev_row is not None
+                                else ""
+                            )
+                        was_down = prev_status[service_key] == "down"
+                        prev_status[service_key] = status
+                        if status != "down" or was_down:
+                            continue
+                        raw_detail = row["detail_json"] if "detail_json" in row.keys() else "{}"
+                        detail: dict[str, Any] = {}
+                        if isinstance(raw_detail, str) and raw_detail.strip():
+                            try:
+                                parsed = json.loads(raw_detail)
+                                if isinstance(parsed, dict):
+                                    detail = parsed
+                            except ValueError:
+                                detail = {}
+                        if detail.get("has_fallback"):
+                            continue
+                        if len(items) >= clamped_limit:
+                            has_more = True
+                            break
+                        checked_dt = _epoch_to_utc8(float(row["checked_at_epoch"]))
+                        svc_name = service_names.get(service_key, service_key or "未知服务")
+                        summary = truncate_notification_text(
+                            str(row["summary"] or row["error_code"] or f"{svc_name} 不可用"),
+                            limit=120,
+                        )
+                        items.append(
+                            {
+                                "check_id": check_id,
+                                "service_key": service_key,
+                                "service_name": svc_name,
+                                "error_code": str(row["error_code"] or ""),
+                                "summary": summary,
+                                "checked_hm": checked_dt.strftime("%H:%M"),
+                                "checked_at_utc": str(row["checked_at_utc"] or ""),
+                                "target_url": "/dashboard/admin/monitor",
+                            }
+                        )
+                    if has_more or len(rows) < batch_size:
+                        break
+                if has_more and items:
+                    latest_check_id = items[-1]["check_id"]
 
         return {
             "latest_check_id": latest_check_id,
+            "has_more": has_more,
             "items": items,
         }
 
