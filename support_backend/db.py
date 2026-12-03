@@ -43,6 +43,7 @@ from .notifications import (
     classify_notification_reason,
     truncate_notification_text,
 )
+from .presets import normalize_alias_text
 from .runtime_logs import mask_reader_id
 from .schema import (
     SCHEMA_SQL as _SCHEMA_SQL,
@@ -199,6 +200,7 @@ _FLOW_STAGE_STRICT_CASE_STAGES = frozenset(
         "fallback_case_followup",
     }
 )
+_PRESET_DRAFT_DEDUPE_STATUSES: tuple[str, ...] = ("draft", "rejected", "published")
 _GRAY_ENROLL_REDACTED_TEXT = "灰度入组消息，内容不展示"
 _INBOX_AUTO_REPLY_MATCH_SQL = (
     "o.account_id = ie.account_id "
@@ -5222,6 +5224,109 @@ class SupportStore:
             ).fetchone()
             assert row is not None
             return self._row_to_preset_draft(row)
+
+    def _has_preset_draft_locked(
+        self,
+        *,
+        source_case_id: int | None = None,
+        source_event_seq: int | None = None,
+        source_question_key: str | None = None,
+        statuses: Sequence[str] = _PRESET_DRAFT_DEDUPE_STATUSES,
+    ) -> bool:
+        clean_statuses = tuple(s.strip() for s in statuses if isinstance(s, str) and s.strip())
+        if not clean_statuses:
+            return False
+        placeholders = ", ".join("?" for _ in clean_statuses)
+        if source_case_id is not None:
+            row = self._conn.execute(
+                f"SELECT 1 FROM preset_drafts WHERE status IN ({placeholders}) AND source_case_id = ? LIMIT 1",
+                (*clean_statuses, int(source_case_id)),
+            ).fetchone()
+            if row is not None:
+                return True
+        if source_event_seq is not None:
+            row = self._conn.execute(
+                f"SELECT 1 FROM preset_drafts WHERE status IN ({placeholders}) AND source_event_seq = ? LIMIT 1",
+                (*clean_statuses, int(source_event_seq)),
+            ).fetchone()
+            if row is not None:
+                return True
+        clean_q_key = normalize_alias_text(source_question_key) if source_question_key else ""
+        if clean_q_key:
+            cursor = self._conn.execute(
+                f"SELECT source_question FROM preset_drafts WHERE status IN ({placeholders}) AND source_question <> ''",
+                clean_statuses,
+            )
+            try:
+                for row in cursor:
+                    if normalize_alias_text(str(row["source_question"] or "")) == clean_q_key:
+                        return True
+            finally:
+                cursor.close()
+        return False
+
+    def has_preset_draft(
+        self,
+        *,
+        source_case_id: int | None = None,
+        source_event_seq: int | None = None,
+        source_question_key: str | None = None,
+        statuses: Sequence[str] = _PRESET_DRAFT_DEDUPE_STATUSES,
+    ) -> bool:
+        """Return True if any preset draft in ``statuses`` matches case, event, or normalized question."""
+        with self._lock:
+            return self._has_preset_draft_locked(
+                source_case_id=source_case_id,
+                source_event_seq=source_event_seq,
+                source_question_key=source_question_key,
+                statuses=statuses,
+            )
+
+    def create_preset_draft_if_absent(
+        self,
+        *,
+        source_case_id: int | None = None,
+        source_event_seq: int | None = None,
+        source_question_key: str | None = None,
+        dedupe_statuses: Sequence[str] = _PRESET_DRAFT_DEDUPE_STATUSES,
+        source_question: str = "",
+        staff_reply: str = "",
+        mode: str = "create",
+        target_preset_id: str = "",
+        preset_id: str = "",
+        title: str = "",
+        aliases: Sequence[str] = (),
+        applicability: str = "",
+        body: str = "",
+        ai_generation_note: str = "",
+        created_by: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically verify no matching draft exists across ``dedupe_statuses``, then insert."""
+        with self._lock:
+            if self._has_preset_draft_locked(
+                source_case_id=source_case_id,
+                source_event_seq=source_event_seq,
+                source_question_key=source_question_key,
+                statuses=dedupe_statuses,
+            ):
+                return None
+            return self.create_preset_draft(
+                source_case_id=source_case_id,
+                source_event_seq=source_event_seq,
+                source_question=source_question,
+                staff_reply=staff_reply,
+                mode=mode,
+                target_preset_id=target_preset_id,
+                preset_id=preset_id,
+                title=title,
+                aliases=aliases,
+                applicability=applicability,
+                body=body,
+                ai_generation_note=ai_generation_note,
+                created_by=created_by,
+                now_epoch=now_epoch,
+            )
 
     def get_preset_draft(self, draft_id: int) -> dict[str, Any] | None:
         """Fetch one preset draft by ID."""

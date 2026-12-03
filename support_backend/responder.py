@@ -89,6 +89,8 @@ ClarifyGeneratorFn = Callable[[str, str], Awaitable[str] | str]
 DeliverReplyFn = Callable[..., Awaitable[int]]
 
 _LOGGER = logging.getLogger("uvicorn.error")
+_MAX_CONCURRENT_PRESET_SCANS = 2
+_MAX_PENDING_PRESET_SCANS = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +196,9 @@ class SupportResponder:
         self.learn_auto_min_readers = max(1, int(learn_auto_min_readers))
         self.gray_enroll_keyword = str(gray_enroll_keyword or "").strip()
         self.rag_preset_scan_enabled = bool(rag_preset_scan_enabled)
+        self._preset_scan_tasks: set[asyncio.Task[None]] = set()
+        self._preset_scan_sem: asyncio.Semaphore | None = None
+        self._preset_scan_sem_loop: asyncio.AbstractEventLoop | None = None
         self._preset_lock = threading.RLock()
         self._learned_lock = threading.RLock()
         self._knowledge_lock = threading.Lock()
@@ -1696,29 +1701,6 @@ class SupportResponder:
             store=self.store,
         )
 
-        if (
-            self.rag_preset_scan_enabled
-            and plan.stage_path in {"tier2_short", "tier2_long"}
-            and reply_to_send
-        ):
-            preset_llm_fn = self._resolve_preset_scan_llm_fn()
-            if preset_llm_fn is not None:
-                try:
-                    await asyncio.to_thread(
-                        maybe_scan_preset_draft,
-                        store=self.store,
-                        catalog=self.preset_catalog,
-                        question=plan.combined_question,
-                        staff_reply=reply_to_send,
-                        created_by="rag_auto",
-                        source_event_seq=source_event_seq,
-                        source_question_key=normalize_alias_text(plan.combined_question),
-                        note_suffix="｜来源：RAG 自动命中",
-                        llm_fn=preset_llm_fn,
-                    )
-                except Exception as exc:
-                    _LOGGER.debug("RAG preset scan skipped due to error: %s", type(exc).__name__)
-
         if reply_to_send and reader_id:
             deliver_kwargs: dict[str, Any] = {
                 "account_id": account_id,
@@ -1738,6 +1720,106 @@ class SupportResponder:
             if "seq" in deliver_params:
                 deliver_kwargs["seq"] = source_event_seq
             await deliver_reply_fn(**deliver_kwargs)
+
+        if (
+            self.rag_preset_scan_enabled
+            and plan.stage_path in {"tier2_short", "tier2_long"}
+            and reply_to_send
+        ):
+            self._schedule_rag_preset_scan(
+                question=plan.combined_question,
+                reply_text=reply_to_send,
+                source_event_seq=source_event_seq,
+            )
+
+    def _get_preset_scan_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._preset_scan_sem is None or self._preset_scan_sem_loop is not loop:
+            self._preset_scan_sem = asyncio.Semaphore(_MAX_CONCURRENT_PRESET_SCANS)
+            self._preset_scan_sem_loop = loop
+        return self._preset_scan_sem
+
+    def _schedule_rag_preset_scan(
+        self,
+        *,
+        question: str,
+        reply_text: str,
+        source_event_seq: int | None,
+    ) -> None:
+        preset_llm_fn = self._resolve_preset_scan_llm_fn()
+        if preset_llm_fn is None:
+            return
+        loop = asyncio.get_running_loop()
+        stale = {
+            task
+            for task in self._preset_scan_tasks
+            if task.done() or task.get_loop() is not loop
+        }
+        if stale:
+            self._preset_scan_tasks.difference_update(stale)
+        if len(self._preset_scan_tasks) >= _MAX_PENDING_PRESET_SCANS:
+            _LOGGER.debug(
+                "RAG preset scan skipped: pending queue full (%d)",
+                len(self._preset_scan_tasks),
+            )
+            return
+        with self._preset_lock:
+            catalog = self.preset_catalog
+        sem = self._get_preset_scan_semaphore()
+        question_key = normalize_alias_text(question)
+
+        async def _run_scan() -> None:
+            cancel_event = threading.Event()
+            try:
+                async with sem:
+                    await asyncio.to_thread(
+                        maybe_scan_preset_draft,
+                        store=self.store,
+                        catalog=catalog,
+                        question=question,
+                        staff_reply=reply_text,
+                        created_by="rag_auto",
+                        source_event_seq=source_event_seq,
+                        source_question_key=question_key,
+                        note_suffix="｜来源：RAG 自动命中",
+                        llm_fn=preset_llm_fn,
+                        cancel_event=cancel_event,
+                    )
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
+            except Exception as exc:
+                _LOGGER.debug("RAG preset scan skipped due to error: %s", type(exc).__name__)
+
+        task = loop.create_task(_run_scan(), name="support-rag-preset-scan")
+        self._preset_scan_tasks.add(task)
+        task.add_done_callback(self._preset_scan_tasks.discard)
+
+    async def stop_background_tasks(self, *, timeout: float = 0.0) -> None:
+        """Drain tracked background preset-scan tasks within `timeout`, then cancel pending."""
+        running_loop = asyncio.get_running_loop()
+        stale = {
+            task
+            for task in self._preset_scan_tasks
+            if task.done() or task.get_loop() is not running_loop
+        }
+        if stale:
+            self._preset_scan_tasks.difference_update(stale)
+        tasks = set(self._preset_scan_tasks)
+        if not tasks:
+            return
+        wait_seconds = max(0.0, float(timeout))
+        if wait_seconds > 0.0:
+            done, pending = await asyncio.wait(tasks, timeout=wait_seconds)
+            if done:
+                await asyncio.gather(*done, return_exceptions=True)
+        else:
+            pending = tasks
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._preset_scan_tasks.difference_update(tasks)
 
     def _resolve_preset_scan_llm_fn(self) -> Callable[[str, str], dict[str, Any]] | None:
         """Return a `preset_workflow`-slot JSON caller when the router exposes one, else None."""

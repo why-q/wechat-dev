@@ -232,6 +232,11 @@ class SupportPipeline:
                 self._track_draining_task(task)
         self._active_tasks.clear()
         self._pending_promoted_batches.clear()
+        stop_bg = getattr(self.responder, "stop_background_tasks", None)
+        if callable(stop_bg):
+            bg_res = stop_bg(timeout=0.0)
+            if inspect.isawaitable(bg_res):
+                await bg_res
 
     async def clear_operational_history(self) -> dict[str, int]:
         """Cancel in-flight batch tasks and atomically clear all operational history tables."""
@@ -376,6 +381,13 @@ class SupportPipeline:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+
+        stop_bg = getattr(self.responder, "stop_background_tasks", None)
+        if callable(stop_bg):
+            remaining = max(0.0, deadline - loop.time())
+            bg_res = stop_bg(timeout=remaining)
+            if inspect.isawaitable(bg_res):
+                await bg_res
 
         self._scheduler_task = None
         self._active_tasks.clear()
