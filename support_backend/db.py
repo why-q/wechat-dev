@@ -86,7 +86,7 @@ _RUNTIME_INFRA_STAGE_PATHS = (
 _UTC8 = timezone(timedelta(hours=8))
 _WEEKDAY_ZH = ("一", "二", "三", "四", "五", "六", "日")
 _PURGE_CHUNK_SIZE = 500
-_ROUTING_TIER1_PRESET = frozenset({"exact_alias", "decision_preset"})
+_ROUTING_TIER1_PRESET = frozenset({"exact_alias", "decision_preset", "learned_exact", "learned_regex"})
 _ROUTING_TIER2_RAG = frozenset({"tier2_short", "tier2_long"})
 _ROUTING_CLARIFY = frozenset({"decision_clarify", "tier2_clarify"})
 _ROUTING_STAFF_FALLBACK = frozenset(
@@ -2997,6 +2997,8 @@ class SupportStore:
 
             stage_meta: dict[str, tuple[str, str]] = {
                 "exact_alias": ("Tier 1 精确别名", "good"),
+                "learned_exact": ("自学习精确词", "good"),
+                "learned_regex": ("自学习正则", "good"),
                 "decision_preset": ("Tier 1 决策预设", "good"),
                 "tier2_short": ("Tier 2 短答", "good"),
                 "tier2_long": ("Tier 2 长答引文", "good"),

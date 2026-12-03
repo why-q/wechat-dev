@@ -43,6 +43,10 @@ from .auth import (
 from .dashboard_charts import render_admin_overview
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
+from .dashboard_learned import (
+    LEARNED_RESULT_NOTICES as _LEARNED_RESULT_NOTICES,
+    render_learned_rules_page,
+)
 from .dashboard_librarian import (
     render_librarian_emergency_banners,
     render_librarian_queue_panel,
@@ -1883,6 +1887,8 @@ def _page_frame(
         nav_items.append(("logs", "/dashboard/admin/logs", "运行日志"))
     if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
         nav_items.append(("presets", "/dashboard/presets", "标准模板"))
+    if principal.is_admin or principal.has_permission(PERM_REVIEW_PRESET):
+        nav_items.append(("learned_rules", "/dashboard/admin/learned-rules", "自学习词库"))
     if principal.is_admin:
         nav_items.append(("rag", "/dashboard/admin/rag", "RAG 文档"))
     if principal.is_admin:
@@ -3724,6 +3730,10 @@ def create_dashboard_router(
         )
         if saved is None:
             return _redirect_admin("not-found")
+        if saved.get("revoked_rule_id") is not None:
+            responder = _responder_from_request(request)
+            if responder is not None and hasattr(responder, "reload_learned_rules"):
+                await asyncio.to_thread(responder.reload_learned_rules)
         return _redirect_admin("triage-saved")
 
     @router.post("/dashboard/admin/triage/{run_id}/draft-preset")
@@ -4560,6 +4570,150 @@ def create_dashboard_router(
             return _plain_error(503, "dashboard data unavailable")
         payload = await asyncio.to_thread(monitor.get_dashboard_payload)
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
+
+    @router.get("/dashboard/admin/learned-rules")
+    async def admin_learned_rules_page(request: Request) -> Response:
+        principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "review permission required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_status = (request.query_params.get("status") or "candidate").strip().lower()
+        active_status = (
+            raw_status
+            if raw_status in {"candidate", "active", "revoked", "denylisted", "all"}
+            else "candidate"
+        )
+        query_status = None if active_status == "all" else active_status
+        rules = await asyncio.to_thread(store.list_learned_rules, status=query_status, limit=200)
+        summary = await asyncio.to_thread(store.learned_rules_summary)
+        result_key = (request.query_params.get("result") or "").strip().lower()
+        notice = _LEARNED_RESULT_NOTICES.get(result_key)
+        main = render_learned_rules_page(
+            rules=rules,
+            summary=summary,
+            active_status=active_status,
+            notice=notice,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="learned_rules",
+                main=main,
+                footer="自学习词库",
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/learned-rules"),
+                open_case_counts=_open_case_counts(store),
+            )
+        )
+
+    def _redirect_learned(status_tab: str, result: str) -> RedirectResponse:
+        safe_tab = (
+            status_tab
+            if status_tab in {"candidate", "active", "revoked", "denylisted", "all"}
+            else "candidate"
+        )
+        return RedirectResponse(
+            f"/dashboard/admin/learned-rules?status={safe_tab}&result={result}",
+            status_code=303,
+            headers=_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/learned-rules/{rule_id}/approve")
+    async def approve_learned_rule_route(request: Request, rule_id: int) -> Response:
+        principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "review permission required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        ret_status = form.get("return_status", "candidate").strip().lower()
+        if rule_id < 1 or rule_id > _MAX_SQLITE_INTEGER:
+            return _redirect_learned(ret_status, "invalid")
+        match_type = form.get("match_type", "").strip().lower() or None
+        pattern = form.get("normalized_pattern", "").strip() or None
+        try:
+            updated = await asyncio.to_thread(
+                store.approve_learned_rule,
+                rule_id,
+                operator_username=principal.username,
+                match_type=match_type,
+                normalized_pattern=pattern,
+            )
+        except ValueError:
+            return _redirect_learned(ret_status, "invalid")
+        if updated is None:
+            return _redirect_learned(ret_status, "not-found")
+        responder = _responder_from_request(request)
+        if responder is not None and hasattr(responder, "reload_learned_rules"):
+            await asyncio.to_thread(responder.reload_learned_rules)
+        return _redirect_learned(ret_status, "approved")
+
+    @router.post("/dashboard/admin/learned-rules/{rule_id}/reject")
+    async def reject_learned_rule_route(request: Request, rule_id: int) -> Response:
+        principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "review permission required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        ret_status = form.get("return_status", "candidate").strip().lower()
+        if rule_id < 1 or rule_id > _MAX_SQLITE_INTEGER:
+            return _redirect_learned(ret_status, "invalid")
+        updated = await asyncio.to_thread(
+            store.set_learned_rule_status,
+            rule_id,
+            status="denylisted",
+            operator_username=principal.username,
+            reason="manual_reject",
+        )
+        if updated is None:
+            return _redirect_learned(ret_status, "not-found")
+        responder = _responder_from_request(request)
+        if responder is not None and hasattr(responder, "reload_learned_rules"):
+            await asyncio.to_thread(responder.reload_learned_rules)
+        return _redirect_learned(ret_status, "rejected")
+
+    @router.post("/dashboard/admin/learned-rules/{rule_id}/revoke")
+    async def revoke_learned_rule_route(request: Request, rule_id: int) -> Response:
+        principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "review permission required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        ret_status = form.get("return_status", "active").strip().lower()
+        if rule_id < 1 or rule_id > _MAX_SQLITE_INTEGER:
+            return _redirect_learned(ret_status, "invalid")
+        updated = await asyncio.to_thread(
+            store.set_learned_rule_status,
+            rule_id,
+            status="revoked",
+            operator_username=principal.username,
+            reason="manual_revoke",
+        )
+        if updated is None:
+            return _redirect_learned(ret_status, "not-found")
+        responder = _responder_from_request(request)
+        if responder is not None and hasattr(responder, "reload_learned_rules"):
+            await asyncio.to_thread(responder.reload_learned_rules)
+        return _redirect_learned(ret_status, "revoked")
 
     @router.get("/dashboard/admin/logs")
     async def admin_logs_page(request: Request) -> Response:
