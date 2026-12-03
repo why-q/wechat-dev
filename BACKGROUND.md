@@ -21,7 +21,7 @@
   - `0.*.md`（基线 5 份：`咨询台`、`常见问题`、`服务项目`、`联系我们`、`规章制度`）：唯一进入 Tier 2 向量索引（`index_v2`）。
   - `9.*.md`（基线 3 份：`学科馆员`、`本馆简介`、`机构设置`）：背景资料，不纳入检索。
 - **服务边界**：自动客服仅处理通用规章与公开自助指引；个人核查、投诉处置、对规定有异议等诉求一律生成馆员待办转人工（`0.*` 对静音舱、座位预约等新业务尚有语料缺口，见 [待办清单](docs/backlog.md)）。
-- **隐私红线**：`inbound_events` 与 `relay-events.jsonl` 均执行 7 天过期清理（`relay-events.jsonl` 仅留元数据不落盘正文与 OpenID）；运行日志、监控与评测导出严禁泄露明文 OpenID、读者原文与凭据。
+- **隐私红线**：`inbound_events` 与 `relay-events.jsonl` 均以 `0600` 权限落盘并执行 7 天过期清理（保留明文回调记录供管理员热备份与 `/relay/events`、`/relay/send-test` 排障回放，仅限 `admin` Token 与管理员后台访问）；运行日志、监控与评测导出严禁泄露明文 OpenID、读者原文与凭据。
 
 ## 3. 运行与测试环境
 
@@ -38,11 +38,12 @@
 | 2026-11-28 | 接入内联 SVG 运营图表与 7 天留存清理；落地独立馆员 RBAC、48h 面板直连回复、工单三态流转（`open`/`replied`/`closed`）、三层语义工单续接与 `1.*` 模板 AI 双审热重载。 | [dashboard.md](docs/dashboard.md) |
 | 2026-11-29 | 重构后台为固定侧边栏布局并补齐分诊审计纠偏闭环（误判标注与一键生成模板草稿）。 | [dashboard.md](docs/dashboard.md) |
 | 2026-11-30 | 定稿「阅览室」视觉与自托管宋体子集；因微信文章接口覆盖受限，将采集切换为 Obsidian Web Clipper + 本地清洗并上线 `/dashboard/admin/rag` 四层资产管理与索引热重载；落地 60 题三层评测引擎与 `/dashboard/eval`；落地 `models.json` 多提供商主备链与 `/dashboard/admin/models`；上线 8 项内置依赖监控页与浏览器桌面通知。 | [dashboard.md](docs/dashboard.md)、[knowledge-sync.md](docs/knowledge-sync.md)、[evaluation.md](docs/evaluation.md)、[model-config.md](docs/model-config.md)、[observability.md](docs/observability.md) |
-| 2026-12-01 | 完成全仓审计与多轮独立 Review 集中加固（Token 拆分、SSRF/防爆破、JSONL 去正文、紧急求助「硬正则 + 语义路由」、72h 已结工单语义续聊、索引与并发修复）；上线四级脱敏运行日志页 `/dashboard/admin/logs` 及导出；落地提供商并发闸门、瞬态退避与精准错误码透出。 | [architecture.md](docs/architecture.md)、[observability.md](docs/observability.md)、[model-config.md](docs/model-config.md) |
+| 2026-12-01 | 完成全仓审计与多轮独立 Review 集中加固（Token 拆分、SSRF/防爆破、紧急求助「硬正则 + 语义路由」、72h 已结工单语义续聊、索引与并发修复）；上线四级脱敏运行日志页 `/dashboard/admin/logs` 及导出；落地提供商并发闸门、瞬态退避与精准错误码透出。 | [architecture.md](docs/architecture.md)、[observability.md](docs/observability.md)、[model-config.md](docs/model-config.md) |
 | 2026-12-02 | 打通 `openai_responses` 协议并将模型配置彻底收口至 `models.json`（`build-index --models-config`）；开放馆员只读监控与服务宕机浏览器通知；拆分 `greeting` 问候与 `vague_complaint` 模糊抱怨路由；完成五处 Fallback 链路加固（出站重试补单、Tier 2 紧急出口、单候选退避、云托管三败兜底、崩溃建单补发）；精简整理全仓文档体系。 | [model-config.md](docs/model-config.md)、[architecture.md](docs/architecture.md) |
 | 2026-12-03 | 落地反馈增强自学习词库闭环（`SCHEMA_VERSION = 8`、`learned_routing_rules`）：支持 `preset`/`greeting`/`vague_complaint`/`unknown`/`invalid` 全量覆盖、高置信度且 ≥2 独立读者自动热加载、低置信度入 `/dashboard/admin/learned-rules` 馆员批准/转锚定正则、分诊审计标误判自动熔断热卸载，并提供 `export-learned-rules` CLI 回写 `1.*.md` 别名与词库 JSON。 | [feedback-enhancement-plan.md](docs/feedback-enhancement-plan.md) |
 | 2026-12-03 | 上线独立侧边栏页签「分流航图」（`/dashboard/flow` + `GET /dashboard/flow/feed`，馆员与管理员均可见）：以机场航空航图与双行详述矢量航机实时可视化微信消息经前置过滤、合批调度、Tier 1a/1b 与 Tier 2 分流至 7 大处理方法的全过程，支持 `0.25×`–`4×` 飞行速度实时调节、在途盘旋、原地消息完整详情检视（不跨 Tab 跳转）、节点筛选与 7 航路模拟试飞。 | [dashboard.md](docs/dashboard.md) |
 | 2026-12-03 | 上线管理员历史数据维护与意见反馈独立导出：在 `/dashboard/admin` 新增一键 ZIP 在线热备份（`POST /dashboard/admin/history/backup`）、备份导入恢复（`POST /dashboard/admin/history/restore`，支持 `.zip`/`.sqlite`，防 Zip Bomb/路径穿越、单事务回滚、自动归档未完结批次防重复发信、可选恢复白名单/草稿/自学习词库并热重载）与带二次确认 + 强制确认语句门控的一键清空业务历史（`POST /dashboard/admin/history/clear`，清空 11 张业务表与 `relay-events.jsonl`，保留账号/白名单/模板词库/RAG/模型/日志/探活且保持自增序列单调不卡游标）；新增 `GET /dashboard/feedback/export` 支持全量脱敏意见反馈导出为 Markdown 文档与防公式注入 CSV（馆员工作台与服务总览均可用）。 | [dashboard.md](docs/dashboard.md) |
+| 2026-12-03 | 完成 5 轮多 Agent 质量闭环并收敛至 0 Critical/High（修复动态预设编辑锁与回滚、云托管 2 变量维护兜底、自学习预设收件箱/shadow 放行、航图 `trigger_ref_id` 串号、宕机通知分页、词库导出权限与别名冲突、灰度口令脱敏）；确认保留 `relay-events.jsonl` 7 天 `0600` 明文回调记录以兼容 `/relay/events`、`/relay/send-test` 与管理员备份回放，同步收口隐私口径文档。 | [README.md](README.md)、[dashboard.md](docs/dashboard.md) |
 
 ## 参考资料
 
