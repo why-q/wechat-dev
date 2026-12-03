@@ -57,6 +57,7 @@ from .dashboard_learned import (
     render_learned_rules_page,
 )
 from .learned_rules import (
+    EDITABLE_BUILTIN_TEMPLATE_IDS,
     build_target_template_registry,
     parse_target_key,
 )
@@ -4673,7 +4674,11 @@ def create_dashboard_router(
             return _plain_error(503, "dashboard data unavailable")
         responder = _responder_from_request(request)
         preset_catalog = getattr(responder, "preset_catalog", None) if responder is not None else None
-        templates = build_target_template_registry(preset_catalog)
+        builtin_overrides = await asyncio.to_thread(store.get_builtin_template_overrides)
+        templates = build_target_template_registry(
+            preset_catalog,
+            builtin_overrides=builtin_overrides,
+        )
 
         raw_view = (request.query_params.get("view") or "by_template").strip().lower()
         active_view = raw_view if raw_view in {"by_template", "list"} else "by_template"
@@ -4729,6 +4734,106 @@ def create_dashboard_router(
                 open_case_counts=_open_case_counts(store),
             )
         )
+
+    @router.post("/dashboard/admin/learned-rules/templates/edit")
+    async def edit_learned_template_route(request: Request) -> Response:
+        principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "review permission required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=32768)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        ret_query = form.get("return_query", "").strip()
+        try:
+            target_kind, target_id = parse_target_key(form.get("target_key", ""))
+        except ValueError:
+            return _redirect_learned(ret_query, "invalid")
+
+        body = form.get("body", "").replace("\r\n", "\n").strip()
+        if not body:
+            return _redirect_learned(ret_query, "invalid")
+        if len(body.encode("utf-8")) > 1800:
+            return _redirect_learned(ret_query, "tpl-too-long")
+
+        responder = _responder_from_request(request)
+        if target_kind in EDITABLE_BUILTIN_TEMPLATE_IDS:
+            try:
+                await asyncio.to_thread(
+                    store.set_builtin_template_override,
+                    target_kind,
+                    body,
+                    operator_username=principal.username,
+                )
+            except ValueError:
+                return _redirect_learned(ret_query, "invalid")
+            if responder is not None and hasattr(responder, "reload_builtin_templates"):
+                await asyncio.to_thread(responder.reload_builtin_templates)
+            return _redirect_learned(ret_query, "tpl-saved")
+
+        if target_kind == "preset":
+            preset_catalog = getattr(responder, "preset_catalog", None) if responder is not None else None
+            existing = preset_catalog.get_by_id(target_id) if preset_catalog is not None else None
+            if existing is None:
+                return _redirect_learned(ret_query, "missing-preset")
+            dynamic_dir = _dynamic_presets_dir(request, store)
+            if dynamic_dir is None:
+                return _redirect_learned(ret_query, "tpl-no-dir")
+            title = form.get("title", "").strip() or existing.title
+            applicability = form.get("applicability", "").strip()
+            raw_aliases = form.get("aliases", "")
+            aliases = [
+                line.strip()
+                for line in raw_aliases.replace("\r\n", "\n").split("\n")
+                if line.strip()
+            ]
+            try:
+                await asyncio.to_thread(
+                    write_dynamic_preset,
+                    dynamic_dir,
+                    preset_id=existing.preset_id,
+                    title=title,
+                    aliases=aliases,
+                    applicability=applicability,
+                    body=body,
+                )
+                if responder is not None and hasattr(responder, "reload_presets"):
+                    await asyncio.to_thread(responder.reload_presets)
+            except ValueError:
+                return _redirect_learned(ret_query, "conflict")
+            return _redirect_learned(ret_query, "tpl-saved")
+
+        return _redirect_learned(ret_query, "invalid")
+
+    @router.post("/dashboard/admin/learned-rules/templates/reset")
+    async def reset_learned_template_route(request: Request) -> Response:
+        principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "review permission required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        ret_query = form.get("return_query", "").strip()
+        try:
+            target_kind, _ = parse_target_key(form.get("target_key", ""))
+        except ValueError:
+            return _redirect_learned(ret_query, "invalid")
+        if target_kind not in EDITABLE_BUILTIN_TEMPLATE_IDS:
+            return _redirect_learned(ret_query, "invalid")
+        await asyncio.to_thread(store.reset_builtin_template_override, target_kind)
+        responder = _responder_from_request(request)
+        if responder is not None and hasattr(responder, "reload_builtin_templates"):
+            await asyncio.to_thread(responder.reload_builtin_templates)
+        return _redirect_learned(ret_query, "tpl-reset")
 
     @router.post("/dashboard/admin/learned-rules/create")
     async def create_learned_rule_route(request: Request) -> Response:

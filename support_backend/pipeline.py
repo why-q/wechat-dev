@@ -539,12 +539,18 @@ class SupportPipeline:
                 seq=result.seq,
             )
         elif category == "greeting" and reader_id:
+            greeting_reply = GREETING_REPLY
+            if self.responder is not None and hasattr(self.responder, "get_builtin_reply"):
+                try:
+                    greeting_reply = self.responder.get_builtin_reply("greeting") or GREETING_REPLY
+                except Exception:
+                    greeting_reply = GREETING_REPLY
             await self._deliver_reply(
                 account_id=account_id,
                 reader_id=reader_id,
                 trigger_kind="greeting",
                 trigger_ref_id=result.seq,
-                content=GREETING_REPLY,
+                content=greeting_reply,
                 seq=result.seq,
             )
         elif category == "gray_enroll" and reader_id:

@@ -198,6 +198,10 @@ class SupportResponder:
         except Exception:
             initial_learned = []
         self.learned_rule_matcher = LearnedRuleMatcher(initial_learned)
+        try:
+            self._builtin_templates: dict[str, str] = store.get_builtin_template_overrides()
+        except Exception:
+            self._builtin_templates = {}
 
     @property
     def has_decision_router(self) -> bool:
@@ -291,6 +295,28 @@ class SupportResponder:
         with self._learned_lock:
             self.learned_rule_matcher = new_matcher
             return new_matcher.active_count
+
+    def reload_builtin_templates(self) -> int:
+        """Thread-safely reload built-in template overrides from SQLite into memory."""
+        overrides = self.store.get_builtin_template_overrides()
+        with self._learned_lock:
+            self._builtin_templates = dict(overrides)
+            return len(self._builtin_templates)
+
+    def get_builtin_reply(self, template_id: str) -> str:
+        """Return effective built-in reply text (dynamic override if set, else code default)."""
+        clean_id = str(template_id or "").strip().lower()
+        with self._learned_lock:
+            override = self._builtin_templates.get(clean_id)
+        if override:
+            return override
+        if clean_id == "greeting":
+            return GREETING_REPLY
+        if clean_id == "vague_complaint":
+            return VAGUE_COMPLAINT_REPLY
+        if clean_id == "unknown":
+            return UNKNOWN_SCOPE_TEMPLATE_REPLY
+        return ""
 
     def get_learned_filter_tokens(self) -> tuple[frozenset[str], frozenset[str]]:
         """Return (greeting_tokens, invalid_tokens) snapshot for zero-latency Filter matching."""
@@ -853,7 +879,7 @@ class SupportResponder:
                 ),
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=False,
-                reply_text=GREETING_REPLY,
+                reply_text=self.get_builtin_reply("greeting"),
                 route_confidence=route_confidence,
                 decision_has_active_case=(active_case is not None),
             )
@@ -881,7 +907,7 @@ class SupportResponder:
                 ),
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=False,
-                reply_text=VAGUE_COMPLAINT_REPLY,
+                reply_text=self.get_builtin_reply("vague_complaint"),
                 route_confidence=route_confidence,
                 decision_has_active_case=(active_case is not None),
             )
@@ -909,6 +935,7 @@ class SupportResponder:
                 ),
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=False,
+                reply_text=self.get_builtin_reply("unknown"),
                 route_confidence=route_confidence,
                 decision_has_active_case=(active_case is not None),
             )
@@ -1708,13 +1735,13 @@ class SupportResponder:
             preset_id = chosen.preset_id
             trigger_kind = "preset_learned"
         elif kind == "greeting":
-            reply_text = GREETING_REPLY
+            reply_text = self.get_builtin_reply("greeting")
             trigger_kind = "greeting"
         elif kind == "vague_complaint":
-            reply_text = VAGUE_COMPLAINT_REPLY
+            reply_text = self.get_builtin_reply("vague_complaint")
             trigger_kind = "vague_complaint"
         elif kind == "unknown":
-            reply_text = UNKNOWN_SCOPE_TEMPLATE_REPLY
+            reply_text = self.get_builtin_reply("unknown")
             trigger_kind = "fallback_unknown"
         elif kind == "invalid":
             reply_text = ""

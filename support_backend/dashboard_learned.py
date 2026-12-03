@@ -25,10 +25,14 @@ LEARNED_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "approved": ("规则已批准并热重载生效。", "info"),
     "rejected": ("规则已加入黑名单，后续不再自动提议。", "info"),
     "revoked": ("规则已停用并从内存热卸载。", "info"),
+    "tpl-saved": ("模板内容已保存并实时热重载生效。", "info"),
+    "tpl-reset": ("内置模板已恢复为系统默认话术并热重载生效。", "info"),
+    "tpl-too-long": ("保存失败：模板正文超过微信客服消息 1800 UTF-8 字节上限。", "error"),
+    "tpl-no-dir": ("保存失败：未配置动态模板目录（SUPPORT_DYNAMIC_PRESETS_DIR）。", "error"),
     "conflict": ("保存失败：该表达或正则已绑定到其他模板，请先停用冲突规则或修改表达。", "error"),
     "missing-preset": ("操作失败：目标 1.* 固定模板不存在或已下线，请重新选择有效模板。", "error"),
     "not-found": ("未找到对应的学习规则。", "error"),
-    "invalid": ("操作失败：请检查词条长度或正则格式（正则须以 ^ 开头、$ 结尾且禁止 .*）。", "error"),
+    "invalid": ("操作失败：请检查词条长度、模板内容或正则格式（正则须以 ^ 开头、$ 结尾且禁止 .*）。", "error"),
 }
 
 LEARNED_EXTRA_CSS = """
@@ -205,7 +209,60 @@ LEARNED_EXTRA_CSS = """
   flex: 1 1 210px;
 }
 .learned-add-box {
+  display: inline-block;
+}
+.learned-template-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 6px;
   margin-left: auto;
+}
+.learned-template-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  min-width: 340px;
+}
+.learned-template-edit-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.learned-template-edit-form input[type="text"],
+.learned-template-edit-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  font-family: inherit;
+  line-height: 1.5;
+}
+.learned-template-edit-form textarea {
+  min-height: 96px;
+  resize: vertical;
+}
+.learned-template-edit-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.learned-template-reset-form {
+  margin-top: 6px;
 }
 .learned-add-box > summary {
   list-style: none;
@@ -418,6 +475,12 @@ def _render_template_card(
         else '<span class="badge muted">内置模板</span>'
     )
     count_badges: list[str] = []
+    if tpl.is_overridden:
+        count_badges.append(
+            '<span class="badge ochre">已自定义</span>'
+            if tpl.is_builtin
+            else '<span class="badge muted">动态覆盖</span>'
+        )
     if cand_n > 0:
         count_badges.append(f'<span class="badge ochre">待审 {cand_n}</span>')
     count_badges.append(f'<span class="badge good">热词 {active_n}</span>')
@@ -432,7 +495,7 @@ def _render_template_card(
     hidden_ret = f'<input type="hidden" name="return_query" value="{html.escape(return_query)}">'
     add_box = (
         '<details class="learned-add-box">'
-        '<summary class="button button--quiet button--xs">+ 为此模板加词</summary>'
+        '<summary class="button button--quiet button--xs">+ 加词</summary>'
         '<form method="post" action="/dashboard/admin/learned-rules/create" class="learned-inline-form">'
         f"{hidden_ret}"
         f'<input type="hidden" name="target_key" value="{html.escape(tpl.target_key)}">'
@@ -445,6 +508,51 @@ def _render_template_card(
         "</form>"
         "</details>"
     )
+
+    edit_box = ""
+    if tpl.editable:
+        if tpl.target_kind == "preset":
+            aliases_text = "\n".join(tpl.static_tokens)
+            edit_fields = (
+                f'<label>模板标题<input type="text" name="title" value="{html.escape(tpl.title)}" required></label>'
+                f'<label>适用条件<input type="text" name="applicability" value="{html.escape(tpl.applicability)}"></label>'
+                f'<label>基线精确别名（每行一条）<textarea name="aliases">{html.escape(aliases_text)}</textarea></label>'
+                f'<label>回复正文（不超过 1800 UTF-8 字节）<textarea name="body" required>{html.escape(tpl.reply_preview)}</textarea></label>'
+            )
+            reset_html = ""
+        else:
+            edit_fields = (
+                f'<label>内置模板回复正文（不超过 1800 UTF-8 字节）'
+                f'<textarea name="body" required>{html.escape(tpl.reply_preview)}</textarea></label>'
+            )
+            reset_html = (
+                '<form method="post" action="/dashboard/admin/learned-rules/templates/reset" class="learned-template-reset-form">'
+                f"{hidden_ret}"
+                f'<input type="hidden" name="target_key" value="{html.escape(tpl.target_key)}">'
+                '<button type="submit" class="button button--danger-quiet button--xs">恢复系统默认</button>'
+                "</form>"
+                if tpl.is_overridden
+                else ""
+            )
+        edit_box = (
+            '<details class="learned-add-box">'
+            '<summary class="button button--quiet button--xs">编辑模板</summary>'
+            '<div class="learned-template-edit-form">'
+            '<form method="post" action="/dashboard/admin/learned-rules/templates/edit">'
+            f"{hidden_ret}"
+            f'<input type="hidden" name="target_key" value="{html.escape(tpl.target_key)}">'
+            f"{edit_fields}"
+            '<div class="learned-template-edit-bar">'
+            '<span class="learned-chip-label">保存后立即热重载生效</span>'
+            '<button type="submit" class="button button--xs">保存模板</button>'
+            "</div>"
+            "</form>"
+            f"{reset_html}"
+            "</div>"
+            "</details>"
+        )
+
+    head_actions = f'<div class="learned-template-actions">{edit_box}{add_box}</div>'
 
     preview_excerpt = _truncate_line(tpl.reply_preview, 96)
     baseline_html = ""
@@ -495,7 +603,7 @@ def _render_template_card(
         '<div class="learned-template-title">'
         f"{kind_badge}<h2>{html.escape(tpl.title)}</h2>{id_span}{''.join(count_badges)}"
         "</div>"
-        f"{add_box}"
+        f"{head_actions}"
         "</div>"
         f"{reply_details}"
         f"{list_html}"

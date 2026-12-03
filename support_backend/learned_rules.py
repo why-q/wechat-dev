@@ -310,12 +310,20 @@ def build_preset_alias_owner_map(preset_catalog: PresetCatalog | None) -> dict[s
     return owners
 
 
-_BUILTIN_VAGUE_COMPLAINT_PREVIEW = (
-    "非常抱歉给您带来不好的体验！您目前的描述较简略，暂无法定位具体问题。"
-    "欢迎补充具体情况，直接以「反馈：……」开头发送即可登记至服务台反馈看板……"
+EDITABLE_BUILTIN_TEMPLATE_IDS = frozenset({"greeting", "vague_complaint", "unknown"})
+
+_DEFAULT_VAGUE_COMPLAINT_BODY = (
+    "非常抱歉给您带来不好的体验！您目前的描述较简略，暂无法定位具体问题。\n"
+    "欢迎补充具体情况（如所在校区/楼层、使用设备或报错现象），"
+    "直接以「反馈：……」开头发送即可登记至服务台反馈看板，供馆员核查改进；"
+    "如需人工核实处理，也可直接说明具体问题。"
 )
-_BUILTIN_UNKNOWN_PREVIEW = (
-    "抱歉，我目前仅支持解答汕头大学图书馆相关业务咨询（如开闭馆时间、图书借还续借预约、空间与电子资源使用等）……"
+_DEFAULT_UNKNOWN_BODY = (
+    "抱歉，我目前仅支持解答汕头大学图书馆相关业务咨询（如开闭馆时间、图书借还续借预约、空间与电子资源使用等）。\n"
+    "若您咨询的是馆内业务但暂未被识别，欢迎补充具体问题，或致电人工咨询：\n"
+    "• 咨询台：0754-8650 3247（服务时间：8:15–11:45、14:30–17:00，节假日及寒暑假除外）\n"
+    "• 桑浦山校区总服务台：0754-8650 2958\n"
+    "• 东海岸校区服务台：0754-8650 2999"
 )
 _BUILTIN_INVALID_PREVIEW = "（静默入库审计，不向读者发送回复）"
 
@@ -331,6 +339,9 @@ class TargetTemplate:
     reply_preview: str
     static_tokens: tuple[str, ...] = ()
     is_builtin: bool = False
+    applicability: str = ""
+    editable: bool = True
+    is_overridden: bool = False
 
     @property
     def target_key(self) -> str:
@@ -352,8 +363,13 @@ def parse_target_key(raw_key: str) -> tuple[str, str]:
     return clean_kind, clean_id
 
 
-def build_target_template_registry(preset_catalog: PresetCatalog | None) -> list[TargetTemplate]:
+def build_target_template_registry(
+    preset_catalog: PresetCatalog | None,
+    *,
+    builtin_overrides: Mapping[str, str] | None = None,
+) -> list[TargetTemplate]:
     """Build ordered list of all addressable templates (`1.*` presets + built-in fixed routes)."""
+    overrides = dict(builtin_overrides or {})
     templates: list[TargetTemplate] = []
     if preset_catalog is not None:
         for preset in sorted(preset_catalog.presets, key=lambda p: (p.title, p.preset_id)):
@@ -366,6 +382,9 @@ def build_target_template_registry(preset_catalog: PresetCatalog | None) -> list
                     reply_preview=preset.body,
                     static_tokens=tuple(preset.aliases),
                     is_builtin=False,
+                    applicability=preset.applicability,
+                    editable=True,
+                    is_overridden=preset.is_dynamic,
                 )
             )
     templates.extend(
@@ -375,27 +394,33 @@ def build_target_template_registry(preset_catalog: PresetCatalog | None) -> list
                 target_id="greeting",
                 title="读者问候",
                 group_label="内置固定模板",
-                reply_preview=GREETING_REPLY,
+                reply_preview=overrides.get("greeting") or GREETING_REPLY,
                 static_tokens=tuple(sorted(_GREETING_EXACT_TOKENS)),
                 is_builtin=True,
+                editable=True,
+                is_overridden=("greeting" in overrides),
             ),
             TargetTemplate(
                 target_kind="vague_complaint",
                 target_id="vague_complaint",
                 title="模糊抱怨引导",
                 group_label="内置固定模板",
-                reply_preview=_BUILTIN_VAGUE_COMPLAINT_PREVIEW,
+                reply_preview=overrides.get("vague_complaint") or _DEFAULT_VAGUE_COMPLAINT_BODY,
                 static_tokens=(),
                 is_builtin=True,
+                editable=True,
+                is_overridden=("vague_complaint" in overrides),
             ),
             TargetTemplate(
                 target_kind="unknown",
                 target_id="unknown",
                 title="超出服务范围",
                 group_label="内置固定模板",
-                reply_preview=_BUILTIN_UNKNOWN_PREVIEW,
+                reply_preview=overrides.get("unknown") or _DEFAULT_UNKNOWN_BODY,
                 static_tokens=(),
                 is_builtin=True,
+                editable=True,
+                is_overridden=("unknown" in overrides),
             ),
             TargetTemplate(
                 target_kind="invalid",
@@ -405,6 +430,8 @@ def build_target_template_registry(preset_catalog: PresetCatalog | None) -> list
                 reply_preview=_BUILTIN_INVALID_PREVIEW,
                 static_tokens=tuple(sorted(_INVALID_EXACT_TOKENS)),
                 is_builtin=True,
+                editable=False,
+                is_overridden=False,
             ),
         ]
     )

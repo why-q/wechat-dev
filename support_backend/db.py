@@ -6596,3 +6596,62 @@ class SupportStore:
                     counts[st] = int(row["cnt"] or 0)
                 counts["total_hits"] += int(row["hits"] or 0)
             return counts
+
+    def get_builtin_template_overrides(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT template_id, body FROM builtin_template_overrides"
+            ).fetchall()
+            return {
+                str(row["template_id"]): str(row["body"])
+                for row in rows
+                if str(row["template_id"] or "").strip() and str(row["body"] or "").strip()
+            }
+
+    def set_builtin_template_override(
+        self,
+        template_id: str,
+        body: str,
+        *,
+        operator_username: str = "",
+        now_epoch: float | None = None,
+    ) -> str:
+        clean_id = str(template_id or "").strip().lower()
+        if clean_id not in ("greeting", "vague_complaint", "unknown"):
+            raise ValueError(f"unsupported builtin template_id: {clean_id!r}")
+        clean_body = str(body or "").replace("\r\n", "\n").strip()
+        if not clean_body:
+            raise ValueError("empty template body")
+        if len(clean_body.encode("utf-8")) > 1800:
+            raise ValueError("template body exceeds 1800 UTF-8 bytes")
+        clean_op = str(operator_username or "").strip()[:64]
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        now_utc = _utc_iso(now_val)
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO builtin_template_overrides(
+                        template_id, body, updated_at_epoch, updated_at_utc, updated_by
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(template_id) DO UPDATE SET
+                        body = excluded.body,
+                        updated_at_epoch = excluded.updated_at_epoch,
+                        updated_at_utc = excluded.updated_at_utc,
+                        updated_by = excluded.updated_by
+                    """,
+                    (clean_id, clean_body, now_val, now_utc, clean_op or "admin"),
+                )
+        return clean_body
+
+    def reset_builtin_template_override(self, template_id: str) -> bool:
+        clean_id = str(template_id or "").strip().lower()
+        if clean_id not in ("greeting", "vague_complaint", "unknown"):
+            raise ValueError(f"unsupported builtin template_id: {clean_id!r}")
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "DELETE FROM builtin_template_overrides WHERE template_id = ?",
+                    (clean_id,),
+                )
+                return int(cur.rowcount or 0) > 0

@@ -35,8 +35,14 @@ def _build_app(tmp_path: Path):
         applicability="常规开馆时间",
         body="每天 8:00-22:00 开放。",
     )
+    dynamic_presets_dir = tmp_path / "dynamic_presets"
     catalog = PresetCatalog.from_corpus_dir(corpus_dir)
-    responder = SupportResponder(store=store, preset_catalog=catalog)
+    responder = SupportResponder(
+        store=store,
+        preset_catalog=catalog,
+        corpus_dir=corpus_dir,
+        dynamic_presets_dir=dynamic_presets_dir,
+    )
     app = FastAPI()
     app.state.support_pipeline = SupportPipeline(store=store, responder=responder)
     app.state.support_responder = responder
@@ -241,6 +247,53 @@ def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(tmp
             assert rebound.target_id == "preset_opening_hours"
             hit_rb, _ = responder.learned_rule_matcher.match_tier1("几时开馆")
             assert hit_rb is not None and hit_rb.target_id == "preset_opening_hours"
+
+            # Edit built-in greeting template -> persists & hot-reloads immediately.
+            resp_edit_g = await client.post(
+                "/dashboard/admin/learned-rules/templates/edit",
+                headers=headers_post,
+                content=urlencode(
+                    {
+                        "target_key": "greeting:greeting",
+                        "body": "您好！欢迎来到汕头大学图书馆，请问有什么可以帮您？",
+                    }
+                ),
+            )
+            assert resp_edit_g.status_code == 303
+            assert "result=tpl-saved" in resp_edit_g.headers["location"]
+            assert responder.get_builtin_reply("greeting") == "您好！欢迎来到汕头大学图书馆，请问有什么可以帮您？"
+
+            # Reset built-in greeting template -> restores default.
+            resp_reset_g = await client.post(
+                "/dashboard/admin/learned-rules/templates/reset",
+                headers=headers_post,
+                content=urlencode({"target_key": "greeting:greeting"}),
+            )
+            assert resp_reset_g.status_code == 303
+            assert "result=tpl-reset" in resp_reset_g.headers["location"]
+            assert "智能客服" in responder.get_builtin_reply("greeting")
+
+            # Edit 1.* preset template -> writes dynamic overlay & hot-reloads catalog.
+            resp_edit_p = await client.post(
+                "/dashboard/admin/learned-rules/templates/edit",
+                headers=headers_post,
+                content=urlencode(
+                    {
+                        "target_key": "preset:preset_opening_hours",
+                        "title": "开闭馆时间",
+                        "applicability": "全馆开闭馆时间",
+                        "aliases": "开馆时间\n闭馆时间",
+                        "body": "每天 8:00-22:30 开放。",
+                    }
+                ),
+            )
+            assert resp_edit_p.status_code == 303
+            assert "result=tpl-saved" in resp_edit_p.headers["location"]
+            updated_p = responder.preset_catalog.get_by_id("preset_opening_hours")
+            assert updated_p is not None
+            assert updated_p.title == "开闭馆时间"
+            assert updated_p.body == "每天 8:00-22:30 开放。"
+            assert responder.preset_catalog.match_exact("闭馆时间") is not None
 
     try:
         asyncio.run(scenario())

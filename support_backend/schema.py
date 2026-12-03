@@ -667,4 +667,12 @@ CREATE INDEX IF NOT EXISTS idx_learned_rules_status
 
 CREATE INDEX IF NOT EXISTS idx_learned_rules_target
     ON learned_routing_rules(target_kind, target_id, status);
+
+CREATE TABLE IF NOT EXISTS builtin_template_overrides (
+    template_id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at_epoch REAL NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
 """
