@@ -591,6 +591,133 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_shadow_reply_controls_visibility_and_promoted_rendering(self):
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "shadow_controls.db", clock=lambda: now[0])
+            try:
+                # 1) Expired (>48h) reader with a shadow reply -> must NOT show send/fill controls
+                old_ts = now[0] - (50 * 3600)
+                live_ts = now[0]
+                now[0] = old_ts
+                res_old = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "sh-old",
+                        "from_user": "o_secret_old_shadow",
+                        "to_user": "library",
+                        "content": "两天前的影子提问",
+                        "create_time": str(int(old_ts)),
+                    },
+                    classify_message(msg_type="text", content="两天前的影子提问"),
+                    client_ip="",
+                )
+                assert res_old.batch is not None
+                old_reply_id = store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_old_shadow",
+                    trigger_kind="preset_exact",
+                    trigger_ref_id=res_old.batch.batch_id,
+                    content="过期窗口内的影子拟回复。",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=old_ts + 2,
+                )
+
+                # 2) Active (within 48h) reader with a shadow reply -> MUST show send/fill controls when can_reply=True
+                now[0] = live_ts
+                res_live = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "sh-live",
+                        "from_user": "o_secret_live_shadow",
+                        "to_user": "library",
+                        "content": "闭馆时间是几点？",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="闭馆时间是几点？"),
+                    client_ip="",
+                )
+                assert res_live.batch is not None
+                live_reply_id = store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_live_shadow",
+                    trigger_kind="preset_exact",
+                    trigger_ref_id=res_live.batch.batch_id,
+                    content="闭馆时间为 22:00。",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=now[0] + 2,
+                )
+
+                # Read-only view never renders shadow action controls
+                ro_html = render_inbox(store, can_reply=False, active_view="inbox")
+                self.assertNotIn("采用并发送", ro_html)
+                self.assertNotIn('data-fill-shadow="1"', ro_html)
+
+                # Writable view renders shadow action controls ONLY for active-quota shadow reply
+                rw_html = render_inbox(store, can_reply=True, active_view="inbox")
+                expected_action = (
+                    f'action="/dashboard/librarian/inbox/{res_live.seq}/shadow/{live_reply_id}/send"'
+                )
+                expired_action = (
+                    f'action="/dashboard/librarian/inbox/{res_old.seq}/shadow/{old_reply_id}/send"'
+                )
+                self.assertIn(expected_action, rw_html)
+                self.assertNotIn(expired_action, rw_html)
+                self.assertEqual(rw_html.count("采用并发送"), 1)
+                self.assertEqual(rw_html.count('data-fill-shadow="1"'), 1)
+
+                # Target lookup binds strictly to matching event_seq
+                self.assertIsNone(store.get_inbox_shadow_reply_target(res_old.seq, live_reply_id))
+                target = store.get_inbox_shadow_reply_target(res_live.seq, live_reply_id)
+                assert target is not None
+                self.assertEqual(target["status"], "shadow")
+                self.assertEqual(target["content"], "闭馆时间为 22:00。")
+
+                # Promoting shadow -> sent updates UI, operator audit tag, and hide_auto_replied filter
+                self.assertTrue(
+                    store.mark_shadow_reply_sent(
+                        live_reply_id,
+                        delivery_mode="direct_https",
+                        errcode=0,
+                        duration_ms=42,
+                        operator_username="alice",
+                        now_epoch=now[0] + 30,
+                    )
+                )
+                # Second promote is a no-op
+                self.assertFalse(
+                    store.mark_shadow_reply_sent(
+                        live_reply_id,
+                        delivery_mode="direct_https",
+                        errcode=0,
+                        operator_username="bob",
+                        now_epoch=now[0] + 35,
+                    )
+                )
+
+                after_html = render_inbox(store, can_reply=True, active_view="inbox")
+                self.assertIn("智能客服（alice 确认实发） · 标准预设", after_html)
+                self.assertNotIn(expected_action, after_html)
+                self.assertEqual(after_html.count("采用并发送"), 0)
+                self.assertEqual(after_html.count('data-auto-replied="1"'), 1)
+
+                filtered_html = render_inbox(
+                    store,
+                    can_reply=True,
+                    active_view="inbox",
+                    hide_auto_replied=True,
+                )
+                self.assertNotIn("闭馆时间是几点？", filtered_html)
+                self.assertIn("两天前的影子提问", filtered_html)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1500,6 +1500,158 @@ class SupportPipeline:
             "duration_ms": duration_ms,
         }
 
+    async def deliver_shadow_reply(
+        self,
+        *,
+        reply_id: int,
+        account_id: str,
+        reader_id: str,
+        trigger_kind: str,
+        content: str,
+        operator_username: str = "",
+        seq: int | None = None,
+        batch_id: int | None = None,
+        case_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Release a stored shadow reply via custom/send and promote its row to sent on success."""
+        reader_hash = mask_reader_id(reader_id)
+        if self.send_text_fn is None:
+            log_error(
+                "outbound",
+                "outbound.failed",
+                f"影子回复确认实发失败（reply #{reply_id}）：微信发送客户端未就绪",
+                flow_stage="微信出站 → 发送异常",
+                seq=seq,
+                batch_id=batch_id,
+                case_id=case_id,
+                reply_id=reply_id,
+                detail={
+                    "reason": "send_client_unavailable",
+                    "trigger_kind": trigger_kind,
+                    "operator": operator_username or "-",
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+            )
+            return {
+                "ok": False,
+                "reply_id": reply_id,
+                "errcode": None,
+                "errmsg": "send_client_unavailable",
+            }
+        try:
+            result = await asyncio.to_thread(self.send_text_fn, reader_id, content)
+        except Exception as exc:
+            log_error(
+                "outbound",
+                "outbound.failed",
+                f"影子回复确认实发异常（reply #{reply_id}：{type(exc).__name__}）",
+                flow_stage="微信出站 → 发送异常",
+                seq=seq,
+                batch_id=batch_id,
+                case_id=case_id,
+                reply_id=reply_id,
+                detail={
+                    **format_exception_detail(exc),
+                    "trigger_kind": trigger_kind,
+                    "operator": operator_username or "-",
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+            _LOGGER.warning(
+                "Shadow reply delivery failed: reply_id=%d trigger=%s reason=%s",
+                reply_id,
+                trigger_kind,
+                type(exc).__name__,
+                extra={"_runtime_log_recorded": True},
+            )
+            return {
+                "ok": False,
+                "reply_id": reply_id,
+                "errcode": None,
+                "errmsg": type(exc).__name__,
+            }
+
+        ok = bool(result.get("ok"))
+        errcode = result.get("errcode") if type(result.get("errcode")) is int else None
+        errmsg = _safe_errmsg(result.get("errmsg"))
+        duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
+        delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
+        if ok:
+            promoted = self.store.mark_shadow_reply_sent(
+                reply_id,
+                delivery_mode=delivery_mode,
+                errcode=errcode,
+                errmsg=errmsg,
+                duration_ms=duration_ms,
+                operator_username=operator_username,
+            )
+            log_info(
+                "outbound",
+                "outbound.shadow_sent",
+                f"影子回复已由馆员确认实发（reply #{reply_id}，trigger={trigger_kind}）",
+                flow_stage="影子回复 → 馆员确认实发",
+                seq=seq,
+                batch_id=batch_id,
+                case_id=case_id,
+                reply_id=reply_id,
+                duration_ms=duration_ms,
+                detail={
+                    "trigger_kind": trigger_kind,
+                    "delivery_mode": delivery_mode,
+                    "errcode": errcode,
+                    "operator": operator_username or "-",
+                    "promoted": promoted,
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+        else:
+            log_warning(
+                "outbound",
+                "outbound.rejected",
+                f"影子回复确认实发被微信接口拒收（reply #{reply_id}，errcode={errcode if errcode is not None else '-'}）",
+                flow_stage="微信出站 → 接口拒收",
+                seq=seq,
+                batch_id=batch_id,
+                case_id=case_id,
+                reply_id=reply_id,
+                duration_ms=duration_ms,
+                detail={
+                    "errcode": errcode,
+                    "errmsg": errmsg or "-",
+                    "trigger_kind": trigger_kind,
+                    "delivery_mode": delivery_mode,
+                    "operator": operator_username or "-",
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+        _LOGGER.info(
+            "Shadow reply release finished: reply_id=%d trigger=%s ok=%s errcode=%s duration_ms=%s",
+            reply_id,
+            trigger_kind,
+            str(ok).lower(),
+            errcode if errcode is not None else "-",
+            duration_ms if duration_ms is not None else "-",
+            extra={"_runtime_log_recorded": True},
+        )
+        return {
+            "ok": ok,
+            "reply_id": reply_id,
+            "errcode": errcode,
+            "errmsg": errmsg,
+            "duration_ms": duration_ms,
+        }
+
     async def _deliver_reply(
         self,
         *,

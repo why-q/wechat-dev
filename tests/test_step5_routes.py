@@ -18,7 +18,7 @@ from support_backend import (
     SupportStore,
 )
 from support_backend.dashboard import create_dashboard_router
-from support_backend.filters import FilterDecision
+from support_backend.filters import FilterDecision, classify_message
 
 
 class _CookieASGIClient:
@@ -2141,6 +2141,221 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             self.assertEqual(len(pool._entries), 0)
 
         asyncio.run(_verify_pool_cleanup())
+
+    def test_send_shadow_reply_route_rbac_csrf_idempotency_quota_and_failure(self):
+        # Create a view-only librarian (no reply_reader) and a replying librarian
+        self.store.create_dashboard_user(
+            username="shadow_viewer",
+            display_name="只读馆员",
+            password="ViewerPassword#123",
+            role="librarian",
+            permissions=["view_workbench"],
+        )
+        self.store.create_dashboard_user(
+            username="shadow_sender",
+            display_name="发信馆员",
+            password="SenderPassword#123",
+            role="librarian",
+            permissions=["view_workbench", "reply_reader"],
+        )
+        viewer_cookie = self._login("shadow_viewer", "ViewerPassword#123")
+        sender_cookie = self._login("shadow_sender", "SenderPassword#123")
+
+        # Keep auto_reply_enabled=False to prove shadow release bypasses auto-reply gating
+        self.pipeline.auto_reply_enabled = False
+
+        ev_a = self.store.ingest_event(
+            {
+                "transport": "cloud",
+                "msg_type": "text",
+                "event": "",
+                "msg_id": "sh-route-a",
+                "from_user": "o_reader_shadow_a",
+                "to_user": "gh_lib",
+                "content": "请问图书馆几点闭馆？",
+                "create_time": str(int(self.now[0])),
+            },
+            classify_message(msg_type="text", content="请问图书馆几点闭馆？"),
+            client_ip="",
+        )
+        assert ev_a.batch is not None
+        shadow_id = self.store.record_outbound_reply(
+            account_id="gh_lib",
+            reader_id="o_reader_shadow_a",
+            trigger_kind="preset_exact",
+            trigger_ref_id=ev_a.batch.batch_id,
+            content="图书馆每日 22:00 闭馆。",
+            delivery_mode="shadow",
+            status="shadow",
+            now_epoch=self.now[0] + 1,
+        )
+
+        ev_b = self.store.ingest_event(
+            {
+                "transport": "cloud",
+                "msg_type": "text",
+                "event": "",
+                "msg_id": "sh-route-b",
+                "from_user": "o_reader_shadow_b",
+                "to_user": "gh_lib",
+                "content": "另一个读者的问题",
+                "create_time": str(int(self.now[0])),
+            },
+            classify_message(msg_type="text", content="另一个读者的问题"),
+            client_ip="",
+        )
+
+        send_url = f"/dashboard/librarian/inbox/{ev_a.seq}/shadow/{shadow_id}/send"
+        form_body = urlencode({"view": "inbox", "show": "open", "inbox_filter": "all"}).encode()
+
+        # 1) Librarian page shows shadow buttons & fill-shadow JS handler for sender, hides for viewer
+        sender_page = self.client.request(
+            "GET", "/dashboard/librarian?view=inbox", headers={"cookie": sender_cookie}
+        )
+        self.assertEqual(sender_page.status_code, 200)
+        self.assertIn(send_url, sender_page.text)
+        self.assertIn("采用并发送", sender_page.text)
+        self.assertIn('data-fill-shadow="1"', sender_page.text)
+        self.assertIn("button[data-fill-shadow]", sender_page.text)
+
+        viewer_page = self.client.request(
+            "GET", "/dashboard/librarian?view=inbox", headers={"cookie": viewer_cookie}
+        )
+        self.assertEqual(viewer_page.status_code, 200)
+        self.assertNotIn(send_url, viewer_page.text)
+        self.assertNotIn("采用并发送", viewer_page.text)
+
+        # 2) RBAC: viewer without reply_reader is denied (403)
+        denied = self.client.request(
+            "POST", send_url, body=form_body, headers={**self.same_origin, "cookie": viewer_cookie}
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        # 3) CSRF: cross-origin request is rejected (403)
+        csrf_bad = self.client.request(
+            "POST",
+            send_url,
+            body=form_body,
+            headers={
+                "origin": "https://evil.example",
+                "content-type": "application/x-www-form-urlencoded",
+                "cookie": sender_cookie,
+            },
+        )
+        self.assertEqual(csrf_bad.status_code, 403)
+
+        # 4) Cross-event tampering (ev_b.seq + ev_a's shadow_id) returns not-found without sending
+        mismatch = self.client.request(
+            "POST",
+            f"/dashboard/librarian/inbox/{ev_b.seq}/shadow/{shadow_id}/send",
+            body=form_body,
+            headers={**self.same_origin, "cookie": sender_cookie},
+        )
+        self.assertEqual(mismatch.status_code, 303)
+        self.assertIn("result=not-found", mismatch.headers["location"])
+        self.assertEqual(len(self.sent_messages), 0)
+
+        # 5) Failed WeChat send leaves DB row in 'shadow' so librarian can retry
+        orig_send_fn = self.pipeline.send_text_fn
+        self.pipeline.send_text_fn = lambda to_user, text: {
+            "ok": False,
+            "errcode": 45015,
+            "errmsg": "response out of time limit",
+            "duration_ms": 15,
+            "mode": "direct_https",
+        }
+        try:
+            failed = self.client.request(
+                "POST", send_url, body=form_body, headers={**self.same_origin, "cookie": sender_cookie}
+            )
+            self.assertEqual(failed.status_code, 303)
+            self.assertIn("result=send-failed", failed.headers["location"])
+            target_after_fail = self.store.get_inbox_shadow_reply_target(ev_a.seq, shadow_id)
+            assert target_after_fail is not None
+            self.assertEqual(target_after_fail["status"], "shadow")
+        finally:
+            self.pipeline.send_text_fn = orig_send_fn
+
+        # 6) Successful send delivers text, promotes row to sent, records operator, and consumes 1 quota
+        self.now[0] += 60
+        ok_resp = self.client.request(
+            "POST", send_url, body=form_body, headers={**self.same_origin, "cookie": sender_cookie}
+        )
+        self.assertEqual(ok_resp.status_code, 303)
+        self.assertIn("result=shadow-sent", ok_resp.headers["location"])
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertEqual(self.sent_messages[0], ("o_reader_shadow_a", "图书馆每日 22:00 闭馆。"))
+        self.assertEqual(
+            self.store.get_reader_reply_quota("gh_lib", "o_reader_shadow_a")["sent_in_window"],
+            1,
+        )
+        target_after_send = self.store.get_inbox_shadow_reply_target(ev_a.seq, shadow_id)
+        assert target_after_send is not None
+        self.assertEqual(target_after_send["status"], "sent")
+
+        # Librarian inbox now shows operator confirmation and hides shadow send controls
+        after_page = self.client.request(
+            "GET", "/dashboard/librarian?view=inbox&result=shadow-sent", headers={"cookie": sender_cookie}
+        )
+        self.assertEqual(after_page.status_code, 200)
+        self.assertIn("已将影子回复通过微信发送给读者", after_page.text)
+        self.assertIn("智能客服（shadow_sender 确认实发）", after_page.text)
+        self.assertNotIn(send_url, after_page.text)
+
+        # 7) Re-posting same shadow URL is idempotent and does NOT double-send
+        dup_resp = self.client.request(
+            "POST", send_url, body=form_body, headers={**self.same_origin, "cookie": sender_cookie}
+        )
+        self.assertEqual(dup_resp.status_code, 303)
+        self.assertIn("result=shadow-already-sent", dup_resp.headers["location"])
+        self.assertEqual(len(self.sent_messages), 1)
+
+        # 8) Exhausted 5/5 quota blocks sending another shadow reply
+        ev_c = self.store.ingest_event(
+            {
+                "transport": "cloud",
+                "msg_type": "text",
+                "event": "",
+                "msg_id": "sh-route-c",
+                "from_user": "o_reader_shadow_quota",
+                "to_user": "gh_lib",
+                "content": "额度用尽测试",
+                "create_time": str(int(self.now[0])),
+            },
+            classify_message(msg_type="text", content="额度用尽测试"),
+            client_ip="",
+        )
+        assert ev_c.batch is not None
+        for idx in range(5):
+            self.store.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="o_reader_shadow_quota",
+                trigger_kind="staff_dashboard_reply",
+                trigger_ref_id=ev_c.seq,
+                content=f"已发 {idx}",
+                delivery_mode="direct_https",
+                status="sent",
+                now_epoch=self.now[0] + idx + 1,
+            )
+        shadow_quota_id = self.store.record_outbound_reply(
+            account_id="gh_lib",
+            reader_id="o_reader_shadow_quota",
+            trigger_kind="preset_exact",
+            trigger_ref_id=ev_c.batch.batch_id,
+            content="额度已满时的影子草稿。",
+            delivery_mode="shadow",
+            status="shadow",
+            now_epoch=self.now[0] + 10,
+        )
+        quota_resp = self.client.request(
+            "POST",
+            f"/dashboard/librarian/inbox/{ev_c.seq}/shadow/{shadow_quota_id}/send",
+            body=form_body,
+            headers={**self.same_origin, "cookie": sender_cookie},
+        )
+        self.assertEqual(quota_resp.status_code, 303)
+        self.assertIn("result=quota-blocked", quota_resp.headers["location"])
+        self.assertEqual(len(self.sent_messages), 1)
 
 
 if __name__ == "__main__":

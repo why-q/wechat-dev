@@ -593,6 +593,16 @@ _LIBRARIAN_TABS_SCRIPT = (
     "});"
     "}"
     "if(ib)ib.addEventListener('click',function(e){"
+    "var fillBtn=e.target&&e.target.closest?e.target.closest('button[data-fill-shadow]'):null;"
+    "if(fillBtn&&ib.contains(fillBtn)){"
+    "var row=fillBtn.closest('li.case-row');"
+    "var card=fillBtn.closest('.inbox-auto-reply');"
+    "var body=card&&card.querySelector('.inbox-auto-reply-body');"
+    "var det=row&&row.querySelector('details.inbox-reply-details');"
+    "var ta=det&&det.querySelector('textarea[name=\"reply_text\"]');"
+    "if(det&&ta&&body){det.open=true;ta.value=body.textContent||'';ta.focus();}"
+    "return;"
+    "}"
     "var a=e.target&&e.target.closest?e.target.closest('a[data-inbox-filter],.inbox-paging a[href]'):null;"
     "if(!a||!ib.contains(a))return;"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
@@ -2584,6 +2594,8 @@ _USER_RESULT_NOTICES: dict[str, tuple[str, str]] = {
 _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "closed": ("工单已标记结案。", "info"),
     "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或超 24h 无追问自动结案）；后台正自动扫描可沉淀的 1. 标准模板。", "info"),
+    "shadow-sent": ("已将影子回复通过微信发送给读者。", "info"),
+    "shadow-already-sent": ("该影子回复已被发送，无需重复发信。", "info"),
     "draft-created": ("已生成 1. 标准模板草稿，请前往「标准模板」查看审核。", "info"),
     "quota-blocked": ("已超 48 小时互动窗口或已达 5 条发送上限，无法通过接口发信，请前往微信公众号后台回复。", "error"),
     "send-failed": ("微信客服消息发送失败（工单状态未变更），请检查错误或前往微信公众号后台回复。", "error"),
@@ -4298,6 +4310,74 @@ def create_dashboard_router(
                 llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
             )
         return _redirect_librarian("replied", **redir_kw)
+
+    @router.post("/dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send")
+    async def send_shadow_reply_from_dashboard(
+        request: Request,
+        event_seq: int,
+        reply_id: int,
+    ) -> Response:
+        principal, error = await _auth(
+            request,
+            required_permission=PERM_REPLY_READER,
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        store = _store_from_request(request)
+        if pipeline is None or store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        if (
+            event_seq < 1
+            or event_seq > _MAX_SQLITE_INTEGER
+            or reply_id < 1
+            or reply_id > _MAX_SQLITE_INTEGER
+        ):
+            return _redirect_librarian("invalid", **redir_kw)
+
+        target = store.get_inbox_shadow_reply_target(event_seq, reply_id)
+        if target is None:
+            return _redirect_librarian("not-found", **redir_kw)
+
+        async with reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+            fresh = store.get_inbox_shadow_reply_target(event_seq, reply_id)
+            if fresh is None:
+                return _redirect_librarian("not-found", **redir_kw)
+            if fresh["status"] == "sent":
+                return _redirect_librarian("shadow-already-sent", **redir_kw)
+            if fresh["status"] != "shadow":
+                return _redirect_librarian("not-found", **redir_kw)
+
+            content = str(fresh["content"] or "").strip()
+            if not content:
+                return _redirect_librarian("invalid", **redir_kw)
+
+            quota = store.get_reader_reply_quota(fresh["account_id"], fresh["reader_id"])
+            if not quota.get("can_reply"):
+                return _redirect_librarian("quota-blocked", **redir_kw)
+
+            delivery = await pipeline.deliver_shadow_reply(
+                reply_id=reply_id,
+                account_id=fresh["account_id"],
+                reader_id=fresh["reader_id"],
+                trigger_kind=fresh["trigger_kind"],
+                content=content,
+                operator_username=principal.username,
+                seq=event_seq,
+                batch_id=fresh["batch_id"],
+                case_id=fresh["staff_case_id"],
+            )
+            if not delivery.get("ok"):
+                return _redirect_librarian("send-failed", **redir_kw)
+
+        return _redirect_librarian("shadow-sent", **redir_kw)
 
     @router.post("/dashboard/librarian/cases/{case_id}/close")
     async def close_case_from_dashboard(request: Request, case_id: int) -> Response:

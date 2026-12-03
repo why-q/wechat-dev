@@ -2243,6 +2243,19 @@ textarea.form-control {
   word-break: break-word;
 }
 
+.inbox-auto-reply-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.shadow-send-form {
+  display: inline;
+  margin: 0;
+}
+
 .inbox-reply-details {
   margin: 0;
 }

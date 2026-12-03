@@ -2102,6 +2102,48 @@ class SupportStore:
                 )
                 return int(cursor.lastrowid)
 
+    def mark_shadow_reply_sent(
+        self,
+        reply_id: int,
+        *,
+        delivery_mode: str,
+        errcode: int | None = None,
+        errmsg: str = "",
+        duration_ms: int | None = None,
+        operator_username: str = "",
+        now_epoch: float | None = None,
+    ) -> bool:
+        """Promote a shadow outbound_replies row to sent once WeChat delivery succeeds."""
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            with self._conn:
+                cursor = self._conn.execute(
+                    """
+                    UPDATE outbound_replies
+                    SET delivery_mode = ?,
+                        status = 'sent',
+                        errcode = ?,
+                        errmsg = ?,
+                        duration_ms = ?,
+                        operator_username = ?,
+                        created_at_epoch = ?,
+                        created_at_utc = ?
+                    WHERE reply_id = ? AND status = 'shadow'
+                    """,
+                    (
+                        delivery_mode,
+                        errcode,
+                        errmsg,
+                        duration_ms,
+                        operator_username.strip(),
+                        now_val,
+                        now_utc,
+                        int(reply_id),
+                    ),
+                )
+                return cursor.rowcount > 0
+
     def get_batch(self, batch_id: int) -> BatchSnapshot | None:
         with self._lock:
             row = self._conn.execute(
@@ -2263,10 +2305,12 @@ class SupportStore:
             auto_reply_rows = self._conn.execute(
                 f"""
                 SELECT ie.seq AS event_seq,
+                       o.reply_id,
                        o.trigger_kind,
                        o.content,
                        o.delivery_mode,
                        o.status,
+                       o.operator_username,
                        o.created_at_utc
                 FROM inbound_events AS ie
                 JOIN outbound_replies AS o
@@ -2276,15 +2320,17 @@ class SupportStore:
                 """,
                 seqs,
             ).fetchall()
-            auto_replies_by_seq: dict[int, list[dict[str, str]]] = {}
+            auto_replies_by_seq: dict[int, list[dict[str, Any]]] = {}
             for arow in auto_reply_rows:
                 event_seq = int(arow["event_seq"])
                 auto_replies_by_seq.setdefault(event_seq, []).append(
                     {
+                        "reply_id": int(arow["reply_id"]),
                         "trigger_kind": str(arow["trigger_kind"] or ""),
                         "content": str(arow["content"] or ""),
                         "delivery_mode": str(arow["delivery_mode"] or ""),
                         "status": str(arow["status"] or ""),
+                        "operator_username": str(arow["operator_username"] or ""),
                         "created_at_utc": str(arow["created_at_utc"] or ""),
                     }
                 )
@@ -4828,6 +4874,49 @@ class SupportStore:
                 "reader_id": str(row["reader_id"]),
                 "content": str(row["content"]),
                 "received_at_epoch": float(row["received_at_epoch"]),
+                "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
+            }
+
+    def get_inbox_shadow_reply_target(
+        self, event_seq: int, reply_id: int
+    ) -> dict[str, Any] | None:
+        """Return backend-only metadata for an auto reply bound to a specific inbox event."""
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT ie.seq AS event_seq,
+                       ie.batch_id,
+                       ie.staff_case_id,
+                       o.reply_id,
+                       o.account_id,
+                       o.reader_id,
+                       o.trigger_kind,
+                       o.trigger_ref_id,
+                       o.content,
+                       o.status
+                FROM inbound_events AS ie
+                JOIN outbound_replies AS o
+                  ON {_INBOX_AUTO_REPLY_MATCH_SQL}
+                WHERE ie.seq = ?
+                  AND o.reply_id = ?
+                  AND ie.reader_id <> ''
+                  AND LOWER(ie.msg_type) <> 'event'
+                  AND ie.event = ''
+                """,
+                (int(event_seq), int(reply_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "event_seq": int(row["event_seq"]),
+                "reply_id": int(row["reply_id"]),
+                "account_id": str(row["account_id"]),
+                "reader_id": str(row["reader_id"]),
+                "trigger_kind": str(row["trigger_kind"] or ""),
+                "trigger_ref_id": int(row["trigger_ref_id"]) if row["trigger_ref_id"] is not None else None,
+                "content": str(row["content"] or ""),
+                "status": str(row["status"] or ""),
+                "batch_id": int(row["batch_id"]) if row["batch_id"] is not None else None,
                 "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
             }
 

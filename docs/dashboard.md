@@ -21,6 +21,7 @@
   - `replied`：馆员已回复、等待读者反馈（脱离默认待回复队列；同主题追问自动翻回 `open`，简短致谢或超 24h 无追问自动结案为 `auto:reader_ack` / `auto:timeout`）；
   - `closed`：已结案（72h 内同主题追问可由决策模型语义识别后自动重开）。
 - **面板直连回复**：支持工单与 48h 内私信流直接补答；前端仅传 `case_id` / `event_seq`（绝不暴露 OpenID），后端实时计算 48h 窗口与 `x/5` 客服消息额度，超窗或满额提示改走公众号后台。馆员回复不受自动回复灰度白名单门控。
+- **影子回复确认实发**：私信流中的 `shadow`（影子未发送）卡片在具备 `reply_reader` 权限且处于 48h/5 条额度内时展示「采用并发送」（`POST /dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send`，同源 CSRF + 每读者并发锁 + 幂等防重发，发送成功后原地晋升为 `sent` 并记入 `operator_username`、扣减额度，失败则保留 `shadow` 便于重试）与「填入回复框」（前端将影子正文填入手工回复框，便于微调后再发）。
 - **自动模板草稿扫描**：每次馆员回复后，后台异步调用 `preset_workflow` 评估回复是否含可复用公共知识，自动生成待审 `1.*` 草稿。
 
 ## 3. `1.*` 标准模板 AI 双审与热重载（`/dashboard/presets`）

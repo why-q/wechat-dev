@@ -208,10 +208,67 @@ def _render_inbox_state(row: Mapping[str, object]) -> str:
     return '<span class="case-state">未结案</span>'
 
 
-def _render_auto_replies(row: Mapping[str, object]) -> str:
+def _inbox_form_state_inputs(
+    *,
+    active_view: str,
+    show_closed: bool,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    inbox_page: int = 1,
+    cases_page: int = 1,
+    closed_page: int = 1,
+) -> str:
+    show_val = "all" if show_closed else "open"
+    filter_val = "unreplied" if hide_auto_replied else "all"
+    extra_hidden = ""
+    if page_size != PAGE_SIZE:
+        extra_hidden += f'<input type="hidden" name="page_size" value="{int(page_size)}">'
+    if inbox_page > 1:
+        extra_hidden += f'<input type="hidden" name="inbox_page" value="{int(inbox_page)}">'
+    if cases_page > 1:
+        extra_hidden += f'<input type="hidden" name="cases_page" value="{int(cases_page)}">'
+    if closed_page > 1:
+        extra_hidden += f'<input type="hidden" name="closed_page" value="{int(closed_page)}">'
+    return (
+        f'<input type="hidden" name="view" value="{escape_html(active_view)}">'
+        f'<input type="hidden" name="show" value="{show_val}">'
+        f'<input type="hidden" name="inbox_filter" value="{filter_val}">'
+        f"{extra_hidden}"
+    )
+
+
+def _render_auto_replies(
+    row: Mapping[str, object],
+    *,
+    can_reply: bool = False,
+    active_view: str = "all",
+    show_closed: bool = False,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    inbox_page: int = 1,
+    cases_page: int = 1,
+    closed_page: int = 1,
+) -> str:
     raw_replies = row.get("auto_replies")
     if not isinstance(raw_replies, Sequence) or isinstance(raw_replies, (str, bytes)):
         return ""
+    seq = _safe_int(row.get("seq"), 0)
+    raw_quota = row.get("reply_quota")
+    quota = raw_quota if isinstance(raw_quota, Mapping) else {}
+    quota_can_reply = bool(quota.get("can_reply", False))
+    state_inputs = (
+        _inbox_form_state_inputs(
+            active_view=active_view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            page_size=page_size,
+            inbox_page=inbox_page,
+            cases_page=cases_page,
+            closed_page=closed_page,
+        )
+        if (can_reply and quota_can_reply)
+        else ""
+    )
     parts: list[str] = []
     for rep in raw_replies:
         if not isinstance(rep, Mapping):
@@ -219,19 +276,34 @@ def _render_auto_replies(row: Mapping[str, object]) -> str:
         content = str(rep.get("content") or "").strip()
         if not content:
             continue
+        reply_id = _safe_int(rep.get("reply_id"), 0)
         kind = str(rep.get("trigger_kind") or "").strip().lower()
         kind_label = _AUTO_REPLY_KIND_LABELS.get(kind, "智能回复")
         hm = _format_reply_hm(rep.get("created_hm") or rep.get("created_at_utc") or "")
         status = str(rep.get("status") or "").strip().lower()
+        operator = str(rep.get("operator_username") or "").strip()
+        actions_html = ""
         if status == "shadow":
             cls = "inbox-auto-reply inbox-auto-reply--shadow"
             who = "智能客服（影子未发送）"
+            if can_reply and quota_can_reply and seq > 0 and reply_id > 0:
+                actions_html = (
+                    '<div class="inbox-auto-reply-actions">'
+                    f'<form class="shadow-send-form" method="post" '
+                    f'action="/dashboard/librarian/inbox/{seq}/shadow/{reply_id}/send">'
+                    f"{state_inputs}"
+                    '<button class="button button--xs" type="submit">采用并发送</button>'
+                    "</form>"
+                    '<button class="button button--xs button--quiet" type="button" '
+                    'data-fill-shadow="1">填入回复框</button>'
+                    "</div>"
+                )
         elif status == "failed":
             cls = "inbox-auto-reply inbox-auto-reply--failed"
             who = "智能客服（发送失败）"
         else:
             cls = "inbox-auto-reply inbox-auto-reply--sent"
-            who = "智能客服"
+            who = f"智能客服（{operator} 确认实发）" if operator else "智能客服"
         meta_parts = [who, kind_label]
         if hm:
             meta_parts.append(hm)
@@ -240,6 +312,7 @@ def _render_auto_replies(row: Mapping[str, object]) -> str:
             f'<div class="{cls}">'
             f'<span class="inbox-auto-reply-meta">{escape_html(meta)}</span>'
             f'<p class="inbox-auto-reply-body">{escape_html(content)}</p>'
+            f"{actions_html}"
             "</div>"
         )
     if not parts:
@@ -294,17 +367,15 @@ def _render_inbox_reply_control(
             summary_text = f"回复（剩{_format_remaining_short(rem_sec)}·{sent}/{limit}）"
         else:
             summary_text = "回复"
-        show_val = "all" if show_closed else "open"
-        filter_val = "unreplied" if hide_auto_replied else "all"
-        extra_hidden = ""
-        if page_size != PAGE_SIZE:
-            extra_hidden += f'<input type="hidden" name="page_size" value="{int(page_size)}">'
-        if inbox_page > 1:
-            extra_hidden += f'<input type="hidden" name="inbox_page" value="{int(inbox_page)}">'
-        if cases_page > 1:
-            extra_hidden += f'<input type="hidden" name="cases_page" value="{int(cases_page)}">'
-        if closed_page > 1:
-            extra_hidden += f'<input type="hidden" name="closed_page" value="{int(closed_page)}">'
+        state_inputs = _inbox_form_state_inputs(
+            active_view=active_view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            page_size=page_size,
+            inbox_page=inbox_page,
+            cases_page=cases_page,
+            closed_page=closed_page,
+        )
         hint_html = (
             '<span class="panel-note">自动检测可沉淀模板</span>'
             if can_draft_preset
@@ -314,10 +385,7 @@ def _render_inbox_reply_control(
             '<details class="inbox-reply-details">'
             f"<summary>{escape_html(summary_text)}</summary>"
             f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply">'
-            f'<input type="hidden" name="view" value="{escape_html(active_view)}">'
-            f'<input type="hidden" name="show" value="{show_val}">'
-            f'<input type="hidden" name="inbox_filter" value="{filter_val}">'
-            f"{extra_hidden}"
+            f"{state_inputs}"
             '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
             'required placeholder="输入要直接发送给读者的微信回复（≤1800字节）"></textarea>'
             '<div class="reply-form-actions">'
@@ -457,7 +525,17 @@ def render_inbox(
 
         is_auto_replied, _ = _row_auto_reply_info(row)
         state_html = _render_inbox_state(row)
-        auto_replies_html = _render_auto_replies(row)
+        auto_replies_html = _render_auto_replies(
+            row,
+            can_reply=can_reply,
+            active_view=view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            page_size=safe_size,
+            inbox_page=current_page,
+            cases_page=cases_page,
+            closed_page=closed_page,
+        )
         reply_logs_html = _render_staff_replies(row)
         reply_control_html = (
             _render_inbox_reply_control(
