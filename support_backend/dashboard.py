@@ -166,6 +166,10 @@ _PAGE_SIZE_COOKIE_NAME = "library_dashboard_page_size"
 _THEME_TTL_SECONDS = 365 * 24 * 3600
 _VALID_THEMES = frozenset({"system", "light", "dark"})
 _MAX_REPLY_UTF8_BYTES = 1800
+_MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024
+_MAX_BACKUP_SQLITE_BYTES = 256 * 1024 * 1024
+_MAX_BACKUP_RELAY_BYTES = 64 * 1024 * 1024
+_SQLITE_MAGIC = b"SQLite format 3\x00"
 _LOGGER = logging.getLogger("uvicorn.error")
 CLEAR_HISTORY_CONFIRM_PHRASE = "我明白此操作不可逆，确认清空全部历史记录"
 VALID_FEEDBACK_EXPORT_FORMATS = frozenset({"md", "csv"})
@@ -2254,6 +2258,32 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         '<a class="button button--quiet" href="/dashboard/feedback/export?format=csv" download>导出反馈表格 (.csv)</a>'
         "</div>"
         "</div>"
+        '<div class="history-restore-zone">'
+        '<details class="history-restore-details" id="history-restore-details">'
+        '<summary class="button button--quiet">从备份导入恢复…</summary>'
+        '<div class="history-restore-box">'
+        '<p class="history-restore-title">导入历史数据备份（支持 ZIP 备份包或 SQLite 文件）</p>'
+        '<p class="panel-note">上传由「一键备份全部数据」导出的 <code>.zip</code> 或单个 <code>.sqlite</code> 文件（上限 64 MB）。默认仅覆盖对话与分流业务历史及中继日志；账号、当前登录会话、运行日志与探活历史始终保留，且备份中未完成批次会自动归档，不会向读者重复发信。</p>'
+        '<form class="history-restore-form" id="history-restore-form" method="post" '
+        'action="/dashboard/admin/history/restore" enctype="multipart/form-data">'
+        '<label class="history-file-field">选择备份文件（.zip / .sqlite）'
+        '<input class="form-control" type="file" id="history-restore-file" name="backup_file" accept=".zip,.sqlite,.db" required>'
+        "</label>"
+        '<label class="confirm-label">'
+        '<input type="checkbox" name="include_config" value="yes">'
+        " 同时恢复备份中的自动回复白名单、模板草稿与自学习词库（不覆盖账号与当前登录会话）"
+        "</label>"
+        '<label class="confirm-label">'
+        '<input type="checkbox" id="history-restore-check" name="confirm" value="yes" required>'
+        " 我确认使用所选备份文件覆盖当前历史记录"
+        "</label>"
+        '<div class="history-restore-actions">'
+        '<button class="button" type="submit">导入并恢复备份</button>'
+        "</div>"
+        "</form>"
+        "</div>"
+        "</details>"
+        "</div>"
         '<div class="history-danger-zone">'
         '<details class="history-clear-details" id="history-clear-details">'
         '<summary class="button button--danger-quiet">清空历史记录…</summary>'
@@ -2398,6 +2428,94 @@ def _build_history_backup_zip(
     return buf.getvalue(), counts, relay_bytes is not None
 
 
+def _read_zip_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, max_bytes: int) -> bytes:
+    if info.file_size > max_bytes:
+        raise ValueError("backup_too_large")
+    out = bytearray()
+    with zf.open(info, "r") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            if len(out) + len(chunk) > max_bytes:
+                raise ValueError("backup_too_large")
+            out.extend(chunk)
+    return bytes(out)
+
+
+def _validate_relay_jsonl_bytes(raw_bytes: bytes) -> None:
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid_relay_log_encoding") from exc
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except ValueError as exc:
+            raise ValueError("invalid_relay_log_json") from exc
+        if not isinstance(obj, dict):
+            raise ValueError("invalid_relay_log_json")
+
+
+def _extract_backup_upload(
+    filename: str,
+    payload: bytes,
+    tmpdir: Path,
+) -> tuple[Path, bytes | None]:
+    """Validate and unpack an uploaded backup ZIP or standalone SQLite file into `tmpdir`."""
+    if not payload:
+        raise ValueError("empty_backup_upload")
+    sqlite_dest = tmpdir / "support.sqlite"
+    lower_name = (filename or "").strip().lower()
+    is_zip = payload.startswith(b"PK\x03\x04") or lower_name.endswith(".zip")
+    if is_zip:
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(payload), "r")
+        except zipfile.BadZipFile as exc:
+            raise ValueError("invalid_zip_archive") from exc
+        with zf:
+            infos = [info for info in zf.infolist() if not info.is_dir()]
+            sqlite_info: zipfile.ZipInfo | None = None
+            relay_info: zipfile.ZipInfo | None = None
+            flat_sqlites: list[zipfile.ZipInfo] = []
+            for info in infos:
+                name = info.filename
+                if name.startswith("/") or ".." in Path(name).parts:
+                    raise ValueError("unsafe_zip_path")
+                if name == "support.sqlite":
+                    sqlite_info = info
+                elif name == "relay-events.jsonl":
+                    relay_info = info
+                elif "/" not in name and "\\" not in name and name.lower().endswith((".sqlite", ".db")):
+                    flat_sqlites.append(info)
+            if sqlite_info is None:
+                if len(flat_sqlites) == 1:
+                    sqlite_info = flat_sqlites[0]
+                else:
+                    raise ValueError("missing_backup_sqlite")
+            sqlite_bytes = _read_zip_member_bounded(zf, sqlite_info, max_bytes=_MAX_BACKUP_SQLITE_BYTES)
+            if not sqlite_bytes.startswith(_SQLITE_MAGIC):
+                raise ValueError("invalid_sqlite_header")
+            relay_bytes: bytes | None = None
+            if relay_info is not None:
+                relay_bytes = _read_zip_member_bounded(zf, relay_info, max_bytes=_MAX_BACKUP_RELAY_BYTES)
+                _validate_relay_jsonl_bytes(relay_bytes)
+            sqlite_dest.write_bytes(sqlite_bytes)
+            os.chmod(sqlite_dest, 0o600)
+            return sqlite_dest, relay_bytes
+
+    if not payload.startswith(_SQLITE_MAGIC):
+        raise ValueError("invalid_backup_format")
+    if len(payload) > _MAX_BACKUP_SQLITE_BYTES:
+        raise ValueError("backup_too_large")
+    sqlite_dest.write_bytes(payload)
+    os.chmod(sqlite_dest, 0o600)
+    return sqlite_dest, None
+
+
 _ADMIN_RESULT_NOTICES = {
     "added": "已加入动态名单。",
     "existing": "条目已存在，已更新来源。",
@@ -2408,8 +2526,23 @@ _ADMIN_RESULT_NOTICES = {
     "invalid": "操作未执行，请先勾选条目或检查输入。",
     "history-clear-invalid": "清空未执行：请勾选二次确认并完整输入指定的确认语句。",
     "history-clear-failed": "清空历史记录时发生异常，请检查运行日志后重试。",
+    "history-restore-invalid": "导入未执行：请选择备份文件并勾选确认覆盖项。",
+    "history-restore-too-large": "导入失败：备份文件超出大小限制（单文件上限 64 MB，解压上限 256 MB）。",
+    "history-restore-corrupt": "导入失败：备份文件格式无效、损坏或数据结构不兼容，现有数据未受影响。",
+    "history-restore-failed": "导入备份时发生异常，现有数据已回滚保留，请检查运行日志。",
 }
-_ADMIN_ERROR_RESULTS = frozenset({"invalid", "not-found", "history-clear-invalid", "history-clear-failed"})
+_ADMIN_ERROR_RESULTS = frozenset(
+    {
+        "invalid",
+        "not-found",
+        "history-clear-invalid",
+        "history-clear-failed",
+        "history-restore-invalid",
+        "history-restore-too-large",
+        "history-restore-corrupt",
+        "history-restore-failed",
+    }
+)
 
 
 def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -2420,6 +2553,14 @@ def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | Non
         relay_part = f"、中继日志 {relay_n:,} 条" if relay_n > 0 else ""
         return (
             f"已永久清空全部对话与分流历史记录（删除数据库记录 {deleted:,} 条{relay_part}）；账号、白名单、模板与词库、RAG 及模型配置均已保留。",
+            "info",
+        )
+    if clean == "history-restored":
+        restored = _parse_non_negative_notice_int(query_params.get("restored") if query_params else None, default=0)
+        relay_n = _parse_non_negative_notice_int(query_params.get("relay") if query_params else None, default=0)
+        relay_part = f"、中继日志 {relay_n:,} 条" if relay_n > 0 else ""
+        return (
+            f"已从备份成功导入历史数据（恢复数据库记录 {restored:,} 条{relay_part}），账号与当前登录会话保持不变。",
             "info",
         )
     text = _ADMIN_RESULT_NOTICES.get(clean, "")
@@ -2676,11 +2817,14 @@ def _redirect_admin(
     result: str,
     *,
     deleted: int | None = None,
+    restored: int | None = None,
     relay: int | None = None,
 ) -> RedirectResponse:
     params = [f"result={quote(result, safe='-_')}"]
     if deleted is not None:
         params.append(f"deleted={max(0, int(deleted))}")
+    if restored is not None:
+        params.append(f"restored={max(0, int(restored))}")
     if relay is not None and int(relay) > 0:
         params.append(f"relay={int(relay)}")
     return RedirectResponse(
@@ -4266,6 +4410,93 @@ def create_dashboard_router(
             "X-Backup-Rows": str(total_rows),
         }
         return Response(content=zip_bytes, media_type="application/zip", headers=headers)
+
+    @router.post("/dashboard/admin/history/restore")
+    async def admin_history_restore(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        fields, uploads, status = await _read_multipart_uploads(
+            request, max_bytes=_MAX_BACKUP_UPLOAD_BYTES
+        )
+        if status == 413:
+            return _redirect_admin("history-restore-too-large")
+        if status != 200:
+            return _plain_error(400, "invalid multipart form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        if fields.get("confirm", "").strip() != "yes" or not uploads or not uploads[0][1]:
+            return _redirect_admin("history-restore-invalid")
+
+        filename, payload = uploads[0]
+        include_config = fields.get("include_config", "").strip().lower() in {"1", "true", "on", "yes"}
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        relay_store = getattr(request.app.state, "relay_store", None)
+        try:
+            with tempfile.TemporaryDirectory(prefix="wechat-support-restore-") as tmpdir:
+                sqlite_path, relay_bytes = await asyncio.to_thread(
+                    _extract_backup_upload,
+                    filename,
+                    payload,
+                    Path(tmpdir),
+                )
+                restore_pipeline_fn = getattr(pipeline, "restore_from_sqlite", None)
+                if callable(restore_pipeline_fn):
+                    restored_counts = await restore_pipeline_fn(
+                        sqlite_path, include_config=include_config
+                    )
+                else:
+                    restored_counts = await asyncio.to_thread(
+                        store.restore_from_sqlite,
+                        sqlite_path,
+                        include_config=include_config,
+                    )
+                relay_restored = 0
+                restore_relay_fn = getattr(relay_store, "restore_bytes", None)
+                if relay_bytes is not None and callable(restore_relay_fn):
+                    relay_restored = int(await asyncio.to_thread(restore_relay_fn, relay_bytes) or 0)
+            total_restored = sum(int(v) for v in restored_counts.values())
+            log_info(
+                "dashboard",
+                "history.restored",
+                f"管理员导入备份恢复历史数据（数据库 {total_restored} 行，中继日志 {relay_restored} 条）",
+                flow_stage="服务总览 → 导入备份恢复",
+                detail={
+                    "restored_total": total_restored,
+                    "restored_tables": restored_counts,
+                    "relay_restored": relay_restored,
+                    "include_config": include_config,
+                    "operator": principal.username,
+                },
+                store=store,
+            )
+            return _redirect_admin("history-restored", restored=total_restored, relay=relay_restored)
+        except ValueError as exc:
+            reason = str(exc)
+            log_warning(
+                "dashboard",
+                "history.restore_rejected",
+                f"管理员导入备份校验未通过：{reason}",
+                flow_stage="服务总览 → 导入备份拒绝",
+                detail={"reason": reason, "operator": principal.username},
+                store=store,
+            )
+            if reason == "backup_too_large":
+                return _redirect_admin("history-restore-too-large")
+            return _redirect_admin("history-restore-corrupt")
+        except Exception:
+            log_warning(
+                "dashboard",
+                "history.restore_failed",
+                "管理员导入备份恢复失败",
+                flow_stage="服务总览 → 导入备份失败",
+                detail={"operator": principal.username},
+                store=store,
+            )
+            return _redirect_admin("history-restore-failed")
 
     @router.post("/dashboard/admin/history/clear")
     async def admin_history_clear(request: Request) -> Response:

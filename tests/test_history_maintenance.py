@@ -290,6 +290,131 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
         self.assertFalse(dup3)
         self.assertEqual(seq3, 3)
 
+        # Restore from snapshot keeps seq monotonic (>= 3) while restoring records
+        restored_n = rstore.restore_bytes(snap)
+        self.assertEqual(restored_n, 2)
+        self.assertEqual(len(rstore.recent_events()), 2)
+        dup4, seq4 = rstore.record_event({"msg_id": "m-new", "msg_type": "text", "content": "post"}, client_ip="127.0.0.1")
+        self.assertFalse(dup4)
+        self.assertGreater(seq4, 3)
+
+        # Malformed JSONL rejected without modifying existing file
+        with self.assertRaises(ValueError):
+            rstore.restore_bytes(b"not-valid-json\n")
+        self.assertEqual(len(rstore.recent_events()), 3)
+
+    def test_store_restore_roundtrip_neutralizes_active_batches_and_validates_schema(self) -> None:
+        seeded = _seed_full_store(self.store)
+        before_counts = self.store.history_table_counts()
+        backup_path = self.root / "backup.sqlite"
+        self.store.export_sqlite_backup(backup_path)
+
+        # Clear history and advance monotonic seq with one new event, plus add a new user/allowlist entry
+        self.store.clear_operational_history()
+        self.store.create_dashboard_user(
+            username="post_clear_user",
+            password="user-pass-999",
+            role="librarian",
+            permissions=[PERM_VIEW_WORKBENCH],
+        )
+        self.store.enroll_allowlist(account_id="official-acct", reader_id="openid-new-allow", source="admin")
+        bump = self.store.ingest_event(
+            {
+                "to_user": "official-acct",
+                "from_user": "openid-bump",
+                "msg_type": "text",
+                "msg_id": "msg-bump-seq",
+                "content": "临时消息",
+            },
+            FilterDecision(category="question", reason="normal", normalized_text="临时消息"),
+        )
+        self.assertGreater(bump.seq, seeded["max_seq"])
+
+        # 1) History-only restore restores all 11 history tables, preserves newer user & allowlist, neutralizes open batches
+        restored = self.store.restore_from_sqlite(backup_path, include_config=False)
+        self.assertEqual(restored, before_counts)
+        self.assertEqual(self.store.history_table_counts(), before_counts)
+        self.assertIsNotNone(self.store.get_dashboard_user("post_clear_user"))
+        self.assertEqual(len(self.store.list_allowlist()), 2)
+
+        # Active batch from backup must be neutralized so scheduler won't re-send auto-replies
+        with self.store._lock:
+            active_cnt = int(
+                self.store._conn.execute(
+                    "SELECT COUNT(*) FROM merge_batches WHERE status IN ('open', 'processing', 'queued')"
+                ).fetchone()[0]
+            )
+        self.assertEqual(active_cnt, 0)
+
+        # Sequence floor stays >= bump.seq so active browser cursors never stall
+        after_restore = self.store.ingest_event(
+            {
+                "to_user": "official-acct",
+                "from_user": "openid-after",
+                "msg_type": "text",
+                "msg_id": "msg-after-restore",
+                "content": "恢复后的新提问",
+            },
+            FilterDecision(category="question", reason="normal", normalized_text="恢复后的新提问"),
+        )
+        self.assertGreater(after_restore.seq, bump.seq)
+
+        # 2) Restore with include_config=True restores allowlist/rules/drafts/templates while keeping post_clear_user
+        self.store.restore_from_sqlite(backup_path, include_config=True)
+        self.assertEqual(len(self.store.list_allowlist()), 1)
+        self.assertIsNotNone(self.store.get_dashboard_user("post_clear_user"))
+
+        # 3) Reject invalid files without touching existing data
+        garbage = self.root / "garbage.sqlite"
+        garbage.write_bytes(b"not a sqlite db at all")
+        with self.assertRaises(ValueError):
+            self.store.restore_from_sqlite(garbage)
+
+        unrelated = self.root / "unrelated.sqlite"
+        uconn = sqlite3.connect(str(unrelated))
+        try:
+            uconn.execute("CREATE TABLE foo (id INTEGER PRIMARY KEY)")
+            uconn.commit()
+        finally:
+            uconn.close()
+        with self.assertRaises(ValueError):
+            self.store.restore_from_sqlite(unrelated)
+
+        future_db = self.root / "future.sqlite"
+        shutil.copy2(backup_path, future_db)
+        fconn = sqlite3.connect(str(future_db))
+        try:
+            fconn.execute("UPDATE schema_meta SET value = '999' WHERE key = 'schema_version'")
+            fconn.commit()
+        finally:
+            fconn.close()
+        with self.assertRaises(ValueError):
+            self.store.restore_from_sqlite(future_db)
+
+        self.assertEqual(self.store.history_table_counts(), before_counts)
+
+    def test_pipeline_restore_reloads_responder_when_include_config(self) -> None:
+        _seed_full_store(self.store)
+        backup_path = self.root / "pipe-backup.sqlite"
+        self.store.export_sqlite_backup(backup_path)
+        self.store.clear_operational_history()
+
+        reloaded: list[str] = []
+
+        class _DummyResponder:
+            def reload_learned_rules(self) -> int:
+                reloaded.append("learned")
+                return 1
+
+            def reload_builtin_templates(self) -> int:
+                reloaded.append("builtin")
+                return 1
+
+        pipeline = SupportPipeline(self.store, responder=_DummyResponder())
+        restored = asyncio.run(pipeline.restore_from_sqlite(backup_path, include_config=True))
+        self.assertGreater(restored["inbound_events"], 0)
+        self.assertEqual(reloaded, ["learned", "builtin"])
+
 
 class HistoryMaintenanceRouteTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -342,6 +467,8 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         self.assertIn('id="history-maintenance"', resp.text)
         self.assertIn("一键备份全部数据", resp.text)
         self.assertIn("/dashboard/admin/history/backup", resp.text)
+        self.assertIn("/dashboard/admin/history/restore", resp.text)
+        self.assertIn('id="history-restore-details"', resp.text)
         self.assertIn("/dashboard/admin/history/clear", resp.text)
         self.assertIn("/dashboard/feedback/export?format=md", resp.text)
         self.assertIn(CLEAR_HISTORY_CONFIRM_PHRASE, resp.text)
@@ -467,6 +594,129 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
 
         logs = self.store.query_system_logs(q="一键备份")["items"]
         self.assertTrue(any(item.event == "history.backed_up" for item in logs))
+
+    @staticmethod
+    def _multipart_body(
+        fields: dict[str, str],
+        file_field: tuple[str, str, bytes] | None = None,
+    ) -> tuple[bytes, str]:
+        boundary = "----WechatBackupTestBoundary7788"
+        parts: list[bytes] = []
+        for k, v in fields.items():
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                f"{v}\r\n".encode("utf-8")
+            )
+        if file_field is not None:
+            fname_key, filename, data = file_field
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{fname_key}"; filename="{filename}"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+                + data
+                + b"\r\n"
+            )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+    def test_admin_restore_from_backup_zip_and_sqlite_rbac_csrf_and_validation(self) -> None:
+        before_counts = self.store.history_table_counts()
+        # 1) Create a real backup ZIP via the backup endpoint
+        backup_resp = self.client.request(
+            "POST",
+            "/dashboard/admin/history/backup",
+            headers=self._admin_headers(same_origin=True),
+        )
+        self.assertEqual(backup_resp.status_code, 200)
+        backup_zip = backup_resp.content
+
+        body_ok, ctype_ok = self._multipart_body(
+            {"confirm": "yes"},
+            ("backup_file", "wechat-support-backup.zip", backup_zip),
+        )
+
+        # Librarian forbidden (403)
+        lib_headers = self._librarian_headers(same_origin=True)
+        lib_headers["content-type"] = ctype_ok
+        self.assertEqual(
+            self.client.request("POST", "/dashboard/admin/history/restore", body=body_ok, headers=lib_headers).status_code,
+            403,
+        )
+
+        # Cross-origin forbidden (403)
+        bad_origin = self._admin_headers(same_origin=True)
+        bad_origin["origin"] = "https://evil.example"
+        bad_origin["content-type"] = ctype_ok
+        self.assertEqual(
+            self.client.request("POST", "/dashboard/admin/history/restore", body=body_ok, headers=bad_origin).status_code,
+            403,
+        )
+
+        # Missing confirm checkbox rejected
+        body_no_chk, ctype_no_chk = self._multipart_body(
+            {},
+            ("backup_file", "wechat-support-backup.zip", backup_zip),
+        )
+        h_no_chk = self._admin_headers(same_origin=True)
+        h_no_chk["content-type"] = ctype_no_chk
+        r_no_chk = self.client.request("POST", "/dashboard/admin/history/restore", body=body_no_chk, headers=h_no_chk)
+        self.assertEqual(r_no_chk.status_code, 303)
+        self.assertIn("result=history-restore-invalid", r_no_chk.headers["location"])
+
+        # Corrupt ZIP / path traversal ZIP rejected cleanly without touching DB
+        bad_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_zip_buf, "w") as zf:
+            zf.writestr("../escape.sqlite", b"SQLite format 3\x00bad")
+        body_trav, ctype_trav = self._multipart_body(
+            {"confirm": "yes"},
+            ("backup_file", "evil.zip", bad_zip_buf.getvalue()),
+        )
+        h_trav = self._admin_headers(same_origin=True)
+        h_trav["content-type"] = ctype_trav
+        r_trav = self.client.request("POST", "/dashboard/admin/history/restore", body=body_trav, headers=h_trav)
+        self.assertEqual(r_trav.status_code, 303)
+        self.assertIn("result=history-restore-corrupt", r_trav.headers["location"])
+        self.assertEqual(self.store.history_table_counts(), before_counts)
+
+        # Clear all operational history & relay log first
+        self.store.clear_operational_history()
+        self.relay_store.clear_all()
+        self.assertEqual(sum(self.store.history_table_counts().values()), 0)
+        self.assertEqual(self.relay_store.recent_events(), [])
+
+        # 2) Restore from the exported ZIP -> full operational history + relay log recovered!
+        h_ok = self._admin_headers(same_origin=True)
+        h_ok["content-type"] = ctype_ok
+        r_ok = self.client.request("POST", "/dashboard/admin/history/restore", body=body_ok, headers=h_ok)
+        self.assertEqual(r_ok.status_code, 303)
+        loc = r_ok.headers["location"]
+        self.assertIn("result=history-restored", loc)
+        self.assertIn("relay=1", loc)
+        self.assertEqual(self.store.history_table_counts(), before_counts)
+        self.assertEqual(len(self.relay_store.recent_events()), 1)
+
+        page = self.client.request("GET", loc, headers=self._admin_headers())
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("已从备份成功导入历史数据", page.text)
+
+        restore_logs = self.store.query_system_logs(q="导入备份恢复历史数据")["items"]
+        self.assertTrue(any(item.event == "history.restored" for item in restore_logs))
+
+        # 3) Standalone .sqlite file restore also works
+        with zipfile.ZipFile(io.BytesIO(backup_zip), "r") as zf:
+            raw_sqlite = zf.read("support.sqlite")
+        self.store.clear_operational_history()
+        body_sql, ctype_sql = self._multipart_body(
+            {"confirm": "yes"},
+            ("backup_file", "support.sqlite", raw_sqlite),
+        )
+        h_sql = self._admin_headers(same_origin=True)
+        h_sql["content-type"] = ctype_sql
+        r_sql = self.client.request("POST", "/dashboard/admin/history/restore", body=body_sql, headers=h_sql)
+        self.assertEqual(r_sql.status_code, 303)
+        self.assertIn("result=history-restored", r_sql.headers["location"])
+        self.assertEqual(self.store.history_table_counts(), before_counts)
 
     def test_feedback_export_markdown_and_csv_sanitized_full_count_and_rbac(self) -> None:
         # Seed 24 additional feedbacks (total 25 > 20 dashboard display cap) including formula payload

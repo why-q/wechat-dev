@@ -45,6 +45,7 @@
 ## 6. 历史数据维护、一键备份与反馈导出
 
 - **一键备份（仅管理员）**：`POST /dashboard/admin/history/backup`（同源 CSRF 校验、`Cache-Control: no-store`），通过 SQLite 在线热备份（`sqlite3.Connection.backup`）原子打包 `support.sqlite`、`backup-manifest.json`（含各业务表行数与 `schema_version`）与 `relay-events.jsonl`（若存在）为 `wechat-support-backup-YYYYMMDD-HHMMSS.zip`，并记入 `system_logs` 审计日志。
+- **备份导入恢复（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/restore`（Nginx 单路由放宽至 `64m`，后端限上传 `64 MB` / 解压 `256 MB` 防 Zip Bomb、拒绝路径穿越与损坏/未来版本 SQLite）支持上传备份 `.zip` 或单个 `.sqlite` 文件；勾选确认后在单事务内按父表先于子表顺序恢复 11 张业务历史表及 `relay-events.jsonl`，可选勾选同步恢复白名单、模板草稿与自学习词库（恢复后自动热重载规则与内置模板），始终保留账号、当前登录会话、运行日志与探活历史；自动归档原备份中未完成的合批防重复发信，保持自增序列号单调不倒退，并记入 `history.restored` 审计日志。
 - **一键清空历史记录（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/clear` 执行；前端展开二次确认区后必须勾选确认框并手动完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录` 方可解锁提交，后端再次强校验管理员权限、同源 `Origin`、复选框与确认语句。清空前先取消并排空在途合批/分诊任务，随后按外键安全顺序原子清空 11 张对话与分流业务表（`triage_feedback`、`triage_runs`、`clarification_states`、`staff_case_messages`、`batch_messages`、`inbound_events`、`merge_batches`、`staff_cases`、`feedback_records`、`outbound_replies`、`daily_inbound_stats`）及 `relay-events.jsonl`；严格保留账号会话、白名单、标准模板与自学习词库、RAG 文档、模型配置、运行日志与服务探活历史，且不重置自增序列号以确保分流航图与桌面通知游标不卡死。
 - **意见反馈单独导出成文档**：`GET /dashboard/feedback/export?format=md|csv`（要求管理员或 `view_workbench`，阻止跨站请求，响应 `Cache-Control: no-store`），导出全量 `feedback_records`（不受面板 20 条预览截断），严格剥离 `reader_id` 与 `account_id`；支持 Markdown 文档（`.md`）与带 UTF-8 BOM 且防表格公式注入的 `.csv`，入口位于「馆员工作台 · 意见反馈」面板及「服务总览 · 历史数据维护」面板。
 

@@ -89,6 +89,16 @@ OPERATIONAL_HISTORY_TABLES: tuple[str, ...] = (
     "outbound_replies",
     "daily_inbound_stats",
 )
+RESTORABLE_CONFIG_TABLES: tuple[str, ...] = (
+    "auto_reply_allowlist",
+    "preset_drafts",
+    "learned_routing_rules",
+    "builtin_template_overrides",
+)
+_REQUIRED_BACKUP_TABLES: frozenset[str] = frozenset(
+    {"inbound_events", "merge_batches", "staff_cases"}
+)
+_SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
 WECHAT_INTERACTION_WINDOW_SECONDS = 48 * 3600
 WECHAT_INTERACTION_QUOTA_LIMIT = 5
 VALID_HEALTH_STATUSES = frozenset({"ok", "degraded", "down", "unconfigured"})
@@ -2741,6 +2751,135 @@ class SupportStore:
             except OSError:
                 pass
             return counts
+
+    def restore_from_sqlite(
+        self,
+        source_path: str | Path,
+        *,
+        include_config: bool = False,
+    ) -> dict[str, int]:
+        """Validate and atomically restore operational history (and optional config tables) from a SQLite backup."""
+        src_file = Path(source_path)
+        if not src_file.is_file():
+            raise ValueError("backup_file_missing")
+        with src_file.open("rb") as fh:
+            header = fh.read(len(_SQLITE_HEADER_MAGIC))
+        if header != _SQLITE_HEADER_MAGIC:
+            raise ValueError("invalid_sqlite_header")
+
+        src_conn = sqlite3.connect(str(src_file))
+        try:
+            src_conn.row_factory = sqlite3.Row
+            src_conn.execute("PRAGMA query_only = ON;")
+            qc = src_conn.execute("PRAGMA quick_check;").fetchone()
+            if qc is None or str(qc[0]).strip().lower() != "ok":
+                raise ValueError("corrupt_sqlite_backup")
+
+            src_tables = {
+                str(r[0])
+                for r in src_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if not _REQUIRED_BACKUP_TABLES.issubset(src_tables):
+                raise ValueError("invalid_backup_schema")
+
+            if "schema_meta" in src_tables:
+                ver_row = src_conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                if ver_row is not None:
+                    try:
+                        src_ver = int(str(ver_row[0]).strip())
+                    except ValueError as exc:
+                        raise ValueError("invalid_backup_schema_version") from exc
+                    if src_ver > SCHEMA_VERSION:
+                        raise ValueError("unsupported_future_schema_version")
+
+            delete_order: list[str] = list(OPERATIONAL_HISTORY_TABLES)
+            insert_order: list[str] = list(reversed(OPERATIONAL_HISTORY_TABLES))
+            if include_config:
+                delete_order.extend(RESTORABLE_CONFIG_TABLES)
+                insert_order.extend(RESTORABLE_CONFIG_TABLES)
+
+            restored_counts: dict[str, int] = {tbl: 0 for tbl in insert_order}
+            with self._lock:
+                with self._conn:
+                    prev_seq: dict[str, int] = {}
+                    seq_exists = self._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+                    ).fetchone()
+                    if seq_exists is not None:
+                        for srow in self._conn.execute("SELECT name, seq FROM sqlite_sequence").fetchall():
+                            prev_seq[str(srow["name"])] = int(srow["seq"])
+
+                    for tbl in delete_order:
+                        self._conn.execute(f'DELETE FROM "{tbl}"')
+
+                    for tbl in insert_order:
+                        if tbl not in src_tables:
+                            continue
+                        main_cols = [
+                            str(r["name"])
+                            for r in self._conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+                        ]
+                        src_cols = {
+                            str(r["name"])
+                            for r in src_conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+                        }
+                        common_cols = [c for c in main_cols if c in src_cols]
+                        if not common_cols:
+                            continue
+                        col_sql = ", ".join(f'"{c}"' for c in common_cols)
+                        placeholders = ", ".join("?" for _ in common_cols)
+                        select_cur = src_conn.execute(f'SELECT {col_sql} FROM "{tbl}"')
+                        insert_sql = f'INSERT INTO "{tbl}" ({col_sql}) VALUES ({placeholders})'
+                        tbl_count = 0
+                        while True:
+                            batch = select_cur.fetchmany(_PURGE_CHUNK_SIZE)
+                            if not batch:
+                                break
+                            self._conn.executemany(insert_sql, [tuple(row) for row in batch])
+                            tbl_count += len(batch)
+                        restored_counts[tbl] = tbl_count
+
+                    # Neutralize active batches from backup so scheduler never re-replies to old readers.
+                    self._conn.execute(
+                        """
+                        UPDATE merge_batches
+                        SET status = 'flushed',
+                            route_stage = CASE
+                                WHEN route_stage = '' OR route_stage = 'pending' THEN 'restored_from_backup'
+                                ELSE route_stage
+                            END
+                        WHERE status IN ('open', 'processing', 'queued')
+                        """
+                    )
+
+                    # Keep AUTOINCREMENT sequences monotonic so active browser cursors never stall.
+                    if prev_seq:
+                        for tbl, old_seq in prev_seq.items():
+                            if tbl not in restored_counts or old_seq <= 0:
+                                continue
+                            cur_row = self._conn.execute(
+                                "SELECT seq FROM sqlite_sequence WHERE name = ?",
+                                (tbl,),
+                            ).fetchone()
+                            if cur_row is None:
+                                self._conn.execute(
+                                    "INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)",
+                                    (tbl, old_seq),
+                                )
+                            elif int(cur_row["seq"]) < old_seq:
+                                self._conn.execute(
+                                    "UPDATE sqlite_sequence SET seq = ? WHERE name = ?",
+                                    (old_seq, tbl),
+                                )
+            return restored_counts
+        except sqlite3.DatabaseError as exc:
+            raise ValueError("corrupt_sqlite_backup") from exc
+        finally:
+            src_conn.close()
 
     def export_feedbacks(
         self,

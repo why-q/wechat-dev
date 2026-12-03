@@ -4174,6 +4174,61 @@ textarea.form-control {
   margin: 0;
 }
 
+.history-restore-zone {
+  margin-top: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.history-restore-details > summary {
+  list-style: none;
+}
+
+.history-restore-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.history-restore-box {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule-strong);
+  background: var(--surface-tint);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.history-restore-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.history-restore-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.history-file-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 460px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--body-ink);
+}
+
+.history-restore-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
 .history-danger-zone {
   margin-top: 14px;
 }

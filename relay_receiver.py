@@ -513,6 +513,50 @@ class RelayEventStore:
             self._recent.clear()
             return cleared
 
+    def restore_bytes(self, raw_bytes: bytes) -> int:
+        """Atomically replace relay JSONL log from backup bytes while keeping seq monotonic."""
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("invalid_relay_log_encoding") from exc
+        restored_items: list[dict[str, Any]] = []
+        restored_lines: list[str] = []
+        max_seq = 0
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                item = json.loads(stripped)
+            except ValueError as exc:
+                raise ValueError("invalid_relay_log_json") from exc
+            if not isinstance(item, dict):
+                raise ValueError("invalid_relay_log_json")
+            seq = item.get("seq")
+            if type(seq) is int and seq > max_seq:
+                max_seq = seq
+            restored_items.append(item)
+            restored_lines.append(stripped)
+
+        with self._lock:
+            _atomic_write_text(
+                self.log_path,
+                "".join(f"{line}\n" for line in restored_lines),
+                mode=0o600,
+                dir_mode=0o700,
+            )
+            if max_seq > self._next_seq:
+                self._next_seq = max_seq
+            new_seen: dict[str, int] = {}
+            for item in restored_items:
+                seq = item.get("seq")
+                msg_id = item.get("msg_id")
+                if isinstance(msg_id, str) and msg_id and type(seq) is int:
+                    new_seen.setdefault(msg_id, seq)
+            self._seen_msg_ids = new_seen
+            self._recent = deque(restored_items, maxlen=self._max_recent)
+            return len(restored_items)
+
 
 def _effective_ingest_token() -> str:
     return _INGEST_TOKEN.strip() or _AUTH_TOKEN
