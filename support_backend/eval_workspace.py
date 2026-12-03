@@ -27,6 +27,8 @@ from .eval_runner import (
 from .eval_schema import (
     EvalCase,
     EvalFixture,
+    filter_eval_cases_to_current_evidence,
+    load_compiled_eval_cases,
     load_eval_cases,
     run_deterministic_eval,
     validate_eval_cases,
@@ -104,7 +106,7 @@ def eval_case_to_dict(case: EvalCase) -> dict[str, Any]:
 
 
 class EvalWorkspace:
-    """Manages static + runtime custom eval cases, report history, sandbox probes, and async runs."""
+    """Manages static/supplementary benchmarks, runtime overlays, reports, and async runs."""
 
     def __init__(
         self,
@@ -114,6 +116,7 @@ class EvalWorkspace:
         corpus_dir: Path,
         index_dir: Path,
         dynamic_corpus_dir: Path | None = None,
+        dynamic_cases_path: Path | None = None,
         dynamic_presets_dir: Path | None = None,
         runtime_index_dir: Path | None = None,
         db_path: Path | None = None,
@@ -126,6 +129,7 @@ class EvalWorkspace:
         self.corpus_dir = Path(corpus_dir)
         self.index_dir = Path(index_dir)
         self.dynamic_corpus_dir = Path(dynamic_corpus_dir) if dynamic_corpus_dir else None
+        self.dynamic_cases_path = Path(dynamic_cases_path) if dynamic_cases_path else None
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir else None
         self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir else None
         self.db_path = Path(db_path) if db_path else None
@@ -167,21 +171,58 @@ class EvalWorkspace:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
 
     def load_merged_cases(self, *, split: str = "all") -> tuple[list[EvalCase], frozenset[str]]:
-        """Load static benchmark overlaid with runtime custom_cases.jsonl."""
+        """Load compiled static/dynamic cases overlaid by runtime custom_cases.jsonl."""
         with self._lock:
+            base_cases = (
+                load_compiled_eval_cases(
+                    self.static_cases_path,
+                    dynamic_cases_path=self.dynamic_cases_path,
+                    corpus_dir=self.corpus_dir,
+                    dynamic_corpus_dir=self.dynamic_corpus_dir,
+                )
+                if self.static_cases_path.is_file()
+                else []
+            )
+            custom_cases = (
+                load_eval_cases(self.custom_cases_path, split="all")
+                if self.custom_cases_path.is_file()
+                else []
+            )
+            custom_answers = [
+                case
+                for case in custom_cases
+                if case.expected_action == "answer" and case.evidence_refs
+            ]
+            active_custom_answers = (
+                filter_eval_cases_to_current_evidence(
+                    custom_answers,
+                    corpus_dir=self.corpus_dir,
+                    dynamic_corpus_dir=self.dynamic_corpus_dir,
+                )
+                if custom_answers
+                else []
+            )
+            custom_gap_keys = {
+                (case.intent_group, case.split, case.question) for case in active_custom_answers
+            }
+            base_cases = [
+                case
+                for case in base_cases
+                if not (
+                    case.abstain_reason == "corpus_gap"
+                    and (case.intent_group, case.split, case.question) in custom_gap_keys
+                )
+            ]
             merged: dict[str, EvalCase] = {}
             order: list[str] = []
-            if self.static_cases_path.is_file():
-                for case in load_eval_cases(self.static_cases_path, split="all"):
-                    merged[case.case_id] = case
+            for case in base_cases:
+                merged[case.case_id] = case
+                order.append(case.case_id)
+            custom_ids = {case.case_id for case in custom_cases}
+            for case in custom_cases:
+                if case.case_id not in merged:
                     order.append(case.case_id)
-            custom_ids: set[str] = set()
-            if self.custom_cases_path.is_file():
-                for case in load_eval_cases(self.custom_cases_path, split="all"):
-                    custom_ids.add(case.case_id)
-                    if case.case_id not in merged:
-                        order.append(case.case_id)
-                    merged[case.case_id] = case
+                merged[case.case_id] = case
             result = [
                 merged[cid]
                 for cid in order
@@ -203,11 +244,20 @@ class EvalWorkspace:
                 order.append(case.case_id)
             existing_custom[case.case_id] = case
 
-            # Validate merged set before writing so broken anchors / split leaks are rejected.
-            merged: dict[str, EvalCase] = {}
-            if self.static_cases_path.is_file():
-                for item in load_eval_cases(self.static_cases_path, split="all"):
-                    merged[item.case_id] = item
+            # Validate against active compiled cases before writing.
+            merged = {
+                item.case_id: item
+                for item in (
+                    load_compiled_eval_cases(
+                        self.static_cases_path,
+                        dynamic_cases_path=self.dynamic_cases_path,
+                        corpus_dir=self.corpus_dir,
+                        dynamic_corpus_dir=self.dynamic_corpus_dir,
+                    )
+                    if self.static_cases_path.is_file()
+                    else []
+                )
+            }
             merged.update(existing_custom)
             validation = validate_eval_cases(
                 list(merged.values()),

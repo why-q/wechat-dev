@@ -6,6 +6,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
@@ -18,7 +19,12 @@ from .eval_runner import (
     run_retrieval_eval,
     write_eval_report,
 )
-from .eval_schema import load_eval_cases, run_deterministic_eval
+from .eval_schema import (
+    DEFAULT_DYNAMIC_EVAL_CASES_PATH,
+    DEFAULT_EVAL_CASES_PATH,
+    load_compiled_eval_cases,
+    run_deterministic_eval,
+)
 from .knowledge import main as knowledge_main
 from .learned_rules import export_learned_rules
 from .llm_client import UnifiedModelRouter
@@ -167,8 +173,19 @@ def _eval_cli(argv: list[str]) -> int:
     parser.add_argument(
         "--cases",
         type=Path,
-        default=Path("data/eval/eval_cases.v1.jsonl"),
-        help="Path to versioned JSONL benchmark file",
+        default=None,
+        help="Use this JSONL dataset alone; default compiles the versioned benchmark with applicable dynamic cases",
+    )
+    parser.add_argument(
+        "--dynamic-cases",
+        type=Path,
+        default=None,
+        help="Explicit supplementary JSONL dataset (default only when --cases is omitted)",
+    )
+    parser.add_argument(
+        "--no-dynamic-cases",
+        action="store_true",
+        help="Disable the default supplementary dataset",
     )
     parser.add_argument(
         "--layer",
@@ -185,26 +202,33 @@ def _eval_cli(argv: list[str]) -> int:
     parser.add_argument(
         "--corpus",
         type=Path,
-        default=Path("rag-poc/corpus"),
-        help="Static corpus directory containing 0.* and 1.* files",
+        default=None,
+        help="Static corpus directory (default: SUPPORT_CORPUS_DIR or rag-poc/corpus)",
+    )
+    parser.add_argument(
+        "--dynamic-corpus",
+        type=Path,
+        default=None,
+        help="Runtime 0.* corpus overlay (default: SUPPORT_DYNAMIC_CORPUS_DIR)",
     )
     parser.add_argument(
         "--dynamic-presets",
         type=Path,
         default=None,
-        help="Optional runtime dynamic presets directory",
+        help="Runtime dynamic presets directory (default: SUPPORT_DYNAMIC_PRESETS_DIR)",
     )
     parser.add_argument(
         "--index-dir",
         type=Path,
-        default=Path("rag-poc/index_v2"),
-        help="Tier 2 vector index directory",
+        default=None,
+        help="Tier 2 index (default: populated SUPPORT_RUNTIME_INDEX_DIR, then SUPPORT_INDEX_DIR or rag-poc/index_v2)",
     )
+
     parser.add_argument(
         "--env-file",
         type=Path,
         default=None,
-        help="Optional .env file for retrieval/e2e model credentials",
+        help="Optional .env file for retrieval/e2e model credentials and runtime paths",
     )
     parser.add_argument(
         "--models-config",
@@ -271,7 +295,64 @@ def _eval_cli(argv: list[str]) -> int:
         parser.error("--retry-errors must be >= 0")
     if args.models_config is not None and not args.models_config.is_file():
         parser.error(f"--models-config file not found: {args.models_config}")
-    cases = load_eval_cases(args.cases, split=args.split)
+    if args.layer == "deterministic":
+        path_env_keys = (
+            "SUPPORT_EVAL_CASES_PATH",
+            "SUPPORT_EVAL_DYNAMIC_CASES_PATH",
+            "SUPPORT_CORPUS_DIR",
+            "SUPPORT_DYNAMIC_CORPUS_DIR",
+            "SUPPORT_DYNAMIC_PRESETS_DIR",
+            "SUPPORT_RUNTIME_INDEX_DIR",
+            "SUPPORT_INDEX_DIR",
+        )
+        env_map = {key: os.environ[key] for key in path_env_keys if key in os.environ}
+    else:
+        try:
+            env_map = load_env_map(args.env_file)
+        except FileNotFoundError as exc:
+            parser.error(str(exc))
+    if args.dynamic_cases is not None and args.no_dynamic_cases:
+        parser.error("--dynamic-cases and --no-dynamic-cases cannot be used together")
+    cases_path = args.cases or Path(
+        env_map.get("SUPPORT_EVAL_CASES_PATH") or DEFAULT_EVAL_CASES_PATH
+    )
+    dynamic_cases_path = args.dynamic_cases
+    if dynamic_cases_path is None and not args.no_dynamic_cases and args.cases is None:
+        dynamic_cases_raw = env_map.get("SUPPORT_EVAL_DYNAMIC_CASES_PATH", "").strip()
+        if dynamic_cases_raw:
+            dynamic_cases_path = Path(dynamic_cases_raw)
+            if not dynamic_cases_path.is_file():
+                parser.error(f"Dynamic eval cases file not found: {dynamic_cases_path}")
+        elif DEFAULT_DYNAMIC_EVAL_CASES_PATH.is_file():
+            dynamic_cases_path = DEFAULT_DYNAMIC_EVAL_CASES_PATH
+    if dynamic_cases_path is not None and not dynamic_cases_path.is_file():
+        parser.error(f"Dynamic eval cases file not found: {dynamic_cases_path}")
+    corpus_dir = args.corpus or Path(
+        env_map.get("SUPPORT_CORPUS_DIR") or "rag-poc/corpus"
+    )
+    dynamic_corpus_raw = env_map.get("SUPPORT_DYNAMIC_CORPUS_DIR", "").strip()
+    dynamic_corpus_dir = args.dynamic_corpus or (
+        Path(dynamic_corpus_raw) if dynamic_corpus_raw else None
+    )
+    dynamic_presets_raw = env_map.get("SUPPORT_DYNAMIC_PRESETS_DIR", "").strip()
+    dynamic_presets_dir = args.dynamic_presets or (
+        Path(dynamic_presets_raw) if dynamic_presets_raw else None
+    )
+    runtime_index_raw = env_map.get("SUPPORT_RUNTIME_INDEX_DIR", "").strip()
+    runtime_index_dir = Path(runtime_index_raw) if runtime_index_raw else None
+    if args.index_dir is not None:
+        index_dir = args.index_dir
+    elif runtime_index_dir is not None and (runtime_index_dir / "docstore.json").is_file():
+        index_dir = runtime_index_dir
+    else:
+        index_dir = Path(env_map.get("SUPPORT_INDEX_DIR") or "rag-poc/index_v2")
+    cases = load_compiled_eval_cases(
+        cases_path,
+        dynamic_cases_path=dynamic_cases_path,
+        corpus_dir=corpus_dir,
+        dynamic_corpus_dir=dynamic_corpus_dir,
+        split=args.split,
+    )
 
     def _cli_progress(prog: dict[str, object]) -> None:
         comp = int(prog.get("completed") or 0)
@@ -295,13 +376,13 @@ def _eval_cli(argv: list[str]) -> int:
     if args.layer == "deterministic":
         summary = run_deterministic_eval(
             cases,
-            corpus_dir=args.corpus,
-            dynamic_presets_dir=args.dynamic_presets,
+            corpus_dir=corpus_dir,
+            dynamic_corpus_dir=dynamic_corpus_dir,
+            dynamic_presets_dir=dynamic_presets_dir,
         )
         report = summary.to_dict()
         report["split"] = args.split
     elif args.layer == "retrieval":
-        env_map = load_env_map(args.env_file)
         model_router = (
             UnifiedModelRouter(ModelRegistry(args.models_config, env=env_map))
             if args.models_config is not None
@@ -309,7 +390,7 @@ def _eval_cli(argv: list[str]) -> int:
         )
         report = run_retrieval_eval(
             cases,
-            index_dir=args.index_dir,
+            index_dir=index_dir,
             env=env_map,
             top_k=args.top_k,
             min_score=args.min_score,
@@ -320,7 +401,6 @@ def _eval_cli(argv: list[str]) -> int:
         )
         report["split"] = args.split
     else:
-        env_map = load_env_map(args.env_file)
         model_router = (
             UnifiedModelRouter(ModelRegistry(args.models_config, env=env_map))
             if args.models_config is not None
@@ -328,10 +408,11 @@ def _eval_cli(argv: list[str]) -> int:
         )
         report = run_e2e_eval(
             cases,
-            corpus_dir=args.corpus,
-            index_dir=args.index_dir,
+            corpus_dir=corpus_dir,
+            index_dir=index_dir,
             env=env_map,
-            dynamic_presets_dir=args.dynamic_presets,
+            dynamic_corpus_dir=dynamic_corpus_dir,
+            dynamic_presets_dir=dynamic_presets_dir,
             concurrency=args.concurrency,
             retry_errors=args.retry_errors,
             request_delay_seconds=args.delay,

@@ -122,7 +122,13 @@ from .db import (
     SupportStore,
 )
 from .schema import SCHEMA_VERSION
-from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
+from .eval_schema import (
+    DEFAULT_DYNAMIC_EVAL_CASES_PATH,
+    EvalCase,
+    EvalFixture,
+    EvidenceRef,
+    validate_eval_cases,
+)
 from .eval_workspace import EvalWorkspace
 from .knowledge import _is_explicit_file_config_active
 from .llm_client import UnifiedModelRouter
@@ -6699,6 +6705,11 @@ def create_dashboard_router(
             if static_cases_raw
             else root / "data" / "eval" / "eval_cases.v1.jsonl"
         )
+
+        dynamic_cases_raw = os.environ.get("SUPPORT_EVAL_DYNAMIC_CASES_PATH", "").strip()
+        dynamic_cases_path = Path(dynamic_cases_raw) if dynamic_cases_raw else DEFAULT_DYNAMIC_EVAL_CASES_PATH
+        if not dynamic_cases_raw and not dynamic_cases_path.is_file():
+            dynamic_cases_path = None
         runtime_raw = os.environ.get("SUPPORT_EVAL_DIR", "").strip()
         if runtime_raw:
             runtime_dir = Path(runtime_raw)
@@ -6717,6 +6728,7 @@ def create_dashboard_router(
             runtime_dir=runtime_dir,
             corpus_dir=resolved_corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,
+            dynamic_cases_path=dynamic_cases_path,
             index_dir=static_index_dir,
             runtime_index_dir=runtime_index_dir,
             dynamic_presets_dir=dyn_presets,
