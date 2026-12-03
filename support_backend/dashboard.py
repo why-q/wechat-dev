@@ -52,8 +52,13 @@ from .dashboard_flow import (
 )
 from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
 from .dashboard_learned import (
+    LEARNED_EXTRA_CSS as _LEARNED_EXTRA_CSS,
     LEARNED_RESULT_NOTICES as _LEARNED_RESULT_NOTICES,
     render_learned_rules_page,
+)
+from .learned_rules import (
+    build_target_template_registry,
+    parse_target_key,
 )
 from .dashboard_librarian import (
     render_librarian_emergency_banners,
@@ -1725,6 +1730,13 @@ _NAV_ICONS = {
         '<path d="M5 7.5h6M5 10.5h4"/>'
         "</svg>"
     ),
+    "learned_rules": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M2.5 3.5h5l6 6-4.5 4.5-6-6v-4.5Z"/>'
+        '<circle cx="5.5" cy="6.5" r="1"/>'
+        "</svg>"
+    ),
     "users": (
         '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
         'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -1886,12 +1898,12 @@ def _page_frame(
     main: str,
     footer: str,
     script: str = "",
+    extra_scripts: Sequence[str] = (),
     extra_css: str = "",
     theme: str = "system",
     current_path: str = "/dashboard/librarian",
     open_case_counts: Mapping[str, int] | None = None,
 ) -> str:
-    extra_scripts: Sequence[str] = (),
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
         nav_items.append(("librarian", "/dashboard/librarian", "馆员工作台"))
@@ -1947,14 +1959,14 @@ def _page_frame(
         script_parts.append(f"<script>{NOTIFICATION_SCRIPT}</script>")
     if script:
         script_parts.append(f"<script>{script}</script>")
+    for extra_script in extra_scripts:
+        if extra_script:
+            script_parts.append(f"<script>{extra_script}</script>")
     script_tag = "".join(script_parts)
     notif_control_html = (
         render_notification_sidebar_control(open_count=open_count, emergency_count=emergency_count)
         if can_notify
         else ""
-    for extra_script in extra_scripts:
-        if extra_script:
-            script_parts.append(f"<script>{extra_script}</script>")
     )
     notif_toasts_html = render_notification_toast_region()
     user_label = principal.display_name or principal.username
@@ -2218,12 +2230,12 @@ def _admin_dashboard(
 ) -> str:
     metrics = store.overview_metrics()
     analytics = store.dashboard_admin_analytics(include_triage_content=True)
+    flow_payload = build_flow_feed_payload(store.list_flow_events(limit=24, include_content=True))
     notice = _ADMIN_RESULT_NOTICES.get(result, "")
     date_range = str(analytics.get("date_range_label") or "近 7 日")
     snapshot = str(analytics.get("snapshot_at_utc8") or "")
     main = (
         _compact_page_head(
-    flow_payload = build_flow_feed_payload(store.list_flow_events(limit=24, include_content=True))
             title="服务总览",
             subtitle=f"近 7 日 {date_range}",
             snapshot=snapshot,
@@ -2242,13 +2254,13 @@ def _admin_dashboard(
         main=main,
         footer="管理员工作视图",
         script=_ADMIN_ALLOWLIST_SCRIPT,
+        extra_scripts=(FLOW_SCRIPT,),
+        extra_css=FLOW_EXTRA_CSS,
         theme=theme,
         current_path=current_path,
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_cases"), store),
     )
 
-        extra_scripts=(FLOW_SCRIPT,),
-        extra_css=FLOW_EXTRA_CSS,
 
 def _librarian_dashboard(
     pipeline: object,
@@ -3958,11 +3970,6 @@ def create_dashboard_router(
             headers=_ADMIN_SECURITY_HEADERS,
         )
 
-    @router.get("/dashboard/admin/rag")
-    async def admin_rag_docs_page(request: Request) -> Response:
-        principal, error = await _auth(request, require_admin=True)
-        if error is not None or principal is None:
-            return error or _plain_error(403, "administrator access required")
     @router.get(FLOW_FEED_PATH)
     async def admin_flow_feed(request: Request) -> Response:
         _, error = await _auth(request, require_admin=True)
@@ -3987,6 +3994,11 @@ def create_dashboard_router(
             headers=_SECURITY_HEADERS,
         )
 
+    @router.get("/dashboard/admin/rag")
+    async def admin_rag_docs_page(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         store = _store_from_request(request)
         corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, active_index_dir, _, staged_dir = (
             _rag_paths_from_request(request, store)
@@ -4621,6 +4633,36 @@ def create_dashboard_router(
         payload = await asyncio.to_thread(monitor.get_dashboard_payload)
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
+    def _redirect_learned(return_query: str, result: str) -> RedirectResponse:
+        view_val = "by_template"
+        status_val = "all"
+        target_val = ""
+        for part in (return_query or "").split("&"):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip()
+            if k == "view" and v in {"by_template", "list"}:
+                view_val = v
+            elif k == "status" and v in {"candidate", "active", "revoked", "denylisted", "all"}:
+                status_val = v
+            elif k == "target" and ":" in v and len(v) <= 80:
+                try:
+                    tk, tid = parse_target_key(v)
+                    target_val = f"{tk}:{tid}"
+                except ValueError:
+                    pass
+        params = [f"view={view_val}", f"status={status_val}"]
+        if target_val:
+            params.append(f"target={quote(target_val, safe=':')}")
+        params.append(f"result={result}")
+        return RedirectResponse(
+            f"/dashboard/admin/learned-rules?{'&'.join(params)}",
+            status_code=303,
+            headers=_SECURITY_HEADERS,
+        )
+
     @router.get("/dashboard/admin/learned-rules")
     async def admin_learned_rules_page(request: Request) -> Response:
         principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
@@ -4629,21 +4671,50 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_status = (request.query_params.get("status") or "candidate").strip().lower()
+        responder = _responder_from_request(request)
+        preset_catalog = getattr(responder, "preset_catalog", None) if responder is not None else None
+        templates = build_target_template_registry(preset_catalog)
+
+        raw_view = (request.query_params.get("view") or "by_template").strip().lower()
+        active_view = raw_view if raw_view in {"by_template", "list"} else "by_template"
+        default_status = "all" if active_view == "by_template" else "candidate"
+        raw_status = (request.query_params.get("status") or default_status).strip().lower()
         active_status = (
             raw_status
             if raw_status in {"candidate", "active", "revoked", "denylisted", "all"}
-            else "candidate"
+            else default_status
         )
+        raw_target = (request.query_params.get("target") or "").strip()
+        target_kind_filter: str | None = None
+        target_id_filter: str | None = None
+        selected_target_key = ""
+        if raw_target:
+            try:
+                tk, tid = parse_target_key(raw_target)
+                target_kind_filter = tk
+                target_id_filter = tid
+                selected_target_key = f"{tk}:{tid}"
+            except ValueError:
+                pass
+
         query_status = None if active_status == "all" else active_status
-        rules = await asyncio.to_thread(store.list_learned_rules, status=query_status, limit=200)
+        rules = await asyncio.to_thread(
+            store.list_learned_rules,
+            status=query_status,
+            target_kind=target_kind_filter,
+            target_id=target_id_filter,
+            limit=400,
+        )
         summary = await asyncio.to_thread(store.learned_rules_summary)
         result_key = (request.query_params.get("result") or "").strip().lower()
         notice = _LEARNED_RESULT_NOTICES.get(result_key)
-        main = render_learned_rules_page(
+        main = _compact_page_head(title="自学习词库") + render_learned_rules_page(
             rules=rules,
+            templates=templates,
             summary=summary,
             active_status=active_status,
+            active_view=active_view,
+            selected_target_key=selected_target_key,
             notice=notice,
         )
         return _response(
@@ -4652,23 +4723,53 @@ def create_dashboard_router(
                 active="learned_rules",
                 main=main,
                 footer="自学习词库",
+                extra_css=_LEARNED_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/learned-rules"),
                 open_case_counts=_open_case_counts(store),
             )
         )
 
-    def _redirect_learned(status_tab: str, result: str) -> RedirectResponse:
-        safe_tab = (
-            status_tab
-            if status_tab in {"candidate", "active", "revoked", "denylisted", "all"}
-            else "candidate"
-        )
-        return RedirectResponse(
-            f"/dashboard/admin/learned-rules?status={safe_tab}&result={result}",
-            status_code=303,
-            headers=_SECURITY_HEADERS,
-        )
+    @router.post("/dashboard/admin/learned-rules/create")
+    async def create_learned_rule_route(request: Request) -> Response:
+        principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "review permission required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        ret_query = form.get("return_query", "").strip()
+        try:
+            target_kind, target_id = parse_target_key(form.get("target_key", ""))
+        except ValueError:
+            return _redirect_learned(ret_query, "invalid")
+        responder = _responder_from_request(request)
+        preset_catalog = getattr(responder, "preset_catalog", None) if responder is not None else None
+        if target_kind == "preset" and preset_catalog is not None and preset_catalog.get_by_id(target_id) is None:
+            return _redirect_learned(ret_query, "missing-preset")
+        match_type = form.get("match_type", "exact").strip().lower()
+        pattern = form.get("pattern", "").strip()
+        try:
+            await asyncio.to_thread(
+                store.create_manual_learned_rule,
+                target_kind=target_kind,
+                target_id=target_id,
+                match_type=match_type,
+                pattern=pattern,
+                operator_username=principal.username,
+            )
+        except ValueError as exc:
+            if "duplicate_pattern" in str(exc):
+                return _redirect_learned(ret_query, "conflict")
+            return _redirect_learned(ret_query, "invalid")
+        if responder is not None and hasattr(responder, "reload_learned_rules"):
+            await asyncio.to_thread(responder.reload_learned_rules)
+        return _redirect_learned(ret_query, "created")
 
     @router.post("/dashboard/admin/learned-rules/{rule_id}/approve")
     async def approve_learned_rule_route(request: Request, rule_id: int) -> Response:
@@ -4683,9 +4784,26 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        ret_status = form.get("return_status", "candidate").strip().lower()
+        ret_query = form.get("return_query", "").strip() or f"status={form.get('return_status', 'candidate').strip()}"
         if rule_id < 1 or rule_id > _MAX_SQLITE_INTEGER:
-            return _redirect_learned(ret_status, "invalid")
+            return _redirect_learned(ret_query, "invalid")
+        raw_target_key = form.get("target_key", "").strip()
+        new_target_kind: str | None = None
+        new_target_id: str | None = None
+        if raw_target_key:
+            try:
+                new_target_kind, new_target_id = parse_target_key(raw_target_key)
+            except ValueError:
+                return _redirect_learned(ret_query, "invalid")
+        responder = _responder_from_request(request)
+        preset_catalog = getattr(responder, "preset_catalog", None) if responder is not None else None
+        existing = await asyncio.to_thread(store.get_learned_rule, rule_id)
+        if existing is None:
+            return _redirect_learned(ret_query, "not-found")
+        eff_kind = new_target_kind or existing.target_kind
+        eff_tid = new_target_id or existing.target_id
+        if eff_kind == "preset" and preset_catalog is not None and preset_catalog.get_by_id(eff_tid) is None:
+            return _redirect_learned(ret_query, "missing-preset")
         match_type = form.get("match_type", "").strip().lower() or None
         pattern = form.get("normalized_pattern", "").strip() or None
         try:
@@ -4695,15 +4813,18 @@ def create_dashboard_router(
                 operator_username=principal.username,
                 match_type=match_type,
                 normalized_pattern=pattern,
+                target_kind=new_target_kind,
+                target_id=new_target_id,
             )
-        except ValueError:
-            return _redirect_learned(ret_status, "invalid")
+        except ValueError as exc:
+            if "duplicate_pattern" in str(exc):
+                return _redirect_learned(ret_query, "conflict")
+            return _redirect_learned(ret_query, "invalid")
         if updated is None:
-            return _redirect_learned(ret_status, "not-found")
-        responder = _responder_from_request(request)
+            return _redirect_learned(ret_query, "not-found")
         if responder is not None and hasattr(responder, "reload_learned_rules"):
             await asyncio.to_thread(responder.reload_learned_rules)
-        return _redirect_learned(ret_status, "approved")
+        return _redirect_learned(ret_query, "approved")
 
     @router.post("/dashboard/admin/learned-rules/{rule_id}/reject")
     async def reject_learned_rule_route(request: Request, rule_id: int) -> Response:
@@ -4718,9 +4839,9 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        ret_status = form.get("return_status", "candidate").strip().lower()
+        ret_query = form.get("return_query", "").strip() or f"status={form.get('return_status', 'candidate').strip()}"
         if rule_id < 1 or rule_id > _MAX_SQLITE_INTEGER:
-            return _redirect_learned(ret_status, "invalid")
+            return _redirect_learned(ret_query, "invalid")
         updated = await asyncio.to_thread(
             store.set_learned_rule_status,
             rule_id,
@@ -4729,11 +4850,11 @@ def create_dashboard_router(
             reason="manual_reject",
         )
         if updated is None:
-            return _redirect_learned(ret_status, "not-found")
+            return _redirect_learned(ret_query, "not-found")
         responder = _responder_from_request(request)
         if responder is not None and hasattr(responder, "reload_learned_rules"):
             await asyncio.to_thread(responder.reload_learned_rules)
-        return _redirect_learned(ret_status, "rejected")
+        return _redirect_learned(ret_query, "rejected")
 
     @router.post("/dashboard/admin/learned-rules/{rule_id}/revoke")
     async def revoke_learned_rule_route(request: Request, rule_id: int) -> Response:
@@ -4748,9 +4869,9 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        ret_status = form.get("return_status", "active").strip().lower()
+        ret_query = form.get("return_query", "").strip() or f"status={form.get('return_status', 'active').strip()}"
         if rule_id < 1 or rule_id > _MAX_SQLITE_INTEGER:
-            return _redirect_learned(ret_status, "invalid")
+            return _redirect_learned(ret_query, "invalid")
         updated = await asyncio.to_thread(
             store.set_learned_rule_status,
             rule_id,
@@ -4759,11 +4880,11 @@ def create_dashboard_router(
             reason="manual_revoke",
         )
         if updated is None:
-            return _redirect_learned(ret_status, "not-found")
+            return _redirect_learned(ret_query, "not-found")
         responder = _responder_from_request(request)
         if responder is not None and hasattr(responder, "reload_learned_rules"):
             await asyncio.to_thread(responder.reload_learned_rules)
-        return _redirect_learned(ret_status, "revoked")
+        return _redirect_learned(ret_query, "revoked")
 
     @router.get("/dashboard/admin/logs")
     async def admin_logs_page(request: Request) -> Response:

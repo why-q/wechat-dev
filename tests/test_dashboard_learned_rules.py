@@ -79,6 +79,7 @@ def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(tmp
             resp = await client.get("/dashboard/admin/learned-rules", headers=headers_get)
             assert resp.status_code == 200
             assert "自学习词库" in resp.text
+            assert 'href="/dashboard/admin/learned-rules" aria-current="page"><svg class="nav-icon"' in resp.text
             assert "早上好呀" in resp.text
 
             # Invalid regex rejected cleanly.

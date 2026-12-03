@@ -6284,6 +6284,7 @@ class SupportStore:
         *,
         status: str | None = None,
         target_kind: str | None = None,
+        target_id: str | None = None,
         limit: int = 200,
     ) -> list[LearnedRule]:
         bounded = max(1, min(int(limit), 500))
@@ -6295,6 +6296,9 @@ class SupportStore:
         if target_kind and target_kind in VALID_LEARNED_TARGET_KINDS:
             clauses.append("target_kind = ?")
             params.append(target_kind)
+        if target_id and str(target_id).strip():
+            clauses.append("target_id = ?")
+            params.append(str(target_id).strip())
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(bounded)
         with self._lock:
@@ -6327,9 +6331,11 @@ class SupportStore:
         operator_username: str = "",
         match_type: str | None = None,
         normalized_pattern: str | None = None,
+        target_kind: str | None = None,
+        target_id: str | None = None,
         now_epoch: float | None = None,
     ) -> LearnedRule | None:
-        """Approve a candidate/revoked rule (optionally editing pattern or converting to anchored regex)."""
+        """Approve a rule, optionally editing pattern/match_type or rebinding to another template."""
         clean_op = str(operator_username or "").strip()[:64]
         now_val = float(self._clock() if now_epoch is None else now_epoch)
         now_utc = _utc_iso(now_val)
@@ -6340,6 +6346,10 @@ class SupportStore:
             ).fetchone()
             if row is None:
                 return None
+            eff_kind = str(target_kind or row["target_kind"] or "").strip().lower()
+            eff_target_id = str(target_id or row["target_id"] or "").strip()
+            if eff_kind not in VALID_LEARNED_TARGET_KINDS or not eff_target_id:
+                raise ValueError(f"unsupported target: {eff_kind!r}:{eff_target_id!r}")
             eff_type = str(match_type or row["match_type"] or "exact").strip().lower()
             if eff_type not in VALID_LEARNED_MATCH_TYPES:
                 raise ValueError(f"unsupported match_type: {eff_type!r}")
@@ -6356,38 +6366,157 @@ class SupportStore:
                 ok, reason = validate_regex_pattern(eff_pattern)
                 if not ok:
                     raise ValueError(f"invalid regex pattern: {reason}")
-            with self._conn:
-                self._conn.execute(
-                    """
-                    UPDATE learned_routing_rules
-                    SET status = 'active',
-                        source = 'human_approved',
-                        match_type = ?,
-                        normalized_pattern = ?,
-                        promoted_at_epoch = ?,
-                        promoted_at_utc = ?,
-                        updated_at_epoch = ?,
-                        updated_at_utc = ?,
-                        updated_by = ?,
-                        revoke_reason = ''
-                    WHERE rule_id = ?
-                    """,
-                    (
-                        eff_type,
-                        eff_pattern,
-                        now_val,
-                        now_utc,
-                        now_val,
-                        now_utc,
-                        clean_op or "admin",
-                        int(rule_id),
-                    ),
-                )
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        UPDATE learned_routing_rules
+                        SET status = 'active',
+                            source = 'human_approved',
+                            target_kind = ?,
+                            target_id = ?,
+                            match_type = ?,
+                            normalized_pattern = ?,
+                            promoted_at_epoch = ?,
+                            promoted_at_utc = ?,
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?,
+                            updated_by = ?,
+                            revoke_reason = ''
+                        WHERE rule_id = ?
+                        """,
+                        (
+                            eff_kind,
+                            eff_target_id,
+                            eff_type,
+                            eff_pattern,
+                            now_val,
+                            now_utc,
+                            now_val,
+                            now_utc,
+                            clean_op or "admin",
+                            int(rule_id),
+                        ),
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("duplicate_pattern") from exc
             updated = self._conn.execute(
                 "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
                 (int(rule_id),),
             ).fetchone()
             return self._row_to_learned_rule(updated) if updated is not None else None
+
+    def create_manual_learned_rule(
+        self,
+        *,
+        target_kind: str,
+        target_id: str,
+        match_type: str = "exact",
+        pattern: str,
+        operator_username: str = "",
+        now_epoch: float | None = None,
+    ) -> LearnedRule:
+        """Manually add (or reactivate for same template) an active keyword or anchored regex rule."""
+        clean_kind = str(target_kind or "").strip().lower()
+        clean_target = str(target_id or "").strip()
+        clean_type = str(match_type or "exact").strip().lower()
+        clean_op = str(operator_username or "").strip()[:64]
+        raw_input = " ".join(str(pattern or "").split()).strip()
+        if clean_kind not in VALID_LEARNED_TARGET_KINDS or not clean_target:
+            raise ValueError("invalid_target")
+        if clean_type not in VALID_LEARNED_MATCH_TYPES:
+            raise ValueError("invalid_match_type")
+        if clean_type == "exact":
+            eff_pattern = normalize_learned_pattern(raw_input)
+            if not eff_pattern or len(eff_pattern) > 24:
+                raise ValueError("invalid_exact_pattern")
+        else:
+            eff_pattern = raw_input
+            ok, reason = validate_regex_pattern(eff_pattern)
+            if not ok:
+                raise ValueError(f"invalid_regex:{reason}")
+
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        now_utc = _utc_iso(now_val)
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM learned_routing_rules WHERE normalized_pattern = ?",
+                (eff_pattern,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    str(existing["target_kind"] or "") != clean_kind
+                    or str(existing["target_id"] or "") != clean_target
+                ):
+                    raise ValueError("duplicate_pattern")
+                rule_id = int(existing["rule_id"])
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        UPDATE learned_routing_rules
+                        SET status = 'active',
+                            source = 'human_approved',
+                            match_type = ?,
+                            raw_example = ?,
+                            promoted_at_epoch = ?,
+                            promoted_at_utc = ?,
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?,
+                            updated_by = ?,
+                            revoke_reason = ''
+                        WHERE rule_id = ?
+                        """,
+                        (
+                            clean_type,
+                            raw_input[:32],
+                            now_val,
+                            now_utc,
+                            now_val,
+                            now_utc,
+                            clean_op or "admin",
+                            rule_id,
+                        ),
+                    )
+                row = self._conn.execute(
+                    "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
+                    (rule_id,),
+                ).fetchone()
+                assert row is not None
+                return self._row_to_learned_rule(row)
+
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO learned_routing_rules(
+                        target_kind, target_id, match_type, normalized_pattern, raw_example,
+                        status, source, capture_count, distinct_readers_count, reader_hashes_json,
+                        hit_count, created_at_epoch, created_at_utc,
+                        promoted_at_epoch, promoted_at_utc,
+                        updated_at_epoch, updated_at_utc, updated_by
+                    ) VALUES (?, ?, ?, ?, ?, 'active', 'human_approved', 0, 0, '[]', 0, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_kind,
+                        clean_target,
+                        clean_type,
+                        eff_pattern,
+                        raw_input[:32],
+                        now_val,
+                        now_utc,
+                        now_val,
+                        now_utc,
+                        now_val,
+                        now_utc,
+                        clean_op or "admin",
+                    ),
+                )
+                rule_id = int(cur.lastrowid)
+            row = self._conn.execute(
+                "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
+                (rule_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_learned_rule(row)
 
     def set_learned_rule_status(
         self,
