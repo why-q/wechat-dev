@@ -81,11 +81,16 @@ def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(tmp
                 auto_eligible=False,
             )["rule"]
 
-            # Page renders candidate.
-            resp = await client.get("/dashboard/admin/learned-rules", headers=headers_get)
+            # Legacy /dashboard/admin/learned-rules redirects cleanly to unified /dashboard/presets.
+            resp_legacy = await client.get("/dashboard/admin/learned-rules", headers=headers_get)
+            assert resp_legacy.status_code == 303
+            assert "/dashboard/presets?tab=active" in resp_legacy.headers["location"]
+
+            # Unified /dashboard/presets renders merged sidebar item, tabs, candidate, and bottom add bar.
+            resp = await client.get("/dashboard/presets?tab=learned", headers=headers_get)
             assert resp.status_code == 200
-            assert "自学习词库" in resp.text
-            assert 'href="/dashboard/admin/learned-rules" aria-current="page"><svg class="nav-icon"' in resp.text
+            assert "标准模板与词库" in resp.text
+            assert 'href="/dashboard/presets" aria-current="page"><svg class="nav-icon"' in resp.text
             assert "早上好呀" in resp.text
 
             # Invalid regex rejected cleanly.
@@ -162,12 +167,13 @@ def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(tmp
             assert "result=rejected" in resp_rej.headers["location"]
             assert store.get_learned_rule(r_cand.rule_id).status == "denylisted"
 
-            # Template-bound UI: shows preset title, reply preview, baseline aliases, and built-in templates.
-            resp_tpl = await client.get("/dashboard/admin/learned-rules?view=by_template", headers=headers_get)
+            # Template-bound UI: shows preset title, reply preview, baseline aliases, bottom add bar, and built-in templates.
+            resp_tpl = await client.get("/dashboard/presets?tab=active", headers=headers_get)
             assert resp_tpl.status_code == 200
             assert "开馆时间" in resp_tpl.text
             assert "每天 8:00-22:00 开放。" in resp_tpl.text
             assert "读者问候" in resp_tpl.text
+            assert "learned-add-bar" in resp_tpl.text
             assert 'style="' not in resp_tpl.text
 
             # Manual create bound to preset template -> hot-reloads immediately.

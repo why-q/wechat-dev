@@ -55,7 +55,7 @@ LEARNED_EXTRA_CSS = """
 .learned-inline-form input[type="text"] {
   height: 30px;
   padding: 0 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--rule);
   border-radius: 6px;
   background: var(--surface);
   color: var(--ink);
@@ -68,7 +68,7 @@ LEARNED_EXTRA_CSS = """
   justify-content: space-between;
   gap: 12px;
   padding-bottom: 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--rule);
 }
 .learned-template-title {
   display: flex;
@@ -84,20 +84,20 @@ LEARNED_EXTRA_CSS = """
 .learned-template-id {
   font-family: var(--font-mono, monospace);
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--muted);
 }
 .learned-reply-preview {
   margin: 10px 0 0;
   font-size: 13px;
-  color: var(--ink-muted);
+  color: var(--muted);
   line-height: 1.55;
 }
 .learned-reply-body {
   margin-top: 8px;
   padding: 10px 12px;
   border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
   font-size: 13px;
   line-height: 1.6;
   white-space: pre-wrap;
@@ -115,14 +115,14 @@ LEARNED_EXTRA_CSS = """
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--muted);
 }
 .learned-chip-label {
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--muted);
   margin-right: 2px;
 }
 .learned-rule-list {
@@ -137,7 +137,7 @@ LEARNED_EXTRA_CSS = """
   justify-content: space-between;
   gap: 12px;
   padding: 10px 0;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--rule);
 }
 .learned-rule-row:last-child {
   border-bottom: none;
@@ -156,8 +156,8 @@ LEARNED_EXTRA_CSS = """
 .learned-pattern-code {
   padding: 2px 8px;
   border-radius: 5px;
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
   font-family: var(--font-mono, monospace);
   font-size: 13px;
   color: var(--ink);
@@ -170,7 +170,7 @@ LEARNED_EXTRA_CSS = """
   gap: 10px;
   margin-top: 5px;
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--muted);
 }
 .learned-rule-actions {
   display: flex;
@@ -201,48 +201,65 @@ LEARNED_EXTRA_CSS = """
   margin-top: 8px;
   padding: 10px 12px;
   border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
 }
 .learned-inline-form input[type="text"] {
   min-width: 210px;
   flex: 1 1 210px;
 }
-.learned-add-box {
-  display: inline-block;
+.learned-edit-drawer {
+  margin-top: 10px;
 }
-.learned-template-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: flex-end;
+.learned-edit-drawer > summary {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
-  margin-left: auto;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+}
+.learned-edit-drawer > summary::-webkit-details-marker {
+  display: none;
+}
+.learned-edit-drawer[open] > summary {
+  color: var(--ink);
+  border-color: var(--muted);
 }
 .learned-template-edit-form {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-  padding: 12px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  min-width: 340px;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 14px;
+  border-radius: 8px;
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+}
+.learned-template-edit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
 }
 .learned-template-edit-form label {
   display: flex;
   flex-direction: column;
   gap: 4px;
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--muted);
 }
 .learned-template-edit-form input[type="text"],
 .learned-template-edit-form textarea {
   width: 100%;
   box-sizing: border-box;
-  padding: 6px 10px;
-  border: 1px solid var(--border);
+  padding: 7px 10px;
+  border: 1px solid var(--rule);
   border-radius: 6px;
   background: var(--surface);
   color: var(--ink);
@@ -251,7 +268,7 @@ LEARNED_EXTRA_CSS = """
   line-height: 1.5;
 }
 .learned-template-edit-form textarea {
-  min-height: 96px;
+  min-height: 88px;
   resize: vertical;
 }
 .learned-template-edit-bar {
@@ -260,9 +277,50 @@ LEARNED_EXTRA_CSS = """
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  margin-top: 4px;
 }
 .learned-template-reset-form {
-  margin-top: 6px;
+  margin: 0;
+}
+.learned-add-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--rule);
+  background: var(--surface-tint);
+}
+.learned-add-bar:focus-within {
+  border-style: solid;
+  border-color: var(--green);
+}
+.learned-add-bar select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+}
+.learned-add-bar input[type="text"] {
+  flex: 1 1 220px;
+  min-width: 180px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+.learned-add-bar-label {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
 }
 .learned-add-box > summary {
   list-style: none;
@@ -274,18 +332,18 @@ LEARNED_EXTRA_CSS = """
 .learned-empty-inline {
   margin: 12px 0 2px;
   font-size: 13px;
-  color: var(--ink-muted);
+  color: var(--muted);
 }
 .learned-cli-footer {
   margin-top: 14px;
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--muted);
 }
 .learned-cli-footer code {
   padding: 1px 6px;
   border-radius: 4px;
-  background: var(--bg);
-  border: 1px solid var(--border);
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
 }
 """
 
@@ -493,29 +551,16 @@ def _render_template_card(
         else ""
     )
     hidden_ret = f'<input type="hidden" name="return_query" value="{html.escape(return_query)}">'
-    add_box = (
-        '<details class="learned-add-box">'
-        '<summary class="button button--quiet button--xs">+ 加词</summary>'
-        '<form method="post" action="/dashboard/admin/learned-rules/create" class="learned-inline-form">'
-        f"{hidden_ret}"
-        f'<input type="hidden" name="target_key" value="{html.escape(tpl.target_key)}">'
-        '<select name="match_type" aria-label="匹配模式">'
-        '<option value="exact" selected>精确整句</option>'
-        '<option value="regex">锚定正则 ^...$</option>'
-        "</select>"
-        '<input type="text" name="pattern" placeholder="输入精确词（如：几点开门）或 ^...$ 正则" required>'
-        '<button type="submit" class="button button--xs">添加并生效</button>'
-        "</form>"
-        "</details>"
-    )
 
-    edit_box = ""
+    edit_drawer = ""
     if tpl.editable:
         if tpl.target_kind == "preset":
             aliases_text = "\n".join(tpl.static_tokens)
             edit_fields = (
+                '<div class="learned-template-edit-grid">'
                 f'<label>模板标题<input type="text" name="title" value="{html.escape(tpl.title)}" required></label>'
                 f'<label>适用条件<input type="text" name="applicability" value="{html.escape(tpl.applicability)}"></label>'
+                "</div>"
                 f'<label>基线精确别名（每行一条）<textarea name="aliases">{html.escape(aliases_text)}</textarea></label>'
                 f'<label>回复正文（不超过 1800 UTF-8 字节）<textarea name="body" required>{html.escape(tpl.reply_preview)}</textarea></label>'
             )
@@ -534,9 +579,9 @@ def _render_template_card(
                 if tpl.is_overridden
                 else ""
             )
-        edit_box = (
-            '<details class="learned-add-box">'
-            '<summary class="button button--quiet button--xs">编辑模板</summary>'
+        edit_drawer = (
+            '<details class="learned-edit-drawer">'
+            "<summary>编辑模板正文与配置</summary>"
             '<div class="learned-template-edit-form">'
             '<form method="post" action="/dashboard/admin/learned-rules/templates/edit">'
             f"{hidden_ret}"
@@ -551,8 +596,6 @@ def _render_template_card(
             "</div>"
             "</details>"
         )
-
-    head_actions = f'<div class="learned-template-actions">{edit_box}{add_box}</div>'
 
     preview_excerpt = _truncate_line(tpl.reply_preview, 96)
     baseline_html = ""
@@ -580,6 +623,7 @@ def _render_template_card(
         f'<div class="learned-reply-body">{html.escape(tpl.reply_preview)}</div>'
         f"{baseline_html}"
         "</details>"
+        f"{edit_drawer}"
     )
 
     if rules:
@@ -595,7 +639,21 @@ def _render_template_card(
         )
         list_html = f'<div class="learned-rule-list">{rows_html}</div>'
     else:
-        list_html = '<p class="learned-empty-inline">该模板当前筛选下暂无自学习词条，可点击右上角手动添加。</p>'
+        list_html = '<p class="learned-empty-inline">该模板暂无自学习词条，可直接在下方添加触发词或正则。</p>'
+
+    add_bar = (
+        '<form method="post" action="/dashboard/admin/learned-rules/create" class="learned-add-bar">'
+        f"{hidden_ret}"
+        f'<input type="hidden" name="target_key" value="{html.escape(tpl.target_key)}">'
+        '<span class="learned-add-bar-label">添加触发词</span>'
+        '<select name="match_type" aria-label="匹配模式">'
+        '<option value="exact" selected>精确整句</option>'
+        '<option value="regex">锚定正则 ^...$</option>'
+        "</select>"
+        f'<input type="text" name="pattern" placeholder="输入绑定到「{html.escape(tpl.title)}」的词条或 ^...$ 正则" required>'
+        '<button type="submit" class="button button--xs">+ 添加生效</button>'
+        "</form>"
+    )
 
     return (
         '<section class="panel panel--span-12">'
@@ -603,10 +661,10 @@ def _render_template_card(
         '<div class="learned-template-title">'
         f"{kind_badge}<h2>{html.escape(tpl.title)}</h2>{id_span}{''.join(count_badges)}"
         "</div>"
-        f"{head_actions}"
         "</div>"
         f"{reply_details}"
         f"{list_html}"
+        f"{add_bar}"
         "</section>"
     )
 
@@ -620,8 +678,10 @@ def render_learned_rules_page(
     active_view: str = "by_template",
     selected_target_key: str = "",
     notice: tuple[str, str] | None = None,
+    base_url: str = "/dashboard/presets",
+    embedded_tab: str = "",
 ) -> str:
-    """Render the body HTML for `/dashboard/admin/learned-rules`."""
+    """Render the body HTML for templates + learned lexicon management."""
     safe_view = active_view if active_view in {"by_template", "list"} else "by_template"
     safe_status = (
         active_status
@@ -632,7 +692,12 @@ def render_learned_rules_page(
     valid_target_key = selected_target_key if selected_target_key in template_map else ""
 
     def _build_query(*, view: str = safe_view, status: str = safe_status, target: str = valid_target_key) -> str:
-        params = [f"view={view}", f"status={status}"]
+        params: list[str] = []
+        if embedded_tab:
+            params.append(f"tab={embedded_tab}")
+        else:
+            params.append(f"view={view}")
+        params.append(f"status={status}")
         if target:
             params.append(f"target={target}")
         return "&".join(params)
@@ -676,18 +741,6 @@ def render_learned_rules_page(
         "</section>"
     )
 
-    view_tabs = [
-        ("by_template", "按模板分组", len(templates)),
-        ("list", "全部词条列表", total_all),
-    ]
-    view_links = []
-    for key, label, cnt in view_tabs:
-        cur = ' aria-current="page"' if key == safe_view else ""
-        href = f"/dashboard/admin/learned-rules?{_build_query(view=key)}"
-        view_links.append(
-            f'<a href="{href}"{cur}>{html.escape(label)} <span class="view-tab-count">{cnt}</span></a>'
-        )
-
     status_tabs = [
         ("all", "全部状态", total_all),
         ("candidate", "待审核", cand_cnt),
@@ -698,27 +751,51 @@ def render_learned_rules_page(
     status_links = []
     for key, label, cnt in status_tabs:
         cur = ' aria-current="page"' if key == safe_status else ""
-        href = f"/dashboard/admin/learned-rules?{_build_query(status=key)}"
+        href = f"{base_url}?{_build_query(status=key)}"
         status_links.append(
             f'<a href="{href}"{cur}>{html.escape(label)} <span class="view-tab-count">{cnt}</span></a>'
         )
 
+    hidden_tab_input = (
+        f'<input type="hidden" name="tab" value="{html.escape(embedded_tab)}">'
+        if embedded_tab
+        else f'<input type="hidden" name="view" value="{safe_view}">'
+    )
     filter_select = (
-        '<form method="get" action="/dashboard/admin/learned-rules" class="learned-filter-form">'
-        f'<input type="hidden" name="view" value="{safe_view}">'
+        f'<form method="get" action="{html.escape(base_url)}" class="learned-filter-form">'
+        f"{hidden_tab_input}"
         f'<input type="hidden" name="status" value="{safe_status}">'
         f'<select name="target" aria-label="按目标模板筛选">{_render_target_options(templates, selected_key=valid_target_key, include_all=True)}</select>'
         '<button type="submit" class="button button--quiet button--xs">筛选</button>'
         "</form>"
     )
 
-    toolbar_html = (
-        '<div class="learned-toolbar">'
-        f'<nav class="view-tabs" aria-label="词库视图切换">{"".join(view_links)}</nav>'
-        f"{filter_select}"
-        "</div>"
-        f'<nav class="view-tabs" aria-label="规则状态筛选">{"".join(status_links)}</nav>'
-    )
+    if embedded_tab:
+        toolbar_html = (
+            '<div class="learned-toolbar">'
+            f'<nav class="view-tabs" aria-label="规则状态筛选">{"".join(status_links)}</nav>'
+            f"{filter_select}"
+            "</div>"
+        )
+    else:
+        view_tabs = [
+            ("by_template", "按模板分组", len(templates)),
+            ("list", "全部词条列表", total_all),
+        ]
+        view_links = []
+        for key, label, cnt in view_tabs:
+            cur = ' aria-current="page"' if key == safe_view else ""
+            href = f"{base_url}?{_build_query(view=key)}"
+            view_links.append(
+                f'<a href="{href}"{cur}>{html.escape(label)} <span class="view-tab-count">{cnt}</span></a>'
+            )
+        toolbar_html = (
+            '<div class="learned-toolbar">'
+            f'<nav class="view-tabs" aria-label="词库视图切换">{"".join(view_links)}</nav>'
+            f"{filter_select}"
+            "</div>"
+            f'<nav class="view-tabs" aria-label="规则状态筛选">{"".join(status_links)}</nav>'
+        )
 
     if safe_view == "by_template":
         rules_by_key: dict[str, list[LearnedRule]] = {}

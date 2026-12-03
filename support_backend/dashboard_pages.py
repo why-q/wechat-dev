@@ -14,7 +14,7 @@ from .auth import (
 from .preset_workflow import compute_preset_diff
 from .shared import escape_html, render_notice_html
 
-_VALID_PRESET_TABS = frozenset({"draft", "published", "rejected", "active"})
+_VALID_PRESET_TABS = frozenset({"draft", "published", "rejected", "active", "learned"})
 
 _PRESET_EMPTY_NOTES = {
     "draft": "当前没有待审核的模板草稿。",
@@ -457,8 +457,12 @@ def render_presets_review_page(
     notice: str = "",
     notice_kind: str = "info",
     status_counts: Mapping[str, int] | None = None,
+    learned_candidate_count: int | None = None,
+    templates_total_count: int | None = None,
+    active_override_html: str = "",
+    learned_html: str = "",
 ) -> str:
-    """Render pure HTML fragment for `1.` preset drafts, AI dual-review, merge diffs, and live presets."""
+    """Render pure HTML fragment for `1.` preset drafts, AI dual-review, merge diffs, live templates, and learned lexicon."""
     tab = active_tab if active_tab in _VALID_PRESET_TABS else "draft"
     normalized_active = [_normalize_active_preset(item) for item in active_presets]
     active_by_id = {p["preset_id"]: p for p in normalized_active if p["preset_id"]}
@@ -479,24 +483,43 @@ def render_presets_review_page(
             "active": len(normalized_active),
         }
 
-    tabs = (
-        ("draft", "/dashboard/presets?tab=draft", "待审核草稿", counts["draft"]),
-        ("published", "/dashboard/presets?tab=published", "已发布", counts["published"]),
-        ("rejected", "/dashboard/presets?tab=rejected", "已驳回", counts["rejected"]),
-        ("active", "/dashboard/presets?tab=active", "当前生效 1. 模板", counts["active"]),
-    )
+    if learned_candidate_count is not None:
+        tabs: tuple[tuple[str, str, str, int], ...] = (
+            (
+                "active",
+                "/dashboard/presets?tab=active",
+                "生效模板与词库",
+                max(0, int(templates_total_count)) if templates_total_count is not None else counts["active"],
+            ),
+            ("learned", "/dashboard/presets?tab=learned", "待审词条", max(0, int(learned_candidate_count))),
+            ("draft", "/dashboard/presets?tab=draft", "待审核草稿", counts["draft"]),
+            ("published", "/dashboard/presets?tab=published", "已发布", counts["published"]),
+            ("rejected", "/dashboard/presets?tab=rejected", "已驳回", counts["rejected"]),
+        )
+    else:
+        tabs = (
+            ("draft", "/dashboard/presets?tab=draft", "待审核草稿", counts["draft"]),
+            ("published", "/dashboard/presets?tab=published", "已发布", counts["published"]),
+            ("rejected", "/dashboard/presets?tab=rejected", "已驳回", counts["rejected"]),
+            ("active", "/dashboard/presets?tab=active", "当前生效 1. 模板", counts["active"]),
+        )
     tab_links: list[str] = []
     for key, href, label, count in tabs:
         current = ' aria-current="page"' if tab == key else ""
         tab_links.append(
             f'<a href="{href}"{current}>{escape_html(label)} <span class="view-tab-count">{count}</span></a>'
         )
-    tabs_html = f'<nav class="view-tabs" aria-label="模板审核视图">{"".join(tab_links)}</nav>'
+    tabs_html = f'<nav class="view-tabs" aria-label="模板与词库视图">{"".join(tab_links)}</nav>'
     notice_html = render_notice_html(notice, notice_kind)
 
     if tab == "active":
+        if active_override_html:
+            return f"{tabs_html}{active_override_html}"
         content_html = _render_active_presets_panel(normalized_active)
         return f'{tabs_html}{notice_html}<div class="dashboard-grid">{content_html}</div>'
+
+    if tab == "learned":
+        return f"{tabs_html}{learned_html}"
 
     filtered = [d for d in draft_items if str(d.get("status") or "").strip() == tab]
     if not filtered:

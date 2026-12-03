@@ -567,7 +567,7 @@ class DashboardRouteTests(unittest.TestCase):
         pages = [
             ("/dashboard/librarian", "馆员工作台", "script-src 'sha256-"),
             ("/dashboard/admin", "服务总览", "script-src 'sha256-"),
-            ("/dashboard/presets", "标准模板", "script-src 'sha256-"),
+            ("/dashboard/presets", "模板与词库", "script-src 'sha256-"),
             ("/dashboard/admin/users", "账号权限", "script-src 'sha256-"),
         ]
         for path, active_label, expected_csp in pages:

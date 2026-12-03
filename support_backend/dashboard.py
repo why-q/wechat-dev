@@ -1915,9 +1915,7 @@ def _page_frame(
     if principal.is_admin:
         nav_items.append(("logs", "/dashboard/admin/logs", "运行日志"))
     if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
-        nav_items.append(("presets", "/dashboard/presets", "标准模板"))
-    if principal.is_admin or principal.has_permission(PERM_REVIEW_PRESET):
-        nav_items.append(("learned_rules", "/dashboard/admin/learned-rules", "自学习词库"))
+        nav_items.append(("presets", "/dashboard/presets", "模板与词库"))
     if principal.is_admin:
         nav_items.append(("rag", "/dashboard/admin/rag", "RAG 文档"))
     if principal.is_admin:
@@ -4635,31 +4633,37 @@ def create_dashboard_router(
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     def _redirect_learned(return_query: str, result: str) -> RedirectResponse:
-        view_val = "by_template"
+        tab_val = "active"
         status_val = "all"
         target_val = ""
+        has_status = False
         for part in (return_query or "").split("&"):
             if "=" not in part:
                 continue
             k, v = part.split("=", 1)
             k = k.strip().lower()
             v = v.strip()
-            if k == "view" and v in {"by_template", "list"}:
-                view_val = v
+            if k == "tab" and v in {"active", "learned"}:
+                tab_val = v
+            elif k == "view" and v in {"by_template", "list"}:
+                tab_val = "active" if v == "by_template" else "learned"
             elif k == "status" and v in {"candidate", "active", "revoked", "denylisted", "all"}:
                 status_val = v
+                has_status = True
             elif k == "target" and ":" in v and len(v) <= 80:
                 try:
                     tk, tid = parse_target_key(v)
                     target_val = f"{tk}:{tid}"
                 except ValueError:
                     pass
-        params = [f"view={view_val}", f"status={status_val}"]
+        if not has_status:
+            status_val = "all" if tab_val == "active" else "candidate"
+        params = [f"tab={tab_val}", f"status={status_val}"]
         if target_val:
             params.append(f"target={quote(target_val, safe=':')}")
         params.append(f"result={result}")
         return RedirectResponse(
-            f"/dashboard/admin/learned-rules?{'&'.join(params)}",
+            f"/dashboard/presets?{'&'.join(params)}",
             status_code=303,
             headers=_SECURITY_HEADERS,
         )
@@ -4669,70 +4673,30 @@ def create_dashboard_router(
         principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
         if error is not None or principal is None:
             return error or _plain_error(403, "review permission required")
-        store = _store_from_request(request)
-        if store is None:
-            return _plain_error(503, "dashboard data unavailable")
-        responder = _responder_from_request(request)
-        preset_catalog = getattr(responder, "preset_catalog", None) if responder is not None else None
-        builtin_overrides = await asyncio.to_thread(store.get_builtin_template_overrides)
-        templates = build_target_template_registry(
-            preset_catalog,
-            builtin_overrides=builtin_overrides,
-        )
-
         raw_view = (request.query_params.get("view") or "by_template").strip().lower()
-        active_view = raw_view if raw_view in {"by_template", "list"} else "by_template"
-        default_status = "all" if active_view == "by_template" else "candidate"
+        target_tab = "active" if raw_view == "by_template" else "learned"
+        default_status = "all" if target_tab == "active" else "candidate"
         raw_status = (request.query_params.get("status") or default_status).strip().lower()
-        active_status = (
+        status_val = (
             raw_status
             if raw_status in {"candidate", "active", "revoked", "denylisted", "all"}
             else default_status
         )
+        params = [f"tab={target_tab}", f"status={status_val}"]
         raw_target = (request.query_params.get("target") or "").strip()
-        target_kind_filter: str | None = None
-        target_id_filter: str | None = None
-        selected_target_key = ""
         if raw_target:
             try:
                 tk, tid = parse_target_key(raw_target)
-                target_kind_filter = tk
-                target_id_filter = tid
-                selected_target_key = f"{tk}:{tid}"
+                params.append(f"target={quote(f'{tk}:{tid}', safe=':')}")
             except ValueError:
                 pass
-
-        query_status = None if active_status == "all" else active_status
-        rules = await asyncio.to_thread(
-            store.list_learned_rules,
-            status=query_status,
-            target_kind=target_kind_filter,
-            target_id=target_id_filter,
-            limit=400,
-        )
-        summary = await asyncio.to_thread(store.learned_rules_summary)
-        result_key = (request.query_params.get("result") or "").strip().lower()
-        notice = _LEARNED_RESULT_NOTICES.get(result_key)
-        main = _compact_page_head(title="自学习词库") + render_learned_rules_page(
-            rules=rules,
-            templates=templates,
-            summary=summary,
-            active_status=active_status,
-            active_view=active_view,
-            selected_target_key=selected_target_key,
-            notice=notice,
-        )
-        return _response(
-            _page_frame(
-                principal=principal,
-                active="learned_rules",
-                main=main,
-                footer="自学习词库",
-                extra_css=_LEARNED_EXTRA_CSS,
-                theme=_theme_from_request(request),
-                current_path=_current_path_from_request(request, default="/dashboard/admin/learned-rules"),
-                open_case_counts=_open_case_counts(store),
-            )
+        raw_result = (request.query_params.get("result") or "").strip().lower()
+        if raw_result in _LEARNED_RESULT_NOTICES:
+            params.append(f"result={raw_result}")
+        return RedirectResponse(
+            f"/dashboard/presets?{'&'.join(params)}",
+            status_code=303,
+            headers=_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/admin/learned-rules/templates/edit")
@@ -5398,9 +5362,12 @@ def create_dashboard_router(
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
 
-        tab = request.query_params.get("tab", "draft").strip().lower()
-        if tab not in _VALID_PRESET_TABS:
-            tab = "draft"
+        can_review = principal.has_permission(PERM_REVIEW_PRESET)
+        default_tab = "active" if can_review else "draft"
+        tab = request.query_params.get("tab", default_tab).strip().lower()
+        valid_tabs = _VALID_PRESET_TABS | ({"learned"} if can_review else set())
+        if tab not in valid_tabs:
+            tab = default_tab
         drafts = (
             store.list_preset_drafts(status=tab, limit=100)
             if tab in ("draft", "published", "rejected")
@@ -5412,22 +5379,88 @@ def create_dashboard_router(
             for s in ("draft", "published", "rejected")
         }
         catalog = _active_preset_catalog(request)
+        result_key = request.query_params.get("result", "").strip().lower()
         notice, notice_kind = _PRESET_RESULT_NOTICES.get(
-            request.query_params.get("result", "").strip().lower(),
-            ("", "info"),
+            result_key,
+            _LEARNED_RESULT_NOTICES.get(result_key, ("", "info")),
         )
+
+        learned_candidate_count: int | None = None
+        templates_total_count: int | None = None
+        active_override_html = ""
+        learned_html = ""
+        extra_css = ""
+        if can_review:
+            summary = await asyncio.to_thread(store.learned_rules_summary)
+            learned_candidate_count = int(summary.get("candidate", 0))
+            builtin_overrides = await asyncio.to_thread(store.get_builtin_template_overrides)
+            templates = build_target_template_registry(
+                catalog,
+                builtin_overrides=builtin_overrides,
+            )
+            templates_total_count = len(templates)
+            if tab in ("active", "learned"):
+                extra_css = _LEARNED_EXTRA_CSS
+                default_status = "all" if tab == "active" else "candidate"
+                raw_status = (request.query_params.get("status") or default_status).strip().lower()
+                active_status = (
+                    raw_status
+                    if raw_status in {"candidate", "active", "revoked", "denylisted", "all"}
+                    else default_status
+                )
+                raw_target = (request.query_params.get("target") or "").strip()
+                target_kind_filter: str | None = None
+                target_id_filter: str | None = None
+                selected_target_key = ""
+                if raw_target:
+                    try:
+                        tk, tid = parse_target_key(raw_target)
+                        target_kind_filter = tk
+                        target_id_filter = tid
+                        selected_target_key = f"{tk}:{tid}"
+                    except ValueError:
+                        pass
+                query_status = None if active_status == "all" else active_status
+                rules = await asyncio.to_thread(
+                    store.list_learned_rules,
+                    status=query_status,
+                    target_kind=target_kind_filter,
+                    target_id=target_id_filter,
+                    limit=400,
+                )
+                learned_notice = (notice, notice_kind) if notice else None
+                rendered_lexicon = render_learned_rules_page(
+                    rules=rules,
+                    templates=templates,
+                    summary=summary,
+                    active_status=active_status,
+                    active_view="by_template" if tab == "active" else "list",
+                    selected_target_key=selected_target_key,
+                    notice=learned_notice,
+                    base_url="/dashboard/presets",
+                    embedded_tab=tab,
+                )
+                if tab == "active":
+                    active_override_html = rendered_lexicon
+                else:
+                    learned_html = rendered_lexicon
+
         main = (
             _compact_page_head(
-                title="标准模板管理",
+                title="标准模板与词库",
             )
             + render_presets_review_page(
                 drafts,
                 catalog.presets,
                 active_tab=tab,
-                can_review=principal.has_permission(PERM_REVIEW_PRESET),
+                can_review=can_review,
                 notice=notice,
                 notice_kind=notice_kind,
                 status_counts=status_counts,
+                learned_candidate_count=learned_candidate_count,
+                templates_total_count=templates_total_count,
+                active_override_html=active_override_html,
+                learned_html=learned_html,
             )
         )
         return _response(
@@ -5435,7 +5468,8 @@ def create_dashboard_router(
                 principal=principal,
                 active="presets",
                 main=main,
-                footer="标准模板审核",
+                footer="标准模板与词库",
+                extra_css=extra_css,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/presets"),
                 open_case_counts=_open_case_counts(store),
