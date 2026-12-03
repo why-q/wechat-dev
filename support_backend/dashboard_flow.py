@@ -530,6 +530,8 @@ _STAGE_SPECS: Final[dict[str, tuple[str, str, str, tuple[str, ...], tuple[str, .
     ),
 }
 
+_GRAY_ENROLL_REDACTED_TEXT: Final[str] = "灰度入组消息，内容不展示"
+
 _FILTER_LABELS: Final[dict[str, str]] = {
     "question": "普通提问",
     "greeting": "问候直返",
@@ -689,10 +691,14 @@ def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
         ("静默归档" if gate_id == "gate_silent" else ("等待发送" if status == "in_flight" else "未发送"), "muted"),
     )
 
-    message_text = str(raw_item.get("message_text") or raw_item.get("excerpt") or "").strip()
-    if not message_text:
-        message_text = f"[{msg_type} 消息]" if msg_type != "text" else "（空文本）"
-    excerpt = str(raw_item.get("excerpt") or "").strip() or message_text[:64]
+    if fcat == "gray_enroll":
+        message_text = _GRAY_ENROLL_REDACTED_TEXT
+        excerpt = _GRAY_ENROLL_REDACTED_TEXT
+    else:
+        message_text = str(raw_item.get("message_text") or raw_item.get("excerpt") or "").strip()
+        if not message_text:
+            message_text = f"[{msg_type} 消息]" if msg_type != "text" else "（空文本）"
+        excerpt = str(raw_item.get("excerpt") or "").strip() or message_text[:64]
     reply_text = str(raw_item.get("reply_text") or raw_item.get("reply_excerpt") or "").strip()
     reply_excerpt = str(raw_item.get("reply_excerpt") or "").strip() or reply_text[:96]
 

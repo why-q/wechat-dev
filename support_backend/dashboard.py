@@ -4296,7 +4296,10 @@ def create_dashboard_router(
                     operator_username=principal.username,
                 )
 
-        if principal.has_permission(PERM_DRAFT_PRESET):
+        if (
+            principal.has_permission(PERM_DRAFT_PRESET)
+            and str(target.get("filter_category") or "").strip().lower() != "gray_enroll"
+        ):
             catalog = _active_preset_catalog(request)
             question = str(target.get("content") or "")
             background_tasks.add_task(

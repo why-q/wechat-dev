@@ -844,6 +844,210 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_replying_to_gray_enroll_inbox_item_skips_preset_draft_scan_and_redacts_target(self):
+        import asyncio
+        import base64
+        from types import SimpleNamespace
+        from urllib.parse import urlencode, urlsplit
+
+        from fastapi import FastAPI
+
+        from support_backend import PresetCatalog, SupportPipeline, SupportResponder
+        from support_backend.auth import PERM_DRAFT_PRESET, PERM_REPLY_READER, PERM_VIEW_WORKBENCH
+        from support_backend.dashboard import create_dashboard_router
+
+        def _post(app: FastAPI, target: str, body: bytes, headers: dict[str, str]) -> SimpleNamespace:
+            parsed = urlsplit(target)
+            raw_headers = [(b"host", b"dashboard.example")]
+            raw_headers.extend(
+                (k.lower().encode("ascii"), v.encode("utf-8")) for k, v in headers.items()
+            )
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "https",
+                "path": parsed.path,
+                "raw_path": parsed.path.encode("ascii"),
+                "query_string": parsed.query.encode("ascii"),
+                "root_path": "",
+                "headers": raw_headers,
+                "client": ("127.0.0.1", 12345),
+                "server": ("dashboard.example", 443),
+                "state": {},
+            }
+            response_start: dict[str, object] = {}
+            response_body = bytearray()
+            delivered = False
+
+            async def receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    response_start.update(message)
+                elif message["type"] == "http.response.body":
+                    response_body.extend(message.get("body", b""))
+
+            asyncio.run(app(scope, receive, send))
+            resp_headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in response_start.get("headers", [])
+            }
+            return SimpleNamespace(
+                status_code=response_start["status"],
+                headers=resp_headers,
+                text=response_body.decode("utf-8", errors="replace"),
+            )
+
+        now = [1_800_000_000.0]
+        secret_kw = "STU_BETA_2026"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            static_corpus = root / "static_corpus"
+            dynamic_presets = root / "dynamic_presets"
+            static_corpus.mkdir()
+            (static_corpus / "1. 开馆时间.md").write_text(
+                '---\nid: "preset_hours"\ntitle: "开馆时间"\naliases:\n  - "开馆时间"\napplicability: "查询开馆时间。"\n---\n每日 08:00-22:30 开放。\n',
+                encoding="utf-8",
+            )
+            store = SupportStore(root / "gray_reply.db", clock=lambda: now[0])
+            try:
+                sent_messages: list[tuple[str, str]] = []
+                llm_calls: list[tuple[str, str]] = []
+
+                def fake_send(to_user: str, content: str) -> dict[str, object]:
+                    sent_messages.append((to_user, content))
+                    return {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 10}
+
+                def recording_generator(sys_p: str, user_p: str) -> dict[str, object]:
+                    llm_calls.append((sys_p, user_p))
+                    return {
+                        "should_create_draft": True,
+                        "mode": "create",
+                        "target_preset_id": "",
+                        "preset_id": "preset_silent_pod",
+                        "title": "静音舱预约",
+                        "aliases": ["静音舱", "静音舱怎么预约"],
+                        "applicability": "适用于读者咨询图书馆静音舱预约规则与时长。",
+                        "body": "静音舱可通过公众号预约系统提前 1 天预约，每次最长 2 小时。",
+                        "note": "自动生成草稿。",
+                    }
+
+                catalog = PresetCatalog.from_corpus_dirs(static_corpus, dynamic_presets)
+                responder = SupportResponder(
+                    store=store,
+                    preset_catalog=catalog,
+                    corpus_dir=static_corpus,
+                    dynamic_presets_dir=dynamic_presets,
+                )
+                pipeline = SupportPipeline(
+                    store,
+                    send_text_fn=fake_send,
+                    auto_reply_enabled=False,
+                    gray_enroll_keyword=secret_kw,
+                )
+                app = FastAPI()
+                app.include_router(
+                    create_dashboard_router(
+                        admin_password="admin-secret-pw",
+                        librarian_password="",
+                        public_origin="https://dashboard.example",
+                        preset_generator_llm_fn=recording_generator,
+                    )
+                )
+                app.state.support_pipeline = pipeline
+                app.state.support_responder = responder
+
+                store.create_dashboard_user(
+                    username="lib_drafter",
+                    display_name="馆员草稿员",
+                    password="lib-drafter-pw",
+                    role="librarian",
+                    permissions=(PERM_VIEW_WORKBENCH, PERM_REPLY_READER, PERM_DRAFT_PRESET),
+                )
+                basic = "Basic " + base64.b64encode(b"lib_drafter:lib-drafter-pw").decode("ascii")
+                post_headers = {
+                    "authorization": basic,
+                    "content-type": "application/x-www-form-urlencoded",
+                    "origin": "https://dashboard.example",
+                    "sec-fetch-site": "same-origin",
+                }
+
+                gray_decision = classify_message("text", secret_kw, gray_enroll_keyword=secret_kw)
+                self.assertEqual(gray_decision.category, "gray_enroll")
+                gray_ev = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "gray-1",
+                        "from_user": "o_reader_gray_1",
+                        "to_user": "library",
+                        "content": secret_kw,
+                        "create_time": str(int(now[0])),
+                    },
+                    gray_decision,
+                    client_ip="",
+                )
+
+                target = store.get_inbox_event_target(gray_ev.seq)
+                assert target is not None
+                self.assertEqual(target["filter_category"], "gray_enroll")
+                self.assertEqual(target["content"], "")
+                self.assertNotIn(secret_kw, str(target))
+
+                resp_gray = _post(
+                    app,
+                    f"/dashboard/librarian/inbox/{gray_ev.seq}/reply",
+                    urlencode({"reply_text": "您好，测试权限已生效，欢迎随时提问。"}).encode("utf-8"),
+                    post_headers,
+                )
+                self.assertEqual(resp_gray.status_code, 303)
+                self.assertIn("result=replied", resp_gray.headers["location"])
+                self.assertEqual(len(sent_messages), 1)
+                self.assertEqual(llm_calls, [])
+                self.assertEqual(store.list_preset_drafts(limit=50), [])
+
+                # Control: normal question inbox item still triggers preset-draft auto-scan
+                now[0] += 5
+                q_text = "静音舱怎么预约？"
+                q_ev = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "q-1",
+                        "from_user": "o_reader_normal_1",
+                        "to_user": "library",
+                        "content": q_text,
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message("text", q_text, gray_enroll_keyword=secret_kw),
+                    client_ip="",
+                )
+                resp_q = _post(
+                    app,
+                    f"/dashboard/librarian/inbox/{q_ev.seq}/reply",
+                    urlencode({"reply_text": "静音舱可通过公众号预约系统提前 1 天预约。"}).encode("utf-8"),
+                    post_headers,
+                )
+                self.assertEqual(resp_q.status_code, 303)
+                self.assertIn("result=replied", resp_q.headers["location"])
+                self.assertEqual(len(llm_calls), 1)
+                self.assertNotIn(secret_kw, llm_calls[0][1])
+                drafts = store.list_preset_drafts(limit=50)
+                self.assertEqual(len(drafts), 1)
+                self.assertEqual(drafts[0]["source_question"], q_text)
+                self.assertNotIn(secret_kw, str(drafts))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
