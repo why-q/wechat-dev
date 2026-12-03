@@ -34,6 +34,7 @@ _NON_TEXT_TYPES = {
 }
 _AUTO_REPLY_KIND_LABELS = {
     "preset_exact": "标准预设",
+    "preset_learned": "自学习预设",
     "preset_decision": "智能预设",
     "tier2_short": "大模型回答",
     "tier2_long": "大模型引文回答",
