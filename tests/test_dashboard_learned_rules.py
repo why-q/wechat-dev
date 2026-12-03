@@ -86,11 +86,13 @@ def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(tmp
             assert resp_legacy.status_code == 303
             assert "/dashboard/presets?tab=active" in resp_legacy.headers["location"]
 
-            # Unified /dashboard/presets renders merged sidebar item, tabs, candidate, and bottom add bar.
+            # Unified /dashboard/presets renders merged sidebar item, single tab bar, segmented status pills, and candidate.
             resp = await client.get("/dashboard/presets?tab=learned", headers=headers_get)
             assert resp.status_code == 200
             assert "标准模板与词库" in resp.text
             assert 'href="/dashboard/presets" aria-current="page"><svg class="nav-icon"' in resp.text
+            assert resp.text.count('<nav class="view-tabs"') == 1
+            assert 'class="case-filter-toggle"' in resp.text
             assert "早上好呀" in resp.text
 
             # Invalid regex rejected cleanly.
@@ -167,9 +169,10 @@ def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(tmp
             assert "result=rejected" in resp_rej.headers["location"]
             assert store.get_learned_rule(r_cand.rule_id).status == "denylisted"
 
-            # Template-bound UI: shows preset title, reply preview, baseline aliases, bottom add bar, and built-in templates.
+            # Template-bound UI: single tab bar, preset title, reply preview, baseline aliases, bottom add bar, and built-in templates.
             resp_tpl = await client.get("/dashboard/presets?tab=active", headers=headers_get)
             assert resp_tpl.status_code == 200
+            assert resp_tpl.text.count('<nav class="view-tabs"') == 1
             assert "开馆时间" in resp_tpl.text
             assert "每天 8:00-22:00 开放。" in resp_tpl.text
             assert "读者问候" in resp_tpl.text
