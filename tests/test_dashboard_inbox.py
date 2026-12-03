@@ -721,6 +721,129 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_preset_learned_inbox_rendering_filter_and_shadow_release(self):
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "preset_learned.db", clock=lambda: now[0])
+            try:
+                # 1) Whitelisted reader: sent preset_learned reply (batch_id ref)
+                res_sent = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "learned-sent",
+                        "from_user": "o_secret_learned_sent",
+                        "to_user": "library",
+                        "content": "请问周末几点开门？",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="请问周末几点开门？"),
+                    client_ip="",
+                )
+                assert res_sent.batch is not None
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_learned_sent",
+                    trigger_kind="preset_learned",
+                    trigger_ref_id=res_sent.batch.batch_id,
+                    content="周末 8:00 准时开馆。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    now_epoch=now[0] + 2,
+                )
+
+                # 2) Non-whitelisted reader: shadow preset_learned reply (batch_id ref)
+                now[0] += 10
+                res_shadow = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "learned-shadow",
+                        "from_user": "o_secret_learned_shadow",
+                        "to_user": "library",
+                        "content": "自习室晚上几点关门？",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="自习室晚上几点关门？"),
+                    client_ip="",
+                )
+                assert res_shadow.batch is not None
+                shadow_reply_id = store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_secret_learned_shadow",
+                    trigger_kind="preset_learned",
+                    trigger_ref_id=res_shadow.batch.batch_id,
+                    content="自习室 22:00 闭馆。",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=now[0] + 2,
+                )
+
+                # All view renders both sent and shadow preset_learned replies with "自学习预设"
+                all_html = render_inbox(store, can_reply=True, active_view="inbox")
+                expected_action = (
+                    f'action="/dashboard/librarian/inbox/{res_shadow.seq}/shadow/{shadow_reply_id}/send"'
+                )
+                self.assertIn("智能客服 · 自学习预设", all_html)
+                self.assertIn("周末 8:00 准时开馆。", all_html)
+                self.assertIn("智能客服（影子未发送） · 自学习预设", all_html)
+                self.assertIn("自习室 22:00 闭馆。", all_html)
+                self.assertIn(expected_action, all_html)
+                self.assertEqual(all_html.count('data-auto-replied="1"'), 1)
+                self.assertEqual(all_html.count('data-auto-replied="0"'), 1)
+                self.assertEqual(all_html.count("采用并发送"), 1)
+                self.assertEqual(all_html.count('data-fill-shadow="1"'), 1)
+
+                # hide_auto_replied=True excludes sent preset_learned and keeps shadow preset_learned
+                self.assertEqual(store.count_librarian_inbox(hide_auto_replied=True), 1)
+                unreplied_rows = store.list_librarian_inbox(hide_auto_replied=True)
+                self.assertEqual([row["seq"] for row in unreplied_rows], [res_shadow.seq])
+                self.assertFalse(unreplied_rows[0]["auto_replied"])
+                self.assertEqual(
+                    [rep["reply_id"] for rep in unreplied_rows[0]["auto_replies"]],
+                    [shadow_reply_id],
+                )
+                unreplied_html = render_inbox(
+                    store,
+                    can_reply=True,
+                    active_view="inbox",
+                    hide_auto_replied=True,
+                )
+                self.assertNotIn("请问周末几点开门？", unreplied_html)
+                self.assertIn("自习室晚上几点关门？", unreplied_html)
+                self.assertIn(expected_action, unreplied_html)
+
+                # Shadow target lookup binds strictly to matching event_seq
+                self.assertIsNone(store.get_inbox_shadow_reply_target(res_sent.seq, shadow_reply_id))
+                target = store.get_inbox_shadow_reply_target(res_shadow.seq, shadow_reply_id)
+                assert target is not None
+                self.assertEqual(target["trigger_kind"], "preset_learned")
+                self.assertEqual(target["status"], "shadow")
+                self.assertEqual(target["batch_id"], res_shadow.batch.batch_id)
+                self.assertEqual(target["content"], "自习室 22:00 闭馆。")
+
+                # Promoting shadow -> sent updates label, removes controls, and hides under hide_auto_replied=True
+                self.assertTrue(
+                    store.mark_shadow_reply_sent(
+                        shadow_reply_id,
+                        delivery_mode="direct_https",
+                        errcode=0,
+                        duration_ms=25,
+                        operator_username="alice",
+                        now_epoch=now[0] + 20,
+                    )
+                )
+                after_html = render_inbox(store, can_reply=True, active_view="inbox")
+                self.assertIn("智能客服（alice 确认实发） · 自学习预设", after_html)
+                self.assertNotIn(expected_action, after_html)
+                self.assertEqual(after_html.count('data-auto-replied="1"'), 2)
+                self.assertEqual(store.count_librarian_inbox(hide_auto_replied=True), 0)
+                self.assertEqual(store.list_librarian_inbox(hide_auto_replied=True), [])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

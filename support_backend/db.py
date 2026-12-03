@@ -133,7 +133,7 @@ _ROUTING_STAFF_FALLBACK = frozenset(
     }
 )
 _AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL = (
-    "'preset_exact', 'preset_decision', 'tier2_short', 'tier2_long', "
+    "'preset_exact', 'preset_learned', 'preset_decision', 'tier2_short', 'tier2_long', "
     "'clarify', 'greeting', 'vague_complaint', 'fallback_unknown', 'triage_reply'"
 )
 _AUTO_REPLY_CASE_TRIGGER_KINDS_SQL = (
