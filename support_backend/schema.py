@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -479,6 +479,7 @@ CREATE TABLE IF NOT EXISTS triage_runs (
     section_title TEXT NOT NULL DEFAULT '',
     reply_preview TEXT NOT NULL DEFAULT '',
     staff_case_id INTEGER REFERENCES staff_cases(case_id),
+    learned_rule_id INTEGER,
     created_at_epoch REAL NOT NULL,
     created_at_utc TEXT NOT NULL
 );
@@ -634,4 +635,36 @@ CREATE INDEX IF NOT EXISTS idx_system_logs_case_id
 CREATE INDEX IF NOT EXISTS idx_system_logs_seq_id
     ON system_logs(seq, log_id DESC)
     WHERE seq IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS learned_routing_rules (
+    rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    match_type TEXT NOT NULL DEFAULT 'exact',
+    normalized_pattern TEXT NOT NULL UNIQUE,
+    raw_example TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'candidate',
+    source TEXT NOT NULL DEFAULT 'captured',
+    min_confidence REAL,
+    max_confidence REAL,
+    capture_count INTEGER NOT NULL DEFAULT 1,
+    distinct_readers_count INTEGER NOT NULL DEFAULT 1,
+    reader_hashes_json TEXT NOT NULL DEFAULT '[]',
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    last_hit_at_epoch REAL,
+    created_at_epoch REAL NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    promoted_at_epoch REAL,
+    promoted_at_utc TEXT,
+    updated_at_epoch REAL NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    revoke_reason TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_learned_rules_status
+    ON learned_routing_rules(status, updated_at_epoch DESC);
+
+CREATE INDEX IF NOT EXISTS idx_learned_rules_target
+    ON learned_routing_rules(target_kind, target_id, status);
 """

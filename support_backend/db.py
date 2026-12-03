@@ -28,6 +28,16 @@ from .auth import (
     verify_password,
 )
 from .filters import FilterDecision, default_same_case_matcher, is_reader_closing_ack
+from .learned_rules import (
+    DEFAULT_LEARN_AUTO_MIN_READERS,
+    LearnedRule,
+    MAX_STORED_READER_HASHES,
+    VALID_LEARNED_MATCH_TYPES,
+    VALID_LEARNED_STATUSES,
+    VALID_LEARNED_TARGET_KINDS,
+    normalize_learned_pattern,
+    validate_regex_pattern,
+)
 from .notifications import (
     build_case_target_url,
     classify_notification_reason,
@@ -257,6 +267,10 @@ class SupportStore:
                 str(row["name"])
                 for row in self._conn.execute("PRAGMA table_info(outbound_replies)").fetchall()
             }
+            triage_cols = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(triage_runs)").fetchall()
+            }
             with self._conn:
                 if "generation" not in existing_cols:
                     self._conn.execute(
@@ -281,6 +295,10 @@ class SupportStore:
                 if "operator_username" not in outbound_cols:
                     self._conn.execute(
                         "ALTER TABLE outbound_replies ADD COLUMN operator_username TEXT NOT NULL DEFAULT ''"
+                    )
+                if "learned_rule_id" not in triage_cols:
+                    self._conn.execute(
+                        "ALTER TABLE triage_runs ADD COLUMN learned_rule_id INTEGER"
                     )
                 self._conn.execute("DROP INDEX IF EXISTS idx_merge_open_reader;")
                 self._conn.execute(
@@ -2487,6 +2505,7 @@ class SupportStore:
         section_title: str = "",
         reply_preview: str = "",
         staff_case_id: int | None = None,
+        learned_rule_id: int | None = None,
         now_epoch: float | None = None,
     ) -> int:
         with self._lock:
@@ -2499,8 +2518,8 @@ class SupportStore:
                         batch_id, account_id, reader_id, generation, clarified_already,
                         stage_path, decision_route, decision_preset_id, decision_confidence,
                         decision_duration_ms, preset_id, source_url, section_title,
-                        reply_preview, staff_case_id, created_at_epoch, created_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        reply_preview, staff_case_id, learned_rule_id, created_at_epoch, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         batch_id,
@@ -2518,6 +2537,7 @@ class SupportStore:
                         section_title,
                         reply_preview[:160],
                         staff_case_id,
+                        learned_rule_id,
                         now_val,
                         now_utc,
                     ),
@@ -2532,7 +2552,7 @@ class SupportStore:
                 SELECT run_id, batch_id, account_id, reader_id, generation, clarified_already,
                        stage_path, decision_route, decision_preset_id, decision_confidence,
                        decision_duration_ms, preset_id, source_url, section_title,
-                       reply_preview, staff_case_id, created_at_utc
+                       reply_preview, staff_case_id, learned_rule_id, created_at_utc
                 FROM triage_runs
                 ORDER BY run_id DESC
                 LIMIT ?
@@ -3206,14 +3226,16 @@ class SupportStore:
         clean_note = str(note or "").strip()[:500]
         clean_op = str(operator_username or "").strip()[:64]
         with self._lock:
-            exists = self._conn.execute(
-                "SELECT 1 FROM triage_runs WHERE run_id = ?",
+            run_row = self._conn.execute(
+                "SELECT learned_rule_id FROM triage_runs WHERE run_id = ?",
                 (int(run_id),),
             ).fetchone()
-            if exists is None:
+            if run_row is None:
                 return None
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
+            revoked_rule_id: int | None = None
+            raw_rule_id = run_row["learned_rule_id"]
             with self._conn:
                 self._conn.execute(
                     """
@@ -3239,12 +3261,34 @@ class SupportStore:
                         now_utc,
                     ),
                 )
+                if clean_route != "ok" and raw_rule_id is not None:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE learned_routing_rules
+                        SET status = 'revoked',
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?,
+                            updated_by = ?,
+                            revoke_reason = ?
+                        WHERE rule_id = ? AND status IN ('active', 'candidate')
+                        """,
+                        (
+                            now_val,
+                            now_utc,
+                            clean_op or "system:triage_feedback",
+                            f"triage_feedback:{clean_route}",
+                            int(raw_rule_id),
+                        ),
+                    )
+                    if int(cur.rowcount or 0) > 0:
+                        revoked_rule_id = int(raw_rule_id)
             return {
                 "run_id": int(run_id),
                 "expected_route": clean_route,
                 "note": clean_note,
                 "operator_username": clean_op,
                 "updated_at_utc": now_utc,
+                "revoked_rule_id": revoked_rule_id,
             }
 
     def dashboard_librarian_analytics(
@@ -5614,3 +5658,437 @@ class SupportStore:
                 else:
                     cur = self._conn.execute("DELETE FROM system_logs")
                 return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # Feedback-enhancement learned routing rules
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_learned_rule(row: sqlite3.Row) -> LearnedRule:
+        return LearnedRule(
+            rule_id=int(row["rule_id"]),
+            target_kind=str(row["target_kind"] or ""),
+            target_id=str(row["target_id"] or ""),
+            match_type=str(row["match_type"] or "exact"),
+            normalized_pattern=str(row["normalized_pattern"] or ""),
+            raw_example=str(row["raw_example"] or ""),
+            status=str(row["status"] or "candidate"),
+            source=str(row["source"] or "captured"),
+            min_confidence=float(row["min_confidence"]) if row["min_confidence"] is not None else None,
+            max_confidence=float(row["max_confidence"]) if row["max_confidence"] is not None else None,
+            capture_count=int(row["capture_count"] or 0),
+            distinct_readers_count=int(row["distinct_readers_count"] or 0),
+            hit_count=int(row["hit_count"] or 0),
+            last_hit_at_epoch=(
+                float(row["last_hit_at_epoch"]) if row["last_hit_at_epoch"] is not None else None
+            ),
+            created_at_epoch=float(row["created_at_epoch"] or 0.0),
+            promoted_at_epoch=(
+                float(row["promoted_at_epoch"]) if row["promoted_at_epoch"] is not None else None
+            ),
+            updated_by=str(row["updated_by"] or ""),
+            revoke_reason=str(row["revoke_reason"] or ""),
+        )
+
+    def record_learned_rule_candidate(
+        self,
+        *,
+        target_kind: str,
+        target_id: str,
+        normalized_pattern: str,
+        raw_example: str,
+        reader_hash: str,
+        confidence: float | None,
+        auto_eligible: bool,
+        auto_min_readers: int = DEFAULT_LEARN_AUTO_MIN_READERS,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Upsert a learned exact-rule candidate, enforcing conflict denylist and quorum auto-promotion."""
+        clean_kind = str(target_kind or "").strip().lower()
+        clean_target = str(target_id or "").strip()
+        clean_pattern = normalize_learned_pattern(normalized_pattern)
+        clean_example = " ".join(str(raw_example or "").split()).strip()[:32]
+        clean_hash = str(reader_hash or "").strip()[:32]
+        if clean_kind not in VALID_LEARNED_TARGET_KINDS or not clean_target or not clean_pattern:
+            return {"action": "ignored", "reason": "invalid_input", "promoted": False, "rule": None}
+
+        quorum = max(1, int(auto_min_readers))
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        now_utc = _utc_iso(now_val)
+        conf_val = float(confidence) if confidence is not None else None
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM learned_routing_rules WHERE normalized_pattern = ?",
+                (clean_pattern,),
+            ).fetchone()
+
+            if existing is None:
+                hashes = [clean_hash] if clean_hash else []
+                distinct_cnt = len(hashes) if hashes else 1
+                should_promote = bool(auto_eligible) and distinct_cnt >= quorum
+                status = "active" if should_promote else "candidate"
+                source = "auto_promoted" if should_promote else "captured"
+                promoted_epoch = now_val if should_promote else None
+                promoted_utc = now_utc if should_promote else None
+                updated_by = "system:auto" if should_promote else ""
+                with self._conn:
+                    cur = self._conn.execute(
+                        """
+                        INSERT INTO learned_routing_rules(
+                            target_kind, target_id, match_type, normalized_pattern, raw_example,
+                            status, source, min_confidence, max_confidence,
+                            capture_count, distinct_readers_count, reader_hashes_json,
+                            hit_count, created_at_epoch, created_at_utc,
+                            promoted_at_epoch, promoted_at_utc,
+                            updated_at_epoch, updated_at_utc, updated_by
+                        ) VALUES (?, ?, 'exact', ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            clean_kind,
+                            clean_target,
+                            clean_pattern,
+                            clean_example,
+                            status,
+                            source,
+                            conf_val,
+                            conf_val,
+                            distinct_cnt,
+                            json.dumps(hashes, ensure_ascii=False),
+                            now_val,
+                            now_utc,
+                            promoted_epoch,
+                            promoted_utc,
+                            now_val,
+                            now_utc,
+                            updated_by,
+                        ),
+                    )
+                    rule_id = int(cur.lastrowid)
+                row = self._conn.execute(
+                    "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
+                    (rule_id,),
+                ).fetchone()
+                return {
+                    "action": "auto_promoted" if should_promote else "created_candidate",
+                    "promoted": should_promote,
+                    "rule": self._row_to_learned_rule(row) if row is not None else None,
+                }
+
+            rule_id = int(existing["rule_id"])
+            cur_status = str(existing["status"] or "")
+            if cur_status in ("denylisted", "revoked"):
+                return {
+                    "action": "blocked",
+                    "reason": cur_status,
+                    "promoted": False,
+                    "rule": self._row_to_learned_rule(existing),
+                }
+
+            if (
+                str(existing["target_kind"] or "") != clean_kind
+                or str(existing["target_id"] or "") != clean_target
+            ):
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        UPDATE learned_routing_rules
+                        SET status = 'denylisted',
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?,
+                            updated_by = 'system:conflict',
+                            revoke_reason = ?
+                        WHERE rule_id = ?
+                        """,
+                        (
+                            now_val,
+                            now_utc,
+                            f"target_conflict:{clean_kind}:{clean_target}",
+                            rule_id,
+                        ),
+                    )
+                row = self._conn.execute(
+                    "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
+                    (rule_id,),
+                ).fetchone()
+                return {
+                    "action": "conflict_denylisted",
+                    "promoted": False,
+                    "demoted": cur_status == "active",
+                    "rule": self._row_to_learned_rule(row) if row is not None else None,
+                }
+
+            try:
+                stored_hashes = json.loads(str(existing["reader_hashes_json"] or "[]"))
+                if not isinstance(stored_hashes, list):
+                    stored_hashes = []
+            except ValueError:
+                stored_hashes = []
+            stored_hashes = [str(h) for h in stored_hashes if isinstance(h, str) and h]
+            distinct_cnt = int(existing["distinct_readers_count"] or len(stored_hashes))
+            if clean_hash and clean_hash not in stored_hashes:
+                distinct_cnt += 1
+                if len(stored_hashes) < MAX_STORED_READER_HASHES:
+                    stored_hashes.append(clean_hash)
+
+            capture_cnt = int(existing["capture_count"] or 0) + 1
+            old_min = float(existing["min_confidence"]) if existing["min_confidence"] is not None else None
+            old_max = float(existing["max_confidence"]) if existing["max_confidence"] is not None else None
+            new_min = conf_val if old_min is None else (min(old_min, conf_val) if conf_val is not None else old_min)
+            new_max = conf_val if old_max is None else (max(old_max, conf_val) if conf_val is not None else old_max)
+
+            should_promote = (
+                cur_status == "candidate"
+                and str(existing["match_type"] or "exact") == "exact"
+                and bool(auto_eligible)
+                and distinct_cnt >= quorum
+            )
+            new_status = "active" if should_promote else cur_status
+            new_source = "auto_promoted" if should_promote else str(existing["source"] or "captured")
+            promoted_epoch = now_val if should_promote else existing["promoted_at_epoch"]
+            promoted_utc = now_utc if should_promote else existing["promoted_at_utc"]
+            updated_by = "system:auto" if should_promote else str(existing["updated_by"] or "")
+
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE learned_routing_rules
+                    SET status = ?,
+                        source = ?,
+                        min_confidence = ?,
+                        max_confidence = ?,
+                        capture_count = ?,
+                        distinct_readers_count = ?,
+                        reader_hashes_json = ?,
+                        promoted_at_epoch = ?,
+                        promoted_at_utc = ?,
+                        updated_at_epoch = ?,
+                        updated_at_utc = ?,
+                        updated_by = ?
+                    WHERE rule_id = ?
+                    """,
+                    (
+                        new_status,
+                        new_source,
+                        new_min,
+                        new_max,
+                        capture_cnt,
+                        distinct_cnt,
+                        json.dumps(stored_hashes, ensure_ascii=False),
+                        promoted_epoch,
+                        promoted_utc,
+                        now_val,
+                        now_utc,
+                        updated_by,
+                        rule_id,
+                    ),
+                )
+            row = self._conn.execute(
+                "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
+                (rule_id,),
+            ).fetchone()
+            return {
+                "action": "auto_promoted" if should_promote else "updated_candidate",
+                "promoted": should_promote,
+                "rule": self._row_to_learned_rule(row) if row is not None else None,
+            }
+
+    def list_active_learned_rules(self) -> list[LearnedRule]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM learned_routing_rules
+                WHERE status = 'active'
+                ORDER BY CASE match_type WHEN 'exact' THEN 0 ELSE 1 END, rule_id ASC
+                """
+            ).fetchall()
+            return [self._row_to_learned_rule(row) for row in rows]
+
+    def list_learned_rules(
+        self,
+        *,
+        status: str | None = None,
+        target_kind: str | None = None,
+        limit: int = 200,
+    ) -> list[LearnedRule]:
+        bounded = max(1, min(int(limit), 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status in VALID_LEARNED_STATUSES:
+            clauses.append("status = ?")
+            params.append(status)
+        if target_kind and target_kind in VALID_LEARNED_TARGET_KINDS:
+            clauses.append("target_kind = ?")
+            params.append(target_kind)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(bounded)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM learned_routing_rules
+                {where_sql}
+                ORDER BY
+                    CASE status WHEN 'candidate' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,
+                    updated_at_epoch DESC,
+                    rule_id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_learned_rule(row) for row in rows]
+
+    def get_learned_rule(self, rule_id: int) -> LearnedRule | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
+                (int(rule_id),),
+            ).fetchone()
+            return self._row_to_learned_rule(row) if row is not None else None
+
+    def approve_learned_rule(
+        self,
+        rule_id: int,
+        *,
+        operator_username: str = "",
+        match_type: str | None = None,
+        normalized_pattern: str | None = None,
+        now_epoch: float | None = None,
+    ) -> LearnedRule | None:
+        """Approve a candidate/revoked rule (optionally editing pattern or converting to anchored regex)."""
+        clean_op = str(operator_username or "").strip()[:64]
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        now_utc = _utc_iso(now_val)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
+                (int(rule_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            eff_type = str(match_type or row["match_type"] or "exact").strip().lower()
+            if eff_type not in VALID_LEARNED_MATCH_TYPES:
+                raise ValueError(f"unsupported match_type: {eff_type!r}")
+            eff_pattern = (
+                str(normalized_pattern).strip()
+                if normalized_pattern is not None and str(normalized_pattern).strip()
+                else str(row["normalized_pattern"] or "")
+            )
+            if eff_type == "exact":
+                eff_pattern = normalize_learned_pattern(eff_pattern)
+                if not eff_pattern:
+                    raise ValueError("empty exact pattern")
+            else:
+                ok, reason = validate_regex_pattern(eff_pattern)
+                if not ok:
+                    raise ValueError(f"invalid regex pattern: {reason}")
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE learned_routing_rules
+                    SET status = 'active',
+                        source = 'human_approved',
+                        match_type = ?,
+                        normalized_pattern = ?,
+                        promoted_at_epoch = ?,
+                        promoted_at_utc = ?,
+                        updated_at_epoch = ?,
+                        updated_at_utc = ?,
+                        updated_by = ?,
+                        revoke_reason = ''
+                    WHERE rule_id = ?
+                    """,
+                    (
+                        eff_type,
+                        eff_pattern,
+                        now_val,
+                        now_utc,
+                        now_val,
+                        now_utc,
+                        clean_op or "admin",
+                        int(rule_id),
+                    ),
+                )
+            updated = self._conn.execute(
+                "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
+                (int(rule_id),),
+            ).fetchone()
+            return self._row_to_learned_rule(updated) if updated is not None else None
+
+    def set_learned_rule_status(
+        self,
+        rule_id: int,
+        *,
+        status: str,
+        operator_username: str = "",
+        reason: str = "",
+        now_epoch: float | None = None,
+    ) -> LearnedRule | None:
+        """Transition a learned rule to `revoked` or `denylisted`."""
+        clean_status = str(status or "").strip().lower()
+        if clean_status not in ("revoked", "denylisted"):
+            raise ValueError(f"unsupported terminal status: {clean_status!r}")
+        clean_op = str(operator_username or "").strip()[:64]
+        clean_reason = str(reason or "").strip()[:200]
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        now_utc = _utc_iso(now_val)
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT 1 FROM learned_routing_rules WHERE rule_id = ?",
+                (int(rule_id),),
+            ).fetchone()
+            if exists is None:
+                return None
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE learned_routing_rules
+                    SET status = ?,
+                        updated_at_epoch = ?,
+                        updated_at_utc = ?,
+                        updated_by = ?,
+                        revoke_reason = ?
+                    WHERE rule_id = ?
+                    """,
+                    (clean_status, now_val, now_utc, clean_op or "admin", clean_reason, int(rule_id)),
+                )
+            updated = self._conn.execute(
+                "SELECT * FROM learned_routing_rules WHERE rule_id = ?",
+                (int(rule_id),),
+            ).fetchone()
+            return self._row_to_learned_rule(updated) if updated is not None else None
+
+    def record_learned_rule_hit(
+        self,
+        rule_id: int,
+        *,
+        now_epoch: float | None = None,
+    ) -> None:
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE learned_routing_rules
+                    SET hit_count = hit_count + 1,
+                        last_hit_at_epoch = ?
+                    WHERE rule_id = ?
+                    """,
+                    (now_val, int(rule_id)),
+                )
+
+    def learned_rules_summary(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT status, COUNT(*) AS cnt, COALESCE(SUM(hit_count), 0) AS hits
+                FROM learned_routing_rules
+                GROUP BY status
+                """
+            ).fetchall()
+            counts = {"candidate": 0, "active": 0, "revoked": 0, "denylisted": 0, "total_hits": 0}
+            for row in rows:
+                st = str(row["status"] or "")
+                if st in counts:
+                    counts[st] = int(row["cnt"] or 0)
+                counts["total_hits"] += int(row["hits"] or 0)
+            return counts

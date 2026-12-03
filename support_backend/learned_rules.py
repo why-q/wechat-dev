@@ -1,0 +1,417 @@
+"""Feedback-enhancement self-learning routing rules: guardrails, hot-reload matcher, and writeback."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import re
+import unicodedata
+from typing import Any
+
+from .filters import (
+    _GREETING_EXACT_TOKENS,
+    _INVALID_EXACT_TOKENS,
+    _WECHAT_EMOJI_RE,
+    _normalize_keyword,
+)
+from .presets import (
+    PresetCatalog,
+    normalize_alias_text,
+    write_dynamic_preset,
+)
+from .shared import atomic_write_text
+
+VALID_LEARNED_TARGET_KINDS = frozenset(
+    {"preset", "greeting", "vague_complaint", "unknown", "invalid"}
+)
+VALID_LEARNED_MATCH_TYPES = frozenset({"exact", "regex"})
+VALID_LEARNED_STATUSES = frozenset({"candidate", "active", "revoked", "denylisted"})
+
+DEFAULT_LEARN_AUTO_MIN_CONFIDENCE = 0.92
+DEFAULT_LEARN_AUTO_PRESET_ROUTE_MIN_CONFIDENCE = 0.90
+DEFAULT_LEARN_CANDIDATE_MIN_CONFIDENCE = 0.65
+DEFAULT_LEARN_AUTO_MIN_READERS = 2
+DEFAULT_LEARN_MIN_PATTERN_LEN = 2
+DEFAULT_LEARN_MAX_PATTERN_LEN = 18
+DEFAULT_LEARN_MAX_REGEX_LEN = 120
+MAX_STORED_READER_HASHES = 10
+
+_URL_RE = re.compile(r"(?:https?://|www\.)", re.IGNORECASE)
+_BOOK_TITLE_RE = re.compile(r"《[^》]*》")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_LONG_DIGITS_RE = re.compile(r"\d{5,}")
+_PERSONAL_CASE_RE = re.compile(
+    r"(?:学号|卡号|借书证|借阅证|一卡通|手机号|帮我查|查一下我|我的书|我借的|我昨天|我今天|我刚才|已还|扣了我|退费|免罚)"
+)
+_HARD_SAFETY_BLOCK_RE = re.compile(
+    r"(?:救命|快来人|110|119|120|报警|着火|起火|失火|火灾|冒烟|浓烟|爆管|漏水|漏电|触电|"
+    r"晕倒|昏倒|昏迷|休克|抽搐|出血|流血|受伤|摔伤|打架|斗殴|持刀|袭击|骚扰|偷拍|猝死|心脏病|"
+    r"被锁|反锁|被困|出不去|出不来)"
+)
+_INCIDENT_OR_ERROR_BLOCK_RE = re.compile(
+    r"(?:报错|失败|不行|不了|打不开|扫不了|连不上|登不上|进不去|投诉|举报|占座|占位|扣费|扣钱|罚款|罚钱|丢失|遗失|坏了|故障|退钱)"
+)
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*?]")
+_UNGUARDED_WILDCARD_RE = re.compile(r"(?<!\\)\.[*+]")
+
+
+@dataclass(frozen=True, slots=True)
+class LearnedRule:
+    """One persisted learned routing rule (exact normalized phrase or anchored regex)."""
+
+    rule_id: int
+    target_kind: str  # preset | greeting | vague_complaint | unknown | invalid
+    target_id: str  # preset_id or same as target_kind
+    match_type: str  # exact | regex
+    normalized_pattern: str
+    raw_example: str
+    status: str  # candidate | active | revoked | denylisted
+    source: str  # captured | auto_promoted | human_approved
+    min_confidence: float | None = None
+    max_confidence: float | None = None
+    capture_count: int = 1
+    distinct_readers_count: int = 1
+    hit_count: int = 0
+    last_hit_at_epoch: float | None = None
+    created_at_epoch: float = 0.0
+    promoted_at_epoch: float | None = None
+    updated_by: str = ""
+    revoke_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "target_kind": self.target_kind,
+            "target_id": self.target_id,
+            "match_type": self.match_type,
+            "normalized_pattern": self.normalized_pattern,
+            "raw_example": self.raw_example,
+            "status": self.status,
+            "source": self.source,
+            "min_confidence": self.min_confidence,
+            "max_confidence": self.max_confidence,
+            "capture_count": self.capture_count,
+            "distinct_readers_count": self.distinct_readers_count,
+            "hit_count": self.hit_count,
+            "last_hit_at_epoch": self.last_hit_at_epoch,
+            "created_at_epoch": self.created_at_epoch,
+            "promoted_at_epoch": self.promoted_at_epoch,
+            "updated_by": self.updated_by,
+            "revoke_reason": self.revoke_reason,
+        }
+
+
+def normalize_learned_pattern(text: str) -> str:
+    """Normalize a reader phrase for exact whole-message learned matching."""
+    without_emoji = _WECHAT_EMOJI_RE.sub("", text or "")
+    nfkc = unicodedata.normalize("NFKC", without_emoji)
+    collapsed = " ".join(nfkc.split()).strip()
+    start = 0
+    end = len(collapsed)
+    while start < end and unicodedata.category(collapsed[start]).startswith(("P", "S", "C", "Z")):
+        start += 1
+    while end > start and unicodedata.category(collapsed[end - 1]).startswith(("P", "S", "C", "Z")):
+        end -= 1
+    return " ".join(collapsed[start:end].split()).strip().casefold()
+
+
+def hash_reader_for_quorum(account_id: str, reader_id: str) -> str:
+    """Return a short salted hash of (account_id, reader_id) for distinct-reader counting without storing OpenID."""
+    raw = f"learned-quorum:{account_id.strip()}:{reader_id.strip()}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def validate_exact_candidate(
+    raw_text: str,
+    *,
+    target_kind: str,
+    target_id: str,
+    existing_preset_aliases: Mapping[str, str] | None = None,
+    gray_enroll_keyword: str = "",
+    min_len: int = DEFAULT_LEARN_MIN_PATTERN_LEN,
+    max_len: int = DEFAULT_LEARN_MAX_PATTERN_LEN,
+) -> tuple[bool, str, str]:
+    """Run deterministic admission guardrails on a candidate exact phrase.
+
+    Returns ``(ok, reason_code, normalized_pattern)``.
+    `existing_preset_aliases` maps normalized alias -> owning preset_id.
+    """
+    clean_kind = str(target_kind or "").strip().lower()
+    clean_target_id = str(target_id or "").strip()
+    if clean_kind not in VALID_LEARNED_TARGET_KINDS:
+        return False, "invalid_target_kind", ""
+    if not clean_target_id:
+        return False, "missing_target_id", ""
+
+    text = str(raw_text or "")
+    if "\n" in text or "\r" in text:
+        return False, "multiline_text", ""
+    if _URL_RE.search(text):
+        return False, "contains_url", ""
+    if _BOOK_TITLE_RE.search(text):
+        return False, "contains_book_title", ""
+    if _EMAIL_RE.search(text):
+        return False, "contains_email", ""
+    if _LONG_DIGITS_RE.search(text):
+        return False, "contains_long_digits", ""
+    if _PERSONAL_CASE_RE.search(text):
+        return False, "personal_or_case_specific", ""
+    if _HARD_SAFETY_BLOCK_RE.search(text):
+        return False, "safety_keyword_blocked", ""
+    if clean_kind != "vague_complaint" and _INCIDENT_OR_ERROR_BLOCK_RE.search(text):
+        return False, "incident_or_error_blocked", ""
+
+    normalized = normalize_learned_pattern(text)
+    if len(normalized) < int(min_len):
+        return False, "too_short", normalized
+    if len(normalized) > int(max_len):
+        return False, "too_long", normalized
+
+    enroll_norm = _normalize_keyword(gray_enroll_keyword)
+    if enroll_norm and normalized == enroll_norm:
+        return False, "conflicts_gray_enroll", normalized
+
+    # Check static greeting / invalid sets.
+    if normalized in _GREETING_EXACT_TOKENS:
+        return False, "already_in_static_greetings", normalized
+    if normalized in _INVALID_EXACT_TOKENS:
+        return False, "already_in_static_invalids", normalized
+
+    # Check existing `1.*` preset aliases.
+    if existing_preset_aliases:
+        alias_key = normalize_alias_text(normalized)
+        owner = existing_preset_aliases.get(alias_key) or existing_preset_aliases.get(normalized)
+        if owner is not None:
+            if clean_kind == "preset" and owner == clean_target_id:
+                return False, "already_in_preset_aliases", normalized
+            return False, "conflicts_existing_preset_alias", normalized
+
+    return True, "ok", normalized
+
+
+def validate_regex_pattern(pattern: str) -> tuple[bool, str]:
+    """Validate a human-approved regex rule: must be whole-message anchored, bounded, and safe."""
+    raw = str(pattern or "").strip()
+    if not raw:
+        return False, "empty_pattern"
+    if len(raw) > DEFAULT_LEARN_MAX_REGEX_LEN:
+        return False, "pattern_too_long"
+    if "\n" in raw or "\r" in raw:
+        return False, "multiline_pattern"
+    if not (raw.startswith("^") and raw.endswith("$")):
+        return False, "must_be_anchored"
+    if _UNGUARDED_WILDCARD_RE.search(raw):
+        return False, "unguarded_wildcard_forbidden"
+    if _NESTED_QUANTIFIER_RE.search(raw):
+        return False, "nested_quantifier_forbidden"
+    try:
+        re.compile(raw, re.IGNORECASE)
+    except re.error as exc:
+        return False, f"invalid_regex:{exc}"
+    return True, "ok"
+
+
+class LearnedRuleMatcher:
+    """Immutable, thread-safe in-memory matcher for active learned rules."""
+
+    def __init__(self, rules: Sequence[LearnedRule] = ()) -> None:
+        greeting_exact: dict[str, LearnedRule] = {}
+        invalid_exact: dict[str, LearnedRule] = {}
+        tier1_exact: dict[str, LearnedRule] = {}
+        tier1_regex: list[tuple[re.Pattern[str], LearnedRule]] = []
+
+        for rule in rules:
+            if rule.status != "active":
+                continue
+            if rule.target_kind not in VALID_LEARNED_TARGET_KINDS:
+                continue
+            if rule.match_type == "exact":
+                key = normalize_learned_pattern(rule.normalized_pattern)
+                if not key:
+                    continue
+                if rule.target_kind == "greeting":
+                    greeting_exact.setdefault(key, rule)
+                elif rule.target_kind == "invalid":
+                    invalid_exact.setdefault(key, rule)
+                tier1_exact.setdefault(key, rule)
+            elif rule.match_type == "regex":
+                ok, _ = validate_regex_pattern(rule.normalized_pattern)
+                if not ok:
+                    continue
+                try:
+                    compiled = re.compile(rule.normalized_pattern, re.IGNORECASE)
+                except re.error:
+                    continue
+                tier1_regex.append((compiled, rule))
+
+        self._rules: tuple[LearnedRule, ...] = tuple(rules)
+        self._greeting_exact: dict[str, LearnedRule] = greeting_exact
+        self._invalid_exact: dict[str, LearnedRule] = invalid_exact
+        self._tier1_exact: dict[str, LearnedRule] = tier1_exact
+        self._tier1_regex: tuple[tuple[re.Pattern[str], LearnedRule], ...] = tuple(tier1_regex)
+        self._greeting_tokens: frozenset[str] = frozenset(greeting_exact.keys())
+        self._invalid_tokens: frozenset[str] = frozenset(invalid_exact.keys())
+
+    @property
+    def active_count(self) -> int:
+        return len(self._tier1_exact) + len(self._tier1_regex)
+
+    @property
+    def greeting_tokens(self) -> frozenset[str]:
+        return self._greeting_tokens
+
+    @property
+    def invalid_tokens(self) -> frozenset[str]:
+        return self._invalid_tokens
+
+    def match_filter_greeting(self, raw_or_normalized: str) -> LearnedRule | None:
+        key = normalize_learned_pattern(raw_or_normalized)
+        if not key:
+            return None
+        return self._greeting_exact.get(key)
+
+    def match_filter_invalid(self, raw_or_normalized: str) -> LearnedRule | None:
+        key = normalize_learned_pattern(raw_or_normalized)
+        if not key:
+            return None
+        return self._invalid_exact.get(key)
+
+    def match_tier1(self, text: str) -> tuple[LearnedRule | None, str]:
+        """Match `text` against active learned rules (exact first, then anchored regex)."""
+        key = normalize_learned_pattern(text)
+        if not key:
+            return None, ""
+        exact = self._tier1_exact.get(key)
+        if exact is not None:
+            return exact, "learned_exact"
+        for compiled, rule in self._tier1_regex:
+            if compiled.match(key) is not None:
+                return rule, "learned_regex"
+        return None, ""
+
+
+def build_preset_alias_owner_map(preset_catalog: PresetCatalog | None) -> dict[str, str]:
+    """Return mapping of normalized alias -> preset_id for conflict checks."""
+    if preset_catalog is None:
+        return {}
+    owners: dict[str, str] = {}
+    for preset in preset_catalog.presets:
+        for alias in preset.aliases:
+            key = normalize_alias_text(alias)
+            if key:
+                owners[key] = preset.preset_id
+            learned_key = normalize_learned_pattern(alias)
+            if learned_key:
+                owners[learned_key] = preset.preset_id
+    return owners
+
+
+def export_learned_rules(
+    *,
+    active_rules: Sequence[LearnedRule],
+    static_corpus_dir: Path,
+    target_presets_dir: Path,
+    lexicon_out_path: Path | None = None,
+    dynamic_presets_dir: Path | None = None,
+    min_hits: int = 0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Write back active learned rules: merge exact preset aliases into `1.*.md` and export others to JSON."""
+    catalog = PresetCatalog.from_corpus_dirs(static_corpus_dir, dynamic_presets_dir)
+    filtered = [
+        r for r in active_rules
+        if r.status == "active" and int(r.hit_count) >= int(min_hits)
+    ]
+
+    preset_additions: dict[str, list[str]] = {}
+    lexicon_entries: list[dict[str, Any]] = []
+    skipped_missing_preset: list[dict[str, Any]] = []
+
+    for rule in filtered:
+        if rule.target_kind == "preset" and rule.match_type == "exact":
+            preset = catalog.get_by_id(rule.target_id)
+            if preset is None:
+                skipped_missing_preset.append(
+                    {"rule_id": rule.rule_id, "target_id": rule.target_id, "pattern": rule.normalized_pattern}
+                )
+                continue
+            preset_additions.setdefault(rule.target_id, []).append(rule.raw_example or rule.normalized_pattern)
+        else:
+            lexicon_entries.append(
+                {
+                    "rule_id": rule.rule_id,
+                    "target_kind": rule.target_kind,
+                    "target_id": rule.target_id,
+                    "match_type": rule.match_type,
+                    "pattern": rule.normalized_pattern,
+                    "raw_example": rule.raw_example,
+                    "source": rule.source,
+                    "hit_count": rule.hit_count,
+                }
+            )
+
+    updated_presets: list[dict[str, Any]] = []
+    for preset_id, new_aliases in sorted(preset_additions.items()):
+        preset = catalog.get_by_id(preset_id)
+        if preset is None:
+            continue
+        existing_norm = {normalize_alias_text(a) for a in preset.aliases}
+        merged_aliases = list(preset.aliases)
+        added: list[str] = []
+        for candidate in new_aliases:
+            cand_norm = normalize_alias_text(candidate)
+            if not cand_norm or cand_norm in existing_norm:
+                continue
+            existing_norm.add(cand_norm)
+            merged_aliases.append(candidate)
+            added.append(candidate)
+        if not added:
+            continue
+        written_path = ""
+        if not dry_run:
+            path = write_dynamic_preset(
+                target_presets_dir,
+                preset_id=preset.preset_id,
+                title=preset.title,
+                aliases=merged_aliases,
+                applicability=preset.applicability,
+                body=preset.body,
+            )
+            written_path = str(path)
+        updated_presets.append(
+            {
+                "preset_id": preset.preset_id,
+                "title": preset.title,
+                "added_aliases": added,
+                "path": written_path,
+            }
+        )
+
+    lexicon_written_path = ""
+    if lexicon_out_path is not None and not dry_run:
+        payload = {
+            "version": 1,
+            "rules": sorted(
+                lexicon_entries,
+                key=lambda item: (item["target_kind"], item["match_type"], item["pattern"]),
+            ),
+        }
+        atomic_write_text(
+            lexicon_out_path,
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            mode=0o644,
+            dir_mode=0o755,
+        )
+        lexicon_written_path = str(lexicon_out_path)
+
+    return {
+        "dry_run": dry_run,
+        "total_active_considered": len(filtered),
+        "updated_presets": updated_presets,
+        "lexicon_rules_count": len(lexicon_entries),
+        "lexicon_out_path": lexicon_written_path or (str(lexicon_out_path) if lexicon_out_path else ""),
+        "skipped_missing_preset": skipped_missing_preset,
+    }
