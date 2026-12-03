@@ -155,6 +155,92 @@ def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(tmp
             assert "result=rejected" in resp_rej.headers["location"]
             assert store.get_learned_rule(r_cand.rule_id).status == "denylisted"
 
+            # Template-bound UI: shows preset title, reply preview, baseline aliases, and built-in templates.
+            resp_tpl = await client.get("/dashboard/admin/learned-rules?view=by_template", headers=headers_get)
+            assert resp_tpl.status_code == 200
+            assert "开馆时间" in resp_tpl.text
+            assert "每天 8:00-22:00 开放。" in resp_tpl.text
+            assert "读者问候" in resp_tpl.text
+            assert 'style="' not in resp_tpl.text
+
+            # Manual create bound to preset template -> hot-reloads immediately.
+            resp_create = await client.post(
+                "/dashboard/admin/learned-rules/create",
+                headers=headers_post,
+                content=urlencode(
+                    {
+                        "target_key": "preset:preset_opening_hours",
+                        "match_type": "exact",
+                        "pattern": "今天几点开门",
+                        "return_query": "view=by_template&status=all",
+                    }
+                ),
+            )
+            assert resp_create.status_code == 303
+            assert "result=created" in resp_create.headers["location"]
+            hit_c, stage_c = responder.learned_rule_matcher.match_tier1("今天几点开门？")
+            assert hit_c is not None and hit_c.target_id == "preset_opening_hours" and stage_c == "learned_exact"
+
+            # Duplicate pattern on a different template -> conflict notice (never 500).
+            resp_conf = await client.post(
+                "/dashboard/admin/learned-rules/create",
+                headers=headers_post,
+                content=urlencode(
+                    {
+                        "target_key": "greeting:greeting",
+                        "match_type": "exact",
+                        "pattern": "今天几点开门",
+                    }
+                ),
+            )
+            assert resp_conf.status_code == 303
+            assert "result=conflict" in resp_conf.headers["location"]
+
+            # Missing preset -> missing-preset notice.
+            resp_miss = await client.post(
+                "/dashboard/admin/learned-rules/create",
+                headers=headers_post,
+                content=urlencode(
+                    {
+                        "target_key": "preset:nonexistent_preset",
+                        "match_type": "exact",
+                        "pattern": "随便问问",
+                    }
+                ),
+            )
+            assert resp_miss.status_code == 303
+            assert "result=missing-preset" in resp_miss.headers["location"]
+
+            # Rebind candidate from unknown -> preset_opening_hours on approve.
+            r_rebind = store.record_learned_rule_candidate(
+                target_kind="unknown",
+                target_id="unknown",
+                normalized_pattern="几时开馆",
+                raw_example="几时开馆",
+                reader_hash="h2",
+                confidence=0.70,
+                auto_eligible=False,
+            )["rule"]
+            resp_rebind = await client.post(
+                f"/dashboard/admin/learned-rules/{r_rebind.rule_id}/approve",
+                headers=headers_post,
+                content=urlencode(
+                    {
+                        "target_key": "preset:preset_opening_hours",
+                        "match_type": "exact",
+                        "normalized_pattern": "几时开馆",
+                    }
+                ),
+            )
+            assert resp_rebind.status_code == 303
+            assert "result=approved" in resp_rebind.headers["location"]
+            rebound = store.get_learned_rule(r_rebind.rule_id)
+            assert rebound is not None
+            assert rebound.target_kind == "preset"
+            assert rebound.target_id == "preset_opening_hours"
+            hit_rb, _ = responder.learned_rule_matcher.match_tier1("几时开馆")
+            assert hit_rb is not None and hit_rb.target_id == "preset_opening_hours"
+
     try:
         asyncio.run(scenario())
     finally:

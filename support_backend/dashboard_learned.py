@@ -1,26 +1,17 @@
-"""Server-rendered HTML fragment for `/dashboard/admin/learned-rules` review & management."""
+"""Server-rendered HTML & scoped CSS for `/dashboard/admin/learned-rules` (template-bound lexicon)."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import html
-from typing import Any
 
-from .learned_rules import LearnedRule
-
-_TARGET_KIND_LABELS: dict[str, str] = {
-    "preset": "固定模板",
-    "greeting": "问候",
-    "vague_complaint": "模糊抱怨",
-    "unknown": "超出范围",
-    "invalid": "噪音/无效",
-}
+from .learned_rules import LearnedRule, TargetTemplate
 
 _STATUS_META: dict[str, tuple[str, str]] = {
-    "candidate": ("待审核", "badge--ochre"),
-    "active": ("已生效", "badge--good"),
-    "revoked": ("已停用", "badge--muted"),
-    "denylisted": ("已拉黑", "badge--urgent"),
+    "candidate": ("待审核", "ochre"),
+    "active": ("已生效", "good"),
+    "revoked": ("已停用", "muted"),
+    "denylisted": ("已拉黑", "urgent"),
 }
 
 _SOURCE_LABELS: dict[str, str] = {
@@ -30,165 +21,686 @@ _SOURCE_LABELS: dict[str, str] = {
 }
 
 LEARNED_RESULT_NOTICES: dict[str, tuple[str, str]] = {
+    "created": ("词条已绑定到目标模板并热加载生效。", "info"),
     "approved": ("规则已批准并热重载生效。", "info"),
     "rejected": ("规则已加入黑名单，后续不再自动提议。", "info"),
     "revoked": ("规则已停用并从内存热卸载。", "info"),
+    "conflict": ("保存失败：该表达或正则已绑定到其他模板，请先停用冲突规则或修改表达。", "error"),
+    "missing-preset": ("操作失败：目标 1.* 固定模板不存在或已下线，请重新选择有效模板。", "error"),
     "not-found": ("未找到对应的学习规则。", "error"),
-    "invalid": ("操作失败：请检查规则格式（正则须以 ^ 开头、$ 结尾且禁止 .*）。", "error"),
+    "invalid": ("操作失败：请检查词条长度或正则格式（正则须以 ^ 开头、$ 结尾且禁止 .*）。", "error"),
 }
+
+LEARNED_EXTRA_CSS = """
+.learned-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.learned-filter-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.learned-filter-form select,
+.learned-inline-form select,
+.learned-inline-form input[type="text"] {
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+.learned-template-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.learned-template-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.learned-template-title h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.learned-template-id {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.learned-reply-preview {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+  line-height: 1.55;
+}
+.learned-reply-body {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  color: var(--ink);
+}
+.learned-baseline-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+.learned-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.learned-chip-label {
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-right: 2px;
+}
+.learned-rule-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 10px;
+}
+.learned-rule-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+.learned-rule-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.learned-rule-main {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.learned-rule-pattern {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.learned-pattern-code {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-family: var(--font-mono, monospace);
+  font-size: 13px;
+  color: var(--ink);
+  word-break: break-all;
+}
+.learned-rule-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.learned-rule-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+.learned-rule-actions form {
+  margin: 0;
+}
+.learned-edit-box {
+  display: inline-block;
+}
+.learned-edit-box > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.learned-edit-box > summary::-webkit-details-marker {
+  display: none;
+}
+.learned-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.learned-inline-form input[type="text"] {
+  min-width: 210px;
+  flex: 1 1 210px;
+}
+.learned-add-box {
+  margin-left: auto;
+}
+.learned-add-box > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.learned-add-box > summary::-webkit-details-marker {
+  display: none;
+}
+.learned-empty-inline {
+  margin: 12px 0 2px;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+.learned-cli-footer {
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.learned-cli-footer code {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+"""
+
+
+def _truncate_line(text: str, limit: int = 86) -> str:
+    flat = " ".join((text or "").split())
+    if len(flat) <= limit:
+        return flat
+    return flat[: limit - 1] + "…"
+
+
+def _format_confidence(rule: LearnedRule) -> str:
+    if rule.min_confidence is None and rule.max_confidence is None:
+        return "手工/无评分"
+    lo = rule.min_confidence if rule.min_confidence is not None else rule.max_confidence
+    hi = rule.max_confidence if rule.max_confidence is not None else rule.min_confidence
+    assert lo is not None and hi is not None
+    if abs(hi - lo) < 0.005:
+        return f"置信度 {hi:.2f}"
+    return f"置信度 {lo:.2f}–{hi:.2f}"
+
+
+def _render_target_options(
+    templates: Sequence[TargetTemplate],
+    *,
+    selected_key: str,
+    include_all: bool = False,
+) -> str:
+    parts: list[str] = []
+    if include_all:
+        sel = " selected" if not selected_key else ""
+        parts.append(f'<option value=""{sel}>全部模板</option>')
+    preset_opts: list[str] = []
+    builtin_opts: list[str] = []
+    for tpl in templates:
+        key = tpl.target_key
+        sel = " selected" if key == selected_key else ""
+        label = f"{tpl.title} ({tpl.target_id})" if tpl.target_kind == "preset" else tpl.title
+        opt = f'<option value="{html.escape(key)}"{sel}>{html.escape(label)}</option>'
+        if tpl.is_builtin:
+            builtin_opts.append(opt)
+        else:
+            preset_opts.append(opt)
+    if preset_opts:
+        parts.append(f'<optgroup label="1. 固定答案模板">{"".join(preset_opts)}</optgroup>')
+    if builtin_opts:
+        parts.append(f'<optgroup label="内置固定模板">{"".join(builtin_opts)}</optgroup>')
+    return "".join(parts)
+
+
+def _render_rule_row(
+    rule: LearnedRule,
+    *,
+    templates: Sequence[TargetTemplate],
+    template_map: Mapping[str, TargetTemplate],
+    show_template_badge: bool,
+    return_query: str,
+) -> str:
+    st_label, st_cls = _STATUS_META.get(rule.status, (rule.status, "muted"))
+    src_label = _SOURCE_LABELS.get(rule.source, rule.source)
+    type_label = "锚定正则" if rule.match_type == "regex" else "精确整句"
+    type_cls = "ochre" if rule.match_type == "regex" else "muted"
+
+    tpl_key = f"{rule.target_kind}:{rule.target_id}"
+    tpl = template_map.get(tpl_key)
+    orphan_badge = (
+        '<span class="badge urgent">关联模板已下线</span>'
+        if rule.target_kind == "preset" and tpl is None
+        else ""
+    )
+    tpl_badge = ""
+    if show_template_badge:
+        if tpl is not None:
+            tpl_badge = f'<span class="badge muted">{html.escape(tpl.title)}</span>'
+        else:
+            tpl_badge = f'<span class="badge urgent">{html.escape(rule.target_id)}</span>'
+
+    meta_parts = [
+        f"#{rule.rule_id}",
+        src_label,
+        _format_confidence(rule),
+        f"捕获 {rule.distinct_readers_count}人/{rule.capture_count}次",
+        f"命中 {rule.hit_count}次",
+    ]
+    if rule.raw_example and rule.raw_example != rule.normalized_pattern:
+        meta_parts.append(f"例：{rule.raw_example}")
+    if rule.updated_by:
+        meta_parts.append(f"操作：{rule.updated_by}")
+    if rule.revoke_reason:
+        meta_parts.append(f"原因：{rule.revoke_reason}")
+
+    meta_html = "".join(f"<span>{html.escape(part)}</span>" for part in meta_parts)
+
+    hidden_ret = f'<input type="hidden" name="return_query" value="{html.escape(return_query)}">'
+    target_options = _render_target_options(templates, selected_key=tpl_key)
+
+    actions: list[str] = []
+    if rule.status in ("candidate", "revoked"):
+        actions.append(
+            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve">'
+            f"{hidden_ret}"
+            '<button type="submit" class="button button--xs">批准生效</button>'
+            "</form>"
+        )
+        actions.append(
+            '<details class="learned-edit-box">'
+            '<summary class="button button--quiet button--xs">编辑 / 换模板</summary>'
+            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" class="learned-inline-form">'
+            f"{hidden_ret}"
+            f'<select name="target_key" aria-label="目标模板">{target_options}</select>'
+            '<select name="match_type" aria-label="匹配模式">'
+            f'<option value="exact"{" selected" if rule.match_type == "exact" else ""}>精确整句</option>'
+            f'<option value="regex"{" selected" if rule.match_type == "regex" else ""}>锚定正则 ^...$</option>'
+            "</select>"
+            f'<input type="text" name="normalized_pattern" value="{html.escape(rule.normalized_pattern)}" required>'
+            '<button type="submit" class="button button--xs">保存并生效</button>'
+            "</form>"
+            "</details>"
+        )
+        actions.append(
+            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/reject">'
+            f"{hidden_ret}"
+            '<button type="submit" class="button button--danger-quiet button--xs">拉黑</button>'
+            "</form>"
+        )
+    elif rule.status == "active":
+        actions.append(
+            '<details class="learned-edit-box">'
+            '<summary class="button button--quiet button--xs">编辑 / 换模板</summary>'
+            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" class="learned-inline-form">'
+            f"{hidden_ret}"
+            f'<select name="target_key" aria-label="目标模板">{target_options}</select>'
+            '<select name="match_type" aria-label="匹配模式">'
+            f'<option value="exact"{" selected" if rule.match_type == "exact" else ""}>精确整句</option>'
+            f'<option value="regex"{" selected" if rule.match_type == "regex" else ""}>锚定正则 ^...$</option>'
+            "</select>"
+            f'<input type="text" name="normalized_pattern" value="{html.escape(rule.normalized_pattern)}" required>'
+            '<button type="submit" class="button button--xs">更新热重载</button>'
+            "</form>"
+            "</details>"
+        )
+        actions.append(
+            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/revoke">'
+            f"{hidden_ret}"
+            '<button type="submit" class="button button--danger-quiet button--xs">停用卸载</button>'
+            "</form>"
+        )
+    elif rule.status == "denylisted":
+        actions.append(
+            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve">'
+            f"{hidden_ret}"
+            '<button type="submit" class="button button--quiet button--xs">重新启用</button>'
+            "</form>"
+        )
+
+    return (
+        '<div class="learned-rule-row">'
+        '<div class="learned-rule-main">'
+        '<div class="learned-rule-pattern">'
+        f'<code class="learned-pattern-code">{html.escape(rule.normalized_pattern)}</code>'
+        f'<span class="badge {st_cls}">{html.escape(st_label)}</span>'
+        f'<span class="badge {type_cls}">{html.escape(type_label)}</span>'
+        f"{tpl_badge}{orphan_badge}"
+        "</div>"
+        f'<div class="learned-rule-meta">{meta_html}</div>'
+        "</div>"
+        f'<div class="learned-rule-actions">{"".join(actions)}</div>'
+        "</div>"
+    )
+
+
+def _render_template_card(
+    tpl: TargetTemplate,
+    *,
+    rules: Sequence[LearnedRule],
+    all_templates: Sequence[TargetTemplate],
+    template_map: Mapping[str, TargetTemplate],
+    return_query: str,
+) -> str:
+    cand_n = sum(1 for r in rules if r.status == "candidate")
+    active_n = sum(1 for r in rules if r.status == "active")
+    base_n = len(tpl.static_tokens)
+
+    kind_badge = (
+        '<span class="badge good">1. 固定模板</span>'
+        if not tpl.is_builtin
+        else '<span class="badge muted">内置模板</span>'
+    )
+    count_badges: list[str] = []
+    if cand_n > 0:
+        count_badges.append(f'<span class="badge ochre">待审 {cand_n}</span>')
+    count_badges.append(f'<span class="badge good">热词 {active_n}</span>')
+    if base_n > 0:
+        count_badges.append(f'<span class="badge muted">基线 {base_n}</span>')
+
+    id_span = (
+        f'<span class="learned-template-id">{html.escape(tpl.target_id)}</span>'
+        if tpl.target_kind == "preset"
+        else ""
+    )
+    hidden_ret = f'<input type="hidden" name="return_query" value="{html.escape(return_query)}">'
+    add_box = (
+        '<details class="learned-add-box">'
+        '<summary class="button button--quiet button--xs">+ 为此模板加词</summary>'
+        '<form method="post" action="/dashboard/admin/learned-rules/create" class="learned-inline-form">'
+        f"{hidden_ret}"
+        f'<input type="hidden" name="target_key" value="{html.escape(tpl.target_key)}">'
+        '<select name="match_type" aria-label="匹配模式">'
+        '<option value="exact" selected>精确整句</option>'
+        '<option value="regex">锚定正则 ^...$</option>'
+        "</select>"
+        '<input type="text" name="pattern" placeholder="输入精确词（如：几点开门）或 ^...$ 正则" required>'
+        '<button type="submit" class="button button--xs">添加并生效</button>'
+        "</form>"
+        "</details>"
+    )
+
+    preview_excerpt = _truncate_line(tpl.reply_preview, 96)
+    baseline_html = ""
+    if tpl.static_tokens:
+        chips = "".join(
+            f'<span class="learned-chip">{html.escape(tok)}</span>'
+            for tok in tpl.static_tokens[:24]
+        )
+        more = (
+            f'<span class="learned-chip">+{len(tpl.static_tokens) - 24}</span>'
+            if len(tpl.static_tokens) > 24
+            else ""
+        )
+        baseline_html = (
+            '<div class="learned-baseline-chips">'
+            '<span class="learned-chip-label">基线词：</span>'
+            f"{chips}{more}"
+            "</div>"
+        )
+
+    reply_details = (
+        f'<p class="learned-reply-preview">回复预览：{html.escape(preview_excerpt)}</p>'
+        '<details class="queue-details">'
+        "<summary>展开完整模板正文与基线词库</summary>"
+        f'<div class="learned-reply-body">{html.escape(tpl.reply_preview)}</div>'
+        f"{baseline_html}"
+        "</details>"
+    )
+
+    if rules:
+        rows_html = "".join(
+            _render_rule_row(
+                rule,
+                templates=all_templates,
+                template_map=template_map,
+                show_template_badge=False,
+                return_query=return_query,
+            )
+            for rule in rules
+        )
+        list_html = f'<div class="learned-rule-list">{rows_html}</div>'
+    else:
+        list_html = '<p class="learned-empty-inline">该模板当前筛选下暂无自学习词条，可点击右上角手动添加。</p>'
+
+    return (
+        '<section class="panel panel--span-12">'
+        '<div class="learned-template-head">'
+        '<div class="learned-template-title">'
+        f"{kind_badge}<h2>{html.escape(tpl.title)}</h2>{id_span}{''.join(count_badges)}"
+        "</div>"
+        f"{add_box}"
+        "</div>"
+        f"{reply_details}"
+        f"{list_html}"
+        "</section>"
+    )
 
 
 def render_learned_rules_page(
     *,
     rules: Sequence[LearnedRule],
+    templates: Sequence[TargetTemplate],
     summary: Mapping[str, int],
-    active_status: str = "candidate",
+    active_status: str = "all",
+    active_view: str = "by_template",
+    selected_target_key: str = "",
     notice: tuple[str, str] | None = None,
 ) -> str:
     """Render the body HTML for `/dashboard/admin/learned-rules`."""
-    safe_status = active_status if active_status in {"candidate", "active", "revoked", "denylisted", "all"} else "candidate"
+    safe_view = active_view if active_view in {"by_template", "list"} else "by_template"
+    safe_status = (
+        active_status
+        if active_status in {"candidate", "active", "revoked", "denylisted", "all"}
+        else ("all" if safe_view == "by_template" else "candidate")
+    )
+    template_map = {tpl.target_key: tpl for tpl in templates}
+    valid_target_key = selected_target_key if selected_target_key in template_map else ""
+
+    def _build_query(*, view: str = safe_view, status: str = safe_status, target: str = valid_target_key) -> str:
+        params = [f"view={view}", f"status={status}"]
+        if target:
+            params.append(f"target={target}")
+        return "&".join(params)
+
+    return_query = _build_query()
 
     notice_html = ""
     if notice is not None:
         msg, kind = notice
-        cls = "notice notice--error" if kind == "error" else "notice notice--info"
+        cls = "form-notice form-notice--error" if kind == "error" else "form-notice"
         notice_html = f'<div class="{cls}" role="status">{html.escape(msg)}</div>'
 
     cand_cnt = int(summary.get("candidate", 0))
     active_cnt = int(summary.get("active", 0))
     total_hits = int(summary.get("total_hits", 0))
     blocked_cnt = int(summary.get("revoked", 0)) + int(summary.get("denylisted", 0))
+    total_all = cand_cnt + active_cnt + blocked_cnt
 
-    kpi_html = (
-        '<section class="kpi-grid">'
-        f'<div class="kpi-card"><div class="kpi-label">待审核候选</div><div class="kpi-value">{cand_cnt}</div></div>'
-        f'<div class="kpi-card"><div class="kpi-label">已生效热加载</div><div class="kpi-value">{active_cnt}</div></div>'
-        f'<div class="kpi-card"><div class="kpi-label">累计前置命中</div><div class="kpi-value">{total_hits}</div></div>'
-        f'<div class="kpi-card"><div class="kpi-label">已停用 / 拉黑</div><div class="kpi-value">{blocked_cnt}</div></div>'
+    metric_html = (
+        '<section class="metric-strip" aria-label="自学习词库核心指标">'
+        '<div class="metric">'
+        '<div class="metric-top"><span class="metric-label">待审核候选</span></div>'
+        f'<div class="metric-mid"><span class="metric-value">{cand_cnt}</span><span class="metric-unit">条</span></div>'
+        '<div class="metric-note">低置信度或单次命中待馆员确认</div>'
+        "</div>"
+        '<div class="metric">'
+        '<div class="metric-top"><span class="metric-label">已生效热加载</span></div>'
+        f'<div class="metric-mid"><span class="metric-value">{active_cnt}</span><span class="metric-unit">条</span></div>'
+        f'<div class="metric-note">对应 {len(templates)} 个可用回复模板</div>'
+        "</div>"
+        '<div class="metric">'
+        '<div class="metric-top"><span class="metric-label">累计前置命中</span></div>'
+        f'<div class="metric-mid"><span class="metric-value">{total_hits}</span><span class="metric-unit">次</span></div>'
+        '<div class="metric-note">零延迟直返，免调用决策模型</div>'
+        "</div>"
+        '<div class="metric">'
+        '<div class="metric-top"><span class="metric-label">已停用 / 拉黑</span></div>'
+        f'<div class="metric-mid"><span class="metric-value">{blocked_cnt}</span><span class="metric-unit">条</span></div>'
+        '<div class="metric-note">审计标误判自动熔断卸载</div>'
+        "</div>"
         "</section>"
     )
 
-    tabs = [
-        ("candidate", "待审核候选", cand_cnt),
+    view_tabs = [
+        ("by_template", "按模板分组", len(templates)),
+        ("list", "全部词条列表", total_all),
+    ]
+    view_links = []
+    for key, label, cnt in view_tabs:
+        cur = ' aria-current="page"' if key == safe_view else ""
+        href = f"/dashboard/admin/learned-rules?{_build_query(view=key)}"
+        view_links.append(
+            f'<a href="{href}"{cur}>{html.escape(label)} <span class="view-tab-count">{cnt}</span></a>'
+        )
+
+    status_tabs = [
+        ("all", "全部状态", total_all),
+        ("candidate", "待审核", cand_cnt),
         ("active", "已生效", active_cnt),
         ("revoked", "已停用", int(summary.get("revoked", 0))),
         ("denylisted", "已拉黑", int(summary.get("denylisted", 0))),
-        ("all", "全部", cand_cnt + active_cnt + blocked_cnt),
     ]
-    tab_links = []
-    for key, label, cnt in tabs:
-        cur_cls = "tab-link is-active" if key == safe_status else "tab-link"
-        tab_links.append(
-            f'<a class="{cur_cls}" href="/dashboard/admin/learned-rules?status={key}">'
-            f"{html.escape(label)} ({cnt})</a>"
+    status_links = []
+    for key, label, cnt in status_tabs:
+        cur = ' aria-current="page"' if key == safe_status else ""
+        href = f"/dashboard/admin/learned-rules?{_build_query(status=key)}"
+        status_links.append(
+            f'<a href="{href}"{cur}>{html.escape(label)} <span class="view-tab-count">{cnt}</span></a>'
         )
-    tabs_html = f'<nav class="tab-bar" aria-label="规则状态筛选">{"".join(tab_links)}</nav>'
 
-    if not rules:
-        table_html = '<div class="empty-state">当前筛选条件下暂无自学习规则记录。</div>'
-    else:
-        rows_html: list[str] = []
+    filter_select = (
+        '<form method="get" action="/dashboard/admin/learned-rules" class="learned-filter-form">'
+        f'<input type="hidden" name="view" value="{safe_view}">'
+        f'<input type="hidden" name="status" value="{safe_status}">'
+        f'<select name="target" aria-label="按目标模板筛选">{_render_target_options(templates, selected_key=valid_target_key, include_all=True)}</select>'
+        '<button type="submit" class="button button--quiet button--xs">筛选</button>'
+        "</form>"
+    )
+
+    toolbar_html = (
+        '<div class="learned-toolbar">'
+        f'<nav class="view-tabs" aria-label="词库视图切换">{"".join(view_links)}</nav>'
+        f"{filter_select}"
+        "</div>"
+        f'<nav class="view-tabs" aria-label="规则状态筛选">{"".join(status_links)}</nav>'
+    )
+
+    if safe_view == "by_template":
+        rules_by_key: dict[str, list[LearnedRule]] = {}
+        orphan_rules: list[LearnedRule] = []
         for rule in rules:
-            kind_label = _TARGET_KIND_LABELS.get(rule.target_kind, rule.target_kind)
-            st_label, st_cls = _STATUS_META.get(rule.status, (rule.status, "badge--muted"))
-            src_label = _SOURCE_LABELS.get(rule.source, rule.source)
-            conf_str = "-"
-            if rule.min_confidence is not None and rule.max_confidence is not None:
-                if abs(rule.max_confidence - rule.min_confidence) < 0.005:
-                    conf_str = f"{rule.max_confidence:.2f}"
-                else:
-                    conf_str = f"{rule.min_confidence:.2f}–{rule.max_confidence:.2f}"
-            target_display = (
-                f"{kind_label} · <code>{html.escape(rule.target_id)}</code>"
-                if rule.target_kind == "preset"
-                else kind_label
-            )
-            pattern_html = f"<code>{html.escape(rule.normalized_pattern)}</code>"
-            if rule.raw_example and rule.raw_example != rule.normalized_pattern:
-                pattern_html += f'<div class="muted-small">例：{html.escape(rule.raw_example)}</div>'
-            if rule.revoke_reason:
-                pattern_html += f'<div class="muted-small">原因：{html.escape(rule.revoke_reason)}</div>'
+            rkey = f"{rule.target_kind}:{rule.target_id}"
+            if rkey in template_map:
+                rules_by_key.setdefault(rkey, []).append(rule)
+            else:
+                orphan_rules.append(rule)
 
-            actions: list[str] = []
-            if rule.status in ("candidate", "revoked"):
-                actions.append(
-                    f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" style="display:inline">'
-                    f'<input type="hidden" name="return_status" value="{safe_status}">'
-                    '<button type="submit" class="button button--primary button--xs">批准生效</button>'
-                    "</form>"
-                )
-                actions.append(
-                    f'<details style="display:inline-block;margin-left:4px">'
-                    '<summary class="button button--xs">改正则/编辑</summary>'
-                    f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" class="inline-edit-form" style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">'
-                    f'<input type="hidden" name="return_status" value="{safe_status}">'
-                    '<select name="match_type" aria-label="匹配类型">'
-                    f'<option value="exact"{" selected" if rule.match_type == "exact" else ""}>精确整句</option>'
-                    f'<option value="regex"{" selected" if rule.match_type == "regex" else ""}>锚定正则 ^...$</option>'
-                    "</select>"
-                    f'<input type="text" name="normalized_pattern" value="{html.escape(rule.normalized_pattern)}" style="min-width:200px" required>'
-                    '<button type="submit" class="button button--primary button--xs">保存并生效</button>'
-                    "</form>"
-                    "</details>"
-                )
-                actions.append(
-                    f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/reject" style="display:inline;margin-left:4px">'
-                    f'<input type="hidden" name="return_status" value="{safe_status}">'
-                    '<button type="submit" class="button button--xs">拉黑</button>'
-                    "</form>"
-                )
-            elif rule.status == "active":
-                actions.append(
-                    f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/revoke" style="display:inline">'
-                    f'<input type="hidden" name="return_status" value="{safe_status}">'
-                    '<button type="submit" class="button button--xs">停用卸载</button>'
-                    "</form>"
-                )
-            elif rule.status == "denylisted":
-                actions.append(
-                    f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" style="display:inline">'
-                    f'<input type="hidden" name="return_status" value="{safe_status}">'
-                    '<button type="submit" class="button button--xs">重新启用</button>'
-                    "</form>"
-                )
-
-            rows_html.append(
-                "<tr>"
-                f"<td>#{rule.rule_id}</td>"
-                f"<td>{pattern_html}</td>"
-                f"<td>{target_display}</td>"
-                f"<td><code>{html.escape(rule.match_type)}</code></td>"
-                f"<td>{conf_str}</td>"
-                f"<td>{rule.distinct_readers_count}人 / {rule.capture_count}次</td>"
-                f"<td>{rule.hit_count}</td>"
-                f'<td><span class="badge {st_cls}">{html.escape(st_label)}</span>'
-                f'<div class="muted-small">{html.escape(src_label)}</div></td>'
-                f"<td>{''.join(actions)}</td>"
-                "</tr>"
-            )
-
-        table_html = (
-            '<div class="table-wrap"><table class="data-table">'
-            "<thead><tr>"
-            "<th>ID</th><th>表达 / 正则</th><th>目标分流</th><th>模式</th>"
-            "<th>置信度</th><th>捕获</th><th>命中</th><th>状态</th><th>操作</th>"
-            "</tr></thead>"
-            f"<tbody>{''.join(rows_html)}</tbody>"
-            "</table></div>"
+        visible_templates = (
+            [template_map[valid_target_key]]
+            if valid_target_key
+            else list(templates)
         )
+        # Prioritize templates that have pending candidates or learned rules, while still showing all templates.
+        if not valid_target_key:
+            visible_templates.sort(
+                key=lambda t: (
+                    0 if any(r.status == "candidate" for r in rules_by_key.get(t.target_key, ())) else 1,
+                    0 if rules_by_key.get(t.target_key) else 1,
+                    1 if t.is_builtin else 0,
+                    t.title,
+                )
+            )
+        cards: list[str] = []
+        if orphan_rules and not valid_target_key:
+            orphan_rows = "".join(
+                _render_rule_row(
+                    r,
+                    templates=templates,
+                    template_map=template_map,
+                    show_template_badge=True,
+                    return_query=return_query,
+                )
+                for r in orphan_rules
+            )
+            cards.append(
+                '<section class="panel panel--span-12">'
+                '<div class="panel-head"><div class="panel-head-title">'
+                '<span class="badge urgent">关联模板已下线</span>'
+                "<h2>待重绑定 / 清理词条</h2>"
+                "</div></div>"
+                '<p class="panel-note">以下词条指向的 1.* 固定模板已不存在，运行时已自动跳过，建议重新绑定到有效模板或停用。</p>'
+                f'<div class="learned-rule-list">{orphan_rows}</div>'
+                "</section>"
+            )
+        for tpl in visible_templates:
+            cards.append(
+                _render_template_card(
+                    tpl,
+                    rules=rules_by_key.get(tpl.target_key, ()),
+                    all_templates=templates,
+                    template_map=template_map,
+                    return_query=return_query,
+                )
+            )
+        body_html = f'<div class="dashboard-grid">{"".join(cards)}</div>'
+    else:
+        if not rules:
+            body_html = (
+                '<div class="dashboard-grid">'
+                '<section class="panel panel--span-12">'
+                '<p class="panel-note">当前筛选条件下暂无自学习词条记录。</p>'
+                "</section></div>"
+            )
+        else:
+            rows_html = "".join(
+                _render_rule_row(
+                    r,
+                    templates=templates,
+                    template_map=template_map,
+                    show_template_badge=True,
+                    return_query=return_query,
+                )
+                for r in rules
+            )
+            body_html = (
+                '<div class="dashboard-grid">'
+                '<section class="panel panel--span-12">'
+                f'<div class="learned-rule-list">{rows_html}</div>'
+                "</section></div>"
+            )
 
     cli_tip = (
-        '<p class="muted-small" style="margin-top:12px">'
-        "运行期规则实时热加载生效；如需将已生效词库回写至 <code>1.*.md</code> 模板别名与词库 JSON，可执行："
-        "<code>python -m support_backend export-learned-rules --dry-run</code>"
+        '<p class="learned-cli-footer">'
+        "回写命令：<code>python -m support_backend export-learned-rules --dry-run</code>"
+        "（可将已生效 1.* 词条同步回写至模板 <code>aliases</code> 与词库 JSON）"
         "</p>"
     )
 
-    return (
-        '<header class="page-head">'
-        "<div><h1>自学习词库</h1>"
-        '<p class="page-subtitle">高置信度且 ≥2 位独立读者命中自动生效；低置信度或单次命中进入候选池待馆员批准。分诊审计标为误判时自动熔断。</p>'
-        "</div></header>"
-        f"{notice_html}{kpi_html}"
-        f'<section class="card">{tabs_html}{table_html}{cli_tip}</section>'
-    )
+    return f"{notice_html}{metric_html}{toolbar_html}{body_html}{cli_tip}"

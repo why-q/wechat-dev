@@ -12,6 +12,7 @@ import unicodedata
 from typing import Any
 
 from .filters import (
+    GREETING_REPLY,
     _GREETING_EXACT_TOKENS,
     _INVALID_EXACT_TOKENS,
     _WECHAT_EMOJI_RE,
@@ -307,6 +308,107 @@ def build_preset_alias_owner_map(preset_catalog: PresetCatalog | None) -> dict[s
             if learned_key:
                 owners[learned_key] = preset.preset_id
     return owners
+
+
+_BUILTIN_VAGUE_COMPLAINT_PREVIEW = (
+    "非常抱歉给您带来不好的体验！您目前的描述较简略，暂无法定位具体问题。"
+    "欢迎补充具体情况，直接以「反馈：……」开头发送即可登记至服务台反馈看板……"
+)
+_BUILTIN_UNKNOWN_PREVIEW = (
+    "抱歉，我目前仅支持解答汕头大学图书馆相关业务咨询（如开闭馆时间、图书借还续借预约、空间与电子资源使用等）……"
+)
+_BUILTIN_INVALID_PREVIEW = "（静默入库审计，不向读者发送回复）"
+
+
+@dataclass(frozen=True, slots=True)
+class TargetTemplate:
+    """A concrete reply/routing template that learned keywords & regexes map to."""
+
+    target_kind: str
+    target_id: str
+    title: str
+    group_label: str
+    reply_preview: str
+    static_tokens: tuple[str, ...] = ()
+    is_builtin: bool = False
+
+    @property
+    def target_key(self) -> str:
+        return f"{self.target_kind}:{self.target_id}"
+
+
+def parse_target_key(raw_key: str) -> tuple[str, str]:
+    """Parse `<target_kind>:<target_id>` into validated `(target_kind, target_id)`."""
+    cleaned = str(raw_key or "").strip()
+    if ":" not in cleaned:
+        raise ValueError("invalid target_key")
+    kind, target_id = cleaned.split(":", 1)
+    clean_kind = kind.strip().lower()
+    clean_id = target_id.strip()
+    if clean_kind not in VALID_LEARNED_TARGET_KINDS or not clean_id:
+        raise ValueError("invalid target_key")
+    if clean_kind != "preset" and clean_id != clean_kind:
+        clean_id = clean_kind
+    return clean_kind, clean_id
+
+
+def build_target_template_registry(preset_catalog: PresetCatalog | None) -> list[TargetTemplate]:
+    """Build ordered list of all addressable templates (`1.*` presets + built-in fixed routes)."""
+    templates: list[TargetTemplate] = []
+    if preset_catalog is not None:
+        for preset in sorted(preset_catalog.presets, key=lambda p: (p.title, p.preset_id)):
+            templates.append(
+                TargetTemplate(
+                    target_kind="preset",
+                    target_id=preset.preset_id,
+                    title=preset.title,
+                    group_label="1. 固定答案模板",
+                    reply_preview=preset.body,
+                    static_tokens=tuple(preset.aliases),
+                    is_builtin=False,
+                )
+            )
+    templates.extend(
+        [
+            TargetTemplate(
+                target_kind="greeting",
+                target_id="greeting",
+                title="读者问候",
+                group_label="内置固定模板",
+                reply_preview=GREETING_REPLY,
+                static_tokens=tuple(sorted(_GREETING_EXACT_TOKENS)),
+                is_builtin=True,
+            ),
+            TargetTemplate(
+                target_kind="vague_complaint",
+                target_id="vague_complaint",
+                title="模糊抱怨引导",
+                group_label="内置固定模板",
+                reply_preview=_BUILTIN_VAGUE_COMPLAINT_PREVIEW,
+                static_tokens=(),
+                is_builtin=True,
+            ),
+            TargetTemplate(
+                target_kind="unknown",
+                target_id="unknown",
+                title="超出服务范围",
+                group_label="内置固定模板",
+                reply_preview=_BUILTIN_UNKNOWN_PREVIEW,
+                static_tokens=(),
+                is_builtin=True,
+            ),
+            TargetTemplate(
+                target_kind="invalid",
+                target_id="invalid",
+                title="纯噪音 / 致谢忽略",
+                group_label="内置过滤规则",
+                reply_preview=_BUILTIN_INVALID_PREVIEW,
+                static_tokens=tuple(sorted(_INVALID_EXACT_TOKENS)),
+                is_builtin=True,
+            ),
+        ]
+    )
+    return templates
 
 
 def export_learned_rules(
