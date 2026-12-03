@@ -5,11 +5,16 @@ from __future__ import annotations
 import asyncio
 import base64
 from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest import mock
 from urllib.parse import urlencode
 
 from fastapi import FastAPI
 import httpx
 
+import support_backend.dashboard as dashboard_module
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
 from support_backend.filters import classify_message
@@ -317,3 +322,272 @@ def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(tmp
         asyncio.run(scenario())
     finally:
         store.close()
+
+
+class LearnedTemplatePresetEditRollbackTests(unittest.TestCase):
+    """Regression tests for locking, rollback, and OSError handling in preset template edit."""
+
+    def _make_two_preset_app(self, tmp_path: Path):
+        app, store, responder = _build_app(tmp_path)
+        assert responder.corpus_dir is not None
+        assert responder.dynamic_presets_dir is not None
+        write_dynamic_preset(
+            responder.corpus_dir,
+            preset_id="preset_book_renew",
+            title="图书续借",
+            aliases=["图书续借"],
+            applicability="普通图书续借说明",
+            body="可在微信公众号菜单自助续借一次。",
+        )
+        responder.reload_presets()
+        headers_get = {"Authorization": _basic_auth("admin", "secret-admin-password-123")}
+        headers_post = {
+            **headers_get,
+            "Origin": "https://dashboard.example.test",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        return app, store, responder, headers_get, headers_post
+
+    def test_alias_collision_rolls_back_fresh_and_existing_dynamic_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, store, responder, _, headers_post = self._make_two_preset_app(Path(td))
+            corpus_dir = responder.corpus_dir
+            dynamic_dir = responder.dynamic_presets_dir
+            assert corpus_dir is not None and dynamic_dir is not None
+
+            async def scenario() -> None:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="https://dashboard.example.test",
+                    follow_redirects=False,
+                ) as client:
+                    # 1) Fresh dynamic overlay with colliding alias -> conflict & no stray 1.*.md left on disk.
+                    resp_conflict = await client.post(
+                        "/dashboard/admin/learned-rules/templates/edit",
+                        headers=headers_post,
+                        content=urlencode(
+                            {
+                                "target_key": "preset:preset_book_renew",
+                                "title": "图书续借",
+                                "applicability": "普通图书续借说明",
+                                "aliases": "图书续借\n开馆时间",
+                                "body": "冲突内容不应落盘。",
+                            }
+                        ),
+                    )
+                    self.assertEqual(resp_conflict.status_code, 303)
+                    self.assertIn("result=conflict", resp_conflict.headers["location"])
+                    self.assertEqual(list(dynamic_dir.glob("1.*.md")) if dynamic_dir.is_dir() else [], [])
+                    reloaded = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_dir)
+                    self.assertEqual(reloaded.match_exact("开馆时间").preset_id, "preset_opening_hours")
+                    self.assertEqual(reloaded.match_exact("图书续借").preset_id, "preset_book_renew")
+
+                    # 2) Valid edit creates an existing dynamic overlay.
+                    resp_ok = await client.post(
+                        "/dashboard/admin/learned-rules/templates/edit",
+                        headers=headers_post,
+                        content=urlencode(
+                            {
+                                "target_key": "preset:preset_book_renew",
+                                "title": "图书续借",
+                                "applicability": "普通图书续借说明",
+                                "aliases": "图书续借\n怎么续借",
+                                "body": "初版动态续借说明。",
+                            }
+                        ),
+                    )
+                    self.assertEqual(resp_ok.status_code, 303)
+                    self.assertIn("result=tpl-saved", resp_ok.headers["location"])
+                    orig_file = dynamic_dir / "1. 图书续借.md"
+                    self.assertTrue(orig_file.is_file())
+                    orig_content = orig_file.read_text(encoding="utf-8")
+
+                    # 3) Conflicting edit with title rename -> restores previous file & deletes renamed file.
+                    resp_rename_conflict = await client.post(
+                        "/dashboard/admin/learned-rules/templates/edit",
+                        headers=headers_post,
+                        content=urlencode(
+                            {
+                                "target_key": "preset:preset_book_renew",
+                                "title": "续借新标题",
+                                "applicability": "普通图书续借说明",
+                                "aliases": "图书续借\n开馆时间",
+                                "body": "改名且冲突的内容不应残留。",
+                            }
+                        ),
+                    )
+                    self.assertEqual(resp_rename_conflict.status_code, 303)
+                    self.assertIn("result=conflict", resp_rename_conflict.headers["location"])
+                    self.assertFalse((dynamic_dir / "1. 续借新标题.md").exists())
+                    self.assertTrue(orig_file.is_file())
+                    self.assertEqual(orig_file.read_text(encoding="utf-8"), orig_content)
+                    reloaded_after = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_dir)
+                    renew = reloaded_after.get_by_id("preset_book_renew")
+                    self.assertIsNotNone(renew)
+                    self.assertEqual(renew.body, "初版动态续借说明。")
+
+            try:
+                asyncio.run(scenario())
+            finally:
+                store.close()
+
+    def test_oserror_redirects_to_write_error_and_rolls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, store, responder, headers_get, headers_post = self._make_two_preset_app(Path(td))
+            corpus_dir = responder.corpus_dir
+            dynamic_dir = responder.dynamic_presets_dir
+            assert corpus_dir is not None and dynamic_dir is not None
+
+            async def scenario() -> None:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="https://dashboard.example.test",
+                    follow_redirects=False,
+                ) as client:
+                    # 1) OSError in write_dynamic_preset -> 303 result=write-error (never 500) + readable notice.
+                    with mock.patch.object(
+                        dashboard_module, "write_dynamic_preset", side_effect=OSError("disk full")
+                    ):
+                        resp_write_err = await client.post(
+                            "/dashboard/admin/learned-rules/templates/edit",
+                            headers=headers_post,
+                            content=urlencode(
+                                {
+                                    "target_key": "preset:preset_book_renew",
+                                    "title": "图书续借",
+                                    "aliases": "图书续借",
+                                    "body": "写入失败测试正文。",
+                                }
+                            ),
+                        )
+                    self.assertEqual(resp_write_err.status_code, 303)
+                    self.assertIn("result=write-error", resp_write_err.headers["location"])
+                    notice_page = await client.get(resp_write_err.headers["location"], headers=headers_get)
+                    self.assertEqual(notice_page.status_code, 200)
+                    self.assertIn("写入动态模板文件失败", notice_page.text)
+
+                    # 2) OSError during reload_presets after write -> rolls back newly written file.
+                    with mock.patch.object(
+                        responder, "reload_presets", side_effect=OSError("io failure")
+                    ):
+                        resp_reload_err = await client.post(
+                            "/dashboard/admin/learned-rules/templates/edit",
+                            headers=headers_post,
+                            content=urlencode(
+                                {
+                                    "target_key": "preset:preset_book_renew",
+                                    "title": "图书续借",
+                                    "aliases": "图书续借",
+                                    "body": "重载失败后应回滚。",
+                                }
+                            ),
+                        )
+                    self.assertEqual(resp_reload_err.status_code, 303)
+                    self.assertIn("result=write-error", resp_reload_err.headers["location"])
+                    self.assertEqual(list(dynamic_dir.glob("1.*.md")) if dynamic_dir.is_dir() else [], [])
+                    reloaded = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_dir)
+                    self.assertEqual(
+                        reloaded.get_by_id("preset_book_renew").body,
+                        "可在微信公众号菜单自助续借一次。",
+                    )
+
+            try:
+                asyncio.run(scenario())
+            finally:
+                store.close()
+
+    def test_preset_template_edit_serializes_with_preset_publish_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, store, _, _, headers_post = self._make_two_preset_app(Path(td))
+            learned_entered = threading.Event()
+            release_learned = threading.Event()
+            rag_edit_entered = threading.Event()
+            real_write = dashboard_module.write_dynamic_preset
+            real_rag_save = dashboard_module.save_edited_preset_markdown
+
+            def blocking_write(*args, **kwargs):
+                learned_entered.set()
+                release_learned.wait(timeout=3.0)
+                return real_write(*args, **kwargs)
+
+            def tracked_rag_save(*args, **kwargs):
+                rag_edit_entered.set()
+                return real_rag_save(*args, **kwargs)
+
+            async def scenario() -> None:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="https://dashboard.example.test",
+                    follow_redirects=False,
+                ) as client:
+                    with (
+                        mock.patch.object(dashboard_module, "write_dynamic_preset", side_effect=blocking_write),
+                        mock.patch.object(dashboard_module, "save_edited_preset_markdown", side_effect=tracked_rag_save),
+                    ):
+                        task1 = asyncio.create_task(
+                            client.post(
+                                "/dashboard/admin/learned-rules/templates/edit",
+                                headers=headers_post,
+                                content=urlencode(
+                                    {
+                                        "target_key": "preset:preset_book_renew",
+                                        "title": "图书续借",
+                                        "aliases": "图书续借",
+                                        "body": "并发编辑测试续借正文。",
+                                    }
+                                ),
+                            )
+                        )
+                        try:
+                            for _ in range(200):
+                                if learned_entered.is_set():
+                                    break
+                                await asyncio.sleep(0.01)
+                            self.assertTrue(learned_entered.is_set())
+
+                            task2 = asyncio.create_task(
+                                client.post(
+                                    "/dashboard/admin/rag/presets/edit",
+                                    headers=headers_post,
+                                    content=urlencode(
+                                        {
+                                            "preset_id": "preset_opening_hours",
+                                            "tab": "presets",
+                                            "action": "save",
+                                            "markdown_content": (
+                                                '---\n'
+                                                'id: "preset_opening_hours"\n'
+                                                'title: "开馆时间"\n'
+                                                'aliases:\n'
+                                                '  - "开馆时间"\n'
+                                                'applicability: "常规开馆时间"\n'
+                                                '---\n'
+                                                '每天 8:00-22:30 开放。\n'
+                                            ),
+                                        }
+                                    ),
+                                )
+                            )
+                            await asyncio.sleep(0.08)
+                            self.assertFalse(
+                                rag_edit_entered.is_set(),
+                                "admin_rag_edit_preset_submit entered critical section while learned preset edit held write",
+                            )
+                        finally:
+                            release_learned.set()
+                        resp1, resp2 = await asyncio.gather(task1, task2)
+
+                    self.assertEqual(resp1.status_code, 303)
+                    self.assertIn("result=tpl-saved", resp1.headers["location"])
+                    self.assertEqual(resp2.status_code, 303)
+                    self.assertIn("result=preset-saved", resp2.headers["location"])
+                    self.assertTrue(rag_edit_entered.is_set())
+
+            try:
+                asyncio.run(scenario())
+            finally:
+                release_learned.set()
+                store.close()

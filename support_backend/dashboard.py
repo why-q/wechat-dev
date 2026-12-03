@@ -5496,36 +5496,60 @@ def create_dashboard_router(
             return _redirect_learned(ret_query, "tpl-saved")
 
         if target_kind == "preset":
-            preset_catalog = getattr(responder, "preset_catalog", None) if responder is not None else None
-            existing = preset_catalog.get_by_id(target_id) if preset_catalog is not None else None
-            if existing is None:
-                return _redirect_learned(ret_query, "missing-preset")
-            dynamic_dir = _dynamic_presets_dir(request, store)
-            if dynamic_dir is None:
-                return _redirect_learned(ret_query, "tpl-no-dir")
-            title = form.get("title", "").strip() or existing.title
-            applicability = form.get("applicability", "").strip()
-            raw_aliases = form.get("aliases", "")
-            aliases = [
-                line.strip()
-                for line in raw_aliases.replace("\r\n", "\n").split("\n")
-                if line.strip()
-            ]
-            try:
-                await asyncio.to_thread(
-                    write_dynamic_preset,
-                    dynamic_dir,
-                    preset_id=existing.preset_id,
-                    title=title,
-                    aliases=aliases,
-                    applicability=applicability,
-                    body=body,
-                )
-                if responder is not None and hasattr(responder, "reload_presets"):
-                    await asyncio.to_thread(responder.reload_presets)
-            except ValueError:
-                return _redirect_learned(ret_query, "conflict")
-            return _redirect_learned(ret_query, "tpl-saved")
+            async with preset_publish_lock:
+                preset_catalog = getattr(responder, "preset_catalog", None) if responder is not None else None
+                existing = preset_catalog.get_by_id(target_id) if preset_catalog is not None else None
+                if existing is None:
+                    return _redirect_learned(ret_query, "missing-preset")
+                corpus_dir, _, dynamic_dir, _, _, _ = _rag_paths_from_request(request, store)
+                if dynamic_dir is None:
+                    return _redirect_learned(ret_query, "tpl-no-dir")
+                title = form.get("title", "").strip() or existing.title
+                applicability = form.get("applicability", "").strip()
+                raw_aliases = form.get("aliases", "")
+                aliases = [
+                    line.strip()
+                    for line in raw_aliases.replace("\r\n", "\n").split("\n")
+                    if line.strip()
+                ]
+                try:
+                    snapshot = await asyncio.to_thread(
+                        snapshot_dynamic_preset_files,
+                        dynamic_dir,
+                        existing.preset_id,
+                    )
+                except OSError:
+                    return _redirect_learned(ret_query, "write-error")
+                written_path: Path | None = None
+                try:
+                    written_path = await asyncio.to_thread(
+                        write_dynamic_preset,
+                        dynamic_dir,
+                        preset_id=existing.preset_id,
+                        title=title,
+                        aliases=aliases,
+                        applicability=applicability,
+                        body=body,
+                    )
+                    await asyncio.to_thread(PresetCatalog.from_corpus_dirs, corpus_dir, dynamic_dir)
+                    if responder is not None and hasattr(responder, "reload_presets"):
+                        await asyncio.to_thread(responder.reload_presets)
+                except (ValueError, OSError) as exc:
+                    try:
+                        await asyncio.to_thread(
+                            restore_dynamic_preset_files,
+                            dynamic_dir,
+                            existing.preset_id,
+                            snapshot,
+                            written_path,
+                        )
+                    except OSError:
+                        pass
+                    return _redirect_learned(
+                        ret_query,
+                        "conflict" if isinstance(exc, ValueError) else "write-error",
+                    )
+                return _redirect_learned(ret_query, "tpl-saved")
 
         return _redirect_learned(ret_query, "invalid")
 
