@@ -40,6 +40,7 @@
 | 2026-11-30 | 定稿「阅览室」视觉与自托管宋体子集；因微信文章接口覆盖受限，将采集切换为 Obsidian Web Clipper + 本地清洗并上线 `/dashboard/admin/rag` 四层资产管理与索引热重载；落地 60 题三层评测引擎与 `/dashboard/eval`；落地 `models.json` 多提供商主备链与 `/dashboard/admin/models`；上线 8 项内置依赖监控页与浏览器桌面通知。 | [dashboard.md](docs/dashboard.md)、[knowledge-sync.md](docs/knowledge-sync.md)、[evaluation.md](docs/evaluation.md)、[model-config.md](docs/model-config.md)、[observability.md](docs/observability.md) |
 | 2026-12-01 | 完成全仓审计与多轮独立 Review 集中加固（Token 拆分、SSRF/防爆破、JSONL 去正文、紧急求助「硬正则 + 语义路由」、72h 已结工单语义续聊、索引与并发修复）；上线四级脱敏运行日志页 `/dashboard/admin/logs` 及导出；落地提供商并发闸门、瞬态退避与精准错误码透出。 | [architecture.md](docs/architecture.md)、[observability.md](docs/observability.md)、[model-config.md](docs/model-config.md) |
 | 2026-12-02 | 打通 `openai_responses` 协议并将模型配置彻底收口至 `models.json`（`build-index --models-config`）；开放馆员只读监控与服务宕机浏览器通知；拆分 `greeting` 问候与 `vague_complaint` 模糊抱怨路由；完成五处 Fallback 链路加固（出站重试补单、Tier 2 紧急出口、单候选退避、云托管三败兜底、崩溃建单补发）；精简整理全仓文档体系。 | [model-config.md](docs/model-config.md)、[architecture.md](docs/architecture.md) |
+| 2026-12-03 | 落地反馈增强自学习词库闭环（`SCHEMA_VERSION = 8`、`learned_routing_rules`）：支持 `preset`/`greeting`/`vague_complaint`/`unknown`/`invalid` 全量覆盖、高置信度且 ≥2 独立读者自动热加载、低置信度入 `/dashboard/admin/learned-rules` 馆员批准/转锚定正则、分诊审计标误判自动熔断热卸载，并提供 `export-learned-rules` CLI 回写 `1.*.md` 别名与词库 JSON。 | [feedback-enhancement-plan.md](docs/feedback-enhancement-plan.md) |
 
 ## 参考资料
 

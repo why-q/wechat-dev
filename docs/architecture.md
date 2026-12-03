@@ -80,7 +80,7 @@ flowchart TD
 - **微信直连重试与补单**：`_WeChatDirectClient.send_text` 遇瞬态网络/超时重试 1 次（`0.5s`），遇 token 失效（`40001`/`40014`/`42001`）自动刷新重发；自动问答出站失败且无关联工单时自动补建 `staff_todo`（不二次发信防循环）。
 - **灰度控制与额度**：`SUPPORT_AUTO_REPLY_ENABLED=true` 且 `SUPPORT_AUTO_REPLY_ALLOWLIST` 或 `SUPPORT_GRAY_ENROLL_KEYWORD` 任一非空时，仅白名单（静态 + 动态入组）实发 `custom/send`，其余读者记为 `outbound_replies(status='shadow')`。微信服务号 48h 内 `custom/send` 限 5 条，单条上限 1800 UTF-8 字节。
 
-## 5. SQLite 存储与留存（`SCHEMA_VERSION = 7`）
+## 5. SQLite 存储与留存（`SCHEMA_VERSION = 8`）
 
 默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）：
 
@@ -96,5 +96,6 @@ flowchart TD
 | `auto_reply_allowlist` | 动态灰度白名单 |
 | `dashboard_users` / `dashboard_sessions` | 馆员独立账号、权限位与会话 |
 | `preset_drafts` | `1.*` 标准模板草稿与双审记录（带乐观锁） |
+| `learned_routing_rules` | 决策分流反馈增强自学习词库（候选池、自动/人工晋升、命中统计与误判熔断） |
 | `service_health_checks` | 服务与外部 API 探活历史（默认留存 14 天） |
 | `system_logs` | 四级结构化脱敏运行日志（默认留存 7 天 / `debug` 3 天） |
