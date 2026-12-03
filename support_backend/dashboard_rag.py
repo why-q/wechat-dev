@@ -657,9 +657,37 @@ RAG_DOCS_EXTRA_CSS: str = """
 .rag-delete-confirm > summary {
   list-style: none;
   cursor: pointer;
-  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--rust-border);
+  border-radius: var(--radius-small);
+  background: var(--surface);
   color: var(--rust);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
   white-space: nowrap;
+  user-select: none;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
+}
+
+.rag-delete-confirm > summary:hover,
+.rag-delete-confirm > summary:focus-visible {
+  background: var(--rust-soft);
+  border-color: var(--rust);
+}
+
+.rag-delete-confirm > summary:focus-visible {
+  outline: 2px solid var(--rust);
+  outline-offset: 2px;
+}
+
+.rag-delete-confirm[open] > summary {
+  background: var(--rust-soft);
+  border-color: var(--rust);
 }
 
 .rag-delete-confirm > summary::-webkit-details-marker {
@@ -2731,7 +2759,7 @@ def render_admin_rag_page(
                 '<form method="post" action="/dashboard/admin/rag/dynamic/delete">'
                 f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
                 f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<button class="button button--danger" type="submit">确认移除并重建索引</button>'
+                '<button class="button button--danger button--xs" type="submit">确认移除并重建索引</button>'
                 "</form>"
                 "</details>"
                 if doc.is_dynamic
@@ -2783,7 +2811,7 @@ def render_admin_rag_page(
             '<summary>批量移除<span class="rag-batch-selected-count"></span></summary>'
             '<form id="rag-tier2-batch-form" method="post" action="/dashboard/admin/rag/dynamic/delete-batch">'
             f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-            '<button id="rag-tier2-batch-submit" class="button button--danger rag-batch-action-btn" type="submit">确认批量移除并重建索引</button>'
+            '<button id="rag-tier2-batch-submit" class="button button--danger button--xs rag-batch-action-btn" type="submit">确认批量移除并重建索引</button>'
             "</form>"
             "</details>"
             "</div>"
@@ -2884,7 +2912,7 @@ def render_admin_rag_page(
                 '<form method="post" action="/dashboard/admin/rag/dynamic/delete">'
                 f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
                 f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<button class="button button--danger" type="submit">确认移除</button>'
+                '<button class="button button--danger button--xs" type="submit">确认移除</button>'
                 "</form>"
                 "</details>"
                 if doc.is_dynamic
@@ -2933,7 +2961,7 @@ def render_admin_rag_page(
             '<summary>批量移除<span class="rag-batch-selected-count"></span></summary>'
             '<form id="rag-background-batch-form" method="post" action="/dashboard/admin/rag/dynamic/delete-batch">'
             f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-            '<button id="rag-background-batch-submit" class="button button--danger rag-batch-action-btn" type="submit">确认批量移除</button>'
+            '<button id="rag-background-batch-submit" class="button button--danger button--xs rag-batch-action-btn" type="submit">确认批量移除</button>'
             "</form>"
             "</details>"
             "</div>"
@@ -2990,7 +3018,7 @@ def render_admin_rag_page(
                 '<form method="post" action="/dashboard/admin/rag/staged/delete">'
                 f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
                 f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<button class="button button--danger" type="submit">确认移除</button>'
+                '<button class="button button--danger button--xs" type="submit">确认移除</button>'
                 "</form>"
                 "</details>"
             )
@@ -3061,7 +3089,7 @@ def render_admin_rag_page(
             '<summary>批量移除<span class="rag-staged-selected-count rag-batch-selected-count"></span></summary>'
             '<form id="rag-staged-batch-form" method="post" action="/dashboard/admin/rag/staged/delete-batch">'
             f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-            '<button id="rag-staged-batch-submit" class="button button--danger rag-batch-action-btn" type="submit">确认批量移除</button>'
+            '<button id="rag-staged-batch-submit" class="button button--danger button--xs rag-batch-action-btn" type="submit">确认批量移除</button>'
             "</form>"
             "</details>"
             "</div>"

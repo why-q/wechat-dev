@@ -1362,10 +1362,12 @@ class DashboardRagTests(unittest.TestCase):
         promote_pos = page.text.index('class="rag-promote-menu"')
         row_remove_pos = page.text.index("<summary>移除</summary>")
         self.assertLess(promote_pos, row_remove_pos)
-        # CSS pins .rag-row-actions to the far right and keeps .rag-doc-title-group flexible.
+        # CSS pins .rag-row-actions to the far right and styles remove trigger as red-bordered xs button.
         self.assertIn("margin-left: auto;", RAG_DOCS_EXTRA_CSS)
         self.assertIn("justify-content: flex-end;", RAG_DOCS_EXTRA_CSS)
         self.assertIn("flex: 1 1 0;", RAG_DOCS_EXTRA_CSS)
+        self.assertIn("border: 1px solid var(--rust-border);", RAG_DOCS_EXTRA_CSS)
+        self.assertIn("min-height: 28px;", RAG_DOCS_EXTRA_CSS)
 
 
 if __name__ == "__main__":
