@@ -36,7 +36,13 @@
   2. **服务宕机告警**（`after_monitor_id` -> `monitor_alerts`）：仅在内置依赖首次转入 `down` 且无备用模型候选兜底时触发，跳转 `/dashboard/admin/monitor`。
 - **前端体验**：侧边栏常驻通知开关与测试按钮；支持 `Notification` API 时弹窗（紧急项 `requireInteraction: true`），不支持或被拒时降级为页内 Toast 与侧边栏待办角标；通过 `localStorage` + `tag` 实现多标签去重与游标防倒退，点击直达对应工单并自动展开。
 
-## 5. 「阅览室」视觉规范与宋体子集
+## 5. 实时消息分流航图（`dashboard_flow.py`）
+
+- **位置与权限**：内嵌于管理员 `/dashboard/admin`（「服务总览」首屏主视觉），配合 `GET /dashboard/admin/flow/feed`（仅管理员可访问、`Cache-Control: no-store`、严格脱敏不返回 OpenID 与 `account_id`）执行 2.5 秒双游标（`after_seq` + `after_run_id`）增量雷达轮询。
+- **航图结构与动态效果**：采用阅览室航空航图视觉（自适应白天/黑夜/系统主题与 `prefers-reduced-motion`），以 5 个空域扇区 + 6 个中继节点（`微信入站`、`前置过滤`、`合批调度`、`Tier 1a 快道`、`Tier 1b 决策`、`Tier 2 RAG`）+ 7 个处理方法闸口（`G1 静默过滤/结案` ～ `G7 紧急热线直通`）呈现完整分流拓扑。每条入站消息以带呼号标签的矢量航机沿贝塞尔航路动态飞行并留下航迹尾流与节点雷达脉冲；在途批次在 `合批调度` / `Tier 1b` 盘旋待命，分诊完成后自动离轨落地至目标处理闸口。
+- **交互能力**：支持实时追踪开关、点击任意节点/闸口高亮并筛选关联航路、点击下方「最近进港消息（航班动态）」任意行单机重放并查看遥测详情及直达运行日志/关联工单、一键「重放最近」与 7 闸口「模拟试飞」（不写库），以及全屏雷达聚焦视图。
+
+## 6. 「阅览室」视觉规范与宋体子集
 
 - **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`228px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
 - **样式与字体挂载**：样式位于 [docs/dashboard-demo/dashboard.css](dashboard-demo/dashboard.css)，自托管 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）位于 `docs/dashboard-demo/fonts/`，由 `wechat-relay.service` 只读挂载至 `/srv/wechat-relay/`。动态读者文本强制使用无衬线字体，避免缺字混排。

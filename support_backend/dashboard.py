@@ -42,6 +42,14 @@ from .auth import (
 )
 from .dashboard_charts import render_admin_overview
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
+from .dashboard_flow import (
+    FLOW_EXTRA_CSS,
+    FLOW_FEED_PATH,
+    FLOW_SCRIPT,
+    FLOW_SCRIPT_SHA256,
+    build_flow_feed_payload,
+    render_flow_radar_panel,
+)
 from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
 from .dashboard_learned import (
     LEARNED_RESULT_NOTICES as _LEARNED_RESULT_NOTICES,
@@ -974,7 +982,14 @@ def _csp_headers(*script_hashes: str) -> dict[str, str]:
 
 _THEME_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256)
 _PAGE_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256)
-_ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
+_ADMIN_SECURITY_HEADERS = _csp_headers(
+    _THEME_SCRIPT_SHA256,
+    _SOFT_NAV_SCRIPT_SHA256,
+    NOTICE_TOAST_SCRIPT_SHA256,
+    NOTIFICATION_SCRIPT_SHA256,
+    _ADMIN_SCRIPT_SHA256,
+    FLOW_SCRIPT_SHA256,
+)
 _LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
 _EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
 _RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
@@ -1876,6 +1891,7 @@ def _page_frame(
     current_path: str = "/dashboard/librarian",
     open_case_counts: Mapping[str, int] | None = None,
 ) -> str:
+    extra_scripts: Sequence[str] = (),
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
         nav_items.append(("librarian", "/dashboard/librarian", "馆员工作台"))
@@ -1936,6 +1952,9 @@ def _page_frame(
         render_notification_sidebar_control(open_count=open_count, emergency_count=emergency_count)
         if can_notify
         else ""
+    for extra_script in extra_scripts:
+        if extra_script:
+            script_parts.append(f"<script>{extra_script}</script>")
     )
     notif_toasts_html = render_notification_toast_region()
     user_label = principal.display_name or principal.username
@@ -2204,12 +2223,17 @@ def _admin_dashboard(
     snapshot = str(analytics.get("snapshot_at_utc8") or "")
     main = (
         _compact_page_head(
+    flow_payload = build_flow_feed_payload(store.list_flow_events(limit=24, include_content=True))
             title="服务总览",
             subtitle=f"近 7 日 {date_range}",
             snapshot=snapshot,
         )
         + render_notice_html(notice)
-        + render_admin_overview(analytics, reply_mode_text=_reply_mode(pipeline))
+        + render_admin_overview(
+            analytics,
+            reply_mode_text=_reply_mode(pipeline),
+            flow_panel_html=render_flow_radar_panel(flow_payload),
+        )
         + _admin_allowlist_panel(store, pipeline, metrics)
     )
     return _page_frame(
@@ -2223,6 +2247,8 @@ def _admin_dashboard(
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_cases"), store),
     )
 
+        extra_scripts=(FLOW_SCRIPT,),
+        extra_css=FLOW_EXTRA_CSS,
 
 def _librarian_dashboard(
     pipeline: object,
@@ -3937,6 +3963,30 @@ def create_dashboard_router(
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
+    @router.get(FLOW_FEED_PATH)
+    async def admin_flow_feed(request: Request) -> Response:
+        _, error = await _auth(request, require_admin=True)
+        if error is not None:
+            return error
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        after_seq = _parse_optional_log_int(request.query_params.get("after_seq"), allow_zero=True)
+        after_run_id = _parse_optional_log_int(request.query_params.get("after_run_id"), allow_zero=True)
+        raw_limit = _parse_optional_log_int(request.query_params.get("limit"))
+        limit = max(1, min(raw_limit if raw_limit is not None else 24, 40))
+        raw_flow = await asyncio.to_thread(
+            store.list_flow_events,
+            after_seq=after_seq,
+            after_run_id=after_run_id,
+            limit=limit,
+            include_content=True,
+        )
+        return JSONResponse(
+            build_flow_feed_payload(raw_flow),
+            headers=_SECURITY_HEADERS,
+        )
+
         store = _store_from_request(request)
         corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, active_index_dir, _, staged_dir = (
             _rag_paths_from_request(request, store)
