@@ -64,6 +64,7 @@ class SupportPipeline:
         commit_handler: CommitHandlerHook | None = None,
         on_batch_flushed: BatchFlushedHook | None = None,
         on_purge: OnPurgeHook | None = None,
+        responder: Any = None,
         purge_interval_seconds: float = 3600.0,
         poll_interval_seconds: float = 0.25,
         stale_recovery_interval_seconds: float = 30.0,
@@ -86,6 +87,7 @@ class SupportPipeline:
         self.commit_handler = commit_handler
         self.on_batch_flushed = on_batch_flushed
         self.on_purge = on_purge
+        self.responder = responder if responder is not None else getattr(triage_fn, "__self__", None)
         self.purge_interval_seconds = float(purge_interval_seconds)
         self.poll_interval_seconds = max(0.01, float(poll_interval_seconds))
         self.stale_recovery_interval_seconds = max(0.0, float(stale_recovery_interval_seconds))
@@ -340,13 +342,34 @@ class SupportPipeline:
         content = payload.get("content") if isinstance(payload.get("content"), str) else ""
         event = payload.get("event") if isinstance(payload.get("event"), str) else ""
         reader_id = payload.get("from_user") if isinstance(payload.get("from_user"), str) else ""
+        extra_greetings: frozenset[str] = frozenset()
+        extra_invalids: frozenset[str] = frozenset()
+        if self.responder is not None and hasattr(self.responder, "get_learned_filter_tokens"):
+            try:
+                extra_greetings, extra_invalids = self.responder.get_learned_filter_tokens()
+            except Exception:
+                extra_greetings, extra_invalids = frozenset(), frozenset()
         decision = classify_message(
             msg_type=msg_type,
             content=content,
             event=event,
             gray_enroll_keyword=self.gray_enroll_keyword,
+            extra_greeting_tokens=extra_greetings,
+            extra_invalid_tokens=extra_invalids,
         )
         result = self.store.ingest_event(payload, decision, client_ip=client_ip)
+        if (
+            not result.duplicate
+            and decision.reason in ("learned_greeting", "learned_invalid")
+            and self.responder is not None
+            and hasattr(self.responder, "match_learned_filter_rule")
+        ):
+            try:
+                matched_id = self.responder.match_learned_filter_rule(decision.category, content)
+                if matched_id is not None:
+                    self.store.record_learned_rule_hit(matched_id)
+            except Exception:
+                pass
         safe_reason = _safe_token(result.filter_decision.reason) or "-"
         batch_id = result.batch.batch_id if result.batch is not None else None
         reader_hash = mask_reader_id(reader_id)

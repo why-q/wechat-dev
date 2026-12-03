@@ -21,6 +21,15 @@ from .knowledge import (
     Tier2KnowledgeResponder,
     strip_model_urls,
 )
+from .learned_rules import (
+    DEFAULT_LEARN_AUTO_MIN_CONFIDENCE,
+    DEFAULT_LEARN_AUTO_MIN_READERS,
+    DEFAULT_LEARN_AUTO_PRESET_ROUTE_MIN_CONFIDENCE,
+    LearnedRuleMatcher,
+    build_preset_alias_owner_map,
+    hash_reader_for_quorum,
+    validate_exact_candidate,
+)
 from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_TIER1_DECISION
 from .presets import PresetCatalog
@@ -107,6 +116,9 @@ class TriagePlan:
     allow_closed_case_reopen: bool = True
     decision_error_code: str = ""
     tier2_error_code: str = ""
+    learned_rule_id: int | None = None
+    route_confidence: float | None = None
+    decision_has_active_case: bool = False
 
 
 class SupportResponder:
@@ -135,6 +147,11 @@ class SupportResponder:
         runtime_index_dir: Path | None = None,
         baseline_index_dir: Path | None = None,
         tier2_enabled: bool = True,
+        auto_learn_enabled: bool = True,
+        learn_auto_min_confidence: float = DEFAULT_LEARN_AUTO_MIN_CONFIDENCE,
+        learn_auto_preset_route_min_confidence: float = DEFAULT_LEARN_AUTO_PRESET_ROUTE_MIN_CONFIDENCE,
+        learn_auto_min_readers: int = DEFAULT_LEARN_AUTO_MIN_READERS,
+        gray_enroll_keyword: str = "",
     ) -> None:
         self.store = store
         self.preset_catalog = preset_catalog
@@ -168,8 +185,19 @@ class SupportResponder:
         self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir is not None else None
         self.baseline_index_dir = Path(baseline_index_dir) if baseline_index_dir is not None else None
         self.tier2_enabled = bool(tier2_enabled)
+        self.auto_learn_enabled = bool(auto_learn_enabled)
+        self.learn_auto_min_confidence = float(learn_auto_min_confidence)
+        self.learn_auto_preset_route_min_confidence = float(learn_auto_preset_route_min_confidence)
+        self.learn_auto_min_readers = max(1, int(learn_auto_min_readers))
+        self.gray_enroll_keyword = str(gray_enroll_keyword or "").strip()
         self._preset_lock = threading.RLock()
+        self._learned_lock = threading.RLock()
         self._knowledge_lock = threading.Lock()
+        try:
+            initial_learned = store.list_active_learned_rules()
+        except Exception:
+            initial_learned = []
+        self.learned_rule_matcher = LearnedRuleMatcher(initial_learned)
 
     @property
     def has_decision_router(self) -> bool:
@@ -256,6 +284,32 @@ class SupportResponder:
             self.preset_catalog = new_catalog
             return len(new_catalog.presets)
 
+    def reload_learned_rules(self) -> int:
+        """Thread-safely reload active learned routing rules from SQLite into memory."""
+        active_rules = self.store.list_active_learned_rules()
+        new_matcher = LearnedRuleMatcher(active_rules)
+        with self._learned_lock:
+            self.learned_rule_matcher = new_matcher
+            return new_matcher.active_count
+
+    def get_learned_filter_tokens(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Return (greeting_tokens, invalid_tokens) snapshot for zero-latency Filter matching."""
+        with self._learned_lock:
+            matcher = self.learned_rule_matcher
+            return matcher.greeting_tokens, matcher.invalid_tokens
+
+    def match_learned_filter_rule(self, category: str, text: str) -> int | None:
+        """Return active learned rule_id matching a Filter greeting/invalid hit, if any."""
+        with self._learned_lock:
+            matcher = self.learned_rule_matcher
+        if category == "greeting":
+            rule = matcher.match_filter_greeting(text)
+            return rule.rule_id if rule is not None else None
+        if category == "invalid":
+            rule = matcher.match_filter_invalid(text)
+            return rule.rule_id if rule is not None else None
+        return None
+
     @staticmethod
     def _fallback_plan(
         *,
@@ -273,6 +327,9 @@ class SupportResponder:
         allow_closed_case_reopen: bool = True,
         decision_error_code: str = "",
         tier2_error_code: str = "",
+        learned_rule_id: int | None = None,
+        route_confidence: float | None = None,
+        decision_has_active_case: bool = False,
     ) -> TriagePlan:
         effective_reply = (
             reply_text
@@ -297,6 +354,9 @@ class SupportResponder:
             allow_closed_case_reopen=allow_closed_case_reopen,
             decision_error_code=decision_error_code,
             tier2_error_code=tier2_error_code,
+            learned_rule_id=learned_rule_id,
+            route_confidence=route_confidence,
+            decision_has_active_case=decision_has_active_case,
         )
 
     async def triage(self, outcome: FlushOutcome) -> TriagePlan:
@@ -390,6 +450,23 @@ class SupportResponder:
             detail={"preset_count": len(preset_catalog.presets), "text_len": len(merged_text)},
             store=self.store,
         )
+
+        # Tier 1a-learned: Hot-reloaded learned exact & anchored-regex routing rules.
+        with self._learned_lock:
+            learned_matcher = self.learned_rule_matcher
+        learned_hit, learned_stage = learned_matcher.match_tier1(merged_text)
+        if learned_hit is not None:
+            learned_plan = self._build_learned_hit_plan(
+                learned_hit=learned_hit,
+                learned_stage=learned_stage,
+                preset_catalog=preset_catalog,
+                clarified_already=clarified_already,
+                combined_question=combined_question,
+                batch_id=batch_id,
+                source_seq=source_seq,
+            )
+            if learned_plan is not None:
+                return learned_plan
 
         # Tier 1b: `/v1/systemone` multi-question `Choice` decision (default 3.0s bounded).
         # When the reader has an active (`open`, recent `replied`, or recently `closed`) staff case,
@@ -771,10 +848,14 @@ class SupportResponder:
                 combined_question=combined_question,
                 decision_route=decision_route,
                 decision_preset_id=decision_preset_id,
-                decision_confidence=decision_confidence,
+                decision_confidence=(
+                    route_confidence if route_confidence is not None else decision_confidence
+                ),
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=False,
                 reply_text=GREETING_REPLY,
+                route_confidence=route_confidence,
+                decision_has_active_case=(active_case is not None),
             )
 
         if decision_route == "vague_complaint":
@@ -795,10 +876,14 @@ class SupportResponder:
                 combined_question=combined_question,
                 decision_route=decision_route,
                 decision_preset_id=decision_preset_id,
-                decision_confidence=decision_confidence,
+                decision_confidence=(
+                    route_confidence if route_confidence is not None else decision_confidence
+                ),
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=False,
                 reply_text=VAGUE_COMPLAINT_REPLY,
+                route_confidence=route_confidence,
+                decision_has_active_case=(active_case is not None),
             )
 
         if decision_route == "unknown":
@@ -819,9 +904,13 @@ class SupportResponder:
                 combined_question=combined_question,
                 decision_route=decision_route,
                 decision_preset_id=decision_preset_id,
-                decision_confidence=decision_confidence,
+                decision_confidence=(
+                    route_confidence if route_confidence is not None else decision_confidence
+                ),
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=False,
+                route_confidence=route_confidence,
+                decision_has_active_case=(active_case is not None),
             )
 
         if decision_route == "clarify":
@@ -936,6 +1025,8 @@ class SupportResponder:
                     decision_duration_ms=decision_duration_ms,
                     preset_id=chosen_preset.preset_id,
                     consume_clarification=clarified_already,
+                    route_confidence=route_confidence,
+                    decision_has_active_case=(active_case is not None),
                 )
 
         # Tier 2: Public `0.` corpus RAG (also catches Tier 1 timeout/error/none).
@@ -1541,7 +1632,19 @@ class SupportResponder:
             section_title=plan.section_title,
             reply_preview=reply_to_send,
             staff_case_id=created_case_id,
+            learned_rule_id=plan.learned_rule_id,
         )
+
+        if plan.learned_rule_id is not None:
+            try:
+                await asyncio.to_thread(self.store.record_learned_rule_hit, plan.learned_rule_id)
+            except Exception:
+                pass
+        elif self.auto_learn_enabled:
+            try:
+                await asyncio.to_thread(self._maybe_capture_learned_rule, outcome, plan, source_event_seq)
+            except Exception as exc:
+                _LOGGER.debug("Learned rule capture skipped due to error: %s", type(exc).__name__)
 
         log_debug(
             "responder",
@@ -1581,3 +1684,162 @@ class SupportResponder:
             if "seq" in deliver_params:
                 deliver_kwargs["seq"] = source_event_seq
             await deliver_reply_fn(**deliver_kwargs)
+
+    def _build_learned_hit_plan(
+        self,
+        *,
+        learned_hit: Any,
+        learned_stage: str,
+        preset_catalog: PresetCatalog,
+        clarified_already: bool,
+        combined_question: str,
+        batch_id: int,
+        source_seq: int | None,
+    ) -> TriagePlan | None:
+        kind = learned_hit.target_kind
+        reply_text = ""
+        trigger_kind = "preset_learned"
+        preset_id = ""
+        if kind == "preset":
+            chosen = preset_catalog.get_by_id(learned_hit.target_id)
+            if chosen is None:
+                return None
+            reply_text = chosen.body
+            preset_id = chosen.preset_id
+            trigger_kind = "preset_learned"
+        elif kind == "greeting":
+            reply_text = GREETING_REPLY
+            trigger_kind = "greeting"
+        elif kind == "vague_complaint":
+            reply_text = VAGUE_COMPLAINT_REPLY
+            trigger_kind = "vague_complaint"
+        elif kind == "unknown":
+            reply_text = UNKNOWN_SCOPE_TEMPLATE_REPLY
+            trigger_kind = "fallback_unknown"
+        elif kind == "invalid":
+            reply_text = ""
+            trigger_kind = "learned_invalid"
+        else:
+            return None
+
+        log_info(
+            "tier1",
+            f"tier1a.{learned_stage}",
+            f"自学习规则 #{learned_hit.rule_id} 命中分流：{kind}({learned_hit.target_id})",
+            flow_stage=f"自学习规则({learned_stage}) → 直返",
+            seq=source_seq,
+            batch_id=batch_id,
+            detail={
+                "rule_id": learned_hit.rule_id,
+                "target_kind": kind,
+                "target_id": learned_hit.target_id,
+                "match_type": learned_hit.match_type,
+                "stage_path": learned_stage,
+            },
+            store=self.store,
+        )
+        return TriagePlan(
+            stage_path=learned_stage,
+            clarified_already=clarified_already,
+            combined_question=combined_question,
+            reply_text=reply_text,
+            trigger_kind=trigger_kind,
+            decision_route="skipped",
+            preset_id=preset_id,
+            consume_clarification=clarified_already,
+            learned_rule_id=learned_hit.rule_id,
+        )
+
+    def _maybe_capture_learned_rule(
+        self,
+        outcome: FlushOutcome,
+        plan: TriagePlan,
+        source_seq: int | None,
+    ) -> None:
+        if outcome.batch.message_count != 1:
+            return
+        if plan.clarified_already or plan.decision_has_active_case:
+            return
+        raw_text = (outcome.batch.merged_text or "").strip()
+        if not raw_text:
+            return
+
+        target_kind = ""
+        target_id = ""
+        primary_conf: float | None = None
+        auto_eligible = False
+
+        if plan.stage_path == "decision_preset" and plan.preset_id:
+            target_kind = "preset"
+            target_id = plan.preset_id
+            primary_conf = plan.decision_confidence
+            route_ok = (
+                plan.route_confidence is None
+                or plan.route_confidence >= self.learn_auto_preset_route_min_confidence
+            )
+            auto_eligible = (
+                route_ok
+                and primary_conf is not None
+                and primary_conf >= self.learn_auto_min_confidence
+            )
+        elif plan.stage_path == "decision_greeting":
+            target_kind = "greeting"
+            target_id = "greeting"
+            primary_conf = plan.route_confidence if plan.route_confidence is not None else plan.decision_confidence
+            auto_eligible = primary_conf is not None and primary_conf >= self.learn_auto_min_confidence
+        elif plan.stage_path == "decision_vague_complaint":
+            target_kind = "vague_complaint"
+            target_id = "vague_complaint"
+            primary_conf = plan.route_confidence if plan.route_confidence is not None else plan.decision_confidence
+            auto_eligible = primary_conf is not None and primary_conf >= self.learn_auto_min_confidence
+        elif plan.stage_path == "decision_unknown_fallback":
+            target_kind = "unknown"
+            target_id = "unknown"
+            primary_conf = plan.route_confidence if plan.route_confidence is not None else plan.decision_confidence
+            auto_eligible = primary_conf is not None and primary_conf >= self.learn_auto_min_confidence
+        else:
+            return
+
+        with self._preset_lock:
+            alias_owners = build_preset_alias_owner_map(self.preset_catalog)
+        ok, _reason, normalized = validate_exact_candidate(
+            raw_text,
+            target_kind=target_kind,
+            target_id=target_id,
+            existing_preset_aliases=alias_owners,
+            gray_enroll_keyword=self.gray_enroll_keyword,
+        )
+        if not ok:
+            return
+
+        reader_hash = hash_reader_for_quorum(outcome.batch.account_id, outcome.batch.reader_id)
+        res = self.store.record_learned_rule_candidate(
+            target_kind=target_kind,
+            target_id=target_id,
+            normalized_pattern=normalized,
+            raw_example=raw_text,
+            reader_hash=reader_hash,
+            confidence=primary_conf,
+            auto_eligible=auto_eligible,
+            auto_min_readers=self.learn_auto_min_readers,
+        )
+        if res.get("promoted") or res.get("demoted"):
+            self.reload_learned_rules()
+            rule = res.get("rule")
+            if rule is not None:
+                log_info(
+                    "tier1",
+                    f"learned.{res['action']}",
+                    f"自学习规则 #{rule.rule_id} 状态变更：{res['action']}（{rule.target_kind}:{rule.target_id}）",
+                    flow_stage="反馈增强 → 词库热重载",
+                    seq=source_seq,
+                    batch_id=outcome.batch.batch_id,
+                    detail={
+                        "rule_id": rule.rule_id,
+                        "action": res["action"],
+                        "target_kind": rule.target_kind,
+                        "target_id": rule.target_id,
+                        "distinct_readers": rule.distinct_readers_count,
+                    },
+                    store=self.store,
+                )

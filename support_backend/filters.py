@@ -276,6 +276,8 @@ def classify_message(
     event: str = "",
     *,
     gray_enroll_keyword: str = DEFAULT_GRAY_ENROLL_KEYWORD,
+    extra_greeting_tokens: frozenset[str] = frozenset(),
+    extra_invalid_tokens: frozenset[str] = frozenset(),
 ) -> FilterDecision:
     """Classify an inbound callback payload into Filter branches."""
     normalized_type = msg_type.strip().lower()
@@ -301,14 +303,25 @@ def classify_message(
         return FilterDecision(category="invalid", reason="punctuation_only", normalized_text=trimmed_text)
 
     enroll_target = _normalize_keyword(gray_enroll_keyword)
-    if enroll_target and _normalize_keyword(without_emoji) == enroll_target:
+    normalized_phrase = _normalize_keyword(without_emoji)
+    if enroll_target and normalized_phrase == enroll_target:
         return FilterDecision(category="gray_enroll", reason="gray_allowlist_keyword", normalized_text=trimmed_text)
 
     if core_token in _GREETING_EXACT_TOKENS:
         return FilterDecision(category="greeting", reason="reader_greeting", normalized_text=trimmed_text)
 
+    if extra_greeting_tokens and (
+        core_token in extra_greeting_tokens or normalized_phrase in extra_greeting_tokens
+    ):
+        return FilterDecision(category="greeting", reason="learned_greeting", normalized_text=trimmed_text)
+
     if core_token in _INVALID_EXACT_TOKENS or is_reader_closing_ack(without_emoji):
         return FilterDecision(category="invalid", reason="noise_or_greeting", normalized_text=trimmed_text)
+
+    if extra_invalid_tokens and (
+        core_token in extra_invalid_tokens or normalized_phrase in extra_invalid_tokens
+    ):
+        return FilterDecision(category="invalid", reason="learned_invalid", normalized_text=trimmed_text)
 
     if _is_hard_safety_or_medical_emergency(normalized_text):
         return FilterDecision(category="emergency", reason="safety_or_medical_keyword", normalized_text=trimmed_text)
