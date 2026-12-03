@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -296,6 +298,91 @@ class FallbackHardeningTests(unittest.TestCase):
             self.assertEqual(len(sent_replies), 1)
             self.assertEqual(sent_replies[0][0], "o_cloud_user")
             self.assertIn("0754-8650 3247", sent_replies[0][1])
+
+    def test_5b_app_cloud_2env_maintenance_reply_uses_open_api(self):
+        was_loaded = "app" in sys.modules
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("WECHAT_")}
+        clean_env.update(
+            {
+                "WECHAT_FORWARD_URL": "https://relay.example.com/relay/wechat",
+                "WECHAT_FORWARD_TOKEN": "tok",
+            }
+        )
+        requests: list[object] = []
+
+        def fake_urlopen(req, timeout=None):
+            requests.append(req)
+            return io.BytesIO(b'{"errcode":0,"errmsg":"ok"}')
+
+        app_mod = None
+        try:
+            with patch.dict(os.environ, clean_env, clear=True):
+                import app as app_mod
+
+                app_mod = importlib.reload(app_mod)
+                app_mod._FORWARD_FAIL_COUNTS.clear()
+                self.assertTrue(app_mod._CLOUD_PUSH_ENABLED)
+                self.assertFalse(app_mod._WECHAT_OPEN_API_ENABLED)
+                self.assertEqual(app_mod._APP_ID, "")
+                self.assertEqual(app_mod._APP_SECRET, "")
+
+                client = TestClient(app_mod.app)
+                payload = {
+                    "ToUserName": "gh_lib",
+                    "FromUserName": "o_cloud_2env",
+                    "CreateTime": 1700000000,
+                    "MsgType": "text",
+                    "Content": "开馆时间",
+                    "MsgId": 99887767,
+                }
+                headers = {"x-wx-source": "other"}
+                with (
+                    patch.object(app_mod, "_forward_callback", return_value=(False, None)),
+                    patch.object(app_mod, "urlopen", side_effect=fake_urlopen),
+                ):
+                    r1 = client.post("/wechat", json=payload, headers=headers)
+                    r2 = client.post("/wechat", json=payload, headers=headers)
+                    r3 = client.post("/wechat", json=payload, headers=headers)
+
+                self.assertEqual((r1.status_code, r2.status_code, r3.status_code), (502, 502, 200))
+                self.assertEqual(r3.text, "success")
+                self.assertEqual(len(requests), 1)
+                req = requests[0]
+                self.assertEqual(req.get_method(), "POST")
+                self.assertEqual(
+                    req.full_url, "http://api.weixin.qq.com/cgi-bin/message/custom/send"
+                )
+                body = json.loads(req.data.decode("utf-8"))
+                self.assertEqual(body["touser"], "o_cloud_2env")
+                self.assertEqual(body["msgtype"], "text")
+                self.assertIn("0754-8650 3247", body["text"]["content"])
+
+                cred_urls: list[str] = []
+                with (
+                    patch.object(app_mod, "_APP_ID", "wx-test-id"),
+                    patch.object(app_mod, "_APP_SECRET", "wx-test-secret"),
+                    patch.object(app_mod, "_get_access_token", return_value="tok-explicit"),
+                    patch.object(
+                        app_mod,
+                        "_request_json",
+                        side_effect=lambda url, payload=None: (cred_urls.append(url), {"errcode": 0})[1],
+                    ),
+                ):
+                    self.assertTrue(app_mod._send_customer_message("o_cloud_2env", "hi"))
+                self.assertEqual(
+                    cred_urls,
+                    ["https://api.weixin.qq.com/cgi-bin/message/custom/send?access_token=tok-explicit"],
+                )
+        finally:
+            if app_mod is not None:
+                if was_loaded and (
+                    os.environ.get("WECHAT_TOKEN")
+                    or os.environ.get("WECHAT_FORWARD_URL")
+                    or os.environ.get("WECHAT_CLOUD_PUSH_ENABLED")
+                ):
+                    importlib.reload(app_mod)
+                elif not was_loaded:
+                    sys.modules.pop("app", None)
 
     def test_6_escalate_failed_batch_sends_fallback_reply_after_creating_case(self):
         store = SupportStore(self.db_path, merge_enabled=False)

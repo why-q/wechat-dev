@@ -418,21 +418,32 @@ def _safe_errmsg(value: object) -> str:
     return " ".join(cleaned.split())[:96]
 
 
+def _resolve_open_api_mode(override: bool | None = None) -> bool:
+    if override is not None:
+        return override
+    if _WECHAT_OPEN_API_ENABLED:
+        return True
+    if _CLOUD_PUSH_ENABLED and not (_APP_ID and _APP_SECRET):
+        return True
+    return False
+
+
 def _send_customer_message(to_user: str, content: str) -> bool:
     payload = {
         "touser": to_user,
         "msgtype": "text",
         "text": {"content": _limit_customer_message(content)},
     }
-    mode = "cloud_open_api" if _WECHAT_OPEN_API_ENABLED else "access_token_api"
+    use_open_api = _resolve_open_api_mode()
+    mode = "cloud_open_api" if use_open_api else "access_token_api"
     request_started_at = time.monotonic()
     _LOGGER.info("WeChat customer message request started: mode=%s", mode)
-    max_attempts = 1 if _WECHAT_OPEN_API_ENABLED else 2
+    max_attempts = 1 if use_open_api else 2
     result: dict[str, object] = {}
     for attempt in range(max_attempts):
         access_token = ""
         try:
-            if _WECHAT_OPEN_API_ENABLED:
+            if use_open_api:
                 result = _request_json(
                     "http://api.weixin.qq.com/cgi-bin/message/custom/send", payload
                 )
@@ -453,7 +464,7 @@ def _send_customer_message(to_user: str, content: str) -> bool:
             return False
         errcode = result.get("errcode")
         if (
-            not _WECHAT_OPEN_API_ENABLED
+            not use_open_api
             and type(errcode) is int
             and errcode in _RETRYABLE_TOKEN_ERRCODES
             and attempt == 0
@@ -899,16 +910,6 @@ def _resolve_article_ingest_url() -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, "/relay/articles/ingest", "", ""))
 
 
-def _resolve_article_open_api_mode(override: bool | None = None) -> bool:
-    if override is not None:
-        return override
-    if _WECHAT_OPEN_API_ENABLED:
-        return True
-    if _CLOUD_PUSH_ENABLED and not (_APP_ID and _APP_SECRET):
-        return True
-    return False
-
-
 def _fetch_wechat_articles_page(
     *,
     source: str,
@@ -1088,7 +1089,7 @@ def _sync_wechat_articles(
     wx_headers: dict[str, str] | None = None,
 ) -> dict[str, object]:
     started_at = time.monotonic()
-    open_api_mode = _resolve_article_open_api_mode(use_open_api)
+    open_api_mode = _resolve_open_api_mode(use_open_api)
     mode_label = "cloud_open_api" if open_api_mode else "access_token_api"
     ingest_url = "" if dry_run else _resolve_article_ingest_url()
     if not dry_run and not ingest_url:
