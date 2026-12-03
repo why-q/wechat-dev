@@ -32,7 +32,7 @@ class TestEvalWorkspace(unittest.TestCase):
                 env_map={},
             )
             cases, custom_ids = ws.load_merged_cases(split="all")
-            self.assertEqual(len(cases), 60)
+            self.assertEqual(len(cases), 68)
             self.assertEqual(custom_ids, frozenset())
 
             # Save a new custom case
@@ -48,7 +48,7 @@ class TestEvalWorkspace(unittest.TestCase):
             ws.save_custom_case(new_case)
 
             cases2, custom_ids2 = ws.load_merged_cases(split="all")
-            self.assertEqual(len(cases2), 61)
+            self.assertEqual(len(cases2), 69)
             self.assertIn("custom_eval_001", custom_ids2)
 
             # Validation rejects split leakage before writing
@@ -72,12 +72,12 @@ class TestEvalWorkspace(unittest.TestCase):
             loaded = ws.load_report(report_id)
             self.assertIsNotNone(loaded)
             self.assertTrue(loaded["passed"])
-            self.assertEqual(loaded["total_cases"], 61)
+            self.assertEqual(loaded["total_cases"], 69)
 
             # Delete custom case
             self.assertTrue(ws.delete_custom_case("custom_eval_001"))
             cases3, custom_ids3 = ws.load_merged_cases(split="all")
-            self.assertEqual(len(cases3), 60)
+            self.assertEqual(len(cases3), 68)
             self.assertEqual(custom_ids3, frozenset())
 
     def test_sandbox_probe_runs_exact_alias_and_filter_without_network(self) -> None:

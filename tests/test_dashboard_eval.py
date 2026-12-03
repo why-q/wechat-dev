@@ -395,7 +395,7 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertIn("请用空间小程序预约", html_out)
         self.assertIsNone(_INLINE_HANDLER_RE.search(html_out))
 
-    def test_cases_tab_loads_real_60_case_jsonl(self) -> None:
+    def test_cases_tab_loads_versioned_baseline_jsonl(self) -> None
         jsonl_path = _REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
         if jsonl_path.is_file():
             cases = load_eval_cases(jsonl_path)

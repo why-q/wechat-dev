@@ -902,7 +902,7 @@ class TestScorecardMarkdown(unittest.TestCase):
         det_report = run_deterministic_eval(v1_cases, corpus_dir=CORPUS_DIR).to_dict()
         det_md = format_scorecard_markdown(det_report)
         self.assertIn("# Eval Scorecard (deterministic) — PASS", det_md)
-        self.assertIn("60 / 60", det_md)
+        self.assertIn(f"{len(v1_cases)} / {len(v1_cases)}", det_md)
 
         ret_md = format_scorecard_markdown(
             {

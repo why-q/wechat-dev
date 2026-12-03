@@ -10,6 +10,7 @@ import unittest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from support_backend.eval_schema import load_eval_cases
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
 from support_backend.eval_workspace import EvalWorkspace
@@ -107,7 +108,7 @@ class TestDashboardEvalRoutes(unittest.TestCase):
 
         page = self.client.get(location, headers=self.admin_headers)
         self.assertEqual(page.status_code, 200)
-        self.assertIn("60", page.text)
+        self.assertIn(str(len(load_eval_cases(V1_CASES, split="all"))), page.text)
         self.assertIn("离线规则层", page.text)
 
     def test_save_and_delete_custom_case_via_post(self) -> None:

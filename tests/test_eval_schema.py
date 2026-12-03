@@ -25,36 +25,36 @@ V1_CASES_PATH = REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
 class TestEvalSchemaM1(unittest.TestCase):
     def test_v1_benchmark_passes_deterministic_layer_cleanly(self) -> None:
         cases = load_eval_cases(V1_CASES_PATH, split="all")
-        self.assertEqual(len(cases), 60)
+        self.assertEqual(len(cases), 68)
 
         summary = run_deterministic_eval(cases, corpus_dir=CORPUS_DIR)
         self.assertTrue(
             summary.passed,
             msg=f"validation_errors={summary.validation.errors} failures={summary.failures}",
         )
-        self.assertEqual(summary.validation.split_counts, {"dev": 30, "holdout": 30})
+        self.assertEqual(summary.validation.split_counts, {"dev": 34, "holdout": 34})
         self.assertEqual(
             summary.validation.category_counts,
             {
-                "answer": 24,
+                "answer": 32,
                 "clarify": 8,
                 "staff": 10,
                 "abstain": 8,
                 "filter_guard": 6,
                 "case_continuity": 4,
-            },
+            }
         )
         self.assertEqual(summary.validation.corpus_gap_warnings, ())
-        self.assertEqual(summary.filter_checked, 60)
-        self.assertEqual(summary.filter_passed, 60)
+        self.assertEqual(summary.filter_checked, len(cases))
+        self.assertEqual(summary.filter_passed, len(cases))
         self.assertGreaterEqual(summary.alias_checked, 4)
         self.assertEqual(summary.alias_passed, summary.alias_checked)
 
     def test_split_filter_loads_exact_subset(self) -> None:
         dev_cases = load_eval_cases(V1_CASES_PATH, split="dev")
         holdout_cases = load_eval_cases(V1_CASES_PATH, split="holdout")
-        self.assertEqual(len(dev_cases), 30)
-        self.assertEqual(len(holdout_cases), 30)
+        self.assertEqual(len(dev_cases), 34)
+        self.assertEqual(len(holdout_cases), 34)
         self.assertTrue(all(c.split == "dev" for c in dev_cases))
         self.assertTrue(all(c.split == "holdout" for c in holdout_cases))
 
