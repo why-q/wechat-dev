@@ -438,6 +438,20 @@ def build_target_template_registry(
     return templates
 
 
+def _select_export_alias(rule: LearnedRule) -> str:
+    """Choose the alias text to merge into a `1.*.md` preset, ignoring stale or mismatched raw examples."""
+    raw = " ".join(str(rule.raw_example or "").split()).strip()
+    pattern = " ".join(str(rule.normalized_pattern or "").split()).strip()
+    if (
+        raw
+        and pattern
+        and normalize_learned_pattern(raw) == normalize_learned_pattern(pattern)
+        and normalize_alias_text(raw) == normalize_alias_text(pattern)
+    ):
+        return raw
+    return pattern or raw
+
+
 def export_learned_rules(
     *,
     active_rules: Sequence[LearnedRule],
@@ -455,9 +469,17 @@ def export_learned_rules(
         if r.status == "active" and int(r.hit_count) >= int(min_hits)
     ]
 
-    preset_additions: dict[str, list[str]] = {}
+    alias_owners: dict[str, str] = {}
+    for preset in catalog.presets:
+        for alias in preset.aliases:
+            key = normalize_alias_text(alias)
+            if key:
+                alias_owners[key] = preset.preset_id
+
+    preset_additions: dict[str, list[tuple[LearnedRule, str]]] = {}
     lexicon_entries: list[dict[str, Any]] = []
     skipped_missing_preset: list[dict[str, Any]] = []
+    skipped_conflicting_aliases: list[dict[str, Any]] = []
 
     for rule in filtered:
         if rule.target_kind == "preset" and rule.match_type == "exact":
@@ -467,7 +489,7 @@ def export_learned_rules(
                     {"rule_id": rule.rule_id, "target_id": rule.target_id, "pattern": rule.normalized_pattern}
                 )
                 continue
-            preset_additions.setdefault(rule.target_id, []).append(rule.raw_example or rule.normalized_pattern)
+            preset_additions.setdefault(rule.target_id, []).append((rule, _select_export_alias(rule)))
         else:
             lexicon_entries.append(
                 {
@@ -483,18 +505,31 @@ def export_learned_rules(
             )
 
     updated_presets: list[dict[str, Any]] = []
-    for preset_id, new_aliases in sorted(preset_additions.items()):
+    for preset_id, candidates in sorted(preset_additions.items()):
         preset = catalog.get_by_id(preset_id)
         if preset is None:
             continue
-        existing_norm = {normalize_alias_text(a) for a in preset.aliases}
         merged_aliases = list(preset.aliases)
         added: list[str] = []
-        for candidate in new_aliases:
+        for rule, candidate in candidates:
             cand_norm = normalize_alias_text(candidate)
-            if not cand_norm or cand_norm in existing_norm:
+            if not cand_norm:
                 continue
-            existing_norm.add(cand_norm)
+            owner = alias_owners.get(cand_norm)
+            if owner == preset_id:
+                continue
+            if owner is not None:
+                skipped_conflicting_aliases.append(
+                    {
+                        "rule_id": rule.rule_id,
+                        "target_id": preset_id,
+                        "alias": candidate,
+                        "normalized_alias": cand_norm,
+                        "conflict_preset_id": owner,
+                    }
+                )
+                continue
+            alias_owners[cand_norm] = preset_id
             merged_aliases.append(candidate)
             added.append(candidate)
         if not added:
@@ -508,6 +543,8 @@ def export_learned_rules(
                 aliases=merged_aliases,
                 applicability=preset.applicability,
                 body=preset.body,
+                file_mode=0o644,
+                dir_mode=0o755,
             )
             written_path = str(path)
         updated_presets.append(
@@ -543,4 +580,5 @@ def export_learned_rules(
         "lexicon_rules_count": len(lexicon_entries),
         "lexicon_out_path": lexicon_written_path or (str(lexicon_out_path) if lexicon_out_path else ""),
         "skipped_missing_preset": skipped_missing_preset,
+        "skipped_conflicting_aliases": skipped_conflicting_aliases,
     }

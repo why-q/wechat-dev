@@ -272,6 +272,9 @@ def restore_dynamic_preset_files(
     preset_id: str,
     snapshot: Mapping[Path, str],
     written_path: Path | None = None,
+    *,
+    file_mode: int = 0o600,
+    dir_mode: int = 0o700,
 ) -> None:
     """Restore dynamic preset files owned by `preset_id` back to `snapshot`."""
     dynamic_path = Path(dynamic_dir)
@@ -291,7 +294,7 @@ def restore_dynamic_preset_files(
             if _extract_preset_id(meta, existing) == clean_id:
                 existing.unlink(missing_ok=True)
     for path, content in snapshot.items():
-        atomic_write_text(path, content, mode=0o600, dir_mode=0o700)
+        atomic_write_text(path, content, mode=file_mode, dir_mode=dir_mode)
 
 
 def write_dynamic_preset(
@@ -302,13 +305,15 @@ def write_dynamic_preset(
     aliases: Sequence[str],
     applicability: str,
     body: str,
+    file_mode: int = 0o600,
+    dir_mode: int = 0o700,
 ) -> Path:
     """Atomically write a dynamic `1.` preset markdown file and clean stale renamed files."""
     dynamic_path = Path(dynamic_dir)
     existed = dynamic_path.exists()
-    dynamic_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dynamic_path.mkdir(mode=dir_mode, parents=True, exist_ok=True)
     if not existed:
-        os.chmod(dynamic_path, 0o700)
+        os.chmod(dynamic_path, dir_mode)
 
     clean_id = str(preset_id).strip()
     snapshot = snapshot_dynamic_preset_files(dynamic_path, clean_id)
@@ -321,7 +326,7 @@ def write_dynamic_preset(
     )
 
     target_path = _resolve_preset_target_path(dynamic_path, safe_preset_filename(title, clean_id), clean_id)
-    atomic_write_text(target_path, rendered, mode=0o600, dir_mode=0o700)
+    atomic_write_text(target_path, rendered, mode=file_mode, dir_mode=dir_mode)
 
     # Re-parse written file to verify YAML frontmatter and body integrity.
     try:
@@ -329,7 +334,14 @@ def write_dynamic_preset(
         if str(parsed_meta.get("id") or "").strip() != clean_id or not parsed_body:
             raise ValueError(f"Written preset failed frontmatter sanity check: {target_path}")
     except Exception:
-        restore_dynamic_preset_files(dynamic_path, clean_id, snapshot, target_path)
+        restore_dynamic_preset_files(
+            dynamic_path,
+            clean_id,
+            snapshot,
+            target_path,
+            file_mode=file_mode,
+            dir_mode=dir_mode,
+        )
         raise
 
     _remove_stale_preset_files(dynamic_path, clean_id, target_path)
