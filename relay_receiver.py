@@ -103,6 +103,7 @@ _SUPPORT_CASE_RELATION_MIN_CONFIDENCE = _env_float(
     "SUPPORT_CASE_RELATION_MIN_CONFIDENCE", DEFAULT_CASE_RELATION_MIN_CONFIDENCE
 )
 _SUPPORT_AUTO_LEARN_ENABLED = _env_bool("SUPPORT_AUTO_LEARN_ENABLED", True)
+_SUPPORT_RAG_PRESET_SCAN_ENABLED = _env_bool("SUPPORT_RAG_PRESET_SCAN_ENABLED", False)
 _SUPPORT_LEARN_AUTO_MIN_CONFIDENCE = _env_float("SUPPORT_LEARN_AUTO_MIN_CONFIDENCE", 0.92)
 _SUPPORT_LEARN_AUTO_MIN_READERS = max(1, _env_int("SUPPORT_LEARN_AUTO_MIN_READERS", 2))
 _SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS = _env_float(
@@ -789,6 +790,7 @@ async def _lifespan(application: FastAPI):
             learn_auto_min_confidence=_SUPPORT_LEARN_AUTO_MIN_CONFIDENCE,
             learn_auto_min_readers=_SUPPORT_LEARN_AUTO_MIN_READERS,
             gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
+            rag_preset_scan_enabled=_SUPPORT_RAG_PRESET_SCAN_ENABLED,
         )
 
         async def _compact_relay_log() -> None:

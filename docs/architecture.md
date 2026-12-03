@@ -73,6 +73,7 @@ flowchart TD
 - **Tier 2（仅 `0.*` 公开语料 RAG）**：仅收录 `0.` 前缀文档（含静态语料与动态叠加层），提取 `source` 并剥离 YAML，按 `MarkdownNodeParser` + `SentenceSplitter(512, 80)` 分块，默认 `top_k=4`、`min_score=0.2`。
   - 剔除模型生成的裸链，严格依据命中节点元数据核对出处；超过 `220` 字时返回简短结论 + `具体请参考 {source} 下的「{section_title}」节。`
   - 支持 `emergency` 出口（`tier2_emergency`）；每个问题最多澄清 `1` 次（状态有效 30 分钟），超限转人工兜底。
+  - 可选模板沉淀：开启 `SUPPORT_RAG_PRESET_SCAN_ENABLED=true` 时，Tier 2 命中回复（`tier2_short` / `tier2_long`）复用馆员回复的沉淀扫描（`maybe_scan_preset_draft`）生成 `1.*` 草稿，按归一化问题去重并标注 `｜来源：RAG 自动命中`；草稿仍走 AI 双审后人工发布。默认关闭。
 
 ## 4. Fallback 加固与出站灰度
 

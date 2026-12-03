@@ -3815,5 +3815,146 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             store.close()
 
 
+class RagPresetAutoScanTests(unittest.TestCase):
+    """Tier 2 (RAG) auto-replies can sediment 1. preset drafts when opted in."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.db_path = self.root / "rag_scan.db"
+        self.catalog = PresetCatalog.from_corpus_dir(Path("rag-poc/corpus"))
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    @staticmethod
+    def _fake_tier2(question: str, ctx: str, allow_clarify: bool) -> Tier2Result:
+        return Tier2Result(
+            outcome="answered",
+            reply_text="东海岸静音舱请通过图书馆空间预约系统提前一天预约，凭校园卡刷卡进入。",
+            short_conclusion="通过空间预约系统预约。",
+            source_url="https://www.lib.stu.edu.cn/article-11.html",
+            section_title="空间预约",
+        )
+
+    def _build_router(self):
+        from support_backend.llm_client import UnifiedModelRouter
+        from support_backend.model_config import SLOT_PRESET_WORKFLOW, ModelRegistry
+
+        reg = ModelRegistry(self.root / "rag_scan_models.json", env={})
+        reg.upsert_provider(
+            provider_id="p_chat",
+            name="Mock Chat",
+            protocol="openai_chat",
+            base_url="https://mock.example.com/v1",
+            api_key="sk-mock-key-1234",
+            enabled=True,
+        )
+        reg.upsert_model(
+            {
+                "id": "m_preset",
+                "name": "Preset Model",
+                "provider_id": "p_chat",
+                "model_name": "mock-preset-llm",
+                "capabilities": ["chat"],
+                "enabled": True,
+            }
+        )
+        reg.update_slots({SLOT_PRESET_WORKFLOW: {"primary": "m_preset", "fallbacks": []}})
+        calls: list[str] = []
+
+        def fake_chat_caller(*args, **kwargs) -> str:
+            calls.append("called")
+            return json.dumps(
+                {
+                    "should_create_draft": True,
+                    "mode": "create",
+                    "target_preset_id": "",
+                    "preset_id": "preset_east_coast_quiet_room",
+                    "title": "东海岸静音舱预约",
+                    "aliases": ["东海岸静音舱", "静音舱预约"],
+                    "applicability": "适用于咨询东海岸校区静音舱预约方式。",
+                    "body": "东海岸静音舱请通过图书馆空间预约系统提前一天预约，凭校园卡刷卡进入。",
+                    "note": "RAG 自动命中沉淀",
+                },
+                ensure_ascii=False,
+            )
+
+        return UnifiedModelRouter(reg, chat_caller=fake_chat_caller), calls
+
+    async def _drive_one_hit(self, pipeline, msg_id: str, reader: str, text: str) -> None:
+        payload = {
+            "to_user": "gh_lib",
+            "from_user": reader,
+            "msg_type": "text",
+            "msg_id": msg_id,
+            "content": text,
+        }
+        res = pipeline.ingest_sync(payload)
+        await pipeline.process_ingest_side_effects(res, payload)
+
+    def _scenario(self, *, enabled: bool, texts: list[tuple[str, str]]) -> list[str]:
+        router, calls = self._build_router()
+        store = SupportStore(self.db_path, merge_enabled=False)
+        responder = SupportResponder(
+            store=store,
+            preset_catalog=self.catalog,
+            knowledge_responder=FakeTier2Responder(self._fake_tier2),
+            model_router=router,
+            rag_preset_scan_enabled=enabled,
+        )
+        pipeline = SupportPipeline(store, auto_reply_enabled=False, triage_fn=responder.triage)
+        pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
+            outcome, plan, deliver_reply_fn=pipeline.deliver_reply
+        )
+
+        async def scenario():
+            await pipeline.start()
+            try:
+                for msg_id, text in texts:
+                    await self._drive_one_hit(pipeline, msg_id, f"o_{msg_id}", text)
+                await pipeline.wait_for_idle(timeout=2.0)
+            finally:
+                await pipeline.stop()
+                store.close()
+
+        asyncio.run(scenario())
+        return calls
+
+    def test_rag_hit_with_flag_creates_single_rag_auto_draft(self):
+        calls = self._scenario(enabled=True, texts=[("r1", "东海岸静音舱怎么预约？开放到几点？")])
+        self.assertEqual(len(calls), 1)
+        verify = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            drafts = verify.list_preset_drafts(status="draft", limit=50)
+            self.assertEqual(len(drafts), 1)
+            self.assertEqual(drafts[0]["created_by"], "rag_auto")
+            self.assertEqual(drafts[0]["preset_id"], "preset_east_coast_quiet_room")
+            self.assertIn("RAG 自动命中", drafts[0]["ai_generation_note"])
+        finally:
+            verify.close()
+
+    def test_rag_hit_dedupes_repeated_question(self):
+        calls = self._scenario(
+            enabled=True,
+            texts=[("r1", "东海岸静音舱怎么预约？开放到几点？"), ("r2", "东海岸静音舱怎么预约？开放到几点？")],
+        )
+        self.assertEqual(len(calls), 1)
+        verify = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            self.assertEqual(len(verify.list_preset_drafts(status="draft", limit=50)), 1)
+        finally:
+            verify.close()
+
+    def test_rag_hit_flag_off_creates_no_draft(self):
+        calls = self._scenario(enabled=False, texts=[("r1", "东海岸静音舱怎么预约？开放到几点？")])
+        self.assertEqual(calls, [])
+        verify = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            self.assertEqual(verify.list_preset_drafts(status="draft", limit=50), [])
+        finally:
+            verify.close()
+
+
 if __name__ == "__main__":
     unittest.main()

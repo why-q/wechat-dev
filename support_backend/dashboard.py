@@ -151,9 +151,9 @@ from .preset_workflow import (
     DETERMINISTIC_AUDIT_SUGGESTION,
     audit_preset_for_publish,
     deterministic_preset_guardrails,
-    evaluate_and_generate_preset_proposal,
     generate_preset_proposal,
     make_preset_llm_fn,
+    maybe_scan_preset_draft,
 )
 from .presets import (
     PresetCatalog,
@@ -3382,37 +3382,16 @@ def _auto_scan_preset_draft_sync(
     llm_fn: PresetLlmFn | None = None,
 ) -> None:
     """Background scan evaluating whether a librarian reply should become a 1. preset draft."""
-    try:
-        existing_drafts = store.list_preset_drafts(status="draft", limit=100)
-        if source_case_id is not None and any(d.get("source_case_id") == source_case_id for d in existing_drafts):
-            return
-        if source_event_seq is not None and any(d.get("source_event_seq") == source_event_seq for d in existing_drafts):
-            return
-        proposal = evaluate_and_generate_preset_proposal(
-            question=question,
-            staff_reply=staff_reply,
-            catalog=catalog,
-            llm_fn=llm_fn,
-        )
-        if proposal is None:
-            return
-        store.create_preset_draft(
-            source_case_id=source_case_id,
-            source_event_seq=source_event_seq,
-            source_question=question,
-            staff_reply=staff_reply,
-            mode=proposal.mode,
-            target_preset_id=proposal.target_preset_id,
-            preset_id=proposal.preset_id,
-            title=proposal.title,
-            aliases=proposal.aliases,
-            applicability=proposal.applicability,
-            body=proposal.body,
-            ai_generation_note=proposal.note,
-            created_by=created_by,
-        )
-    except Exception:
-        return
+    maybe_scan_preset_draft(
+        store=store,
+        catalog=catalog,
+        question=question,
+        staff_reply=staff_reply,
+        created_by=created_by,
+        source_case_id=source_case_id,
+        source_event_seq=source_event_seq,
+        llm_fn=llm_fn,
+    )
 
 
 class _ReaderReplyLockPool:

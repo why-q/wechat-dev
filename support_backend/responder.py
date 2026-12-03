@@ -19,6 +19,7 @@ from .knowledge import (
     DEFAULT_TOP_K,
     KnowledgeError,
     Tier2KnowledgeResponder,
+    _is_explicit_file_config_active,
     strip_model_urls,
 )
 from .learned_rules import (
@@ -31,8 +32,9 @@ from .learned_rules import (
     validate_exact_candidate,
 )
 from .llm_client import UnifiedModelRouter
-from .model_config import SLOT_TIER1_DECISION
-from .presets import PresetCatalog
+from .model_config import SLOT_PRESET_WORKFLOW, SLOT_TIER1_DECISION
+from .preset_workflow import make_preset_llm_fn, maybe_scan_preset_draft
+from .presets import PresetCatalog, normalize_alias_text
 from .runtime_logs import (
     format_exception_detail,
     log_debug,
@@ -152,6 +154,7 @@ class SupportResponder:
         learn_auto_preset_route_min_confidence: float = DEFAULT_LEARN_AUTO_PRESET_ROUTE_MIN_CONFIDENCE,
         learn_auto_min_readers: int = DEFAULT_LEARN_AUTO_MIN_READERS,
         gray_enroll_keyword: str = "",
+        rag_preset_scan_enabled: bool = False,
     ) -> None:
         self.store = store
         self.preset_catalog = preset_catalog
@@ -190,6 +193,7 @@ class SupportResponder:
         self.learn_auto_preset_route_min_confidence = float(learn_auto_preset_route_min_confidence)
         self.learn_auto_min_readers = max(1, int(learn_auto_min_readers))
         self.gray_enroll_keyword = str(gray_enroll_keyword or "").strip()
+        self.rag_preset_scan_enabled = bool(rag_preset_scan_enabled)
         self._preset_lock = threading.RLock()
         self._learned_lock = threading.RLock()
         self._knowledge_lock = threading.Lock()
@@ -1692,6 +1696,29 @@ class SupportResponder:
             store=self.store,
         )
 
+        if (
+            self.rag_preset_scan_enabled
+            and plan.stage_path in {"tier2_short", "tier2_long"}
+            and reply_to_send
+        ):
+            preset_llm_fn = self._resolve_preset_scan_llm_fn()
+            if preset_llm_fn is not None:
+                try:
+                    await asyncio.to_thread(
+                        maybe_scan_preset_draft,
+                        store=self.store,
+                        catalog=self.preset_catalog,
+                        question=plan.combined_question,
+                        staff_reply=reply_to_send,
+                        created_by="rag_auto",
+                        source_event_seq=source_event_seq,
+                        source_question_key=normalize_alias_text(plan.combined_question),
+                        note_suffix="｜来源：RAG 自动命中",
+                        llm_fn=preset_llm_fn,
+                    )
+                except Exception as exc:
+                    _LOGGER.debug("RAG preset scan skipped due to error: %s", type(exc).__name__)
+
         if reply_to_send and reader_id:
             deliver_kwargs: dict[str, Any] = {
                 "account_id": account_id,
@@ -1711,6 +1738,15 @@ class SupportResponder:
             if "seq" in deliver_params:
                 deliver_kwargs["seq"] = source_event_seq
             await deliver_reply_fn(**deliver_kwargs)
+
+    def _resolve_preset_scan_llm_fn(self) -> Callable[[str, str], dict[str, Any]] | None:
+        """Return a `preset_workflow`-slot JSON caller when the router exposes one, else None."""
+        router = self.model_router
+        if not isinstance(router, UnifiedModelRouter):
+            return None
+        if router.is_slot_ready(SLOT_PRESET_WORKFLOW) or _is_explicit_file_config_active(router):
+            return make_preset_llm_fn(router)
+        return None
 
     def _build_learned_hit_plan(
         self,

@@ -569,6 +569,65 @@ def evaluate_and_generate_preset_proposal(
     )
 
 
+def maybe_scan_preset_draft(
+    *,
+    store,
+    catalog: PresetCatalog,
+    question: str,
+    staff_reply: str,
+    created_by: str,
+    source_case_id: int | None = None,
+    source_event_seq: int | None = None,
+    source_question_key: str | None = None,
+    note_suffix: str = "",
+    llm_fn: LlmJsonFn | None = None,
+) -> bool:
+    """Evaluate one 问答轮次 and, when reusable, persist a ``1.`` preset draft.
+
+    Shared by the librarian reply routes and the RAG auto-reply path. Returns
+    ``True`` when a draft was created. Dedupe: ``source_case_id`` / ``source_event_seq``
+    mirror the librarian behavior; ``source_question_key`` (a ``normalize_alias_text``
+    digest) skips a question already turned into a draft, so RAG hits do not spam the queue.
+    ``store`` is a ``SupportStore``; left untyped to avoid a circular import.
+    """
+    try:
+        existing_drafts = store.list_preset_drafts(status="draft", limit=100)
+        if source_case_id is not None and any(d.get("source_case_id") == source_case_id for d in existing_drafts):
+            return False
+        if source_event_seq is not None and any(d.get("source_event_seq") == source_event_seq for d in existing_drafts):
+            return False
+        if source_question_key is not None and any(
+            normalize_alias_text(d.get("source_question") or "") == source_question_key for d in existing_drafts
+        ):
+            return False
+        proposal = evaluate_and_generate_preset_proposal(
+            question=question,
+            staff_reply=staff_reply,
+            catalog=catalog,
+            llm_fn=llm_fn,
+        )
+        if proposal is None:
+            return False
+        store.create_preset_draft(
+            source_case_id=source_case_id,
+            source_event_seq=source_event_seq,
+            source_question=question,
+            staff_reply=staff_reply,
+            mode=proposal.mode,
+            target_preset_id=proposal.target_preset_id,
+            preset_id=proposal.preset_id,
+            title=proposal.title,
+            aliases=proposal.aliases,
+            applicability=proposal.applicability,
+            body=proposal.body,
+            ai_generation_note=f"{proposal.note}{note_suffix}",
+            created_by=created_by,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def audit_preset_for_publish(
     *,
     mode: str,
