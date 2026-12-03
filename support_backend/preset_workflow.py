@@ -10,6 +10,7 @@ from http.client import HTTPException
 import json
 import os
 import re
+import threading
 from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
@@ -569,6 +570,20 @@ def evaluate_and_generate_preset_proposal(
     )
 
 
+_INFLIGHT_SCAN_LOCK = threading.Lock()
+_INFLIGHT_SCAN_KEYS: set[tuple[str, str, Any]] = set()
+
+
+def _preset_scan_scope(store: Any) -> str:
+    db_path = getattr(store, "db_path", None)
+    if db_path is not None:
+        try:
+            return os.path.abspath(os.fspath(db_path))
+        except TypeError:
+            pass
+    return f"store:{id(store)}"
+
+
 def maybe_scan_preset_draft(
     *,
     store,
@@ -581,36 +596,61 @@ def maybe_scan_preset_draft(
     source_question_key: str | None = None,
     note_suffix: str = "",
     llm_fn: LlmJsonFn | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> bool:
     """Evaluate one 问答轮次 and, when reusable, persist a ``1.`` preset draft.
 
     Shared by the librarian reply routes and the RAG auto-reply path. Returns
-    ``True`` when a draft was created. Dedupe: ``source_case_id`` / ``source_event_seq``
-    mirror the librarian behavior; ``source_question_key`` (a ``normalize_alias_text``
-    digest) skips a question already turned into a draft, so RAG hits do not spam the queue.
+    ``True`` when a draft was created. Dedupe covers ``draft`` / ``rejected`` /
+    ``published`` rows across ``source_case_id``, ``source_event_seq``, and
+    normalized ``source_question_key``, plus an in-process in-flight key set
+    to coalesce concurrent scans and an atomic store-level re-check on insert.
     ``store`` is a ``SupportStore``; left untyped to avoid a circular import.
     """
+    clean_q_key = normalize_alias_text(source_question_key) if source_question_key else ""
+    scope = _preset_scan_scope(store)
+    inflight_keys: list[tuple[str, str, Any]] = []
+    if source_case_id is not None:
+        inflight_keys.append((scope, "case", int(source_case_id)))
+    if source_event_seq is not None:
+        inflight_keys.append((scope, "seq", int(source_event_seq)))
+    if clean_q_key:
+        inflight_keys.append((scope, "question", clean_q_key))
+
+    acquired: list[tuple[str, str, Any]] = []
     try:
-        existing_drafts = store.list_preset_drafts(status="draft", limit=100)
-        if source_case_id is not None and any(d.get("source_case_id") == source_case_id for d in existing_drafts):
+        if cancel_event is not None and cancel_event.is_set():
             return False
-        if source_event_seq is not None and any(d.get("source_event_seq") == source_event_seq for d in existing_drafts):
-            return False
-        if source_question_key is not None and any(
-            normalize_alias_text(d.get("source_question") or "") == source_question_key for d in existing_drafts
+        if inflight_keys:
+            with _INFLIGHT_SCAN_LOCK:
+                if any(key in _INFLIGHT_SCAN_KEYS for key in inflight_keys):
+                    return False
+                _INFLIGHT_SCAN_KEYS.update(inflight_keys)
+                acquired = inflight_keys
+
+        if store.has_preset_draft(
+            source_case_id=source_case_id,
+            source_event_seq=source_event_seq,
+            source_question_key=clean_q_key or None,
         ):
             return False
+
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+
         proposal = evaluate_and_generate_preset_proposal(
             question=question,
             staff_reply=staff_reply,
             catalog=catalog,
             llm_fn=llm_fn,
         )
-        if proposal is None:
+        if proposal is None or (cancel_event is not None and cancel_event.is_set()):
             return False
-        store.create_preset_draft(
+
+        created = store.create_preset_draft_if_absent(
             source_case_id=source_case_id,
             source_event_seq=source_event_seq,
+            source_question_key=clean_q_key or None,
             source_question=question,
             staff_reply=staff_reply,
             mode=proposal.mode,
@@ -623,9 +663,14 @@ def maybe_scan_preset_draft(
             ai_generation_note=f"{proposal.note}{note_suffix}",
             created_by=created_by,
         )
-        return True
+        return created is not None
     except Exception:
         return False
+    finally:
+        if acquired:
+            with _INFLIGHT_SCAN_LOCK:
+                for key in acquired:
+                    _INFLIGHT_SCAN_KEYS.discard(key)
 
 
 def audit_preset_for_publish(
