@@ -32,7 +32,7 @@ from support_backend.dashboard_flow import (
     render_flow_radar_panel,
     resolve_flight_plan,
 )
-from support_backend.filters import FilterDecision
+from support_backend.filters import GRAY_ENROLL_ADDED_REPLY, FilterDecision, classify_message
 
 
 class _ASGIClient:
@@ -221,6 +221,53 @@ class DashboardFlowUnitTests(unittest.TestCase):
         assert svg_match is not None
         root = ET.fromstring(svg_match.group(0))
         self.assertTrue(root.tag.endswith("svg"))
+
+    def test_resolve_flight_plan_masks_gray_enroll_keyword(self) -> None:
+        secret_kw = "STU_BETA_2026"
+        plan = resolve_flight_plan(
+            {
+                "seq": 11,
+                "filter_category": "gray_enroll",
+                "filter_reason": "gray_allowlist_keyword",
+                "message_text": secret_kw,
+                "excerpt": secret_kw,
+                "reply_text": GRAY_ENROLL_ADDED_REPLY,
+                "outbound_status": "sent",
+            }
+        )
+        self.assertEqual(plan["message_text"], "灰度入组消息，内容不展示")
+        self.assertEqual(plan["excerpt"], "灰度入组消息，内容不展示")
+        self.assertNotIn(secret_kw, json.dumps(plan, ensure_ascii=False))
+
+        payload = build_flow_feed_payload(
+            {
+                "snapshot_at_utc8": "2026-12-03 09:10:00",
+                "latest_seq": 11,
+                "latest_run_id": 0,
+                "active_batches": {"open": 0, "processing": 0, "queued": 0, "active_total": 0},
+                "filter_counts_7d": {"gray_enroll": 1},
+                "stage_counts_7d": {},
+                "items": [
+                    {
+                        "seq": 11,
+                        "time_hms": "09:10:00",
+                        "time_utc8": "12-03 09:10",
+                        "reader_tag": "r#abcd1234",
+                        "msg_type": "text",
+                        "message_text": secret_kw,
+                        "excerpt": secret_kw,
+                        "reply_text": GRAY_ENROLL_ADDED_REPLY,
+                        "filter_category": "gray_enroll",
+                        "filter_reason": "gray_allowlist_keyword",
+                        "outbound_status": "sent",
+                    }
+                ],
+            }
+        )
+        html_out = render_flow_radar_panel(payload)
+        self.assertIn("灰度入组消息，内容不展示", html_out)
+        self.assertNotIn(secret_kw, json.dumps(payload, ensure_ascii=False))
+        self.assertNotIn(secret_kw, html_out)
 
 
 class DashboardFlowStoreAndRouteTests(unittest.TestCase):
@@ -839,6 +886,59 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
                 self.assertEqual(after[q_reopen.seq]["outbound_status"], "sent")
             finally:
                 store.close()
+
+    def test_gray_enroll_secret_keyword_masked_in_flow_store_page_and_feed(self) -> None:
+        secret_kw = "STU_BETA_2026"
+        decision = classify_message("text", secret_kw, gray_enroll_keyword=secret_kw)
+        self.assertEqual(decision.category, "gray_enroll")
+        ev = self.store.ingest_event(
+            {
+                "to_user": "gh_acc",
+                "from_user": "o_secret_gray_tester_1",
+                "msg_type": "text",
+                "msg_id": "m-gray-1",
+                "content": secret_kw,
+            },
+            decision,
+        )
+        self.store.record_outbound_reply(
+            account_id="gh_acc",
+            reader_id="o_secret_gray_tester_1",
+            trigger_kind="gray_enroll",
+            trigger_ref_id=ev.seq,
+            content=GRAY_ENROLL_ADDED_REPLY,
+            delivery_mode="direct_https",
+            status="sent",
+        )
+
+        raw_with_content = self.store.list_flow_events(limit=20, include_content=True)
+        self.assertNotIn(secret_kw, json.dumps(raw_with_content, ensure_ascii=False))
+        self.assertEqual(len(raw_with_content["items"]), 1)
+        raw_item = raw_with_content["items"][0]
+        self.assertEqual(raw_item["filter_category"], "gray_enroll")
+        self.assertEqual(raw_item["message_text"], "灰度入组消息，内容不展示")
+        self.assertEqual(raw_item["excerpt"], "灰度入组消息，内容不展示")
+        self.assertEqual(raw_item["reply_text"], GRAY_ENROLL_ADDED_REPLY)
+
+        raw_without_content = self.store.list_flow_events(limit=20, include_content=False)
+        self.assertNotIn(secret_kw, json.dumps(raw_without_content, ensure_ascii=False))
+        self.assertEqual(raw_without_content["items"][0]["message_text"], "")
+        self.assertEqual(raw_without_content["items"][0]["excerpt"], "")
+
+        for role_hdr in (self.lib_hdr, self.admin_hdr):
+            page = self.client.request("GET", FLOW_PAGE_PATH, headers=role_hdr)
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("灰度入组消息，内容不展示", page.text)
+            self.assertNotIn(secret_kw, page.text)
+
+            feed = self.client.request("GET", FLOW_FEED_PATH, headers=role_hdr)
+            self.assertEqual(feed.status_code, 200)
+            self.assertNotIn(secret_kw, feed.text)
+            body = json.loads(feed.text)
+            self.assertEqual(len(body["items"]), 1)
+            self.assertEqual(body["items"][0]["filter_category"], "gray_enroll")
+            self.assertEqual(body["items"][0]["message_text"], "灰度入组消息，内容不展示")
+            self.assertEqual(body["items"][0]["excerpt"], "灰度入组消息，内容不展示")
 
 
 if __name__ == "__main__":

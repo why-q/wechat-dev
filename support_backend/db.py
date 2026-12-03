@@ -199,6 +199,7 @@ _FLOW_STAGE_STRICT_CASE_STAGES = frozenset(
         "fallback_case_followup",
     }
 )
+_GRAY_ENROLL_REDACTED_TEXT = "灰度入组消息，内容不展示"
 _INBOX_AUTO_REPLY_MATCH_SQL = (
     "o.account_id = ie.account_id "
     "AND o.reader_id = ie.reader_id "
@@ -3954,9 +3955,12 @@ class SupportStore:
                     triage_reply_empty=bool(t_info is not None and not t_info["reply_preview"]),
                 )
 
-                raw_content = str(row["content"] or "").strip()
-                if not raw_content and b_info is not None:
-                    raw_content = b_info["merged_text"]
+                if fcat == "gray_enroll":
+                    raw_content = _GRAY_ENROLL_REDACTED_TEXT
+                else:
+                    raw_content = str(row["content"] or "").strip()
+                    if not raw_content and b_info is not None:
+                        raw_content = b_info["merged_text"]
                 if include_content:
                     message_text = truncate_notification_text(raw_content, limit=400)
                     excerpt = truncate_notification_text(raw_content, limit=64)
@@ -4996,7 +5000,7 @@ class SupportStore:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT seq, account_id, reader_id, content, received_at_epoch, staff_case_id
+                SELECT seq, account_id, reader_id, content, filter_category, received_at_epoch, staff_case_id
                 FROM inbound_events
                 WHERE seq = ?
                   AND reader_id <> ''
@@ -5007,11 +5011,13 @@ class SupportStore:
             ).fetchone()
             if row is None:
                 return None
+            filter_category = str(row["filter_category"] or "").strip().lower()
             return {
                 "seq": int(row["seq"]),
                 "account_id": str(row["account_id"]),
                 "reader_id": str(row["reader_id"]),
-                "content": str(row["content"]),
+                "content": "" if filter_category == "gray_enroll" else str(row["content"]),
+                "filter_category": filter_category,
                 "received_at_epoch": float(row["received_at_epoch"]),
                 "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
             }
