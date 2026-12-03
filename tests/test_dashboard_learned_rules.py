@@ -93,7 +93,16 @@ def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(tmp
             assert 'href="/dashboard/presets" aria-current="page"><svg class="nav-icon"' in resp.text
             assert resp.text.count('<nav class="view-tabs"') == 1
             assert 'class="case-filter-toggle"' in resp.text
+            assert 'class="learned-filter-form" data-soft-nav' in resp.text
+            assert '<p class="metric-value">1<span class="metric-unit">条</span></p>' in resp.text
+            assert 'style="' not in resp.text
             assert "早上好呀" in resp.text
+
+            # Draft tab also includes learned lexicon CSS so soft-nav to active/learned never loses toolbar layout.
+            resp_draft = await client.get("/dashboard/presets?tab=draft", headers=headers_get)
+            assert resp_draft.status_code == 200
+            assert ".learned-toolbar{" in resp_draft.text
+            assert ".learned-filter-select{" in resp_draft.text
 
             # Invalid regex rejected cleanly.
             resp_bad = await client.post(

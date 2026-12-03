@@ -3361,7 +3361,8 @@ textarea.form-control {
   font-size: 13px;
 }
 
-.audit-box--approved {
+.audit-box--approved,
+.audit-box--passed {
   border-color: var(--green-border);
   background: var(--green-soft);
 }

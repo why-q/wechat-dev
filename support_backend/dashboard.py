@@ -6066,6 +6066,7 @@ def create_dashboard_router(
         learned_html = ""
         extra_css = ""
         if can_review:
+            extra_css = _LEARNED_EXTRA_CSS
             summary = await asyncio.to_thread(store.learned_rules_summary)
             learned_candidate_count = int(summary.get("candidate", 0))
             builtin_overrides = await asyncio.to_thread(store.get_builtin_template_overrides)
@@ -6075,7 +6076,6 @@ def create_dashboard_router(
             )
             templates_total_count = len(templates)
             if tab in ("active", "learned"):
-                extra_css = _LEARNED_EXTRA_CSS
                 default_status = "all" if tab == "active" else "candidate"
                 raw_status = (request.query_params.get("status") or default_status).strip().lower()
                 active_status = (

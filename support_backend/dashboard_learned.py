@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 import html
 
@@ -41,31 +42,81 @@ LEARNED_EXTRA_CSS = """
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 14px;
+  gap: 10px 16px;
   margin-bottom: 14px;
+}
+.learned-toolbar--after-metrics {
+  margin-top: 14px;
 }
 .learned-filter-form {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 8px 12px;
   margin: 0;
+  min-width: 0;
+}
+.learned-filter-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  min-width: 0;
+}
+.learned-filter-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+  white-space: nowrap;
 }
 .learned-filter-select {
   width: auto;
   min-width: 120px;
-  min-height: 30px;
-  padding: 3px 10px;
+  max-width: 196px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
   font-size: 12.5px;
+  line-height: 1.3;
+  flex: 0 1 auto;
+}
+.learned-filter-submit {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
+}
+.learned-filter-reset {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+  text-decoration: none;
+  padding: 4px 2px;
+  white-space: nowrap;
+  transition: color 150ms var(--ease);
+}
+@media (hover: hover) {
+  .learned-filter-reset:hover {
+    color: var(--ink);
+  }
+}
+.learned-toolbar .case-filter-toggle {
+  min-height: 32px;
+  flex-wrap: wrap;
 }
 .learned-summary-strip {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px 12px;
   font-size: 12.5px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+.learned-summary-strip > span {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
 }
 .learned-summary-strip strong {
   color: var(--ink);
@@ -76,7 +127,7 @@ LEARNED_EXTRA_CSS = """
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 14px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--rule);
 }
@@ -85,37 +136,56 @@ LEARNED_EXTRA_CSS = """
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 .learned-template-title h2 {
   margin: 0;
   font-size: 15.5px;
   font-weight: 600;
+  color: var(--ink);
+}
+.learned-template-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
 }
 .learned-template-id {
-  font-family: var(--font-mono, monospace);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
   color: var(--muted);
 }
 .learned-reply-preview {
-  margin: 10px 0 6px;
+  margin: 10px 0 8px;
   font-size: 13px;
-  color: var(--muted);
+  color: var(--body-ink);
   line-height: 1.55;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.learned-reply-preview-label {
+  color: var(--muted);
+  font-weight: 550;
+  margin-right: 4px;
 }
 .learned-template-drawers {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 .learned-reply-body {
   margin-top: 8px;
   padding: 10px 12px;
-  border-radius: var(--radius-small, 6px);
+  border-radius: var(--radius-small, 5px);
   border: 1px solid var(--rule);
   background: var(--surface-tint);
   font-size: 13px;
   line-height: 1.6;
   white-space: pre-wrap;
+  word-break: break-word;
   color: var(--ink);
 }
 .learned-baseline-chips {
@@ -145,9 +215,15 @@ LEARNED_EXTRA_CSS = """
   gap: 10px;
   margin-top: 8px;
   padding: 12px 14px;
-  border-radius: var(--radius-small, 6px);
+  border-radius: var(--radius-small, 5px);
   border: 1px solid var(--rule);
   background: var(--surface-tint);
+}
+.learned-template-edit-form > form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
 }
 .learned-template-edit-grid {
   display: grid;
@@ -157,9 +233,10 @@ LEARNED_EXTRA_CSS = """
 .learned-template-edit-form label {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   font-size: 12px;
-  color: var(--muted);
+  font-weight: 550;
+  color: var(--body-ink);
 }
 .learned-template-edit-form .form-control {
   min-height: 32px;
@@ -178,25 +255,41 @@ LEARNED_EXTRA_CSS = """
 }
 .learned-template-reset-form {
   margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+  display: flex;
+  justify-content: flex-end;
 }
 .learned-rule-list {
   display: flex;
   flex-direction: column;
-  margin-top: 10px;
+  margin-top: 12px;
   border-top: 1px solid var(--rule);
+}
+.panel > .learned-rule-list:first-child {
+  margin-top: 0;
+  border-top: none;
 }
 .learned-rule-row {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px 14px;
-  padding: 10px 0;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 0;
   border-bottom: 1px solid var(--rule);
+}
+.panel > .learned-rule-list:first-child > .learned-rule-row:first-child {
+  padding-top: 2px;
 }
 .learned-rule-row:last-child {
   border-bottom: none;
   padding-bottom: 2px;
+}
+.learned-rule-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 14px;
 }
 .learned-rule-main {
   flex: 1 1 320px;
@@ -206,14 +299,14 @@ LEARNED_EXTRA_CSS = """
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 7px;
+  gap: 6px 7px;
 }
 .learned-pattern-code {
   padding: 2px 8px;
-  border-radius: 5px;
+  border-radius: var(--radius-small, 5px);
   border: 1px solid var(--rule);
   background: var(--surface-tint);
-  font-family: var(--font-mono, monospace);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 13px;
   color: var(--ink);
   word-break: break-all;
@@ -222,7 +315,7 @@ LEARNED_EXTRA_CSS = """
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 4px 12px;
   margin-top: 5px;
   font-size: 12px;
   color: var(--muted);
@@ -231,23 +324,17 @@ LEARNED_EXTRA_CSS = """
 .learned-rule-actions {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: flex-end;
   gap: 6px;
   margin-left: auto;
+  flex-shrink: 0;
 }
 .learned-rule-actions form {
   margin: 0;
 }
 .learned-edit-box {
-  display: inline-block;
-}
-.learned-edit-box > summary {
-  list-style: none;
-  cursor: pointer;
-}
-.learned-edit-box > summary::-webkit-details-marker {
-  display: none;
+  margin-top: 2px;
 }
 .learned-inline-form {
   display: flex;
@@ -256,19 +343,28 @@ LEARNED_EXTRA_CSS = """
   gap: 8px;
   margin-top: 8px;
   padding: 10px 12px;
-  border-radius: var(--radius-small, 6px);
+  border-radius: var(--radius-small, 5px);
   border: 1px solid var(--rule);
   background: var(--surface-tint);
 }
 .learned-inline-form .form-control {
   width: auto;
-  min-height: 30px;
-  padding: 3px 10px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
   font-size: 12.5px;
+}
+.learned-inline-form select.form-control {
+  max-width: 196px;
 }
 .learned-inline-form input[type="text"].form-control {
   flex: 1 1 200px;
-  min-width: 190px;
+  min-width: 160px;
+}
+.learned-inline-form .button {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
 }
 .learned-add-bar {
   display: flex;
@@ -277,7 +373,7 @@ LEARNED_EXTRA_CSS = """
   gap: 8px;
   margin-top: 12px;
   padding: 8px 10px;
-  border-radius: var(--radius-small, 6px);
+  border-radius: var(--radius-small, 5px);
   border: 1px solid var(--rule);
   background: var(--surface-tint);
   transition: border-color 150ms var(--ease);
@@ -293,16 +389,24 @@ LEARNED_EXTRA_CSS = """
 }
 .learned-add-bar select.form-control {
   width: auto;
-  min-height: 30px;
-  padding: 3px 8px;
+  min-width: 112px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 8px;
   font-size: 12.5px;
 }
 .learned-add-bar input[type="text"].form-control {
   flex: 1 1 220px;
-  min-width: 180px;
-  min-height: 30px;
-  padding: 3px 10px;
+  min-width: 160px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
   font-size: 13px;
+}
+.learned-add-bar .button {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
 }
 .learned-empty-inline {
   margin: 10px 0 0;
@@ -312,24 +416,55 @@ LEARNED_EXTRA_CSS = """
   color: var(--muted);
 }
 .learned-cli-footer {
-  margin-top: 14px;
+  margin: 14px 0 0;
   font-size: 12px;
+  line-height: 1.6;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .learned-cli-footer code {
   padding: 1px 6px;
   border-radius: 4px;
   background: var(--surface-tint);
   border: 1px solid var(--rule);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+@media (max-width: 640px) {
+  .learned-toolbar {
+    align-items: stretch;
+  }
+  .learned-filter-form {
+    width: 100%;
+    gap: 8px;
+  }
+  .learned-filter-field {
+    flex: 1 1 140px;
+  }
+  .learned-filter-select {
+    flex: 1 1 110px;
+    max-width: none;
+    min-width: 0;
+  }
+  .learned-template-stats {
+    margin-left: 0;
+  }
+  .learned-rule-actions {
+    margin-left: 0;
+    justify-content: flex-start;
+  }
+  .learned-inline-form select.form-control,
+  .learned-inline-form input[type="text"].form-control {
+    width: 100%;
+    max-width: none;
+    flex: 1 1 100%;
+  }
+  .learned-add-bar input[type="text"].form-control {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
 }
 """
-
-
-def _truncate_line(text: str, limit: int = 96) -> str:
-    flat = " ".join((text or "").split())
-    if len(flat) <= limit:
-        return flat
-    return flat[: limit - 1] + "…"
 
 
 def _format_confidence(rule: LearnedRule) -> str:
@@ -353,12 +488,17 @@ def _render_target_options(
     if include_all:
         sel = " selected" if not selected_key else ""
         parts.append(f'<option value=""{sel}>全部模板</option>')
+    title_counts = Counter(tpl.title for tpl in templates)
     preset_opts: list[str] = []
     builtin_opts: list[str] = []
     for tpl in templates:
         key = tpl.target_key
         sel = " selected" if key == selected_key else ""
-        label = f"{tpl.title} ({tpl.target_id})" if tpl.target_kind == "preset" else tpl.title
+        label = (
+            f"{tpl.title} ({tpl.target_id})"
+            if tpl.target_kind == "preset" and title_counts[tpl.title] > 1
+            else tpl.title
+        )
         opt = f'<option value="{html.escape(key)}"{sel}>{html.escape(label)}</option>'
         if tpl.is_builtin:
             builtin_opts.append(opt)
@@ -436,6 +576,7 @@ def _render_rule_row(
     target_options = _render_target_options(templates, selected_key=tpl_key)
 
     actions: list[str] = []
+    edit_drawer_html = ""
     if rule.status in ("candidate", "revoked"):
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve">'
@@ -444,8 +585,14 @@ def _render_rule_row(
             "</form>"
         )
         actions.append(
-            '<details class="learned-edit-box">'
-            '<summary class="button button--quiet button--xs">编辑 / 换模板</summary>'
+            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/reject">'
+            f"{hidden_ret}"
+            '<button type="submit" class="button button--danger-quiet button--xs">拉黑</button>'
+            "</form>"
+        )
+        edit_drawer_html = (
+            '<details class="queue-details learned-edit-box">'
+            "<summary>编辑 / 换模板</summary>"
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" class="learned-inline-form">'
             f"{hidden_ret}"
             f'<select name="target_key" class="form-control" aria-label="目标模板">{target_options}</select>'
@@ -458,16 +605,16 @@ def _render_rule_row(
             "</form>"
             "</details>"
         )
-        actions.append(
-            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/reject">'
-            f"{hidden_ret}"
-            '<button type="submit" class="button button--danger-quiet button--xs">拉黑</button>'
-            "</form>"
-        )
     elif rule.status == "active":
         actions.append(
-            '<details class="learned-edit-box">'
-            '<summary class="button button--quiet button--xs">编辑 / 换模板</summary>'
+            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/revoke">'
+            f"{hidden_ret}"
+            '<button type="submit" class="button button--danger-quiet button--xs">停用卸载</button>'
+            "</form>"
+        )
+        edit_drawer_html = (
+            '<details class="queue-details learned-edit-box">'
+            "<summary>编辑 / 换模板</summary>"
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" class="learned-inline-form">'
             f"{hidden_ret}"
             f'<select name="target_key" class="form-control" aria-label="目标模板">{target_options}</select>'
@@ -480,12 +627,6 @@ def _render_rule_row(
             "</form>"
             "</details>"
         )
-        actions.append(
-            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/revoke">'
-            f"{hidden_ret}"
-            '<button type="submit" class="button button--danger-quiet button--xs">停用卸载</button>'
-            "</form>"
-        )
     elif rule.status == "denylisted":
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve">'
@@ -496,6 +637,7 @@ def _render_rule_row(
 
     return (
         '<div class="learned-rule-row">'
+        '<div class="learned-rule-top">'
         '<div class="learned-rule-main">'
         '<div class="learned-rule-pattern">'
         f'<code class="learned-pattern-code">{html.escape(rule.normalized_pattern)}</code>'
@@ -506,6 +648,8 @@ def _render_rule_row(
         f'<div class="learned-rule-meta">{meta_html}</div>'
         "</div>"
         f'<div class="learned-rule-actions">{"".join(actions)}</div>'
+        "</div>"
+        f"{edit_drawer_html}"
         "</div>"
     )
 
@@ -527,16 +671,18 @@ def _render_template_card(
         if not tpl.is_builtin
         else '<span class="badge muted">内置模板</span>'
     )
-    count_badges: list[str] = []
+    override_badge = ""
     if tpl.is_overridden:
-        count_badges.append(
+        override_badge = (
             '<span class="badge ochre">已自定义</span>'
             if tpl.is_builtin
             else '<span class="badge muted">动态覆盖</span>'
         )
+    count_badges: list[str] = []
     if cand_n > 0:
         count_badges.append(f'<span class="badge ochre">待审 {cand_n}</span>')
-    count_badges.append(f'<span class="badge good">热词 {active_n}</span>')
+    hot_cls = "good" if active_n > 0 else "muted"
+    count_badges.append(f'<span class="badge {hot_cls}">热词 {active_n}</span>')
     if base_n > 0:
         count_badges.append(f'<span class="badge muted">基线 {base_n}</span>')
 
@@ -547,7 +693,7 @@ def _render_template_card(
     )
     hidden_ret = f'<input type="hidden" name="return_query" value="{html.escape(return_query)}">'
 
-    preview_excerpt = _truncate_line(tpl.reply_preview, 96)
+    preview_flat = " ".join((tpl.reply_preview or "").split())
     baseline_html = ""
     if tpl.static_tokens:
         chips = "".join(
@@ -612,7 +758,10 @@ def _render_template_card(
         )
 
     reply_details = (
-        f'<p class="learned-reply-preview">回复预览：{html.escape(preview_excerpt)}</p>'
+        '<p class="learned-reply-preview">'
+        '<span class="learned-reply-preview-label">回复预览：</span>'
+        f"{html.escape(preview_flat)}"
+        "</p>"
         '<div class="learned-template-drawers">'
         '<details class="queue-details">'
         "<summary>展开完整模板正文与基线词库</summary>"
@@ -656,8 +805,9 @@ def _render_template_card(
         '<section class="panel panel--span-12">'
         '<div class="learned-template-head">'
         '<div class="learned-template-title">'
-        f"{kind_badge}<h2>{html.escape(tpl.title)}</h2>{id_span}{''.join(count_badges)}"
+        f"{kind_badge}<h2>{html.escape(tpl.title)}</h2>{id_span}{override_badge}"
         "</div>"
+        f'<div class="learned-template-stats">{"".join(count_badges)}</div>'
         "</div>"
         f"{reply_details}"
         f"{list_html}"
@@ -680,10 +830,11 @@ def render_learned_rules_page(
 ) -> str:
     """Render the body HTML for templates + learned lexicon management (zero duplicate tab bars)."""
     safe_view = active_view if active_view in {"by_template", "list"} else "by_template"
+    default_status = "all" if safe_view == "by_template" else "candidate"
     safe_status = (
         active_status
         if active_status in {"candidate", "active", "revoked", "denylisted", "all"}
-        else ("all" if safe_view == "by_template" else "candidate")
+        else default_status
     )
     template_map = {tpl.target_key: tpl for tpl in templates}
     valid_target_key = selected_target_key if selected_target_key in template_map else ""
@@ -720,16 +871,28 @@ def render_learned_rules_page(
     )
 
     if safe_view == "by_template":
-        # Compact single-line filter toolbar + inline summary (no duplicate tab bar, templates immediately visible).
+        reset_href = f"{base_url}?{_build_query(status='all', target='')}"
+        reset_link = (
+            f'<a href="{html.escape(reset_href)}" class="learned-filter-reset" data-soft-nav>重置</a>'
+            if (valid_target_key or safe_status != "all")
+            else ""
+        )
         toolbar_html = (
             '<div class="learned-toolbar">'
-            f'<form method="get" action="{html.escape(base_url)}" class="learned-filter-form">'
+            f'<form method="get" action="{html.escape(base_url)}" class="learned-filter-form" data-soft-nav>'
             f"{hidden_tab_input}"
+            '<label class="learned-filter-field">'
+            '<span class="learned-filter-label">模板</span>'
             f'<select name="target" class="form-control learned-filter-select" aria-label="按目标模板筛选">'
             f"{_render_target_options(templates, selected_key=valid_target_key, include_all=True)}</select>"
+            "</label>"
+            '<label class="learned-filter-field">'
+            '<span class="learned-filter-label">词条</span>'
             f'<select name="status" class="form-control learned-filter-select" aria-label="按词条状态筛选">'
             f"{_render_status_options(safe_status, summary)}</select>"
-            '<button type="submit" class="button button--quiet button--xs">筛选</button>'
+            "</label>"
+            '<button type="submit" class="button button--quiet button--xs learned-filter-submit">筛选</button>'
+            f"{reset_link}"
             "</form>"
             '<div class="learned-summary-strip">'
             f"<span>模板 <strong>{len(templates)}</strong></span>"
@@ -745,27 +908,26 @@ def render_learned_rules_page(
             '<section class="metric-strip" aria-label="自学习词库核心指标">'
             '<div class="metric">'
             '<div class="metric-top"><span class="metric-label">待审核候选</span></div>'
-            f'<div class="metric-mid"><span class="metric-value">{cand_cnt}</span><span class="metric-unit">条</span></div>'
-            '<div class="metric-note">低置信度或单次命中待馆员确认</div>'
+            f'<div class="metric-mid"><p class="metric-value">{cand_cnt}<span class="metric-unit">条</span></p></div>'
+            '<div class="metric-note">低置信或单次待人工确认</div>'
             "</div>"
             '<div class="metric">'
             '<div class="metric-top"><span class="metric-label">已生效热加载</span></div>'
-            f'<div class="metric-mid"><span class="metric-value">{active_cnt}</span><span class="metric-unit">条</span></div>'
+            f'<div class="metric-mid"><p class="metric-value">{active_cnt}<span class="metric-unit">条</span></p></div>'
             f'<div class="metric-note">对应 {len(templates)} 个可用回复模板</div>'
             "</div>"
             '<div class="metric">'
             '<div class="metric-top"><span class="metric-label">累计前置命中</span></div>'
-            f'<div class="metric-mid"><span class="metric-value">{total_hits}</span><span class="metric-unit">次</span></div>'
-            '<div class="metric-note">零延迟直返，免调用决策模型</div>'
+            f'<div class="metric-mid"><p class="metric-value">{total_hits}<span class="metric-unit">次</span></p></div>'
+            '<div class="metric-note">零延迟直返，免调模型</div>'
             "</div>"
             '<div class="metric">'
             '<div class="metric-top"><span class="metric-label">已停用 / 拉黑</span></div>'
-            f'<div class="metric-mid"><span class="metric-value">{blocked_cnt}</span><span class="metric-unit">条</span></div>'
+            f'<div class="metric-mid"><p class="metric-value">{blocked_cnt}<span class="metric-unit">条</span></p></div>'
             '<div class="metric-note">审计标误判自动熔断卸载</div>'
             "</div>"
             "</section>"
         )
-        # Native Reading Room segmented pill filter (`.case-filter-toggle`), visually distinct from top `.view-tabs`.
         status_pills = [
             ("candidate", f"待审核 {cand_cnt}"),
             ("active", f"已生效 {active_cnt}"),
@@ -779,15 +941,25 @@ def render_learned_rules_page(
             href = f"{base_url}?{_build_query(status=key)}"
             pill_links.append(f'<a href="{href}"{cur}>{html.escape(label)}</a>')
 
+        reset_href = f"{base_url}?{_build_query(status=safe_status, target='')}"
+        reset_link = (
+            f'<a href="{html.escape(reset_href)}" class="learned-filter-reset" data-soft-nav>重置</a>'
+            if valid_target_key
+            else ""
+        )
         toolbar_html = (
-            '<div class="learned-toolbar">'
+            '<div class="learned-toolbar learned-toolbar--after-metrics">'
             f'<div class="case-filter-toggle" role="group" aria-label="规则状态筛选">{"".join(pill_links)}</div>'
-            f'<form method="get" action="{html.escape(base_url)}" class="learned-filter-form">'
+            f'<form method="get" action="{html.escape(base_url)}" class="learned-filter-form" data-soft-nav>'
             f"{hidden_tab_input}"
             f'<input type="hidden" name="status" value="{safe_status}">'
+            '<label class="learned-filter-field">'
+            '<span class="learned-filter-label">模板</span>'
             f'<select name="target" class="form-control learned-filter-select" aria-label="按目标模板筛选">'
             f"{_render_target_options(templates, selected_key=valid_target_key, include_all=True)}</select>"
-            '<button type="submit" class="button button--quiet button--xs">筛选</button>'
+            "</label>"
+            '<button type="submit" class="button button--quiet button--xs learned-filter-submit">筛选</button>'
+            f"{reset_link}"
             "</form>"
             "</div>"
         )
