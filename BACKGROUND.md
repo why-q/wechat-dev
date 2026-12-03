@@ -44,6 +44,7 @@
 | 2026-12-03 | 上线独立侧边栏页签「分流航图」（`/dashboard/flow` + `GET /dashboard/flow/feed`，馆员与管理员均可见）：以机场航空航图与双行详述矢量航机实时可视化微信消息经前置过滤、合批调度、Tier 1a/1b 与 Tier 2 分流至 7 大处理方法的全过程，支持 `0.25×`–`4×` 飞行速度实时调节、在途盘旋、原地消息完整详情检视（不跨 Tab 跳转）、节点筛选与 7 航路模拟试飞。 | [dashboard.md](docs/dashboard.md) |
 | 2026-12-03 | 上线管理员历史数据维护与意见反馈独立导出：在 `/dashboard/admin` 新增一键 ZIP 在线热备份（`POST /dashboard/admin/history/backup`）、备份导入恢复（`POST /dashboard/admin/history/restore`，支持 `.zip`/`.sqlite`，防 Zip Bomb/路径穿越、单事务回滚、自动归档未完结批次防重复发信、可选恢复白名单/草稿/自学习词库并热重载）与带二次确认 + 强制确认语句门控的一键清空业务历史（`POST /dashboard/admin/history/clear`，清空 11 张业务表与 `relay-events.jsonl`，保留账号/白名单/模板词库/RAG/模型/日志/探活且保持自增序列单调不卡游标）；新增 `GET /dashboard/feedback/export` 支持全量脱敏意见反馈导出为 Markdown 文档与防公式注入 CSV（馆员工作台与服务总览均可用）。 | [dashboard.md](docs/dashboard.md) |
 | 2026-12-03 | 完成 5 轮多 Agent 质量闭环并收敛至 0 Critical/High（修复动态预设编辑锁与回滚、云托管 2 变量维护兜底、自学习预设收件箱/shadow 放行、航图 `trigger_ref_id` 串号、宕机通知分页、词库导出权限与别名冲突、灰度口令脱敏）；确认保留 `relay-events.jsonl` 7 天 `0600` 明文回调记录以兼容 `/relay/events`、`/relay/send-test` 与管理员备份回放，同步收口隐私口径文档。 | [README.md](README.md)、[dashboard.md](docs/dashboard.md) |
+| 2026-12-03 | 扩展评测基准至 68 道静态题，并新增覆盖当前公开 `0.*` 语料的 43 道动态补充题。CLI 与 `/dashboard/eval` 共用编译器；动态题须通过当前来源、章节和声明事实校验，且仅在证据有效时替换对应缺口题；馆员审核题保留基于当前出处的判分同义项。实库只读验证默认集为 109 题（54 dev / 55 holdout）。 | [evaluation.md](docs/evaluation.md) |
 
 ## 参考资料
 
