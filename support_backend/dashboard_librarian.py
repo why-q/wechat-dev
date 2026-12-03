@@ -1281,13 +1281,22 @@ def _render_feedback_panel(
     recent_feedbacks: Sequence[Mapping[str, Any]],
     *,
     split: bool = False,
+    total_count: int | None = None,
 ) -> str:
     panel_cls = "panel panel--feedback-split" if split else "panel panel--span-12"
-    count = len(recent_feedbacks)
+    shown_count = len(recent_feedbacks)
+    total = max(shown_count, int(total_count)) if total_count is not None else shown_count
+    count_label = f"近期 {shown_count} / 共 {total} 条" if total > shown_count else f"{total} 条"
     header = (
         '<div class="panel-head">'
         '<h2 id="feedback-title">意见反馈</h2>'
-        f'<span class="period-chip">{count} 条</span>'
+        '<div class="panel-head-actions">'
+        f'<span class="period-chip">{count_label}</span>'
+        '<a class="button button--xs button--quiet" href="/dashboard/feedback/export?format=md" '
+        'download title="导出全部意见反馈为 Markdown 文档（不含读者 OpenID）">导出文档</a>'
+        '<a class="button button--xs button--quiet" href="/dashboard/feedback/export?format=csv" '
+        'download title="导出全部意见反馈为 CSV 表格（不含读者 OpenID）">CSV</a>'
+        "</div>"
         "</div>"
     )
     if not recent_feedbacks:
@@ -1406,6 +1415,11 @@ def render_librarian_workbench(
         if isinstance(raw_feedbacks, Sequence) and not isinstance(raw_feedbacks, (str, bytes))
         else []
     )
+    feedback_total = (
+        max(len(recent_feedbacks), _int(data.get("feedback_total")))
+        if data.get("feedback_total") is not None
+        else len(recent_feedbacks)
+    )
 
     inbox_count: int | None
     if data.get("inbox_count") is not None:
@@ -1498,7 +1512,7 @@ def render_librarian_workbench(
         + _render_view_tabs(
             active_view=view,
             open_total=open_total,
-            feedback_count=len(recent_feedbacks),
+            feedback_count=feedback_total,
             inbox_count=inbox_count,
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
@@ -1536,7 +1550,7 @@ def render_librarian_workbench(
         inbox_cls = "panel--inbox-split" if split_bottom else "panel--span-12"
         grid_parts.append(f'<div id="inbox" class="{inbox_cls}">{inbox_html}</div>')
     if show_feedback:
-        grid_parts.append(_render_feedback_panel(recent_feedbacks, split=split_bottom))
+        grid_parts.append(_render_feedback_panel(recent_feedbacks, split=split_bottom, total_count=feedback_total))
     if show_cases:
         grid_parts.append(_render_recent_closed_panel(recent_closed, split=split_bottom))
 

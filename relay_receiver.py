@@ -479,6 +479,40 @@ class RelayEventStore:
             self._recent = deque(kept_items, maxlen=self._max_recent)
             return purged
 
+    def snapshot_bytes(self) -> bytes | None:
+        """Return a thread-safe raw byte snapshot of the JSONL relay log, or None if absent."""
+        with self._lock:
+            if not self.log_path.exists():
+                return None
+            return self.log_path.read_bytes()
+
+    def clear_all(self) -> int:
+        """Atomically empty the JSONL relay log and in-memory dedup cache while keeping seq monotonic."""
+        with self._lock:
+            cleared = 0
+            if self.log_path.exists():
+                with self.log_path.open("r", encoding="utf-8") as handle:
+                    for line in handle:
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            item = json.loads(stripped)
+                        except ValueError:
+                            continue
+                        if not isinstance(item, dict):
+                            continue
+                        seq = item.get("seq")
+                        if type(seq) is int and seq > self._next_seq:
+                            self._next_seq = seq
+                        cleared += 1
+                _atomic_write_text(self.log_path, "", mode=0o600, dir_mode=0o700)
+            else:
+                cleared = len(self._recent)
+            self._seen_msg_ids.clear()
+            self._recent.clear()
+            return cleared
+
 
 def _effective_ingest_token() -> str:
     return _INGEST_TOKEN.strip() or _AUTH_TOKEN

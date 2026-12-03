@@ -7,21 +7,27 @@ import base64
 import binascii
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+import csv
 from dataclasses import dataclass, replace as dataclass_replace
+from datetime import datetime, timedelta, timezone
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 from functools import lru_cache
 import hashlib
 import hmac
+import io
+import json
 import logging
 import math
 import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 import time
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlsplit
+import zipfile
 
 from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
@@ -109,11 +115,13 @@ from .dashboard_rag import (
     validate_staged_markdown,
 )
 from .db import (
+    DEFAULT_FEEDBACK_EXPORT_LIMIT,
     DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
     DEFAULT_LOG_MAX_ROWS,
     DEFAULT_LOG_RETENTION_SECONDS,
     SupportStore,
 )
+from .schema import SCHEMA_VERSION
 from .eval_schema import EvalCase, EvalFixture, EvidenceRef, validate_eval_cases
 from .eval_workspace import EvalWorkspace
 from .knowledge import _is_explicit_file_config_active
@@ -159,6 +167,18 @@ _THEME_TTL_SECONDS = 365 * 24 * 3600
 _VALID_THEMES = frozenset({"system", "light", "dark"})
 _MAX_REPLY_UTF8_BYTES = 1800
 _LOGGER = logging.getLogger("uvicorn.error")
+CLEAR_HISTORY_CONFIRM_PHRASE = "我明白此操作不可逆，确认清空全部历史记录"
+VALID_FEEDBACK_EXPORT_FORMATS = frozenset({"md", "csv"})
+_UTC8 = timezone(timedelta(hours=8))
+_FEEDBACK_EXPORT_STATUS_LABELS = {
+    "recorded": "已记录",
+    "open": "待阅",
+    "new": "待阅",
+    "pending": "待阅",
+    "reviewed": "已阅",
+    "closed": "已处理",
+    "resolved": "已处理",
+}
 
 _ADMIN_ALLOWLIST_SCRIPT = (
     "(function(){"
@@ -189,6 +209,21 @@ _ADMIN_ALLOWLIST_SCRIPT = (
     "rows.forEach(function(r){r.hidden=(mode==='abnormal'&&r.getAttribute('data-abnormal')!=='1');});"
     "});"
     "});"
+    "}"
+    "var hc=document.getElementById('history-clear-check');"
+    "var hp=document.getElementById('history-clear-phrase');"
+    "var hs=document.getElementById('history-clear-submit');"
+    "var hh=document.getElementById('history-clear-hint');"
+    "if(hc&&hp&&hs){"
+    "var exp=hp.getAttribute('data-expected')||'';"
+    "function sc(){"
+    "var ok=Boolean(hc.checked&&exp&&hp.value.trim()===exp);"
+    "hs.disabled=!ok;"
+    "if(hh){hh.textContent=ok?'确认语句已匹配，可以执行清空。':'请先勾选确认项并完整输入确认语句';hh.classList.toggle('is-ready',ok);}"
+    "}"
+    "hc.addEventListener('change',sc);"
+    "hp.addEventListener('input',sc);"
+    "sc();"
     "}"
     "})();"
 )
@@ -2060,11 +2095,18 @@ def _page_frame(
 </html>"""
 
 
-def _compact_page_head(*, title: str, subtitle: str = "", tag: str = "", snapshot: str = "") -> str:
+def _compact_page_head(
+    *,
+    title: str,
+    subtitle: str = "",
+    tag: str = "",
+    snapshot: str = "",
+    extra_meta_html: str = "",
+) -> str:
     sub_html = f'<span class="updated-at">{escape_html(subtitle)}</span>' if subtitle else ""
     tag_html = f'<span class="demo-tag">{escape_html(tag)}</span>' if tag else ""
     snap_html = f'<span class="updated-at">更新于 {escape_html(snapshot)}</span>' if snapshot else ""
-    meta_inner = f"{tag_html}{snap_html}"
+    meta_inner = f"{tag_html}{snap_html}{extra_meta_html}"
     meta_html = f'<div class="page-meta">{meta_inner}</div>' if meta_inner else ""
     return (
         '<section class="page-head page-head--compact" aria-labelledby="page-title">'
@@ -2184,6 +2226,178 @@ def _admin_allowlist_panel(store: SupportStore, pipeline: object, metrics: dict[
     )
 
 
+def _admin_history_maintenance_panel(store: SupportStore) -> str:
+    counts = store.history_table_counts()
+    inbound_n = counts.get("inbound_events", 0)
+    cases_n = counts.get("staff_cases", 0)
+    feedback_n = counts.get("feedback_records", 0)
+    triage_n = counts.get("triage_runs", 0)
+    phrase_escaped = escape_html(CLEAR_HISTORY_CONFIRM_PHRASE)
+    return (
+        '<div class="dashboard-grid">'
+        '<section id="history-maintenance" class="panel panel--span-12 history-maint-panel" '
+        'aria-labelledby="history-maintenance-title">'
+        '<div class="panel-head">'
+        '<h2 id="history-maintenance-title">历史数据维护</h2>'
+        f'<span class="period-chip">消息 {_count(inbound_n)} · 工单 {_count(cases_n)} · 反馈 {_count(feedback_n)} · 分诊 {_count(triage_n)}</span>'
+        "</div>"
+        '<div class="history-maint-row">'
+        '<div class="history-maint-copy">'
+        '<h3 class="subsection-title">备份与反馈导出</h3>'
+        '<p class="panel-note">一键备份打包完整 SQLite 数据库在线热备份、中继事件日志与计数清单（ZIP，仅管理员可下载）；意见反馈支持单独导出脱敏文档或表格。</p>'
+        "</div>"
+        '<div class="history-maint-actions">'
+        '<form method="post" action="/dashboard/admin/history/backup">'
+        '<button class="button" type="submit">一键备份全部数据</button>'
+        "</form>"
+        '<a class="button button--quiet" href="/dashboard/feedback/export?format=md" download>导出意见反馈 (.md)</a>'
+        '<a class="button button--quiet" href="/dashboard/feedback/export?format=csv" download>导出反馈表格 (.csv)</a>'
+        "</div>"
+        "</div>"
+        '<div class="history-danger-zone">'
+        '<details class="history-clear-details" id="history-clear-details">'
+        '<summary class="button button--danger-quiet">清空历史记录…</summary>'
+        '<div class="history-clear-box">'
+        '<p class="history-clear-title">不可逆危险操作：一键清空全部历史记录</p>'
+        '<ul class="history-clear-scope">'
+        "<li><strong>将永久删除</strong>：全部入站私信、合批队列、分诊审计与纠偏标注、馆员工单与回复对话、出站回复记录、读者意见反馈、澄清上下文、按日入站统计及中继事件日志。</li>"
+        "<li><strong>将完整保留</strong>：账号与登录会话、自动回复白名单、标准模板与自学习词库、RAG 知识库文档、模型配置、运行日志与服务探活历史。</li>"
+        "</ul>"
+        '<p class="panel-note">操作不可恢复，建议先点击上方「一键备份全部数据」或「导出意见反馈」留档。</p>'
+        '<form class="history-clear-form" id="history-clear-form" method="post" action="/dashboard/admin/history/clear">'
+        '<label class="confirm-label">'
+        '<input type="checkbox" id="history-clear-check" name="confirm" value="yes" required>'
+        " 我已了解并备份必要数据，确认立即清空上述全部历史记录"
+        "</label>"
+        '<div class="history-phrase-field">'
+        '<label for="history-clear-phrase">请输入以下确认语句以解锁删除按钮：'
+        f'<code class="history-confirm-phrase">{phrase_escaped}</code>'
+        "</label>"
+        f'<input class="form-control" id="history-clear-phrase" name="confirm_phrase" '
+        f'data-expected="{phrase_escaped}" placeholder="请完整输入上方确认语句" '
+        'required autocomplete="off" spellcheck="false">'
+        "</div>"
+        '<div class="history-clear-submit-row">'
+        '<button class="button button--danger" id="history-clear-submit" type="submit" disabled>永久清空全部历史记录</button>'
+        '<span class="history-clear-hint" id="history-clear-hint" aria-live="polite">请先勾选确认项并完整输入确认语句</span>'
+        "</div>"
+        "</form>"
+        "</div>"
+        "</details>"
+        "</div>"
+        "</section>"
+        "</div>"
+    )
+
+
+def _sanitize_csv_cell(value: str) -> str:
+    if value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+def _format_feedback_export(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    fmt: str,
+    now_epoch: float,
+    operator: str,
+    truncated: bool,
+) -> tuple[bytes, str]:
+    exported_utc8 = datetime.fromtimestamp(float(now_epoch), tz=_UTC8).strftime("%Y-%m-%d %H:%M:%S")
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\r\n")
+        writer.writerow(["反馈编号", "提交时间(UTC+8)", "状态", "反馈内容", "馆员备注"])
+        for item in items:
+            raw_status = str(item.get("status") or "recorded").strip().lower()
+            status_label = _FEEDBACK_EXPORT_STATUS_LABELS.get(raw_status, raw_status or "已记录")
+            writer.writerow(
+                [
+                    str(item.get("feedback_id", "")),
+                    str(item.get("created_at_utc8", "")),
+                    status_label,
+                    _sanitize_csv_cell(str(item.get("content", ""))),
+                    _sanitize_csv_cell(str(item.get("staff_note", ""))),
+                ]
+            )
+        return ("\ufeff" + buf.getvalue()).encode("utf-8"), "text/csv; charset=utf-8"
+
+    count_text = f"{len(items)} 条（已达到单次导出上限）" if truncated else f"{len(items)} 条"
+    lines = [
+        "# 图书馆智能客服 · 读者意见反馈文档",
+        "",
+        f"- **导出时间**：{exported_utc8} (UTC+8)",
+        f"- **导出人**：{operator or 'staff'}",
+        f"- **反馈条数**：{count_text}",
+        "- **隐私说明**：本导出文档已自动剥离读者 OpenID 与账户标识。",
+        "",
+    ]
+    if not items:
+        lines.append("当前暂无读者意见反馈记录。")
+        lines.append("")
+    else:
+        for idx, item in enumerate(items, start=1):
+            fid = item.get("feedback_id", "")
+            ts = str(item.get("created_at_utc8") or "").strip() or "未知时间"
+            raw_status = str(item.get("status") or "recorded").strip().lower()
+            status_label = _FEEDBACK_EXPORT_STATUS_LABELS.get(raw_status, raw_status or "已记录")
+            content = str(item.get("content") or "").strip() or "（空内容）"
+            staff_note = str(item.get("staff_note") or "").strip()
+            lines.append(f"## {idx}. 反馈 #{fid}（{ts} · {status_label}）")
+            lines.append("")
+            for content_line in content.splitlines() or ["（空内容）"]:
+                lines.append(f"> {content_line}")
+            lines.append("")
+            if staff_note:
+                lines.append(f"- **馆员备注**：{staff_note}")
+                lines.append("")
+    return "\n".join(lines).encode("utf-8"), "text/markdown; charset=utf-8"
+
+
+def _build_history_backup_zip(
+    store: SupportStore,
+    *,
+    relay_store: object | None,
+    operator: str,
+    now_epoch: float,
+) -> tuple[bytes, dict[str, int], bool]:
+    dt_utc8 = datetime.fromtimestamp(float(now_epoch), tz=_UTC8)
+    dt_utc = datetime.fromtimestamp(float(now_epoch), tz=timezone.utc)
+    with tempfile.TemporaryDirectory(prefix="wechat-support-backup-") as tmpdir:
+        sqlite_path = Path(tmpdir) / "support.sqlite"
+        counts = store.export_sqlite_backup(sqlite_path)
+        sqlite_bytes = sqlite_path.read_bytes()
+
+    relay_bytes: bytes | None = None
+    snapshot_fn = getattr(relay_store, "snapshot_bytes", None)
+    if callable(snapshot_fn):
+        raw_snap = snapshot_fn()
+        if isinstance(raw_snap, (bytes, bytearray)):
+            relay_bytes = bytes(raw_snap)
+
+    manifest = {
+        "exported_at_utc8": dt_utc8.strftime("%Y-%m-%d %H:%M:%S+08:00"),
+        "exported_at_utc": dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "operator": operator,
+        "schema_version": SCHEMA_VERSION,
+        "history_table_counts": counts,
+        "history_total_rows": sum(counts.values()),
+        "includes_relay_log": relay_bytes is not None,
+        "relay_log_bytes": len(relay_bytes) if relay_bytes is not None else 0,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("support.sqlite", sqlite_bytes)
+        zf.writestr(
+            "backup-manifest.json",
+            json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+        if relay_bytes is not None:
+            zf.writestr("relay-events.jsonl", relay_bytes)
+    return buf.getvalue(), counts, relay_bytes is not None
+
+
 _ADMIN_RESULT_NOTICES = {
     "added": "已加入动态名单。",
     "existing": "条目已存在，已更新来源。",
@@ -2192,7 +2406,26 @@ _ADMIN_RESULT_NOTICES = {
     "triage-saved": "分诊纠偏标注已保存（可用于后续离线评测与路由调优）。",
     "not-found": "没有找到该记录。",
     "invalid": "操作未执行，请先勾选条目或检查输入。",
+    "history-clear-invalid": "清空未执行：请勾选二次确认并完整输入指定的确认语句。",
+    "history-clear-failed": "清空历史记录时发生异常，请检查运行日志后重试。",
 }
+_ADMIN_ERROR_RESULTS = frozenset({"invalid", "not-found", "history-clear-invalid", "history-clear-failed"})
+
+
+def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | None = None) -> tuple[str, str]:
+    clean = str(result or "").strip()
+    if clean == "history-cleared":
+        deleted = _parse_non_negative_notice_int(query_params.get("deleted") if query_params else None, default=0)
+        relay_n = _parse_non_negative_notice_int(query_params.get("relay") if query_params else None, default=0)
+        relay_part = f"、中继日志 {relay_n:,} 条" if relay_n > 0 else ""
+        return (
+            f"已永久清空全部对话与分流历史记录（删除数据库记录 {deleted:,} 条{relay_part}）；账号、白名单、模板与词库、RAG 及模型配置均已保留。",
+            "info",
+        )
+    text = _ADMIN_RESULT_NOTICES.get(clean, "")
+    if not text:
+        return "", "info"
+    return text, ("error" if clean in _ADMIN_ERROR_RESULTS else "info")
 _VALID_TRIAGE_FEEDBACK_ROUTES = frozenset(
     {"tier1_preset", "tier2_rag", "staff_action", "corpus_gap", "false_alarm", "ok"}
 )
@@ -2235,26 +2468,30 @@ def _admin_dashboard(
     *,
     principal: DashboardPrincipal,
     result: str = "",
+    query_params: Mapping[str, str] | None = None,
     theme: str = "system",
     current_path: str = "/dashboard/admin",
 ) -> str:
     metrics = store.overview_metrics()
     analytics = store.dashboard_admin_analytics(include_triage_content=True)
-    notice = _ADMIN_RESULT_NOTICES.get(result, "")
+    notice, notice_kind = _admin_notice_from_params(result, query_params)
     date_range = str(analytics.get("date_range_label") or "近 7 日")
     snapshot = str(analytics.get("snapshot_at_utc8") or "")
+    head_actions = '<a class="button button--xs button--danger-quiet" href="#history-maintenance">备份与清空历史</a>'
     main = (
         _compact_page_head(
             title="服务总览",
             subtitle=f"近 7 日 {date_range}",
             snapshot=snapshot,
+            extra_meta_html=head_actions,
         )
-        + render_notice_html(notice)
+        + render_notice_html(notice, notice_kind)
         + render_admin_overview(
             analytics,
             reply_mode_text=_reply_mode(pipeline),
         )
         + _admin_allowlist_panel(store, pipeline, metrics)
+        + _admin_history_maintenance_panel(store)
     )
     return _page_frame(
         principal=principal,
@@ -2435,9 +2672,19 @@ def _csrf_valid(request: Request, settings: _DashboardSettings) -> bool:
     return fetch_site is None or fetch_site == "same-origin"
 
 
-def _redirect_admin(result: str) -> RedirectResponse:
+def _redirect_admin(
+    result: str,
+    *,
+    deleted: int | None = None,
+    relay: int | None = None,
+) -> RedirectResponse:
+    params = [f"result={quote(result, safe='-_')}"]
+    if deleted is not None:
+        params.append(f"deleted={max(0, int(deleted))}")
+    if relay is not None and int(relay) > 0:
+        params.append(f"relay={int(relay)}")
     return RedirectResponse(
-        f"/dashboard/admin?result={result}",
+        f"/dashboard/admin?{'&'.join(params)}",
         status_code=303,
         headers=_SECURITY_HEADERS,
     )
@@ -3970,11 +4217,161 @@ def create_dashboard_router(
                 store,
                 principal=principal,
                 result=request.query_params.get("result", ""),
+                query_params=request.query_params,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin"),
             ),
             headers=_ADMIN_SECURITY_HEADERS,
         )
+
+    @router.post("/dashboard/admin/history/backup")
+    async def admin_history_backup(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        relay_store = getattr(request.app.state, "relay_store", None)
+        now_epoch = store.now()
+        zip_bytes, counts, includes_relay = await asyncio.to_thread(
+            _build_history_backup_zip,
+            store,
+            relay_store=relay_store,
+            operator=principal.username,
+            now_epoch=now_epoch,
+        )
+        total_rows = sum(counts.values())
+        stamp = datetime.fromtimestamp(float(now_epoch), tz=_UTC8).strftime("%Y%m%d-%H%M%S")
+        filename = f"wechat-support-backup-{stamp}.zip"
+        log_info(
+            "dashboard",
+            "history.backed_up",
+            f"管理员一键备份历史数据（业务表 {total_rows} 行，ZIP {len(zip_bytes)} 字节）",
+            flow_stage="服务总览 → 一键备份数据",
+            detail={
+                "history_total_rows": total_rows,
+                "table_counts": counts,
+                "includes_relay_log": includes_relay,
+                "zip_bytes": len(zip_bytes),
+                "operator": principal.username,
+            },
+            store=store,
+        )
+        headers = {
+            **_SECURITY_HEADERS,
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Backup-Rows": str(total_rows),
+        }
+        return Response(content=zip_bytes, media_type="application/zip", headers=headers)
+
+    @router.post("/dashboard/admin/history/clear")
+    async def admin_history_clear(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        confirm = form.get("confirm", "").strip()
+        confirm_phrase = form.get("confirm_phrase", "").strip()
+        if confirm != "yes" or confirm_phrase != CLEAR_HISTORY_CONFIRM_PHRASE:
+            return _redirect_admin("history-clear-invalid")
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        relay_store = getattr(request.app.state, "relay_store", None)
+        try:
+            clear_pipeline_fn = getattr(pipeline, "clear_operational_history", None)
+            if callable(clear_pipeline_fn):
+                deleted_counts = await clear_pipeline_fn()
+            else:
+                deleted_counts = await asyncio.to_thread(store.clear_operational_history)
+            relay_cleared = 0
+            clear_relay_fn = getattr(relay_store, "clear_all", None)
+            if callable(clear_relay_fn):
+                relay_cleared = int(await asyncio.to_thread(clear_relay_fn) or 0)
+            total_deleted = sum(int(v) for v in deleted_counts.values())
+            log_info(
+                "dashboard",
+                "history.cleared",
+                f"管理员清空全部历史记录（数据库 {total_deleted} 行，中继日志 {relay_cleared} 条）",
+                flow_stage="服务总览 → 清空历史记录",
+                detail={
+                    "deleted_total": total_deleted,
+                    "deleted_tables": deleted_counts,
+                    "relay_cleared": relay_cleared,
+                    "operator": principal.username,
+                },
+                store=store,
+            )
+            return _redirect_admin("history-cleared", deleted=total_deleted, relay=relay_cleared)
+        except Exception:
+            log_warning(
+                "dashboard",
+                "history.clear_failed",
+                "管理员清空历史记录失败",
+                flow_stage="服务总览 → 清空历史失败",
+                detail={"operator": principal.username},
+                store=store,
+            )
+            return _redirect_admin("history-clear-failed")
+
+    @router.get("/dashboard/feedback/export")
+    async def export_feedback_document(request: Request) -> Response:
+        principal, error = await _auth(request, any_permissions=(PERM_VIEW_WORKBENCH,))
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        fmt = (request.query_params.get("format") or "md").strip().lower() or "md"
+        if fmt not in VALID_FEEDBACK_EXPORT_FORMATS:
+            return _plain_error(400, "invalid export format")
+        now_epoch = store.now()
+
+        def _fetch_and_format() -> tuple[bytes, str, int, bool]:
+            items, truncated = store.export_feedbacks(limit=DEFAULT_FEEDBACK_EXPORT_LIMIT)
+            body, media = _format_feedback_export(
+                items,
+                fmt=fmt,
+                now_epoch=now_epoch,
+                operator=principal.username,
+                truncated=truncated,
+            )
+            return body, media, len(items), truncated
+
+        body_bytes, media_type, exported_count, truncated = await asyncio.to_thread(_fetch_and_format)
+        stamp = datetime.fromtimestamp(float(now_epoch), tz=_UTC8).strftime("%Y%m%d-%H%M%S")
+        ext = "csv" if fmt == "csv" else "md"
+        filename = f"library-feedback-{stamp}.{ext}"
+        log_info(
+            "dashboard",
+            "feedback.exported",
+            f"导出读者意见反馈文档：{exported_count} 条（{ext.upper()}）",
+            flow_stage="意见反馈 → 导出文档",
+            detail={
+                "format": ext,
+                "count": exported_count,
+                "truncated": truncated,
+                "operator": principal.username,
+            },
+            store=store,
+        )
+        headers = {
+            **_SECURITY_HEADERS,
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Count": str(exported_count),
+            "X-Export-Truncated": "true" if truncated else "false",
+        }
+        return Response(content=body_bytes, media_type=media_type, headers=headers)
 
     @router.get(FLOW_PAGE_PATH)
     async def dashboard_flow_page(request: Request) -> Response:

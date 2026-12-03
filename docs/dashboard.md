@@ -42,7 +42,13 @@
 - **航图结构与动态效果**：采用阅览室航空航图视觉（自适应白天/黑夜/系统主题与 `prefers-reduced-motion`），以 5 个空域扇区 + 6 个中继节点（`微信入站`、`前置过滤`、`合批调度`、`Tier 1a 快道`、`Tier 1b 决策`、`Tier 2 RAG`）+ 7 个处理方法闸口呈现完整分流拓扑。每条入站消息以双行信息卡片矢量航机（直接展示读者原文与具体分流方法/耗时，不含无意义编号）沿贝塞尔航路飞行并留下尾流与节点雷达脉冲；在途批次在 `合批调度` / `Tier 1b` 盘旋待命，分诊完成后自动离轨落地。
 - **速度调节与原地详情**：工具栏内置实时速度调节器（`0.25×` / `0.5×` / `1×` / `2×` / `4×`，支持飞行中平滑变速并持久化）；全程原地检视不跳转其他 Tab，点击任意消息在航图下方原地展示读者原文、中文路径步进、过滤/决策置信度、模板或知识库出处、工单状态及系统完整回复正文；同时支持点击节点筛选航路、一键「重放最近」与「模拟试飞」（7 航路演示，不写库）。
 
-## 6. 「阅览室」视觉规范与宋体子集
+## 6. 历史数据维护、一键备份与反馈导出
+
+- **一键备份（仅管理员）**：`POST /dashboard/admin/history/backup`（同源 CSRF 校验、`Cache-Control: no-store`），通过 SQLite 在线热备份（`sqlite3.Connection.backup`）原子打包 `support.sqlite`、`backup-manifest.json`（含各业务表行数与 `schema_version`）与 `relay-events.jsonl`（若存在）为 `wechat-support-backup-YYYYMMDD-HHMMSS.zip`，并记入 `system_logs` 审计日志。
+- **一键清空历史记录（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/clear` 执行；前端展开二次确认区后必须勾选确认框并手动完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录` 方可解锁提交，后端再次强校验管理员权限、同源 `Origin`、复选框与确认语句。清空前先取消并排空在途合批/分诊任务，随后按外键安全顺序原子清空 11 张对话与分流业务表（`triage_feedback`、`triage_runs`、`clarification_states`、`staff_case_messages`、`batch_messages`、`inbound_events`、`merge_batches`、`staff_cases`、`feedback_records`、`outbound_replies`、`daily_inbound_stats`）及 `relay-events.jsonl`；严格保留账号会话、白名单、标准模板与自学习词库、RAG 文档、模型配置、运行日志与服务探活历史，且不重置自增序列号以确保分流航图与桌面通知游标不卡死。
+- **意见反馈单独导出成文档**：`GET /dashboard/feedback/export?format=md|csv`（要求管理员或 `view_workbench`，阻止跨站请求，响应 `Cache-Control: no-store`），导出全量 `feedback_records`（不受面板 20 条预览截断），严格剥离 `reader_id` 与 `account_id`；支持 Markdown 文档（`.md`）与带 UTF-8 BOM 且防表格公式注入的 `.csv`，入口位于「馆员工作台 · 意见反馈」面板及「服务总览 · 历史数据维护」面板。
+
+## 7. 「阅览室」视觉规范与宋体子集
 
 - **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`228px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
 - **样式与字体挂载**：样式位于 [docs/dashboard-demo/dashboard.css](dashboard-demo/dashboard.css)，自托管 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）位于 `docs/dashboard-demo/fonts/`，由 `wechat-relay.service` 只读挂载至 `/srv/wechat-relay/`。动态读者文本强制使用无衬线字体，避免缺字混排。

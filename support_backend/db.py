@@ -74,6 +74,21 @@ DEFAULT_LOG_RETENTION_SECONDS = 7 * 24 * 3600.0
 DEFAULT_LOG_DEBUG_RETENTION_SECONDS = 3 * 24 * 3600.0
 DEFAULT_LOG_MAX_ROWS = 50_000
 DEFAULT_LOG_EXPORT_LIMIT = 10_000
+DEFAULT_FEEDBACK_EXPORT_LIMIT = 10_000
+# FK-safe child-before-parent deletion order for clearing operational conversation & triage history.
+OPERATIONAL_HISTORY_TABLES: tuple[str, ...] = (
+    "triage_feedback",
+    "triage_runs",
+    "clarification_states",
+    "staff_case_messages",
+    "batch_messages",
+    "inbound_events",
+    "merge_batches",
+    "staff_cases",
+    "feedback_records",
+    "outbound_replies",
+    "daily_inbound_stats",
+)
 WECHAT_INTERACTION_WINDOW_SECONDS = 48 * 3600
 WECHAT_INTERACTION_QUOTA_LIMIT = 5
 VALID_HEALTH_STATUSES = frozenset({"ok", "degraded", "down", "unconfigured"})
@@ -2690,6 +2705,78 @@ class SupportStore:
                     deleted_total += int(cursor.rowcount)
             return deleted_total
 
+    def _history_table_counts_locked(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for table in OPERATIONAL_HISTORY_TABLES:
+            row = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            counts[table] = int(row[0]) if row is not None else 0
+        return counts
+
+    def history_table_counts(self) -> dict[str, int]:
+        """Return current row counts for all operational conversation & triage history tables."""
+        with self._lock:
+            return self._history_table_counts_locked()
+
+    def clear_operational_history(self) -> dict[str, int]:
+        """Atomically delete all operational history tables while keeping config, accounts, rules, logs, and sequences."""
+        with self._lock:
+            with self._conn:
+                counts = self._history_table_counts_locked()
+                for table in OPERATIONAL_HISTORY_TABLES:
+                    self._conn.execute(f"DELETE FROM {table}")
+            return counts
+
+    def export_sqlite_backup(self, dest_path: str | Path) -> dict[str, int]:
+        """Write a consistent WAL-safe SQLite snapshot to `dest_path` and return history table counts."""
+        target = Path(dest_path)
+        with self._lock:
+            counts = self._history_table_counts_locked()
+            dst = sqlite3.connect(str(target))
+            try:
+                self._conn.backup(dst)
+            finally:
+                dst.close()
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+            return counts
+
+    def export_feedbacks(
+        self,
+        *,
+        limit: int = DEFAULT_FEEDBACK_EXPORT_LIMIT,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Export sanitized reader feedbacks (strictly omitting reader_id and account_id)."""
+        bounded = max(1, min(int(limit), DEFAULT_FEEDBACK_EXPORT_LIMIT))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT feedback_id, created_at_epoch, created_at_utc, content, status, staff_note
+                FROM feedback_records
+                ORDER BY feedback_id DESC
+                LIMIT ?
+                """,
+                (bounded + 1,),
+            ).fetchall()
+            truncated = len(rows) > bounded
+            if truncated:
+                rows = rows[:bounded]
+            items = [
+                {
+                    "feedback_id": int(row["feedback_id"]),
+                    "created_at_utc": str(row["created_at_utc"] or ""),
+                    "created_at_utc8": _epoch_to_utc8(float(row["created_at_epoch"])).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    ),
+                    "content": str(row["content"] or ""),
+                    "status": str(row["status"] or "recorded"),
+                    "staff_note": str(row["staff_note"] or ""),
+                }
+                for row in rows
+            ]
+            return items, truncated
+
     def dashboard_admin_analytics(
         self, *, now_epoch: float | None = None, include_triage_content: bool = False
     ) -> dict[str, Any]:
@@ -4015,6 +4102,10 @@ class SupportStore:
                     }
                 )
 
+            feedback_total_row = self._conn.execute(
+                "SELECT COUNT(*) FROM feedback_records"
+            ).fetchone()
+            feedback_total = int(feedback_total_row[0]) if feedback_total_row is not None else 0
             feedback_rows = self._conn.execute(
                 """
                 SELECT feedback_id, created_at_epoch, content, status, staff_note
@@ -4051,6 +4142,7 @@ class SupportStore:
                 "hourly_range_label": hourly_range_label,
                 "recent_closed": recent_closed,
                 "recent_feedbacks": recent_feedbacks,
+                "feedback_total": feedback_total,
             }
 
     # ------------------------------------------------------------------

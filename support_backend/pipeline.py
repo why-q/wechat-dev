@@ -213,6 +213,33 @@ class SupportPipeline:
             )
         return deleted
 
+    async def clear_operational_history(self) -> dict[str, int]:
+        """Cancel in-flight batch tasks and atomically clear all operational history tables."""
+        if self._flush_lock is None:
+            self._flush_lock = asyncio.Lock()
+        running_loop = asyncio.get_running_loop()
+        async with self._flush_lock:
+            tasks_to_cancel: set[asyncio.Task[None]] = set()
+            for _, task in self._active_tasks.values():
+                if not task.done() and task.get_loop() is running_loop:
+                    tasks_to_cancel.add(task)
+            for task in self._draining_tasks:
+                if not task.done() and task.get_loop() is running_loop:
+                    tasks_to_cancel.add(task)
+            for task in tasks_to_cancel:
+                task.cancel()
+            if tasks_to_cancel:
+                done, pending = await asyncio.wait(tasks_to_cancel, timeout=2.0)
+                if done:
+                    await asyncio.gather(*done, return_exceptions=True)
+                for task in pending:
+                    self._track_draining_task(task)
+            self._active_tasks.clear()
+            self._pending_promoted_batches.clear()
+            deleted = await asyncio.to_thread(self.store.clear_operational_history)
+        self.notify_scheduler()
+        return deleted
+
     async def start(self) -> list[FlushOutcome]:
         """Start background scheduler and recover overdue debounce or interrupted immediate batches."""
         self._loop = asyncio.get_running_loop()

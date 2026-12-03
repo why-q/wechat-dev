@@ -42,6 +42,7 @@
 | 2026-12-02 | 打通 `openai_responses` 协议并将模型配置彻底收口至 `models.json`（`build-index --models-config`）；开放馆员只读监控与服务宕机浏览器通知；拆分 `greeting` 问候与 `vague_complaint` 模糊抱怨路由；完成五处 Fallback 链路加固（出站重试补单、Tier 2 紧急出口、单候选退避、云托管三败兜底、崩溃建单补发）；精简整理全仓文档体系。 | [model-config.md](docs/model-config.md)、[architecture.md](docs/architecture.md) |
 | 2026-12-03 | 落地反馈增强自学习词库闭环（`SCHEMA_VERSION = 8`、`learned_routing_rules`）：支持 `preset`/`greeting`/`vague_complaint`/`unknown`/`invalid` 全量覆盖、高置信度且 ≥2 独立读者自动热加载、低置信度入 `/dashboard/admin/learned-rules` 馆员批准/转锚定正则、分诊审计标误判自动熔断热卸载，并提供 `export-learned-rules` CLI 回写 `1.*.md` 别名与词库 JSON。 | [feedback-enhancement-plan.md](docs/feedback-enhancement-plan.md) |
 | 2026-12-03 | 上线独立侧边栏页签「分流航图」（`/dashboard/flow` + `GET /dashboard/flow/feed`，馆员与管理员均可见）：以机场航空航图与双行详述矢量航机实时可视化微信消息经前置过滤、合批调度、Tier 1a/1b 与 Tier 2 分流至 7 大处理方法的全过程，支持 `0.25×`–`4×` 飞行速度实时调节、在途盘旋、原地消息完整详情检视（不跨 Tab 跳转）、节点筛选与 7 航路模拟试飞。 | [dashboard.md](docs/dashboard.md) |
+| 2026-12-03 | 上线管理员历史数据维护与意见反馈独立导出：在 `/dashboard/admin` 新增一键 ZIP 在线热备份（`POST /dashboard/admin/history/backup`）与带二次确认 + 强制确认语句门控的一键清空业务历史（`POST /dashboard/admin/history/clear`，清空 11 张业务表与 `relay-events.jsonl`，保留账号/白名单/模板词库/RAG/模型/日志/探活且保持自增序列单调不卡游标）；新增 `GET /dashboard/feedback/export` 支持全量脱敏意见反馈导出为 Markdown 文档与防公式注入 CSV（馆员工作台与服务总览均可用）。 | [dashboard.md](docs/dashboard.md) |
 
 ## 参考资料
 
