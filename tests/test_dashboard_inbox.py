@@ -669,7 +669,10 @@ class InboxProjectionTests(unittest.TestCase):
                 )
                 self.assertIn(expected_action, rw_html)
                 self.assertNotIn(expired_action, rw_html)
+                self.assertIn('class="shadow-send-details"', rw_html)
+                self.assertIn('<input type="hidden" name="confirm" value="yes">', rw_html)
                 self.assertEqual(rw_html.count("采用并发送"), 1)
+                self.assertEqual(rw_html.count("确认发送"), 1)
                 self.assertEqual(rw_html.count('data-fill-shadow="1"'), 1)
 
                 # Target lookup binds strictly to matching event_seq

@@ -289,11 +289,16 @@ def _render_auto_replies(
             if can_reply and quota_can_reply and seq > 0 and reply_id > 0:
                 actions_html = (
                     '<div class="inbox-auto-reply-actions">'
+                    '<details class="shadow-send-details">'
+                    '<summary class="button button--xs">采用并发送</summary>'
                     f'<form class="shadow-send-form" method="post" '
                     f'action="/dashboard/librarian/inbox/{seq}/shadow/{reply_id}/send">'
                     f"{state_inputs}"
-                    '<button class="button button--xs" type="submit">采用并发送</button>'
+                    '<input type="hidden" name="confirm" value="yes">'
+                    '<span class="shadow-send-confirm-note">确认立即通过微信发给读者？</span>'
+                    '<button class="button button--xs" type="submit">确认发送</button>'
                     "</form>"
+                    "</details>"
                     '<button class="button button--xs button--quiet" type="button" '
                     'data-fill-shadow="1">填入回复框</button>'
                     "</div>"

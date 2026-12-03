@@ -2206,7 +2206,10 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         )
 
         send_url = f"/dashboard/librarian/inbox/{ev_a.seq}/shadow/{shadow_id}/send"
-        form_body = urlencode({"view": "inbox", "show": "open", "inbox_filter": "all"}).encode()
+        unconfirmed_body = urlencode({"view": "inbox", "show": "open", "inbox_filter": "all"}).encode()
+        form_body = urlencode(
+            {"view": "inbox", "show": "open", "inbox_filter": "all", "confirm": "yes"}
+        ).encode()
 
         # 1) Librarian page shows shadow buttons & fill-shadow JS handler for sender, hides for viewer
         sender_page = self.client.request(
@@ -2214,9 +2217,19 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         )
         self.assertEqual(sender_page.status_code, 200)
         self.assertIn(send_url, sender_page.text)
+        self.assertIn('class="shadow-send-details"', sender_page.text)
         self.assertIn("采用并发送", sender_page.text)
+        self.assertIn("确认发送", sender_page.text)
         self.assertIn('data-fill-shadow="1"', sender_page.text)
         self.assertIn("button[data-fill-shadow]", sender_page.text)
+
+        # 1b) Missing confirm=yes is rejected as invalid without sending
+        missing_confirm = self.client.request(
+            "POST", send_url, body=unconfirmed_body, headers={**self.same_origin, "cookie": sender_cookie}
+        )
+        self.assertEqual(missing_confirm.status_code, 303)
+        self.assertIn("result=invalid", missing_confirm.headers["location"])
+        self.assertEqual(len(self.sent_messages), 0)
 
         viewer_page = self.client.request(
             "GET", "/dashboard/librarian?view=inbox", headers={"cookie": viewer_cookie}

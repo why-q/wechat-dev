@@ -385,7 +385,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "function captureOpenInbox(root){"
     "var map=Object.create(null);"
     "if(!root)return map;"
-    "root.querySelectorAll('details.inbox-reply-details[open]').forEach(function(d){"
+    "root.querySelectorAll('details.inbox-reply-details[open],details.shadow-send-details[open]').forEach(function(d){"
     "var fm=d.querySelector('form[action]');"
     "if(fm)map[fm.getAttribute('action')||'']=1;"
     "});"
@@ -393,7 +393,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "function restoreOpenInbox(root,map){"
     "if(!root||!map)return;"
-    "root.querySelectorAll('details.inbox-reply-details').forEach(function(d){"
+    "root.querySelectorAll('details.inbox-reply-details,details.shadow-send-details').forEach(function(d){"
     "var fm=d.querySelector('form[action]');"
     "if(fm&&map[fm.getAttribute('action')||''])d.open=true;"
     "});"
@@ -4339,6 +4339,7 @@ def create_dashboard_router(
             or event_seq > _MAX_SQLITE_INTEGER
             or reply_id < 1
             or reply_id > _MAX_SQLITE_INTEGER
+            or form.get("confirm", "").strip() != "yes"
         ):
             return _redirect_librarian("invalid", **redir_kw)
 

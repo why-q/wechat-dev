@@ -2246,14 +2246,39 @@ textarea.form-control {
 .inbox-auto-reply-actions {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   margin-top: 6px;
 }
 
-.shadow-send-form {
-  display: inline;
+.shadow-send-details {
   margin: 0;
+}
+
+.shadow-send-details > summary {
+  list-style: none;
+}
+
+.shadow-send-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.shadow-send-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface);
+}
+
+.shadow-send-confirm-note {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
 }
 
 .inbox-reply-details {
