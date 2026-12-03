@@ -1241,8 +1241,6 @@ def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
         'id="flow-replay-btn" title="按顺序重放最近 5 条真实入站消息的分流轨迹">重放最近</button>'
         '<button type="button" class="button button--quiet button--xs flow-ctrl-btn" '
         'id="flow-demo-btn" title="起飞 7 架演示航机预览全部分流路径（不写入数据库）">模拟试飞</button>'
-        '<button type="button" class="button button--quiet button--xs flow-ctrl-btn" '
-        'id="flow-expand-btn" aria-pressed="false" title="切换全屏雷达视图（Esc 退出）">全屏雷达</button>'
         "</div>"
         "</div>"
         '<div class="flow-stage-wrap" id="flow-stage-wrap">'
@@ -1294,17 +1292,6 @@ FLOW_EXTRA_CSS: Final[str] = """
   min-width: 0;
   --flow-airway-dur: 3.6s;
   --flow-orbit-dur: 6s;
-}
-
-.flow-panel--expanded {
-  position: fixed;
-  inset: 14px;
-  z-index: 95;
-  overflow: auto;
-  box-shadow: var(--shadow-md);
-  border-color: var(--rule-strong);
-  background: var(--surface);
-  padding: 18px 20px;
 }
 
 .flow-panel-head {
@@ -2137,7 +2124,6 @@ FLOW_SCRIPT: Final[str] = (
     "var liveBtn=document.getElementById('flow-live-toggle');"
     "var replayBtn=document.getElementById('flow-replay-btn');"
     "var demoBtn=document.getElementById('flow-demo-btn');"
-    "var expandBtn=document.getElementById('flow-expand-btn');"
     "var speedGroup=document.getElementById('flow-speed-group');"
     "var filterChip=document.getElementById('flow-node-filter-chip');"
     "var filterText=document.getElementById('flow-node-filter-text');"
@@ -2576,18 +2562,6 @@ FLOW_SCRIPT: Final[str] = (
     "});"
     "if(replayBtn)replayBtn.addEventListener('click',replayRecent);"
     "if(demoBtn)demoBtn.addEventListener('click',runDemoWave);"
-    "if(expandBtn)expandBtn.addEventListener('click',function(){"
-    "var on=!panel.classList.contains('flow-panel--expanded');"
-    "panel.classList.toggle('flow-panel--expanded',on);"
-    "expandBtn.setAttribute('aria-pressed',on?'true':'false');"
-    "expandBtn.textContent=on?'退出全屏':'全屏雷达';"
-    "});"
-    "document.addEventListener('keydown',function(e){"
-    "if(e.key==='Escape'&&panel.classList.contains('flow-panel--expanded')){"
-    "panel.classList.remove('flow-panel--expanded');"
-    "if(expandBtn){expandBtn.setAttribute('aria-pressed','false');expandBtn.textContent='全屏雷达';}"
-    "}"
-    "});"
     "applySpeed(speedMult);"
     "if(currentDetailItem)renderDetail(currentDetailItem);"
     "renderStrip();"

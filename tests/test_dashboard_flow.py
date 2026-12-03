@@ -209,8 +209,9 @@ class DashboardFlowUnitTests(unittest.TestCase):
         # Speed selector controls present
         for sp in ("0.25", "0.5", "1", "2", "4"):
             self.assertIn(f'data-speed="{sp}"', html_out)
-        # No cryptic callsigns and no cross-tab navigation links inside the flow panel
+        # No cryptic callsigns, no fullscreen button, and no cross-tab navigation links inside the flow panel
         self.assertNotIn("FLT-0007", html_out)
+        self.assertNotIn("flow-expand-btn", html_out)
         self.assertNotIn("/dashboard/admin/logs", html_out)
         self.assertNotIn("/dashboard/librarian", html_out)
         self.assertNotIn("innerHTML", FLOW_SCRIPT)
