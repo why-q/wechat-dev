@@ -6875,11 +6875,13 @@ class SupportStore:
             eff_type = str(match_type or row["match_type"] or "exact").strip().lower()
             if eff_type not in VALID_LEARNED_MATCH_TYPES:
                 raise ValueError(f"unsupported match_type: {eff_type!r}")
-            eff_pattern = (
+            provided_pattern = (
                 str(normalized_pattern).strip()
                 if normalized_pattern is not None and str(normalized_pattern).strip()
-                else str(row["normalized_pattern"] or "")
+                else ""
             )
+            old_pattern = str(row["normalized_pattern"] or "")
+            eff_pattern = provided_pattern if provided_pattern else old_pattern
             if eff_type == "exact":
                 eff_pattern = normalize_learned_pattern(eff_pattern)
                 if not eff_pattern:
@@ -6888,6 +6890,12 @@ class SupportStore:
                 ok, reason = validate_regex_pattern(eff_pattern)
                 if not ok:
                     raise ValueError(f"invalid regex pattern: {reason}")
+            eff_raw_example = str(row["raw_example"] or "")
+            if eff_type == "exact" and provided_pattern and (
+                eff_pattern != old_pattern
+                or normalize_learned_pattern(eff_raw_example) != eff_pattern
+            ):
+                eff_raw_example = " ".join(provided_pattern.split()).strip()[:32]
             try:
                 with self._conn:
                     self._conn.execute(
@@ -6899,6 +6907,7 @@ class SupportStore:
                             target_id = ?,
                             match_type = ?,
                             normalized_pattern = ?,
+                            raw_example = ?,
                             promoted_at_epoch = ?,
                             promoted_at_utc = ?,
                             updated_at_epoch = ?,
@@ -6912,6 +6921,7 @@ class SupportStore:
                             eff_target_id,
                             eff_type,
                             eff_pattern,
+                            eff_raw_example,
                             now_val,
                             now_utc,
                             now_val,

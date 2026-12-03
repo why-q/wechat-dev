@@ -6,12 +6,14 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 
 from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 from support_backend.learned_rules import (
+    LearnedRule,
     LearnedRuleMatcher,
     export_learned_rules,
     hash_reader_for_quorum,
@@ -397,6 +399,217 @@ class LearnedRulesTests(unittest.TestCase):
         assert len(real_out["updated_presets"]) == 1
         assert lex_path.is_file()
         assert PresetCatalog.from_corpus_dirs(static_dir, out_presets).match_exact("几点开门呀") is not None
+
+    def test_export_learned_rules_permissions_and_cross_preset_collision(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp_path = Path(tmpdir.name)
+        static_dir = tmp_path / "static_corpus"
+        export_dir = tmp_path / "exported_presets"
+        static_dir.mkdir(mode=0o755)
+        write_dynamic_preset(
+            static_dir,
+            preset_id="preset_opening_hours",
+            title="开馆时间",
+            aliases=["开馆时间"],
+            applicability="常规开馆时间",
+            body="每天 8:00-22:00 开放。",
+            file_mode=0o644,
+            dir_mode=0o755,
+        )
+        write_dynamic_preset(
+            static_dir,
+            preset_id="preset_book_renew",
+            title="图书续借",
+            aliases=["图书续借"],
+            applicability="常规图书续借",
+            body="可在微信公众号自助续借一次。",
+            file_mode=0o644,
+            dir_mode=0o755,
+        )
+
+        rules = [
+            # Collides with existing static alias owned by preset_opening_hours.
+            LearnedRule(
+                rule_id=10,
+                target_kind="preset",
+                target_id="preset_book_renew",
+                match_type="exact",
+                normalized_pattern="开馆时间",
+                raw_example="开馆时间",
+                status="active",
+                source="human_approved",
+            ),
+            # Valid non-colliding alias for preset_book_renew.
+            LearnedRule(
+                rule_id=11,
+                target_kind="preset",
+                target_id="preset_book_renew",
+                match_type="exact",
+                normalized_pattern="怎么续借",
+                raw_example="怎么续借",
+                status="active",
+                source="human_approved",
+            ),
+            # Two rules targeting different presets with the same new alias.
+            LearnedRule(
+                rule_id=12,
+                target_kind="preset",
+                target_id="preset_book_renew",
+                match_type="exact",
+                normalized_pattern="馆内服务",
+                raw_example="馆内服务",
+                status="active",
+                source="human_approved",
+            ),
+            LearnedRule(
+                rule_id=13,
+                target_kind="preset",
+                target_id="preset_opening_hours",
+                match_type="exact",
+                normalized_pattern="馆内服务",
+                raw_example="馆内服务？",
+                status="active",
+                source="human_approved",
+            ),
+        ]
+
+        report = export_learned_rules(
+            active_rules=rules,
+            static_corpus_dir=static_dir,
+            target_presets_dir=export_dir,
+        )
+        assert stat.S_IMODE(export_dir.stat().st_mode) == 0o755
+        assert len(report["updated_presets"]) == 1
+        updated = report["updated_presets"][0]
+        assert updated["preset_id"] == "preset_book_renew"
+        assert updated["added_aliases"] == ["怎么续借", "馆内服务"]
+        assert stat.S_IMODE(Path(updated["path"]).stat().st_mode) == 0o644
+
+        skipped = report["skipped_conflicting_aliases"]
+        assert len(skipped) == 2
+        assert {(s["rule_id"], s["target_id"], s["conflict_preset_id"]) for s in skipped} == {
+            (10, "preset_book_renew", "preset_opening_hours"),
+            (13, "preset_opening_hours", "preset_book_renew"),
+        }
+
+        reloaded = PresetCatalog.from_corpus_dirs(static_dir, export_dir)
+        assert reloaded.match_exact("开馆时间").preset_id == "preset_opening_hours"
+        assert reloaded.match_exact("怎么续借").preset_id == "preset_book_renew"
+        assert reloaded.match_exact("馆内服务").preset_id == "preset_book_renew"
+
+        # In-place export into static_corpus must also write 0644 files and reload cleanly.
+        inplace_report = export_learned_rules(
+            active_rules=rules,
+            static_corpus_dir=static_dir,
+            target_presets_dir=static_dir,
+        )
+        assert len(inplace_report["updated_presets"]) == 1
+        assert stat.S_IMODE(Path(inplace_report["updated_presets"][0]["path"]).stat().st_mode) == 0o644
+        reloaded_inplace = PresetCatalog.from_corpus_dir(static_dir)
+        assert reloaded_inplace.match_exact("开馆时间").preset_id == "preset_opening_hours"
+        assert reloaded_inplace.match_exact("怎么续借").preset_id == "preset_book_renew"
+
+    def test_approve_pattern_edit_updates_raw_example_and_export_ignores_stale_raw(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp_path = Path(tmpdir.name)
+        static_dir = tmp_path / "static_corpus"
+        export_dir = tmp_path / "exported_presets"
+        static_dir.mkdir()
+        write_dynamic_preset(
+            static_dir,
+            preset_id="preset_opening_hours",
+            title="开馆时间",
+            aliases=["开馆时间"],
+            applicability="常规开馆时间",
+            body="每天 8:00-22:00 开放。",
+            file_mode=0o644,
+            dir_mode=0o755,
+        )
+        store = SupportStore(tmp_path / "support.db")
+        try:
+            h1 = hash_reader_for_quorum("acc1", "r1")
+            cand = store.record_learned_rule_candidate(
+                target_kind="preset",
+                target_id="preset_opening_hours",
+                normalized_pattern="请问明天几点开门呀",
+                raw_example="请问明天几点开门呀",
+                reader_hash=h1,
+                confidence=0.80,
+                auto_eligible=False,
+            )["rule"]
+            approved = store.approve_learned_rule(
+                cand.rule_id,
+                operator_username="lib1",
+                normalized_pattern="几点开门",
+            )
+            assert approved is not None
+            assert approved.normalized_pattern == "几点开门"
+            assert approved.raw_example == "几点开门"
+
+            # Rebinding/saving without changing normalized_pattern keeps matching raw_example.
+            cand2 = store.record_learned_rule_candidate(
+                target_kind="preset",
+                target_id="preset_opening_hours",
+                normalized_pattern="几点开馆",
+                raw_example="几点开馆？",
+                reader_hash=h1,
+                confidence=0.82,
+                auto_eligible=False,
+            )["rule"]
+            approved2 = store.approve_learned_rule(
+                cand2.rule_id,
+                operator_username="lib1",
+                normalized_pattern="几点开馆",
+            )
+            assert approved2 is not None
+            assert approved2.raw_example == "几点开馆？"
+
+            # Include legacy stale DB row + leading-emoji raw_example to verify export hardening.
+            legacy_stale = LearnedRule(
+                rule_id=901,
+                target_kind="preset",
+                target_id="preset_opening_hours",
+                match_type="exact",
+                normalized_pattern="周末开门吗",
+                raw_example="请问周末图书馆开门吗呀",
+                status="active",
+                source="human_approved",
+            )
+            leading_emoji = LearnedRule(
+                rule_id=902,
+                target_kind="preset",
+                target_id="preset_opening_hours",
+                match_type="exact",
+                normalized_pattern="几点闭馆",
+                raw_example="[微笑]几点闭馆",
+                status="active",
+                source="human_approved",
+            )
+            report = export_learned_rules(
+                active_rules=[*store.list_active_learned_rules(), legacy_stale, leading_emoji],
+                static_corpus_dir=static_dir,
+                target_presets_dir=export_dir,
+            )
+            assert len(report["updated_presets"]) == 1
+            added = report["updated_presets"][0]["added_aliases"]
+            assert "几点开门" in added
+            assert "请问明天几点开门呀" not in added
+            assert "几点开馆？" in added
+            assert "周末开门吗" in added
+            assert "请问周末图书馆开门吗呀" not in added
+            assert "几点闭馆" in added
+            assert "[微笑]几点闭馆" not in added
+
+            reloaded = PresetCatalog.from_corpus_dirs(static_dir, export_dir)
+            assert reloaded.match_exact("几点开门") is not None
+            assert reloaded.match_exact("请问明天几点开门呀") is None
+            assert reloaded.match_exact("几点开馆") is not None
+            assert reloaded.match_exact("周末开门吗") is not None
+            assert reloaded.match_exact("几点闭馆") is not None
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":
