@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from io import StringIO
 from pathlib import Path
@@ -241,6 +241,31 @@ class TestDynamicEvalDataset(unittest.TestCase):
             self.assertEqual(report["hit_rate"], 1.0)
             self.assertEqual(report["cases"][0]["matched_citation"], True)
             self.assertEqual(report["cases"][0]["expected_refs"], [alternate_ref.to_dict()])
+
+    def test_reviewed_custom_answer_keeps_grading_synonyms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dynamic_cases_path = root / "dynamic.jsonl"
+            _write_cases(dynamic_cases_path, [])
+            workspace = self._workspace(root, dynamic_cases_path=dynamic_cases_path)
+            evidence = EvidenceRef(
+                "0. 静音舱预约.md", "预约规则 (1)", "https://example.org/pod"
+            )
+            _write_source(
+                root / "dynamic-corpus" / evidence.file_name,
+                section=evidence.section_title,
+                body="每天开放预约，每次限制两小时。",
+            )
+            reviewed = replace(
+                _answer_case("reviewed_pod_001", (evidence,)),
+                must_include_any=(("daily booking is available",), ("two-hour reservation limit",)),
+            )
+
+            workspace.save_custom_case(reviewed)
+            cases, custom_ids = workspace.load_merged_cases()
+
+            self.assertEqual([case.case_id for case in cases], ["reviewed_pod_001"])
+            self.assertEqual(custom_ids, frozenset({"reviewed_pod_001"}))
 
     def test_cli_defaults_compile_active_supplementary_cases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

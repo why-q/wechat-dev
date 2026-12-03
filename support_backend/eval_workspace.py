@@ -193,11 +193,13 @@ class EvalWorkspace:
                 for case in custom_cases
                 if case.expected_action == "answer" and case.evidence_refs
             ]
+            # Admin-reviewed answers may grade paraphrases absent from verbatim source text.
             active_custom_answers = (
                 filter_eval_cases_to_current_evidence(
                     custom_answers,
                     corpus_dir=self.corpus_dir,
                     dynamic_corpus_dir=self.dynamic_corpus_dir,
+                    require_declared_facts=False,
                 )
                 if custom_answers
                 else []

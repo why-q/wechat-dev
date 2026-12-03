@@ -462,8 +462,9 @@ def filter_eval_cases_to_current_evidence(
     *,
     corpus_dir: Path,
     dynamic_corpus_dir: Path | None,
+    require_declared_facts: bool = True,
 ) -> list[EvalCase]:
-    """Keep current refs and source-backed facts; referenced answers need declared facts."""
+    """Keep current refs and optionally require source-verbatim answer facts."""
     evidence = _scan_corpus_evidence(corpus_dir, dynamic_corpus_dir=dynamic_corpus_dir)
     active: list[EvalCase] = []
     for case in cases:
@@ -478,17 +479,18 @@ def filter_eval_cases_to_current_evidence(
                 continue
             refs.append(ref)
             source_texts.append(source[1])
-        if not refs or (case.expected_action == "answer" and not case.must_include_any):
+        if not refs:
             continue
-        if any(
-            not any(
-                normalize_match_text(variant) in text
-                for variant in group
-                for text in source_texts
-            )
-            for group in case.must_include_any
-        ):
-            continue
+        if require_declared_facts and case.expected_action == "answer":
+            if not case.must_include_any or any(
+                not any(
+                    normalize_match_text(variant) in text
+                    for variant in group
+                    for text in source_texts
+                )
+                for group in case.must_include_any
+            ):
+                continue
         active.append(replace(case, evidence_refs=tuple(refs)))
     return active
 
