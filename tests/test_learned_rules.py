@@ -310,3 +310,77 @@ def test_approve_regex_and_export_learned_rules(tmp_path: Path) -> None:
         assert reloaded_catalog.match_exact("啥时候开门？") is not None
     finally:
         store.close()
+
+
+def test_export_learned_rules_cli_dry_run_and_writeback(tmp_path: Path, capsys) -> None:
+    from support_backend.__main__ import main as cli_main
+
+    db_path = tmp_path / "support.db"
+    static_dir = tmp_path / "static_corpus"
+    out_presets = tmp_path / "out_presets"
+    lex_path = tmp_path / "lexicon.json"
+    static_dir.mkdir()
+    write_dynamic_preset(
+        static_dir,
+        preset_id="preset_opening_hours",
+        title="开馆时间",
+        aliases=["开馆时间"],
+        applicability="常规开馆时间",
+        body="每天 8:00-22:00 开放。",
+    )
+    store = SupportStore(db_path)
+    try:
+        r1 = store.record_learned_rule_candidate(
+            target_kind="preset",
+            target_id="preset_opening_hours",
+            normalized_pattern="几点开门呀",
+            raw_example="几点开门呀",
+            reader_hash="h1",
+            confidence=0.95,
+            auto_eligible=True,
+            auto_min_readers=1,
+        )["rule"]
+        assert r1.status == "active"
+    finally:
+        store.close()
+
+    rc_dry = cli_main(
+        [
+            "export-learned-rules",
+            "--db",
+            str(db_path),
+            "--static-corpus",
+            str(static_dir),
+            "--to-presets",
+            str(out_presets),
+            "--lexicon-out",
+            str(lex_path),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc_dry == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["dry_run"] is True
+    assert not out_presets.exists()
+    assert not lex_path.exists()
+
+    rc_real = cli_main(
+        [
+            "export-learned-rules",
+            "--db",
+            str(db_path),
+            "--static-corpus",
+            str(static_dir),
+            "--to-presets",
+            str(out_presets),
+            "--lexicon-out",
+            str(lex_path),
+            "--json",
+        ]
+    )
+    assert rc_real == 0
+    real_out = json.loads(capsys.readouterr().out)
+    assert len(real_out["updated_presets"]) == 1
+    assert lex_path.is_file()
+    assert PresetCatalog.from_corpus_dirs(static_dir, out_presets).match_exact("几点开门呀") is not None
