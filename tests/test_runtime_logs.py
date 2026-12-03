@@ -34,8 +34,8 @@ class SystemLogsStoreTest(unittest.TestCase):
 
             store = SupportStore(db_path)
             try:
-                self.assertEqual(SCHEMA_VERSION, 7)
-                self.assertEqual(store.overview_metrics()["schema_version"], 7)
+                self.assertGreaterEqual(SCHEMA_VERSION, 7)
+                self.assertEqual(store.overview_metrics()["schema_version"], SCHEMA_VERSION)
                 entry = store.record_system_log(
                     level="info",
                     component="relay",

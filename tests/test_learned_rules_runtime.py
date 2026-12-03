@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import tempfile
+import unittest
 
 from support_backend.db import SupportStore
 from support_backend.decision_client import DecisionAnswer
@@ -41,212 +43,224 @@ def _make_catalog(tmp_path: Path) -> PresetCatalog:
     return PresetCatalog.from_corpus_dir(corpus_dir)
 
 
-def test_runtime_preset_auto_promote_and_bypass_decision_model(tmp_path: Path) -> None:
-    store = SupportStore(tmp_path / "support.db", merge_enabled=True)
-    catalog = _make_catalog(tmp_path)
-    stub = _StubDecisionClient(
-        {
-            "route": DecisionAnswer(choice="public_qa", confidence=0.96),
-            "preset_id": DecisionAnswer(choice="preset_opening_hours", confidence=0.95),
-        }
-    )
-    responder = SupportResponder(
-        store=store,
-        preset_catalog=catalog,
-        decision_client=stub,
-        auto_learn_enabled=True,
-        learn_auto_min_readers=2,
-    )
-    replies: list[str] = []
-
-    async def _deliver(**kwargs):
-        replies.append(kwargs["content"])
-        return len(replies)
-
-    async def _run_one(reader_id: str, msg_id: str, text: str):
-        ingest = store.ingest_event(
+class LearnedRulesRuntimeTests(unittest.TestCase):
+    def test_runtime_preset_auto_promote_and_bypass_decision_model(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp_path = Path(tmpdir.name)
+        store = SupportStore(tmp_path / "support.db", merge_enabled=True)
+        catalog = _make_catalog(tmp_path)
+        stub = _StubDecisionClient(
             {
-                "to_user": "acc1",
-                "from_user": reader_id,
-                "msg_id": msg_id,
-                "msg_type": "text",
-                "content": text,
-            },
-            classify_message("text", text),
-        )
-        assert ingest.batch is not None
-        outcome = store.flush_due_batches(now_epoch=store.now() + 30.0)[0]
-        plan = await responder.triage(outcome)
-        await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=_deliver)
-        return plan
-
-    try:
-        # Reader 1: goes through Tier 1b -> creates candidate
-        plan1 = asyncio.run(_run_one("r1", "m1", "啥时候开馆"))
-        assert plan1.stage_path == "decision_preset"
-        assert stub.calls == 1
-        assert len(store.list_learned_rules(status="candidate")) == 1
-        assert len(store.list_learned_rules(status="active")) == 0
-
-        # Reader 2: goes through Tier 1b -> reaches quorum (2) -> auto-promoted & hot-reloaded!
-        plan2 = asyncio.run(_run_one("r2", "m2", "啥时候开馆？"))
-        assert plan2.stage_path == "decision_preset"
-        assert stub.calls == 2
-        active = store.list_learned_rules(status="active")
-        assert len(active) == 1
-        assert active[0].source == "auto_promoted"
-
-        # Reader 3: bypasses Tier 1b completely via learned_exact!
-        plan3 = asyncio.run(_run_one("r3", "m3", "啥时候开馆！"))
-        assert plan3.stage_path == "learned_exact"
-        assert plan3.preset_id == "preset_opening_hours"
-        assert plan3.learned_rule_id == active[0].rule_id
-        assert stub.calls == 2  # No new decision model call!
-        assert store.get_learned_rule(active[0].rule_id).hit_count == 1
-    finally:
-        store.close()
-
-
-def test_runtime_greeting_route_confidence_and_filter_zero_latency(tmp_path: Path) -> None:
-    store = SupportStore(tmp_path / "support.db", merge_enabled=True)
-    catalog = _make_catalog(tmp_path)
-    # Note: preset_id confidence is low (0.40) while route=greeting confidence is high (0.96).
-    stub = _StubDecisionClient(
-        {
-            "route": DecisionAnswer(choice="greeting", confidence=0.96),
-            "preset_id": DecisionAnswer(choice="none", confidence=0.40),
-        }
-    )
-    responder = SupportResponder(
-        store=store,
-        preset_catalog=catalog,
-        decision_client=stub,
-        auto_learn_enabled=True,
-        learn_auto_min_readers=2,
-    )
-    pipeline = SupportPipeline(store=store, responder=responder)
-
-    async def _deliver(**kwargs):
-        return 1
-
-    async def _run_triage(reader_id: str, msg_id: str, text: str):
-        res = pipeline.ingest_sync(
-            {
-                "to_user": "acc1",
-                "from_user": reader_id,
-                "msg_id": msg_id,
-                "msg_type": "text",
-                "content": text,
+                "route": DecisionAnswer(choice="public_qa", confidence=0.96),
+                "preset_id": DecisionAnswer(choice="preset_opening_hours", confidence=0.95),
             }
         )
-        if res.batch is None:
-            return res, None
-        outcome = store.flush_due_batches(now_epoch=store.now() + 30.0)[0]
-        plan = await responder.triage(outcome)
-        await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=_deliver)
-        return res, plan
+        responder = SupportResponder(
+            store=store,
+            preset_catalog=catalog,
+            decision_client=stub,
+            auto_learn_enabled=True,
+            learn_auto_min_readers=2,
+        )
+        replies: list[str] = []
 
-    try:
-        _, plan1 = asyncio.run(_run_triage("r1", "mg1", "早上好呀"))
-        assert plan1 is not None
-        assert plan1.stage_path == "decision_greeting"
-        # Verify route_confidence (0.96) was stored instead of preset_confidence (0.40).
-        assert plan1.decision_confidence == 0.96
-        assert plan1.reply_text == GREETING_REPLY
+        async def _deliver(**kwargs):
+            replies.append(kwargs["content"])
+            return len(replies)
 
-        _, plan2 = asyncio.run(_run_triage("r2", "mg2", "早上好呀！"))
-        assert plan2 is not None
-        assert stub.calls == 2
-        active = store.list_learned_rules(status="active")
-        assert len(active) == 1
-        assert active[0].target_kind == "greeting"
+        async def _run_one(reader_id: str, msg_id: str, text: str):
+            ingest = store.ingest_event(
+                {
+                    "to_user": "acc1",
+                    "from_user": reader_id,
+                    "msg_id": msg_id,
+                    "msg_type": "text",
+                    "content": text,
+                },
+                classify_message("text", text),
+            )
+            assert ingest.batch is not None
+            outcome = store.flush_due_batches(now_epoch=store.now() + 30.0)[0]
+            plan = await responder.triage(outcome)
+            await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=_deliver)
+            return plan
 
-        # Reader 3: Filter catches it at zero latency (category="greeting", reason="learned_greeting")!
-        res3, plan3 = asyncio.run(_run_triage("r3", "mg3", "早上好呀"))
-        assert res3.filter_decision.category == "greeting"
-        assert res3.filter_decision.reason == "learned_greeting"
-        assert plan3 is None
-        assert stub.calls == 2
-        assert store.get_learned_rule(active[0].rule_id).hit_count == 1
-    finally:
-        store.close()
+        try:
+            # Reader 1: goes through Tier 1b -> creates candidate
+            plan1 = asyncio.run(_run_one("r1", "m1", "啥时候开馆"))
+            assert plan1.stage_path == "decision_preset"
+            assert stub.calls == 1
+            assert len(store.list_learned_rules(status="candidate")) == 1
+            assert len(store.list_learned_rules(status="active")) == 0
 
+            # Reader 2: goes through Tier 1b -> reaches quorum (2) -> auto-promoted & hot-reloaded!
+            plan2 = asyncio.run(_run_one("r2", "m2", "啥时候开馆？"))
+            assert plan2.stage_path == "decision_preset"
+            assert stub.calls == 2
+            active = store.list_learned_rules(status="active")
+            assert len(active) == 1
+            assert active[0].source == "auto_promoted"
 
-def test_runtime_low_confidence_candidate_then_human_approve_all_targets(tmp_path: Path) -> None:
-    store = SupportStore(tmp_path / "support.db", merge_enabled=True)
-    catalog = _make_catalog(tmp_path)
-    stub = _StubDecisionClient(
-        {
-            "route": DecisionAnswer(choice="vague_complaint", confidence=0.72),
-            "preset_id": DecisionAnswer(choice="none", confidence=0.90),
-        }
-    )
-    responder = SupportResponder(
-        store=store,
-        preset_catalog=catalog,
-        decision_client=stub,
-        auto_learn_enabled=True,
-        learn_auto_min_readers=2,
-    )
+            # Reader 3: bypasses Tier 1b completely via learned_exact!
+            plan3 = asyncio.run(_run_one("r3", "m3", "啥时候开馆！"))
+            assert plan3.stage_path == "learned_exact"
+            assert plan3.preset_id == "preset_opening_hours"
+            assert plan3.learned_rule_id == active[0].rule_id
+            assert stub.calls == 2  # No new decision model call!
+            assert store.get_learned_rule(active[0].rule_id).hit_count == 1
+        finally:
+            store.close()
 
-    async def _deliver(**kwargs):
-        return 1
-
-    async def _run(reader_id: str, msg_id: str, text: str):
-        store.ingest_event(
+    def test_runtime_greeting_route_confidence_and_filter_zero_latency(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp_path = Path(tmpdir.name)
+        store = SupportStore(tmp_path / "support.db", merge_enabled=True)
+        catalog = _make_catalog(tmp_path)
+        # Note: preset_id confidence is low (0.40) while route=greeting confidence is high (0.96).
+        stub = _StubDecisionClient(
             {
-                "to_user": "acc1",
-                "from_user": reader_id,
-                "msg_id": msg_id,
-                "msg_type": "text",
-                "content": text,
-            },
-            classify_message("text", text),
+                "route": DecisionAnswer(choice="greeting", confidence=0.96),
+                "preset_id": DecisionAnswer(choice="none", confidence=0.40),
+            }
         )
-        outcome = store.flush_due_batches(now_epoch=store.now() + 30.0)[0]
-        plan = await responder.triage(outcome)
-        await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=_deliver)
-        return plan
-
-    try:
-        # 2 readers with low confidence (0.72 < 0.92) -> stays candidate for librarian review.
-        asyncio.run(_run("r1", "mc1", "系统太差了"))
-        asyncio.run(_run("r2", "mc2", "系统太差了"))
-        cands = store.list_learned_rules(status="candidate")
-        assert len(cands) == 1
-        assert cands[0].target_kind == "vague_complaint"
-        assert stub.calls == 2
-
-        # Librarian approves & converts to anchored regex + hot reloads.
-        store.approve_learned_rule(
-            cands[0].rule_id,
-            operator_username="lib1",
-            match_type="regex",
-            normalized_pattern=r"^(?:系统|网络)太差了?$",
+        responder = SupportResponder(
+            store=store,
+            preset_catalog=catalog,
+            decision_client=stub,
+            auto_learn_enabled=True,
+            learn_auto_min_readers=2,
         )
-        responder.reload_learned_rules()
+        pipeline = SupportPipeline(store=store, responder=responder)
 
-        plan3 = asyncio.run(_run("r3", "mc3", "网络太差了"))
-        assert plan3.stage_path == "learned_regex"
-        assert plan3.reply_text == VAGUE_COMPLAINT_REPLY
-        assert stub.calls == 2
+        async def _deliver(**kwargs):
+            return 1
 
-        # Unknown target also supported when approved.
-        r_unk = store.record_learned_rule_candidate(
-            target_kind="unknown",
-            target_id="unknown",
-            normalized_pattern="今天天气咋样",
-            raw_example="今天天气咋样",
-            reader_hash="h1",
-            confidence=0.80,
-            auto_eligible=False,
-        )["rule"]
-        store.approve_learned_rule(r_unk.rule_id, operator_username="lib1")
-        responder.reload_learned_rules()
+        async def _run_triage(reader_id: str, msg_id: str, text: str):
+            res = pipeline.ingest_sync(
+                {
+                    "to_user": "acc1",
+                    "from_user": reader_id,
+                    "msg_id": msg_id,
+                    "msg_type": "text",
+                    "content": text,
+                }
+            )
+            if res.batch is None:
+                return res, None
+            outcome = store.flush_due_batches(now_epoch=store.now() + 30.0)[0]
+            plan = await responder.triage(outcome)
+            await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=_deliver)
+            return res, plan
 
-        plan4 = asyncio.run(_run("r4", "mc4", "今天天气咋样？"))
-        assert plan4.stage_path == "learned_exact"
-        assert plan4.reply_text == UNKNOWN_SCOPE_TEMPLATE_REPLY
-        assert stub.calls == 2
-    finally:
-        store.close()
+        try:
+            _, plan1 = asyncio.run(_run_triage("r1", "mg1", "早上好呀"))
+            assert plan1 is not None
+            assert plan1.stage_path == "decision_greeting"
+            # Verify route_confidence (0.96) was stored instead of preset_confidence (0.40).
+            assert plan1.decision_confidence == 0.96
+            assert plan1.reply_text == GREETING_REPLY
+
+            _, plan2 = asyncio.run(_run_triage("r2", "mg2", "早上好呀！"))
+            assert plan2 is not None
+            assert stub.calls == 2
+            active = store.list_learned_rules(status="active")
+            assert len(active) == 1
+            assert active[0].target_kind == "greeting"
+
+            # Reader 3: Filter catches it at zero latency (category="greeting", reason="learned_greeting")!
+            res3, plan3 = asyncio.run(_run_triage("r3", "mg3", "早上好呀"))
+            assert res3.filter_decision.category == "greeting"
+            assert res3.filter_decision.reason == "learned_greeting"
+            assert plan3 is None
+            assert stub.calls == 2
+            assert store.get_learned_rule(active[0].rule_id).hit_count == 1
+        finally:
+            store.close()
+
+    def test_runtime_low_confidence_candidate_then_human_approve_all_targets(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp_path = Path(tmpdir.name)
+        store = SupportStore(tmp_path / "support.db", merge_enabled=True)
+        catalog = _make_catalog(tmp_path)
+        stub = _StubDecisionClient(
+            {
+                "route": DecisionAnswer(choice="vague_complaint", confidence=0.72),
+                "preset_id": DecisionAnswer(choice="none", confidence=0.90),
+            }
+        )
+        responder = SupportResponder(
+            store=store,
+            preset_catalog=catalog,
+            decision_client=stub,
+            auto_learn_enabled=True,
+            learn_auto_min_readers=2,
+        )
+
+        async def _deliver(**kwargs):
+            return 1
+
+        async def _run(reader_id: str, msg_id: str, text: str):
+            store.ingest_event(
+                {
+                    "to_user": "acc1",
+                    "from_user": reader_id,
+                    "msg_id": msg_id,
+                    "msg_type": "text",
+                    "content": text,
+                },
+                classify_message("text", text),
+            )
+            outcome = store.flush_due_batches(now_epoch=store.now() + 30.0)[0]
+            plan = await responder.triage(outcome)
+            await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=_deliver)
+            return plan
+
+        try:
+            # 2 readers with low confidence (0.72 < 0.92) -> stays candidate for librarian review.
+            asyncio.run(_run("r1", "mc1", "系统太差了"))
+            asyncio.run(_run("r2", "mc2", "系统太差了"))
+            cands = store.list_learned_rules(status="candidate")
+            assert len(cands) == 1
+            assert cands[0].target_kind == "vague_complaint"
+            assert stub.calls == 2
+
+            # Librarian approves & converts to anchored regex + hot reloads.
+            store.approve_learned_rule(
+                cands[0].rule_id,
+                operator_username="lib1",
+                match_type="regex",
+                normalized_pattern=r"^(?:系统|网络)太差了?$",
+            )
+            responder.reload_learned_rules()
+
+            plan3 = asyncio.run(_run("r3", "mc3", "网络太差了"))
+            assert plan3.stage_path == "learned_regex"
+            assert plan3.reply_text == VAGUE_COMPLAINT_REPLY
+            assert stub.calls == 2
+
+            # Unknown target also supported when approved.
+            r_unk = store.record_learned_rule_candidate(
+                target_kind="unknown",
+                target_id="unknown",
+                normalized_pattern="今天天气咋样",
+                raw_example="今天天气咋样",
+                reader_hash="h1",
+                confidence=0.80,
+                auto_eligible=False,
+            )["rule"]
+            store.approve_learned_rule(r_unk.rule_id, operator_username="lib1")
+            responder.reload_learned_rules()
+
+            plan4 = asyncio.run(_run("r4", "mc4", "今天天气咋样？"))
+            assert plan4.stage_path == "learned_exact"
+            assert plan4.reply_text == UNKNOWN_SCOPE_TEMPLATE_REPLY
+            assert stub.calls == 2
+        finally:
+            store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
