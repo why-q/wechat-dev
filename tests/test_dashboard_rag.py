@@ -1343,6 +1343,30 @@ class DashboardRagTests(unittest.TestCase):
             self.assertEqual((self.staged_dir / t_fname).read_text(encoding="utf-8"), original_md)
             self.assertEqual(archive.load_manifest()[t_key]["state"], tombstone_state)
 
+    def test_rag_remove_buttons_unified_far_right_layout_and_staged_batch_scope(self):
+        outcome = save_uploaded_markdown_files(
+            self.staged_dir,
+            [("right_align.md", b"---\ntitle: \"\xe5\x8f\xb3\xe5\xaf\xb9\xe9\xbd\x90\xe6\xb5\x8b\xe8\xaf\x95\"\n---\n\n\xe6\xad\xa3\xe6\x96\x87\xe5\x86\x85\xe5\xae\xb9\xe3\x80\x82\n")],
+            clean_obsidian=False,
+        )
+        self.assertEqual(outcome["saved"], 1)
+
+        page = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=staged", headers=self.admin_auth
+        )
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('data-rag-batch-scope="staged"', page.text)
+        self.assertIn("<summary>移除</summary>", page.text)
+        self.assertIn("<summary>批量移除<span", page.text)
+        # Remove button is the rightmost element inside .rag-row-actions (after promote menu).
+        promote_pos = page.text.index('class="rag-promote-menu"')
+        row_remove_pos = page.text.index("<summary>移除</summary>")
+        self.assertLess(promote_pos, row_remove_pos)
+        # CSS pins .rag-row-actions to the far right and keeps .rag-doc-title-group flexible.
+        self.assertIn("margin-left: auto;", RAG_DOCS_EXTRA_CSS)
+        self.assertIn("justify-content: flex-end;", RAG_DOCS_EXTRA_CSS)
+        self.assertIn("flex: 1 1 0;", RAG_DOCS_EXTRA_CSS)
+
 
 if __name__ == "__main__":
     unittest.main()

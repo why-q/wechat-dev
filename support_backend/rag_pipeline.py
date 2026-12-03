@@ -655,52 +655,82 @@ class RagPromotionManager:
         synchronous_rebuild: bool = False,
     ) -> tuple[bool, bool]:
         """Safely delete a runtime-promoted `0.*.md` or `9.*.md` from `dynamic_corpus_dir`."""
-        clean_name = str(filename or "").strip()
-        if (
-            not clean_name
-            or "/" in clean_name
-            or "\\" in clean_name
-            or ".." in clean_name
-            or clean_name.startswith(".")
-            or not clean_name.lower().endswith(".md")
-            or not (clean_name.startswith("0.") or clean_name.startswith("9."))
-        ):
-            return False, False
-        if not self.dynamic_corpus_dir.is_dir():
-            return False, False
-        root = self.dynamic_corpus_dir.resolve()
-        target = (root / clean_name).resolve()
-        if target.parent != root or not target.is_file():
-            return False, False
-        try:
-            target.unlink()
-        except OSError:
-            return False, False
+        deleted_count, rebuild_triggered = self.delete_dynamic_corpus_files(
+            (filename,),
+            actor=actor,
+            synchronous_rebuild=synchronous_rebuild,
+        )
+        return deleted_count > 0, rebuild_triggered
 
-        try:
-            _append_audit_jsonl(
-                self.dynamic_corpus_dir / "promotion-log.jsonl",
-                {
-                    "ts": _now_utc8_iso(),
-                    "action": "delete_dynamic_corpus",
-                    "actor": actor,
-                    "file": clean_name,
-                },
-            )
-        except OSError as exc:
-            _LOGGER.warning(
-                "Dynamic corpus delete audit append failed: file=%s reason=%s",
-                clean_name,
-                type(exc).__name__,
-            )
+    def delete_dynamic_corpus_files(
+        self,
+        filenames: Sequence[str],
+        *,
+        actor: str,
+        synchronous_rebuild: bool = False,
+    ) -> tuple[int, bool]:
+        """Safely batch-delete runtime-promoted `0.*.md` / `9.*.md` files with coalesced rebuild."""
+        if not self.dynamic_corpus_dir.is_dir():
+            return 0, False
+        root = self.dynamic_corpus_dir.resolve()
+        deleted_files: list[str] = []
+        deleted_tier2 = 0
+        seen: set[str] = set()
+
+        for raw_name in filenames:
+            clean_name = str(raw_name or "").strip()
+            if (
+                not clean_name
+                or clean_name in seen
+                or "/" in clean_name
+                or "\\" in clean_name
+                or ".." in clean_name
+                or clean_name.startswith(".")
+                or not clean_name.lower().endswith(".md")
+                or not (clean_name.startswith("0.") or clean_name.startswith("9."))
+            ):
+                continue
+            seen.add(clean_name)
+            target = (root / clean_name).resolve()
+            if target.parent != root or not target.is_file():
+                continue
+            try:
+                target.unlink()
+            except OSError:
+                continue
+            deleted_files.append(clean_name)
+            if clean_name.startswith("0."):
+                deleted_tier2 += 1
+            try:
+                _append_audit_jsonl(
+                    self.dynamic_corpus_dir / "promotion-log.jsonl",
+                    {
+                        "ts": _now_utc8_iso(),
+                        "action": "delete_dynamic_corpus",
+                        "actor": actor,
+                        "file": clean_name,
+                    },
+                )
+            except OSError as exc:
+                _LOGGER.warning(
+                    "Dynamic corpus delete audit append failed: file=%s reason=%s",
+                    clean_name,
+                    type(exc).__name__,
+                )
+
         rebuild_triggered = False
-        if clean_name.startswith("0."):
+        if deleted_tier2 > 0:
+            reason = (
+                f"delete:{deleted_files[0]}"
+                if len(deleted_files) == 1
+                else f"delete_batch:{deleted_tier2}_docs"
+            )
             self.trigger_index_rebuild(
-                reason=f"delete:{clean_name}",
+                reason=reason,
                 synchronous=synchronous_rebuild,
             )
             rebuild_triggered = True
-        return True, rebuild_triggered
+        return len(deleted_files), rebuild_triggered
 
 
 def export_dynamic_corpus(dynamic_corpus_dir: Path, target_corpus_dir: Path) -> list[Path]:

@@ -124,13 +124,16 @@ RAG_DRAWER_SCRIPT: str = (
     "p.hidden=!show;"
     "}"
     "});"
-    "function initStaged(){"
-    "var allCb=document.getElementById('rag-staged-select-all');"
-    "var checks=[].slice.call(document.querySelectorAll('.rag-staged-check'));"
-    "var countEls=[].slice.call(document.querySelectorAll('.rag-staged-selected-count'));"
-    "var batchDets=[].slice.call(document.querySelectorAll('.rag-batch-details'));"
-    "var batchBtns=[].slice.call(document.querySelectorAll('.rag-batch-action-btn'));"
-    "if(allCb&&checks.length){"
+    "function initBatchScopes(){"
+    "var scopes=[].slice.call(document.querySelectorAll('[data-rag-batch-scope]'));"
+    "scopes.forEach(function(scope){"
+    "var allCb=scope.querySelector('.rag-batch-select-all');"
+    "var checks=[].slice.call(scope.querySelectorAll('.rag-batch-check'));"
+    "var countEls=[].slice.call(scope.querySelectorAll('.rag-batch-selected-count'));"
+    "var batchDets=[].slice.call(scope.querySelectorAll('.rag-batch-details'));"
+    "var batchBtns=[].slice.call(scope.querySelectorAll('.rag-batch-action-btn'));"
+    "if(!allCb||!checks.length||allCb.dataset.ragBound==='1')return;"
+    "allCb.dataset.ragBound='1';"
     "function syncSel(){"
     "var n=checks.filter(function(x){return x.checked;}).length;"
     "allCb.checked=n===checks.length;"
@@ -142,10 +145,10 @@ RAG_DRAWER_SCRIPT: str = (
     "allCb.addEventListener('change',function(){checks.forEach(function(x){x.checked=allCb.checked;});syncSel();});"
     "checks.forEach(function(x){x.addEventListener('change',syncSel);});"
     "syncSel();"
+    "});"
     "}"
-    "}"
-    "if(typeof window!=='undefined'&&window.addEventListener)window.addEventListener('dashboard:content-swapped',initStaged);"
-    "initStaged();"
+    "if(typeof window!=='undefined'&&window.addEventListener)window.addEventListener('dashboard:content-swapped',initBatchScopes);"
+    "initBatchScopes();"
     "})();"
 )
 
@@ -288,10 +291,10 @@ RAG_DOCS_EXTRA_CSS: str = """
 
 .rag-doc-head {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 4px 12px;
+  gap: 6px 14px;
 }
 
 .rag-doc-title-group {
@@ -299,6 +302,7 @@ RAG_DOCS_EXTRA_CSS: str = """
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
+  flex: 1 1 0;
   min-width: 0;
 }
 
@@ -638,11 +642,16 @@ RAG_DOCS_EXTRA_CSS: str = """
 .rag-row-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 10px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  white-space: nowrap;
 }
 
 .rag-delete-confirm {
   display: inline-block;
+  flex-shrink: 0;
 }
 
 .rag-delete-confirm > summary {
@@ -650,6 +659,7 @@ RAG_DOCS_EXTRA_CSS: str = """
   cursor: pointer;
   font-size: 12.5px;
   color: var(--rust);
+  white-space: nowrap;
 }
 
 .rag-delete-confirm > summary::-webkit-details-marker {
@@ -681,6 +691,8 @@ RAG_DOCS_EXTRA_CSS: str = """
   gap: 8px;
 }
 
+.rag-batch-select-all,
+.rag-batch-check,
 #rag-staged-select-all,
 .rag-staged-check {
   width: 15px;
@@ -831,6 +843,12 @@ RAG_DOCS_EXTRA_CSS: str = """
   }
   .rag-search-input {
     width: 100%;
+  }
+}
+
+@media (max-width: 720px) {
+  .rag-doc-head {
+    flex-wrap: wrap;
   }
 }
 """
@@ -2694,12 +2712,19 @@ def render_admin_rag_page(
 
     if tab in {"all", "tier2"}:
         rows: list[str] = []
+        dynamic_tier2_count = sum(1 for doc in tier2_filtered if doc.is_dynamic)
         for doc in tier2_filtered:
             link_icon = _render_source_link_icon(doc.source_url)
             missing_url_note = "" if link_icon else '<span class="rag-inline-meta">未配置原文链接</span>'
             idx_badge = "已建索引" if doc.indexed else "待建索引"
             dyn_pill = '<span class="rag-dynamic-pill">动态入库</span>' if doc.is_dynamic else ""
             err_badge = f'<span class="badge urgent">{_esc(doc.parse_error)}</span>' if doc.parse_error else ""
+            dyn_check = (
+                f'<input class="rag-batch-check" type="checkbox" form="rag-tier2-batch-form" '
+                f'name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
+                if doc.is_dynamic
+                else ""
+            )
             dyn_delete = (
                 '<details class="rag-delete-confirm">'
                 "<summary>移除</summary>"
@@ -2716,6 +2741,7 @@ def render_admin_rag_page(
                 '<article class="rag-doc-row">'
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
+                f"{dyn_check}"
                 '<span class="rag-tier-tag rag-tier-tag--tier2">0. 向量库</span>'
                 f"{dyn_pill}"
                 f"{err_badge}"
@@ -2746,9 +2772,32 @@ def render_admin_rag_page(
                 )
                 + "</article>"
             )
-        body_html = f'<div class="rag-doc-list">{"".join(rows)}</div>' if rows else '<p class="rag-empty">没有匹配的 0. 向量检索文档。</p>'
+        tier2_batch_bar = (
+            '<div class="rag-batch-bar">'
+            '<label class="rag-check-label">'
+            '<input type="checkbox" class="rag-batch-select-all" id="rag-tier2-select-all">'
+            f"<span>全选可移除 {dynamic_tier2_count} 篇</span>"
+            "</label>"
+            '<div class="rag-batch-actions">'
+            '<details id="rag-tier2-batch-details" class="rag-delete-confirm rag-batch-details">'
+            '<summary>批量移除<span class="rag-batch-selected-count"></span></summary>'
+            '<form id="rag-tier2-batch-form" method="post" action="/dashboard/admin/rag/dynamic/delete-batch">'
+            f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+            '<button id="rag-tier2-batch-submit" class="button button--danger rag-batch-action-btn" type="submit">确认批量移除并重建索引</button>'
+            "</form>"
+            "</details>"
+            "</div>"
+            "</div>"
+            if dynamic_tier2_count > 0
+            else ""
+        )
+        body_html = (
+            f'{tier2_batch_bar}<div class="rag-doc-list">{"".join(rows)}</div>'
+            if rows
+            else '<p class="rag-empty">没有匹配的 0. 向量检索文档。</p>'
+        )
         sections.append(
-            '<section class="panel panel--span-12" aria-labelledby="rag-tier2-title">'
+            '<section class="panel panel--span-12" aria-labelledby="rag-tier2-title" data-rag-batch-scope="tier2">'
             '<div class="panel-head">'
             "<div>"
             '<h2 id="rag-tier2-title">向量检索文档</h2>'
@@ -2818,10 +2867,17 @@ def render_admin_rag_page(
 
     if tab in {"all", "background"}:
         rows = []
+        dynamic_bg_count = sum(1 for doc in bg_filtered if doc.is_dynamic)
         for doc in bg_filtered:
             link_icon = _render_source_link_icon(doc.source_url)
             dyn_pill = '<span class="rag-dynamic-pill">动态入库</span>' if doc.is_dynamic else ""
             err_badge = f'<span class="badge urgent">{_esc(doc.parse_error)}</span>' if doc.parse_error else ""
+            dyn_check = (
+                f'<input class="rag-batch-check" type="checkbox" form="rag-background-batch-form" '
+                f'name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
+                if doc.is_dynamic
+                else ""
+            )
             dyn_delete = (
                 '<details class="rag-delete-confirm">'
                 "<summary>移除</summary>"
@@ -2838,6 +2894,7 @@ def render_admin_rag_page(
                 '<article class="rag-doc-row">'
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
+                f"{dyn_check}"
                 '<span class="rag-tier-tag">9. 背景资料</span>'
                 f"{dyn_pill}"
                 f"{err_badge}"
@@ -2865,9 +2922,32 @@ def render_admin_rag_page(
                 )
                 + "</article>"
             )
-        body_html = f'<div class="rag-doc-list">{"".join(rows)}</div>' if rows else '<p class="rag-empty">没有匹配的 9. 背景资料。</p>'
+        bg_batch_bar = (
+            '<div class="rag-batch-bar">'
+            '<label class="rag-check-label">'
+            '<input type="checkbox" class="rag-batch-select-all" id="rag-background-select-all">'
+            f"<span>全选可移除 {dynamic_bg_count} 篇</span>"
+            "</label>"
+            '<div class="rag-batch-actions">'
+            '<details id="rag-background-batch-details" class="rag-delete-confirm rag-batch-details">'
+            '<summary>批量移除<span class="rag-batch-selected-count"></span></summary>'
+            '<form id="rag-background-batch-form" method="post" action="/dashboard/admin/rag/dynamic/delete-batch">'
+            f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+            '<button id="rag-background-batch-submit" class="button button--danger rag-batch-action-btn" type="submit">确认批量移除</button>'
+            "</form>"
+            "</details>"
+            "</div>"
+            "</div>"
+            if dynamic_bg_count > 0
+            else ""
+        )
+        body_html = (
+            f'{bg_batch_bar}<div class="rag-doc-list">{"".join(rows)}</div>'
+            if rows
+            else '<p class="rag-empty">没有匹配的 9. 背景资料。</p>'
+        )
         sections.append(
-            '<section class="panel panel--span-12" aria-labelledby="rag-bg-title">'
+            '<section class="panel panel--span-12" aria-labelledby="rag-bg-title" data-rag-batch-scope="background">'
             '<div class="panel-head">'
             "<div>"
             '<h2 id="rag-bg-title">背景参考资料</h2>'
@@ -2906,11 +2986,11 @@ def render_admin_rag_page(
             )
             delete_form = (
                 '<details class="rag-delete-confirm">'
-                "<summary>删除</summary>"
+                "<summary>移除</summary>"
                 '<form method="post" action="/dashboard/admin/rag/staged/delete">'
                 f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
                 f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<button class="button button--danger" type="submit">确认删除</button>'
+                '<button class="button button--danger" type="submit">确认移除</button>'
                 "</form>"
                 "</details>"
             )
@@ -2923,7 +3003,7 @@ def render_admin_rag_page(
                 '<article class="rag-doc-row">'
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
-                f'<input class="rag-staged-check" type="checkbox" form="rag-staged-batch-form" name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
+                f'<input class="rag-staged-check rag-batch-check" type="checkbox" form="rag-staged-batch-form" name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
                 '<span class="rag-tier-tag rag-tier-tag--staged">暂存文档</span>'
                 f"{err_badge}"
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
@@ -2959,12 +3039,12 @@ def render_admin_rag_page(
         batch_bar = (
             '<div class="rag-batch-bar">'
             '<label class="rag-check-label">'
-            '<input type="checkbox" id="rag-staged-select-all">'
+            '<input type="checkbox" class="rag-batch-select-all" id="rag-staged-select-all">'
             f"<span>全选当前 {len(rows)} 篇</span>"
             "</label>"
             '<div class="rag-batch-actions">'
             '<details class="rag-promote-menu rag-batch-details">'
-            '<summary>批量分流<span class="rag-staged-selected-count"></span> ▾</summary>'
+            '<summary>批量分流<span class="rag-staged-selected-count rag-batch-selected-count"></span> ▾</summary>'
             '<div class="rag-promote-popover">'
             '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="tier2">'
             "<span>→ 0. 向量检索文档</span><small>合并一次后台重建索引并热重载</small>"
@@ -2978,10 +3058,10 @@ def render_admin_rag_page(
             "</div>"
             "</details>"
             '<details id="rag-staged-batch-details" class="rag-delete-confirm rag-batch-details">'
-            '<summary>批量删除<span class="rag-staged-selected-count"></span></summary>'
+            '<summary>批量移除<span class="rag-staged-selected-count rag-batch-selected-count"></span></summary>'
             '<form id="rag-staged-batch-form" method="post" action="/dashboard/admin/rag/staged/delete-batch">'
             f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-            '<button id="rag-staged-batch-submit" class="button button--danger rag-batch-action-btn" type="submit">确认批量删除</button>'
+            '<button id="rag-staged-batch-submit" class="button button--danger rag-batch-action-btn" type="submit">确认批量移除</button>'
             "</form>"
             "</details>"
             "</div>"
@@ -2995,7 +3075,7 @@ def render_admin_rag_page(
             else '<p class="rag-empty">暂存区暂无文档，可通过上方表单上传 .md 文件。</p>'
         )
         sections.append(
-            '<section class="panel panel--span-12" aria-labelledby="rag-staged-title">'
+            '<section class="panel panel--span-12" aria-labelledby="rag-staged-title" data-rag-batch-scope="staged">'
             '<div class="panel-head">'
             "<div>"
             '<h2 id="rag-staged-title">暂存文档</h2>'

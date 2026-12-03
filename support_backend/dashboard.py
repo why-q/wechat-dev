@@ -2673,6 +2673,11 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "没有可分流的有效文档（空正文/纯图文档不支持分流，或未勾选文件）。", "warn"
     if result == "dynamic-deleted":
         return "已移除动态入库文档（若属 0. 向量库，已自动触发后台索引重建）。", "success"
+    if result == "dynamic-batch-deleted":
+        deleted_count = _parse_non_negative_notice_int(params.get("deleted"), default=0)
+        return f"已批量移除 {deleted_count} 篇动态入库文档（若含 0. 向量库文档，已自动触发后台索引重建）。", "success"
+    if result == "dynamic-batch-empty":
+        return "未勾选任何可移除的动态入库文档。", "warn"
     if result == "rebuild-started":
         return "已触发后台向量索引重建，完成后自动热重载线上检索器。", "info"
     if result == "manifest-corrupt":
@@ -4145,6 +4150,32 @@ def create_dashboard_router(
             actor=principal.username,
         )
         return _redirect_rag("dynamic-deleted" if deleted else "not-found", tab=safe_tab)
+
+    @router.post("/dashboard/admin/rag/dynamic/delete-batch")
+    async def admin_rag_delete_dynamic_batch(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form_multidict(request, max_bytes=131072, max_fields=256)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        filenames = [name.strip() for name in (form.get("filename") or []) if name.strip()]
+        tab = (form.get("tab") or ["all"])[0].strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "all"
+        if not filenames:
+            return _redirect_rag("dynamic-batch-empty", tab=safe_tab)
+        store = _store_from_request(request)
+        manager = _rag_promotion_manager_from_request(request, store)
+        deleted_count, _ = await asyncio.to_thread(
+            manager.delete_dynamic_corpus_files,
+            filenames,
+            actor=principal.username,
+        )
+        if deleted_count <= 0:
+            return _redirect_rag("dynamic-batch-empty", tab=safe_tab)
+        return _redirect_rag("dynamic-batch-deleted", tab=safe_tab, deleted=deleted_count)
 
     @router.post("/dashboard/admin/rag/index/rebuild")
     async def admin_rag_rebuild_index(request: Request) -> Response:
