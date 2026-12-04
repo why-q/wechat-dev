@@ -3059,6 +3059,11 @@ class SupportStore:
                         "operator_username": item["operator_username"],
                     }
                 )
+            reply_quota = self._reader_reply_quota_locked(
+                account_id,
+                reader_id,
+                now_epoch=now,
+            )
             return {
                 "seq": target_seq,
                 "topic_kind": topic_kind,
@@ -3066,6 +3071,7 @@ class SupportStore:
                 "reader_message_count": reader_message_count,
                 "total_items": len(cleaned_items),
                 "case": case_info,
+                "reply_quota": reply_quota,
                 "items": cleaned_items,
             }
 

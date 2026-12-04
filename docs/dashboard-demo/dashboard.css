@@ -2294,7 +2294,7 @@ textarea.form-control {
 .inbox-history-dialog {
   width: min(640px, calc(100vw - 24px));
   max-width: none;
-  max-height: min(82vh, 720px);
+  max-height: min(86vh, 780px);
   margin: auto;
   padding: 0;
   border: 1px solid var(--rule-strong);
@@ -2320,7 +2320,7 @@ textarea.form-control {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  max-height: min(82vh, 720px);
+  max-height: min(86vh, 780px);
 }
 
 .inbox-history-head {
@@ -2512,6 +2512,98 @@ textarea.form-control {
   align-items: center;
   gap: 8px;
   padding: 12px 0;
+}
+
+.inbox-history-reply {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--rule);
+  background: var(--surface-tint);
+}
+
+.inbox-history-reply[hidden] {
+  display: none;
+}
+
+.inbox-history-reply-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.inbox-history-reply-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.inbox-history-reply-label {
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.inbox-history-reply-hint {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.inbox-history-reply-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+}
+
+.inbox-history-reply-textarea {
+  min-height: 58px;
+  max-height: 150px;
+  resize: vertical;
+  background: var(--surface);
+}
+
+.inbox-history-reply-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.inbox-history-reply-status {
+  flex: 1 1 180px;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.inbox-history-reply-status.is-ok {
+  color: var(--green-ink);
+}
+
+.inbox-history-reply-status.is-error {
+  color: var(--rust-ink);
+}
+
+.inbox-history-reply-blocked {
+  margin: 0;
+  font-size: 12px;
+}
+
+@media (max-width: 600px) {
+  .inbox-history-reply {
+    padding: 10px 14px;
+  }
 }
 
 .inbox-history-foot {

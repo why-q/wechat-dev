@@ -127,8 +127,13 @@ def _format_utc8_pair(raw_stamp: object) -> tuple[str, str]:
     return (local.strftime("%m-%d %H:%M"), local.strftime("%Y-%m-%d %H:%M"))
 
 
-def format_inbox_history_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Enrich ``SupportStore.get_inbox_message_history`` output with UI labels and UTC+8 timestamps."""
+def format_inbox_history_payload(
+    raw: Mapping[str, Any],
+    *,
+    can_reply: bool = False,
+    can_draft_preset: bool = False,
+) -> dict[str, Any]:
+    """Enrich ``SupportStore.get_inbox_message_history`` output with UI labels, reply state, and local timestamps."""
     seq = _safe_int(raw.get("seq"), 0)
     topic_kind = str(raw.get("topic_kind") or "single").strip().lower()
     is_new_topic = bool(raw.get("is_new_topic", True))
@@ -255,6 +260,44 @@ def format_inbox_history_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
         topic_label = "历史记录"
         summary_text = f"共 {reader_count} 条读者消息 · {total_items} 条记录"
 
+    raw_quota = raw.get("reply_quota")
+    quota = raw_quota if isinstance(raw_quota, Mapping) else {}
+    quota_can_reply = bool(quota.get("can_reply", False))
+    sent = max(0, _safe_int(quota.get("sent_in_window"), 0))
+    limit = max(1, _safe_int(quota.get("quota_limit"), 5))
+    rem_sec = max(0, _safe_int(quota.get("window_remaining_seconds"), 0))
+    window_open = bool(quota.get("window_open", False))
+    blocked_reason = str(quota.get("blocked_reason") or "").strip().lower()
+    if quota_can_reply:
+        if rem_sec > 0:
+            quota_badge = f"可回复 · 剩 {_format_remaining_short(rem_sec)} · {sent}/{limit}"
+        else:
+            quota_badge = f"可回复 · {sent}/{limit}"
+        quota_tone = "good"
+        blocked_note = ""
+    elif blocked_reason == "quota_exhausted" or (window_open and sent >= limit):
+        quota_badge = f"已达上限 · {sent}/{limit}"
+        quota_tone = "urgent"
+        blocked_note = "已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。"
+    elif blocked_reason == "no_inbound":
+        quota_badge = f"无互动记录 · {sent}/{limit}"
+        quota_tone = "muted"
+        blocked_note = "已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。"
+    else:
+        quota_badge = f"已超48小时 · {sent}/{limit}"
+        quota_tone = "muted"
+        blocked_note = "已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。"
+
+    reply_meta = {
+        "permitted": bool(can_reply),
+        "can_reply": bool(can_reply and quota_can_reply and seq > 0),
+        "action": f"/dashboard/librarian/inbox/{seq}/reply" if seq > 0 else "",
+        "can_draft_preset": bool(can_reply and can_draft_preset),
+        "quota_badge": quota_badge,
+        "quota_tone": quota_tone,
+        "blocked_note": blocked_note,
+    }
+
     return {
         "seq": seq,
         "topic_kind": topic_kind,
@@ -264,6 +307,7 @@ def format_inbox_history_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
         "total_items": total_items,
         "summary_text": summary_text,
         "case": case_out,
+        "reply": reply_meta,
         "items": items_out,
     }
 

@@ -605,7 +605,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}catch(err){location.assign(a.href);}"
     "});"
     "}"
-    "var histDlg=null,histMeta=null,histBody=null,histFootNote=null,histTrigger=null,histReqId=0,histCtrl=null;"
+    "var histDlg=null,histMeta=null,histBody=null,histReply=null,histFootNote=null,histTrigger=null,histReqId=0,histCtrl=null,histSeq=0,histReplying=false;"
     "function mkEl(tag,cls,txt){"
     "var el=document.createElement(tag);"
     "if(cls)el.className=cls;"
@@ -613,6 +613,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "return el;"
     "}"
     "function closeHistory(){"
+    "histReqId+=1;"
     "if(histCtrl){try{histCtrl.abort();}catch(err){}histCtrl=null;}"
     "if(!histDlg)return;"
     "if(typeof histDlg.close==='function'&&histDlg.open){histDlg.close();}else{histDlg.removeAttribute('open');}"
@@ -625,6 +626,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "histDlg=existing;"
     "histMeta=existing.querySelector('.inbox-history-meta');"
     "histBody=existing.querySelector('.inbox-history-body');"
+    "histReply=existing.querySelector('.inbox-history-reply');"
     "histFootNote=existing.querySelector('.inbox-history-foot-note');"
     "return histDlg;"
     "}"
@@ -643,31 +645,155 @@ _LIBRARIAN_TABS_SCRIPT = (
     "closeX.addEventListener('click',closeHistory);"
     "head.appendChild(hMain);head.appendChild(closeX);"
     "var body=mkEl('div','inbox-history-body');"
+    "var replyBox=mkEl('div','inbox-history-reply');"
+    "replyBox.hidden=true;"
     "var foot=mkEl('div','inbox-history-foot');"
     "var fNote=mkEl('span','inbox-history-foot-note');"
     "var fBtn=mkEl('button','button button--quiet button--xs','关闭');"
     "fBtn.type='button';"
     "fBtn.addEventListener('click',closeHistory);"
     "foot.appendChild(fNote);foot.appendChild(fBtn);"
-    "shell.appendChild(head);shell.appendChild(body);shell.appendChild(foot);"
+    "shell.appendChild(head);shell.appendChild(body);shell.appendChild(replyBox);shell.appendChild(foot);"
     "dlg.appendChild(shell);"
     "dlg.addEventListener('click',function(ev){if(ev.target===dlg)closeHistory();});"
     "dlg.addEventListener('close',function(){"
+    "histReqId+=1;"
     "if(histCtrl){try{histCtrl.abort();}catch(err){}histCtrl=null;}"
     "if(histTrigger&&typeof histTrigger.focus==='function'&&(!document.contains||document.contains(histTrigger))){"
     "try{histTrigger.focus();}catch(err){}"
     "}"
     "});"
     "document.body.appendChild(dlg);"
-    "histDlg=dlg;histMeta=meta;histBody=body;histFootNote=fNote;"
+    "histDlg=dlg;histMeta=meta;histBody=body;histReply=replyBox;histFootNote=fNote;"
     "return histDlg;"
     "}"
     "function clearNode(node){if(!node)return;while(node.firstChild)node.removeChild(node.firstChild);}"
     "function safeTone(t){return t==='good'||t==='ochre'||t==='urgent'||t==='muted'?t:'muted';}"
-    "function renderHistoryData(data){"
+    "function appendHiddenField(fm,name,val){"
+    "var inp=document.createElement('input');"
+    "inp.type='hidden';inp.name=name;inp.value=String(val);"
+    "inp.setAttribute('type','hidden');inp.setAttribute('name',name);inp.setAttribute('value',String(val));"
+    "fm.appendChild(inp);"
+    "}"
+    "function collectReplyStateParams(){"
+    "var sp=curSp();"
+    "var res=[['view',sp.get('view')||'all'],['show',sp.get('show')==='all'?'all':'open'],['inbox_filter',curFilter()]];"
+    "var sz=curSize();if(sz&&sz!=='50')res.push(['page_size',sz]);"
+    "var cp=sp.get('cases_page')||'';if(cp&&cp!=='1')res.push(['cases_page',cp]);"
+    "var clp=sp.get('closed_page')||'';if(clp&&clp!=='1')res.push(['closed_page',clp]);"
+    "var ip=curPage();if(ip&&ip!=='1')res.push(['inbox_page',ip]);"
+    "return res;"
+    "}"
+    "function setReplyStatus(el,kind,text){"
+    "if(!el)return;"
+    "el.textContent=text||'';"
+    "el.className='inbox-history-reply-status'+(kind==='error'?' is-error':(kind==='ok'?' is-ok':''));"
+    "el.setAttribute('role',kind==='error'?'alert':'status');"
+    "}"
+    "function submitHistoryReply(fm,ta,sendBtn,statusEl,seqNum){"
+    "if(histReplying)return;"
+    "var text=String((ta&&ta.value)||'').trim();"
+    "if(!text){"
+    "setReplyStatus(statusEl,'error','请输入要发送给读者的回复内容。');"
+    "if(ta&&typeof ta.focus==='function'){try{ta.focus();}catch(err){}}"
+    "return;"
+    "}"
+    "histReplying=true;"
+    "if(sendBtn){sendBtn.disabled=true;sendBtn.textContent='发送中…';}"
+    "setReplyStatus(statusEl,'','');"
+    "var pairs=collectReplyStateParams();"
+    "pairs.push(['reply_text',text]);"
+    "var bodyStr=pairs.map(function(kv){return encodeURIComponent(kv[0])+'='+encodeURIComponent(kv[1]);}).join('&');"
+    "var actionUrl=(fm&&fm.getAttribute('action'))||('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/reply');"
+    "fetch(actionUrl,{"
+    "method:'POST',"
+    "credentials:'same-origin',"
+    "cache:'no-store',"
+    "headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json','X-Requested-With':'fetch'},"
+    "body:bodyStr"
+    "}).then(function(res){"
+    "if(res.status===401||res.status===403){return {ok:false,message:'登录状态已过期或无回复权限，请刷新页面后重试。'};}"
+    "return res.json().then(function(d){"
+    "return {ok:!!(d&&d.ok&&res.ok),message:(d&&d.message)||(res.ok?'微信回复已发送。':'发送失败，请稍后重试。'),result:(d&&d.result)||''};"
+    "},function(){"
+    "return {ok:res.ok,message:res.ok?'微信回复已发送。':'发送失败，请稍后重试。',result:''};"
+    "});"
+    "}).then(function(out){"
+    "histReplying=false;"
+    "if(seqNum!==histSeq)return;"
+    "if(out&&out.ok){"
+    "if(ta)ta.value='';"
+    "var stillOpen=!!(histDlg&&(histDlg.open||(typeof histDlg.hasAttribute==='function'&&histDlg.hasAttribute('open'))));"
+    "if(stillOpen){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'ok',text:out.message||'微信回复已发送。'}});}"
+    "if(typeof autoRefresh==='function')autoRefresh();"
+    "return;"
+    "}"
+    "if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送微信回复';}"
+    "setReplyStatus(statusEl,'error',(out&&out.message)||'发送失败，请稍后重试。');"
+    "}).catch(function(){"
+    "histReplying=false;"
+    "if(seqNum!==histSeq)return;"
+    "if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送微信回复';}"
+    "setReplyStatus(statusEl,'error','网络异常，发送失败，请稍后重试。');"
+    "});"
+    "}"
+    "function renderHistoryReply(data,feedback){"
+    "if(!histReply)return;"
+    "clearNode(histReply);"
+    "var rep=(data&&data.reply&&typeof data.reply==='object')?data.reply:null;"
+    "if(!rep||!rep.permitted){histReply.hidden=true;return;}"
+    "histReply.hidden=false;"
+    "var rHead=mkEl('div','inbox-history-reply-head');"
+    "var rMeta=mkEl('div','inbox-history-reply-meta');"
+    "rMeta.appendChild(mkEl('span','inbox-history-reply-label','直接回复读者'));"
+    "if(rep.quota_badge){rMeta.appendChild(mkEl('span','badge '+safeTone(rep.quota_tone),rep.quota_badge));}"
+    "rHead.appendChild(rMeta);"
+    "if(rep.can_reply&&rep.can_draft_preset){"
+    "rHead.appendChild(mkEl('span','inbox-history-reply-hint','自动检测可整理为常用模板'));"
+    "}"
+    "histReply.appendChild(rHead);"
+    "if(rep.can_reply&&rep.action){"
+    "var seqNum=parseInt(String((data&&data.seq)||histSeq||'0'),10)||histSeq;"
+    "var fm=mkEl('form','inbox-history-reply-form');"
+    "fm.method='post';fm.setAttribute('method','post');fm.setAttribute('action',rep.action);"
+    "collectReplyStateParams().forEach(function(kv){appendHiddenField(fm,kv[0],kv[1]);});"
+    "var ta=mkEl('textarea','form-control reply-textarea inbox-history-reply-textarea');"
+    "ta.name='reply_text';ta.rows=2;ta.maxLength=600;ta.required=true;"
+    "ta.placeholder='输入要直接发送给读者的微信回复（最多 600 字）';"
+    "ta.setAttribute('name','reply_text');ta.setAttribute('rows','2');ta.setAttribute('maxlength','600');"
+    "ta.setAttribute('required','');ta.setAttribute('aria-label','回复读者消息');"
+    "ta.setAttribute('placeholder','输入要直接发送给读者的微信回复（最多 600 字）');"
+    "var actRow=mkEl('div','inbox-history-reply-actions');"
+    "var statusEl=mkEl('span','inbox-history-reply-status');"
+    "statusEl.setAttribute('role','status');"
+    "if(feedback&&feedback.text){setReplyStatus(statusEl,feedback.kind||'ok',feedback.text);}"
+    "var sendBtn=mkEl('button','button button--xs','发送微信回复');"
+    "sendBtn.type='submit';sendBtn.setAttribute('type','submit');"
+    "actRow.appendChild(statusEl);actRow.appendChild(sendBtn);"
+    "fm.appendChild(ta);fm.appendChild(actRow);"
+    "ta.addEventListener('keydown',function(ev){"
+    "if(ev&&(ev.ctrlKey||ev.metaKey)&&ev.key==='Enter'){ev.preventDefault();submitHistoryReply(fm,ta,sendBtn,statusEl,seqNum);}"
+    "});"
+    "fm.addEventListener('submit',function(ev){"
+    "if(ev&&typeof ev.preventDefault==='function')ev.preventDefault();"
+    "submitHistoryReply(fm,ta,sendBtn,statusEl,seqNum);"
+    "});"
+    "histReply.appendChild(fm);"
+    "}else{"
+    "if(feedback&&feedback.text){"
+    "var fbEl=mkEl('p','inbox-history-reply-status');"
+    "setReplyStatus(fbEl,feedback.kind||'ok',feedback.text);"
+    "histReply.appendChild(fbEl);"
+    "}"
+    "histReply.appendChild(mkEl('p','panel-note inbox-history-reply-blocked',rep.blocked_note||'已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。'));"
+    "}"
+    "}"
+    "function renderHistoryData(data,opts){"
+    "opts=opts||{};"
     "clearNode(histMeta);clearNode(histBody);"
     "if(!data||typeof data!=='object'){"
     "histBody.appendChild(mkEl('p','inbox-history-state','暂无历史记录。'));"
+    "renderHistoryReply(null,null);"
     "return;"
     "}"
     "if(data.topic_label){"
@@ -707,10 +833,13 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(data.is_new_topic){"
     "histBody.appendChild(mkEl('p','inbox-history-empty-hint','此消息属于新话题，无更早关联历史记录。'));"
     "}"
-    "if(curNode&&typeof curNode.scrollIntoView==='function'){"
+    "if(opts.scrollToBottom&&typeof histBody.scrollHeight==='number'){"
+    "histBody.scrollTop=histBody.scrollHeight;"
+    "}else if(curNode&&typeof curNode.scrollIntoView==='function'){"
     "try{curNode.scrollIntoView({block:'nearest'});}catch(err){}"
     "}"
     "}"
+    "renderHistoryReply(data,opts.feedback||null);"
     "if(histFootNote){"
     "if(data.case&&data.case.case_id){"
     "histFootNote.textContent='关联工单 #'+data.case.case_id+' · '+(data.case.case_kind_label||'工单')+' · '+(data.case.status_label||'');"
@@ -721,22 +850,28 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "}"
     "}"
-    "function openInboxHistory(seq,triggerEl){"
+    "function openInboxHistory(seq,triggerEl,opts){"
+    "opts=opts||{};"
     "var seqNum=parseInt(String(seq||''),10);"
     "if(!isFinite(seqNum)||seqNum<1)return;"
     "var dlg=ensureHistoryDialog();"
     "if(!dlg)return;"
+    "histSeq=seqNum;"
+    "if(!opts.keepOpen){"
+    "histReplying=false;"
     "histTrigger=triggerEl||null;"
-    "clearNode(histMeta);clearNode(histBody);"
+    "clearNode(histMeta);clearNode(histBody);clearNode(histReply);"
+    "if(histReply)histReply.hidden=true;"
     "if(histFootNote)histFootNote.textContent='';"
     "histBody.appendChild(mkEl('p','inbox-history-state','正在加载历史记录…'));"
     "if(typeof dlg.showModal==='function'){if(!dlg.open)dlg.showModal();}else{dlg.setAttribute('open','');}"
+    "}"
     "histReqId+=1;var myHId=histReqId;"
     "if(histCtrl){try{histCtrl.abort();}catch(err){}}"
     "histCtrl=window.AbortController?new AbortController():null;"
-    "var opts={credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}};"
-    "if(histCtrl)opts.signal=histCtrl.signal;"
-    "fetch('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/history',opts)"
+    "var fetchOpts={credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}};"
+    "if(histCtrl)fetchOpts.signal=histCtrl.signal;"
+    "fetch('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/history',fetchOpts)"
     ".then(function(res){"
     "if(res.status===404){return {__err:'未找到该消息的历史记录（可能已超过 7 天留存期）。'};}"
     "if(res.status===401||res.status===403){return {__err:'登录状态已过期，请刷新页面后重试。'};}"
@@ -745,13 +880,14 @@ _LIBRARIAN_TABS_SCRIPT = (
     "})"
     ".then(function(data){"
     "if(myHId!==histReqId)return;"
-    "if(data&&data.__err){clearNode(histBody);histBody.appendChild(mkEl('p','inbox-history-state',data.__err));return;}"
-    "renderHistoryData(data);"
+    "if(data&&data.__err){clearNode(histBody);clearNode(histReply);if(histReply)histReply.hidden=true;histBody.appendChild(mkEl('p','inbox-history-state',data.__err));return;}"
+    "renderHistoryData(data,opts);"
     "})"
     ".catch(function(err){"
     "if(err&&err.name==='AbortError')return;"
     "if(myHId!==histReqId)return;"
-    "clearNode(histBody);"
+    "if(opts.keepOpen)return;"
+    "clearNode(histBody);clearNode(histReply);if(histReply)histReply.hidden=true;"
     "var box=mkEl('div','inbox-history-error');"
     "box.appendChild(mkEl('p','inbox-history-state','历史记录加载失败，请稍后重试。'));"
     "var retry=mkEl('button','button button--quiet button--xs','重新加载');"
@@ -4242,7 +4378,11 @@ def create_dashboard_router(
                 headers=_SECURITY_HEADERS,
             )
         return JSONResponse(
-            format_inbox_history_payload(raw_history),
+            format_inbox_history_payload(
+                raw_history,
+                can_reply=principal.has_permission(PERM_REPLY_READER),
+                can_draft_preset=principal.has_permission(PERM_DRAFT_PRESET),
+            ),
             headers=_SECURITY_HEADERS,
         )
 
@@ -4641,21 +4781,47 @@ def create_dashboard_router(
             return _plain_error(503, "dashboard data unavailable")
 
         redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        wants_json = "application/json" in (request.headers.get("accept") or "").lower()
+
+        def _reply_result(code: str, *, message_override: str = "") -> Response:
+            if not wants_json:
+                return _redirect_librarian(code, **redir_kw)
+            msg, kind = _LIBRARIAN_RESULT_NOTICES.get(code, ("操作已完成。", "info"))
+            if message_override:
+                msg = message_override
+            status_map = {
+                "replied": 200,
+                "invalid": 400,
+                "not-found": 404,
+                "quota-blocked": 409,
+                "send-failed": 502,
+            }
+            return JSONResponse(
+                {
+                    "ok": code == "replied",
+                    "result": code,
+                    "message": msg,
+                    "kind": kind,
+                },
+                status_code=status_map.get(code, 400),
+                headers=_SECURITY_HEADERS,
+            )
+
         if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
-            return _redirect_librarian("invalid", **redir_kw)
+            return _reply_result("invalid")
 
         reply_text = form.get("reply_text", "").strip()
         if not _valid_reply_text(reply_text):
-            return _redirect_librarian("invalid", **redir_kw)
+            return _reply_result("invalid")
 
         target = store.get_inbox_event_target(event_seq)
         if target is None:
-            return _redirect_librarian("not-found", **redir_kw)
+            return _reply_result("not-found")
 
         async with reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
             if not quota.get("can_reply"):
-                return _redirect_librarian("quota-blocked", **redir_kw)
+                return _reply_result("quota-blocked")
 
             linked_case_id: int | None = (
                 int(target["staff_case_id"]) if target.get("staff_case_id") else None
@@ -4677,7 +4843,7 @@ def create_dashboard_router(
                 case_id=linked_case_id,
             )
             if not delivery.get("ok"):
-                return _redirect_librarian("send-failed", **redir_kw)
+                return _reply_result("send-failed")
 
             if linked_case_id is not None:
                 store.mark_staff_case_replied(
@@ -4686,10 +4852,11 @@ def create_dashboard_router(
                     operator_username=principal.username,
                 )
 
-        if (
+        will_scan_preset = (
             principal.has_permission(PERM_DRAFT_PRESET)
             and str(target.get("filter_category") or "").strip().lower() != "gray_enroll"
-        ):
+        )
+        if will_scan_preset:
             catalog = _active_preset_catalog(request)
             question = str(target.get("content") or "")
             background_tasks.add_task(
@@ -4703,7 +4870,14 @@ def create_dashboard_router(
                 source_event_seq=event_seq,
                 llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
             )
-        return _redirect_librarian("replied", **redir_kw)
+        ok_msg = ""
+        if wants_json and linked_case_id is None:
+            ok_msg = (
+                "微信回复已发送，系统将自动检查是否可整理为常用模板。"
+                if will_scan_preset
+                else "微信回复已发送。"
+            )
+        return _reply_result("replied", message_override=ok_msg)
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send")
     async def send_shadow_reply_from_dashboard(
