@@ -325,19 +325,19 @@ def _render_quota_badge(quota: Mapping[str, Any] | None) -> str:
 
     if can_reply:
         if rem_sec >= 3600:
-            rem_text = f"剩 {rem_sec // 3600}h"
+            rem_text = f"剩 {rem_sec // 3600}小时"
         elif rem_sec > 0:
-            rem_text = f"剩 {max(1, (rem_sec + 59) // 60)}m"
+            rem_text = f"剩 {max(1, (rem_sec + 59) // 60)}分钟"
         else:
             rem_text = ""
-        detail = f"可直复 · {rem_text} · {sent}/{limit}" if rem_text else f"可直复 · {sent}/{limit}"
+        detail = f"可回复 · {rem_text} · {sent}/{limit}" if rem_text else f"可回复 · {sent}/{limit}"
         return f'<span class="badge good quota-badge">{escape_html(detail)}</span>'
 
     if blocked_reason == "quota_exhausted" or (window_open and sent >= limit):
-        return f'<span class="badge urgent quota-badge">{escape_html(f"额度已满 · {sent}/{limit}")}</span>'
+        return f'<span class="badge urgent quota-badge">{escape_html(f"已达上限 · {sent}/{limit}")}</span>'
     if blocked_reason == "no_inbound":
-        return f'<span class="badge muted quota-badge">{escape_html(f"无交互记录 · {sent}/{limit}")}</span>'
-    return f'<span class="badge muted quota-badge">{escape_html(f"超48h窗口 · {sent}/{limit}")}</span>'
+        return f'<span class="badge muted quota-badge">{escape_html(f"无互动记录 · {sent}/{limit}")}</span>'
+    return f'<span class="badge muted quota-badge">{escape_html(f"已超48小时 · {sent}/{limit}")}</span>'
 
 
 def _has_staff_reply_or_note(case: Mapping[str, Any]) -> bool:
@@ -436,7 +436,7 @@ def _render_reply_form(
     if not quota_eligible:
         return (
             f"{badge_wrap}"
-            '<p class="panel-note">已超 48 小时回复窗口或已达 5 条额度，请前往微信公众号后台回复。</p>'
+            '<p class="panel-note">已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。</p>'
         )
 
     safe_id = _safe_case_id(case.get("case_id", ""))
@@ -450,7 +450,7 @@ def _render_reply_form(
         inbox_page=inbox_page,
     )
     hint_html = (
-        '<span class="panel-note">自动检测可沉淀模板</span>'
+        '<span class="panel-note">自动检测可整理为常用模板</span>'
         if can_draft_preset
         else ""
     )
@@ -459,7 +459,7 @@ def _render_reply_form(
         f'<form class="reply-form" method="post" action="/dashboard/librarian/cases/{safe_id}/reply">'
         f"{state_inputs}"
         '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
-        'required placeholder="输入直接发送给读者的微信回复（≤1800字节）"></textarea>'
+        'required placeholder="输入直接发送给读者的微信回复（最多 600 字）"></textarea>'
         '<div class="reply-form-actions">'
         f"{hint_html}"
         '<button class="button button--xs" type="submit">发送回复</button>'
@@ -566,10 +566,10 @@ def _render_metric_strip(
         wait_note = "当前无待跟进工单"
     else:
         if wait_min >= 120:
-            wait_delta = f'<span class="metric-delta metric-delta--warn">超 {wait_min // 60}h</span>'
+            wait_delta = f'<span class="metric-delta metric-delta--warn">超 {wait_min // 60}小时</span>'
             wait_bar_color = "c-rust"
         elif wait_min >= 60:
-            wait_delta = '<span class="metric-delta metric-delta--warn">超 1h</span>'
+            wait_delta = '<span class="metric-delta metric-delta--warn">超 1小时</span>'
             wait_bar_color = "c-rust"
         elif wait_min >= 30:
             wait_delta = '<span class="metric-delta">等待中</span>'
@@ -616,9 +616,9 @@ def _render_metric_strip(
         resp_note = "暂无已结样本"
     else:
         if avg_min <= 30.0:
-            resp_delta = '<span class="metric-delta">达标 ≤30m</span>'
+            resp_delta = '<span class="metric-delta">达标 ≤30分</span>'
         else:
-            resp_delta = '<span class="metric-delta metric-delta--warn">超 30m</span>'
+            resp_delta = '<span class="metric-delta metric-delta--warn">超 30分</span>'
         resp_value = f'<p class="metric-value">{escape_html(_format_avg_minutes(avg_min))}<span class="metric-unit">分</span></p>'
         if scope == "today":
             resp_note = f"今日 {sample_count} 笔已结均值"
@@ -646,7 +646,7 @@ def _render_metric_strip(
         f'<p class="metric-note">今日累计入队 {today_created} 项</p>'
         "</article>"
         '<article class="metric">'
-        f'<div class="metric-top"><h2 class="metric-label">均响耗时</h2>{resp_delta}</div>'
+        f'<div class="metric-top"><h2 class="metric-label">平均响应耗时</h2>{resp_delta}</div>'
         f'<div class="metric-mid">{resp_value}{spark_html}</div>'
         f'<p class="metric-note">{escape_html(resp_note)}</p>'
         "</article>"
@@ -792,7 +792,7 @@ def _render_closed_cases_section(
         if is_replied:
             if closed_at:
                 meta_parts.append(f"回复于 {closed_at}")
-            meta_parts.append("读者致谢或 24h 无追问将自动结案")
+            meta_parts.append("读者致谢或 24 小时无追问将自动结案")
         else:
             if closed_at:
                 meta_parts.append(f"结案于 {closed_at}")
@@ -1142,9 +1142,9 @@ def _render_wait_donut_panel(
     under_30 = max(0, _int(wait_buckets.get("under_30m")))
     donut_segments = [
         ("紧急事项", emg, "c-rust"),
-        ("等待 ≥60m", over_60, "c-ochre"),
-        ("30–60m", m30_60, "c-teal"),
-        ("<30m", under_30, "c-green"),
+        ("等待 ≥60分", over_60, "c-ochre"),
+        ("30–60分", m30_60, "c-teal"),
+        ("<30分", under_30, "c-green"),
     ]
     donut_aria = (
         f"{open_total}项待跟进分布：紧急{emg}项，等待60分钟以上{over_60}项，"
@@ -1219,9 +1219,9 @@ def _render_charts_row(
     if hourly_pace:
         first_h = _int(hourly_pace[0].get("hour"))
         last_h = _int(hourly_pace[-1].get("hour"))
-        pace_chip = f"{first_h:02d}–{last_h:02d}h · {today_created} 入 · {today_closed} 结"
+        pace_chip = f"{first_h:02d}–{last_h:02d}时 · {today_created} 新进 · {today_closed} 已结"
     else:
-        pace_chip = f"今日 {today_created} 入 · {today_closed} 结"
+        pace_chip = f"今日 {today_created} 新进 · {today_closed} 已结"
 
     pace_panel = (
         '<section class="panel panel--span-7" aria-labelledby="pace-title">'
@@ -1246,7 +1246,7 @@ def _render_charts_row(
 
     avg_min = _float_or_none(response_stats.get("avg_minutes"))
     if avg_min is not None:
-        avg_badge = f'<span class="badge good">均 {escape_html(_format_avg_minutes(avg_min))}m</span>'
+        avg_badge = f'<span class="badge good">平均 {escape_html(_format_avg_minutes(avg_min))}分</span>'
     else:
         avg_badge = '<span class="badge muted">暂无样本</span>'
 
@@ -1293,9 +1293,9 @@ def _render_feedback_panel(
         '<div class="panel-head-actions">'
         f'<span class="period-chip">{count_label}</span>'
         '<a class="button button--xs button--quiet" href="/dashboard/feedback/export?format=md" '
-        'download title="导出全部意见反馈为 Markdown 文档（不含读者 OpenID）">导出文档</a>'
+        'download title="导出全部意见反馈为文本记录（已隐去读者隐私信息）">导出文档</a>'
         '<a class="button button--xs button--quiet" href="/dashboard/feedback/export?format=csv" '
-        'download title="导出全部意见反馈为 CSV 表格（不含读者 OpenID）">CSV</a>'
+        'download title="导出全部意见反馈为表格文件（已隐去读者隐私信息）">导出表格</a>'
         "</div>"
         "</div>"
     )

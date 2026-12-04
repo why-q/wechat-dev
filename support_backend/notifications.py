@@ -46,19 +46,19 @@ NOTIFICATION_LEVELS: Final[tuple[tuple[int, str, str, str], ...]] = (
         NOTIFICATION_LEVEL_ALL,
         "L1 全部",
         "全部消息",
-        "Level 1（全部消息）：只要有读者新消息进来就提醒（含自动回复、人工工单、紧急与宕机）",
+        "全部消息：有读者发来新消息时立即提醒（含自动回复、人工工单、紧急求助与服务异常）",
     ),
     (
         NOTIFICATION_LEVEL_MANUAL,
         "L2 人工",
         "需人工",
-        "Level 2（需人工，默认）：仅在兜底、需人工跟进、读者追问、紧急事项或服务不可用时提醒",
+        "需人工（默认）：仅在智能客服未能解答、需人工跟进、读者追问、紧急事项或服务异常时提醒",
     ),
     (
         NOTIFICATION_LEVEL_EMERGENCY,
         "L3 紧急",
         "仅紧急",
-        "Level 3（仅紧急）：仅在紧急求助私信或内置依赖服务不可用时提醒",
+        "仅紧急：仅在紧急求助私信或系统服务异常时提醒",
     ),
 )
 
@@ -122,7 +122,7 @@ def classify_notification_reason(
     if stage in FOLLOWUP_STAGE_PATHS or reader_msg_index > 1:
         return ("followup", "读者追问", "已有工单收到读者新追问，请人工回复")
     if stage in FALLBACK_STAGE_PATHS:
-        return ("fallback", "智能客服兜底", "智能客服已回退兜底，请尽快人工回复")
+        return ("fallback", "需人工解答", "智能客服未能自动解答，请尽快人工回复")
     if stage in STAFF_ACTION_STAGE_PATHS:
         return ("staff_action", "需人工跟进", "读者诉求需人工核实处理")
     return ("staff_todo", "待人工回复", "收到需人工回复的读者私信")
@@ -147,7 +147,7 @@ def classify_inbound_notification(
     cat = (filter_category or "").strip().lower()
     raw_content = str(content or "").strip()
     if cat == "gray_enroll":
-        return ("gray_enroll", "灰度入组", "灰度入组消息，内容不展示")
+        return ("gray_enroll", "测试入组", "测试名单入组消息，内容不展示")
     if cat == "emergency":
         return ("emergency", "紧急私信", truncate_notification_text(raw_content or "[紧急消息]", limit=120))
     if cat == "feedback":
@@ -289,9 +289,9 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var MON_CURSOR_KEY='library_dashboard_monitor_cursor_v1';"
     "var INB_CURSOR_KEY='library_dashboard_notif_inbound_cursor_v1';"
     "var LEVEL_META={"
-    "'1':{short:'L1 全部',name:'Level 1（全部消息）',desc:'只要有读者新消息进来就提醒（含自动回复、人工工单、紧急与宕机）'},"
-    "'2':{short:'L2 人工',name:'Level 2（需人工）',desc:'仅在兜底、需人工跟进、读者追问、紧急事项或服务不可用时提醒'},"
-    "'3':{short:'L3 紧急',name:'Level 3（仅紧急）',desc:'仅在紧急求助私信或内置依赖服务不可用时提醒'}"
+    "'1':{short:'L1 全部',name:'全部消息',desc:'全部消息：有读者发来新消息时立即提醒（含自动回复、人工工单、紧急求助与服务异常）'},"
+    "'2':{short:'L2 人工',name:'需人工',desc:'需人工（默认）：仅在智能客服未能解答、需人工跟进、读者追问、紧急事项或服务异常时提醒'},"
+    "'3':{short:'L3 紧急',name:'仅紧急',desc:'仅紧急：仅在紧急求助私信或系统服务异常时提醒'}"
     "};"
     "var baseTitle=document.title;"
     "var pollTimer=null;"
@@ -347,7 +347,7 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "labelEl.textContent='不支持通知';"
     "toggleBtn.disabled=true;"
     "toggleBtn.setAttribute('aria-pressed','false');"
-    "toggleBtn.title='当前浏览器或上下文不支持桌面通知，仍将按 '+meta.name+' 显示页内提醒';"
+    "toggleBtn.title='当前浏览器暂不支持桌面通知，仍将按 '+meta.name+' 显示页内提醒';"
     "if(testBtn)testBtn.hidden=true;"
     "return;"
     "}"
@@ -531,7 +531,7 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var it=alerts[0];"
     "var name=it.service_name||it.service_key||'依赖服务';"
     "var title='【服务不可用】'+name;"
-    "var body=(it.checked_hm?(it.checked_hm+' · '):'')+(it.summary||'服务探活失败，请检查服务监控');"
+    "var body=(it.checked_hm?(it.checked_hm+' · '):'')+(it.summary||'服务检测异常，请前往服务监控查看');"
     "fireNativeNotification(title,body,{tag:'library-monitor-down-'+it.check_id,targetUrl:target,requireInteraction:true});"
     "showToast({urgent:true,kind:'monitor_down',badgeText:'服务不可用',timeText:it.checked_hm||'',title:name+' 不可用',body:it.summary||'',targetUrl:target,linkText:'查看服务监控 →'});"
     "}else{"

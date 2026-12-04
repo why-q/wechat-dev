@@ -156,7 +156,7 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn("121", html_out)
         self.assertIn("今日已结", html_out)
         self.assertIn("今日累计入队 19 项", html_out)
-        self.assertIn("均响耗时", html_out)
+        self.assertIn("平均响应耗时", html_out)
         self.assertIn("近 6 笔已结均值", html_out)
         self.assertIn('class="metric-spark"', html_out)
 
@@ -422,13 +422,13 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn("2026-11-28 15:40", with_closed)
         self.assertIn("zhangsan", with_closed)
         self.assertIn("馆员 (zhangsan) 15:35：", with_closed)
-        self.assertIn("可直复 · 剩 12h · 1/5", with_closed)
+        self.assertIn("可回复 · 剩 12小时 · 1/5", with_closed)
         self.assertIn('action="/dashboard/librarian/cases/401/reply"', with_closed)
         self.assertIn('action="/dashboard/librarian/cases/401/draft-preset"', with_closed)
         self.assertIn("生成模板草稿", with_closed)
         self.assertIn('<input type="hidden" name="show" value="all">', with_closed)
         self.assertNotIn('name="save_preset_draft"', with_closed)
-        self.assertIn("自动检测可沉淀模板", with_closed)
+        self.assertIn("自动检测可整理为常用模板", with_closed)
         # Closed case must NOT have a close form
         self.assertNotIn('action="/dashboard/librarian/cases/401/close"', with_closed)
         # Open cases DO have single merged reply button (no reply_and_close)
@@ -512,15 +512,15 @@ class LibrarianWorkbenchTests(unittest.TestCase):
             can_draft_preset=True,
         )
         self.assertIn('class="form-notice form-notice--error"', html_out)
-        self.assertIn("超48h窗口 · 2/5", html_out)
-        self.assertIn("额度已满 · 5/5", html_out)
-        self.assertIn("已超 48 小时回复窗口或已达 5 条额度，请前往微信公众号后台回复。", html_out)
+        self.assertIn("已超48小时 · 2/5", html_out)
+        self.assertIn("已达上限 · 5/5", html_out)
+        self.assertIn("已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。", html_out)
         self.assertNotIn('action="/dashboard/librarian/cases/201/reply"', html_out)
         self.assertNotIn('action="/dashboard/librarian/cases/202/reply"', html_out)
         # Case 203 has no reply_quota -> graceful fallback allows form
         self.assertIn('action="/dashboard/librarian/cases/203/reply"', html_out)
         # Case 499 has 900s = 15m remaining
-        self.assertIn("可直复 · 剩 15m · 0/5", html_out)
+        self.assertIn("可回复 · 剩 15分钟 · 0/5", html_out)
         self.assertNotIn("o_secret_", html_out)
         self.assertNotIn("<script>", html_out)
         self.assertNotIn("<img ", html_out)
@@ -646,6 +646,117 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         analytics["longest_wait"] = {"minutes": 6, "created_hm": "10:00", "summary": "短等待测试"}
         html_out = render_librarian_workbench(analytics, inbox_html="")
         self.assertIn('<span class="c-green" style="--w: 5.0%"></span>', html_out)
+
+    def test_librarian_workbench_copy_contains_zero_developer_jargon(self):
+        from html.parser import HTMLParser
+
+        class _VisibleTextExtractor(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self._skip_depth = 0
+                self.parts: list[str] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                if tag.lower() in ("script", "style"):
+                    self._skip_depth += 1
+                    return
+                if self._skip_depth == 0:
+                    for key, val in attrs:
+                        if key.lower() in ("title", "placeholder", "aria-label", "label") and val:
+                            self.parts.append(val)
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag.lower() in ("script", "style") and self._skip_depth > 0:
+                    self._skip_depth -= 1
+
+            def handle_data(self, data: str) -> None:
+                if self._skip_depth == 0 and data.strip():
+                    self.parts.append(data)
+
+        analytics = _sample_analytics()
+        analytics["recent_feedbacks"][0]["created_at_utc8"] = "2026-11-28 15:12"
+        analytics["open_todo"][0]["reply_quota"] = {
+            "can_reply": False,
+            "window_open": False,
+            "window_remaining_seconds": 0,
+            "sent_in_window": 2,
+            "quota_limit": 5,
+            "blocked_reason": "window_expired",
+        }
+        analytics["open_todo"][1]["reply_quota"] = {
+            "can_reply": False,
+            "window_open": True,
+            "window_remaining_seconds": 1800,
+            "sent_in_window": 5,
+            "quota_limit": 5,
+            "blocked_reason": "quota_exhausted",
+        }
+        analytics["open_todo"][2]["reply_quota"] = {
+            "can_reply": True,
+            "window_open": True,
+            "window_remaining_seconds": 7200,
+            "sent_in_window": 1,
+            "quota_limit": 5,
+            "blocked_reason": "",
+        }
+        analytics["closed_cases"] = [
+            {
+                "case_id": 450,
+                "case_kind": "staff_todo",
+                "status": "replied",
+                "summary": "馆藏位置咨询",
+                "closed_at_utc8": "2026-11-28 15:45",
+                "messages": [{"sender_role": "staff", "content": "请前往三楼借阅区。", "created_hm": "15:45"}],
+                "reply_quota": {
+                    "can_reply": False,
+                    "window_open": False,
+                    "window_remaining_seconds": 0,
+                    "sent_in_window": 0,
+                    "quota_limit": 5,
+                    "blocked_reason": "no_inbound",
+                },
+            }
+        ]
+        html_out = render_librarian_workbench(
+            analytics,
+            inbox_html="",
+            active_view="all",
+            show_closed=True,
+            can_reply=True,
+            can_close=True,
+            can_draft_preset=True,
+        )
+        parser = _VisibleTextExtractor()
+        parser.feed(html_out)
+        visible = "\n".join(parser.parts)
+
+        self.assertIn("导出表格", visible)
+        self.assertIn("最多 600 字", visible)
+        self.assertIn("平均响应耗时", visible)
+        self.assertIn("无互动记录 · 0/5", visible)
+        self.assertIn("读者致谢或 24 小时无追问将自动结案", visible)
+        self.assertIn("等待 ≥60分", visible)
+        self.assertIn("09–16时 · 19 新进 · 12 已结", visible)
+        self.assertIn("平均 24分", visible)
+
+        forbidden = (
+            "字节",
+            "UTF-8",
+            "OpenID",
+            "Markdown",
+            "CSV",
+            "影子",
+            "灰度",
+            "热重载",
+            "热卸载",
+            "环境变量",
+            "SUPPORT_DASHBOARD_",
+            "1. 标准模板",
+            "preset_id",
+            "登录会话",
+        )
+        for token in forbidden:
+            self.assertNotIn(token, visible, f"Unexpected jargon token {token!r} in librarian workbench")
 
 
 if __name__ == "__main__":

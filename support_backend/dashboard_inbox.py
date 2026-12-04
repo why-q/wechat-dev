@@ -34,25 +34,25 @@ _NON_TEXT_TYPES = {
     "file": "文件消息",
 }
 _AUTO_REPLY_KIND_LABELS = {
-    "preset_exact": "标准预设",
-    "preset_learned": "自学习预设",
-    "preset_decision": "智能预设",
-    "tier2_short": "大模型回答",
-    "tier2_long": "大模型引文回答",
+    "preset_exact": "常用模板",
+    "preset_learned": "快捷词库",
+    "preset_decision": "智能匹配模板",
+    "tier2_short": "知识库回答",
+    "tier2_long": "知识库详细回答",
     "clarify": "智能追问",
     "case_ack_close": "结案确认",
     "staff_case_reopened": "续接工单提示",
     "fallback_staff": "转人工提示",
-    "fallback_unknown": "兜底提示",
-    "fallback_clarify_limit": "澄清上限转人工",
-    "fallback_tier2_unavailable": "降级转人工",
+    "fallback_unknown": "默认引导提示",
+    "fallback_clarify_limit": "多次追问转人工",
+    "fallback_tier2_unavailable": "自动服务繁忙·转人工",
     "fallback_tier2_error": "异常转人工",
     "fallback_unsupported": "暂不支持转人工",
     "emergency": "紧急自动回复",
     "feedback": "反馈确认",
     "greeting": "问候回复",
     "vague_complaint": "抱怨引导回复",
-    "gray_enroll": "灰度入组确认",
+    "gray_enroll": "测试名单入组确认",
     "triage_reply": "智能回复",
 }
 _HANDOFF_TRIGGER_KINDS = frozenset(
@@ -78,10 +78,10 @@ def _safe_int(value: object, default: int = 0) -> int:
 def _format_remaining_short(seconds: int) -> str:
     secs = max(0, int(seconds))
     if secs >= 3600:
-        return f"{secs // 3600}h"
+        return f"{secs // 3600}小时"
     if secs > 0:
-        return f"{max(1, (secs + 59) // 60)}m"
-    return "0m"
+        return f"{max(1, (secs + 59) // 60)}分钟"
+    return "0分钟"
 
 
 def _format_reply_hm(raw_stamp: object) -> str:
@@ -113,7 +113,7 @@ _CASE_STATUS_LABELS = {
 
 
 def _format_utc8_pair(raw_stamp: object) -> tuple[str, str]:
-    """Return ``(MM-DD HH:MM, YYYY-MM-DD HH:MM UTC+8)`` for an ISO timestamp."""
+    """Return ``(MM-DD HH:MM, YYYY-MM-DD HH:MM)`` in Beijing time (UTC+8) for an ISO timestamp."""
     text = str(raw_stamp or "").strip()
     if not text:
         return ("", "")
@@ -124,7 +124,7 @@ def _format_utc8_pair(raw_stamp: object) -> tuple[str, str]:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     local = parsed.astimezone(_SHANGHAI)
-    return (local.strftime("%m-%d %H:%M"), local.strftime("%Y-%m-%d %H:%M UTC+8"))
+    return (local.strftime("%m-%d %H:%M"), local.strftime("%Y-%m-%d %H:%M"))
 
 
 def format_inbox_history_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -180,9 +180,9 @@ def format_inbox_history_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
             cat = str(entry.get("filter_category") or "").strip().lower()
             mtype = str(entry.get("msg_type") or "").strip().lower()
             if cat == "gray_enroll":
-                sub_label = "灰度入组消息"
+                sub_label = "测试名单入组消息"
                 badge_tone = "muted"
-                content = "灰度入组消息，内容不展示"
+                content = "测试名单入组消息，内容不展示"
             elif cat == "emergency":
                 sub_label = "紧急消息"
                 badge_tone = "urgent"
@@ -203,7 +203,7 @@ def format_inbox_history_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
                 role_label = "智能客服（发送失败）"
                 badge_tone = "urgent"
             else:
-                role_label = f"智能客服（{op} 确认实发）" if op else "智能客服"
+                role_label = f"智能客服（{op} 确认发送）" if op else "智能客服"
                 badge_tone = "ochre" if tkind in _HANDOFF_TRIGGER_KINDS else "good"
         else:
             role_label = f"馆员 ({op})" if op else "馆员"
@@ -456,7 +456,7 @@ def _render_auto_replies(
         actions_html = ""
         if status == "shadow":
             cls = "inbox-auto-reply inbox-auto-reply--shadow"
-            who = "智能客服（影子未发送）"
+            who = "智能客服（参考草稿 · 未发送）"
             if can_reply and quota_can_reply and seq > 0 and reply_id > 0:
                 actions_html = (
                     '<div class="inbox-auto-reply-actions">'
@@ -479,7 +479,7 @@ def _render_auto_replies(
             who = "智能客服（发送失败）"
         else:
             cls = "inbox-auto-reply inbox-auto-reply--sent"
-            who = f"智能客服（{operator} 确认实发）" if operator else "智能客服"
+            who = f"智能客服（{operator} 确认发送）" if operator else "智能客服"
         meta_parts = [who, kind_label]
         if hm:
             meta_parts.append(hm)
@@ -553,7 +553,7 @@ def _render_inbox_reply_control(
             closed_page=closed_page,
         )
         hint_html = (
-            '<span class="panel-note">自动检测可沉淀模板</span>'
+            '<span class="panel-note">自动检测可整理为常用模板</span>'
             if can_draft_preset
             else ""
         )
@@ -563,7 +563,7 @@ def _render_inbox_reply_control(
             f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply">'
             f"{state_inputs}"
             '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
-            'required placeholder="输入要直接发送给读者的微信回复（≤1800字节）"></textarea>'
+            'required placeholder="输入要直接发送给读者的微信回复（最多 600 字）"></textarea>'
             '<div class="reply-form-actions">'
             f"{hint_html}"
             '<button class="button button--xs" type="submit">发送微信回复</button>'
@@ -572,11 +572,11 @@ def _render_inbox_reply_control(
             "</details>"
         )
 
-    blocked_tag = "额度满" if (blocked_reason == "quota_exhausted" or (window_open and sent >= limit)) else "超48h"
+    blocked_tag = "已达上限" if (blocked_reason == "quota_exhausted" or (window_open and sent >= limit)) else "超48小时"
     return (
         '<details class="inbox-reply-details">'
         f'<summary><span class="inbox-quota-blocked">{blocked_tag}</span></summary>'
-        '<p class="panel-note">已超 48 小时回复窗口或已达 5 条上限，请前往微信公众号后台回复。</p>'
+        '<p class="panel-note">已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。</p>'
         "</details>"
     )
 
@@ -670,8 +670,8 @@ def render_inbox(
         category = str(row["filter_category"] or "")
         badge_html = ""
         if category == "gray_enroll":
-            badge_html = '<span class="badge muted">灰度入组消息</span>'
-            content = "灰度入组消息，内容不展示"
+            badge_html = '<span class="badge muted">测试名单入组消息</span>'
+            content = "测试名单入组消息，内容不展示"
         elif category == "emergency":
             badge_html = '<span class="badge urgent">紧急消息</span>'
             if not content:
@@ -696,7 +696,7 @@ def render_inbox(
                 stamp = stamp.replace(tzinfo=timezone.utc)
             local = stamp.astimezone(_SHANGHAI)
             short_time = local.strftime("%m-%d %H:%M")
-            full_time = local.strftime("%Y-%m-%d %H:%M UTC+8")
+            full_time = local.strftime("%Y-%m-%d %H:%M")
             iso_time = local.isoformat(timespec="minutes")
 
         is_auto_replied, _ = _row_auto_reply_info(row)

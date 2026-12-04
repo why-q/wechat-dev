@@ -22,16 +22,16 @@ _SOURCE_LABELS: dict[str, str] = {
 }
 
 LEARNED_RESULT_NOTICES: dict[str, tuple[str, str]] = {
-    "created": ("词条已绑定到目标模板并热加载生效。", "info"),
-    "approved": ("规则已批准并热重载生效。", "info"),
+    "created": ("词条已绑定到目标模板并立即生效。", "info"),
+    "approved": ("规则已批准并立即生效。", "info"),
     "rejected": ("规则已加入黑名单，后续不再自动提议。", "info"),
-    "revoked": ("规则已停用并从内存热卸载。", "info"),
-    "tpl-saved": ("模板内容已保存并实时热重载生效。", "info"),
-    "tpl-reset": ("内置模板已恢复为系统默认话术并热重载生效。", "info"),
-    "tpl-too-long": ("保存失败：模板正文超过微信客服消息 1800 UTF-8 字节上限。", "error"),
-    "tpl-no-dir": ("保存失败：未配置动态模板目录（SUPPORT_DYNAMIC_PRESETS_DIR）。", "error"),
+    "revoked": ("规则已停用并立即生效。", "info"),
+    "tpl-saved": ("模板内容已保存并立即生效。", "info"),
+    "tpl-reset": ("内置模板已恢复为系统默认话术并立即生效。", "info"),
+    "tpl-too-long": ("保存失败：模板正文超过微信单条消息字数上限（约 600 字），请精简后重试。", "error"),
+    "tpl-no-dir": ("保存失败：系统尚未启用在线模板编辑功能，请联系管理员检查配置。", "error"),
     "conflict": ("保存失败：该表达或正则已绑定到其他模板，请先停用冲突规则或修改表达。", "error"),
-    "missing-preset": ("操作失败：目标 1.* 固定模板不存在或已下线，请重新选择有效模板。", "error"),
+    "missing-preset": ("操作失败：目标固定模板不存在或已下线，请重新选择有效模板。", "error"),
     "not-found": ("未找到对应的学习规则。", "error"),
     "invalid": ("操作失败：请检查词条长度、模板内容或正则格式（正则须以 ^ 开头、$ 结尾且禁止 .*）。", "error"),
 }
@@ -505,7 +505,7 @@ def _render_target_options(
         else:
             preset_opts.append(opt)
     if preset_opts:
-        parts.append(f'<optgroup label="1. 固定答案模板">{"".join(preset_opts)}</optgroup>')
+        parts.append(f'<optgroup label="常用固定模板">{"".join(preset_opts)}</optgroup>')
     if builtin_opts:
         parts.append(f'<optgroup label="内置固定模板">{"".join(builtin_opts)}</optgroup>')
     return "".join(parts)
@@ -609,7 +609,7 @@ def _render_rule_row(
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/revoke">'
             f"{hidden_ret}"
-            '<button type="submit" class="button button--danger-quiet button--xs">停用卸载</button>'
+            '<button type="submit" class="button button--danger-quiet button--xs">停用</button>'
             "</form>"
         )
         edit_drawer_html = (
@@ -623,7 +623,7 @@ def _render_rule_row(
             f'<option value="regex"{" selected" if rule.match_type == "regex" else ""}>锚定正则 ^...$</option>'
             "</select>"
             f'<input type="text" name="normalized_pattern" class="form-control" value="{html.escape(rule.normalized_pattern)}" required>'
-            '<button type="submit" class="button button--xs">更新热重载</button>'
+            '<button type="submit" class="button button--xs">保存并更新</button>'
             "</form>"
             "</details>"
         )
@@ -667,7 +667,7 @@ def _render_template_card(
     base_n = len(tpl.static_tokens)
 
     kind_badge = (
-        '<span class="badge good">1. 固定模板</span>'
+        '<span class="badge good">固定模板</span>'
         if not tpl.is_builtin
         else '<span class="badge muted">内置模板</span>'
     )
@@ -676,7 +676,7 @@ def _render_template_card(
         override_badge = (
             '<span class="badge ochre">已自定义</span>'
             if tpl.is_builtin
-            else '<span class="badge muted">动态覆盖</span>'
+            else '<span class="badge muted">已在线修改</span>'
         )
     count_badges: list[str] = []
     if cand_n > 0:
@@ -722,12 +722,12 @@ def _render_template_card(
                 f'<label>适用条件<input type="text" name="applicability" class="form-control" value="{html.escape(tpl.applicability)}"></label>'
                 "</div>"
                 f'<label>基线精确别名（每行一条）<textarea name="aliases" class="form-control">{html.escape(aliases_text)}</textarea></label>'
-                f'<label>回复正文（不超过 1800 UTF-8 字节）<textarea name="body" class="form-control" required>{html.escape(tpl.reply_preview)}</textarea></label>'
+                f'<label>回复正文（微信单条约 600 字以内）<textarea name="body" class="form-control" required>{html.escape(tpl.reply_preview)}</textarea></label>'
             )
             reset_html = ""
         else:
             edit_fields = (
-                f'<label>内置模板回复正文（不超过 1800 UTF-8 字节）'
+                f'<label>内置模板回复正文（微信单条约 600 字以内）'
                 f'<textarea name="body" class="form-control" required>{html.escape(tpl.reply_preview)}</textarea></label>'
             )
             reset_html = (
@@ -748,7 +748,7 @@ def _render_template_card(
             f'<input type="hidden" name="target_key" value="{html.escape(tpl.target_key)}">'
             f"{edit_fields}"
             '<div class="learned-template-edit-bar">'
-            '<span class="learned-chip-label">保存后立即热重载生效</span>'
+            '<span class="learned-chip-label">保存后立即生效</span>'
             '<button type="submit" class="button button--xs">保存模板</button>'
             "</div>"
             "</form>"
@@ -827,6 +827,7 @@ def render_learned_rules_page(
     notice: tuple[str, str] | None = None,
     base_url: str = "/dashboard/presets",
     embedded_tab: str = "",
+    show_cli_tip: bool = True,
 ) -> str:
     """Render the body HTML for templates + learned lexicon management (zero duplicate tab bars)."""
     safe_view = active_view if active_view in {"by_template", "list"} else "by_template"
@@ -912,7 +913,7 @@ def render_learned_rules_page(
             '<div class="metric-note">低置信或单次待人工确认</div>'
             "</div>"
             '<div class="metric">'
-            '<div class="metric-top"><span class="metric-label">已生效热加载</span></div>'
+            '<div class="metric-top"><span class="metric-label">已生效词条</span></div>'
             f'<div class="metric-mid"><p class="metric-value">{active_cnt}<span class="metric-unit">条</span></p></div>'
             f'<div class="metric-note">对应 {len(templates)} 个可用回复模板</div>'
             "</div>"
@@ -924,7 +925,7 @@ def render_learned_rules_page(
             '<div class="metric">'
             '<div class="metric-top"><span class="metric-label">已停用 / 拉黑</span></div>'
             f'<div class="metric-mid"><p class="metric-value">{blocked_cnt}<span class="metric-unit">条</span></p></div>'
-            '<div class="metric-note">审计标误判自动熔断卸载</div>'
+            '<div class="metric-note">标为误判后自动停用</div>'
             "</div>"
             "</section>"
         )
@@ -1006,7 +1007,7 @@ def render_learned_rules_page(
                 '<span class="badge urgent">关联模板已下线</span>'
                 "<h2>待重绑定 / 清理词条</h2>"
                 "</div></div>"
-                '<p class="panel-note">以下词条指向的 1.* 固定模板已不存在，运行时已自动跳过，建议重新绑定到有效模板或停用。</p>'
+                '<p class="panel-note">以下词条指向的固定模板已不存在，系统已自动跳过，建议重新绑定到有效模板或停用。</p>'
                 f'<div class="learned-rule-list">{orphan_rows}</div>'
                 "</section>"
             )
@@ -1052,6 +1053,8 @@ def render_learned_rules_page(
         "回写命令：<code>python -m support_backend export-learned-rules --dry-run</code>"
         "（可将已生效 1.* 词条同步回写至模板 <code>aliases</code> 与词库 JSON）"
         "</p>"
+        if show_cli_tip
+        else ""
     )
 
     return f"{notice_html}{metric_html}{toolbar_html}{body_html}{cli_tip}"

@@ -76,7 +76,7 @@ class AccountPasswordPageRenderTests(unittest.TestCase):
         self.assertIn('name="new_password"', html_lib)
         self.assertIn('name="confirm_password"', html_lib)
         self.assertIn("普通馆员", html_lib)
-        self.assertIn("数据库账号", html_lib)
+        self.assertIn("独立账号", html_lib)
         self.assertIn("张馆员&lt;script&gt;alert(1)&lt;/script&gt;", html_lib)
         self.assertNotIn("<script>", html_lib)
 
@@ -110,7 +110,10 @@ class AccountPasswordPageRenderTests(unittest.TestCase):
             source="env_librarian",
         )
         self.assertNotIn('action="/dashboard/account/password"', html_env_lib)
-        self.assertIn("SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD", html_env_lib)
+        self.assertIn("系统内置账号", html_env_lib)
+        self.assertIn("系统内置的公共馆员账号", html_env_lib)
+        self.assertNotIn("SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD", html_env_lib)
+        self.assertNotIn("环境变量", html_env_lib)
         self.assertNotIn('href="/dashboard/admin/users"', html_env_lib)
 
 
@@ -296,7 +299,7 @@ class PresetsReviewPageRenderTests(unittest.TestCase):
         self.assertIn('href="/dashboard/presets?tab=published"', html_out)
         self.assertIn('href="/dashboard/presets?tab=rejected"', html_out)
         self.assertIn('href="/dashboard/presets?tab=active"', html_out)
-        self.assertIn("当前生效 1. 模板", html_out)
+        self.assertIn("当前生效常用模板", html_out)
 
         # Only draft #10 rendered in draft tab
         self.assertIn("#10", html_out)
@@ -380,8 +383,8 @@ class PresetsReviewPageRenderTests(unittest.TestCase):
             active_tab="active",
         )
         self.assertIn('href="/dashboard/presets?tab=active" aria-current="page"', html_out)
-        self.assertIn('<span class="badge muted">仓库基线</span>', html_out)
-        self.assertIn('<span class="badge good">动态发布</span>', html_out)
+        self.assertIn('<span class="badge muted">系统预置</span>', html_out)
+        self.assertIn('<span class="badge good">在线新增</span>', html_out)
         self.assertIn("开放时间", html_out)
         self.assertIn("校园无线网", html_out)
         self.assertIn('<pre class="preset-body-pre">', html_out)
@@ -407,7 +410,7 @@ class PresetsReviewPageRenderTests(unittest.TestCase):
         self.assertIn('待审核草稿 <span class="view-tab-count">2</span>', html_out)
         self.assertIn('已发布 <span class="view-tab-count">130</span>', html_out)
         self.assertIn('已驳回 <span class="view-tab-count">15</span>', html_out)
-        self.assertIn('当前生效 1. 模板 <span class="view-tab-count">2</span>', html_out)
+        self.assertIn('当前生效常用模板 <span class="view-tab-count">2</span>', html_out)
 
 
 if __name__ == "__main__":

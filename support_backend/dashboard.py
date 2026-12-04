@@ -1935,6 +1935,16 @@ def _reply_mode(pipeline: object) -> str:
     return "自动回复已开启且没有白名单门控；符合处理流程的读者可能收到真实回复。"
 
 
+def _librarian_reply_mode(pipeline: object) -> str:
+    if not bool(getattr(pipeline, "auto_reply_enabled", False)):
+        return "自动回复暂未开启，系统仅生成参考草稿，不会自动发给读者；您仍可在此直接回复读者。"
+    if getattr(pipeline, "send_text_fn", None) is None:
+        return "自动回复已开启，但微信发送通道暂不可用，系统暂仅保存参考草稿，请手动回复或前往公众号后台处理。"
+    if getattr(pipeline, "auto_reply_allowlist", ()) or getattr(pipeline, "gray_enroll_keyword", ""):
+        return "当前为试用阶段：仅测试名单内的读者会收到自动回复，其余消息仅生成参考草稿；您可在此直接回复所有读者。"
+    return "自动回复已全面开启，常见咨询将由智能客服自动回复，需人工处理的会转入下方待办。"
+
+
 def _status_banner(text: str) -> str:
     return f'<p class="status-note" role="status">{escape_html(text)}</p>'
 
@@ -2787,32 +2797,32 @@ _ACCOUNT_PASSWORD_NOTICES: dict[str, tuple[str, str]] = {
     "wrong-current": ("当前密码不正确，请重新输入。", "error"),
     "mismatch": ("两次输入的新密码不一致，请核对后重试。", "error"),
     "same": ("新密码不能与当前密码相同。", "error"),
-    "invalid": ("新密码格式无效，请填写至少 6 位且不超过 256 字节的非纯空白密码。", "error"),
-    "env-managed": ("当前为环境变量内置账号，无法在网页端修改密码，请修改部署环境变量并重启服务。", "error"),
+    "invalid": ("新密码格式无效，请填写至少 6 位、不能全为空格且长度适中的密码。", "error"),
+    "env-managed": ("当前为系统内置账号，无法在网页端直接修改密码，请联系管理员处理。", "error"),
     "rate-limited": ("当前密码校验失败次数过多，请 5 分钟后再试。", "error"),
     "not-found": ("未找到当前账号或该账号已被停用。", "error"),
 }
 _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "closed": ("工单已标记结案。", "info"),
-    "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或超 24h 无追问自动结案）；后台正自动扫描可沉淀的 1. 标准模板。", "info"),
-    "shadow-sent": ("已将影子回复通过微信发送给读者。", "info"),
-    "shadow-already-sent": ("该影子回复已被发送，无需重复发信。", "info"),
-    "draft-created": ("已生成 1. 标准模板草稿，请前往「标准模板」查看审核。", "info"),
-    "quota-blocked": ("已超 48 小时互动窗口或已达 5 条发送上限，无法通过接口发信，请前往微信公众号后台回复。", "error"),
-    "send-failed": ("微信客服消息发送失败（工单状态未变更），请检查错误或前往微信公众号后台回复。", "error"),
+    "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或 24 小时无追问将自动结案）；系统将自动检查是否可整理为常用模板。", "info"),
+    "shadow-sent": ("已将智能客服的参考回复通过微信发送给读者。", "info"),
+    "shadow-already-sent": ("该条参考回复已发送给读者，无需重复发送。", "info"),
+    "draft-created": ("已生成常用模板草稿，请前往「模板与词库」查看审核。", "info"),
+    "quota-blocked": ("已超过微信 48 小时回复时限或已达 5 条回复上限，无法在此直接发送，请前往微信公众号后台回复。", "error"),
+    "send-failed": ("微信消息发送失败（工单状态未变更），请稍后重试或前往微信公众号后台回复。", "error"),
     "not-found": ("未找到对应工单或私信，或状态已变更。", "error"),
-    "invalid": ("操作未执行，请检查输入内容（单条回复不超过 1800 字节）或确认勾选。", "error"),
+    "invalid": ("操作未执行，请检查回复内容（单条最多约 600 字且不能为空）或确认已勾选。", "error"),
 }
 _PRESET_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "saved": ("模板草稿已保存（修改后需重新通过 AI 终审方可发布）。", "info"),
-    "published": ("已通过确定性护栏与 AI 终审！1. 标准模板已写入动态目录并热重载生效。", "info"),
+    "published": ("已通过校验与智能复核！常用模板已保存并立即生效。", "info"),
     "ai-rejected": ("发布被驳回：未通过隐私/个案/分类重合双审校验，请根据下方审核意见修改后重试。", "error"),
     "rejected": ("已将该模板草稿标记为驳回。", "info"),
     "conflict": ("草稿在审核期间已被修改或处理，已中止发布，请刷新页面核对最新内容。", "error"),
     "not-found": ("未找到该模板草稿。", "error"),
     "invalid": ("草稿字段格式无效，请检查后重试。", "error"),
-    "no-dir": ("运行时动态模板目录未配置，无法写入发布。", "error"),
-    "write-error": ("写入动态模板文件失败（磁盘或权限异常），请检查目录权限后重试。", "error"),
+    "no-dir": ("系统未启用在线模板保存功能，请联系管理员检查配置。", "error"),
+    "write-error": ("保存模板失败，请联系管理员检查服务器存储状态后重试。", "error"),
 }
 
 
@@ -2939,7 +2949,7 @@ def _librarian_dashboard(
             title="待办咨询",
             snapshot=snapshot,
         )
-        + _status_banner(_reply_mode(pipeline))
+        + _status_banner(_librarian_reply_mode(pipeline))
         + workbench
     )
     return _page_frame(
@@ -6603,6 +6613,7 @@ def create_dashboard_router(
                     notice=learned_notice,
                     base_url="/dashboard/presets",
                     embedded_tab=tab,
+                    show_cli_tip=principal.is_admin,
                 )
                 if tab == "active":
                     active_override_html = rendered_lexicon

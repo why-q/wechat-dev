@@ -74,7 +74,7 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn("图片消息", rendered)
                 self.assertIn("https://example.invalid/path", rendered)
                 self.assertIn("建议增加自习室座位", rendered)
-                self.assertIn("灰度入组消息", rendered)
+                self.assertIn("测试名单入组消息", rendered)
                 self.assertNotIn("文本消息", rendered)
                 self.assertNotIn(keyword, rendered)
                 self.assertIn("&lt;b&gt;markup &amp; text&lt;/b&gt;", rendered)
@@ -127,13 +127,13 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn('class="inbox-reply-log"', rendered)
                 self.assertIn("已回复（alice&lt;b&gt;", rendered)
                 self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
-                self.assertIn("回复（剩47h·1/5）", rendered)
+                self.assertIn("回复（剩47小时·1/5）", rendered)
                 self.assertIn(f'action="/dashboard/librarian/inbox/{res.seq}/reply"', rendered)
                 self.assertIn('<input type="hidden" name="view" value="inbox">', rendered)
                 self.assertIn('<input type="hidden" name="show" value="all">', rendered)
                 self.assertIn('name="reply_text"', rendered)
                 self.assertNotIn('name="save_preset_draft"', rendered)
-                self.assertIn("自动检测可沉淀模板", rendered)
+                self.assertIn("自动检测可整理为常用模板", rendered)
                 self.assertIn("发送微信回复", rendered)
                 self.assertNotIn("文本消息", rendered)
                 self.assertNotIn(secret_reader, rendered)
@@ -142,7 +142,7 @@ class InboxProjectionTests(unittest.TestCase):
 
                 no_draft = render_inbox(store, can_reply=True, can_draft_preset=False)
                 self.assertNotIn('name="save_preset_draft"', no_draft)
-                self.assertNotIn("自动检测可沉淀模板", no_draft)
+                self.assertNotIn("自动检测可整理为常用模板", no_draft)
                 self.assertIn('<input type="hidden" name="show" value="open">', no_draft)
             finally:
                 store.close()
@@ -197,9 +197,9 @@ class InboxProjectionTests(unittest.TestCase):
                     )
 
                 rendered = render_inbox(store, can_reply=True)
-                self.assertIn('<span class="inbox-quota-blocked">超48h</span>', rendered)
-                self.assertIn('<span class="inbox-quota-blocked">额度满</span>', rendered)
-                self.assertIn("已超 48 小时回复窗口或已达 5 条上限，请前往微信公众号后台回复。", rendered)
+                self.assertIn('<span class="inbox-quota-blocked">超48小时</span>', rendered)
+                self.assertIn('<span class="inbox-quota-blocked">已达上限</span>', rendered)
+                self.assertIn("已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。", rendered)
                 self.assertNotIn(f'action="/dashboard/librarian/inbox/{res_old.seq}/reply"', rendered)
                 self.assertNotIn(f'action="/dashboard/librarian/inbox/{res_full.seq}/reply"', rendered)
                 self.assertNotIn("o_secret_", rendered)
@@ -387,12 +387,12 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertEqual(rendered_all.count('data-auto-replied="0"'), 3)
                 self.assertIn('<span class="badge good case-state">智能客服已回复</span>', rendered_all)
                 self.assertIn('<span class="badge ochre case-state">智能客服已回复·转人工</span>', rendered_all)
-                self.assertIn("智能客服 · 大模型回答", rendered_all)
+                self.assertIn("智能客服 · 知识库回答", rendered_all)
                 self.assertIn("普通图书可续借 1 次。&lt;script&gt;bad()&lt;/script&gt;", rendered_all)
                 self.assertIn("已为您转交馆员人工处理。", rendered_all)
-                self.assertIn("智能客服（影子未发送） · 标准预设", rendered_all)
+                self.assertIn("智能客服（参考草稿 · 未发送） · 常用模板", rendered_all)
                 self.assertIn("闭馆时间为 22:00（影子拟回复）。", rendered_all)
-                self.assertIn("智能客服（发送失败） · 大模型引文回答", rendered_all)
+                self.assertIn("智能客服（发送失败） · 知识库详细回答", rendered_all)
                 self.assertIn("感谢您的建议，已记录反馈。", rendered_all)
                 self.assertNotIn("<script>bad()</script>", rendered_all)
                 self.assertNotIn("o_secret_", rendered_all)
@@ -705,7 +705,7 @@ class InboxProjectionTests(unittest.TestCase):
                 )
 
                 after_html = render_inbox(store, can_reply=True, active_view="inbox")
-                self.assertIn("智能客服（alice 确认实发） · 标准预设", after_html)
+                self.assertIn("智能客服（alice 确认发送） · 常用模板", after_html)
                 self.assertNotIn(expected_action, after_html)
                 self.assertEqual(after_html.count("采用并发送"), 0)
                 self.assertEqual(after_html.count('data-auto-replied="1"'), 1)
@@ -781,14 +781,14 @@ class InboxProjectionTests(unittest.TestCase):
                     now_epoch=now[0] + 2,
                 )
 
-                # All view renders both sent and shadow preset_learned replies with "自学习预设"
+                # All view renders both sent and shadow preset_learned replies with "快捷词库"
                 all_html = render_inbox(store, can_reply=True, active_view="inbox")
                 expected_action = (
                     f'action="/dashboard/librarian/inbox/{res_shadow.seq}/shadow/{shadow_reply_id}/send"'
                 )
-                self.assertIn("智能客服 · 自学习预设", all_html)
+                self.assertIn("智能客服 · 快捷词库", all_html)
                 self.assertIn("周末 8:00 准时开馆。", all_html)
-                self.assertIn("智能客服（影子未发送） · 自学习预设", all_html)
+                self.assertIn("智能客服（参考草稿 · 未发送） · 快捷词库", all_html)
                 self.assertIn("自习室 22:00 闭馆。", all_html)
                 self.assertIn(expected_action, all_html)
                 self.assertEqual(all_html.count('data-auto-replied="1"'), 1)
@@ -836,7 +836,7 @@ class InboxProjectionTests(unittest.TestCase):
                     )
                 )
                 after_html = render_inbox(store, can_reply=True, active_view="inbox")
-                self.assertIn("智能客服（alice 确认实发） · 自学习预设", after_html)
+                self.assertIn("智能客服（alice 确认发送） · 快捷词库", after_html)
                 self.assertNotIn(expected_action, after_html)
                 self.assertEqual(after_html.count('data-auto-replied="1"'), 2)
                 self.assertEqual(store.count_librarian_inbox(hide_auto_replied=True), 0)
@@ -1776,7 +1776,7 @@ class InboxProjectionTests(unittest.TestCase):
                 gray_res = _get(app, f"/dashboard/librarian/inbox/{ev_gray.seq}/history", viewer_auth)
                 self.assertEqual(gray_res.status_code, 200)
                 self.assertNotIn(secret_kw, gray_res.text)
-                self.assertIn("灰度入组消息，内容不展示", gray_res.text)
+                self.assertIn("测试名单入组消息，内容不展示", gray_res.text)
 
                 # Validation & 404 cases
                 self.assertEqual(_get(app, "/dashboard/librarian/inbox/0/history", viewer_auth).status_code, 400)
@@ -2023,7 +2023,7 @@ eval(src);
                         ("auto", "闭馆时间为 22:00（影子拟回复）。"),
                     ],
                 )
-                self.assertIn("alice 确认实发", h1_after["items"][1]["role_label"])
+                self.assertIn("alice 确认发送", h1_after["items"][1]["role_label"])
 
                 # 2) Shadow clarify must NOT be re-injected via clarification_states fallback
                 now[0] += 60

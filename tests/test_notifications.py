@@ -119,7 +119,7 @@ class NotificationClassificationTests(unittest.TestCase):
 
         for stage in FALLBACK_STAGE_PATHS:
             code, label, _ = classify_notification_reason(case_kind="staff_todo", stage_path=stage)
-            self.assertEqual((code, label), ("fallback", "智能客服兜底"), msg=stage)
+            self.assertEqual((code, label), ("fallback", "需人工解答"), msg=stage)
 
         for stage in STAFF_ACTION_STAGE_PATHS:
             code, label, _ = classify_notification_reason(case_kind="staff_todo", stage_path=stage)
@@ -168,7 +168,7 @@ class NotificationClassificationTests(unittest.TestCase):
         # Inbound classification + passphrase masking + non-text labels
         self.assertEqual(
             classify_inbound_notification(msg_type="text", filter_category="gray_enroll", content="SECRET_KEYWORD_999"),
-            ("gray_enroll", "灰度入组", "灰度入组消息，内容不展示"),
+            ("gray_enroll", "测试入组", "测试名单入组消息，内容不展示"),
         )
         self.assertEqual(
             classify_inbound_notification(msg_type="text", filter_category="emergency", content="电梯停电"),
@@ -281,7 +281,7 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
         fb_item, emg_item = polled["items"]
         self.assertEqual(fb_item["case_id"], fb_case.case_id)
         self.assertEqual(fb_item["reason_code"], "fallback")
-        self.assertEqual(fb_item["reason_label"], "智能客服兜底")
+        self.assertEqual(fb_item["reason_label"], "需人工解答")
         self.assertEqual(fb_item["stage_path"], "tier2_fallback")
         self.assertIn(
             fb_item["target_url"],
@@ -362,7 +362,7 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
         self.assertEqual(polled["open_count"], 1)
         self.assertEqual(len(polled["items"]), 1)
         self.assertEqual(polled["items"][0]["reason_code"], "fallback")
-        self.assertEqual(polled["items"][0]["reason_label"], "智能客服兜底")
+        self.assertEqual(polled["items"][0]["reason_label"], "需人工解答")
         self.assertNotIn("openid-reader-99", json.dumps(polled, ensure_ascii=False))
 
     def test_inbound_message_poll_filters_events_masks_gray_enroll_and_paginates(self):
@@ -468,13 +468,13 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
             [(it["reason_code"], it["reason_label"]) for it in all_items],
             [
                 ("inbound", "新私信"),
-                ("gray_enroll", "灰度入组"),
+                ("gray_enroll", "测试入组"),
                 ("media", "图片消息"),
                 ("emergency", "紧急私信"),
             ],
         )
         self.assertEqual(all_items[0]["target_url"], f"/dashboard/librarian?view=inbox#inbox-{q_ing.seq}")
-        self.assertEqual(all_items[1]["message_preview"], "灰度入组消息，内容不展示")
+        self.assertEqual(all_items[1]["message_preview"], "测试名单入组消息，内容不展示")
         self.assertEqual(all_items[2]["message_preview"], "[图片消息]")
         self.assertEqual(all_items[3]["staff_case_id"], emg_ing.staff_case_id)
         self.assertEqual(
@@ -644,7 +644,7 @@ class NotificationRouteAndCSPTests(unittest.TestCase):
             inb_data["inbound_items"][0]["target_url"],
             f"/dashboard/librarian?view=inbox#inbox-{inb_msg.seq}",
         )
-        self.assertEqual(inb_data["inbound_items"][1]["message_preview"], "灰度入组消息，内容不展示")
+        self.assertEqual(inb_data["inbound_items"][1]["message_preview"], "测试名单入组消息，内容不展示")
         self.assertNotIn("openid-inb-secret", inb_resp.text)
         self.assertNotIn("SECRET_GRAY_CODE_XYZ", inb_resp.text)
 

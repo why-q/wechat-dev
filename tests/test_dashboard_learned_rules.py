@@ -470,7 +470,7 @@ class LearnedTemplatePresetEditRollbackTests(unittest.TestCase):
                     self.assertIn("result=write-error", resp_write_err.headers["location"])
                     notice_page = await client.get(resp_write_err.headers["location"], headers=headers_get)
                     self.assertEqual(notice_page.status_code, 200)
-                    self.assertIn("写入动态模板文件失败", notice_page.text)
+                    self.assertIn("保存模板失败", notice_page.text)
 
                     # 2) OSError during reload_presets after write -> rolls back newly written file.
                     with mock.patch.object(

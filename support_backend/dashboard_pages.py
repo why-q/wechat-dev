@@ -320,11 +320,12 @@ def render_account_password_page(
         if is_admin
         else '<span class="badge muted">普通馆员</span>'
     )
-    source_badge = (
-        '<span class="badge good">数据库账号</span>'
-        if can_change_password
-        else '<span class="badge muted">环境变量内置账号</span>'
-    )
+    if can_change_password:
+        source_badge = '<span class="badge good">独立账号</span>'
+    elif is_admin:
+        source_badge = '<span class="badge muted">环境变量内置账号</span>'
+    else:
+        source_badge = '<span class="badge muted">系统内置账号</span>'
     display_html = (
         f'<span class="user-display-name">{escape_html(clean_display)}</span>'
         if clean_display and clean_display != clean_user
@@ -342,7 +343,7 @@ def render_account_password_page(
 
     if can_change_password:
         body_html = (
-            '<p class="panel-note">密码需为 6–256 字节且非纯空白字符。修改成功后，当前账号所有设备的登录会话将立即失效，需使用新密码重新登录。</p>'
+            '<p class="panel-note">密码需至少 6 位，不可全为空格且长度适中。修改成功后，当前账号在所有设备都将退出登录，需使用新密码重新登录。</p>'
             '<form class="account-pw-form" method="post" action="/dashboard/account/password">'
             f'<input type="text" name="username" value="{escape_html(clean_user)}" autocomplete="username" hidden aria-hidden="true" tabindex="-1">'
             '<div class="account-pw-fields">'
@@ -376,9 +377,8 @@ def render_account_password_page(
     else:
         body_html = (
             '<p class="panel-note">'
-            "当前登录的是环境变量内置馆员账号（<code>librarian</code>），其密码由部署配置中的 "
-            "<code>SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD</code> 托管，无法在网页端直接修改。"
-            "请联系管理员更新环境变量并重启服务，或在「账号权限」为您创建独立数据库馆员账号。"
+            "当前登录的是系统内置的公共馆员账号（<code>librarian</code>），暂不支持在网页端直接修改密码。"
+            "如需修改密码或开通个人专属账号，请联系系统管理员处理。"
             "</p>"
         )
 
@@ -491,7 +491,7 @@ def _render_merge_diff_box(old_preset: Mapping[str, Any], new_body: str) -> str:
 def _render_active_presets_panel(active_presets: Sequence[Mapping[str, Any]]) -> str:
     header = (
         '<div class="panel-head">'
-        '<h2 id="active-presets-title">当前生效 1. 模板</h2>'
+        '<h2 id="active-presets-title">当前生效常用模板</h2>'
         f'<span class="period-chip">{len(active_presets)} 条</span>'
         "</div>"
     )
@@ -499,7 +499,7 @@ def _render_active_presets_panel(active_presets: Sequence[Mapping[str, Any]]) ->
         return (
             '<section class="panel panel--span-12" aria-labelledby="active-presets-title">'
             f"{header}"
-            '<p class="panel-note">当前暂无生效的 1. 模板。</p>'
+            '<p class="panel-note">当前暂无生效的常用模板。</p>'
             "</section>"
         )
 
@@ -508,9 +508,9 @@ def _render_active_presets_panel(active_presets: Sequence[Mapping[str, Any]]) ->
         preset_id = str(preset["preset_id"])
         title = str(preset["title"] or preset_id or "未命名模板")
         source_badge = (
-            '<span class="badge good">动态发布</span>'
+            '<span class="badge good">在线新增</span>'
             if preset["is_dynamic"]
-            else '<span class="badge muted">仓库基线</span>'
+            else '<span class="badge muted">系统预置</span>'
         )
         aliases_html = _render_alias_tags(preset["aliases"])
         applicability = str(preset["applicability"] or "")
@@ -597,7 +597,7 @@ def render_presets_review_page(
             ("draft", "/dashboard/presets?tab=draft", "待审核草稿", counts["draft"]),
             ("published", "/dashboard/presets?tab=published", "已发布", counts["published"]),
             ("rejected", "/dashboard/presets?tab=rejected", "已驳回", counts["rejected"]),
-            ("active", "/dashboard/presets?tab=active", "当前生效 1. 模板", counts["active"]),
+            ("active", "/dashboard/presets?tab=active", "当前生效常用模板", counts["active"]),
         )
     tab_links: list[str] = []
     for key, href, label, count in tabs:
@@ -669,7 +669,7 @@ def render_presets_review_page(
             source_parts.append(
                 f'<div class="queue-thread"><strong>AI 生成说明：</strong>{escape_html(ai_note)}</div>'
             )
-        source_body = "".join(source_parts) or '<p class="panel-note">无来源上下文记录。</p>'
+        source_body = "".join(source_parts) or '<p class="panel-note">无来源对话记录。</p>'
         source_details = (
             '<details class="queue-details">'
             "<summary>查看来源问答与 AI 生成说明</summary>"
@@ -716,8 +716,8 @@ def render_presets_review_page(
                 '<div class="draft-form-grid">'
                 "<label>发布模式"
                 '<select class="form-control" name="mode">'
-                f'<option value="create"{sel_create}>新建模板 (create)</option>'
-                f'<option value="merge"{sel_merge}>并入已有模板 (merge)</option>'
+                f'<option value="create"{sel_create}>新建模板</option>'
+                f'<option value="merge"{sel_merge}>并入已有模板</option>'
                 "</select>"
                 "</label>"
                 "<label>并入目标模板"
@@ -725,7 +725,7 @@ def render_presets_review_page(
                 f'{"".join(target_options)}'
                 "</select>"
                 "</label>"
-                "<label>模板 ID (preset_id)"
+                "<label>模板编号"
                 f'<input class="form-control" name="preset_id" value="{escape_html(preset_id)}" maxlength="64" required>'
                 "</label>"
                 "<label>模板标题"
@@ -748,7 +748,7 @@ def render_presets_review_page(
                 "</form>"
             )
         else:
-            meta_bits: list[str] = [f"模板 ID：<code>{escape_html(preset_id)}</code>"]
+            meta_bits: list[str] = [f"模板编号：<code>{escape_html(preset_id)}</code>"]
             if mode == "merge" and target_preset_id:
                 meta_bits.append(f"并入目标：<code>{escape_html(target_preset_id)}</code>")
             if reviewed_by:
