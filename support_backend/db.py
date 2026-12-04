@@ -2417,6 +2417,656 @@ class SupportStore:
                 )
             return results
 
+    def _clarification_batch_links_locked(
+        self, account_id: str, reader_id: str
+    ) -> tuple[dict[int, int], dict[int, int], dict[int, dict[str, Any]]]:
+        """Map consumed clarifications 1-to-1 between original_batch_id and follow-up batch_id."""
+        clarify_rows = self._conn.execute(
+            """
+            SELECT clarify_id, status, original_batch_id, original_question,
+                   clarify_prompt, asked_at_epoch, asked_at_utc, expires_at_epoch, consumed_at_utc
+            FROM clarification_states
+            WHERE account_id = ? AND reader_id = ?
+              AND original_batch_id IS NOT NULL
+            ORDER BY asked_at_epoch ASC, clarify_id ASC
+            """,
+            (account_id, reader_id),
+        ).fetchall()
+        clarify_by_orig_batch: dict[int, dict[str, Any]] = {}
+        consumed_rows: list[sqlite3.Row] = []
+        for crow in clarify_rows:
+            orig_bid = int(crow["original_batch_id"])
+            clarify_by_orig_batch[orig_bid] = {
+                "clarify_id": int(crow["clarify_id"]),
+                "status": str(crow["status"] or ""),
+                "original_batch_id": orig_bid,
+                "clarify_prompt": str(crow["clarify_prompt"] or ""),
+                "asked_at_epoch": float(crow["asked_at_epoch"]),
+                "asked_at_utc": str(crow["asked_at_utc"] or ""),
+                "expires_at_epoch": float(crow["expires_at_epoch"]),
+                "consumed_at_utc": str(crow["consumed_at_utc"] or ""),
+            }
+            if str(crow["status"] or "").strip().lower() == "consumed":
+                consumed_rows.append(crow)
+
+        forward: dict[int, int] = {}
+        backward: dict[int, int] = {}
+        if not consumed_rows:
+            return forward, backward, clarify_by_orig_batch
+
+        run_rows = self._conn.execute(
+            """
+            SELECT run_id, batch_id, created_at_epoch
+            FROM triage_runs
+            WHERE account_id = ? AND reader_id = ?
+              AND clarified_already = 1
+            ORDER BY created_at_epoch ASC, run_id ASC
+            """,
+            (account_id, reader_id),
+        ).fetchall()
+        latest_run_by_batch: dict[int, float] = {}
+        for rrow in run_rows:
+            latest_run_by_batch[int(rrow["batch_id"])] = float(rrow["created_at_epoch"])
+        candidates = sorted(latest_run_by_batch.items(), key=lambda item: (item[1], item[0]))
+        used_followups: set[int] = set()
+
+        for crow in consumed_rows:
+            orig_bid = int(crow["original_batch_id"])
+            asked_at = float(crow["asked_at_epoch"])
+            expires_at = float(crow["expires_at_epoch"])
+            consumed_raw = str(crow["consumed_at_utc"] or "").strip()
+            consumed_epoch = (
+                _parse_closed_epoch(consumed_raw, asked_at) if consumed_raw else None
+            )
+            best_bid: int | None = None
+            best_score: tuple[float, int] | None = None
+            for cand_bid, cand_ts in candidates:
+                if cand_bid in used_followups or cand_bid <= orig_bid:
+                    continue
+                if cand_ts < asked_at - 1.0:
+                    continue
+                if consumed_epoch is not None:
+                    delta = abs(cand_ts - consumed_epoch)
+                    if delta > 60.0:
+                        continue
+                    score = (delta, cand_bid)
+                else:
+                    if cand_ts > expires_at + 120.0:
+                        continue
+                    score = (cand_ts - asked_at, cand_bid)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_bid = cand_bid
+            if best_bid is not None:
+                used_followups.add(best_bid)
+                forward[orig_bid] = best_bid
+                backward[best_bid] = orig_bid
+        return forward, backward, clarify_by_orig_batch
+
+    def get_inbox_message_history(self, event_seq: int) -> dict[str, Any] | None:
+        """Return sanitized chronological topic history for one retained inbox message.
+
+        Only includes messages/replies connected to the same topic (same staff_case,
+        same clarification turn chain, or same merged batch). A standalone new-topic
+        message returns only itself (plus any replies directly bound to it).
+        Never exposes ``reader_id`` or ``account_id`` or raw ``gray_enroll`` text.
+        """
+        with self._lock:
+            now = float(self._clock())
+            clauses = [
+                "seq = ?",
+                "reader_id <> ''",
+                "LOWER(msg_type) <> 'event'",
+                "event = ''",
+                "(expires_at_epoch IS NULL OR expires_at_epoch > ?)",
+            ]
+            params: list[Any] = [int(event_seq), now]
+            if self.retention_seconds > 0:
+                clauses.append("received_at_epoch >= ?")
+                params.append(now - self.retention_seconds)
+            target = self._conn.execute(
+                f"""
+                SELECT seq, account_id, reader_id, received_at_epoch, received_at_utc,
+                       msg_type, content, filter_category, batch_id, staff_case_id, feedback_id
+                FROM inbound_events
+                WHERE {' AND '.join(clauses)}
+                """,
+                tuple(params),
+            ).fetchone()
+            if target is None:
+                return None
+
+            target_seq = int(target["seq"])
+            account_id = str(target["account_id"])
+            reader_id = str(target["reader_id"])
+
+            seqs: set[int] = {target_seq}
+            batch_ids: set[int] = set()
+            case_ids: set[int] = set()
+            if target["batch_id"] is not None:
+                batch_ids.add(int(target["batch_id"]))
+            if target["staff_case_id"] is not None:
+                case_ids.add(int(target["staff_case_id"]))
+
+            # Defense in depth: catch cases referencing target_seq via source_event_seq or staff_case_messages.
+            for crow in self._conn.execute(
+                """
+                SELECT case_id FROM staff_cases
+                WHERE account_id = ? AND reader_id = ? AND source_event_seq = ?
+                UNION
+                SELECT scm.case_id FROM staff_case_messages AS scm
+                JOIN staff_cases AS sc ON sc.case_id = scm.case_id
+                WHERE sc.account_id = ? AND sc.reader_id = ? AND scm.event_seq = ?
+                """,
+                (account_id, reader_id, target_seq, account_id, reader_id, target_seq),
+            ).fetchall():
+                case_ids.add(int(crow["case_id"]))
+
+            clarify_forward, clarify_backward, clarify_by_orig_batch = (
+                self._clarification_batch_links_locked(account_id, reader_id)
+                if (batch_ids or case_ids)
+                else ({}, {}, {})
+            )
+            used_clarification = False
+
+            # Fixed-point expansion strictly within the same topic (case / batch / clarify chain).
+            for _ in range(12):
+                before_size = (len(seqs), len(batch_ids), len(case_ids))
+
+                if batch_ids:
+                    for bid in list(batch_ids):
+                        nxt = clarify_forward.get(bid)
+                        if nxt is not None and nxt not in batch_ids:
+                            batch_ids.add(nxt)
+                            used_clarification = True
+                        prv = clarify_backward.get(bid)
+                        if prv is not None and prv not in batch_ids:
+                            batch_ids.add(prv)
+                            used_clarification = True
+
+                    b_ph = ",".join("?" for _ in batch_ids)
+                    b_params = [account_id, reader_id, *sorted(batch_ids)]
+                    for row in self._conn.execute(
+                        f"""
+                        SELECT staff_case_id FROM merge_batches
+                        WHERE account_id = ? AND reader_id = ?
+                          AND batch_id IN ({b_ph}) AND staff_case_id IS NOT NULL
+                        UNION
+                        SELECT staff_case_id FROM triage_runs
+                        WHERE account_id = ? AND reader_id = ?
+                          AND batch_id IN ({b_ph}) AND staff_case_id IS NOT NULL
+                        """,
+                        (*b_params, *b_params),
+                    ).fetchall():
+                        case_ids.add(int(row["staff_case_id"]))
+
+                    for row in self._conn.execute(
+                        f"""
+                        SELECT seq, staff_case_id FROM inbound_events
+                        WHERE account_id = ? AND reader_id = ?
+                          AND batch_id IN ({b_ph})
+                          AND LOWER(msg_type) <> 'event' AND event = ''
+                        """,
+                        b_params,
+                    ).fetchall():
+                        seqs.add(int(row["seq"]))
+                        if row["staff_case_id"] is not None:
+                            case_ids.add(int(row["staff_case_id"]))
+
+                if case_ids:
+                    c_ph = ",".join("?" for _ in case_ids)
+                    c_params = [account_id, reader_id, *sorted(case_ids)]
+                    for row in self._conn.execute(
+                        f"""
+                        SELECT seq, batch_id FROM inbound_events
+                        WHERE account_id = ? AND reader_id = ?
+                          AND staff_case_id IN ({c_ph})
+                          AND LOWER(msg_type) <> 'event' AND event = ''
+                        """,
+                        c_params,
+                    ).fetchall():
+                        seqs.add(int(row["seq"]))
+                        if row["batch_id"] is not None:
+                            batch_ids.add(int(row["batch_id"]))
+
+                    for row in self._conn.execute(
+                        f"""
+                        SELECT batch_id FROM merge_batches
+                        WHERE account_id = ? AND reader_id = ? AND staff_case_id IN ({c_ph})
+                        UNION
+                        SELECT batch_id FROM triage_runs
+                        WHERE account_id = ? AND reader_id = ? AND staff_case_id IN ({c_ph})
+                        """,
+                        (*c_params, *c_params),
+                    ).fetchall():
+                        batch_ids.add(int(row["batch_id"]))
+
+                    for row in self._conn.execute(
+                        f"""
+                        SELECT event_seq, batch_id FROM staff_case_messages
+                        WHERE case_id IN ({c_ph})
+                        """,
+                        tuple(sorted(case_ids)),
+                    ).fetchall():
+                        if row["event_seq"] is not None:
+                            seqs.add(int(row["event_seq"]))
+                        if row["batch_id"] is not None:
+                            batch_ids.add(int(row["batch_id"]))
+
+                if (len(seqs), len(batch_ids), len(case_ids)) == before_size:
+                    break
+
+            # 1) Reader inbound messages
+            seq_list = sorted(seqs)
+            s_ph = ",".join("?" for _ in seq_list)
+            inbound_rows = self._conn.execute(
+                f"""
+                SELECT seq, received_at_epoch, received_at_utc, msg_type, content,
+                       filter_category, batch_id, staff_case_id, feedback_id
+                FROM inbound_events
+                WHERE account_id = ? AND reader_id = ?
+                  AND seq IN ({s_ph})
+                  AND LOWER(msg_type) <> 'event' AND event = ''
+                ORDER BY received_at_epoch ASC, seq ASC
+                """,
+                (account_id, reader_id, *seq_list),
+            ).fetchall()
+
+            entries: list[dict[str, Any]] = []
+            included_seqs: set[int] = set()
+            included_batch_ids: set[int] = set()
+            event_ts_by_seq: dict[int, float] = {}
+            max_seq_by_batch: dict[int, int] = {}
+
+            for irow in inbound_rows:
+                seq_val = int(irow["seq"])
+                cat = str(irow["filter_category"] or "").strip().lower()
+                raw_content = str(irow["content"] or "").strip()
+                safe_content = _GRAY_ENROLL_REDACTED_TEXT if cat == "gray_enroll" else raw_content
+                ts_epoch = float(irow["received_at_epoch"])
+                bid = int(irow["batch_id"]) if irow["batch_id"] is not None else None
+                included_seqs.add(seq_val)
+                event_ts_by_seq[seq_val] = ts_epoch
+                if bid is not None:
+                    included_batch_ids.add(bid)
+                    max_seq_by_batch[bid] = max(max_seq_by_batch.get(bid, 0), seq_val)
+                entries.append(
+                    {
+                        "role": "reader",
+                        "seq": seq_val,
+                        "msg_type": str(irow["msg_type"] or "").strip().lower(),
+                        "filter_category": cat,
+                        "content": safe_content,
+                        "created_at_epoch": ts_epoch,
+                        "created_at_utc": str(irow["received_at_utc"] or ""),
+                        "is_current": seq_val == target_seq,
+                        "status": "",
+                        "trigger_kind": "",
+                        "operator_username": "",
+                        "_anchor_seq": seq_val,
+                        "_role_order": 0,
+                        "_tie_id": seq_val,
+                    }
+                )
+
+            def _anchor_seq_for_time(ts_epoch: float) -> int:
+                prior = [s for s, t in event_ts_by_seq.items() if t <= ts_epoch + 1e-6]
+                if prior:
+                    return max(prior)
+                return max(included_seqs) if included_seqs else target_seq
+
+            # 2) Linked case metadata and case message thread (fallback for pruned reader events + notes)
+            case_info: dict[str, Any] | None = None
+            case_rows_by_id: dict[int, dict[str, Any]] = {}
+            case_msg_rows: list[sqlite3.Row] = []
+            if case_ids:
+                c_list = sorted(case_ids)
+                c_ph = ",".join("?" for _ in c_list)
+                for scrow in self._conn.execute(
+                    f"""
+                    SELECT case_id, case_kind, status, closed_by, resolution_note
+                    FROM staff_cases
+                    WHERE account_id = ? AND reader_id = ? AND case_id IN ({c_ph})
+                    ORDER BY case_id ASC
+                    """,
+                    (account_id, reader_id, *c_list),
+                ).fetchall():
+                    cid = int(scrow["case_id"])
+                    case_rows_by_id[cid] = {
+                        "case_id": cid,
+                        "case_kind": str(scrow["case_kind"] or "staff_todo"),
+                        "status": str(scrow["status"] or "open"),
+                        "closed_by": str(scrow["closed_by"] or ""),
+                        "resolution_note": str(scrow["resolution_note"] or ""),
+                    }
+                primary_cid = (
+                    int(target["staff_case_id"])
+                    if target["staff_case_id"] is not None and int(target["staff_case_id"]) in case_rows_by_id
+                    else (max(case_rows_by_id) if case_rows_by_id else None)
+                )
+                if primary_cid is not None:
+                    case_info = dict(case_rows_by_id[primary_cid])
+
+                if case_rows_by_id:
+                    valid_cids = sorted(case_rows_by_id)
+                    vc_ph = ",".join("?" for _ in valid_cids)
+                    case_msg_rows = self._conn.execute(
+                        f"""
+                        SELECT item_id, case_id, batch_id, event_seq, sender_role,
+                               content, operator_username, created_at_epoch, created_at_utc
+                        FROM staff_case_messages
+                        WHERE case_id IN ({vc_ph})
+                        ORDER BY created_at_epoch ASC, item_id ASC
+                        """,
+                        tuple(valid_cids),
+                    ).fetchall()
+                    for mrow in case_msg_rows:
+                        role_raw = str(mrow["sender_role"] or "").strip().lower()
+                        if role_raw not in ("reader", "user"):
+                            continue
+                        m_seq = int(mrow["event_seq"]) if mrow["event_seq"] is not None else None
+                        m_bid = int(mrow["batch_id"]) if mrow["batch_id"] is not None else None
+                        if (m_seq is not None and m_seq in included_seqs) or (
+                            m_bid is not None and m_bid in included_batch_ids
+                        ):
+                            continue
+                        m_content = str(mrow["content"] or "").strip()
+                        if not m_content:
+                            continue
+                        entries.append(
+                            {
+                                "role": "reader",
+                                "seq": m_seq,
+                                "msg_type": "text",
+                                "filter_category": "question",
+                                "content": m_content,
+                                "created_at_epoch": float(mrow["created_at_epoch"]),
+                                "created_at_utc": str(mrow["created_at_utc"] or ""),
+                                "is_current": False,
+                                "status": "",
+                                "trigger_kind": "",
+                                "operator_username": "",
+                                "_anchor_seq": m_seq if m_seq is not None else 0,
+                                "_role_order": 0,
+                                "_tie_id": int(mrow["item_id"]),
+                            }
+                        )
+
+            # 3) AI / system auto replies bound to events or linked cases
+            auto_by_id: dict[int, dict[str, Any]] = {}
+            auto_anchor_by_id: dict[int, int] = {}
+            if included_seqs:
+                inc_list = sorted(included_seqs)
+                inc_ph = ",".join("?" for _ in inc_list)
+                for arow in self._conn.execute(
+                    f"""
+                    SELECT ie.seq AS event_seq,
+                           o.reply_id,
+                           o.trigger_kind,
+                           o.trigger_ref_id,
+                           o.content,
+                           o.delivery_mode,
+                           o.status,
+                           o.operator_username,
+                           o.created_at_epoch,
+                           o.created_at_utc
+                    FROM inbound_events AS ie
+                    JOIN outbound_replies AS o
+                      ON {_INBOX_AUTO_REPLY_MATCH_SQL}
+                    WHERE ie.seq IN ({inc_ph})
+                    ORDER BY o.reply_id ASC
+                    """,
+                    tuple(inc_list),
+                ).fetchall():
+                    rid = int(arow["reply_id"])
+                    auto_anchor_by_id[rid] = max(auto_anchor_by_id.get(rid, 0), int(arow["event_seq"]))
+                    if rid not in auto_by_id:
+                        auto_by_id[rid] = dict(arow)
+
+            if case_rows_by_id:
+                valid_cids = sorted(case_rows_by_id)
+                vc_ph = ",".join("?" for _ in valid_cids)
+                for arow in self._conn.execute(
+                    f"""
+                    SELECT reply_id, trigger_kind, trigger_ref_id, content,
+                           delivery_mode, status, operator_username,
+                           created_at_epoch, created_at_utc
+                    FROM outbound_replies
+                    WHERE account_id = ? AND reader_id = ?
+                      AND trigger_kind IN ({_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL})
+                      AND trigger_ref_id IN ({vc_ph})
+                    ORDER BY reply_id ASC
+                    """,
+                    (account_id, reader_id, *valid_cids),
+                ).fetchall():
+                    rid = int(arow["reply_id"])
+                    if rid not in auto_by_id:
+                        auto_by_id[rid] = dict(arow)
+                        auto_anchor_by_id[rid] = _anchor_seq_for_time(float(arow["created_at_epoch"]))
+
+            auto_trigger_keys: set[tuple[str, int | None]] = set()
+            for rid, arow in sorted(auto_by_id.items()):
+                tkind = str(arow["trigger_kind"] or "").strip().lower()
+                tref = int(arow["trigger_ref_id"]) if arow["trigger_ref_id"] is not None else None
+                auto_trigger_keys.add((tkind, tref))
+                st = str(arow["status"] or "").strip().lower()
+                if st == "shadow":
+                    continue
+                content = str(arow["content"] or "").strip()
+                if not content:
+                    continue
+                entries.append(
+                    {
+                        "role": "auto",
+                        "seq": None,
+                        "msg_type": "",
+                        "filter_category": "",
+                        "content": content,
+                        "created_at_epoch": float(arow["created_at_epoch"]),
+                        "created_at_utc": str(arow["created_at_utc"] or ""),
+                        "is_current": False,
+                        "status": st,
+                        "trigger_kind": tkind,
+                        "operator_username": str(arow["operator_username"] or "").strip(),
+                        "_anchor_seq": auto_anchor_by_id.get(rid, _anchor_seq_for_time(float(arow["created_at_epoch"]))),
+                        "_role_order": 1,
+                        "_tie_id": rid,
+                    }
+                )
+
+            # Fallback clarify prompt if clarification_states exists without an outbound_replies row
+            for bid in sorted(batch_ids):
+                cmeta = clarify_by_orig_batch.get(bid)
+                if cmeta is None or ("clarify", bid) in auto_trigger_keys:
+                    continue
+                cprompt = str(cmeta.get("clarify_prompt") or "").strip()
+                if not cprompt:
+                    continue
+                entries.append(
+                    {
+                        "role": "auto",
+                        "seq": None,
+                        "msg_type": "",
+                        "filter_category": "",
+                        "content": cprompt,
+                        "created_at_epoch": float(cmeta["asked_at_epoch"]),
+                        "created_at_utc": str(cmeta["asked_at_utc"]),
+                        "is_current": False,
+                        "status": "sent",
+                        "trigger_kind": "clarify",
+                        "operator_username": "",
+                        "_anchor_seq": max_seq_by_batch.get(bid, _anchor_seq_for_time(float(cmeta["asked_at_epoch"]))),
+                        "_role_order": 1,
+                        "_tie_id": int(cmeta["clarify_id"]),
+                    }
+                )
+
+            # 4) Staff replies from outbound_replies + deduplicated staff_case_messages
+            staff_clauses: list[str] = []
+            staff_params: list[Any] = [account_id, reader_id]
+            if included_seqs:
+                inc_list = sorted(included_seqs)
+                inc_ph = ",".join("?" for _ in inc_list)
+                staff_clauses.append(
+                    f"(trigger_kind = 'staff_dashboard_reply' AND trigger_ref_id IN ({inc_ph}))"
+                )
+                staff_params.extend(inc_list)
+            if case_rows_by_id:
+                valid_cids = sorted(case_rows_by_id)
+                vc_ph = ",".join("?" for _ in valid_cids)
+                staff_clauses.append(
+                    f"(trigger_kind = 'staff_case_reply' AND trigger_ref_id IN ({vc_ph}))"
+                )
+                staff_params.extend(valid_cids)
+
+            sent_staff_dedupe: list[dict[str, Any]] = []
+            if staff_clauses:
+                for srow in self._conn.execute(
+                    f"""
+                    SELECT reply_id, trigger_kind, trigger_ref_id, content,
+                           status, operator_username, created_at_epoch, created_at_utc
+                    FROM outbound_replies
+                    WHERE account_id = ? AND reader_id = ?
+                      AND ({' OR '.join(staff_clauses)})
+                    ORDER BY reply_id ASC
+                    """,
+                    tuple(staff_params),
+                ).fetchall():
+                    content = str(srow["content"] or "").strip()
+                    if not content:
+                        continue
+                    rid = int(srow["reply_id"])
+                    tkind = str(srow["trigger_kind"] or "").strip().lower()
+                    tref = int(srow["trigger_ref_id"]) if srow["trigger_ref_id"] is not None else None
+                    st = str(srow["status"] or "").strip().lower()
+                    if st == "shadow":
+                        continue
+                    op = str(srow["operator_username"] or "").strip()
+                    ts_epoch = float(srow["created_at_epoch"])
+                    anchor = (
+                        tref
+                        if (tkind == "staff_dashboard_reply" and tref is not None)
+                        else _anchor_seq_for_time(ts_epoch)
+                    )
+                    if st == "sent":
+                        sent_staff_dedupe.append(
+                            {"content": content, "op": op, "ts": ts_epoch, "used": False}
+                        )
+                    entries.append(
+                        {
+                            "role": "staff",
+                            "seq": None,
+                            "msg_type": "",
+                            "filter_category": "",
+                            "content": content,
+                            "created_at_epoch": ts_epoch,
+                            "created_at_utc": str(srow["created_at_utc"] or ""),
+                            "is_current": False,
+                            "status": st,
+                            "trigger_kind": tkind,
+                            "operator_username": op,
+                            "_anchor_seq": anchor,
+                            "_role_order": 2,
+                            "_tie_id": rid,
+                        }
+                    )
+
+            for mrow in case_msg_rows:
+                role_raw = str(mrow["sender_role"] or "").strip().lower()
+                if role_raw not in ("staff", "librarian", "admin"):
+                    continue
+                content = str(mrow["content"] or "").strip()
+                if not content:
+                    continue
+                op = str(mrow["operator_username"] or "").strip()
+                ts_epoch = float(mrow["created_at_epoch"])
+                matched_outbound = False
+                for cand in sent_staff_dedupe:
+                    if cand["used"]:
+                        continue
+                    if (
+                        cand["content"] == content
+                        and (not cand["op"] or not op or cand["op"] == op)
+                        and abs(cand["ts"] - ts_epoch) <= 10.0
+                    ):
+                        cand["used"] = True
+                        matched_outbound = True
+                        break
+                if matched_outbound:
+                    continue
+                cid = int(mrow["case_id"])
+                c_meta = case_rows_by_id.get(cid, {})
+                is_close_note = (
+                    str(c_meta.get("status") or "") == "closed"
+                    and str(c_meta.get("resolution_note") or "").strip() == content
+                )
+                entries.append(
+                    {
+                        "role": "staff",
+                        "seq": None,
+                        "msg_type": "",
+                        "filter_category": "",
+                        "content": content,
+                        "created_at_epoch": ts_epoch,
+                        "created_at_utc": str(mrow["created_at_utc"] or ""),
+                        "is_current": False,
+                        "status": "note" if is_close_note else "sent",
+                        "trigger_kind": "staff_case_note" if is_close_note else "staff_case_reply",
+                        "operator_username": op,
+                        "_anchor_seq": _anchor_seq_for_time(ts_epoch),
+                        "_role_order": 2,
+                        "_tie_id": int(mrow["item_id"]),
+                    }
+                )
+
+            entries.sort(
+                key=lambda item: (
+                    float(item["created_at_epoch"]),
+                    int(item["_anchor_seq"]),
+                    int(item["_role_order"]),
+                    int(item["_tie_id"]),
+                )
+            )
+            reader_message_count = sum(1 for item in entries if item["role"] == "reader")
+            if case_info is not None:
+                topic_kind = "staff_case"
+                is_new_topic = reader_message_count <= 1 and not used_clarification
+            elif used_clarification:
+                topic_kind = "clarification"
+                is_new_topic = False
+            elif reader_message_count > 1:
+                topic_kind = "merged_batch"
+                is_new_topic = False
+            else:
+                topic_kind = "single"
+                is_new_topic = True
+
+            cleaned_items: list[dict[str, Any]] = []
+            for item in entries:
+                cleaned_items.append(
+                    {
+                        "role": item["role"],
+                        "seq": item["seq"],
+                        "msg_type": item["msg_type"],
+                        "filter_category": item["filter_category"],
+                        "content": item["content"],
+                        "created_at_utc": item["created_at_utc"],
+                        "is_current": bool(item["is_current"]),
+                        "status": item["status"],
+                        "trigger_kind": item["trigger_kind"],
+                        "operator_username": item["operator_username"],
+                    }
+                )
+            return {
+                "seq": target_seq,
+                "topic_kind": topic_kind,
+                "is_new_topic": is_new_topic,
+                "reader_message_count": reader_message_count,
+                "total_items": len(cleaned_items),
+                "case": case_info,
+                "items": cleaned_items,
+            }
+
     def list_batches(self, *, limit: int = 20, status: str | None = None) -> list[dict[str, Any]]:
         bounded = max(1, min(limit, 200))
         where_sql = "WHERE status = ?" if status else ""

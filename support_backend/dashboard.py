@@ -57,7 +57,13 @@ from .dashboard_flow import (
     build_flow_feed_payload,
     render_flow_radar_panel,
 )
-from .dashboard_inbox import PAGE_SIZE, format_utc8_short, normalize_page_size, render_inbox
+from .dashboard_inbox import (
+    PAGE_SIZE,
+    format_inbox_history_payload,
+    format_utc8_short,
+    normalize_page_size,
+    render_inbox,
+)
 from .dashboard_learned import (
     LEARNED_EXTRA_CSS as _LEARNED_EXTRA_CSS,
     LEARNED_RESULT_NOTICES as _LEARNED_RESULT_NOTICES,
@@ -599,6 +605,162 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}catch(err){location.assign(a.href);}"
     "});"
     "}"
+    "var histDlg=null,histMeta=null,histBody=null,histFootNote=null,histTrigger=null,histReqId=0,histCtrl=null;"
+    "function mkEl(tag,cls,txt){"
+    "var el=document.createElement(tag);"
+    "if(cls)el.className=cls;"
+    "if(txt!==undefined&&txt!==null)el.textContent=String(txt);"
+    "return el;"
+    "}"
+    "function closeHistory(){"
+    "if(histCtrl){try{histCtrl.abort();}catch(err){}histCtrl=null;}"
+    "if(!histDlg)return;"
+    "if(typeof histDlg.close==='function'&&histDlg.open){histDlg.close();}else{histDlg.removeAttribute('open');}"
+    "}"
+    "function ensureHistoryDialog(){"
+    "if(histDlg)return histDlg;"
+    "if(!document.createElement||!document.body)return null;"
+    "var existing=document.getElementById('inbox-history-dialog');"
+    "if(existing){"
+    "histDlg=existing;"
+    "histMeta=existing.querySelector('.inbox-history-meta');"
+    "histBody=existing.querySelector('.inbox-history-body');"
+    "histFootNote=existing.querySelector('.inbox-history-foot-note');"
+    "return histDlg;"
+    "}"
+    "var dlg=mkEl('dialog','inbox-history-dialog');"
+    "dlg.id='inbox-history-dialog';"
+    "dlg.setAttribute('aria-labelledby','inbox-history-title');"
+    "var shell=mkEl('div','inbox-history-shell');"
+    "var head=mkEl('div','inbox-history-head');"
+    "var hMain=mkEl('div','inbox-history-head-main');"
+    "var title=mkEl('h3','inbox-history-title','对话历史记录');"
+    "title.id='inbox-history-title';"
+    "var meta=mkEl('div','inbox-history-meta');"
+    "hMain.appendChild(title);hMain.appendChild(meta);"
+    "var closeX=mkEl('button','inbox-history-close','×');"
+    "closeX.type='button';closeX.setAttribute('aria-label','关闭历史记录');"
+    "closeX.addEventListener('click',closeHistory);"
+    "head.appendChild(hMain);head.appendChild(closeX);"
+    "var body=mkEl('div','inbox-history-body');"
+    "var foot=mkEl('div','inbox-history-foot');"
+    "var fNote=mkEl('span','inbox-history-foot-note');"
+    "var fBtn=mkEl('button','button button--quiet button--xs','关闭');"
+    "fBtn.type='button';"
+    "fBtn.addEventListener('click',closeHistory);"
+    "foot.appendChild(fNote);foot.appendChild(fBtn);"
+    "shell.appendChild(head);shell.appendChild(body);shell.appendChild(foot);"
+    "dlg.appendChild(shell);"
+    "dlg.addEventListener('click',function(ev){if(ev.target===dlg)closeHistory();});"
+    "dlg.addEventListener('close',function(){"
+    "if(histCtrl){try{histCtrl.abort();}catch(err){}histCtrl=null;}"
+    "if(histTrigger&&typeof histTrigger.focus==='function'&&(!document.contains||document.contains(histTrigger))){"
+    "try{histTrigger.focus();}catch(err){}"
+    "}"
+    "});"
+    "document.body.appendChild(dlg);"
+    "histDlg=dlg;histMeta=meta;histBody=body;histFootNote=fNote;"
+    "return histDlg;"
+    "}"
+    "function clearNode(node){if(!node)return;while(node.firstChild)node.removeChild(node.firstChild);}"
+    "function safeTone(t){return t==='good'||t==='ochre'||t==='urgent'||t==='muted'?t:'muted';}"
+    "function renderHistoryData(data){"
+    "clearNode(histMeta);clearNode(histBody);"
+    "if(!data||typeof data!=='object'){"
+    "histBody.appendChild(mkEl('p','inbox-history-state','暂无历史记录。'));"
+    "return;"
+    "}"
+    "if(data.topic_label){"
+    "var topicTone=data.is_new_topic?'muted':(data.topic_kind==='staff_case'?'ochre':'good');"
+    "histMeta.appendChild(mkEl('span','badge '+topicTone,data.topic_label));"
+    "}"
+    "if(data.case&&data.case.status_label){"
+    "histMeta.appendChild(mkEl('span','badge '+safeTone(data.case.status_tone),data.case.status_label));"
+    "}"
+    "if(data.summary_text){histMeta.appendChild(mkEl('span','inbox-history-summary',data.summary_text));}"
+    "var items=Array.isArray(data.items)?data.items:[];"
+    "if(!items.length){"
+    "histBody.appendChild(mkEl('p','inbox-history-state','暂无历史记录。'));"
+    "}else{"
+    "var ol=mkEl('ol','inbox-history-list');"
+    "var curNode=null;"
+    "items.forEach(function(it){"
+    "var role=it.role==='auto'?'auto':(it.role==='staff'?'staff':'reader');"
+    "var st=it.status==='failed'||it.status==='note'||it.status==='sent'?it.status:'';"
+    "var cls='inbox-history-item inbox-history-item--'+role;"
+    "if(st)cls+=' inbox-history-item--'+st;"
+    "if(it.is_current)cls+=' is-current';"
+    "var li=mkEl('li',cls);"
+    "var iHead=mkEl('div','inbox-history-item-head');"
+    "var who=mkEl('div','inbox-history-item-who');"
+    "who.appendChild(mkEl('strong','inbox-history-role',it.role_label||'读者'));"
+    "if(it.sub_label){who.appendChild(mkEl('span','badge '+safeTone(it.badge_tone),it.sub_label));}"
+    "if(it.is_current){who.appendChild(mkEl('span','badge inbox-history-current-badge','当前消息'));curNode=li;}"
+    "var tm=mkEl('time','inbox-history-time',it.time_short||'');"
+    "if(it.time_full)tm.setAttribute('title',it.time_full);"
+    "iHead.appendChild(who);iHead.appendChild(tm);"
+    "var txt=mkEl('p','inbox-history-item-body',it.content||'');"
+    "li.appendChild(iHead);li.appendChild(txt);"
+    "ol.appendChild(li);"
+    "});"
+    "histBody.appendChild(ol);"
+    "if(data.is_new_topic){"
+    "histBody.appendChild(mkEl('p','inbox-history-empty-hint','此消息属于新话题，无更早关联历史记录。'));"
+    "}"
+    "if(curNode&&typeof curNode.scrollIntoView==='function'){"
+    "try{curNode.scrollIntoView({block:'nearest'});}catch(err){}"
+    "}"
+    "}"
+    "if(histFootNote){"
+    "if(data.case&&data.case.case_id){"
+    "histFootNote.textContent='关联工单 #'+data.case.case_id+' · '+(data.case.case_kind_label||'工单')+' · '+(data.case.status_label||'');"
+    "}else if(data.is_new_topic){"
+    "histFootNote.textContent='独立新话题';"
+    "}else{"
+    "histFootNote.textContent='按时间顺序展示该话题全部历史记录';"
+    "}"
+    "}"
+    "}"
+    "function openInboxHistory(seq,triggerEl){"
+    "var seqNum=parseInt(String(seq||''),10);"
+    "if(!isFinite(seqNum)||seqNum<1)return;"
+    "var dlg=ensureHistoryDialog();"
+    "if(!dlg)return;"
+    "histTrigger=triggerEl||null;"
+    "clearNode(histMeta);clearNode(histBody);"
+    "if(histFootNote)histFootNote.textContent='';"
+    "histBody.appendChild(mkEl('p','inbox-history-state','正在加载历史记录…'));"
+    "if(typeof dlg.showModal==='function'){if(!dlg.open)dlg.showModal();}else{dlg.setAttribute('open','');}"
+    "histReqId+=1;var myHId=histReqId;"
+    "if(histCtrl){try{histCtrl.abort();}catch(err){}}"
+    "histCtrl=window.AbortController?new AbortController():null;"
+    "var opts={credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}};"
+    "if(histCtrl)opts.signal=histCtrl.signal;"
+    "fetch('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/history',opts)"
+    ".then(function(res){"
+    "if(res.status===404){return {__err:'未找到该消息的历史记录（可能已超过 7 天留存期）。'};}"
+    "if(res.status===401||res.status===403){return {__err:'登录状态已过期，请刷新页面后重试。'};}"
+    "if(!res.ok)throw new Error('http '+res.status);"
+    "return res.json();"
+    "})"
+    ".then(function(data){"
+    "if(myHId!==histReqId)return;"
+    "if(data&&data.__err){clearNode(histBody);histBody.appendChild(mkEl('p','inbox-history-state',data.__err));return;}"
+    "renderHistoryData(data);"
+    "})"
+    ".catch(function(err){"
+    "if(err&&err.name==='AbortError')return;"
+    "if(myHId!==histReqId)return;"
+    "clearNode(histBody);"
+    "var box=mkEl('div','inbox-history-error');"
+    "box.appendChild(mkEl('p','inbox-history-state','历史记录加载失败，请稍后重试。'));"
+    "var retry=mkEl('button','button button--quiet button--xs','重新加载');"
+    "retry.type='button';"
+    "retry.addEventListener('click',function(){openInboxHistory(seqNum,histTrigger);});"
+    "box.appendChild(retry);"
+    "histBody.appendChild(box);"
+    "});"
+    "}"
     "if(ib)ib.addEventListener('click',function(e){"
     "var fillBtn=e.target&&e.target.closest?e.target.closest('button[data-fill-shadow]'):null;"
     "if(fillBtn&&ib.contains(fillBtn)){"
@@ -611,7 +773,24 @@ _LIBRARIAN_TABS_SCRIPT = (
     "return;"
     "}"
     "var a=e.target&&e.target.closest?e.target.closest('a[data-inbox-filter],.inbox-paging a[href]'):null;"
-    "if(!a||!ib.contains(a))return;"
+    "if(!a||!ib.contains(a)){"
+    "var hBtn=e.target&&e.target.closest?e.target.closest('button[data-inbox-history-seq]'):null;"
+    "if(hBtn&&ib.contains(hBtn)){"
+    "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
+    "e.preventDefault();"
+    "openInboxHistory(hBtn.getAttribute('data-inbox-history-seq'),hBtn);"
+    "return;"
+    "}"
+    "var hRow=e.target&&e.target.closest?e.target.closest('li.case-row--compact[data-inbox-seq]'):null;"
+    "if(hRow&&ib.contains(hRow)){"
+    "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
+    "if(e.target.closest('a,button,summary,details,form,input,textarea,select,label,.inbox-reply-details,.shadow-send-details,.inbox-auto-reply-actions'))return;"
+    "var selText=window.getSelection?String(window.getSelection()):'';"
+    "if(selText&&selText.trim())return;"
+    "openInboxHistory(hRow.getAttribute('data-inbox-seq'),hRow.querySelector('button[data-inbox-history-seq]')||hRow);"
+    "}"
+    "return;"
+    "}"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
     "e.preventDefault();"
     "var isFilter=a.hasAttribute('data-inbox-filter');"
@@ -4007,6 +4186,35 @@ def create_dashboard_router(
                 path="/dashboard/",
             )
         return resp
+
+    @router.get("/dashboard/librarian/inbox/{event_seq}/history")
+    async def librarian_inbox_history(request: Request, event_seq: int) -> Response:
+        principal, error = await _auth(
+            request,
+            required_permission=PERM_VIEW_WORKBENCH,
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
+            return JSONResponse(
+                {"error": "invalid_event_seq"},
+                status_code=400,
+                headers=_SECURITY_HEADERS,
+            )
+        raw_history = await asyncio.to_thread(store.get_inbox_message_history, event_seq)
+        if raw_history is None:
+            return JSONResponse(
+                {"error": "not_found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(
+            format_inbox_history_payload(raw_history),
+            headers=_SECURITY_HEADERS,
+        )
 
     @router.get("/dashboard/librarian/inbox-fragment")
     async def librarian_inbox_fragment(request: Request) -> Response:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from .db import SupportStore
 from .shared import escape_html
@@ -96,6 +97,175 @@ def _format_reply_hm(raw_stamp: object) -> str:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(_SHANGHAI).strftime("%H:%M")
+
+
+_CASE_KIND_LABELS = {
+    "staff_todo": "待办工单",
+    "emergency": "紧急工单",
+    "feedback": "意见反馈",
+    "staff_action": "人工跟进",
+}
+_CASE_STATUS_LABELS = {
+    "open": ("待回复", "ochre"),
+    "replied": ("已处理 · 等待读者", "good"),
+    "closed": ("已结案", "muted"),
+}
+
+
+def _format_utc8_pair(raw_stamp: object) -> tuple[str, str]:
+    """Return ``(MM-DD HH:MM, YYYY-MM-DD HH:MM UTC+8)`` for an ISO timestamp."""
+    text = str(raw_stamp or "").strip()
+    if not text:
+        return ("", "")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return (text, text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    local = parsed.astimezone(_SHANGHAI)
+    return (local.strftime("%m-%d %H:%M"), local.strftime("%Y-%m-%d %H:%M UTC+8"))
+
+
+def format_inbox_history_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Enrich ``SupportStore.get_inbox_message_history`` output with UI labels and UTC+8 timestamps."""
+    seq = _safe_int(raw.get("seq"), 0)
+    topic_kind = str(raw.get("topic_kind") or "single").strip().lower()
+    is_new_topic = bool(raw.get("is_new_topic", True))
+    reader_count = max(0, _safe_int(raw.get("reader_message_count"), 0))
+
+    raw_case = raw.get("case")
+    case_out: dict[str, Any] | None = None
+    if isinstance(raw_case, Mapping):
+        cid = _safe_int(raw_case.get("case_id"), 0)
+        ckind = str(raw_case.get("case_kind") or "staff_todo").strip().lower()
+        cstatus = str(raw_case.get("status") or "open").strip().lower()
+        status_label, status_tone = _CASE_STATUS_LABELS.get(cstatus, (cstatus or "待处理", "muted"))
+        case_out = {
+            "case_id": cid,
+            "case_kind": ckind,
+            "case_kind_label": _CASE_KIND_LABELS.get(ckind, "工单"),
+            "status": cstatus,
+            "status_label": status_label,
+            "status_tone": status_tone,
+            "closed_by": str(raw_case.get("closed_by") or "").strip(),
+            "resolution_note": str(raw_case.get("resolution_note") or "").strip(),
+        }
+
+    raw_items = raw.get("items")
+    src_items = (
+        raw_items
+        if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes))
+        else ()
+    )
+    items_out: list[dict[str, Any]] = []
+    for entry in src_items:
+        if not isinstance(entry, Mapping):
+            continue
+        role = str(entry.get("role") or "reader").strip().lower()
+        content = str(entry.get("content") or "").strip()
+        time_short, time_full = _format_utc8_pair(entry.get("created_at_utc"))
+        status = str(entry.get("status") or "").strip().lower()
+        if status == "shadow":
+            continue
+        op = str(entry.get("operator_username") or "").strip()
+        is_current = bool(entry.get("is_current", False))
+        entry_seq = _safe_int(entry.get("seq"), 0) if entry.get("seq") is not None else None
+
+        role_label = "读者"
+        sub_label = ""
+        badge_tone = ""
+
+        if role == "reader":
+            cat = str(entry.get("filter_category") or "").strip().lower()
+            mtype = str(entry.get("msg_type") or "").strip().lower()
+            if cat == "gray_enroll":
+                sub_label = "灰度入组消息"
+                badge_tone = "muted"
+                content = "灰度入组消息，内容不展示"
+            elif cat == "emergency":
+                sub_label = "紧急消息"
+                badge_tone = "urgent"
+                if not content:
+                    content = "[紧急消息]"
+            elif mtype and mtype != "text":
+                type_label = _NON_TEXT_TYPES.get(mtype, "其他消息")
+                sub_label = type_label
+                badge_tone = "muted"
+                if not content:
+                    content = f"[{type_label}]"
+            elif not content:
+                content = "[空消息]"
+        elif role == "auto":
+            tkind = str(entry.get("trigger_kind") or "").strip().lower()
+            sub_label = _AUTO_REPLY_KIND_LABELS.get(tkind, "智能回复")
+            if status == "failed":
+                role_label = "智能客服（发送失败）"
+                badge_tone = "urgent"
+            else:
+                role_label = f"智能客服（{op} 确认实发）" if op else "智能客服"
+                badge_tone = "ochre" if tkind in _HANDOFF_TRIGGER_KINDS else "good"
+        else:
+            role_label = f"馆员 ({op})" if op else "馆员"
+            if status == "failed":
+                sub_label = "发送失败"
+                badge_tone = "urgent"
+            elif status == "note":
+                sub_label = "结案备注"
+                badge_tone = "muted"
+            else:
+                sub_label = "人工回复"
+                badge_tone = "good"
+
+        if not content:
+            continue
+        items_out.append(
+            {
+                "role": role,
+                "role_label": role_label,
+                "sub_label": sub_label,
+                "badge_tone": badge_tone,
+                "content": content,
+                "time_short": time_short,
+                "time_full": time_full,
+                "seq": entry_seq,
+                "is_current": is_current,
+                "status": status,
+            }
+        )
+
+    total_items = len(items_out)
+    if is_new_topic:
+        topic_label = f"新话题 · 工单 #{case_out['case_id']}" if case_out else "新话题"
+        summary_text = (
+            "新话题 · 仅此 1 条历史记录"
+            if total_items <= 1
+            else f"新话题 · 1 条读者消息（含回复共 {total_items} 条）"
+        )
+    elif topic_kind == "staff_case" and case_out:
+        topic_label = f"工单 #{case_out['case_id']} 对话"
+        summary_text = f"共 {reader_count} 条读者消息 · {total_items} 条记录"
+    elif topic_kind == "clarification":
+        topic_label = "澄清续聊对话"
+        summary_text = f"共 {reader_count} 条读者消息 · {total_items} 条记录"
+    elif topic_kind == "merged_batch":
+        topic_label = "连续消息合批"
+        summary_text = f"共 {reader_count} 条读者消息 · {total_items} 条记录"
+    else:
+        topic_label = "历史记录"
+        summary_text = f"共 {reader_count} 条读者消息 · {total_items} 条记录"
+
+    return {
+        "seq": seq,
+        "topic_kind": topic_kind,
+        "topic_label": topic_label,
+        "is_new_topic": is_new_topic,
+        "reader_message_count": reader_count,
+        "total_items": total_items,
+        "summary_text": summary_text,
+        "case": case_out,
+        "items": items_out,
+    }
 
 
 def format_utc8_short(raw_stamp: object) -> str:
@@ -559,11 +729,21 @@ def render_inbox(
             else ""
         )
 
+        seq = _safe_int(row.get("seq"), 0)
         auto_attr = "1" if is_auto_replied else "0"
+        seq_attr = f' data-inbox-seq="{seq}"' if seq > 0 else ""
+        if seq > 0:
+            text_html = (
+                f'<button type="button" class="inbox-text inbox-text--trigger" '
+                f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
+                f'title="{escape_html(content)}">{badge_html}{escape_html(content)}</button>'
+            )
+        else:
+            text_html = f'<p class="inbox-text" title="{escape_html(content)}">{badge_html}{escape_html(content)}</p>'
         items.append(
-            f'<li class="case-row case-row--compact" data-auto-replied="{auto_attr}">'
+            f'<li class="case-row case-row--compact" data-auto-replied="{auto_attr}"{seq_attr}>'
             f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">{escape_html(short_time)}</time>'
-            f'<p class="inbox-text" title="{escape_html(content)}">{badge_html}{escape_html(content)}</p>'
+            f"{text_html}"
             f"{state_html}"
             f"{reply_logs_html}"
             f"{reply_control_html}"
