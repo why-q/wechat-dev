@@ -31,12 +31,17 @@
 - **AI 生成与合并**：支持新建（`create`）或并入已有同类模板（`merge`，展示新旧 Diff）。
 - **双审门控**：发布前依次通过确定性护栏（别名冲突、单字泛化词、手机号/邮箱/学号/个案措辞检查）+ 独立 AI 审核器复核；同时以 `asyncio.Lock` 与 `preset_drafts` 乐观锁防止并发覆盖或绕过驳回。
 
-## 4. 浏览器桌面通知与实时提醒（`notifications.py`）
+## 4. 浏览器桌面通知与分级提醒（`notifications.py`）
 
-- **增量轮询接口**：`GET /dashboard/notifications/poll`（要求管理员或 `view_workbench`，严格脱敏不返回 OpenID/`account_id`），同时跟踪两路游标：
-  1. **人工回复提醒**（`after_id` -> `staff_case_messages.item_id`）：仅推送仍为 `open` 的读者消息，自动归类「紧急事项 / 智能客服兜底 / 需人工跟进 / 读者追问 / 待人工回复」。
-  2. **服务宕机告警**（`after_monitor_id` -> `monitor_alerts`）：仅在内置依赖首次转入 `down` 且无备用模型候选兜底时触发，跳转 `/dashboard/admin/monitor`。
-- **前端体验**：侧边栏常驻通知开关与测试按钮；支持 `Notification` API 时弹窗（紧急项 `requireInteraction: true`），不支持或被拒时降级为页内 Toast 与侧边栏待办角标；通过 `localStorage` + `tag` 实现多标签去重与游标防倒退，点击直达对应工单并自动展开。
+- **增量轮询接口**：`GET /dashboard/notifications/poll`（要求管理员或 `view_workbench`，严格脱敏不返回 OpenID/`account_id`，灰度入组口令内容脱敏），同时跟踪三路游标：
+  1. **全部读者消息**（`after_inbound_id` -> `inbound_events.seq`，仅在 Level 1 时携带请求）：返回剔除微信菜单等 `event` 推送的真实读者来信，用于 Level 1 全量提醒并直达 `/dashboard/librarian?view=inbox#inbox-{seq}`。
+  2. **人工回复提醒**（`after_id` -> `staff_case_messages.item_id`）：仅推送仍为 `open` 的读者消息，自动归类「紧急事项 / 智能客服兜底 / 需人工跟进 / 读者追问 / 待人工回复」。
+  3. **服务宕机告警**（`after_monitor_id` -> `monitor_alerts`）：仅在内置依赖首次转入 `down` 且无备用模型候选兜底时触发，跳转 `/dashboard/admin/monitor`。
+- **三级提醒频率设置**（侧边栏常驻切换，按浏览器 `localStorage` 持久化并跨标签实时同步，同时控制桌面通知与页内 Toast）：
+  - **Level 1（`L1 全部`）**：只要有读者新消息进来就提醒（含自动回复、人工工单、紧急事项与服务不可用；同轮询已命中工单的消息自动去重不重复弹窗）。
+  - **Level 2（`L2 人工`，默认）**：仅在智能客服兜底、需人工跟进、读者追问、紧急事项或服务不可用时提醒；不轮询普通来信明细。
+  - **Level 3（`L3 紧急`）**：仅提醒紧急求助私信与内置依赖服务不可用；常规人工工单静默更新侧栏待办角标与工作台自动刷新，不弹窗打扰。
+- **前端体验**：侧边栏常驻通知开关、测试按钮与三级选择器；支持 `Notification` API 时弹窗（紧急项 `requireInteraction: true`），不支持或被拒时降级为页内 Toast 与侧边栏待办角标；放宽提醒等级（如 `L2/L3 -> L1`、`L3 -> L2`）时立即重锚游标防补弹历史消息，并通过 `localStorage` + `tag` 实现多标签去重与游标防倒退，点击直达对应工单或私信锚点。
 
 ## 5. 实时消息分流航图（`dashboard_flow.py`）
 

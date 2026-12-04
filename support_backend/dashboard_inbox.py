@@ -731,6 +731,7 @@ def render_inbox(
 
         seq = _safe_int(row.get("seq"), 0)
         auto_attr = "1" if is_auto_replied else "0"
+        id_attr = f' id="inbox-{seq}"' if seq > 0 else ""
         seq_attr = f' data-inbox-seq="{seq}"' if seq > 0 else ""
         if seq > 0:
             text_html = (
@@ -741,7 +742,7 @@ def render_inbox(
         else:
             text_html = f'<p class="inbox-text" title="{escape_html(content)}">{badge_html}{escape_html(content)}</p>'
         items.append(
-            f'<li class="case-row case-row--compact" data-auto-replied="{auto_attr}"{seq_attr}>'
+            f'<li class="case-row case-row--compact"{id_attr} data-auto-replied="{auto_attr}"{seq_attr}>'
             f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">{escape_html(short_time)}</time>'
             f"{text_html}"
             f"{state_html}"

@@ -4087,6 +4087,18 @@ def create_dashboard_router(
             if after_monitor_id < 0 or after_monitor_id > _MAX_SQLITE_INTEGER:
                 return _plain_error(400, "invalid monitor cursor")
 
+        after_inb_values = request.query_params.getlist("after_inbound_id")
+        if len(after_inb_values) > 1:
+            return _plain_error(400, "invalid inbound cursor")
+        after_inbound_id: int | None = None
+        if after_inb_values and after_inb_values[0].strip() != "":
+            try:
+                after_inbound_id = int(after_inb_values[0].strip())
+            except ValueError:
+                return _plain_error(400, "invalid inbound cursor")
+            if after_inbound_id < 0 or after_inbound_id > _MAX_SQLITE_INTEGER:
+                return _plain_error(400, "invalid inbound cursor")
+
         payload = await asyncio.to_thread(
             store.poll_manual_reply_notifications,
             after_id=after_id,
@@ -4096,9 +4108,17 @@ def create_dashboard_router(
             store.poll_service_down_notifications,
             after_check_id=after_monitor_id,
         )
+        inb_payload = await asyncio.to_thread(
+            store.poll_inbound_message_notifications,
+            after_seq=after_inbound_id,
+            limit=limit,
+        )
         payload["monitor_latest_id"] = mon_payload["latest_check_id"]
         payload["monitor_has_more"] = mon_payload["has_more"]
         payload["monitor_alerts"] = mon_payload["items"]
+        payload["inbound_latest_id"] = inb_payload["latest_seq"]
+        payload["inbound_has_more"] = inb_payload["has_more"]
+        payload["inbound_items"] = inb_payload["items"]
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian")

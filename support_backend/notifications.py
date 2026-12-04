@@ -36,6 +36,42 @@ FOLLOWUP_STAGE_PATHS: Final[frozenset[str]] = frozenset(
 NOTIFICATION_POLL_PATH: Final[str] = "/dashboard/notifications/poll"
 NOTIFICATION_ICON_PATH: Final[str] = "/dashboard/static/assets/stu-logo-color.png"
 
+NOTIFICATION_LEVEL_ALL: Final[int] = 1
+NOTIFICATION_LEVEL_MANUAL: Final[int] = 2
+NOTIFICATION_LEVEL_EMERGENCY: Final[int] = 3
+DEFAULT_NOTIFICATION_LEVEL: Final[int] = NOTIFICATION_LEVEL_MANUAL
+
+NOTIFICATION_LEVELS: Final[tuple[tuple[int, str, str, str], ...]] = (
+    (
+        NOTIFICATION_LEVEL_ALL,
+        "L1 全部",
+        "全部消息",
+        "Level 1（全部消息）：只要有读者新消息进来就提醒（含自动回复、人工工单、紧急与宕机）",
+    ),
+    (
+        NOTIFICATION_LEVEL_MANUAL,
+        "L2 人工",
+        "需人工",
+        "Level 2（需人工，默认）：仅在兜底、需人工跟进、读者追问、紧急事项或服务不可用时提醒",
+    ),
+    (
+        NOTIFICATION_LEVEL_EMERGENCY,
+        "L3 紧急",
+        "仅紧急",
+        "Level 3（仅紧急）：仅在紧急求助私信或内置依赖服务不可用时提醒",
+    ),
+)
+
+_NON_TEXT_INBOUND_LABELS: Final[dict[str, str]] = {
+    "image": "图片消息",
+    "voice": "语音消息",
+    "video": "视频消息",
+    "shortvideo": "短视频消息",
+    "location": "位置消息",
+    "link": "链接消息",
+    "file": "文件消息",
+}
+
 _BELL_ICON_SVG: Final[str] = (
     '<svg class="notif-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" '
     'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -43,6 +79,33 @@ _BELL_ICON_SVG: Final[str] = (
     '<path d="M6.6 13.2a1.5 1.5 0 0 0 2.8 0"/>'
     "</svg>"
 )
+
+
+def normalize_notification_level(value: object) -> int:
+    """Normalize notification level to 1 (all), 2 (manual, default), or 3 (emergency only)."""
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_NOTIFICATION_LEVEL
+    if parsed in (NOTIFICATION_LEVEL_ALL, NOTIFICATION_LEVEL_MANUAL, NOTIFICATION_LEVEL_EMERGENCY):
+        return parsed
+    return DEFAULT_NOTIFICATION_LEVEL
+
+
+def should_notify_for_level(*, level: object, item_kind: str, reason_code: str = "") -> bool:
+    """Return whether an alert item should fire at the selected notification level."""
+    lv = normalize_notification_level(level)
+    kind = (item_kind or "").strip().lower()
+    reason = (reason_code or "").strip().lower()
+    if kind == "monitor_alert":
+        return True
+    if kind == "manual_reply":
+        if lv == NOTIFICATION_LEVEL_EMERGENCY:
+            return reason == "emergency"
+        return True
+    if kind == "inbound_message":
+        return lv == NOTIFICATION_LEVEL_ALL
+    return False
 
 
 def classify_notification_reason(
@@ -73,30 +136,72 @@ def truncate_notification_text(text: str, *, limit: int = 120) -> str:
     return f"{cleaned[: max(1, limit - 1)]}…"
 
 
+def classify_inbound_notification(
+    *,
+    msg_type: str = "text",
+    filter_category: str = "",
+    content: str = "",
+) -> tuple[str, str, str]:
+    """Return (reason_code, reason_label, preview_text) for a Level-1 inbound message alert."""
+    mtype = (msg_type or "").strip().lower()
+    cat = (filter_category or "").strip().lower()
+    raw_content = str(content or "").strip()
+    if cat == "gray_enroll":
+        return ("gray_enroll", "灰度入组", "灰度入组消息，内容不展示")
+    if cat == "emergency":
+        return ("emergency", "紧急私信", truncate_notification_text(raw_content or "[紧急消息]", limit=120))
+    if cat == "feedback":
+        return ("feedback", "意见反馈", truncate_notification_text(raw_content or "[意见反馈]", limit=120))
+    if mtype and mtype != "text":
+        type_label = _NON_TEXT_INBOUND_LABELS.get(mtype, "其他消息")
+        return ("media", type_label, truncate_notification_text(raw_content or f"[{type_label}]", limit=120))
+    if cat == "greeting":
+        return ("greeting", "读者问候", truncate_notification_text(raw_content or "[空消息]", limit=120))
+    return ("inbound", "新私信", truncate_notification_text(raw_content or "[空消息]", limit=120))
+
+
 def build_case_target_url(case_id: int) -> str:
     """Build a librarian workbench URL that auto-pages to the target case anchor."""
     cid = int(case_id)
     return f"/dashboard/librarian?view=cases&focus_case={cid}#case-{cid}"
 
 
+def build_inbox_target_url(event_seq: int) -> str:
+    """Build a librarian inbox URL anchored to a specific inbound message."""
+    seq = int(event_seq)
+    return f"/dashboard/librarian?view=inbox#inbox-{seq}"
+
+
 def render_notification_sidebar_control(*, open_count: int = 0, emergency_count: int = 0) -> str:
-    """Render the Reading Room sidebar notification toggle & test control."""
+    """Render the Reading Room sidebar notification toggle, test button, and 3-level filter."""
     safe_open = max(0, int(open_count))
     safe_emg = max(0, int(emergency_count))
+    level_buttons = "".join(
+        f'<button type="button" class="notif-level-btn" data-notif-level="{lv}" '
+        f'aria-pressed="{"true" if lv == DEFAULT_NOTIFICATION_LEVEL else "false"}" '
+        f'title="{html.escape(desc, quote=True)}">{html.escape(short_label)}</button>'
+        for lv, short_label, _name, desc in NOTIFICATION_LEVELS
+    )
     return (
         '<div class="notif-bar" id="dashboard-notif-bar" '
         f'data-poll-url="{html.escape(NOTIFICATION_POLL_PATH, quote=True)}" '
         f'data-icon-url="{html.escape(NOTIFICATION_ICON_PATH, quote=True)}" '
         f'data-initial-open="{safe_open}" data-initial-emergency="{safe_emg}" '
+        f'data-level="{DEFAULT_NOTIFICATION_LEVEL}" '
         'data-state="checking">'
+        '<div class="notif-bar-head">'
         '<button type="button" class="notif-toggle-btn" id="dashboard-notif-toggle" '
-        'aria-pressed="false" title="开启浏览器桌面通知，在私信兜底或需人工回复时提醒">'
+        'aria-pressed="false" title="开启浏览器桌面通知，可按下方等级控制提醒范围">'
         '<span class="notif-dot" aria-hidden="true"></span>'
         f"{_BELL_ICON_SVG}"
         '<span class="notif-label" id="dashboard-notif-label">浏览器通知</span>'
         "</button>"
         '<button type="button" class="notif-test-btn" id="dashboard-notif-test" '
         'title="发送一条测试浏览器通知" hidden>测试</button>'
+        "</div>"
+        '<div class="notif-levels" id="dashboard-notif-levels" role="group" aria-label="提醒等级设置">'
+        f"{level_buttons}"
+        "</div>"
         "</div>"
     )
 
@@ -173,24 +278,41 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var toggleBtn=document.getElementById('dashboard-notif-toggle');"
     "var labelEl=document.getElementById('dashboard-notif-label');"
     "var testBtn=document.getElementById('dashboard-notif-test');"
+    "var levelsBox=document.getElementById('dashboard-notif-levels');"
     "var toastBox=document.getElementById('dashboard-notif-toasts');"
     "var navBadge=document.querySelector('[data-notif-open-badge]');"
     "var pollUrl=bar.getAttribute('data-poll-url')||'/dashboard/notifications/poll';"
     "var iconUrl=bar.getAttribute('data-icon-url')||'/dashboard/static/assets/stu-logo-color.png';"
     "var ENABLED_KEY='library_dashboard_notif_enabled_v1';"
+    "var LEVEL_KEY='library_dashboard_notif_level_v1';"
     "var CURSOR_KEY='library_dashboard_notif_cursor_v1';"
     "var MON_CURSOR_KEY='library_dashboard_monitor_cursor_v1';"
+    "var INB_CURSOR_KEY='library_dashboard_notif_inbound_cursor_v1';"
+    "var LEVEL_META={"
+    "'1':{short:'L1 全部',name:'Level 1（全部消息）',desc:'只要有读者新消息进来就提醒（含自动回复、人工工单、紧急与宕机）'},"
+    "'2':{short:'L2 人工',name:'Level 2（需人工）',desc:'仅在兜底、需人工跟进、读者追问、紧急事项或服务不可用时提醒'},"
+    "'3':{short:'L3 紧急',name:'Level 3（仅紧急）',desc:'仅在紧急求助私信或内置依赖服务不可用时提醒'}"
+    "};"
     "var baseTitle=document.title;"
     "var pollTimer=null;"
     "var lastPollAt=0;"
     "var stopped=false;"
     "var inFlight=false;"
+    "var needInbBootstrap=false;"
+    "var needManualBootstrap=false;"
     "function readStore(k){try{return window.localStorage?window.localStorage.getItem(k):null;}catch(e){return null;}}"
     "function writeStore(k,v){try{if(window.localStorage)window.localStorage.setItem(k,String(v));}catch(e){}}"
-    "function readCursor(){var raw=readStore(CURSOR_KEY);if(raw===null||raw==='')return null;var n=parseInt(raw,10);return (isFinite(n)&&n>=0)?n:null;}"
-    "function readMonCursor(){var raw=readStore(MON_CURSOR_KEY);if(raw===null||raw==='')return null;var n=parseInt(raw,10);return (isFinite(n)&&n>=0)?n:null;}"
+    "function removeStore(k){try{if(!window.localStorage)return;if(typeof window.localStorage.removeItem==='function'){window.localStorage.removeItem(k);}else{window.localStorage.setItem(k,'');}}catch(e){}}"
+    "function readIntCursor(k){var raw=readStore(k);if(raw===null||raw==='')return null;var n=parseInt(raw,10);return (isFinite(n)&&n>=0)?n:null;}"
+    "function readCursor(){return readIntCursor(CURSOR_KEY);}"
+    "function readMonCursor(){return readIntCursor(MON_CURSOR_KEY);}"
+    "function readInbCursor(){return readIntCursor(INB_CURSOR_KEY);}"
+    "function normalizeLevel(raw){var s=String(raw||'').trim();return (s==='1'||s==='2'||s==='3')?s:'2';}"
+    "function readLevel(){return normalizeLevel(readStore(LEVEL_KEY));}"
     "var cursor=readCursor();"
     "var monCursor=readMonCursor();"
+    "var inbCursor=readInbCursor();"
+    "var level=readLevel();"
     "function isBrowserSupported(){"
     "return (typeof window!=='undefined'&&'Notification' in window&&typeof window.Notification==='function'&&window.isSecureContext!==false);"
     "}"
@@ -207,14 +329,25 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "}"
     "document.title=oc>0?('('+oc+' 待回复) '+baseTitle):baseTitle;"
     "}"
+    "function renderLevelState(){"
+    "level=readLevel();"
+    "bar.setAttribute('data-level',level);"
+    "if(!levelsBox||typeof levelsBox.querySelectorAll!=='function')return;"
+    "var btns=levelsBox.querySelectorAll('[data-notif-level]');"
+    "for(var i=0;i<btns.length;i++){"
+    "var lv=btns[i].getAttribute('data-notif-level');"
+    "btns[i].setAttribute('aria-pressed',lv===level?'true':'false');"
+    "}"
+    "}"
     "function renderBarState(){"
     "if(!toggleBtn||!labelEl)return;"
+    "var meta=LEVEL_META[level]||LEVEL_META['2'];"
     "if(!isBrowserSupported()){"
     "bar.setAttribute('data-state','unsupported');"
     "labelEl.textContent='不支持通知';"
     "toggleBtn.disabled=true;"
     "toggleBtn.setAttribute('aria-pressed','false');"
-    "toggleBtn.title='当前浏览器或上下文不支持桌面通知，仍将显示页内提醒';"
+    "toggleBtn.title='当前浏览器或上下文不支持桌面通知，仍将按 '+meta.name+' 显示页内提醒';"
     "if(testBtn)testBtn.hidden=true;"
     "return;"
     "}"
@@ -224,25 +357,25 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "bar.setAttribute('data-state','denied');"
     "labelEl.textContent='通知已拦截';"
     "toggleBtn.setAttribute('aria-pressed','false');"
-    "toggleBtn.title='浏览器已阻止本站通知，请在地址栏站点权限中允许通知；页内提醒仍正常生效';"
+    "toggleBtn.title='浏览器已阻止本站通知，请在地址栏站点权限中允许通知；页内提醒仍按 '+meta.name+' 生效';"
     "if(testBtn)testBtn.hidden=true;"
     "}else if(perm==='granted'&&isUserEnabled()){"
     "bar.setAttribute('data-state','enabled');"
     "labelEl.textContent='通知已开启';"
     "toggleBtn.setAttribute('aria-pressed','true');"
-    "toggleBtn.title='已开启浏览器通知，点击可暂时静音';"
+    "toggleBtn.title='已开启浏览器通知（'+meta.name+'），点击可暂时静音';"
     "if(testBtn)testBtn.hidden=false;"
     "}else if(perm==='granted'){"
     "bar.setAttribute('data-state','muted');"
     "labelEl.textContent='通知已暂停';"
     "toggleBtn.setAttribute('aria-pressed','false');"
-    "toggleBtn.title='点击恢复浏览器通知提醒';"
+    "toggleBtn.title='点击恢复浏览器通知提醒（当前 '+meta.name+'）';"
     "if(testBtn)testBtn.hidden=false;"
     "}else{"
     "bar.setAttribute('data-state','default');"
     "labelEl.textContent='开启通知';"
     "toggleBtn.setAttribute('aria-pressed','false');"
-    "toggleBtn.title='点击授权浏览器通知，兜底或需人工回复私信将即时提醒';"
+    "toggleBtn.title='点击授权浏览器通知（当前 '+meta.name+'）';"
     "if(testBtn)testBtn.hidden=true;"
     "}"
     "}"
@@ -268,7 +401,7 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var norm=normalizeCaseUrl(targetUrl,null);"
     "try{"
     "var u=new URL(norm,window.location.href);"
-    "if(u.pathname===window.location.pathname&&u.hash&&/^#case-\\d+$/.test(u.hash)&&!document.getElementById(u.hash.slice(1))){"
+    "if(u.pathname===window.location.pathname&&u.hash&&/^#(case|inbox)-\\d+$/.test(u.hash)&&!document.getElementById(u.hash.slice(1))){"
     "u.searchParams.set('r',String(Date.now()));"
     "window.location.href=u.toString();"
     "return;"
@@ -300,11 +433,12 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "if(!toastBox)return;"
     "while(toastBox.children.length>=4){toastBox.removeChild(toastBox.firstChild);}"
     "var card=document.createElement('div');"
-    "card.className='notif-toast'+(opts.urgent?' notif-toast--urgent':(opts.kind==='fallback'?' notif-toast--fallback':''));"
+    "var toneCls=opts.urgent?' notif-toast--urgent':(opts.kind==='fallback'?' notif-toast--fallback':(opts.kind==='inbound'?' notif-toast--inbound':''));"
+    "card.className='notif-toast'+toneCls;"
     "var head=document.createElement('div');"
     "head.className='notif-toast-head';"
     "var badge=document.createElement('span');"
-    "badge.className=opts.urgent?'badge urgent':(opts.kind==='fallback'?'badge ochre':'badge good');"
+    "badge.className=opts.urgent?'badge urgent':(opts.kind==='fallback'?'badge ochre':(opts.kind==='inbound'?'badge teal':'badge good'));"
     "badge.textContent=opts.badgeText||'人工回复提醒';"
     "head.appendChild(badge);"
     "if(opts.timeText){"
@@ -368,6 +502,28 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "showToast({urgent:hasUrgent,kind:lead.reason_code,badgeText:(hasUrgent?'含紧急事项':'待人工回复'),timeText:lead.created_hm||'',title:title,body:body,targetUrl:target});"
     "}"
     "}"
+    "function notifyInboundItems(items){"
+    "if(!Array.isArray(items)||!items.length)return;"
+    "var latest=items[items.length-1];"
+    "var hasUrgent=items.some(function(x){return x&&x.reason_code==='emergency';});"
+    "if(items.length===1){"
+    "var it=items[0];"
+    "var rLabel=it.reason_label||'新私信';"
+    "var isEmg=it.reason_code==='emergency';"
+    "var title='【'+rLabel+'】收到读者消息';"
+    "var body=(it.received_hm?(it.received_hm+' · '):'')+(it.message_preview||'请前往馆员工作台查看读者私信');"
+    "var target=it.target_url||('/dashboard/librarian?view=inbox#inbox-'+it.seq);"
+    "fireNativeNotification(title,body,{tag:'library-inbound-msg-'+it.seq,targetUrl:target,requireInteraction:isEmg});"
+    "showToast({urgent:isEmg,kind:isEmg?'emergency':'inbound',badgeText:rLabel,timeText:it.received_hm||'',title:'收到读者新消息',body:it.message_preview||'',targetUrl:target,linkText:'查看读者私信 →'});"
+    "}else{"
+    "var lead=hasUrgent?(items.filter(function(x){return x&&x.reason_code==='emergency';})[0]||latest):latest;"
+    "var title=(hasUrgent?'【含紧急】':'')+'收到 '+items.length+' 条读者新消息';"
+    "var body='最新（'+(lead.reason_label||'新私信')+'）：'+(lead.message_preview||'请前往馆员工作台查看读者私信');"
+    "var target=lead.target_url||('/dashboard/librarian?view=inbox#inbox-'+lead.seq);"
+    "fireNativeNotification(title,body,{tag:'library-inbound-batch-'+latest.seq,targetUrl:target,requireInteraction:hasUrgent});"
+    "showToast({urgent:hasUrgent,kind:hasUrgent?'emergency':'inbound',badgeText:(hasUrgent?'含紧急消息':'新私信'),timeText:lead.received_hm||'',title:title,body:body,targetUrl:target,linkText:'查看读者私信 →'});"
+    "}"
+    "}"
     "function notifyMonitorAlerts(alerts){"
     "if(!Array.isArray(alerts)||!alerts.length)return;"
     "var target='/dashboard/admin/monitor';"
@@ -388,20 +544,44 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "showToast({urgent:true,kind:'monitor_down',badgeText:'服务不可用',timeText:latest.checked_hm||'',title:title,body:body,targetUrl:target,linkText:'查看服务监控 →'});"
     "}"
     "}"
+    "function setLevel(nextLv){"
+    "var norm=normalizeLevel(nextLv);"
+    "if(norm===level){renderLevelState();return;}"
+    "var prev=level;"
+    "level=norm;"
+    "writeStore(LEVEL_KEY,level);"
+    "var shouldSync=false;"
+    "if(level==='1'&&prev!=='1'){"
+    "inbCursor=null;"
+    "removeStore(INB_CURSOR_KEY);"
+    "needInbBootstrap=true;"
+    "shouldSync=true;"
+    "}"
+    "if(prev==='3'&&(level==='1'||level==='2')){"
+    "needManualBootstrap=true;"
+    "shouldSync=true;"
+    "}"
+    "renderLevelState();"
+    "renderBarState();"
+    "var meta=LEVEL_META[level]||LEVEL_META['2'];"
+    "showToast({kind:'info',badgeText:meta.short,title:'提醒等级已设为 '+meta.name,body:meta.desc});"
+    "if(shouldSync&&!inFlight&&!stopped){pollOnce();}"
+    "}"
     "function requestPermissionAndEnable(){"
     "if(!isBrowserSupported()){renderBarState();return;}"
+    "var meta=LEVEL_META[level]||LEVEL_META['2'];"
     "if(window.Notification.permission==='granted'){"
     "var next=!isUserEnabled();"
     "writeStore(ENABLED_KEY,next?'1':'0');"
     "renderBarState();"
     "if(next){"
-    "showToast({kind:'info',badgeText:'通知已开启',title:'已恢复浏览器通知',body:'当智能客服兜底或出现需人工回复私信时将即时提醒'});"
+    "showToast({kind:'info',badgeText:'通知已开启',title:'已恢复浏览器通知（'+meta.short+'）',body:meta.desc});"
     "}"
     "return;"
     "}"
     "if(window.Notification.permission==='denied'){"
     "renderBarState();"
-    "showToast({kind:'fallback',badgeText:'浏览器已拦截',title:'请在浏览器设置中允许通知',body:'当前站点通知权限被拦截，开启后即可接收桌面人工回复提醒'});"
+    "showToast({kind:'fallback',badgeText:'浏览器已拦截',title:'请在浏览器设置中允许通知',body:'当前站点通知权限被拦截，开启后即可接收桌面提醒'});"
     "return;"
     "}"
     "var handled=false;"
@@ -411,8 +591,9 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "if(perm==='granted'){"
     "writeStore(ENABLED_KEY,'1');"
     "renderBarState();"
-    "fireNativeNotification('图书馆智能客服通知已开启','当私信触发兜底或需要人工回复时，将在此提醒管理员处理',{tag:'library-notif-enabled',force:true});"
-    "showToast({kind:'info',badgeText:'通知已开启',title:'浏览器通知已开启',body:'已发送确认通知；收到兜底或人工待办私信时将即时提醒'});"
+    "var curMeta=LEVEL_META[level]||LEVEL_META['2'];"
+    "fireNativeNotification('图书馆智能客服通知已开启（'+curMeta.short+'）',curMeta.desc,{tag:'library-notif-enabled',force:true});"
+    "showToast({kind:'info',badgeText:'通知已开启',title:'浏览器通知已开启（'+curMeta.short+'）',body:'已发送确认通知；'+curMeta.desc});"
     "}else{"
     "renderBarState();"
     "}"
@@ -423,10 +604,19 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "}catch(e){renderBarState();}"
     "}"
     "if(toggleBtn){toggleBtn.addEventListener('click',requestPermissionAndEnable);}"
+    "if(levelsBox&&typeof levelsBox.querySelectorAll==='function'){"
+    "var lvBtns=levelsBox.querySelectorAll('[data-notif-level]');"
+    "for(var li=0;li<lvBtns.length;li++){"
+    "(function(btn){"
+    "btn.addEventListener('click',function(){setLevel(btn.getAttribute('data-notif-level'));});"
+    "})(lvBtns[li]);"
+    "}"
+    "}"
     "if(testBtn){"
     "testBtn.addEventListener('click',function(){"
-    "var ok=fireNativeNotification('测试通知 · 图书馆智能客服','这是一条人工回复提醒测试，点击可前往馆员工作台',{tag:'library-notif-test-'+Date.now(),targetUrl:'/dashboard/librarian?view=cases',force:true});"
-    "if(ok){showToast({kind:'info',badgeText:'测试已发送',title:'已触发浏览器通知',body:'若未看到系统弹窗，请检查操作系统免打扰或浏览器通知权限'});}"
+    "var meta=LEVEL_META[level]||LEVEL_META['2'];"
+    "var ok=fireNativeNotification('测试通知 · '+meta.name,meta.desc,{tag:'library-notif-test-'+Date.now(),targetUrl:'/dashboard/librarian?view=cases',force:true});"
+    "if(ok){showToast({kind:'info',badgeText:'测试已发送',title:'已触发浏览器通知（'+meta.short+'）',body:'若未看到系统弹窗，请检查操作系统免打扰或浏览器通知权限'});}"
     "else{showToast({kind:'fallback',badgeText:'未触发',title:'当前无法发送浏览器通知',body:'请确认浏览器已授予通知权限'});}"
     "});"
     "}"
@@ -444,9 +634,15 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "if(storedCur!==null&&(cursor===null||storedCur>cursor))cursor=storedCur;"
     "var storedMon=readMonCursor();"
     "if(storedMon!==null&&(monCursor===null||storedMon>monCursor))monCursor=storedMon;"
+    "var storedInb=readInbCursor();"
+    "if(!needInbBootstrap&&storedInb!==null&&(inbCursor===null||storedInb>inbCursor))inbCursor=storedInb;"
+    "var pollLevel=readLevel();"
+    "level=pollLevel;"
+    "var sentInbCursor=(pollLevel==='1'&&!needInbBootstrap&&inbCursor!==null)?inbCursor:null;"
     "var qParts=[];"
     "if(cursor!==null)qParts.push('after_id='+encodeURIComponent(String(cursor)));"
     "if(monCursor!==null)qParts.push('after_monitor_id='+encodeURIComponent(String(monCursor)));"
+    "if(sentInbCursor!==null)qParts.push('after_inbound_id='+encodeURIComponent(String(sentInbCursor)));"
     "var url=qParts.length?(pollUrl+'?'+qParts.join('&')):pollUrl;"
     "fetch(url,{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json'}})"
     ".then(function(r){"
@@ -456,6 +652,11 @@ NOTIFICATION_SCRIPT: Final[str] = (
     ".then(function(d){"
     "if(!d||typeof d!=='object')return;"
     "updateCounts(d.open_count,d.emergency_count);"
+    "var curLevel=readLevel();"
+    "level=curLevel;"
+    "var hasNewActivity=false;"
+    "var coveredCaseIds={};"
+    "var coveredSeqs={};"
     "if(typeof d.monitor_latest_id==='number'||typeof d.monitor_latest_id==='string'){"
     "var latestMon=parseInt(d.monitor_latest_id,10);"
     "if(isFinite(latestMon)&&latestMon>=0){"
@@ -487,8 +688,8 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "if(cursor===null){"
     "cursor=latestId;"
     "writeStore(CURSOR_KEY,cursor);"
-    "return;"
-    "}"
+    "needManualBootstrap=false;"
+    "}else{"
     "var latestStored=readCursor();"
     "var effectiveCur=(latestStored!==null&&latestStored>cursor)?latestStored:cursor;"
     "var rawItems=Array.isArray(d.items)?d.items:[];"
@@ -496,15 +697,66 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "if(!truncated&&latestId<effectiveCur){"
     "cursor=latestId;"
     "writeStore(CURSOR_KEY,cursor);"
-    "return;"
-    "}"
+    "needManualBootstrap=false;"
+    "}else{"
     "var fresh=rawItems.filter(function(it){return it&&parseInt(it.notification_id,10)>effectiveCur;});"
     "var maxItemId=effectiveCur;"
     "rawItems.forEach(function(it){var nid=parseInt(it&&it.notification_id,10);if(isFinite(nid)&&nid>maxItemId)maxItemId=nid;});"
     "var maxSeen=truncated?maxItemId:(latestId>maxItemId?latestId:maxItemId);"
     "cursor=maxSeen;"
     "writeStore(CURSOR_KEY,cursor);"
-    "if(fresh.length){notifyItems(fresh);try{window.dispatchEvent(new CustomEvent('dashboard:new-messages'));}catch(e){}}"
+    "var manualToAlert=fresh;"
+    "if(curLevel==='3'||needManualBootstrap){"
+    "manualToAlert=fresh.filter(function(it){return it&&it.reason_code==='emergency';});"
+    "}"
+    "needManualBootstrap=false;"
+    "if(fresh.length){hasNewActivity=true;}"
+    "if(manualToAlert.length){"
+    "manualToAlert.forEach(function(it){"
+    "if(it&&it.case_id)coveredCaseIds[String(it.case_id)]=true;"
+    "if(it&&it.event_seq)coveredSeqs[String(it.event_seq)]=true;"
+    "});"
+    "notifyItems(manualToAlert);"
+    "}"
+    "}"
+    "}"
+    "if(typeof d.inbound_latest_id==='number'||typeof d.inbound_latest_id==='string'){"
+    "var latestInb=parseInt(d.inbound_latest_id,10);"
+    "if(isFinite(latestInb)&&latestInb>=0){"
+    "if(curLevel!=='1'||sentInbCursor===null||needInbBootstrap||inbCursor===null){"
+    "inbCursor=latestInb;"
+    "writeStore(INB_CURSOR_KEY,inbCursor);"
+    "needInbBootstrap=false;"
+    "}else{"
+    "var latestInbStored=readInbCursor();"
+    "var effInb=(latestInbStored!==null&&latestInbStored>inbCursor)?latestInbStored:inbCursor;"
+    "var rawInb=Array.isArray(d.inbound_items)?d.inbound_items:[];"
+    "var inbTruncated=(d.inbound_has_more===true)||(rawInb.length>=20);"
+    "if(!inbTruncated&&latestInb<effInb){"
+    "inbCursor=latestInb;"
+    "writeStore(INB_CURSOR_KEY,inbCursor);"
+    "}else{"
+    "var freshInb=rawInb.filter(function(it){return it&&parseInt(it.seq,10)>effInb;});"
+    "var maxInbItem=effInb;"
+    "rawInb.forEach(function(it){var sq=parseInt(it&&it.seq,10);if(isFinite(sq)&&sq>maxInbItem)maxInbItem=sq;});"
+    "var maxInb=inbTruncated?maxInbItem:(latestInb>maxInbItem?latestInb:maxInbItem);"
+    "inbCursor=maxInb;"
+    "writeStore(INB_CURSOR_KEY,inbCursor);"
+    "if(freshInb.length){"
+    "hasNewActivity=true;"
+    "var dedupInb=freshInb.filter(function(it){"
+    "if(!it)return false;"
+    "if(it.staff_case_id&&coveredCaseIds[String(it.staff_case_id)])return false;"
+    "if(it.seq&&coveredSeqs[String(it.seq)])return false;"
+    "return true;"
+    "});"
+    "if(dedupInb.length){notifyInboundItems(dedupInb);}"
+    "}"
+    "}"
+    "}"
+    "}"
+    "}"
+    "if(hasNewActivity){try{window.dispatchEvent(new CustomEvent('dashboard:new-messages'));}catch(e){}}"
     "})"
     ".catch(function(){})"
     ".then(function(){inFlight=false;scheduleNext();});"
@@ -520,14 +772,26 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "window.addEventListener('storage',function(e){"
     "if(!e)return;"
     "if(e.key===ENABLED_KEY){renderBarState();}"
+    "else if(e.key===LEVEL_KEY){"
+    "var prevLv=level;"
+    "renderLevelState();"
+    "renderBarState();"
+    "if(level==='1'&&prevLv!=='1'){"
+    "var ic=readInbCursor();"
+    "inbCursor=ic;"
+    "if(ic===null)needInbBootstrap=true;"
+    "}"
+    "}"
     "else if(e.key===CURSOR_KEY){var c=readCursor();if(c!==null&&(cursor===null||c>cursor))cursor=c;}"
     "else if(e.key===MON_CURSOR_KEY){var mc=readMonCursor();if(mc!==null&&(monCursor===null||mc>monCursor))monCursor=mc;}"
+    "else if(e.key===INB_CURSOR_KEY){var ic2=readInbCursor();if(ic2===null){inbCursor=null;}else if(inbCursor===null||ic2>inbCursor){inbCursor=ic2;needInbBootstrap=false;}}"
     "});"
     "document.addEventListener('visibilitychange',function(){"
     "if(!document.hidden&&!stopped&&(Date.now()-lastPollAt)>5000){pollOnce();}"
     "});"
     "window.addEventListener('hashchange',openTargetCaseDetails);"
     "updateCounts(bar.getAttribute('data-initial-open'),bar.getAttribute('data-initial-emergency'));"
+    "renderLevelState();"
     "renderBarState();"
     "openTargetCaseDetails();"
     "pollOnce();"

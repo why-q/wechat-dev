@@ -30,6 +30,8 @@ html.theme-switching .login-card,
 html.theme-switching .form-control,
 html.theme-switching .theme-switcher,
 html.theme-switching .theme-opt,
+html.theme-switching .notif-bar,
+html.theme-switching .notif-level-btn,
 html.theme-switching .role-switch a,
 html.theme-switching .urgent-banner,
 html.theme-switching .status-note,
@@ -1539,6 +1541,12 @@ textarea:focus-visible {
   background: var(--green-soft);
   color: var(--green);
   border: 1px solid var(--green-border);
+}
+
+.badge.teal {
+  background: var(--teal-soft);
+  color: var(--teal);
+  border: 1px solid var(--teal-border);
 }
 
 .badge.ochre {
@@ -4248,12 +4256,81 @@ textarea.form-control {
 
 .notif-bar {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  flex-direction: column;
+  gap: 3px;
   padding: 3px;
   border-radius: var(--radius-small);
   background: var(--sidebar-switcher-bg);
   border: 1px solid var(--sidebar-border);
+}
+
+.notif-bar-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.notif-levels {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding-top: 3px;
+  border-top: 1px solid var(--sidebar-border);
+}
+
+.notif-level-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--sidebar-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--ease),
+    color 150ms var(--ease),
+    border-color 150ms var(--ease),
+    box-shadow 150ms var(--ease);
+}
+
+.notif-level-btn[aria-pressed="true"] {
+  background: var(--sidebar-surface);
+  color: var(--sidebar-ink);
+  border-color: var(--sidebar-active-border);
+  box-shadow: var(--sidebar-active-shadow);
+  font-weight: 600;
+}
+
+.notif-level-btn[aria-pressed="true"]::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--sidebar-accent);
+}
+
+.notif-level-btn[data-notif-level="1"][aria-pressed="true"]::before {
+  background: var(--teal);
+}
+
+.notif-level-btn[data-notif-level="2"][aria-pressed="true"]::before {
+  background: var(--ochre);
+}
+
+.notif-level-btn[data-notif-level="3"][aria-pressed="true"]::before {
+  background: var(--rust);
 }
 
 .notif-toggle-btn {
@@ -4354,7 +4431,8 @@ textarea.form-control {
 
 @media (hover: hover) {
   .notif-toggle-btn:hover:not(:disabled),
-  .notif-test-btn:hover {
+  .notif-test-btn:hover,
+  .notif-level-btn:hover:not([aria-pressed="true"]) {
     color: var(--sidebar-ink);
     background: var(--sidebar-hover);
   }
@@ -4400,6 +4478,10 @@ textarea.form-control {
 
 .notif-toast--fallback {
   border-left-color: var(--ochre);
+}
+
+.notif-toast--inbound {
+  border-left-color: var(--teal);
 }
 
 .notif-toast--notice.notif-toast--success {
@@ -4506,6 +4588,7 @@ textarea.form-control {
 }
 
 .queue-row:target,
+.case-row--compact:target,
 .urgent-banner:target {
   scroll-margin-top: 24px;
   outline: 2px solid var(--ochre);

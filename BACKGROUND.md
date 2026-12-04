@@ -46,6 +46,7 @@
 | 2026-12-03 | 完成 5 轮多 Agent 质量闭环并收敛至 0 Critical/High（修复动态预设编辑锁与回滚、云托管 2 变量维护兜底、自学习预设收件箱/shadow 放行、航图 `trigger_ref_id` 串号、宕机通知分页、词库导出权限与别名冲突、灰度口令脱敏）；确认保留 `relay-events.jsonl` 7 天 `0600` 明文回调记录以兼容 `/relay/events`、`/relay/send-test` 与管理员备份回放，同步收口隐私口径文档。 | [README.md](README.md)、[dashboard.md](docs/dashboard.md) |
 | 2026-12-03 | 扩展评测基准至 68 道静态题，并新增覆盖当前公开 `0.*` 语料的 43 道动态补充题。CLI 与 `/dashboard/eval` 共用编译器；动态题须通过当前来源、章节和声明事实校验，且仅在证据有效时替换对应缺口题；馆员审核题保留基于当前出处的判分同义项。实库只读验证默认集为 109 题（54 dev / 55 holdout）。 | [evaluation.md](docs/evaluation.md) |
 | 2026-12-03 | Tier 2（RAG）自动命中回复也可触发 `1.*` 模板沉淀扫描：扫描逻辑下沉为共享 `maybe_scan_preset_draft`（`preset_workflow.py`），馆员回复路由与 RAG 回复路径复用；新增按 `normalize_alias_text` 归一化问题的去重与 `｜来源：RAG 自动命中` 来源标注，草稿仍为 `draft` 待双审发布。默认关闭，需开启 `SUPPORT_RAG_PRESET_SCAN_ENABLED` 才启用，避免无人值守时扩大 LLM 花费与审核队列噪声。 | [architecture.md](docs/architecture.md) |
+| 2026-12-04 | 上线浏览器通知三级提醒频率设置（`L1 全部` / `L2 人工`[默认] / `L3 紧急`）：扩展 `GET /dashboard/notifications/poll` 支持按需 `after_inbound_id` 增量拉取去噪脱敏的读者来信流（剔除微信菜单 `event` 并脱敏灰度入组口令），侧边栏通知条内嵌三级分段切换器并按浏览器 `localStorage` 跨标签同步；`L1` 自动对同轮询工单去重并直达 `#inbox-{seq}`，`L3` 仅弹紧急求助与服务宕机告警且保持角标与工作台静默刷新，放宽等级时自动重锚游标防止回放历史消息。 | [dashboard.md](docs/dashboard.md) |
 
 ## 参考资料
 

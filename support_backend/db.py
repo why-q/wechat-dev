@@ -40,6 +40,8 @@ from .learned_rules import (
 )
 from .notifications import (
     build_case_target_url,
+    build_inbox_target_url,
+    classify_inbound_notification,
     classify_notification_reason,
     truncate_notification_text,
 )
@@ -6749,6 +6751,7 @@ class SupportStore:
                         scm.item_id,
                         scm.case_id,
                         scm.batch_id,
+                        scm.event_seq,
                         scm.content,
                         scm.created_at_epoch,
                         scm.created_at_utc,
@@ -6805,6 +6808,7 @@ class SupportStore:
                         {
                             "notification_id": int(row["item_id"]),
                             "case_id": case_id,
+                            "event_seq": int(row["event_seq"]) if row["event_seq"] is not None else None,
                             "case_kind": case_kind,
                             "reason_code": reason_code,
                             "reason_label": reason_label,
@@ -6830,6 +6834,109 @@ class SupportStore:
             "emergency_count": emergency_count,
             "todo_count": todo_count,
             "server_time_utc8": now_dt.strftime("%H:%M:%S"),
+            "items": items,
+        }
+
+    def poll_inbound_message_notifications(
+        self,
+        *,
+        after_seq: int | None = None,
+        limit: int = 20,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Return incremental reader inbound messages for Level-1 notifications with zero PII.
+
+        Excludes WeChat non-message event pushes (e.g., menu VIEW) and masks `gray_enroll`
+        passphrase content identically to the librarian inbox.
+        """
+        clamped_limit = max(1, min(50, int(limit)))
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            base_clauses = [
+                "ie.reader_id <> ''",
+                "LOWER(ie.msg_type) <> 'event'",
+                "ie.event = ''",
+                "(ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)",
+            ]
+            base_params: list[Any] = [now_val]
+            if self.retention_seconds > 0:
+                base_clauses.append("ie.received_at_epoch >= ?")
+                base_params.append(now_val - self.retention_seconds)
+            where_base = " AND ".join(base_clauses)
+
+            latest_row = self._conn.execute(
+                f"""
+                SELECT ie.seq
+                FROM inbound_events AS ie
+                WHERE {where_base}
+                ORDER BY ie.seq DESC
+                LIMIT 1
+                """,
+                tuple(base_params),
+            ).fetchone()
+            latest_seq = int(latest_row["seq"]) if latest_row is not None else 0
+
+            items: list[dict[str, Any]] = []
+            has_more = False
+            if after_seq is not None:
+                cursor_val = max(0, int(after_seq))
+                rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        ie.seq,
+                        ie.msg_type,
+                        ie.content,
+                        ie.filter_category,
+                        ie.staff_case_id,
+                        ie.received_at_epoch,
+                        ie.received_at_utc
+                    FROM inbound_events AS ie
+                    WHERE ie.seq > ?
+                      AND {where_base}
+                    ORDER BY ie.seq ASC
+                    LIMIT ?
+                    """,
+                    (cursor_val, *base_params, clamped_limit + 1),
+                ).fetchall()
+                has_more = len(rows) > clamped_limit
+                rows = rows[:clamped_limit]
+                for row in rows:
+                    seq = int(row["seq"])
+                    msg_type = str(row["msg_type"] or "text")
+                    filter_category = str(row["filter_category"] or "")
+                    staff_case_id = (
+                        int(row["staff_case_id"]) if row["staff_case_id"] is not None else None
+                    )
+                    reason_code, reason_label, preview = classify_inbound_notification(
+                        msg_type=msg_type,
+                        filter_category=filter_category,
+                        content=str(row["content"] or ""),
+                    )
+                    received_dt = _epoch_to_utc8(float(row["received_at_epoch"]))
+                    items.append(
+                        {
+                            "seq": seq,
+                            "msg_type": msg_type,
+                            "filter_category": filter_category,
+                            "staff_case_id": staff_case_id,
+                            "reason_code": reason_code,
+                            "reason_label": reason_label,
+                            "message_preview": preview,
+                            "received_hm": received_dt.strftime("%H:%M"),
+                            "received_at_utc": str(row["received_at_utc"] or ""),
+                            "target_url": (
+                                build_case_target_url(staff_case_id)
+                                if staff_case_id is not None
+                                else build_inbox_target_url(seq)
+                            ),
+                        }
+                    )
+                if has_more and items:
+                    latest_seq = items[-1]["seq"]
+
+        return {
+            "latest_seq": latest_seq,
+            "has_more": has_more,
             "items": items,
         }
 
