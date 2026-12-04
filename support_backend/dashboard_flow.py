@@ -1258,7 +1258,7 @@ def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
         "</section>"
         '<div class="flow-strip-wrap">'
         '<div class="flow-strip-toolbar">'
-        '<h3 class="flow-strip-title">最近进港消息明细（点击任意消息原地重放与查看详情）</h3>'
+        '<h3 class="flow-strip-title">最近进港消息明细（点击任意消息自动回到航图重放并查看详情）</h3>'
         '<div class="flow-strip-meta">'
         '<span class="flow-filter-chip" id="flow-node-filter-chip" hidden>'
         '<span id="flow-node-filter-text"></span>'
@@ -1296,8 +1296,13 @@ FLOW_EXTRA_CSS: Final[str] = """
   flex-direction: column;
   gap: 14px;
   min-width: 0;
+  scroll-margin-top: 16px;
   --flow-airway-dur: 3.6s;
   --flow-orbit-dur: 6s;
+}
+
+.sidebar-toggle-input:checked ~ .workspace .flow-panel {
+  scroll-margin-top: 64px;
 }
 
 .flow-panel-head {
@@ -2056,6 +2061,12 @@ FLOW_EXTRA_CSS: Final[str] = """
 
 .flow-empty-note { margin: 6px 0 2px; }
 
+@media (max-width: 960px) {
+  .flow-panel {
+    scroll-margin-top: 64px;
+  }
+}
+
 @media (max-width: 900px) {
   .flow-detail-grid {
     grid-template-columns: 1fr;
@@ -2118,6 +2129,7 @@ FLOW_SCRIPT: Final[str] = (
     "if(!panel||panel===mountedPanel)return;"
     "stopAll();mountedPanel=panel;"
     "var svg=document.getElementById('flow-radar-svg');"
+    "var stageWrap=document.getElementById('flow-stage-wrap');"
     "var trailsLayer=document.getElementById('flow-trails-layer');"
     "var pulsesLayer=document.getElementById('flow-pulses-layer');"
     "var aircraftLayer=document.getElementById('flow-aircraft-layer');"
@@ -2210,6 +2222,24 @@ FLOW_SCRIPT: Final[str] = (
     "if(summaryChip)summaryChip.textContent='在途 '+tot+' · 统计口径近 7 日';"
     "}"
     "}"
+    "function scrollToVisualizer(){"
+    "var target=panel||stageWrap;"
+    "if(!target||typeof target.scrollIntoView!=='function')return;"
+    "if(typeof target.getBoundingClientRect==='function'){"
+    "var minTop=0;"
+    "var topbar=document.querySelector?document.querySelector('.workspace-topbar'):null;"
+    "if(topbar&&typeof topbar.getBoundingClientRect==='function'){"
+    "var tr=topbar.getBoundingClientRect();"
+    "if(tr&&tr.height>0&&tr.bottom>0)minTop=tr.bottom;"
+    "}"
+    "var pr=target.getBoundingClientRect();"
+    "var sr=(stageWrap&&typeof stageWrap.getBoundingClientRect==='function')?stageWrap.getBoundingClientRect():pr;"
+    "var vpH=window.innerHeight||(document.documentElement&&document.documentElement.clientHeight)||0;"
+    "if(vpH>0&&pr.top>=minTop&&sr.top>=minTop&&sr.bottom<=vpH)return;"
+    "}"
+    "var beh=reducedMotion()?'auto':'smooth';"
+    "try{target.scrollIntoView({behavior:beh,block:'start'});}catch(e){target.scrollIntoView(true);}"
+    "}"
     "function renderDetail(item){"
     "if(!detailCard||!item)return;"
     "currentDetailItem=item;"
@@ -2228,7 +2258,7 @@ FLOW_SCRIPT: Final[str] = (
     "head.appendChild(badges);"
     "var rBtn=mk('button','button button--quiet button--xs','重放此消息轨迹');"
     "rBtn.type='button';"
-    "rBtn.addEventListener('click',function(){launchFlight(item,{focus:true});});"
+    "rBtn.addEventListener('click',function(){launchFlight(item,{focus:true});scrollToVisualizer();});"
     "head.appendChild(rBtn);"
     "detailCard.appendChild(head);"
     "var steps=mk('div','flow-detail-steps');"
@@ -2500,7 +2530,7 @@ FLOW_SCRIPT: Final[str] = (
     "stWrap.appendChild(mk('span','badge '+sev,it.stage_label||''));btn.appendChild(stWrap);"
     "var outWrap=mk('span','flow-strip-out');var ocls=it.outbound_cls||'muted';if(ocls!=='good'&&ocls!=='ochre'&&ocls!=='urgent')ocls='muted';"
     "outWrap.appendChild(mk('span','badge '+ocls,it.outbound_label||'—'));btn.appendChild(outWrap);"
-    "btn.addEventListener('click',function(){launchFlight(it,{focus:true});});"
+    "btn.addEventListener('click',function(){launchFlight(it,{focus:true});scrollToVisualizer();});"
     "li.appendChild(btn);stripList.appendChild(li);"
     "});"
     "}"
