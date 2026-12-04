@@ -4719,6 +4719,76 @@ class SupportStore:
                 self._delete_user_sessions_locked(clean_user)
                 return True
 
+    def change_dashboard_user_password(
+        self,
+        username: str,
+        current_password: str,
+        new_password: str,
+        *,
+        now_epoch: float | None = None,
+    ) -> str:
+        """Verify current password for an active DB user, update hash atomically, and revoke all sessions.
+
+        Returns one of ``"ok"``, ``"wrong_current"``, ``"same_password"``, or ``"not_found"``.
+        Raises ``ValueError`` if ``new_password`` violates password policy.
+        """
+        if not valid_password(new_password):
+            raise ValueError("password must be 6..256 UTF-8 bytes and not whitespace-only")
+        clean_user = username.strip() if isinstance(username, str) else ""
+        if not clean_user:
+            return "not_found"
+        if not isinstance(current_password, str) or not current_password:
+            return "wrong_current"
+
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT user_id, password_hash, is_active
+                FROM dashboard_users
+                WHERE username = ?
+                """,
+                (clean_user,),
+            ).fetchone()
+            snapshot = (
+                (int(row["user_id"]), str(row["password_hash"]), bool(row["is_active"]))
+                if row is not None
+                else None
+            )
+
+        if snapshot is None or not snapshot[2]:
+            verify_password(current_password, DUMMY_PASSWORD_HASH)
+            return "not_found"
+
+        user_id, password_hash, _ = snapshot
+        if not verify_password(current_password, password_hash):
+            return "wrong_current"
+        if new_password == current_password:
+            return "same_password"
+
+        new_hash = hash_password(new_password)
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            with self._conn:
+                cursor = self._conn.execute(
+                    """
+                    UPDATE dashboard_users
+                    SET password_hash = ?, updated_at_epoch = ?, updated_at_utc = ?
+                    WHERE user_id = ? AND is_active = 1 AND password_hash = ?
+                    """,
+                    (new_hash, now_val, now_utc, user_id, password_hash),
+                )
+                if cursor.rowcount == 0:
+                    fresh = self._conn.execute(
+                        "SELECT is_active FROM dashboard_users WHERE user_id = ?",
+                        (user_id,),
+                    ).fetchone()
+                    if fresh is None or not bool(fresh["is_active"]):
+                        return "not_found"
+                    return "wrong_current"
+                self._delete_user_sessions_locked(clean_user)
+                return "ok"
+
     def verify_dashboard_user(
         self,
         username: str,

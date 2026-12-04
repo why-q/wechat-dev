@@ -92,6 +92,7 @@ from .dashboard_monitor import (
     render_admin_monitor_page,
 )
 from .dashboard_pages import (
+    render_account_password_page,
     render_admin_users_page,
     render_login_page,
     render_presets_review_page,
@@ -2042,6 +2043,7 @@ def _page_frame(
     brand_logo_sidebar = _render_brand_logo(32)
     brand_logo_mobile = _render_brand_logo(26)
     theme_switcher = _render_theme_switcher(theme=safe_theme, next_path=current_path)
+    account_current = ' aria-current="page"' if active == "account" else ""
     return f"""<!doctype html>
 <html lang="zh-CN" data-theme="{safe_theme}">
 <head>
@@ -2079,14 +2081,19 @@ def _page_frame(
         {notif_control_html}
         {theme_switcher}
         <div class="nav-user">
-          <span class="nav-avatar" aria-hidden="true">{escape_html(avatar_char)}</span>
-          <div class="nav-user-meta">
-            <span class="nav-user-name" title="{escape_html(principal.username)}">{escape_html(user_label)}</span>
-            <span class="nav-user-role">{role_text}</span>
+          <div class="nav-user-top">
+            <span class="nav-avatar" aria-hidden="true">{escape_html(avatar_char)}</span>
+            <div class="nav-user-meta">
+              <span class="nav-user-name" title="{escape_html(principal.username)}">{escape_html(user_label)}</span>
+              <span class="nav-user-role">{role_text}</span>
+            </div>
           </div>
-          <form method="post" action="/dashboard/logout">
-            <button class="nav-logout" type="submit" title="退出登录">退出</button>
-          </form>
+          <div class="nav-user-actions">
+            <a class="nav-account-link" href="/dashboard/account/password"{account_current} title="修改登录密码">修改密码</a>
+            <form method="post" action="/dashboard/logout">
+              <button class="nav-logout" type="submit" title="退出登录">退出登录</button>
+            </form>
+          </div>
         </div>
       </div>
     </aside>
@@ -2596,6 +2603,15 @@ _USER_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "reserved": ("admin 与 librarian 为系统保留内置账号名，请使用其他用户名。", "error"),
     "self-protected": ("不能停用当前登录的管理员账号或取消自身的管理员角色。", "error"),
     "last-admin": ("未配置环境变量管理员密码时，不能停用或降级最后一个启用的管理员账号。", "error"),
+}
+_ACCOUNT_PASSWORD_NOTICES: dict[str, tuple[str, str]] = {
+    "wrong-current": ("当前密码不正确，请重新输入。", "error"),
+    "mismatch": ("两次输入的新密码不一致，请核对后重试。", "error"),
+    "same": ("新密码不能与当前密码相同。", "error"),
+    "invalid": ("新密码格式无效，请填写至少 6 位且不超过 256 字节的非纯空白密码。", "error"),
+    "env-managed": ("当前为环境变量内置账号，无法在网页端修改密码，请修改部署环境变量并重启服务。", "error"),
+    "rate-limited": ("当前密码校验失败次数过多，请 5 分钟后再试。", "error"),
+    "not-found": ("未找到当前账号或该账号已被停用。", "error"),
 }
 _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "closed": ("工单已标记结案。", "info"),
@@ -3442,6 +3458,7 @@ def create_dashboard_router(
         librarian_password=librarian_password,
     )
     login_rate_limiter = _LoginRateLimiter()
+    password_change_rate_limiter = _LoginRateLimiter(max_failures=5)
     preset_publish_lock = asyncio.Lock()
     reader_reply_locks = _ReaderReplyLockPool()
     router = APIRouter()
@@ -3558,12 +3575,17 @@ def create_dashboard_router(
         err_map = {
             "invalid": "账号或密码错误，或该账号已被停用。",
         }
+        notice_code = request.query_params.get("notice", "").strip()
+        notice_map = {
+            "pw-changed": "密码已修改，请使用新密码重新登录。",
+        }
         theme = _theme_from_request(request)
         current_path = _current_path_from_request(request, default="/dashboard/login")
         return _response(
             render_login_page(
                 next_path=next_path,
                 error=err_map.get(err_code, ""),
+                notice=notice_map.get(notice_code, ""),
                 style_tag=_inline_css_tag(),
                 favicon_uri=_FAVICON_DATA_URI,
                 font_preload_tag=_font_preload_tag(),
@@ -3696,6 +3718,151 @@ def create_dashboard_router(
             store.delete_dashboard_session(raw_token)
         resp = RedirectResponse("/dashboard/login", status_code=303, headers=_SECURITY_HEADERS)
         resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/dashboard/", secure=True, httponly=True, samesite="lax")
+        return resp
+
+    def _redirect_account_password(result: str) -> RedirectResponse:
+        return RedirectResponse(
+            f"/dashboard/account/password?result={quote(result, safe='')}",
+            status_code=303,
+            headers=_SECURITY_HEADERS,
+        )
+
+    @router.get("/dashboard/account/password")
+    async def account_password_page(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        notice, notice_kind = _ACCOUNT_PASSWORD_NOTICES.get(
+            request.query_params.get("result", "").strip().lower(),
+            ("", "info"),
+        )
+        main = _compact_page_head(title="修改密码") + render_account_password_page(
+            username=principal.username,
+            display_name=principal.display_name,
+            role=principal.role,
+            can_change_password=(principal.source == "db"),
+            source=principal.source,
+            notice=notice,
+            notice_kind=notice_kind,
+        )
+        open_counts = (
+            _open_case_counts(store)
+            if (principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH))
+            else None
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="account",
+                main=main,
+                footer="修改密码",
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(
+                    request, default="/dashboard/account/password"
+                ),
+                open_case_counts=open_counts,
+            ),
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/account/password")
+    async def account_password_submit(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        if principal.source != "db":
+            return _redirect_account_password("env-managed")
+
+        current_password = form.get("current_password", "")
+        new_password = form.get("new_password", "")
+        confirm_password = form.get("confirm_password", "")
+
+        if not current_password:
+            return _redirect_account_password("wrong-current")
+        if new_password != confirm_password:
+            return _redirect_account_password("mismatch")
+        if not valid_password(new_password):
+            return _redirect_account_password("invalid")
+
+        client_ip = _client_ip_from_request(request)
+        if password_change_rate_limiter.is_limited(
+            client_ip=client_ip, username=principal.username
+        ):
+            log_warning(
+                "auth",
+                "auth.password_change_rate_limited",
+                f"修改密码校验触发限流：{principal.username}",
+                flow_stage="后台鉴权 → 修改密码限流",
+                detail={"username": principal.username, "role": principal.role},
+                store=store,
+            )
+            return _redirect_account_password("rate-limited")
+
+        try:
+            outcome = await asyncio.to_thread(
+                store.change_dashboard_user_password,
+                principal.username,
+                current_password,
+                new_password,
+            )
+        except ValueError:
+            return _redirect_account_password("invalid")
+
+        if outcome == "wrong_current":
+            password_change_rate_limiter.record_failure(
+                client_ip=client_ip, username=principal.username
+            )
+            log_warning(
+                "auth",
+                "auth.password_change_failed",
+                f"修改密码原密码校验失败：{principal.username}",
+                flow_stage="后台鉴权 → 修改密码失败",
+                detail={"username": principal.username, "role": principal.role},
+                store=store,
+            )
+            return _redirect_account_password("wrong-current")
+        if outcome == "same_password":
+            password_change_rate_limiter.record_success(
+                client_ip=client_ip, username=principal.username
+            )
+            return _redirect_account_password("same")
+        if outcome != "ok":
+            return _redirect_account_password("not-found")
+
+        password_change_rate_limiter.record_success(
+            client_ip=client_ip, username=principal.username
+        )
+        log_info(
+            "auth",
+            "auth.password_changed",
+            f"账号已自行修改密码：{principal.username}（{principal.role}）",
+            flow_stage="后台鉴权 → 自助修改密码",
+            detail={"username": principal.username, "role": principal.role},
+            store=store,
+        )
+        resp = RedirectResponse(
+            "/dashboard/login?notice=pw-changed",
+            status_code=303,
+            headers=_SECURITY_HEADERS,
+        )
+        resp.delete_cookie(
+            key=_SESSION_COOKIE_NAME,
+            path="/dashboard/",
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
         return resp
 
     @router.get("/dashboard/notifications/poll")

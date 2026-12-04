@@ -1419,6 +1419,84 @@ class Step5StoreTests(unittest.TestCase):
             self.assertEqual(promoted2.batch_id, b4_id)
             self.assertEqual(promoted2.status, "processing")
 
+    def test_change_dashboard_user_password_atomic_and_toctou(self):
+        clock = FakeClock(1_800_000_000.0)
+        with SupportStore(self.db_path, clock=clock) as store:
+            store.create_dashboard_user(
+                username="self_pw_user",
+                password="OldPassword#123",
+                role="librarian",
+                display_name="改密馆员",
+            )
+            store.create_dashboard_user(
+                username="disabled_pw_user",
+                password="OldPassword#123",
+                role="librarian",
+                is_active=False,
+            )
+            sess_a = store.create_dashboard_session("self_pw_user", "librarian", ttl_seconds=3600)
+            sess_b = store.create_dashboard_session("self_pw_user", "librarian", ttl_seconds=3600)
+
+            # Policy validation raises ValueError before mutating
+            with self.assertRaises(ValueError):
+                store.change_dashboard_user_password("self_pw_user", "OldPassword#123", "short")
+            with self.assertRaises(ValueError):
+                store.change_dashboard_user_password("self_pw_user", "OldPassword#123", "      ")
+            with self.assertRaises(ValueError):
+                store.change_dashboard_user_password("self_pw_user", "OldPassword#123", "x" * 257)
+
+            # Missing / disabled / wrong / same password
+            self.assertEqual(
+                store.change_dashboard_user_password("missing_user", "OldPassword#123", "NewPassword#456"),
+                "not_found",
+            )
+            self.assertEqual(
+                store.change_dashboard_user_password("disabled_pw_user", "OldPassword#123", "NewPassword#456"),
+                "not_found",
+            )
+            self.assertEqual(
+                store.change_dashboard_user_password("self_pw_user", "WrongPassword#1", "NewPassword#456"),
+                "wrong_current",
+            )
+            self.assertEqual(
+                store.change_dashboard_user_password("self_pw_user", "OldPassword#123", "OldPassword#123"),
+                "same_password",
+            )
+            # Failed attempts keep existing sessions intact
+            self.assertIsNotNone(store.get_dashboard_session(sess_a))
+            self.assertIsNotNone(store.get_dashboard_session(sess_b))
+
+            # Concurrent admin reset mid-PBKDF2 -> CAS fails without overwriting admin's reset
+            def _verify_and_admin_reset(raw_pw: str, stored_hash: str) -> bool:
+                ok = verify_password(raw_pw, stored_hash)
+                self.assertTrue(store.set_dashboard_user_password("self_pw_user", "AdminReset#999"))
+                return ok
+
+            with patch("support_backend.db.verify_password", side_effect=_verify_and_admin_reset):
+                outcome = store.change_dashboard_user_password(
+                    "self_pw_user", "OldPassword#123", "StaleSelf#456"
+                )
+            self.assertEqual(outcome, "wrong_current")
+            self.assertIsNotNone(store.verify_dashboard_user("self_pw_user", "AdminReset#999"))
+            self.assertIsNone(store.verify_dashboard_user("self_pw_user", "StaleSelf#456"))
+
+            # Successful change updates hash, revokes all sessions, and does not mutate last_login_utc
+            before = store.get_dashboard_user("self_pw_user")
+            assert before is not None
+            last_login_before = before["last_login_utc"]
+            sess_c = store.create_dashboard_session("self_pw_user", "librarian", ttl_seconds=3600)
+            clock.advance(60.0)
+            self.assertEqual(
+                store.change_dashboard_user_password("self_pw_user", "AdminReset#999", "FinalSelf#777"),
+                "ok",
+            )
+            self.assertIsNone(store.get_dashboard_session(sess_c))
+            after = store.get_dashboard_user("self_pw_user")
+            assert after is not None
+            self.assertEqual(after["last_login_utc"], last_login_before)
+            self.assertIsNone(store.verify_dashboard_user("self_pw_user", "AdminReset#999"))
+            self.assertIsNotNone(store.verify_dashboard_user("self_pw_user", "FinalSelf#777"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,6 +65,7 @@ def render_login_page(
     *,
     next_path: str = "/dashboard/librarian",
     error: str = "",
+    notice: str = "",
     style_tag: str = "",
     favicon_uri: str = "",
     font_preload_tag: str = "",
@@ -75,7 +76,7 @@ def render_login_page(
 ) -> str:
     """Render a standalone, zero-JS responsive HTML login page for dashboard operators."""
     safe_next = str(next_path or "/dashboard/librarian")
-    error_html = render_notice_html(error, "error")
+    error_html = render_notice_html(error, "error") if error else render_notice_html(notice, "info")
     favicon_html = f'<link rel="icon" href="{escape_html(favicon_uri)}">\n  ' if favicon_uri else ""
     style_html = f"{style_tag}\n" if style_tag else ""
     preload_html = f"  {font_preload_tag}\n" if font_preload_tag else ""
@@ -296,6 +297,101 @@ def render_admin_users_page(
     )
 
     return f'{notice_html}<div class="dashboard-grid">{list_panel}{create_panel}</div>'
+
+
+def render_account_password_page(
+    *,
+    username: str,
+    display_name: str,
+    role: str,
+    can_change_password: bool,
+    source: str = "db",
+    notice: str = "",
+    notice_kind: str = "info",
+) -> str:
+    """Render pure HTML fragment for self-service password change (librarians and admins)."""
+    notice_html = render_notice_html(notice, notice_kind)
+    clean_user = str(username or "").strip()
+    clean_display = str(display_name or "").strip()
+    is_admin = str(role or "").strip().lower() == "admin"
+
+    role_badge = (
+        '<span class="badge ochre">管理员</span>'
+        if is_admin
+        else '<span class="badge muted">普通馆员</span>'
+    )
+    source_badge = (
+        '<span class="badge good">数据库账号</span>'
+        if can_change_password
+        else '<span class="badge muted">环境变量内置账号</span>'
+    )
+    display_html = (
+        f'<span class="user-display-name">{escape_html(clean_display)}</span>'
+        if clean_display and clean_display != clean_user
+        else ""
+    )
+
+    identity_bar = (
+        '<div class="user-card-identity">'
+        f"<code>{escape_html(clean_user)}</code>"
+        f"{display_html}"
+        f"{role_badge}"
+        f"{source_badge}"
+        "</div>"
+    )
+
+    if can_change_password:
+        body_html = (
+            '<p class="panel-note">密码需为 6–256 字节且非纯空白字符。修改成功后，当前账号所有设备的登录会话将立即失效，需使用新密码重新登录。</p>'
+            '<form class="account-pw-form" method="post" action="/dashboard/account/password">'
+            f'<input type="text" name="username" value="{escape_html(clean_user)}" autocomplete="username" hidden aria-hidden="true" tabindex="-1">'
+            '<div class="account-pw-fields">'
+            "<label>当前密码"
+            '<input class="form-control" type="password" name="current_password" required '
+            'autocomplete="current-password" placeholder="请输入当前密码">'
+            "</label>"
+            "<label>新密码（至少 6 位）"
+            '<input class="form-control" type="password" name="new_password" minlength="6" required '
+            'autocomplete="new-password" placeholder="请输入新密码（至少 6 位）">'
+            "</label>"
+            "<label>确认新密码"
+            '<input class="form-control" type="password" name="confirm_password" minlength="6" required '
+            'autocomplete="new-password" placeholder="请再次输入新密码">'
+            "</label>"
+            "</div>"
+            '<div class="user-form-actions">'
+            '<button class="button" type="submit">保存新密码并重新登录</button>'
+            "</div>"
+            "</form>"
+        )
+    elif source == "env_admin" or is_admin:
+        body_html = (
+            '<p class="panel-note">'
+            "当前登录的是环境变量兜底超级管理员账号（<code>admin</code>），其密码由部署配置中的 "
+            "<code>SUPPORT_DASHBOARD_ADMIN_PASSWORD</code> 托管，无法在网页端直接修改。"
+            "如需更换该密码，请修改部署环境变量并重启服务；如需在网页端自助改密，可在"
+            ' <a href="/dashboard/admin/users">账号权限</a> 创建独立数据库管理员账号后使用。'
+            "</p>"
+        )
+    else:
+        body_html = (
+            '<p class="panel-note">'
+            "当前登录的是环境变量内置馆员账号（<code>librarian</code>），其密码由部署配置中的 "
+            "<code>SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD</code> 托管，无法在网页端直接修改。"
+            "请联系管理员更新环境变量并重启服务，或在「账号权限」为您创建独立数据库馆员账号。"
+            "</p>"
+        )
+
+    panel = (
+        '<section class="panel panel--span-12" aria-labelledby="account-pw-title">'
+        '<div class="panel-head">'
+        '<h2 id="account-pw-title">修改登录密码</h2>'
+        f'<span class="period-chip">当前账号：{escape_html(clean_user)}</span>'
+        "</div>"
+        f'<div class="account-pw-body">{identity_bar}{body_html}</div>'
+        "</section>"
+    )
+    return f'{notice_html}<div class="dashboard-grid">{panel}</div>'
 
 
 def _normalize_active_preset(item: Any) -> dict[str, Any]:

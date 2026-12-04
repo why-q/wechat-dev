@@ -9,6 +9,7 @@ from support_backend.auth import (
     PERMISSION_LABELS,
 )
 from support_backend.dashboard_pages import (
+    render_account_password_page,
     render_admin_users_page,
     render_login_page,
     render_presets_review_page,
@@ -49,6 +50,68 @@ class LoginPageRenderTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_out)
         self.assertIn("&quot;&gt;&lt;script&gt;", html_out)
         self.assertIn("&lt;img src=x onerror=&quot;alert(2)&quot;&gt;", html_out)
+
+    def test_renders_info_notice_and_prioritizes_error(self) -> None:
+        html_info = render_login_page(notice="密码已修改，请使用新密码重新登录。")
+        self.assertIn('<p class="form-notice" role="status">密码已修改，请使用新密码重新登录。</p>', html_info)
+        self.assertNotIn("form-notice--error", html_info)
+
+        html_both = render_login_page(error="账号或密码错误", notice="密码已修改")
+        self.assertIn('class="form-notice form-notice--error" role="alert"', html_both)
+        self.assertNotIn("密码已修改", html_both)
+
+
+class AccountPasswordPageRenderTests(unittest.TestCase):
+    def test_renders_form_for_db_librarian_and_admin_with_xss_escaping(self) -> None:
+        html_lib = render_account_password_page(
+            username="lib_zhang",
+            display_name='张馆员<script>alert(1)</script>',
+            role="librarian",
+            can_change_password=True,
+            notice="当前密码不正确",
+            notice_kind="error",
+        )
+        self.assertIn('action="/dashboard/account/password"', html_lib)
+        self.assertIn('name="current_password"', html_lib)
+        self.assertIn('name="new_password"', html_lib)
+        self.assertIn('name="confirm_password"', html_lib)
+        self.assertIn("普通馆员", html_lib)
+        self.assertIn("数据库账号", html_lib)
+        self.assertIn("张馆员&lt;script&gt;alert(1)&lt;/script&gt;", html_lib)
+        self.assertNotIn("<script>", html_lib)
+
+        html_admin = render_account_password_page(
+            username="chief_admin",
+            display_name="馆长",
+            role="admin",
+            can_change_password=True,
+        )
+        self.assertIn('action="/dashboard/account/password"', html_admin)
+        self.assertIn('<span class="badge ochre">管理员</span>', html_admin)
+        self.assertIn("保存新密码并重新登录", html_admin)
+
+    def test_renders_env_managed_notice_without_form_for_bootstrap_accounts(self) -> None:
+        html_env_admin = render_account_password_page(
+            username="admin",
+            display_name="超级管理员",
+            role="admin",
+            can_change_password=False,
+            source="env_admin",
+        )
+        self.assertNotIn('action="/dashboard/account/password"', html_env_admin)
+        self.assertIn("SUPPORT_DASHBOARD_ADMIN_PASSWORD", html_env_admin)
+        self.assertIn('href="/dashboard/admin/users"', html_env_admin)
+
+        html_env_lib = render_account_password_page(
+            username="librarian",
+            display_name="值班馆员",
+            role="librarian",
+            can_change_password=False,
+            source="env_librarian",
+        )
+        self.assertNotIn('action="/dashboard/account/password"', html_env_lib)
+        self.assertIn("SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD", html_env_lib)
+        self.assertNotIn('href="/dashboard/admin/users"', html_env_lib)
 
 
 class AdminUsersPageRenderTests(unittest.TestCase):

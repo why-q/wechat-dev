@@ -6,12 +6,13 @@
 
 - **登录方式**：`/dashboard/login`（`HttpOnly; Secure; SameSite=Lax` Session Cookie）并兼容 `Authorization: Basic`；环境变量 `SUPPORT_DASHBOARD_ADMIN_PASSWORD` 保留为兜底超级管理员。
 - **安全护栏**：PBKDF2-HMAC-SHA256 在线程与存储锁外校验（防阻塞事件循环），含哑哈希防用户名枚举与按 IP/账号 LRU 限流；所有表单变更强制校验同源 `Origin`。
-- **独立馆员账号与权限位**（`dashboard_users` / `dashboard_sessions`）：管理员可在 `/dashboard/users` 增删改账号、启停与重置密码，按需勾选 5 项权限：
+- **独立馆员账号与权限位**（`dashboard_users` / `dashboard_sessions`）：管理员可在 `/dashboard/admin/users` 增删改账号、启停与重置密码，按需勾选 5 项权限：
   - `view_workbench`：访问馆员工作台与只读服务监控页
   - `reply_reader`：通过面板直连 `custom/send` 回复读者
   - `close_case`：手工结案工单
   - `draft_preset`：创建/编辑 `1.*` 模板草稿
   - `review_preset`：审核并热发布 `1.*` 模板
+- **自助修改密码**（`/dashboard/account/password`）：所有已登录数据库账号（普通馆员与数据库管理员，不限细分权限位）均可通过侧边栏底部「修改密码」入口校验当前密码后自行改密；校验与哈希均在工作线程外锁执行，含 5 次/5 分钟独立失败限流、CAS 防并发覆盖与 `auth.password_changed` 审计日志，修改成功后立即清空该账号全量会话并跳转 `/dashboard/login?notice=pw-changed` 重新登录。环境变量内置兜底账号（`admin` / `librarian`）展示只读说明并拒绝网页端覆盖，仍由 `/etc/wechat-relay.env` 托管。
 - 所有回复、结案、草稿与审核动作均记录 `operator_username`。
 
 ## 2. 馆员工作台、工单三态与直连回复
