@@ -328,6 +328,65 @@ class PresetsReviewPageRenderTests(unittest.TestCase):
         self.assertIn('formnovalidate name="intent" value="reject">驳回草稿</button>', html_out)
         self.assertNotIn("<script", html_out.lower())
 
+    def test_merge_diff_box_does_not_mark_unchanged_paragraphs_red_green(self) -> None:
+        active = [
+            {
+                "preset_id": "preset_opening_hours",
+                "title": "开馆时间",
+                "aliases": ["开馆时间"],
+                "applicability": "常规开闭馆时间咨询",
+                "body": (
+                    "图书馆日常开馆时间为每天 8:00 ～ 22:00\n"
+                    "  \n"
+                    "新馆三楼特藏书区开放时间为 8:30 ～ 11:45（周一至周五） \n"
+                    "\n"
+                    "24 小时开放阅览室：考试周 24 小时开放"
+                ),
+                "is_dynamic": False,
+            }
+        ]
+        drafts = [
+            {
+                "draft_id": 21,
+                "mode": "merge",
+                "target_preset_id": "preset_opening_hours",
+                "preset_id": "preset_opening_hours",
+                "title": "开馆时间",
+                "aliases": ["开馆时间"],
+                "applicability": "常规开闭馆时间咨询",
+                "body": (
+                    "图书馆日常开馆时间为每天 8:00 ～ 22:00\n"
+                    "\n"
+                    "新馆三楼特藏书区开放时间为 8:30 ～ 11:45（周一至周五）\n"
+                    "\n"
+                    "24 小时开放阅览室：考试周 24 小时开放\n"
+                    "\n"
+                    "法定节假日安排请以图书馆公告为准。"
+                ),
+                "status": "draft",
+                "ai_review_status": "pending",
+                "ai_review_reasons": [],
+                "ai_review_suggestion": "",
+                "created_by": "lib_alice",
+                "created_at_utc": "2026-12-05T04:00:00Z",
+            }
+        ]
+        html_out = render_presets_review_page(
+            drafts,
+            active,
+            active_tab="draft",
+            can_review=True,
+        )
+        self.assertIn(
+            'class="diff-line diff-line--same">  新馆三楼特藏书区开放时间为 8:30 ～ 11:45（周一至周五）</div>',
+            html_out,
+        )
+        self.assertNotIn("diff-line--del", html_out)
+        self.assertIn(
+            'class="diff-line diff-line--add">+ 法定节假日安排请以图书馆公告为准。</div>',
+            html_out,
+        )
+
     def test_draft_tab_hides_publish_and_reject_when_can_review_false(self) -> None:
         html_out = render_presets_review_page(
             self.drafts,

@@ -630,6 +630,98 @@ class GuardrailsAndWorkflowTests(unittest.TestCase):
             ],
         )
 
+    def test_compute_preset_diff_ignores_invisible_whitespace_and_unicode_noise(self) -> None:
+        old_body = (
+            "新馆三楼特藏书区开放时间为 8:30 ～ 11:45，14:30 ～ 17:15（周一至周五） \n"
+            "  \n"
+            "方案一：登录账号 ➡️ 图书预约  \n"
+            "\u300024\u00a0小时开放阅览室\u200b：考试周  24 小时开放\n"
+            "每本书只能续借一次，续期 15 天。"
+        )
+        new_body = (
+            "新馆三楼特藏书区开放时间为 8:30 ～ 11:45，14:30 ～ 17:15（周一至周五）\n"
+            "\n"
+            "方案一：登录账号 ➡ 图书预约\n"
+            "24 小时开放阅览室：考试周 24 小时开放\n"
+            "每本书只能续借一次，续期 30 天。"
+        )
+        diff = compute_preset_diff(old_body, new_body)
+        self.assertEqual(
+            diff,
+            [
+                {
+                    "kind": "same",
+                    "text": "新馆三楼特藏书区开放时间为 8:30 ～ 11:45，14:30 ～ 17:15（周一至周五）",
+                },
+                {"kind": "same", "text": ""},
+                {"kind": "same", "text": "方案一：登录账号 ➡ 图书预约"},
+                {"kind": "same", "text": "24 小时开放阅览室：考试周 24 小时开放"},
+                {"kind": "del", "text": "每本书只能续借一次，续期 15 天。"},
+                {"kind": "add", "text": "每本书只能续借一次，续期 30 天。"},
+            ],
+        )
+
+    def test_compute_preset_diff_does_not_anchor_on_blank_lines_over_unchanged_paragraphs(self) -> None:
+        old_body = "段落一\n\n段落二\n\n段落三"
+        new_body = "段落一改\n段落二\n补充\n\n段落三改"
+        diff = compute_preset_diff(old_body, new_body)
+        self.assertIn({"kind": "same", "text": "段落二"}, diff)
+        self.assertNotIn({"kind": "del", "text": "段落二"}, diff)
+        self.assertNotIn({"kind": "add", "text": "段落二"}, diff)
+        self.assertIn({"kind": "del", "text": "段落一"}, diff)
+        self.assertIn({"kind": "add", "text": "段落一改"}, diff)
+
+        old_multi = "\n".join(["P0", "", "P1", "", "P2", "", "P3", "", "P4", "", "P5", "P6", "P7"])
+        new_multi = "\n".join(
+            ["P0", "NEW_5", "", "P1_edit", "NEW_5", "", "P3", "NEW_4", "P4", "P5", "P6_edit", "", "P7"]
+        )
+        diff_multi = compute_preset_diff(old_multi, new_multi)
+        for unchanged in ("P0", "P3", "P4", "P5", "P7"):
+            self.assertIn({"kind": "same", "text": unchanged}, diff_multi)
+            self.assertNotIn({"kind": "del", "text": unchanged}, diff_multi)
+            self.assertNotIn({"kind": "add", "text": unchanged}, diff_multi)
+
+        # When a short header and a long unchanged paragraph swap order, keep the long paragraph as same.
+        long_para = "每本书只能续借一次，续期 15 天，逾期或已被他人预约的书不能续借。"
+        swap_diff = compute_preset_diff(f"说明：\n{long_para}", f"{long_para}\n说明：")
+        self.assertIn({"kind": "same", "text": long_para}, swap_diff)
+
+    def test_compute_preset_diff_real_static_corpus_baseline_presets(self) -> None:
+        corpus_dir = Path(__file__).resolve().parents[1] / "rag-poc" / "corpus"
+        catalog = PresetCatalog.from_corpus_dir(corpus_dir)
+        self.assertGreaterEqual(len(catalog.presets), 3)
+        for preset in catalog.presets:
+            cleaned_old = "\n".join(line.strip() for line in preset.body.splitlines())
+            new_body = f"{cleaned_old}\n\n补充说明：新增规则。"
+            diff = compute_preset_diff(preset.body, new_body)
+            dels = [entry for entry in diff if entry["kind"] == "del"]
+            adds = [entry["text"] for entry in diff if entry["kind"] == "add"]
+            self.assertEqual(dels, [], f"Unexpected deletions for {preset.preset_id}: {dels}")
+            self.assertEqual(adds, ["", "补充说明：新增规则。"])
+
+    def test_compute_preset_diff_large_input_fallback_avoids_blank_line_hijack(self) -> None:
+        old_lines = [f"段落_{i}" if i % 2 == 0 else "" for i in range(520)]
+        old_lines[2] = "段落_2  "
+        # Include a repeated unchanged line (>1% of 520 lines) to trigger SequenceMatcher autojunk=True.
+        for idx in (10, 20, 30, 40, 50, 60, 70):
+            old_lines[idx] = "【通用提示】请携带校园卡。"
+        new_lines = list(old_lines)
+        new_lines[0] = "段落_0_改"
+        new_lines[2] = "段落_2"
+        new_lines.insert(3, "新增插入段")
+        new_lines[-2] = "段落_518_改"
+        diff = compute_preset_diff("\n".join(old_lines), "\n".join(new_lines))
+        self.assertIn({"kind": "same", "text": "段落_2"}, diff)
+        self.assertNotIn({"kind": "del", "text": "段落_2  "}, diff)
+        self.assertNotIn({"kind": "del", "text": "【通用提示】请携带校园卡。"}, diff)
+        self.assertEqual(
+            sum(1 for e in diff if e == {"kind": "same", "text": "【通用提示】请携带校园卡。"}),
+            7,
+        )
+        self.assertIn({"kind": "add", "text": "新增插入段"}, diff)
+        self.assertIn({"kind": "del", "text": "段落_0"}, diff)
+        self.assertIn({"kind": "add", "text": "段落_0_改"}, diff)
+
 
 class ResponderHotReloadTests(unittest.TestCase):
     def test_responder_reload_presets_picks_up_new_and_overridden_dynamic_presets(self) -> None:
