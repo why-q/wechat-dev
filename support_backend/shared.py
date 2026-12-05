@@ -19,11 +19,13 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import (
+    HTTPDefaultErrorHandler,
+    HTTPErrorProcessor,
     HTTPHandler,
     HTTPRedirectHandler,
     HTTPSHandler,
     OpenerDirector,
-    build_opener,
+    UnknownHandler,
 )
 
 _INNER_THINK_BLOCK_RE = re.compile(r"<think>(?:(?!</?think>).)*?</think>", re.IGNORECASE | re.DOTALL)
@@ -461,6 +463,8 @@ class _SSRFSafeHTTPConnection(http.client.HTTPConnection):
         super().__init__(*args, **kwargs)
 
     def connect(self) -> None:
+        if self._tunnel_host:
+            raise SSRFBlockedError("proxy tunneling is not allowed")
         self.sock = _connect_pinned_socket(
             self.host,
             self.port,
@@ -468,8 +472,6 @@ class _SSRFSafeHTTPConnection(http.client.HTTPConnection):
             source_address=self.source_address,
             allow_private=self._ssrf_allow_private,
         )
-        if self._tunnel_host:
-            self._tunnel()
 
 
 class _SSRFSafeHTTPSConnection(http.client.HTTPSConnection):
@@ -478,6 +480,8 @@ class _SSRFSafeHTTPSConnection(http.client.HTTPSConnection):
         super().__init__(*args, **kwargs)
 
     def connect(self) -> None:
+        if self._tunnel_host:
+            raise SSRFBlockedError("proxy tunneling is not allowed")
         sock = _connect_pinned_socket(
             self.host,
             self.port,
@@ -485,12 +489,7 @@ class _SSRFSafeHTTPSConnection(http.client.HTTPSConnection):
             source_address=self.source_address,
             allow_private=self._ssrf_allow_private,
         )
-        server_hostname = self.host
-        if self._tunnel_host:
-            self.sock = sock
-            self._tunnel()
-            server_hostname = self._tunnel_host
-        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 class _SSRFSafeHTTPHandler(HTTPHandler):
@@ -499,6 +498,8 @@ class _SSRFSafeHTTPHandler(HTTPHandler):
         self._allow_private = allow_private
 
     def http_open(self, req):
+        if req.has_proxy() or getattr(req, "_tunnel_host", None):
+            raise SSRFBlockedError("proxied requests are not allowed")
         eff = getattr(req, "_ssrf_allow_private", self._allow_private)
         return self.do_open(
             lambda host, **kw: _SSRFSafeHTTPConnection(host, ssrf_allow_private=eff, **kw),
@@ -512,6 +513,8 @@ class _SSRFSafeHTTPSHandler(HTTPSHandler):
         self._allow_private = allow_private
 
     def https_open(self, req):
+        if req.has_proxy() or getattr(req, "_tunnel_host", None):
+            raise SSRFBlockedError("proxied requests are not allowed")
         eff = getattr(req, "_ssrf_allow_private", self._allow_private)
         return self.do_open(
             lambda host, **kw: _SSRFSafeHTTPSConnection(host, ssrf_allow_private=eff, **kw),
@@ -525,14 +528,18 @@ def build_ssrf_safe_opener(
     no_redirect: bool = True,
     allow_private: bool | None = None,
 ) -> OpenerDirector:
-    """Build a urllib opener that pins DNS-validated IPs against SSRF/rebinding and blocks redirects."""
-    handlers: list[Any] = [
+    """Build a urllib opener that pins DNS-validated IPs, ignores proxies, and allows only http(s)."""
+    opener = OpenerDirector()
+    for handler in (
+        UnknownHandler(),
+        HTTPDefaultErrorHandler(),
+        HTTPErrorProcessor(),
+        _NoRedirectHandler() if no_redirect else HTTPRedirectHandler(),
         _SSRFSafeHTTPHandler(allow_private=allow_private),
         _SSRFSafeHTTPSHandler(allow_private=allow_private),
-    ]
-    if no_redirect:
-        handlers.append(_NoRedirectHandler())
-    return build_opener(*handlers)
+    ):
+        opener.add_handler(handler)
+    return opener
 
 
 def build_ssrf_safe_httpx_client(
@@ -577,6 +584,7 @@ def build_ssrf_safe_httpx_client(
         follow_redirects=False,
         timeout=timeout,
         transport=transport,
+        trust_env=False,
     )
 
 
