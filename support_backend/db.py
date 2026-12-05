@@ -102,6 +102,7 @@ RESTORABLE_CONFIG_TABLES: tuple[str, ...] = (
     "learned_routing_rules",
     "builtin_template_overrides",
     "announcements",
+    "announcement_reads",
 )
 _REQUIRED_BACKUP_TABLES: frozenset[str] = frozenset(
     {"inbound_events", "merge_batches", "staff_cases"}
@@ -8531,23 +8532,132 @@ class SupportStore:
                 "pinned": int(row["pinned"] or 0) if row is not None else 0,
             }
 
+    def _announcement_read_seq_locked(self, username: str) -> int:
+        clean_user = str(username or "").strip()
+        if not clean_user:
+            return 0
+        row = self._conn.execute(
+            "SELECT last_read_publish_seq FROM announcement_reads WHERE username = ?",
+            (clean_user,),
+        ).fetchone()
+        return max(0, int(row[0])) if row is not None else 0
+
+    def get_announcement_read_seq(self, username: str) -> int:
+        """Return the last read announcement publish_seq for `username`."""
+        with self._lock:
+            return self._announcement_read_seq_locked(username)
+
+    def mark_announcements_read(
+        self,
+        username: str,
+        *,
+        up_to_seq: int | None = None,
+        now_epoch: float | None = None,
+    ) -> int:
+        """Advance `username`'s announcement read cursor up to `up_to_seq` (clamped to current max)."""
+        clean_user = str(username or "").strip()
+        if not clean_user:
+            raise ValueError("username required")
+        with self._lock:
+            with self._conn:
+                current_latest = self._current_announcement_publish_seq_locked()
+                # Clamp to current_latest so a client can never pre-suppress future announcements.
+                target = (
+                    current_latest
+                    if up_to_seq is None
+                    else max(0, min(int(up_to_seq), current_latest))
+                )
+                now_val = self.now() if now_epoch is None else float(now_epoch)
+                now_utc = _utc_iso(now_val)
+                self._conn.execute(
+                    """
+                    INSERT INTO announcement_reads(username, last_read_publish_seq, read_at_epoch, read_at_utc)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(username) DO UPDATE SET
+                        last_read_publish_seq = MAX(last_read_publish_seq, excluded.last_read_publish_seq),
+                        read_at_epoch = excluded.read_at_epoch,
+                        read_at_utc = excluded.read_at_utc
+                    """,
+                    (clean_user, target, now_val, now_utc),
+                )
+            return self._announcement_read_seq_locked(clean_user)
+
+    def get_announcement_unread_status(self, username: str) -> dict[str, int]:
+        """Return announcement counts, latest_seq, user's last_read_seq, and unread_count."""
+        with self._lock:
+            counts = self.count_announcements()
+            latest_seq = self._current_announcement_publish_seq_locked()
+            last_read_seq = self._announcement_read_seq_locked(username)
+            unread_row = self._conn.execute(
+                "SELECT COUNT(*) FROM announcements WHERE publish_seq > ?",
+                (last_read_seq,),
+            ).fetchone()
+            unread_count = int(unread_row[0]) if unread_row is not None else 0
+            return {
+                "total": counts["total"],
+                "pinned": counts["pinned"],
+                "latest_seq": latest_seq,
+                "last_read_seq": last_read_seq,
+                "unread_count": unread_count,
+            }
+
+    def list_announcements_for_user(
+        self,
+        username: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return unread status and announcements annotated with per-user `is_unread` and `sender_name`."""
+        with self._lock:
+            status = self.get_announcement_unread_status(username)
+            last_read_seq = status["last_read_seq"]
+            raw_items = self.list_announcements(pinned_only=False, limit=limit, offset=offset)
+            enriched_items: list[dict[str, Any]] = []
+            for item in raw_items:
+                enriched = dict(item)
+                enriched["is_unread"] = int(item["publish_seq"]) > last_read_seq
+                enriched["sender_name"] = (
+                    str(item.get("last_sent_by_display_name") or "").strip()
+                    or str(item.get("last_sent_by") or "").strip()
+                    or str(item.get("author_display_name") or "").strip()
+                    or str(item.get("author_username") or "").strip()
+                    or "管理员"
+                )
+                enriched_items.append(enriched)
+            return {**status, "items": enriched_items}
+
     def poll_announcement_notifications(
         self,
         *,
         after_seq: int | None = None,
         limit: int = 20,
         exclude_operator: str = "",
+        reader_username: str = "",
     ) -> dict[str, Any]:
         """Return incremental admin announcement notifications ordered by publish_seq ASC."""
         safe_limit = max(1, min(50, int(limit)))
         clean_exclude = str(exclude_operator or "").strip()
+        clean_reader = str(reader_username or "").strip()
         with self._lock:
             latest_seq = self._current_announcement_publish_seq_locked()
+            total_row = self._conn.execute("SELECT COUNT(*) FROM announcements").fetchone()
+            total_count = int(total_row[0]) if total_row is not None else 0
+            unread_count = 0
+            if clean_reader:
+                last_read_seq = self._announcement_read_seq_locked(clean_reader)
+                unread_row = self._conn.execute(
+                    "SELECT COUNT(*) FROM announcements WHERE publish_seq > ?",
+                    (last_read_seq,),
+                ).fetchone()
+                unread_count = int(unread_row[0]) if unread_row is not None else 0
             if after_seq is None:
                 return {
                     "latest_seq": latest_seq,
                     "has_more": False,
                     "items": [],
+                    "unread_count": unread_count,
+                    "total_count": total_count,
                 }
             cursor_val = max(0, int(after_seq))
             if clean_exclude:
@@ -8607,4 +8717,6 @@ class SupportStore:
                 "latest_seq": latest_seq,
                 "has_more": has_more,
                 "items": items,
+                "unread_count": unread_count,
+                "total_count": total_count,
             }
