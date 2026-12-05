@@ -7,7 +7,6 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
 
-from .dashboard_announcements import render_pinned_announcements_strip
 from .dashboard_charts import (
     render_donut,
     render_grouped_pace_chart,
@@ -1091,15 +1090,6 @@ def render_librarian_queue_panel(
     )
 
 
-def render_librarian_pinned_announcements(
-    pinned_announcements: Sequence[Mapping[str, Any]],
-    *,
-    is_admin: bool = False,
-) -> str:
-    """Render only the pinned announcements strip HTML for partial fragment updates."""
-    return render_pinned_announcements_strip(pinned_announcements, is_admin=is_admin)
-
-
 def render_librarian_emergency_banners(
     analytics: Mapping[str, Any],
     *,
@@ -1359,8 +1349,6 @@ def render_librarian_workbench(
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
-    pinned_announcements: Sequence[Mapping[str, Any]] = (),
-    is_admin: bool = False,
     render_sparkline_fn: Callable[[Sequence[int | float]], str] | None = None,
     render_donut_fn: Callable[..., str] | None = None,
     render_pace_fn: Callable[[Sequence[Mapping[str, Any]]], str] | None = None,
@@ -1485,9 +1473,6 @@ def render_librarian_workbench(
     notice_html = render_notice_html(notice, notice_kind)
     if notice_html:
         parts.append(notice_html)
-
-    pinned_inner = render_pinned_announcements_strip(pinned_announcements, is_admin=is_admin)
-    parts.append(f'<div id="pinned-announcements"{"" if pinned_inner else " hidden"}>{pinned_inner}</div>')
 
     parts.append(
         _render_metric_strip(
