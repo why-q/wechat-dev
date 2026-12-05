@@ -8215,7 +8215,7 @@ def create_dashboard_router(
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=32768, max_fields=12)
+        form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=12)
         if form is None:
             return _plain_error(400, "invalid form")
         store = _store_from_request(request)
@@ -8257,7 +8257,7 @@ def create_dashboard_router(
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=32768, max_fields=12)
+        form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=12)
         if form is None:
             return _plain_error(400, "invalid form")
         store = _store_from_request(request)
