@@ -324,7 +324,7 @@ ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
     "var aid=(it.announcement_id!==undefined&&it.announcement_id!==null)?String(it.announcement_id):'';"
     "var isPinned=Boolean(it.is_pinned);"
     "var isUnread=Boolean(it.is_unread);"
-    "var cls='ann-modal-item'+(isPinned?' ann-modal-item--pinned':'')+(isUnread?' ann-modal-item--unread':'');"
+    "var cls='ann-modal-item'+(isPinned?' ann-modal-item--pinned':'')+(isUnread?' ann-modal-item--unread':' ann-modal-item--read');"
     "var li=mkEl('li',cls);"
     "if(aid)li.setAttribute('data-ann-id',aid);"
     "var iHead=mkEl('div','ann-modal-item-head');"

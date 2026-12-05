@@ -5392,6 +5392,29 @@ textarea.form-control {
   max-width: 72ch;
 }
 
+.ann-modal-item--unread .ann-modal-item-title {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.ann-modal-item--unread .ann-modal-item-body {
+  color: var(--ink);
+}
+
+.ann-modal-item--unread .ann-modal-item-meta {
+  color: var(--body-ink);
+}
+
+.ann-modal-item--read .ann-modal-item-title {
+  color: var(--slate);
+  font-weight: 500;
+}
+
+.ann-modal-item--read .ann-modal-item-body,
+.ann-modal-item--read .ann-modal-item-meta {
+  color: var(--slate);
+}
+
 .ann-modal-foot {
   flex: 0 0 auto;
   display: flex;
