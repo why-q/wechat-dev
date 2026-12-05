@@ -20,9 +20,16 @@ from .dashboard_inbox import (
     MIN_PAGE_SIZE,
     PAGE_SIZE,
     PAGE_SIZE_PRESETS,
+    WECHAT_UNSUPPORTED_FRIENDLY_TEXT,
     normalize_page_size,
+    render_attachment_html,
+    render_link_card_html,
+    render_reply_media_bar_html,
 )
+from .filters import is_wechat_unsupported_placeholder
 from .shared import escape_html, render_notice_html
+
+_IMAGE_PLACEHOLDER_TEXTS = frozenset({"[图片消息]", "[图片回复]", "[图片]"})
 
 
 _VALID_VIEWS = frozenset({"all", "cases", "inbox", "feedback"})
@@ -350,7 +357,11 @@ def _has_staff_reply_or_note(case: Mapping[str, Any]) -> bool:
             if not isinstance(msg, Mapping):
                 continue
             role = str(msg.get("sender_role") or "").strip().lower()
-            if role in {"staff", "librarian", "admin"} and str(msg.get("content") or "").strip():
+            if role in {"staff", "librarian", "admin"} and (
+                str(msg.get("content") or "").strip()
+                or isinstance(msg.get("attachment"), Mapping)
+                or isinstance(msg.get("link_meta"), Mapping)
+            ):
                 return True
     return False
 
@@ -369,17 +380,57 @@ def _render_case_thread(case: Mapping[str, Any]) -> str:
             role_label = f"{role_label} ({operator})"
         hm = _extract_hm(msg.get("created_hm") or msg.get("created_at_utc8"))
         content = str(msg.get("content") or "").strip()
-        if not content:
+        raw_att = msg.get("attachment")
+        attachment = raw_att if isinstance(raw_att, Mapping) else None
+        raw_link = msg.get("link_meta")
+        link_meta = raw_link if isinstance(raw_link, Mapping) else None
+        att_html = render_attachment_html(attachment) if attachment is not None else ""
+        link_html = render_link_card_html(link_meta) if link_meta is not None else ""
+        if not content and not att_html and not link_html:
             continue
         prefix = f"{role_label} {hm}" if hm else role_label
-        lines.append(f'<div class="queue-thread"><strong>{escape_html(prefix)}：</strong>{escape_html(content)}</div>')
+        if att_html or link_html:
+            display_prose = content
+            if link_html and display_prose:
+                prose_lines = [
+                    ln.strip()
+                    for ln in display_prose.splitlines()
+                    if ln.strip() and not ln.strip().startswith("[附带链接]")
+                ]
+                display_prose = "\n".join(prose_lines).strip()
+                meta_url = str(link_meta.get("url") or "").strip() if link_meta else ""
+                meta_title = str(link_meta.get("title") or "").strip() if link_meta else ""
+                if display_prose in {"", "[链接消息]", meta_url, meta_title}:
+                    display_prose = ""
+            if att_html and display_prose in _IMAGE_PLACEHOLDER_TEXTS:
+                display_prose = ""
+            prose_html = escape_html(display_prose) if display_prose else ""
+            lines.append(
+                f'<div class="queue-thread queue-thread--rich">'
+                f"<strong>{escape_html(prefix)}：</strong>{prose_html}"
+                f'<div class="queue-thread-media">{att_html}{link_html}</div>'
+                "</div>"
+            )
+        elif is_wechat_unsupported_placeholder(content):
+            lines.append(
+                f'<div class="queue-thread"><strong>{escape_html(prefix)}：</strong>'
+                f'<span class="inbox-placeholder-note">{WECHAT_UNSUPPORTED_FRIENDLY_TEXT}</span></div>'
+            )
+        else:
+            lines.append(f'<div class="queue-thread"><strong>{escape_html(prefix)}：</strong>{escape_html(content)}</div>')
 
     if not lines:
         fallback_text = str(case.get("latest_message") or case.get("summary") or "").strip()
         if fallback_text:
             hm = _extract_hm(case.get("created_hm") or case.get("created_at_utc8"))
             prefix = f"读者 {hm}" if hm else "读者"
-            lines.append(f'<div class="queue-thread"><strong>{escape_html(prefix)}：</strong>{escape_html(fallback_text)}</div>')
+            if is_wechat_unsupported_placeholder(fallback_text):
+                lines.append(
+                    f'<div class="queue-thread"><strong>{escape_html(prefix)}：</strong>'
+                    f'<span class="inbox-placeholder-note">{WECHAT_UNSUPPORTED_FRIENDLY_TEXT}</span></div>'
+                )
+            else:
+                lines.append(f'<div class="queue-thread"><strong>{escape_html(prefix)}：</strong>{escape_html(fallback_text)}</div>')
         else:
             lines.append('<div class="queue-thread">暂无留言记录。</div>')
     return "".join(lines)
@@ -440,6 +491,16 @@ def _render_reply_form(
             '<p class="panel-note">已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。</p>'
         )
 
+    if quota:
+        sent = max(0, _int(quota.get("sent_in_window"), default=0))
+        limit = max(1, _int(quota.get("quota_limit"), default=5))
+        remaining_quota = max(
+            0,
+            _int(quota.get("remaining_quota"), default=max(0, limit - sent)),
+        )
+    else:
+        remaining_quota = 5
+
     safe_id = _safe_case_id(case.get("case_id", ""))
     state_inputs = _render_librarian_state_inputs(
         active_view=active_view,
@@ -457,10 +518,12 @@ def _render_reply_form(
     )
     return (
         f"{badge_wrap}"
-        f'<form class="reply-form" method="post" action="/dashboard/librarian/cases/{safe_id}/reply">'
+        f'<form class="reply-form" method="post" action="/dashboard/librarian/cases/{safe_id}/reply" '
+        f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}">'
         f"{state_inputs}"
         '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
-        'required placeholder="输入直接发送给读者的微信回复（最多 600 字）"></textarea>'
+        'placeholder="输入直接发送给读者的微信回复（最多 600 字），也可附图片或粘贴截图"></textarea>'
+        f"{render_reply_media_bar_html()}"
         '<div class="reply-form-actions">'
         f"{hint_html}"
         '<button class="button button--xs" type="submit">发送回复</button>'

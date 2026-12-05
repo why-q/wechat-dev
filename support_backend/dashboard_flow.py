@@ -15,6 +15,7 @@ import hashlib
 import json
 from typing import Any, Final
 
+from .filters import is_wechat_unsupported_placeholder
 from .shared import escape_html
 
 _escape = escape_html
@@ -531,6 +532,17 @@ _STAGE_SPECS: Final[dict[str, tuple[str, str, str, tuple[str, ...], tuple[str, .
 }
 
 _GRAY_ENROLL_REDACTED_TEXT: Final[str] = "灰度入组消息，内容不展示"
+_UNSUPPORTED_PLACEHOLDER_FRIENDLY_TEXT: Final[str] = "表情包或微信暂不支持的消息"
+
+_NON_TEXT_MSG_TYPE_LABELS: Final[dict[str, str]] = {
+    "image": "图片消息",
+    "link": "链接消息",
+    "voice": "语音消息",
+    "video": "视频消息",
+    "shortvideo": "短视频消息",
+    "location": "位置消息",
+    "file": "文件消息",
+}
 
 _FILTER_LABELS: Final[dict[str, str]] = {
     "question": "普通提问",
@@ -548,12 +560,26 @@ _FILTER_REASON_ZH: Final[dict[str, str]] = {
     "learned_greeting": "自学习问候词命中",
     "learned_invalid": "自学习噪音词命中",
     "punctuation_only": "纯标点或空白字符",
+    "emoji_only": "纯表情符号",
+    "empty_text": "空文本消息",
     "noise_or_greeting": "纯噪音或简短致谢",
+    "wechat_unsupported_placeholder": "表情包或暂不支持",
+    "context_link_batch": "链接上下文关联",
+    "context_link_clarify": "链接上下文关联",
+    "context_link_case": "链接上下文关联",
     "safety_or_medical_keyword": "安全/医疗紧急词硬规则",
     "gray_allowlist_keyword": "灰度白名单口令命中",
     "suggestion": "读者建议或表扬",
     "non_text": "图片/语音等非文本消息",
     "url_only": "纯链接输入",
+    "text_only_url": "纯链接输入",
+    "media:image": "图片消息",
+    "media:link": "链接消息",
+    "media:voice": "语音消息",
+    "media:video": "视频消息",
+    "media:shortvideo": "短视频消息",
+    "media:location": "位置消息",
+    "media:file": "文件消息",
 }
 
 _DECISION_ROUTE_ZH: Final[dict[str, str]] = {
@@ -606,10 +632,19 @@ def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
     stage_label = _FILTER_LABELS.get(fcat, "已过滤")
     severity = "muted"
 
-    if fcat in ("invalid", "unsupported"):
+    if fcat == "unsupported" and freason == "context_link_case":
+        stage_label = "链接上下文关联"
+        severity = "ochre"
+        gate_id = "gate_staff"
+        tone = "ochre"
+        waypoints = ("inbound", "filter", "scheduler", "tier1b", "gate_staff")
+        edges = ("e_in_flt", "e_flt_sch", "e_sch_t1b", "e_t1b_staff")
+    elif fcat in ("invalid", "unsupported"):
         stage_label = "非文本忽略" if fcat == "unsupported" else "噪音忽略"
         if freason == "learned_invalid":
             stage_label = "自学习过滤"
+        elif freason == "wechat_unsupported_placeholder":
+            stage_label = "表情包或暂不支持"
     elif fcat == "greeting":
         gate_id = "gate_instant"
         waypoints = ("inbound", "filter", "gate_instant")
@@ -695,10 +730,24 @@ def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
         message_text = _GRAY_ENROLL_REDACTED_TEXT
         excerpt = _GRAY_ENROLL_REDACTED_TEXT
     else:
-        message_text = str(raw_item.get("message_text") or raw_item.get("excerpt") or "").strip()
-        if not message_text:
-            message_text = f"[{msg_type} 消息]" if msg_type != "text" else "（空文本）"
-        excerpt = str(raw_item.get("excerpt") or "").strip() or message_text[:64]
+        raw_msg_text = str(raw_item.get("message_text") or raw_item.get("excerpt") or "").strip()
+        raw_excerpt = str(raw_item.get("excerpt") or "").strip()
+        if (
+            freason == "wechat_unsupported_placeholder"
+            or is_wechat_unsupported_placeholder(raw_msg_text)
+            or is_wechat_unsupported_placeholder(raw_excerpt)
+        ):
+            message_text = _UNSUPPORTED_PLACEHOLDER_FRIENDLY_TEXT
+            excerpt = _UNSUPPORTED_PLACEHOLDER_FRIENDLY_TEXT
+        else:
+            message_text = raw_msg_text
+            if not message_text:
+                if msg_type != "text":
+                    mtype_label = _NON_TEXT_MSG_TYPE_LABELS.get(msg_type, f"{msg_type} 消息")
+                    message_text = f"[{mtype_label}]"
+                else:
+                    message_text = "（空文本）"
+            excerpt = raw_excerpt or message_text[:64]
     reply_text = str(raw_item.get("reply_text") or raw_item.get("reply_excerpt") or "").strip()
     reply_excerpt = str(raw_item.get("reply_excerpt") or "").strip() or reply_text[:96]
 
@@ -1077,6 +1126,8 @@ def _render_detail_inspector_html(item: Mapping[str, Any] | None) -> str:
     steps_html = "".join(steps_parts)
 
     msg_text = str(item.get("message_text") or item.get("excerpt") or "（空文本）")
+    if is_wechat_unsupported_placeholder(msg_text):
+        msg_text = _UNSUPPORTED_PLACEHOLDER_FRIENDLY_TEXT
     reply_text = str(item.get("reply_text") or item.get("reply_excerpt") or "")
     if not reply_text:
         if item.get("status") == "in_flight":
@@ -1148,6 +1199,8 @@ def _render_flight_strip_rows(flights: Sequence[Mapping[str, Any]]) -> str:
         seq = int(item.get("seq") or 0)
         time_hms = str(item.get("time_hms") or "--:--:--")
         excerpt = str(item.get("excerpt") or item.get("message_text") or "")
+        if is_wechat_unsupported_placeholder(excerpt):
+            excerpt = _UNSUPPORTED_PLACEHOLDER_FRIENDLY_TEXT
         wp_labels = item.get("waypoint_labels")
         route_text = " → ".join(str(x) for x in (wp_labels if isinstance(wp_labels, Sequence) else ()))
         detail_summary = str(item.get("detail_summary") or "")
