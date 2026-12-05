@@ -1573,7 +1573,7 @@ preventedForm.setAttribute('method', 'post');
 dispatchWin('submit', { target: preventedForm, defaultPrevented: true });
 const openAfterPrevented = dlg.open;
 
-// 4) Download form (history/backup) uses fetch, triggers blob download, transitions loading -> success
+// 4) Download form (history/backup) uses fetch, triggers blob download, and reflects X-Backup-Media-Truncated
 const backupForm = mkEl('form');
 backupForm.setAttribute('method', 'post');
 backupForm.setAttribute('action', '/dashboard/admin/history/backup');
@@ -1581,22 +1581,77 @@ backupForm.setAttribute('data-download-submit', '1');
 backupForm.setAttribute('data-pending-immediate', '1');
 backupForm.setAttribute('data-pending-title', '正在打包历史数据备份');
 allForms.push(backupForm);
-nextFetchResponse = {
-  ok: true,
-  status: 200,
-  headers: { get: (k) => (k.toLowerCase() === 'content-disposition' ? 'attachment; filename="backup-2026.zip"' : null) },
-  blob: () => Promise.resolve({ size: 128 }),
-};
-const dlEv = dispatchWin('submit', { target: backupForm });
 
-Promise.resolve().then(() => new Promise((r) => origDateNow && setImmediate(r))).then(() => {
+function makeHeaders(map) {
+  const lowered = {};
+  Object.keys(map).forEach((k) => { lowered[k.toLowerCase()] = map[k]; });
+  return { get: (k) => (Object.prototype.hasOwnProperty.call(lowered, String(k).toLowerCase()) ? lowered[String(k).toLowerCase()] : null) };
+}
+
+function flushDownload() {
+  return Promise.resolve().then(() => new Promise((r) => origDateNow && setImmediate(r)));
+}
+
+(async () => {
+  // 4a) X-Backup-Media-Truncated: 0 -> normal green success modal
+  nextFetchResponse = {
+    ok: true,
+    status: 200,
+    headers: makeHeaders({
+      'Content-Disposition': 'attachment; filename="backup-2026.zip"',
+      'X-Backup-Media-Truncated': '0',
+    }),
+    blob: () => Promise.resolve({ size: 128 }),
+  };
+  const dlEv = dispatchWin('submit', { target: backupForm });
+  await flushDownload();
   const afterDl = {
     prevented: dlEv.defaultPrevented,
-    downloaded,
+    downloaded: downloaded.slice(),
     title: head.children[1].children[0].textContent,
+    message: dBody.children[0].textContent,
     className: dlg.className,
     submittingCleared: backupForm.getAttribute('data-feedback-submitting') === null,
   };
+
+  // 4b) X-Backup-Media-Truncated: 3 -> warn modal reporting omitted images before history clear
+  nextFetchResponse = {
+    ok: true,
+    status: 200,
+    headers: makeHeaders({
+      'Content-Disposition': 'attachment; filename="backup-partial-2026.zip"',
+      'X-Backup-Media-Truncated': '3',
+    }),
+    blob: () => Promise.resolve({ size: 256 }),
+  };
+  const dlTruncEv = dispatchWin('submit', { target: backupForm });
+  await flushDownload();
+  const afterDlTruncated = {
+    prevented: dlTruncEv.defaultPrevented,
+    downloaded: downloaded.slice(-1),
+    title: head.children[1].children[0].textContent,
+    message: dBody.children[0].textContent,
+    className: dlg.className,
+    submittingCleared: backupForm.getAttribute('data-feedback-submitting') === null,
+  };
+
+  // 4c) Invalid X-Backup-Media-Truncated -> safely falls back to success modal
+  nextFetchResponse = {
+    ok: true,
+    status: 200,
+    headers: makeHeaders({
+      'Content-Disposition': 'attachment; filename="backup-invalid-hdr.zip"',
+      'X-Backup-Media-Truncated': '-2',
+    }),
+    blob: () => Promise.resolve({ size: 64 }),
+  };
+  dispatchWin('submit', { target: backupForm });
+  await flushDownload();
+  const afterDlInvalidHdr = {
+    title: head.children[1].children[0].textContent,
+    className: dlg.className,
+  };
+
   // 5) Public API: loading -> error transition
   window.__dashboardFeedback.showLoading('正在发送微信回复', '请稍候');
   const apiLoadingBusy = dlg.getAttribute('aria-busy') === 'true';
@@ -1621,11 +1676,13 @@ Promise.resolve().then(() => new Promise((r) => origDateNow && setImmediate(r)))
     openAfterTheme,
     openAfterPrevented,
     afterDl,
+    afterDlTruncated,
+    afterDlInvalidHdr,
     apiLoadingBusy,
     apiErrorRole,
     apiErrorMsg,
   }));
-});
+})();
 """
         proc = subprocess.run(
             [node_bin, "-e", harness],
@@ -1653,8 +1710,23 @@ Promise.resolve().then(() => new Promise((r) => origDateNow && setImmediate(r)))
         self.assertTrue(out["afterDl"]["prevented"])
         self.assertEqual(out["afterDl"]["downloaded"], [{"href": "blob:mock-1", "download": "backup-2026.zip"}])
         self.assertEqual(out["afterDl"]["title"], "备份已打包并开始下载")
+        self.assertIn("backup-2026.zip", out["afterDl"]["message"])
         self.assertEqual(out["afterDl"]["className"], "feedback-dialog feedback-dialog--success")
         self.assertTrue(out["afterDl"]["submittingCleared"])
+        self.assertTrue(out["afterDlTruncated"]["prevented"])
+        self.assertEqual(
+            out["afterDlTruncated"]["downloaded"],
+            [{"href": "blob:mock-1", "download": "backup-partial-2026.zip"}],
+        )
+        self.assertEqual(out["afterDlTruncated"]["title"], "备份已下载（部分图片已略过）")
+        self.assertEqual(out["afterDlTruncated"]["className"], "feedback-dialog feedback-dialog--warn")
+        self.assertIn("backup-partial-2026.zip", out["afterDlTruncated"]["message"])
+        self.assertIn("3 张本地图片附件", out["afterDlTruncated"]["message"])
+        self.assertIn("64 MB", out["afterDlTruncated"]["message"])
+        self.assertIn("清空历史", out["afterDlTruncated"]["message"])
+        self.assertTrue(out["afterDlTruncated"]["submittingCleared"])
+        self.assertEqual(out["afterDlInvalidHdr"]["title"], "备份已打包并开始下载")
+        self.assertEqual(out["afterDlInvalidHdr"]["className"], "feedback-dialog feedback-dialog--success")
         self.assertTrue(out["apiLoadingBusy"])
         self.assertEqual(out["apiErrorRole"], "alertdialog")
         self.assertEqual(out["apiErrorMsg"], "微信接口返回超时")
