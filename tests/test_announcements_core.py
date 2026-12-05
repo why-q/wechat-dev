@@ -1303,6 +1303,11 @@ function runModalScenario(hasAnnBtn, responses) {
       await flush();
     }
     const toastCountBeforeClick = toastBox.children.length;
+    const toastBadges = toastBox.children.map((card) => {
+      const head = card.children[0];
+      return head && head.children[0] ? head.children[0].textContent : '';
+    });
+    const nativeTitles = nativeNotifs.map((n) => n.title);
     const linkTexts = createdLinks.map((a) => a.textContent);
     createdLinks.forEach((a) => {
       a.trigger('click', { preventDefault() {} });
@@ -1317,6 +1322,8 @@ function runModalScenario(hasAnnBtn, responses) {
       openEvents,
       navUrls,
       linkTexts,
+      toastBadges,
+      nativeTitles,
       toastCountBeforeClick,
       toastCountAfterClick,
     };
@@ -1332,7 +1339,7 @@ function runModalScenario(hasAnnBtn, responses) {
       announcement_items: [{
         announcement_id: 42, publish_seq: 6, title: '馆员弹窗公告',
         content_preview: '点击 toast 直接打开弹窗',
-        is_pinned: false, send_count: 1, is_resent: false,
+        is_pinned: false, send_count: 2, is_resent: true,
         sender_name: '管理员', published_hm: '09:30',
         target_url: '/dashboard/announcements#announcement-42',
       }],
@@ -1382,6 +1389,8 @@ function runModalScenario(hasAnnBtn, responses) {
             ],
         )
         self.assertEqual(lib["linkTexts"], ["查看公告 →"])
+        self.assertEqual(lib["toastBadges"], ["新公告"])
+        self.assertEqual(lib["nativeTitles"], ["【管理员公告】馆员弹窗公告"])
         self.assertEqual(lib["toastCountBeforeClick"], 1)
         self.assertEqual(lib["toastCountAfterClick"], 0)
         self.assertEqual(lib["navUrls"], [])

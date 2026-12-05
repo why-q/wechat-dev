@@ -829,16 +829,18 @@ function runScenario(cfg) {
         self.assertEqual(pinned_it["id"], "10")
         self.assertIn("ann-modal-item--pinned", pinned_it["cls"])
         self.assertIn("ann-modal-item--unread", pinned_it["cls"])
-        self.assertEqual(pinned_it["badges"], ["置顶", "未读", "已修订重发 · 第 3 次发送", "已编辑"])
+        self.assertEqual(pinned_it["badges"], ["置顶", "未读"])
         self.assertIn('<script>alert("xss")</script>', pinned_it["title"])
         self.assertIn("正文含 XSS：<script>", pinned_it["body"])
-        self.assertEqual(pinned_it["meta"], "王主任 · 重发于 2026-12-01 10:00 · 编辑于 2026-12-01 10:15")
+        self.assertEqual(pinned_it["meta"], "王主任 · 2026-12-01 10:00")
+        self.assertNotIn("已修订重发", pinned_it["meta"])
+        self.assertNotIn("重发于", pinned_it["meta"])
 
         self.assertEqual(plain_it["id"], "11")
         self.assertNotIn("ann-modal-item--pinned", plain_it["cls"])
         self.assertNotIn("ann-modal-item--unread", plain_it["cls"])
         self.assertEqual(plain_it["badges"], [])
-        self.assertEqual(plain_it["meta"], "赵老师 · 发布于 2026-12-02 08:30")
+        self.assertEqual(plain_it["meta"], "赵老师 · 2026-12-02 08:30")
 
         # Feed GET + read POST verified
         self.assertEqual(len(cf["fetchCalls"]), 2)
