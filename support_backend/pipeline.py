@@ -1752,11 +1752,12 @@ class SupportPipeline:
         errmsg = _safe_errmsg(result.get("errmsg"))
         duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
         delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
-        wechat_media_id = (
-            str(result.get("media_id") or "").strip()
-            if isinstance(result.get("media_id"), str)
-            else ""
-        )
+        wechat_media_id = ""
+        for media_key in ("wechat_media_id", "media_id"):
+            raw_media_id = result.get(media_key)
+            if isinstance(raw_media_id, str) and raw_media_id.strip():
+                wechat_media_id = raw_media_id.strip()
+                break
 
         attachment_id: int | None = None
         media_store = getattr(self.store, "media_store", None)

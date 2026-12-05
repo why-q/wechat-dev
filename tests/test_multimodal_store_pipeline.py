@@ -923,7 +923,7 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
             image_calls.append((reader_id, len(image_bytes), filename, mime_type))
             if image_should_fail:
                 return {"ok": False, "errcode": 45047, "errmsg": "out of response count limit", "duration_ms": 30}
-            return {"ok": True, "errcode": 0, "errmsg": "ok", "media_id": "wx_out_media_99", "duration_ms": 40}
+            return {"ok": True, "errcode": 0, "errmsg": "ok", "wechat_media_id": "wx_out_media_99", "duration_ms": 40}
 
         pipeline = SupportPipeline(
             store,
@@ -1176,6 +1176,10 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
             self.assertEqual(res_3["sent_count"], 3)
             self.assertEqual(len(res_3["image_results"]), 2)
             self.assertEqual(res_3["image_result"], res_3["image_results"][0])
+            for idx, expected_mid in enumerate(("wm_1", "wm_2")):
+                att = store.get_media_attachment(res_3["image_results"][idx]["attachment_id"])
+                assert att is not None
+                self.assertEqual(att["wechat_media_id"], expected_mid)
             self.assertEqual(store.get_reader_reply_quota("gh_lib", "r_multi")["remaining_quota"], 2)
 
             # 2) Pure 2 images where 2nd fails -> partial_sent=True, sent_count=1/2
@@ -1197,7 +1201,58 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
             self.assertEqual(len(res_part["image_results"]), 2)
             self.assertTrue(res_part["image_results"][0]["ok"])
             self.assertFalse(res_part["image_results"][1]["ok"])
+            att_part = store.get_media_attachment(res_part["image_results"][0]["attachment_id"])
+            assert att_part is not None
+            self.assertEqual(att_part["wechat_media_id"], "wm_3")
             self.assertEqual(store.get_reader_reply_quota("gh_lib", "r_multi")["remaining_quota"], 1)
+        finally:
+            store.close()
+
+    def test_deliver_staff_image_reply_media_id_key_precedence_and_fallback(self) -> None:
+        store = SupportStore(self.root / "outbound_media_id_keys.sqlite", clock=self.clock)
+        responses = iter(
+            [
+                {"ok": True, "errcode": 0, "errmsg": "ok", "wechat_media_id": "  wx_primary_1  "},
+                {"ok": True, "errcode": 0, "errmsg": "ok", "media_id": "  wx_legacy_2  "},
+                {"ok": True, "errcode": 0, "errmsg": "ok", "wechat_media_id": "wx_wins_3", "media_id": "wx_ignored_3"},
+                {"ok": True, "errcode": 0, "errmsg": "ok", "wechat_media_id": "   ", "media_id": "wx_fallback_4"},
+                {"ok": True, "errcode": 0, "errmsg": "ok", "wechat_media_id": 12345, "media_id": "wx_fallback_5"},
+                {"ok": True, "errcode": 0, "errmsg": "ok", "wechat_media_id": 12345},
+            ]
+        )
+        expected = [
+            "wx_primary_1",
+            "wx_legacy_2",
+            "wx_wins_3",
+            "wx_fallback_4",
+            "wx_fallback_5",
+            "",
+        ]
+
+        def fake_send_image(
+            reader_id: str, image_bytes: bytes, filename: str, mime_type: str
+        ) -> dict[str, Any]:
+            return next(responses)
+
+        pipeline = SupportPipeline(store, send_image_fn=fake_send_image)
+        try:
+            q_p = _text_payload("图片 media_id 兼容测试", msg_id="mid-key-q-1", reader="r_mid")
+            ing = store.ingest_event(q_p, classify_message("text", q_p["content"]))
+            for idx, want_mid in enumerate(expected):
+                res = asyncio.run(
+                    pipeline.deliver_staff_image_reply(
+                        account_id="gh_lib",
+                        reader_id="r_mid",
+                        trigger_ref_id=ing.seq,
+                        image_bytes=_PNG_BYTES,
+                        filename=f"img_{idx}.png",
+                        operator_username="lib1",
+                    )
+                )
+                self.assertTrue(res["ok"])
+                att = store.get_media_attachment(res["attachment_id"])
+                assert att is not None
+                self.assertEqual(att["wechat_media_id"], want_mid)
         finally:
             store.close()
 
