@@ -797,4 +797,11 @@ CREATE INDEX IF NOT EXISTS idx_announcements_order
 
 CREATE INDEX IF NOT EXISTS idx_announcements_publish_seq
     ON announcements(publish_seq DESC);
+
+CREATE TABLE IF NOT EXISTS announcement_reads (
+    username TEXT PRIMARY KEY,
+    last_read_publish_seq INTEGER NOT NULL DEFAULT 0,
+    read_at_epoch REAL NOT NULL,
+    read_at_utc TEXT NOT NULL
+);
 """

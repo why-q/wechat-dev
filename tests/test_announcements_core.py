@@ -55,11 +55,13 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
         self.store.close()
         self.tempdir.cleanup()
 
-    def test_fresh_schema_v9_and_v8_to_v9_migration(self) -> None:
-        self.assertGreaterEqual(SCHEMA_VERSION, 9)
+    def test_fresh_schema_v10_and_v8_v9_migrations(self) -> None:
+        self.assertGreaterEqual(SCHEMA_VERSION, 10)
         self.assertEqual(self.store.overview_metrics()["schema_version"], SCHEMA_VERSION)
         self.assertIn("announcements", RESTORABLE_CONFIG_TABLES)
+        self.assertIn("announcement_reads", RESTORABLE_CONFIG_TABLES)
         self.assertNotIn("announcements", OPERATIONAL_HISTORY_TABLES)
+        self.assertNotIn("announcement_reads", OPERATIONAL_HISTORY_TABLES)
 
         with self.store._lock:
             indexes = {
@@ -68,10 +70,18 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'announcements'"
                 ).fetchall()
             }
+            reads_cols = {
+                str(r["name"])
+                for r in self.store._conn.execute("PRAGMA table_info(announcement_reads)").fetchall()
+            }
         self.assertIn("idx_announcements_order", indexes)
         self.assertIn("idx_announcements_publish_seq", indexes)
+        self.assertEqual(
+            reads_cols,
+            {"username", "last_read_publish_seq", "read_at_epoch", "read_at_utc"},
+        )
 
-        # Simulate an existing schema v8 DB (no announcements table) and migrate to v9
+        # Simulate an existing schema v8 DB (no announcements or announcement_reads table) and migrate to v10
         v8_path = self.root / "v8.sqlite"
         conn = sqlite3.connect(str(v8_path))
         try:
@@ -109,7 +119,7 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
             self.assertEqual(len(migrated.list_staff_cases(status="open")), 1)
             created = migrated.create_announcement(
                 title="迁移后首条公告",
-                content="数据库已顺利升级至 v9。",
+                content="数据库已顺利升级至 v10。",
                 author_username="admin",
                 author_display_name="系统管理员",
             )
@@ -117,6 +127,56 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
             self.assertEqual(migrated.count_announcements(), {"total": 1, "pinned": 0})
         finally:
             migrated.close()
+
+        # Simulate an existing schema v9 DB (has announcements, no announcement_reads) and migrate to v10
+        v9_path = self.root / "v9.sqlite"
+        conn9 = sqlite3.connect(str(v9_path))
+        try:
+            conn9.executescript(
+                """
+                CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO schema_meta(key, value) VALUES('schema_version', '9');
+                INSERT INTO schema_meta(key, value) VALUES('announcement_publish_seq', '2');
+                CREATE TABLE announcements (
+                    announcement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL, content TEXT NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 0, pinned_at_epoch REAL,
+                    author_username TEXT NOT NULL DEFAULT '', author_display_name TEXT NOT NULL DEFAULT '',
+                    created_at_epoch REAL NOT NULL, created_at_utc TEXT NOT NULL,
+                    updated_by TEXT NOT NULL DEFAULT '', updated_by_display_name TEXT NOT NULL DEFAULT '',
+                    updated_at_epoch REAL NOT NULL, updated_at_utc TEXT NOT NULL,
+                    last_sent_by TEXT NOT NULL DEFAULT '', last_sent_by_display_name TEXT NOT NULL DEFAULT '',
+                    published_at_epoch REAL NOT NULL, published_at_utc TEXT NOT NULL,
+                    publish_seq INTEGER NOT NULL UNIQUE, send_count INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO announcements(
+                    title, content, is_pinned, author_username, author_display_name,
+                    created_at_epoch, created_at_utc, updated_by, updated_by_display_name,
+                    updated_at_epoch, updated_at_utc, last_sent_by, last_sent_by_display_name,
+                    published_at_epoch, published_at_utc, publish_seq, send_count
+                ) VALUES (
+                    'v9旧公告', 'v9既有正文', 1, 'admin', '管理员',
+                    1700000000.0, '2023-11-14T22:13:20+00:00', 'admin', '管理员',
+                    1700000000.0, '2023-11-14T22:13:20+00:00', 'admin', '管理员',
+                    1700000000.0, '2023-11-14T22:13:20+00:00', 2, 1
+                );
+                """
+            )
+            conn9.commit()
+        finally:
+            conn9.close()
+
+        migrated9 = SupportStore(v9_path, clock=self.clock)
+        try:
+            self.assertEqual(migrated9.overview_metrics()["schema_version"], SCHEMA_VERSION)
+            self.assertEqual(
+                migrated9.get_announcement_unread_status("lib_v9"),
+                {"total": 1, "pinned": 1, "latest_seq": 2, "last_read_seq": 0, "unread_count": 1},
+            )
+            self.assertEqual(migrated9.mark_announcements_read("lib_v9"), 2)
+            self.assertEqual(migrated9.get_announcement_unread_status("lib_v9")["unread_count"], 0)
+        finally:
+            migrated9.close()
 
     def test_crud_ordering_fields_and_counts(self) -> None:
         self.assertEqual(self.store.count_announcements(), {"total": 0, "pinned": 0})
@@ -470,7 +530,10 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
 
     def test_poll_announcement_notifications_bootstrap_filter_pagination_and_resend(self) -> None:
         empty = self.store.poll_announcement_notifications(after_seq=None)
-        self.assertEqual(empty, {"latest_seq": 0, "has_more": False, "items": []})
+        self.assertEqual(
+            empty,
+            {"latest_seq": 0, "has_more": False, "items": [], "unread_count": 0, "total_count": 0},
+        )
 
         # Seed historical announcement before client connects
         hist = self.store.create_announcement(
@@ -480,7 +543,16 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
             author_display_name="张主任",
         )
         boot = self.store.poll_announcement_notifications(after_seq=None)
-        self.assertEqual(boot, {"latest_seq": hist["publish_seq"], "has_more": False, "items": []})
+        self.assertEqual(
+            boot,
+            {
+                "latest_seq": hist["publish_seq"],
+                "has_more": False,
+                "items": [],
+                "unread_count": 0,
+                "total_count": 1,
+            },
+        )
         cursor = boot["latest_seq"]
 
         # Publish 4 new announcements from two operators
@@ -582,6 +654,172 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
         self.assertTrue(item["is_resent"])
         self.assertEqual(item["send_count"], 2)
         self.assertEqual(item["sender_name"], "李老师")
+
+    def test_per_user_read_tracking_clamping_resend_quiet_edit_pin_and_delete(self) -> None:
+        self.assertEqual(self.store.get_announcement_read_seq(""), 0)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_a"), 0)
+        with self.assertRaises(ValueError):
+            self.store.mark_announcements_read("   ")
+
+        a1 = self.store.create_announcement(
+            title="公告一",
+            content="正文一",
+            is_pinned=False,
+            author_username="admin",
+            author_display_name="张主任",
+        )
+        self.clock.advance(60)
+        a2 = self.store.create_announcement(
+            title="置顶公告二",
+            content="正文二",
+            is_pinned=True,
+            author_username="admin",
+        )
+        self.assertEqual((a1["publish_seq"], a2["publish_seq"]), (1, 2))
+
+        # Before reading: both users see 2 unread
+        self.assertEqual(
+            self.store.get_announcement_unread_status("lib_a"),
+            {"total": 2, "pinned": 1, "latest_seq": 2, "last_read_seq": 0, "unread_count": 2},
+        )
+        self.assertEqual(self.store.get_announcement_unread_status("lib_b")["unread_count"], 2)
+
+        # Clamping: lib_a tries to mark up_to_seq=999 -> clamped to current latest_seq (2)
+        self.assertEqual(self.store.mark_announcements_read("lib_a", up_to_seq=999), 2)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_a"), 2)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_a")["unread_count"], 0)
+        # Re-marking with a lower seq must not rewind lib_a's cursor
+        self.assertEqual(self.store.mark_announcements_read("lib_a", up_to_seq=1), 2)
+        # Independent per-user state: lib_b still sees 2 unread
+        self.assertEqual(self.store.get_announcement_unread_status("lib_b")["unread_count"], 2)
+
+        # Next announcement gets seq=3 -> lib_a sees 1 unread (proving 999 was clamped!)
+        self.clock.advance(60)
+        a3 = self.store.create_announcement(
+            title="新公告三",
+            content="正文三",
+            author_username="admin",
+            author_display_name="张主任",
+        )
+        self.assertEqual(a3["publish_seq"], 3)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_a")["unread_count"], 1)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_b")["unread_count"], 3)
+
+        # Deleting unread announcement a3 drops lib_a unread back to 0 (and lib_b to 2)
+        self.assertTrue(self.store.delete_announcement(a3["announcement_id"]))
+        self.assertEqual(self.store.get_announcement_unread_status("lib_a")["unread_count"], 0)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_b")["unread_count"], 2)
+
+        # Quiet save (resend=False) and pin/unpin do NOT re-trigger unread for lib_a
+        self.clock.advance(60)
+        self.store.update_announcement(
+            a1["announcement_id"],
+            title="公告一（静默修正）",
+            content="静默修订正文",
+            is_pinned=False,
+            operator_username="admin",
+            resend=False,
+        )
+        self.store.set_announcement_pinned(a1["announcement_id"], is_pinned=True)
+        self.store.set_announcement_pinned(a1["announcement_id"], is_pinned=False)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_a")["unread_count"], 0)
+
+        # Edit & resend (resend=True) allocates publish_seq=4 -> re-triggers unread for lib_a!
+        self.clock.advance(60)
+        resent = self.store.update_announcement(
+            a1["announcement_id"],
+            title="公告一（重发更新）",
+            content="请全体馆员重新查看",
+            is_pinned=False,
+            operator_username="admin2",
+            operator_display_name="李主任",
+            resend=True,
+        )
+        assert resent is not None
+        self.assertEqual(resent["publish_seq"], 4)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_a")["unread_count"], 1)
+
+        # list_announcements_for_user: pinned first (a2), then published_at DESC (a1 resent)
+        user_list = self.store.list_announcements_for_user("lib_a")
+        self.assertEqual(user_list["total"], 2)
+        self.assertEqual(user_list["pinned"], 1)
+        self.assertEqual(user_list["latest_seq"], 4)
+        self.assertEqual(user_list["last_read_seq"], 2)
+        self.assertEqual(user_list["unread_count"], 1)
+        self.assertEqual(
+            [(it["announcement_id"], it["is_unread"], it["sender_name"]) for it in user_list["items"]],
+            [
+                (a2["announcement_id"], False, "admin"),
+                (a1["announcement_id"], True, "李主任"),
+            ],
+        )
+
+        # poll_announcement_notifications with reader_username returns accurate unread_count & total_count
+        boot_a = self.store.poll_announcement_notifications(after_seq=None, reader_username="lib_a")
+        self.assertEqual(boot_a["unread_count"], 1)
+        self.assertEqual(boot_a["total_count"], 2)
+        self.assertEqual(boot_a["items"], [])
+
+        inc_a = self.store.poll_announcement_notifications(after_seq=2, reader_username="lib_a")
+        self.assertEqual(inc_a["unread_count"], 1)
+        self.assertEqual(inc_a["total_count"], 2)
+        self.assertEqual([it["announcement_id"] for it in inc_a["items"]], [a1["announcement_id"]])
+
+        inc_b = self.store.poll_announcement_notifications(after_seq=2, reader_username="lib_b")
+        self.assertEqual(inc_b["unread_count"], 2)
+        self.assertEqual(inc_b["total_count"], 2)
+
+        # Backwards compatibility when reader_username omitted
+        no_reader = self.store.poll_announcement_notifications(after_seq=2)
+        self.assertEqual(no_reader["unread_count"], 0)
+        self.assertEqual(no_reader["total_count"], 2)
+
+        # Mark all read without explicit up_to_seq advances to latest_seq (4)
+        self.assertEqual(self.store.mark_announcements_read("lib_a"), 4)
+        self.assertEqual(
+            self.store.poll_announcement_notifications(after_seq=4, reader_username="lib_a")["unread_count"],
+            0,
+        )
+
+    def test_announcement_reads_survives_clear_history_and_restores_with_config(self) -> None:
+        a1 = self.store.create_announcement(title="保留公告一", content="正文一", author_username="admin")
+        a2 = self.store.create_announcement(title="保留公告二", content="正文二", author_username="admin")
+        self.assertEqual(self.store.mark_announcements_read("lib_keep", up_to_seq=a1["publish_seq"]), 1)
+        self.assertEqual(self.store.mark_announcements_read("lib_all", up_to_seq=a2["publish_seq"]), 2)
+
+        self.store.ingest_event(
+            {
+                "to_user": "acct-1",
+                "from_user": "reader-1",
+                "msg_type": "text",
+                "msg_id": "msg-reads-1",
+                "content": "测试消息",
+            },
+            FilterDecision(category="question", reason="normal", normalized_text="测试消息"),
+        )
+        backup_path = self.root / "backup_reads.sqlite"
+        self.store.export_sqlite_backup(backup_path)
+
+        # clear_operational_history preserves announcement_reads
+        self.store.clear_operational_history()
+        self.assertEqual(self.store.get_announcement_read_seq("lib_keep"), 1)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_all"), 2)
+
+        # Advance lib_keep to 2 and add another user after backup
+        self.store.mark_announcements_read("lib_keep", up_to_seq=2)
+        self.store.mark_announcements_read("lib_after", up_to_seq=2)
+
+        # restore_from_sqlite(include_config=False) leaves announcement_reads untouched
+        self.store.restore_from_sqlite(backup_path, include_config=False)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_keep"), 2)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_after"), 2)
+
+        # restore_from_sqlite(include_config=True) restores announcement_reads from backup
+        restored = self.store.restore_from_sqlite(backup_path, include_config=True)
+        self.assertEqual(restored["announcement_reads"], 2)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_keep"), 1)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_all"), 2)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_after"), 0)
 
 
 class AnnouncementNotificationHelperAndJsTests(unittest.TestCase):
@@ -921,6 +1159,245 @@ function runAnnScenario(initialStorage, responses, opts) {
         self.assertEqual(out["dbReset"]["finalAnnCursor"], "3")
         self.assertEqual(len(out["dbReset"]["nativeCalls"]), 1)
         self.assertEqual(out["dbReset"]["nativeCalls"][0]["title"], "【管理员公告】重置后公告")
+
+    def test_notification_client_js_unread_state_and_modal_open_on_toast_click(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to execute NOTIFICATION_SCRIPT modal/unread test")
+
+        harness = r"""
+const fs = require('fs');
+const scriptSrc = fs.readFileSync(0, 'utf8');
+
+function runModalScenario(hasAnnBtn, responses) {
+  const storage = {
+    library_dashboard_notif_cursor_v1: '0',
+    library_dashboard_notif_announcement_cursor_v1: '5',
+  };
+  const fetchedUrls = [];
+  const stateEvents = [];
+  const openEvents = [];
+  const navUrls = [];
+  const createdLinks = [];
+  const nativeNotifs = [];
+  let respIdx = 0;
+  let scheduled = null;
+
+  function mkEl(tag, attrs) {
+    const listeners = {};
+    return {
+      tagName: String(tag || 'div').toUpperCase(),
+      attributes: Object.assign({}, attrs || {}),
+      children: [],
+      parentNode: null,
+      get firstChild() { return this.children[0] || null; },
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      title: '',
+      className: '',
+      href: '',
+      classList: { toggle() {}, add() {}, remove() {} },
+      getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      addEventListener(ev, fn) { listeners[ev] = fn; },
+      trigger(ev, arg) { if (listeners[ev]) listeners[ev](arg); },
+      appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+      removeChild(c) {
+        const i = this.children.indexOf(c);
+        if (i >= 0) this.children.splice(i, 1);
+        c.parentNode = null;
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+
+  const toastBox = mkEl('div');
+  const bar = mkEl('div', {
+    'data-poll-url': '/dashboard/notifications/poll',
+    'data-icon-url': '/icon.png',
+    'data-initial-open': '0',
+    'data-initial-emergency': '0',
+  });
+  const elems = {
+    'dashboard-notif-bar': bar,
+    'dashboard-notif-toggle': mkEl('button'),
+    'dashboard-notif-label': mkEl('span'),
+    'dashboard-notif-test': mkEl('button'),
+    'dashboard-notif-toasts': toastBox,
+  };
+  if (hasAnnBtn) {
+    elems['dashboard-ann-btn'] = mkEl('button');
+  }
+
+  function FakeNotif(title, nOpts) {
+    this.title = title;
+    this.opts = nOpts;
+    this.closed = false;
+    this.close = () => { this.closed = true; };
+    nativeNotifs.push(this);
+  }
+  FakeNotif.permission = 'granted';
+  FakeNotif.requestPermission = () => Promise.resolve('granted');
+
+  global.CustomEvent = function(type, init) {
+    this.type = type;
+    this.detail = init && init.detail;
+  };
+  const loc = {
+    _href: 'https://dashboard.example/dashboard/librarian',
+    get href() { return this._href; },
+    set href(v) { this._href = v; navUrls.push(v); },
+    pathname: '/dashboard/librarian',
+    hash: '',
+  };
+  global.window = {
+    Notification: FakeNotif,
+    isSecureContext: true,
+    localStorage: {
+      getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
+      setItem(k, v) { storage[k] = String(v); },
+      removeItem(k) { delete storage[k]; },
+    },
+    location: loc,
+    addEventListener() {},
+    dispatchEvent(ev) {
+      if (!ev) return;
+      if (ev.type === 'dashboard:announcement-state') stateEvents.push(ev.detail);
+      if (ev.type === 'dashboard:open-announcements') openEvents.push(ev.detail);
+    },
+    focus() {},
+  };
+  global.document = {
+    title: 'Librarian',
+    hidden: false,
+    getElementById(id) { return elems[id] || null; },
+    querySelector() { return mkEl('span'); },
+    createElement(tag) {
+      const el = mkEl(tag);
+      if (tag === 'a') createdLinks.push(el);
+      return el;
+    },
+    addEventListener() {},
+  };
+  global.setTimeout = (fn, ms) => { if (ms === 10000) scheduled = fn; return 1; };
+  global.clearTimeout = () => {};
+  global.fetch = (url) => {
+    fetchedUrls.push(url);
+    const payload = responses[respIdx++];
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
+  };
+
+  eval(scriptSrc);
+
+  async function flush() {
+    for (let i = 0; i < 12; i++) await Promise.resolve();
+  }
+
+  return (async () => {
+    await flush();
+    while (respIdx < responses.length && scheduled) {
+      const fn = scheduled;
+      scheduled = null;
+      fn();
+      await flush();
+    }
+    const toastCountBeforeClick = toastBox.children.length;
+    const linkTexts = createdLinks.map((a) => a.textContent);
+    createdLinks.forEach((a) => {
+      a.trigger('click', { preventDefault() {} });
+    });
+    const toastCountAfterClick = toastBox.children.length;
+    if (nativeNotifs.length && typeof nativeNotifs[0].onclick === 'function') {
+      nativeNotifs[0].onclick();
+    }
+    return {
+      fetchedUrls,
+      stateEvents,
+      openEvents,
+      navUrls,
+      linkTexts,
+      toastCountBeforeClick,
+      toastCountAfterClick,
+    };
+  })();
+}
+
+(async () => {
+  const librarian = await runModalScenario(true, [
+    {
+      latest_id: 0, open_count: 0, emergency_count: 0, items: [],
+      announcement_latest_seq: 6, announcement_has_more: false,
+      announcement_unread_count: 2, announcement_total_count: 4,
+      announcement_items: [{
+        announcement_id: 42, publish_seq: 6, title: '馆员弹窗公告',
+        content_preview: '点击 toast 直接打开弹窗',
+        is_pinned: false, send_count: 1, is_resent: false,
+        sender_name: '管理员', published_hm: '09:30',
+        target_url: '/dashboard/announcements#announcement-42',
+      }],
+    },
+    {
+      latest_id: 0, open_count: 0, emergency_count: 0, items: [],
+      announcement_latest_seq: 6, announcement_has_more: false,
+      announcement_unread_count: '0', announcement_total_count: '4',
+      announcement_items: [],
+    },
+  ]);
+
+  const admin = await runModalScenario(false, [
+    {
+      latest_id: 0, open_count: 0, emergency_count: 0, items: [],
+      announcement_latest_seq: 6, announcement_has_more: false,
+      announcement_unread_count: 1, announcement_total_count: 4,
+      announcement_items: [{
+        announcement_id: 42, publish_seq: 6, title: '管理员跳页公告',
+        content_preview: '无 bell 按钮则保留原跳转行为',
+        is_pinned: false, send_count: 1, is_resent: false,
+        sender_name: '管理员', published_hm: '09:30',
+        target_url: '/dashboard/announcements#announcement-42',
+      }],
+    },
+  ]);
+
+  console.log(JSON.stringify({ librarian, admin }));
+})();
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=NOTIFICATION_SCRIPT,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout)
+
+        lib = out["librarian"]
+        self.assertEqual(
+            lib["stateEvents"],
+            [
+                {"unreadCount": 2, "totalCount": 4, "latestSeq": 6},
+                {"unreadCount": 0, "totalCount": 4, "latestSeq": 6},
+            ],
+        )
+        self.assertEqual(lib["linkTexts"], ["查看公告 →"])
+        self.assertEqual(lib["toastCountBeforeClick"], 1)
+        self.assertEqual(lib["toastCountAfterClick"], 0)
+        self.assertEqual(lib["navUrls"], [])
+        self.assertEqual(lib["openEvents"], [{"focusId": 42}, {"focusId": 42}])
+
+        adm = out["admin"]
+        self.assertEqual(adm["stateEvents"], [{"unreadCount": 1, "totalCount": 4, "latestSeq": 6}])
+        self.assertEqual(adm["linkTexts"], ["查看公告板 →"])
+        self.assertEqual(adm["openEvents"], [])
+        self.assertEqual(
+            adm["navUrls"],
+            [
+                "https://dashboard.example/dashboard/announcements#announcement-42",
+                "https://dashboard.example/dashboard/announcements#announcement-42",
+            ],
+        )
 
 
 if __name__ == "__main__":
