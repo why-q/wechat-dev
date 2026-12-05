@@ -321,9 +321,11 @@ class PresetsReviewPageRenderTests(unittest.TestCase):
         self.assertIn('class="diff-line diff-line--del">- 旧行内容</div>', html_out)
         self.assertIn('class="diff-line diff-line--add">+ 周末照常开放 8:00-22:00</div>', html_out)
 
-        # Editable form & reviewer buttons
+        # Editable form & reviewer buttons (including immediate pending progress metadata for AI publish)
         self.assertIn('action="/dashboard/presets/drafts/10/save"', html_out)
         self.assertIn('name="intent" value="save">保存修改</button>', html_out)
+        self.assertIn('data-pending-immediate="1"', html_out)
+        self.assertIn('data-pending-title="正在进行 AI 终审并发布"', html_out)
         self.assertIn('name="intent" value="publish">AI 终审并发布生效</button>', html_out)
         self.assertIn('formnovalidate name="intent" value="reject">驳回草稿</button>', html_out)
         self.assertNotIn("<script", html_out.lower())

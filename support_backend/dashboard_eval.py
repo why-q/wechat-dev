@@ -1908,7 +1908,9 @@ def _render_runs_tab(
         '<div><h2 id="eval-run-bar-title">发起评测</h2></div>'
         f'<span class="period-chip">{_esc(summary["created_at"] or "按需触发")}</span>'
         "</div>"
-        '<form class="eval-run-form" method="post" action="/dashboard/eval/run">'
+        '<form class="eval-run-form" method="post" action="/dashboard/eval/run" '
+        'data-pending-immediate="1" data-pending-title="正在启动评测任务" '
+        'data-pending-desc="正在加载评测集并准备隔离临时运行环境，请稍候…">'
         '<label class="eval-field">评测层级 (layer)'
         '<select class="form-control" name="layer">'
         '<option value="deterministic">deterministic · 离线规则（0 费用 / &lt;0.5s）</option>'
@@ -2706,7 +2708,9 @@ def _render_sandbox_tab(
         '<div><h2 id="eval-sandbox-title">单题试跑</h2></div>'
         '<span class="badge good">零写入 · 隔离执行</span>'
         "</div>"
-        '<form class="eval-editor-body" style="padding:0" method="post" action="/dashboard/eval/sandbox">'
+        '<form class="eval-editor-body" style="padding:0" method="post" action="/dashboard/eval/sandbox" '
+        'data-pending-immediate="1" data-pending-title="正在执行沙盒全链路试跑" '
+        'data-pending-desc="正在隔离临时库中模拟运行 Filter → Tier 1 → Tier 2 RAG 完整决策链路，通常需要数秒，请稍候…">'
         '<label class="eval-field">读者提问内容 (question)'
         f'<textarea class="form-control" name="question" rows="3" placeholder="输入读者问题，例如：借来的书快到期了能延期几天呀？">{_esc(q_val)}</textarea>'
         "</label>"
@@ -2916,7 +2920,9 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]]) -> str:
         "安全保护：扫描严格以只读 URI（<code>?mode=ro</code>）访问生产 SQLite，自动剥离读者 OpenID 与精确时间戳，"
         "并对手机号、邮箱、学号/证件号等敏感字段执行正则脱敏后再展示。"
         "</p>"
-        '<form class="eval-run-form" method="post" action="/dashboard/eval/candidates/scan">'
+        '<form class="eval-run-form" method="post" action="/dashboard/eval/candidates/scan" '
+        'data-pending-immediate="1" data-pending-title="正在扫描并脱敏提取候选样本" '
+        'data-pending-desc="正在以只读模式扫描近期会话并执行敏感信息脱敏，请稍候…">'
         '<label class="eval-field">回溯天数 (days)'
         '<select class="form-control" name="days">'
         '<option value="7">最近 7 天</option>'

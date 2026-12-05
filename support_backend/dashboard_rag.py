@@ -2672,7 +2672,9 @@ def render_admin_rag_page(
     pipeline_bar = (
         f'<div class="{rebuild_bar_class}" role="status">'
         f"<span>{_esc(rebuild_text)}</span>"
-        '<form method="post" action="/dashboard/admin/rag/index/rebuild">'
+        '<form method="post" action="/dashboard/admin/rag/index/rebuild" '
+        'data-pending-immediate="1" data-pending-title="正在重建向量索引" '
+        'data-pending-desc="正在切分 0.* 语料并调用向量模型构建索引，完成后将自动热重载，请耐心等待…">'
         f'<input type="hidden" name="tab" value="{_esc(tab)}">'
         '<button class="button button--ghost" type="submit"'
         + (" disabled" if rebuild_state == "running" else "")
@@ -2688,7 +2690,9 @@ def render_admin_rag_page(
         '<h2 id="rag-upload-title">上传 Markdown 文档</h2>'
         "</div>"
         "</div>"
-        '<form class="rag-upload-form" method="post" action="/dashboard/admin/rag/upload" enctype="multipart/form-data">'
+        '<form class="rag-upload-form" method="post" action="/dashboard/admin/rag/upload" enctype="multipart/form-data" '
+        'data-pending-immediate="1" data-pending-title="正在上传并清洗 Markdown 文档" '
+        'data-pending-desc="正在解析与清洗上传的 Markdown 文档并保存至暂存区，请稍候…">'
         f'<input type="hidden" name="tab" value="{_esc(tab)}">'
         '<div class="rag-upload-row">'
         '<input class="rag-file-input" type="file" name="files" accept=".md,.markdown,text/markdown" multiple required aria-label="选择 Markdown 文件">'
@@ -2756,7 +2760,9 @@ def render_admin_rag_page(
             dyn_delete = (
                 '<details class="rag-delete-confirm">'
                 "<summary>移除</summary>"
-                '<form method="post" action="/dashboard/admin/rag/dynamic/delete">'
+                '<form method="post" action="/dashboard/admin/rag/dynamic/delete" '
+                'data-pending-immediate="1" data-pending-title="正在移除文档并重建向量索引" '
+                'data-pending-desc="正在删除所选 0.* 文档并重新构建线上向量索引，请耐心等待…">'
                 f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
                 f'<input type="hidden" name="tab" value="{_esc(tab)}">'
                 '<button class="button button--danger button--xs" type="submit">确认移除并重建索引</button>'
@@ -2809,7 +2815,9 @@ def render_admin_rag_page(
             '<div class="rag-batch-actions">'
             '<details id="rag-tier2-batch-details" class="rag-delete-confirm rag-batch-details">'
             '<summary>批量移除<span class="rag-batch-selected-count"></span></summary>'
-            '<form id="rag-tier2-batch-form" method="post" action="/dashboard/admin/rag/dynamic/delete-batch">'
+            '<form id="rag-tier2-batch-form" method="post" action="/dashboard/admin/rag/dynamic/delete-batch" '
+            'data-pending-immediate="1" data-pending-title="正在批量移除文档并重建索引" '
+            'data-pending-desc="正在移除所选 0.* 文档并重建线上向量索引，请耐心等待…">'
             f'<input type="hidden" name="tab" value="{_esc(tab)}">'
             '<button id="rag-tier2-batch-submit" class="button button--danger button--xs rag-batch-action-btn" type="submit">确认批量移除并重建索引</button>'
             "</form>"
@@ -2998,13 +3006,18 @@ def render_admin_rag_page(
                 '<form class="rag-promote-popover" method="post" action="/dashboard/admin/rag/staged/promote">'
                 f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
                 f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<button class="rag-promote-option" type="submit" name="target" value="tier2">'
+                '<button class="rag-promote-option" type="submit" name="target" value="tier2" '
+                'data-pending-immediate="1" data-pending-title="正在晋升至向量库并重建索引" '
+                'data-pending-desc="正在将文档入库至 0.* 语料并重建线上向量索引，通常需要数秒至数十秒，请耐心等待…">'
                 "<span>→ 0. 向量检索文档</span><small>入动态 0. 语料并自动重建索引</small>"
                 "</button>"
-                '<button class="rag-promote-option" type="submit" name="target" value="preset">'
+                '<button class="rag-promote-option" type="submit" name="target" value="preset" '
+                'data-pending-immediate="1" data-pending-title="正在调用 AI 生成标准模板草稿" '
+                'data-pending-desc="正在解析文档并调用模型生成 1.* 待审核模板草稿，通常需要数秒，请稍候…">'
                 "<span>→ 1. 固定答案卡片</span><small>自动生成标准模板待审核草稿</small>"
                 "</button>"
-                '<button class="rag-promote-option" type="submit" name="target" value="background">'
+                '<button class="rag-promote-option" type="submit" name="target" value="background" '
+                'data-pending-title="正在归档至背景参考资料">'
                 "<span>→ 9. 背景参考资料</span><small>归档参考，不入向量库</small>"
                 "</button>"
                 "</form>"
@@ -3074,13 +3087,18 @@ def render_admin_rag_page(
             '<details class="rag-promote-menu rag-batch-details">'
             '<summary>批量分流<span class="rag-staged-selected-count rag-batch-selected-count"></span> ▾</summary>'
             '<div class="rag-promote-popover">'
-            '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="tier2">'
+            '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="tier2" '
+            'data-pending-immediate="1" data-pending-title="正在批量晋升并重建向量索引" '
+            'data-pending-desc="正在将选中文档入库至 0.* 语料并合并重建线上向量索引，请耐心等待…">'
             "<span>→ 0. 向量检索文档</span><small>合并一次后台重建索引并热重载</small>"
             "</button>"
-            '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="preset">'
+            '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="preset" '
+            'data-pending-immediate="1" data-pending-title="正在批量调用 AI 生成模板草稿" '
+            'data-pending-desc="正在逐篇分析选中文档并生成 1.* 待审核草稿，请耐心等待…">'
             "<span>→ 1. 固定答案卡片</span><small>逐篇生成标准模板待审核草稿</small>"
             "</button>"
-            '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="background">'
+            '<button class="rag-promote-option rag-batch-action-btn" type="submit" form="rag-staged-batch-form" formaction="/dashboard/admin/rag/staged/promote-batch" name="target" value="background" '
+            'data-pending-title="正在批量归档至背景参考资料">'
             "<span>→ 9. 背景参考资料</span><small>批量归档背景资料，不入向量库</small>"
             "</button>"
             "</div>"
@@ -3158,8 +3176,18 @@ def render_staged_markdown_editor_page(
                 meta_bits.append(f"发布日期：{validation.published}")
             if validation.source:
                 meta_bits.append("已配置原文链接")
+            modal_details = [f"建议：{w}" for w in validation.warnings]
+            details_attr = (
+                f' data-feedback-details="{_esc(json.dumps(modal_details, ensure_ascii=False))}"'
+                if modal_details
+                else ""
+            )
             validation_html = (
-                '<div class="rag-val-box rag-val-box--ok" role="status">'
+                '<div class="rag-val-box rag-val-box--ok" role="status" '
+                'data-feedback-modal="1" data-feedback-keep="1" data-feedback-kind="success" '
+                'data-feedback-title="格式校验通过" '
+                f'data-feedback-message="{_esc("格式校验通过，确认无误后可点击「确认保存」（" + " · ".join(meta_bits) + "）")}"'
+                f"{details_attr}>"
                 '<p class="rag-val-title">格式校验通过，确认无误后可点击“确认保存”</p>'
                 f'<p class="panel-note">{_esc(" · ".join(meta_bits))}</p>'
                 f"{warnings_html}"
@@ -3168,8 +3196,18 @@ def render_staged_markdown_editor_page(
         else:
             err_items = "".join(f"<li>{_esc(err)}</li>" for err in validation.errors)
             heading = "格式校验未通过，未保存更改" if attempted_save else "格式校验未通过"
+            modal_details = list(validation.errors) + [f"建议：{w}" for w in validation.warnings]
+            details_attr = (
+                f' data-feedback-details="{_esc(json.dumps(modal_details, ensure_ascii=False))}"'
+                if modal_details
+                else ""
+            )
             validation_html = (
-                '<div class="rag-val-box rag-val-box--error" role="alert">'
+                '<div class="rag-val-box rag-val-box--error" role="alert" '
+                'data-feedback-modal="1" data-feedback-keep="1" data-feedback-kind="error" '
+                f'data-feedback-title="{_esc(heading)}" '
+                'data-feedback-message="请根据以下校验错误修改 Markdown 内容后重试。"'
+                f"{details_attr}>"
                 f'<p class="rag-val-title">{_esc(heading)}</p>'
                 f'<ul class="rag-val-list">{err_items}</ul>'
                 f"{warnings_html}"
@@ -3265,8 +3303,18 @@ def render_preset_markdown_editor_page(
                     f'<span class="rag-alias-chip">{_esc(alias)}</span>' for alias in validation.aliases
                 )
                 alias_preview = f'<div class="rag-alias-row" aria-label="校验通过的触发别名">{chips}</div>'
+            modal_details = [f"建议：{w}" for w in validation.warnings]
+            details_attr = (
+                f' data-feedback-details="{_esc(json.dumps(modal_details, ensure_ascii=False))}"'
+                if modal_details
+                else ""
+            )
             validation_html = (
-                '<div class="rag-val-box rag-val-box--ok" role="status">'
+                '<div class="rag-val-box rag-val-box--ok" role="status" '
+                'data-feedback-modal="1" data-feedback-keep="1" data-feedback-kind="success" '
+                'data-feedback-title="Markdown 校验通过" '
+                f'data-feedback-message="{_esc("Markdown 与 Frontmatter 校验通过，确认无误后可点击「确认保存」（" + " · ".join(meta_bits) + "）")}"'
+                f"{details_attr}>"
                 '<p class="rag-val-title">Markdown 与 Frontmatter 校验通过，确认无误后可点击“确认保存”</p>'
                 f'<p class="panel-note">{_esc(" · ".join(meta_bits))}</p>'
                 f"{alias_preview}"
@@ -3276,8 +3324,18 @@ def render_preset_markdown_editor_page(
         else:
             err_items = "".join(f"<li>{_esc(err)}</li>" for err in validation.errors)
             heading = "Markdown 格式校验未通过，未保存更改" if attempted_save else "Markdown 格式校验未通过"
+            modal_details = list(validation.errors) + [f"建议：{w}" for w in validation.warnings]
+            details_attr = (
+                f' data-feedback-details="{_esc(json.dumps(modal_details, ensure_ascii=False))}"'
+                if modal_details
+                else ""
+            )
             validation_html = (
-                '<div class="rag-val-box rag-val-box--error" role="alert">'
+                '<div class="rag-val-box rag-val-box--error" role="alert" '
+                'data-feedback-modal="1" data-feedback-keep="1" data-feedback-kind="error" '
+                f'data-feedback-title="{_esc(heading)}" '
+                'data-feedback-message="请根据以下校验错误修改固定答案卡片内容后重试。"'
+                f"{details_attr}>"
                 f'<p class="rag-val-title">{_esc(heading)}</p>'
                 f'<ul class="rag-val-list">{err_items}</ul>'
                 f"{warnings_html}"

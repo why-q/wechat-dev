@@ -552,6 +552,8 @@ def render_presets_review_page(
     can_review: bool = False,
     notice: str = "",
     notice_kind: str = "info",
+    notice_title: str = "",
+    notice_details: Sequence[str] = (),
     status_counts: Mapping[str, int] | None = None,
     learned_candidate_count: int | None = None,
     templates_total_count: int | None = None,
@@ -606,7 +608,12 @@ def render_presets_review_page(
             f'<a href="{href}"{current}>{escape_html(label)} <span class="view-tab-count">{count}</span></a>'
         )
     tabs_html = f'<nav class="view-tabs" aria-label="模板与词库视图">{"".join(tab_links)}</nav>'
-    notice_html = render_notice_html(notice, notice_kind)
+    notice_html = render_notice_html(
+        notice,
+        notice_kind,
+        title=notice_title,
+        details=notice_details,
+    )
 
     if tab == "active":
         if active_override_html:
@@ -706,8 +713,14 @@ def render_presets_review_page(
             review_buttons = ""
             if can_review:
                 review_buttons = (
-                    '<button class="button" type="submit" name="intent" value="publish">AI 终审并发布生效</button>'
-                    '<button class="button button--danger-quiet" type="submit" formnovalidate name="intent" value="reject">驳回草稿</button>'
+                    '<button class="button" type="submit" '
+                    'data-pending-immediate="1" '
+                    'data-pending-title="正在进行 AI 终审并发布" '
+                    'data-pending-desc="正在调用 AI 审核模型校验隐私安全、通用性与分类重合，通常需要数秒至数十秒，请耐心等待，期间请勿重复提交或关闭页面。" '
+                    'name="intent" value="publish">AI 终审并发布生效</button>'
+                    '<button class="button button--danger-quiet" type="submit" '
+                    'data-pending-title="正在驳回模板草稿" '
+                    'formnovalidate name="intent" value="reject">驳回草稿</button>'
                 )
 
             aliases_text = "\n".join(aliases)
@@ -742,7 +755,8 @@ def render_presets_review_page(
                 f'<textarea class="form-control" name="body" rows="6">{escape_html(body)}</textarea>'
                 "</label>"
                 '<div class="draft-form-actions">'
-                '<button class="button button--quiet" type="submit" name="intent" value="save">保存修改</button>'
+                '<button class="button button--quiet" type="submit" '
+                'data-pending-title="正在保存模板草稿" name="intent" value="save">保存修改</button>'
                 f"{review_buttons}"
                 "</div>"
                 "</form>"

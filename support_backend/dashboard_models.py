@@ -9,6 +9,7 @@ layout down to 375px mobile without horizontal overflow.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
 import math
 from typing import Any
 from urllib.parse import quote
@@ -822,8 +823,29 @@ def _render_probe_result_card(probe_result: Mapping[str, Any] | None) -> str:
         else ""
     )
     role = "status" if ok else "alert"
+    dur_label = ""
+    if duration_raw is not None and not isinstance(duration_raw, bool) and str(duration_raw).strip() != "":
+        dur_label = f"耗时 {dur_text}"
+    summary_bits = [bit for bit in (model_id, f"模型 {model_name}" if model_name else "", dur_label) if bit]
+    modal_title = "模型连通测试成功" if ok else "模型连通测试失败"
+    modal_msg = message or ("目标模型 API 连通正常。" if ok else "目标模型 API 连通失败，请检查密钥、地址或网络状态。")
+    modal_details: list[str] = []
+    if summary_bits:
+        modal_details.append(" · ".join(summary_bits))
+    if preview:
+        modal_details.append(f"返回预览：{preview[:220]}")
+    details_attr = (
+        f' data-feedback-details="{_esc(json.dumps(modal_details, ensure_ascii=False))}"'
+        if modal_details
+        else ""
+    )
     return (
-        f'<section class="{card_cls}" role="{role}" aria-label="模型连通测试结果">'
+        f'<section class="{card_cls}" role="{role}" aria-label="模型连通测试结果" '
+        'data-feedback-modal="1" data-feedback-keep="1" '
+        f'data-feedback-kind="{"success" if ok else "error"}" '
+        f'data-feedback-title="{_esc(modal_title)}" '
+        f'data-feedback-message="{_esc(modal_msg)}"'
+        f"{details_attr}>"
         '<div class="models-probe-head">'
         f'<div class="models-probe-identity">{"".join(identity_parts)}</div>'
         f"{duration_html}"
@@ -1213,7 +1235,9 @@ def _render_models_section(
             edit_href = f"{MODELS_BASE_PATH}?edit_model={_encode_query_value(model.id)}#model-editor"
             actions_html = (
                 '<div class="models-actions">'
-                f'<form class="models-inline-form" method="post" action="{MODELS_BASE_PATH}/probe">'
+                f'<form class="models-inline-form" method="post" action="{MODELS_BASE_PATH}/probe" '
+                'data-pending-immediate="1" data-pending-title="正在执行模型连通测试" '
+                f'data-pending-desc="正在向模型 {_esc(model.name or model.id)} 发起真实 API 探测请求并测量延迟，请稍候…">'
                 f'<input type="hidden" name="model_id" value="{_esc(model.id)}">'
                 '<button class="button button--quiet button--xs" type="submit">连通测试</button>'
                 "</form>"

@@ -1074,7 +1074,9 @@ def render_triage_audit_panel(recent_triage_runs: Sequence[Mapping[str, Any]]) -
             opt_html.append(f'<option value="{_escape(val)}"{sel}>{_escape(lbl)}</option>')
 
         draft_btn = (
-            f'<form method="post" action="/dashboard/admin/triage/{run_id}/draft-preset">'
+            f'<form method="post" action="/dashboard/admin/triage/{run_id}/draft-preset" '
+            'data-pending-immediate="1" data-pending-title="正在调用 AI 生成模板草稿" '
+            'data-pending-desc="正在分析分诊记录并自动提炼 1.* 标准模板草稿，通常需要数秒，请稍候…">'
             '<button class="button button--quiet button--xs" type="submit">沉淀为 1. 标准模板草稿</button>'
             "</form>"
             if reader_text

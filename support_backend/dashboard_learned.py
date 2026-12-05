@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 import html
 
 from .learned_rules import LearnedRule, TargetTemplate
+from .shared import render_notice_html
 
 _STATUS_META: dict[str, tuple[str, str]] = {
     "candidate": ("待审核", "ochre"),
@@ -856,8 +857,7 @@ def render_learned_rules_page(
     notice_html = ""
     if notice is not None:
         msg, kind = notice
-        cls = "form-notice form-notice--error" if kind == "error" else "form-notice"
-        notice_html = f'<div class="{cls}" role="status">{html.escape(msg)}</div>'
+        notice_html = render_notice_html(msg, kind)
 
     cand_cnt = int(summary.get("candidate", 0))
     active_cnt = int(summary.get("active", 0))

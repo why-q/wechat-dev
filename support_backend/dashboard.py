@@ -973,18 +973,23 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var rawFiles=typeof getFiles==='function'?getFiles():[];"
     "var files=Array.isArray(rawFiles)?rawFiles:(rawFiles?[rawFiles]:[]);"
     "if(!text&&!files.length){"
-    "setReplyStatus(statusEl,'error','请输入回复文字或选择要发送的图片。');"
+    "var emptyMsg='请输入回复文字或选择要发送的图片。';"
+    "setReplyStatus(statusEl,'error',emptyMsg);"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('无法发送回复',emptyMsg);"
     "if(ta&&typeof ta.focus==='function'){try{ta.focus();}catch(err){}}"
     "return;"
     "}"
     "var totalCost=(text?1:0)+files.length;"
     "if(totalCost>remainingQuota){"
-    "setReplyStatus(statusEl,'error','本次回复需要消耗 '+totalCost+' 条回复额度，当前仅剩 '+remainingQuota+' 条。');"
+    "var qMsg='本次回复需要消耗 '+totalCost+' 条回复额度，当前仅剩 '+remainingQuota+' 条。';"
+    "setReplyStatus(statusEl,'error',qMsg);"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('回复额度不足',qMsg);"
     "return;"
     "}"
     "histReplying=true;"
     "if(sendBtn){sendBtn.disabled=true;sendBtn.textContent='发送中…';}"
     "setReplyStatus(statusEl,'','');"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showLoading('正在发送微信回复','正在通过微信客服接口向读者发送回复内容（含图片上传），请稍候…');"
     "var pairs=collectReplyStateParams();"
     "var actionUrl=(fm&&fm.getAttribute('action'))||('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/reply');"
     "var fetchHeaders={'Accept':'application/json','X-Requested-With':'fetch'};"
@@ -1015,32 +1020,40 @@ _LIBRARIAN_TABS_SCRIPT = (
     "});"
     "}).then(function(out){"
     "histReplying=false;"
-    "if(seqNum!==histSeq)return;"
+    "if(seqNum!==histSeq){if(window.__dashboardFeedback)window.__dashboardFeedback.close(true);return;}"
     "if(out&&out.ok){"
     "if(ta)ta.value='';"
     "if(typeof resetFiles==='function')resetFiles();"
+    "var okMsg=out.message||'微信回复已发送。';"
     "var stillOpen=!!(histDlg&&(histDlg.open||(typeof histDlg.hasAttribute==='function'&&histDlg.hasAttribute('open'))));"
-    "if(stillOpen){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'ok',text:out.message||'微信回复已发送。'}});}"
+    "if(stillOpen){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'ok',text:okMsg}});}"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showSuccess('微信回复已发送',okMsg);"
     "if(typeof autoRefresh==='function')autoRefresh();"
     "return;"
     "}"
     "if(out&&out.result==='partial-sent'){"
     "if(ta)ta.value='';"
     "if(typeof resetFiles==='function')resetFiles();"
+    "var partMsg=out.message||'部分回复已发出，其余图片发送失败。';"
     "var openPartial=!!(histDlg&&(histDlg.open||(typeof histDlg.hasAttribute==='function'&&histDlg.hasAttribute('open'))));"
-    "if(openPartial){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'error',text:out.message||'部分回复已发出，其余图片发送失败。'}});}"
+    "if(openPartial){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'error',text:partMsg}});}"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('部分图片发送失败',partMsg);"
     "if(typeof autoRefresh==='function')autoRefresh();"
     "return;"
     "}"
     "if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送微信回复';}"
     "if(typeof onStateChange==='function')onStateChange();"
-    "setReplyStatus(statusEl,'error',(out&&out.message)||'发送失败，请稍后重试。');"
+    "var failMsg=(out&&out.message)||'发送失败，请稍后重试。';"
+    "setReplyStatus(statusEl,'error',failMsg);"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('微信回复发送失败',failMsg);"
     "}).catch(function(){"
     "histReplying=false;"
-    "if(seqNum!==histSeq)return;"
+    "if(seqNum!==histSeq){if(window.__dashboardFeedback)window.__dashboardFeedback.close(true);return;}"
     "if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送微信回复';}"
     "if(typeof onStateChange==='function')onStateChange();"
-    "setReplyStatus(statusEl,'error','网络异常，发送失败，请稍后重试。');"
+    "var netMsg='网络异常，发送失败，请稍后重试。';"
+    "setReplyStatus(statusEl,'error',netMsg);"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('微信回复发送失败',netMsg);"
     "});"
     "}"
     "function renderHistoryReply(data,feedback){"
@@ -1124,7 +1137,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var res=appendValidatedImages(selectedFiles,incoming);"
     "selectedFiles=res.files;"
     "try{fileInput.value='';}catch(err){}"
-    "if(res.errMsg){setReplyStatus(statusEl,'error',res.errMsg);}else{setReplyStatus(statusEl,'','');}"
+    "if(res.errMsg){setReplyStatus(statusEl,'error',res.errMsg);if(window.__dashboardFeedback)window.__dashboardFeedback.showError('图片校验未通过',res.errMsg);}else{setReplyStatus(statusEl,'','');}"
     "renderImagePreview(selectedFiles,prevWrap,null,null);"
     "syncQuota();"
     "}"
@@ -1323,6 +1336,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "fm._replyImages=merged.files;"
     "syncFilesToInput(fi,merged.files);"
     "syncInlineReplyForm(fm,merged.errMsg);"
+    "if(merged.errMsg&&window.__dashboardFeedback)window.__dashboardFeedback.showError('图片校验未通过',merged.errMsg);"
     "});"
     "document.addEventListener('paste',function(e){"
     "var ta=e&&e.target&&e.target.closest?e.target.closest('form.reply-form textarea[name=\"reply_text\"]'):null;"
@@ -1338,6 +1352,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "fm._replyImages=merged.files;"
     "syncFilesToInput(fi,merged.files);"
     "syncInlineReplyForm(fm,merged.errMsg);"
+    "if(merged.errMsg&&window.__dashboardFeedback)window.__dashboardFeedback.showError('图片校验未通过',merged.errMsg);"
     "});"
     "document.addEventListener('submit',function(e){"
     "var fm=e&&e.target&&e.target.closest?e.target.closest('form.reply-form'):null;"
@@ -1349,14 +1364,18 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var files=getInlineFiles(fm,fi);"
     "if(!text&&!files.length){"
     "if(typeof e.preventDefault==='function')e.preventDefault();"
-    "if(costEl){costEl.hidden=false;costEl.className='reply-quota-cost is-blocked';costEl.textContent='请输入回复文字或选择要发送的图片。';}"
+    "var emptyMsg='请输入回复文字或选择要发送的图片。';"
+    "if(costEl){costEl.hidden=false;costEl.className='reply-quota-cost is-blocked';costEl.textContent=emptyMsg;}"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('无法发送回复',emptyMsg);"
     "if(ta&&typeof ta.focus==='function'){try{ta.focus();}catch(err){}}"
     "return;"
     "}"
     "var totalCost=(text?1:0)+files.length;"
-    "if(totalCost>formRemainingQuota(fm)){"
+    "var remQ=formRemainingQuota(fm);"
+    "if(totalCost>remQ){"
     "if(typeof e.preventDefault==='function')e.preventDefault();"
     "syncInlineReplyForm(fm);"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('回复额度不足','本次将消耗 '+totalCost+' 条额度，当前仅剩 '+remQ+' 条，请减少图片数量或分开发送。');"
     "}"
     "});"
     "}"
@@ -1619,9 +1638,12 @@ _EVAL_PROGRESS_SCRIPT = (
     "if(!d){schedule();return;}"
     "if(d.running&&d.job){render(d.job);schedule();return;}"
     "stop();"
-    "if(d.job&&d.job.status==='failed'){location.href='/dashboard/eval?tab=runs';return;}"
+    "if(d.job&&d.job.status==='failed'){"
+    "var errQ=d.job.error?('&msg='+encodeURIComponent(String(d.job.error).slice(0,160))):'';"
+    "location.href='/dashboard/eval?tab=runs&result=eval-failed'+errQ;return;"
+    "}"
     "var rid=d.latest_report_id?('&report_id='+encodeURIComponent(d.latest_report_id)):'';"
-    "location.href='/dashboard/eval?tab=runs'+rid;"
+    "location.href='/dashboard/eval?tab=runs&result=eval-done'+rid;"
     "}).catch(function(){if(!stopped&&myGen===gen)schedule();});"
     "}"
     "poll();"
@@ -3167,7 +3189,10 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         '<p class="panel-note">一键备份默认打包完整 SQLite 数据库在线热备份、中继事件日志与计数清单（ZIP，仅管理员可下载），也可勾选下方选项同时打包本地图片附件；意见反馈支持单独导出脱敏文档或表格。</p>'
         "</div>"
         '<div class="history-maint-actions">'
-        '<form class="history-backup-form" method="post" action="/dashboard/admin/history/backup">'
+        '<form class="history-backup-form" method="post" action="/dashboard/admin/history/backup" '
+        'data-download-submit="1" data-pending-immediate="1" '
+        'data-pending-title="正在打包历史数据备份" '
+        'data-pending-desc="正在在线热备份 SQLite 数据库与所选附件为 ZIP 压缩包，完成后将自动开始下载，请稍候…">'
         '<label class="confirm-label"><input type="checkbox" name="include_media" value="yes"> 同时打包本地图片附件（默认仅备份数据库与中继日志）</label>'
         '<button class="button" type="submit">一键备份全部数据</button>'
         "</form>"
@@ -3182,7 +3207,9 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         '<p class="history-restore-title">导入历史数据备份（支持 ZIP 备份包或 SQLite 文件）</p>'
         '<p class="panel-note">上传由「一键备份全部数据」导出的 <code>.zip</code> 或单个 <code>.sqlite</code> 文件（上限 64 MB）。默认仅覆盖对话与分流业务历史及中继日志；账号、当前登录会话、运行日志与探活历史始终保留，且备份中未完成批次会自动归档，不会向读者重复发信。</p>'
         '<form class="history-restore-form" id="history-restore-form" method="post" '
-        'action="/dashboard/admin/history/restore" enctype="multipart/form-data">'
+        'action="/dashboard/admin/history/restore" enctype="multipart/form-data" '
+        'data-pending-immediate="1" data-pending-title="正在导入并恢复历史备份" '
+        'data-pending-desc="正在校验备份文件完整性并在单事务内恢复历史数据，期间请勿刷新或关闭页面…">'
         '<label class="history-file-field">选择备份文件（.zip / .sqlite）'
         '<input class="form-control" type="file" id="history-restore-file" name="backup_file" accept=".zip,.sqlite,.db" required>'
         "</label>"
@@ -3211,7 +3238,9 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         "<li><strong>将完整保留</strong>：账号与登录会话、自动回复白名单、标准模板与自学习词库、RAG 知识库文档、模型配置、运行日志与服务探活历史。</li>"
         "</ul>"
         '<p class="panel-note">操作不可恢复，建议先点击上方「一键备份全部数据」或「导出意见反馈」留档。</p>'
-        '<form class="history-clear-form" id="history-clear-form" method="post" action="/dashboard/admin/history/clear">'
+        '<form class="history-clear-form" id="history-clear-form" method="post" action="/dashboard/admin/history/clear" '
+        'data-pending-immediate="1" data-pending-title="正在清空历史记录" '
+        'data-pending-desc="正在永久清空业务对话与分流历史记录，请稍候…">'
         '<label class="confirm-label">'
         '<input type="checkbox" id="history-clear-check" name="confirm" value="yes" required>'
         " 我已了解并备份必要数据，确认立即清空上述全部历史记录"
@@ -3946,10 +3975,18 @@ def _redirect_librarian(
     )
 
 
-def _redirect_presets(result: str, *, tab: str = "draft") -> RedirectResponse:
+def _redirect_presets(
+    result: str,
+    *,
+    tab: str = "draft",
+    draft_id: int | None = None,
+) -> RedirectResponse:
     safe_tab = tab if tab in _VALID_PRESET_TABS else "draft"
+    url = f"/dashboard/presets?tab={safe_tab}&result={result}"
+    if draft_id is not None and int(draft_id) > 0:
+        url += f"&draft_id={int(draft_id)}"
     return RedirectResponse(
-        f"/dashboard/presets?tab={safe_tab}&result={result}",
+        url,
         status_code=303,
         headers=_SECURITY_HEADERS,
     )
@@ -8263,6 +8300,37 @@ def create_dashboard_router(
             result_key,
             _LEARNED_RESULT_NOTICES.get(result_key, ("", "info")),
         )
+        notice_title = ""
+        notice_details: list[str] = []
+        if result_key == "published":
+            notice_title = "AI 终审通过并已发布"
+        elif result_key == "ai-rejected":
+            notice_title = "AI 终审未通过"
+            req_did = _parse_optional_log_int(request.query_params.get("draft_id"))
+            target_draft: Mapping[str, Any] | None = None
+            if req_did is not None:
+                for d_item in drafts:
+                    if int(d_item.get("draft_id") or 0) == req_did:
+                        target_draft = d_item
+                        break
+            if target_draft is None:
+                rejected_drafts = [
+                    d_item
+                    for d_item in drafts
+                    if str(d_item.get("ai_review_status") or "").strip().lower() in ("rejected", "failed")
+                ]
+                if len(rejected_drafts) == 1:
+                    target_draft = rejected_drafts[0]
+            if target_draft is not None:
+                raw_reasons = target_draft.get("ai_review_reasons")
+                if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes)):
+                    for reason in raw_reasons:
+                        clean_r = str(reason or "").strip()
+                        if clean_r:
+                            notice_details.append(clean_r)
+                clean_sug = str(target_draft.get("ai_review_suggestion") or "").strip()
+                if clean_sug:
+                    notice_details.append(f"修改建议：{clean_sug}")
 
         learned_candidate_count: int | None = None
         templates_total_count: int | None = None
@@ -8336,6 +8404,8 @@ def create_dashboard_router(
                 can_review=can_review,
                 notice=notice,
                 notice_kind=notice_kind,
+                notice_title=notice_title,
+                notice_details=notice_details,
                 status_counts=status_counts,
                 learned_candidate_count=learned_candidate_count,
                 templates_total_count=templates_total_count,
@@ -8475,7 +8545,7 @@ def create_dashboard_router(
                 )
                 if reviewed is None:
                     return _redirect_presets("conflict", tab="draft")
-                return _redirect_presets("ai-rejected", tab="draft")
+                return _redirect_presets("ai-rejected", tab="draft", draft_id=draft_id)
 
             dynamic_dir = _dynamic_presets_dir(request, store)
             if dynamic_dir is None:
@@ -8522,7 +8592,7 @@ def create_dashboard_router(
                 )
                 if reviewed is None:
                     return _redirect_presets("conflict", tab="draft")
-                return _redirect_presets("ai-rejected", tab="draft")
+                return _redirect_presets("ai-rejected", tab="draft", draft_id=draft_id)
 
             reviewed = store.set_preset_draft_review(
                 draft_id,
@@ -8876,7 +8946,9 @@ def create_dashboard_router(
         mapping: dict[str, tuple[str, str]] = {
             "det-pass": ("离线规则层（deterministic）评测已完成，全部门控通过。", "success"),
             "det-fail": ("离线规则层（deterministic）评测完成，存在未通过项，请查看下方明细。", "warn"),
-            "started": ("在线评测任务已在后台启动，点击「刷新状态」可查看进度与报告。", "info"),
+            "started": ("在线评测任务已在后台启动，进度条将自动实时刷新。", "info"),
+            "eval-done": ("在线评测任务已完成，已加载最新评测报告。", "success"),
+            "eval-failed": (msg or "后台评测任务执行异常中断，请查看下方错误详情。", "error"),
             "busy": ("已有评测任务正在运行，请等待当前任务完成后再启动新任务。", "warn"),
             "saved": ("评测题已保存至运行期动态覆盖集并即时生效。", "success"),
             "deleted": ("已移除该自定义覆盖评测题。", "success"),
@@ -9222,6 +9294,17 @@ def create_dashboard_router(
         cases, custom_ids = await asyncio.to_thread(ws.load_merged_cases, split="all")
         history_count = await asyncio.to_thread(_count_eval_report_files, ws)
         candidates_count = await asyncio.to_thread(_count_eval_cached_candidates, ws)
+        sandbox_err = (
+            str(sandbox_result.get("error") or "").strip()
+            if isinstance(sandbox_result, Mapping)
+            else ""
+        )
+        sandbox_notice = (
+            f"沙盒执行异常：{sandbox_err}"
+            if sandbox_err
+            else "沙盒试跑已完成（全流程隔离临时库，未写入生产库且未向微信发信）。"
+        )
+        sandbox_notice_kind = "error" if sandbox_err else "info"
         main_html = render_eval_workbench(
             active_tab="sandbox",
             history_count=history_count,
@@ -9231,8 +9314,8 @@ def create_dashboard_router(
             sandbox_result=sandbox_result,
             sandbox_form_defaults=dict(form),
             candidates_count=candidates_count,
-            notice="沙盒试跑已完成（全流程隔离临时库，未写入生产库且未向微信发信）。",
-            notice_kind="info",
+            notice=sandbox_notice,
+            notice_kind=sandbox_notice_kind,
             current_username=principal.username,
         )
         return _response(

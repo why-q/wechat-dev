@@ -519,7 +519,9 @@ def _render_reply_form(
     return (
         f"{badge_wrap}"
         f'<form class="reply-form" method="post" action="/dashboard/librarian/cases/{safe_id}/reply" '
-        f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}">'
+        f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}" '
+        'data-pending-immediate="1" data-pending-title="正在发送微信回复" '
+        'data-pending-desc="正在向微信服务器发送回复内容（含图片上传），请稍候…">'
         f"{state_inputs}"
         f"{render_reply_composer_html(placeholder='输入直接发送给读者的微信回复（最多 600 字），也可直接粘贴截图', submit_label='发送回复', draft_hint_html=hint_html)}"
         "</form>"
@@ -691,7 +693,9 @@ def _render_draft_preset_form(
         inbox_page=inbox_page,
     )
     return (
-        f'<form class="draft-preset-form" method="post" action="/dashboard/librarian/cases/{safe_id}/draft-preset">'
+        f'<form class="draft-preset-form" method="post" action="/dashboard/librarian/cases/{safe_id}/draft-preset" '
+        'data-pending-immediate="1" data-pending-title="正在调用 AI 生成模板草稿" '
+        'data-pending-desc="正在分析对话记录并提炼触发别名、适用条件与标准答复，通常需要数秒，请稍候…">'
         f"{state_inputs}"
         '<button class="button button--quiet button--xs" type="submit">生成模板草稿</button>'
         "</form>"

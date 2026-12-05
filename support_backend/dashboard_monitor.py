@@ -88,6 +88,13 @@ MONITOR_SCRIPT: str = (
     "allBtns.forEach(function(b){b.disabled=true;});"
     "});"
     "});"
+    "if(typeof window!=='undefined'&&window.addEventListener){"
+    "window.addEventListener('pageshow',function(){"
+    "forms.forEach(function(form){form.removeAttribute('data-submitting');});"
+    "var allBtns=[].slice.call(document.querySelectorAll('form[data-probe-form] button[type=\"submit\"]'));"
+    "allBtns.forEach(function(b){b.disabled=false;});"
+    "});"
+    "}"
     "})();"
 )
 
@@ -1115,7 +1122,9 @@ def _render_probe_form(
     clean_filter = "abnormal" if str(filter_mode or "").strip().lower() == "abnormal" else "all"
     title_attr = f' title="{_escape(title)}"' if title else ""
     return (
-        f'<form method="post" action="{PROBE_ACTION_PATH}" class="monitor-probe-form" data-probe-form="1">'
+        f'<form method="post" action="{PROBE_ACTION_PATH}" class="monitor-probe-form" data-probe-form="1" '
+        f'data-pending-immediate="1" data-pending-title="正在执行{_escape(label)}" '
+        'data-pending-desc="正在逐项探测微信接口、AI 模型与本地运行组件连通状态，通常需要数秒，请稍候…">'
         f'<input type="hidden" name="service_key" value="{_escape(service_key)}" />'
         f'<input type="hidden" name="mode" value="{_escape(mode)}" />'
         f'<input type="hidden" name="filter" value="{_escape(clean_filter)}" />'

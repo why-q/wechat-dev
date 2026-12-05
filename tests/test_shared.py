@@ -226,6 +226,17 @@ class SharedHelpersTests(unittest.TestCase):
             render_notice_html("注意", "warn"),
             '<p class="form-notice form-notice--warn" role="status">注意</p>',
         )
+        rich = render_notice_html(
+            "发布被驳回",
+            "error",
+            title='AI "终审" <未通过>',
+            details=("理由 1：<script>x</script>", "  ", "修改建议：补充说明"),
+        )
+        self.assertIn('class="form-notice form-notice--error" role="alert"', rich)
+        self.assertIn('data-feedback-title="AI &quot;终审&quot; &lt;未通过&gt;"', rich)
+        self.assertIn("data-feedback-details=", rich)
+        self.assertNotIn("<script>", rich)
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", rich)
 
     def test_package_lazy_exports_and_all_completeness(self) -> None:
         import subprocess

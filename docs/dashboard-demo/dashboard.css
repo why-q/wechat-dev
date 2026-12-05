@@ -36,6 +36,7 @@ html.theme-switching .role-switch a,
 html.theme-switching .urgent-banner,
 html.theme-switching .ann-bell-btn,
 html.theme-switching .ann-modal-dialog,
+html.theme-switching .feedback-dialog,
 html.theme-switching .ann-item,
 html.theme-switching .status-note,
 html.theme-switching .form-notice,
@@ -6573,6 +6574,435 @@ a.msg-link-card:focus-visible {
   }
 }
 
+/* ============================================================
+   Unified Feedback & Loading Progress Modal (<dialog>)
+   Reading Room tokens only — prominent center-stage status popup
+   ============================================================ */
+@keyframes feedbackDialogIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes feedbackSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes feedbackProgressSlide {
+  0% {
+    transform: translateX(-45%) scaleX(0.45);
+  }
+  50% {
+    transform: translateX(60%) scaleX(0.75);
+  }
+  100% {
+    transform: translateX(185%) scaleX(0.45);
+  }
+}
+
+.feedback-dialog {
+  width: min(460px, calc(100vw - 24px));
+  max-width: none;
+  max-height: min(84vh, 660px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-large);
+  background: var(--surface);
+  color: var(--body-ink);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  outline: none;
+}
+
+.feedback-dialog:focus {
+  outline: none;
+}
+
+.feedback-dialog--rich {
+  width: min(540px, calc(100vw - 24px));
+}
+
+.feedback-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  animation: feedbackDialogIn 170ms var(--ease);
+}
+
+.feedback-dialog::backdrop {
+  background: var(--backdrop-bg);
+  backdrop-filter: blur(3px);
+}
+
+.feedback-dialog--loading {
+  border-color: var(--green-border);
+}
+
+.feedback-dialog--success {
+  border-color: var(--green-border);
+}
+
+.feedback-dialog--warn {
+  border-color: var(--ochre-border);
+}
+
+.feedback-dialog--error {
+  border-color: var(--rust-border);
+}
+
+.feedback-dialog-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(84vh, 660px);
+}
+
+.feedback-dialog-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface-tint);
+}
+
+.feedback-dialog--loading .feedback-dialog-head {
+  background: var(--surface-tint);
+  border-bottom-color: var(--rule);
+}
+
+.feedback-dialog--success .feedback-dialog-head {
+  background: var(--green-soft);
+  border-bottom-color: var(--green-border);
+}
+
+.feedback-dialog--warn .feedback-dialog-head {
+  background: var(--ochre-soft);
+  border-bottom-color: var(--ochre-border);
+}
+
+.feedback-dialog--error .feedback-dialog-head {
+  background: var(--rust-soft);
+  border-bottom-color: var(--rust-border);
+}
+
+.feedback-dialog-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+  color: var(--green);
+}
+
+.feedback-dialog--loading .feedback-dialog-icon {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.feedback-dialog--success .feedback-dialog-icon {
+  border-color: var(--green-border);
+  background: var(--surface);
+  color: var(--green);
+}
+
+.feedback-dialog--warn .feedback-dialog-icon {
+  border-color: var(--ochre-border);
+  background: var(--surface);
+  color: var(--ochre-ink);
+}
+
+.feedback-dialog--error .feedback-dialog-icon {
+  border-color: var(--rust-border);
+  background: var(--surface);
+  color: var(--rust);
+}
+
+.feedback-spinner-svg {
+  width: 22px;
+  height: 22px;
+  animation: feedbackSpin 0.85s linear infinite;
+  transform-origin: center;
+}
+
+.feedback-status-svg {
+  width: 21px;
+  height: 21px;
+}
+
+.feedback-dialog-title-wrap {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.feedback-dialog-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.015em;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.feedback-dialog--success .feedback-dialog-title {
+  color: var(--green-ink);
+}
+
+.feedback-dialog--warn .feedback-dialog-title {
+  color: var(--ochre-ink);
+}
+
+.feedback-dialog--error .feedback-dialog-title {
+  color: var(--rust-ink);
+}
+
+.feedback-dialog-elapsed {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--green-border);
+  background: var(--surface);
+  color: var(--green-ink);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+
+.feedback-dialog-elapsed[hidden] {
+  display: none;
+}
+
+.feedback-dialog-close {
+  appearance: none;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--muted);
+  font-size: 19px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.feedback-dialog-close[hidden] {
+  display: none;
+}
+
+@media (hover: hover) {
+  .feedback-dialog-close:hover {
+    background: var(--surface);
+    border-color: var(--rule-strong);
+    color: var(--ink);
+  }
+}
+
+.feedback-dialog-close:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+
+.feedback-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--surface);
+}
+
+.feedback-dialog-msg {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--ink);
+  word-break: break-word;
+  white-space: pre-line;
+}
+
+.feedback-dialog-details {
+  padding: 11px 14px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+}
+
+.feedback-dialog-details[hidden] {
+  display: none;
+}
+
+.feedback-dialog--error .feedback-dialog-details {
+  border-color: var(--rust-border);
+  background: var(--rust-soft);
+}
+
+.feedback-dialog--warn .feedback-dialog-details {
+  border-color: var(--ochre-border);
+  background: var(--ochre-soft);
+}
+
+.feedback-dialog--success .feedback-dialog-details {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+}
+
+.feedback-dialog-detail-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--body-ink);
+  word-break: break-word;
+}
+
+.feedback-dialog--error .feedback-dialog-detail-list {
+  color: var(--rust-ink);
+}
+
+.feedback-dialog--warn .feedback-dialog-detail-list {
+  color: var(--ochre-ink);
+}
+
+.feedback-dialog--success .feedback-dialog-detail-list {
+  color: var(--green-ink);
+}
+
+.feedback-dialog-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.feedback-dialog-progress[hidden] {
+  display: none;
+}
+
+.feedback-progress-track {
+  position: relative;
+  height: 7px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.feedback-progress-bar {
+  display: block;
+  width: 46%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--green);
+  transform-origin: left center;
+  animation: feedbackProgressSlide 1.55s var(--ease) infinite;
+}
+
+.feedback-progress-hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.feedback-dialog-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 12px 20px 14px;
+  border-top: 1px solid var(--rule);
+  background: var(--surface-tint);
+}
+
+.feedback-dialog-foot[hidden] {
+  display: none;
+}
+
+.feedback-dialog-queue-note {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.feedback-dialog-queue-note[hidden] {
+  display: none;
+}
+
+.feedback-dialog-ok {
+  min-width: 92px;
+}
+
+.feedback-dialog--error .feedback-dialog-ok {
+  background: var(--btn-danger-bg);
+  border-color: var(--btn-danger-bg);
+}
+
+.feedback-dialog--error .feedback-dialog-ok:hover {
+  background: var(--btn-danger-hover);
+  border-color: var(--btn-danger-hover);
+}
+
+.feedback-dialog--error .feedback-dialog-ok:focus-visible,
+.feedback-dialog--error .feedback-dialog-close:focus-visible {
+  outline: 2px solid var(--rust);
+  outline-offset: 2px;
+}
+
+.feedback-dialog--warn .feedback-dialog-close:focus-visible {
+  outline: 2px solid var(--ochre);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .feedback-dialog,
+  .feedback-dialog--rich {
+    width: calc(100vw - 20px);
+  }
+  .feedback-dialog-head {
+    padding: 14px 16px 12px;
+  }
+  .feedback-dialog-body {
+    padding: 15px 16px;
+  }
+  .feedback-dialog-foot {
+    padding: 11px 16px 13px;
+  }
+  .feedback-dialog-ok {
+    width: 100%;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -6580,5 +7010,13 @@ a.msg-link-card:focus-visible {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+  .feedback-spinner-svg {
+    animation-duration: 1.8s !important;
+  }
+  .feedback-progress-bar {
+    width: 65%;
+    transform: none !important;
+    animation: none !important;
   }
 }

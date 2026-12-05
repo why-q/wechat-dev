@@ -64,7 +64,14 @@
 - **一键清空历史记录（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/clear` 执行；前端展开二次确认区后必须勾选确认框并手动完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录` 方可解锁提交，后端再次强校验管理员权限、同源 `Origin`、复选框与确认语句。清空前先取消并排空在途合批/分诊任务，随后按外键安全顺序原子清空 12 张对话与分流业务表（含 `media_attachments`）、本地图片目录及 `relay-events.jsonl`；严格保留账号会话、白名单、标准模板与自学习词库、RAG 文档、模型配置、运行日志与服务探活历史，且不重置自增序列号以确保分流航图与桌面通知游标不卡死。
 - **意见反馈单独导出成文档**：`GET /dashboard/feedback/export?format=md|csv`（要求管理员或 `view_workbench`，阻止跨站请求，响应 `Cache-Control: no-store`），导出全量 `feedback_records`（不受面板 20 条预览截断），严格剥离 `reader_id` 与 `account_id`；支持 Markdown 文档（`.md`）与带 UTF-8 BOM 且防表格公式注入的 `.csv`，入口位于「馆员工作台 · 意见反馈」面板及「服务总览 · 历史数据维护」面板。
 
-## 8. 「阅览室」视觉规范与宋体子集
+## 8. 统一等待进度与结果反馈弹窗（`#dashboard-feedback-dialog`）
+
+- **全站居中模态弹窗**：将原先隐蔽的页内 `.form-notice` 文本条与右下角小浮窗统一升级为阅览室风格原生 `<dialog id="dashboard-feedback-dialog">` 居中弹窗（由现有 CSP 哈希脚本 `NOTICE_TOAST_SCRIPT` 驱动并暴露 `window.__dashboardFeedback` API，被动轮询的读者来信/服务宕机/公告提醒仍沿用右下角 `#dashboard-notif-toasts`），全面覆盖**等待中**、**成功**、**提示/警告**与**失败/驳回**四类操作反馈。
+- **耗时请求即时进度动画**：为全站耗时操作（`AI 终审并发布生效`、AI 生成模板草稿、RAG 向量索引重建/文档晋升/删除与上传、模型连通测试、服务探活、评测沙盒试跑/候选扫描/任务启动、微信消息与图片回复、历史数据恢复与清空）配置 `data-pending-immediate="1"` 与专属说明文案，提交瞬间即弹出含旋转指示环、流动进度条与 `已等待 X.X 秒` 实时计时的锁定弹窗并防重复提交（不提前禁用 `submitter` 保留按钮 `name/value`；超过 10 秒自动切换安抚提示；支持 `pageshow` bfcache 自动复位）；普通 POST 表单若响应超过 `220ms` 亦自动切出等待弹窗。
+- **文件下载与弹窗 AJAX 闭环**：管理员「一键备份全部数据」（`data-download-submit="1"`）通过 `fetch` + `Blob` 下载并串联等待中与成功/失败弹窗；馆员对话历史弹窗内 AJAX 发信与客户端校验错误通过 `window.__dashboardFeedback` 叠加顶层弹窗提醒。
+- **结构化明细与防刷新重弹**：`render_notice_html` 支持可选 `title` 与 `details` 列表；`AI 终审驳回` 直接在失败弹窗内展示驳回原因与修改建议（同时保留草稿卡片内 `audit-box` 便于对照修改），模型连通测试卡片与 RAG Markdown 校验框通过 `data-feedback-modal="1"` + `data-feedback-keep="1"` 同步弹窗提示并保留原卡片，后台评测任务完成/中断自动跳转并弹窗播报，同时通过 `history.replaceState` 清理 `result`/`msg`/`draft_id` 防止刷新重复弹窗。
+
+## 9. 「阅览室」视觉规范与宋体子集
 
 - **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`228px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
 - **样式与字体挂载**：样式位于 [docs/dashboard-demo/dashboard.css](dashboard-demo/dashboard.css)，自托管 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）位于 `docs/dashboard-demo/fonts/`，由 `wechat-relay.service` 只读挂载至 `/srv/wechat-relay/`。动态读者文本强制使用无衬线字体，避免缺字混排。

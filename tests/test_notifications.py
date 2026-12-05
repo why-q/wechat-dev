@@ -1172,11 +1172,18 @@ const scriptSrc = fs.readFileSync(0, 'utf8');
 function mkEl(tag) {
   const attrs = {};
   const listeners = {};
-  return {
+  const el = {
     tagName: (tag || 'div').toUpperCase(),
+    id: '',
     className: '',
     textContent: '',
+    value: '',
+    type: '',
+    href: '',
+    style: {},
     hidden: false,
+    open: false,
+    focused: false,
     children: [],
     parentNode: null,
     get firstChild() { return this.children[0] || null; },
@@ -1187,86 +1194,157 @@ function mkEl(tag) {
       c.parentNode = null;
       return c;
     },
-    setAttribute(k, v) { attrs[k] = String(v); },
+    setAttribute(k, v) { attrs[k] = String(v); if (k === 'id') this.id = String(v); },
     getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    hasAttribute(k) { return k in attrs; },
+    removeAttribute(k) { delete attrs[k]; },
     addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
-    trigger(ev) { (listeners[ev] || []).forEach((fn) => fn({})); },
+    trigger(ev, payload) {
+      const evt = Object.assign({ target: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, payload || {});
+      (listeners[ev] || []).forEach((fn) => fn(evt));
+      return evt;
+    },
+    showModal() { this.open = true; this.setAttribute('open', ''); },
+    close() { this.open = false; this.removeAttribute('open'); },
+    focus() { this.focused = true; },
     classList: {
-      contains(cls) { return false; },
+      contains(cls) { return el.className.split(/\s+/).includes(cls); },
     },
   };
+  return el;
 }
 
-function mkNotice(classes, role, text, insideCard) {
-  const clsSet = new Set(classes);
+function mkNotice(classes, role, text, insideCard, extraAttrs) {
   const el = mkEl('p');
   el.className = classes.join(' ');
   el.textContent = text;
   if (role) el.setAttribute('role', role);
-  el.classList = { contains: (c) => clsSet.has(c) };
+  if (extraAttrs) {
+    Object.keys(extraAttrs).forEach((k) => el.setAttribute(k, extraAttrs[k]));
+  }
   el.closest = (sel) => (insideCard ? { tagName: 'SECTION' } : null);
   return el;
 }
 
 const okNotice = mkNotice(['form-notice'], 'status', '模型配置已保存并立即热生效。', false);
 const warnNotice = mkNotice(['form-notice', 'form-notice--warn'], 'status', '部分字段已使用默认值。', false);
-const errNotice = mkNotice(['form-notice', 'form-notice--error'], 'alert', '保存失败：模型名称不能为空。', false);
-const inlineCardNotice = mkNotice(['form-notice', 'form-notice--error'], 'alert', '沙盒执行异常：timeout', true);
+const errNotice = mkNotice(
+  ['form-notice', 'form-notice--error'],
+  'alert',
+  '发布被驳回：未通过 AI 双审校验。',
+  false,
+  {
+    'data-feedback-title': 'AI 终审未通过',
+    'data-feedback-details': JSON.stringify(['包含隐私字段', '修改建议：删除学号后重试']),
+  }
+);
+const inlineCardNotice = mkNotice(['form-notice', 'form-notice--error'], 'alert', '语料缺口提示', true);
+const keepModalCard = mkNotice(
+  ['models-probe-card', 'models-probe-card--ok'],
+  'status',
+  '卡片原文',
+  true,
+  {
+    'data-feedback-modal': '1',
+    'data-feedback-keep': '1',
+    'data-feedback-kind': 'success',
+    'data-feedback-title': '模型连通测试成功',
+    'data-feedback-message': '目标模型连通正常',
+    'data-feedback-details': JSON.stringify(['deepseek-chat · 耗时 412 ms']),
+  }
+);
 
-const toasts = mkEl('div');
+const body = mkEl('body');
+const themeNextInput = mkEl('input');
+themeNextInput.value = '/dashboard/presets?tab=draft&result=ai-rejected&draft_id=9';
 const mainEl = {
   querySelectorAll(sel) {
-    if (sel === 'p.form-notice') return [okNotice, warnNotice, errNotice, inlineCardNotice];
+    if (sel.includes('.form-notice')) return [okNotice, warnNotice, errNotice, inlineCardNotice, keepModalCard];
     return [];
   },
 };
 
 let nativeNotifCalls = 0;
-const timers = [];
+const replacedUrls = [];
+const winListeners = {};
 
+global.URL = URL;
+global.location = { href: 'https://dashboard.example/dashboard/presets?tab=draft&result=ai-rejected&draft_id=9', pathname: '/dashboard/presets' };
+global.history = {
+  state: null,
+  replaceState(st, t, url) { replacedUrls.push(url); },
+};
 global.window = {
   Notification: function () { nativeNotifCalls += 1; },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
 };
 global.document = {
+  body,
+  documentElement: body,
+  activeElement: null,
   getElementById(id) {
-    if (id === 'dashboard-notif-toasts') return toasts;
     if (id === 'main-content') return mainEl;
+    if (id === 'dashboard-feedback-dialog') {
+      return body.children.find((c) => c.id === id) || null;
+    }
     return null;
   },
+  querySelector(sel) {
+    if (sel.includes('theme-switcher')) return themeNextInput;
+    return null;
+  },
+  querySelectorAll() { return []; },
   createElement(tag) { return mkEl(tag); },
+  createElementNS(ns, tag) { return mkEl(tag); },
+  addEventListener() {},
 };
-global.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
 
 eval(scriptSrc);
 
-const cards = toasts.children.map((card) => ({
-  className: card.className,
-  role: card.getAttribute('role'),
-  badgeClass: card.children[0].children[0].className,
-  badgeText: card.children[0].children[0].textContent,
-  title: card.children[1].textContent,
-}));
+const dlg = body.children.find((c) => c.id === 'dashboard-feedback-dialog');
+function snapshot() {
+  const shell = dlg.children[0];
+  const head = shell.children[0];
+  const dBody = shell.children[1];
+  const foot = shell.children[2];
+  return {
+    open: dlg.open,
+    className: dlg.className,
+    role: dlg.getAttribute('role'),
+    title: head.children[1].children[0].textContent,
+    message: dBody.children[0].textContent,
+    detailsHidden: dBody.children[1].hidden,
+    details: dBody.children[1].children[0].children.map((li) => li.textContent),
+    queueNote: foot.children[0].textContent,
+    okLabel: foot.children[1].textContent,
+  };
+}
 
-// Click close button on error card (index 2)
-toasts.children[2].children[0].children[1].trigger('click');
-const afterCloseCount = toasts.children.length;
-
-// Fire auto-dismiss timers for ok & warn cards
-timers.forEach((t) => t.fn());
-const afterTimersCount = toasts.children.length;
+const steps = [];
+steps.push(snapshot());
+const okBtn = dlg.children[0].children[2].children[1];
+okBtn.trigger('click');
+steps.push(snapshot());
+okBtn.trigger('click');
+steps.push(snapshot());
+okBtn.trigger('click');
+steps.push(snapshot());
+okBtn.trigger('click');
+const closedAfterAll = !dlg.open;
 
 console.log(JSON.stringify({
   nativeNotifCalls,
-  cards,
-  timerDelays: timers.map((t) => t.ms),
+  steps,
+  closedAfterAll,
+  replacedUrls,
+  themeNextAfter: themeNextInput.value,
   promotedFlags: [
     okNotice.hidden && okNotice.getAttribute('data-promoted-toast') === '1',
     warnNotice.hidden && warnNotice.getAttribute('data-promoted-toast') === '1',
     errNotice.hidden && errNotice.getAttribute('data-promoted-toast') === '1',
   ],
+  keepCardStillVisible: !keepModalCard.hidden && keepModalCard.getAttribute('data-promoted-toast') === '1',
   inlineCardUntouched: !inlineCardNotice.hidden && inlineCardNotice.getAttribute('data-promoted-toast') === null,
-  afterCloseCount,
-  afterTimersCount,
 }));
 """
         proc = subprocess.run(
@@ -1279,20 +1357,377 @@ console.log(JSON.stringify({
         )
         out = json.loads(proc.stdout)
         self.assertEqual(out["nativeNotifCalls"], 0)
-        self.assertEqual(len(out["cards"]), 3)
-        self.assertEqual(out["cards"][0]["className"], "notif-toast notif-toast--notice notif-toast--success")
-        self.assertEqual(out["cards"][0]["badgeText"], "操作反馈")
-        self.assertEqual(out["cards"][0]["title"], "模型配置已保存并立即热生效。")
-        self.assertEqual(out["cards"][1]["className"], "notif-toast notif-toast--notice notif-toast--fallback")
-        self.assertEqual(out["cards"][1]["badgeText"], "操作提示")
-        self.assertEqual(out["cards"][2]["className"], "notif-toast notif-toast--notice notif-toast--urgent")
-        self.assertEqual(out["cards"][2]["role"], "alert")
-        self.assertEqual(out["cards"][2]["badgeText"], "操作失败")
-        self.assertEqual(out["timerDelays"], [8000, 12000])
+        self.assertEqual(len(out["steps"]), 4)
+        # 1) success
+        self.assertTrue(out["steps"][0]["open"])
+        self.assertEqual(out["steps"][0]["className"], "feedback-dialog feedback-dialog--success")
+        self.assertEqual(out["steps"][0]["role"], "dialog")
+        self.assertEqual(out["steps"][0]["title"], "操作成功")
+        self.assertEqual(out["steps"][0]["message"], "模型配置已保存并立即热生效。")
+        self.assertEqual(out["steps"][0]["okLabel"], "下一条")
+        # 2) warn
+        self.assertEqual(out["steps"][1]["className"], "feedback-dialog feedback-dialog--warn")
+        self.assertEqual(out["steps"][1]["title"], "操作提示")
+        # 3) error with custom title + details
+        self.assertEqual(out["steps"][2]["className"], "feedback-dialog feedback-dialog--error feedback-dialog--rich")
+        self.assertEqual(out["steps"][2]["role"], "alertdialog")
+        self.assertEqual(out["steps"][2]["title"], "AI 终审未通过")
+        self.assertFalse(out["steps"][2]["detailsHidden"])
+        self.assertEqual(out["steps"][2]["details"], ["包含隐私字段", "修改建议：删除学号后重试"])
+        # 4) explicit data-feedback-modal card kept visible on page
+        self.assertEqual(out["steps"][3]["title"], "模型连通测试成功")
+        self.assertEqual(out["steps"][3]["details"], ["deepseek-chat · 耗时 412 ms"])
+        self.assertEqual(out["steps"][3]["okLabel"], "知道了")
+        self.assertTrue(out["closedAfterAll"])
         self.assertEqual(out["promotedFlags"], [True, True, True])
+        self.assertTrue(out["keepCardStillVisible"])
         self.assertTrue(out["inlineCardUntouched"])
-        self.assertEqual(out["afterCloseCount"], 2)
-        self.assertEqual(out["afterTimersCount"], 0)
+        # Transient result/draft_id params stripped while tab=draft preserved
+        self.assertEqual(out["replacedUrls"], ["/dashboard/presets?tab=draft"])
+        self.assertEqual(out["themeNextAfter"], "/dashboard/presets?tab=draft")
+
+    def test_feedback_modal_loading_progress_and_form_interception_in_node(self):
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to execute NOTICE_TOAST_SCRIPT loading test")
+
+        harness = r"""
+const fs = require('fs');
+const scriptSrc = fs.readFileSync(0, 'utf8');
+
+function mkEl(tag) {
+  const attrs = {};
+  const listeners = {};
+  const el = {
+    tagName: (tag || 'div').toUpperCase(),
+    id: '',
+    className: '',
+    textContent: '',
+    value: '',
+    type: '',
+    href: '',
+    disabled: false,
+    style: {},
+    hidden: false,
+    open: false,
+    children: [],
+    parentNode: null,
+    get firstChild() { return this.children[0] || null; },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) {
+      const idx = this.children.indexOf(c);
+      if (idx >= 0) this.children.splice(idx, 1);
+      c.parentNode = null;
+      return c;
+    },
+    setAttribute(k, v) { attrs[k] = String(v); if (k === 'id') this.id = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    hasAttribute(k) { return k in attrs; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    trigger(ev, payload) {
+      const evt = Object.assign({ target: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, payload || {});
+      (listeners[ev] || []).forEach((fn) => fn(evt));
+      return evt;
+    },
+    showModal() { this.open = true; this.setAttribute('open', ''); },
+    close() { this.open = false; this.removeAttribute('open'); },
+    focus() {},
+    click() { el.clicked = true; },
+    classList: {
+      contains(cls) { return el.className.split(/\s+/).includes(cls); },
+    },
+  };
+  return el;
+}
+
+const body = mkEl('body');
+const winListeners = {};
+const timeouts = [];
+const intervals = [];
+const allForms = [];
+let nowMs = 1000;
+const origDateNow = Date.now;
+Date.now = () => nowMs;
+
+const downloaded = [];
+global.setTimeout = (fn, ms) => { const id = timeouts.length + 1; timeouts.push({ id, fn, ms, cleared: false }); return id; };
+global.clearTimeout = (id) => { const t = timeouts.find((x) => x.id === id); if (t) t.cleared = true; };
+global.setInterval = (fn, ms) => { const id = intervals.length + 1; intervals.push({ id, fn, ms, cleared: false }); return id; };
+global.clearInterval = (id) => { const t = intervals.find((x) => x.id === id); if (t) t.cleared = true; };
+global.location = { href: 'https://dashboard.example/dashboard/presets?tab=draft', pathname: '/dashboard/presets' };
+global.history = { state: null, replaceState() {} };
+
+let nextFetchResponse = null;
+global.window = {
+  URL: {
+    createObjectURL(blob) { return 'blob:mock-1'; },
+    revokeObjectURL() {},
+  },
+  Blob: function MockBlob() {},
+  FormData: function MockFormData() {
+    this.forEach = (cb) => cb('yes', 'include_media');
+  },
+  URLSearchParams: URLSearchParams,
+  fetch(url, opts) { return Promise.resolve(nextFetchResponse); },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+};
+global.document = {
+  body,
+  documentElement: body,
+  activeElement: null,
+  getElementById(id) {
+    if (id === 'main-content') return { querySelectorAll() { return []; } };
+    if (id === 'dashboard-feedback-dialog') return body.children.find((c) => c.id === id) || null;
+    return null;
+  },
+  querySelectorAll(sel) {
+    if (sel.includes('data-feedback-submitting')) {
+      return allForms.filter((f) => f.getAttribute('data-feedback-submitting') === '1');
+    }
+    return [];
+  },
+  createElement(tag) {
+    const el = mkEl(tag);
+    if (tag === 'a') {
+      el.click = () => downloaded.push({ href: el.href, download: el.getAttribute('download') });
+    }
+    return el;
+  },
+  createElementNS(ns, tag) { return mkEl(tag); },
+  addEventListener() {},
+};
+
+eval(scriptSrc);
+
+function dispatchWin(ev, payload) {
+  const evt = Object.assign({ defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, payload || {});
+  (winListeners[ev] || []).forEach((fn) => fn(evt));
+  return evt;
+}
+
+// 1) Slow submit (AI 终审并发布生效) opens loading modal immediately, blocks cancel & duplicate submit, does NOT disable submitter
+const slowForm = mkEl('form');
+slowForm.setAttribute('method', 'post');
+slowForm.setAttribute('action', '/dashboard/presets/drafts/5/save');
+allForms.push(slowForm);
+const publishBtn = mkEl('button');
+publishBtn.textContent = 'AI 终审并发布生效';
+publishBtn.setAttribute('data-pending-immediate', '1');
+publishBtn.setAttribute('data-pending-title', '正在进行 AI 终审并发布');
+publishBtn.setAttribute('data-pending-desc', '正在调用 AI 审核模型校验，请耐心等待。');
+publishBtn.form = slowForm;
+
+const ev1 = dispatchWin('submit', { target: slowForm, submitter: publishBtn });
+const dlg = body.children.find((c) => c.id === 'dashboard-feedback-dialog');
+const shell = dlg.children[0];
+const head = shell.children[0];
+const dBody = shell.children[1];
+const foot = shell.children[2];
+
+// Advance clock 2.5s and tick interval
+nowMs = 3500;
+intervals[intervals.length - 1].fn();
+const elapsedText25 = head.children[1].children[1].textContent;
+
+// Try Escape cancel while loading -> must be prevented & stay open
+const cancelEv = dlg.trigger('cancel');
+const stillOpenAfterCancel = dlg.open;
+
+// Try duplicate submit -> prevented!
+const dupEv = dispatchWin('submit', { target: slowForm, submitter: publishBtn });
+
+// Non-persisted initial pageshow must NOT close an active loading modal; bfcache pageshow (persisted: true) MUST reset
+dispatchWin('pageshow', { persisted: false });
+const stillOpenAfterInitialPageshow = dlg.open;
+dispatchWin('pageshow', { persisted: true });
+const closedAfterPageshow = !dlg.open;
+const submittingCleared = slowForm.getAttribute('data-feedback-submitting') === null;
+
+// 2) Fast POST form waits 220ms before opening loading modal
+const fastForm = mkEl('form');
+fastForm.setAttribute('method', 'post');
+allForms.push(fastForm);
+const saveBtn = mkEl('button');
+saveBtn.textContent = '保存修改';
+saveBtn.form = fastForm;
+dispatchWin('submit', { target: fastForm, submitter: saveBtn });
+const openBeforeDelay = dlg.open;
+const lastTimeout = timeouts[timeouts.length - 1];
+lastTimeout.fn();
+const openAfterDelay = dlg.open;
+const fastTitle = head.children[1].children[0].textContent;
+dispatchWin('pageshow', { persisted: true });
+
+// 3) Theme switcher & defaultPrevented submit must NOT open modal
+const themeForm = mkEl('form');
+themeForm.className = 'theme-switcher';
+themeForm.setAttribute('method', 'post');
+dispatchWin('submit', { target: themeForm });
+const openAfterTheme = dlg.open;
+
+const preventedForm = mkEl('form');
+preventedForm.setAttribute('method', 'post');
+dispatchWin('submit', { target: preventedForm, defaultPrevented: true });
+const openAfterPrevented = dlg.open;
+
+// 4) Download form (history/backup) uses fetch, triggers blob download, transitions loading -> success
+const backupForm = mkEl('form');
+backupForm.setAttribute('method', 'post');
+backupForm.setAttribute('action', '/dashboard/admin/history/backup');
+backupForm.setAttribute('data-download-submit', '1');
+backupForm.setAttribute('data-pending-immediate', '1');
+backupForm.setAttribute('data-pending-title', '正在打包历史数据备份');
+allForms.push(backupForm);
+nextFetchResponse = {
+  ok: true,
+  status: 200,
+  headers: { get: (k) => (k.toLowerCase() === 'content-disposition' ? 'attachment; filename="backup-2026.zip"' : null) },
+  blob: () => Promise.resolve({ size: 128 }),
+};
+const dlEv = dispatchWin('submit', { target: backupForm });
+
+Promise.resolve().then(() => new Promise((r) => origDateNow && setImmediate(r))).then(() => {
+  const afterDl = {
+    prevented: dlEv.defaultPrevented,
+    downloaded,
+    title: head.children[1].children[0].textContent,
+    className: dlg.className,
+    submittingCleared: backupForm.getAttribute('data-feedback-submitting') === null,
+  };
+  // 5) Public API: loading -> error transition
+  window.__dashboardFeedback.showLoading('正在发送微信回复', '请稍候');
+  const apiLoadingBusy = dlg.getAttribute('aria-busy') === 'true';
+  window.__dashboardFeedback.showError('发送失败', '微信接口返回超时');
+  const apiErrorRole = dlg.getAttribute('role');
+  const apiErrorMsg = dBody.children[0].textContent;
+
+  console.log(JSON.stringify({
+    firstSubmitAllowed: !ev1.defaultPrevented,
+    submitterRemainedEnabled: !publishBtn.disabled,
+    loadingClass: 'feedback-dialog feedback-dialog--loading',
+    elapsedText25,
+    cancelBlocked: cancelEv.defaultPrevented && stillOpenAfterCancel,
+    duplicateBlocked: dupEv.defaultPrevented,
+    stillOpenAfterInitialPageshow,
+    closedAfterPageshow,
+    submittingCleared,
+    openBeforeDelay,
+    delayMs: lastTimeout.ms,
+    openAfterDelay,
+    fastTitle,
+    openAfterTheme,
+    openAfterPrevented,
+    afterDl,
+    apiLoadingBusy,
+    apiErrorRole,
+    apiErrorMsg,
+  }));
+});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=NOTICE_TOAST_SCRIPT,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["firstSubmitAllowed"])
+        self.assertTrue(out["submitterRemainedEnabled"])
+        self.assertEqual(out["elapsedText25"], "已等待 2.5 秒")
+        self.assertTrue(out["cancelBlocked"])
+        self.assertTrue(out["duplicateBlocked"])
+        self.assertTrue(out["stillOpenAfterInitialPageshow"])
+        self.assertTrue(out["closedAfterPageshow"])
+        self.assertTrue(out["submittingCleared"])
+        self.assertFalse(out["openBeforeDelay"])
+        self.assertEqual(out["delayMs"], 220)
+        self.assertTrue(out["openAfterDelay"])
+        self.assertEqual(out["fastTitle"], "正在执行：保存修改")
+        self.assertFalse(out["openAfterTheme"])
+        self.assertFalse(out["openAfterPrevented"])
+        self.assertTrue(out["afterDl"]["prevented"])
+        self.assertEqual(out["afterDl"]["downloaded"], [{"href": "blob:mock-1", "download": "backup-2026.zip"}])
+        self.assertEqual(out["afterDl"]["title"], "备份已打包并开始下载")
+        self.assertEqual(out["afterDl"]["className"], "feedback-dialog feedback-dialog--success")
+        self.assertTrue(out["afterDl"]["submittingCleared"])
+        self.assertTrue(out["apiLoadingBusy"])
+        self.assertEqual(out["apiErrorRole"], "alertdialog")
+        self.assertEqual(out["apiErrorMsg"], "微信接口返回超时")
+
+    def test_feedback_modal_server_markup_for_ai_review_learned_backup_and_probe(self):
+        from support_backend.dashboard_models import _render_probe_result_card
+
+        draft = self.store.create_preset_draft(
+            mode="create",
+            preset_id="preset_test_modal",
+            title="测试模板",
+            aliases=("测试提问",),
+            applicability="通用咨询",
+            body="测试回复内容",
+            created_by="admin",
+        )
+        did = int(draft["draft_id"])
+        self.store.set_preset_draft_review(
+            did,
+            ai_review_status="rejected",
+            reasons=("内容疑似包含个案信息", "未说明适用范围"),
+            suggestion="请改为通用规则并删除个案细节",
+            reviewed_by="admin",
+        )
+
+        auth_hdr = {"authorization": _basic_auth("admin", "admin-test-password")}
+        rejected_page = self.client.request(
+            "GET",
+            f"/dashboard/presets?tab=draft&result=ai-rejected&draft_id={did}",
+            headers=auth_hdr,
+        )
+        self.assertEqual(rejected_page.status_code, 200)
+        self.assertIn('data-feedback-title="AI 终审未通过"', rejected_page.text)
+        self.assertIn("内容疑似包含个案信息", rejected_page.text)
+        self.assertIn("修改建议：请改为通用规则并删除个案细节", rejected_page.text)
+        self.assertIn('data-pending-immediate="1"', rejected_page.text)
+        self.assertIn('data-pending-title="正在进行 AI 终审并发布"', rejected_page.text)
+
+        published_page = self.client.request(
+            "GET",
+            "/dashboard/presets?tab=published&result=published",
+            headers=auth_hdr,
+        )
+        self.assertEqual(published_page.status_code, 200)
+        self.assertIn('data-feedback-title="AI 终审通过并已发布"', published_page.text)
+
+        learned_page = self.client.request(
+            "GET",
+            "/dashboard/presets?tab=learned&result=approved",
+            headers=auth_hdr,
+        )
+        self.assertEqual(learned_page.status_code, 200)
+        self.assertIn('<p class="form-notice" role="status">规则已批准并立即生效。</p>', learned_page.text)
+
+        admin_page = self.client.request("GET", "/dashboard/admin", headers=auth_hdr)
+        self.assertEqual(admin_page.status_code, 200)
+        self.assertIn('data-download-submit="1"', admin_page.text)
+        self.assertIn('data-pending-title="正在打包历史数据备份"', admin_page.text)
+
+        probe_html = _render_probe_result_card(
+            {
+                "ok": False,
+                "model_id": "deepseek-main",
+                "model_name": "deepseek-chat",
+                "protocol": "openai_chat",
+                "duration_ms": 1240,
+                "message": "连接超时",
+            }
+        )
+        self.assertIn('data-feedback-modal="1"', probe_html)
+        self.assertIn('data-feedback-keep="1"', probe_html)
+        self.assertIn('data-feedback-kind="error"', probe_html)
+        self.assertIn('data-feedback-title="模型连通测试失败"', probe_html)
 
     def test_service_down_notifications_skip_degraded_fallback_and_dedupe(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

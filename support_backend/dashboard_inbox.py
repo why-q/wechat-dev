@@ -718,7 +718,9 @@ def _render_auto_replies(
                     '<details class="shadow-send-details">'
                     '<summary class="button button--xs">采用并发送</summary>'
                     f'<form class="shadow-send-form" method="post" '
-                    f'action="/dashboard/librarian/inbox/{seq}/shadow/{reply_id}/send">'
+                    f'action="/dashboard/librarian/inbox/{seq}/shadow/{reply_id}/send" '
+                    'data-pending-immediate="1" data-pending-title="正在发送微信回复" '
+                    'data-pending-desc="正在通过微信客服接口向读者发送所选参考回复，请稍候…">'
                     f"{state_inputs}"
                     '<input type="hidden" name="confirm" value="yes">'
                     '<span class="shadow-send-confirm-note">确认立即通过微信发给读者？</span>'
@@ -843,7 +845,9 @@ def _render_inbox_reply_control(
             '<details class="inbox-reply-details">'
             f"<summary>{escape_html(summary_text)}</summary>"
             f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply" '
-            f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}">'
+            f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}" '
+            'data-pending-immediate="1" data-pending-title="正在发送微信回复" '
+            'data-pending-desc="正在向微信服务器发送回复内容（含图片上传），请稍候…">'
             f"{state_inputs}"
             f"{render_reply_composer_html(placeholder='输入要直接发送给读者的微信回复（最多 600 字），也可直接粘贴截图', submit_label='发送微信回复', draft_hint_html=hint_html)}"
             "</form>"
