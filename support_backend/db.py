@@ -8452,6 +8452,19 @@ class SupportStore:
             "items": items,
         }
 
+    @staticmethod
+    def _is_uncovered_down(status: Any, raw_detail: Any) -> bool:
+        if str(status or "").strip().lower() != "down":
+            return False
+        if isinstance(raw_detail, str) and raw_detail.strip():
+            try:
+                parsed = json.loads(raw_detail)
+                if isinstance(parsed, dict) and parsed.get("has_fallback"):
+                    return False
+            except ValueError:
+                pass
+        return True
+
     def poll_service_down_notifications(
         self,
         *,
@@ -8462,8 +8475,8 @@ class SupportStore:
 
         - Only `status = 'down'` emits alerts; `degraded` / `ok` / `unconfigured` never notify.
         - Checks with `detail.has_fallback == True` are skipped (fallback covers the outage).
-        - Consecutive `down` checks for the same `service_key` are deduplicated so each outage
-          notifies once on transition into `down`.
+        - Consecutive uncovered `down` checks for the same `service_key` are deduplicated so each
+          uncovered outage notifies once on transition into `down` without fallback.
         """
         clamped_limit = max(1, min(20, int(limit)))
         service_names = {
@@ -8487,7 +8500,7 @@ class SupportStore:
             if after_check_id is not None:
                 scan_cursor = max(0, int(after_check_id))
                 batch_size = 500
-                prev_status: dict[str, str] = {}
+                prev_uncovered_down: dict[str, bool] = {}
                 while scan_cursor < latest_check_id:
                     rows = self._conn.execute(
                         """
@@ -8514,15 +8527,15 @@ class SupportStore:
                         check_id = int(row["check_id"])
                         scan_cursor = check_id
                         service_key = str(row["service_key"] or "").strip()
-                        status = str(row["status"] or "").strip().lower()
-                        if service_key not in prev_status:
-                            if status != "down":
-                                prev_status[service_key] = status
+                        is_uncovered_down = self._is_uncovered_down(row["status"], row["detail_json"])
+                        if service_key not in prev_uncovered_down:
+                            if not is_uncovered_down:
+                                prev_uncovered_down[service_key] = False
                                 continue
-                            # Seed prior status once per service_key to avoid per-row O(N^2) lookups.
+                            # Seed prior alertable state once per service_key to avoid per-row O(N^2) lookups.
                             prev_row = self._conn.execute(
                                 """
-                                SELECT status
+                                SELECT status, detail_json
                                 FROM service_health_checks
                                 WHERE service_key = ? AND check_id < ?
                                 ORDER BY check_id DESC
@@ -8530,25 +8543,14 @@ class SupportStore:
                                 """,
                                 (service_key, check_id),
                             ).fetchone()
-                            prev_status[service_key] = (
-                                str(prev_row["status"] or "").strip().lower()
+                            prev_uncovered_down[service_key] = (
+                                self._is_uncovered_down(prev_row["status"], prev_row["detail_json"])
                                 if prev_row is not None
-                                else ""
+                                else False
                             )
-                        was_down = prev_status[service_key] == "down"
-                        prev_status[service_key] = status
-                        if status != "down" or was_down:
-                            continue
-                        raw_detail = row["detail_json"] if "detail_json" in row.keys() else "{}"
-                        detail: dict[str, Any] = {}
-                        if isinstance(raw_detail, str) and raw_detail.strip():
-                            try:
-                                parsed = json.loads(raw_detail)
-                                if isinstance(parsed, dict):
-                                    detail = parsed
-                            except ValueError:
-                                detail = {}
-                        if detail.get("has_fallback"):
+                        was_uncovered_down = prev_uncovered_down[service_key]
+                        prev_uncovered_down[service_key] = is_uncovered_down
+                        if not is_uncovered_down or was_uncovered_down:
                             continue
                         if len(items) >= clamped_limit:
                             has_more = True

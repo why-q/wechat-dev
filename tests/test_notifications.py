@@ -2214,6 +2214,112 @@ function runMonScenario(initialMon, responses, onFetch) {
             finally:
                 store.close()
 
+    def test_service_down_notifications_alert_when_fallback_removed_during_outage(self) -> None:
+        # 1) Same-poll transition: down(has_fallback=True) -> down(no fallback) -> down(no fallback)
+        self.store.record_service_health_checks([
+            {"service_key": "rag_llm_api", "status": "ok", "summary": "ok"},
+            {"service_key": "decision_api", "status": "ok", "summary": "ok"},
+        ])
+        cur = self.store.poll_service_down_notifications(after_check_id=None)["latest_check_id"]
+
+        self.store.record_service_health_checks([
+            {
+                "service_key": "rag_llm_api",
+                "status": "down",
+                "error_code": "fb_covered",
+                "summary": "primary down with fallback",
+                "detail": {"has_fallback": True},
+            },
+            {
+                "service_key": "rag_llm_api",
+                "status": "down",
+                "error_code": "uncovered_same_poll",
+                "summary": "fallback removed",
+            },
+            {
+                "service_key": "rag_llm_api",
+                "status": "down",
+                "error_code": "uncovered_same_poll_dup",
+                "summary": "still uncovered",
+            },
+        ])
+        same_poll = self.store.poll_service_down_notifications(after_check_id=cur)
+        self.assertEqual(
+            [(it["service_key"], it["error_code"]) for it in same_poll["items"]],
+            [("rag_llm_api", "uncovered_same_poll")],
+        )
+        cur = same_poll["latest_check_id"]
+
+        # 2) Cross-poll transition: poll #1 sees down(has_fallback=True), poll #2 sees down(no fallback),
+        #    poll #3 sees consecutive down(no fallback) -> deduplicated.
+        self.store.record_service_health_checks([
+            {
+                "service_key": "decision_api",
+                "status": "down",
+                "error_code": "fb_covered_1",
+                "summary": "primary down with fallback",
+                "detail": {"has_fallback": True},
+            },
+        ])
+        r1 = self.store.poll_service_down_notifications(after_check_id=cur)
+        self.assertEqual(r1["items"], [])
+        cur = r1["latest_check_id"]
+
+        self.store.record_service_health_checks([
+            {
+                "service_key": "decision_api",
+                "status": "down",
+                "error_code": "uncovered_cross_poll",
+                "summary": "fallback disabled during outage",
+            },
+        ])
+        r2 = self.store.poll_service_down_notifications(after_check_id=cur)
+        self.assertEqual(
+            [(it["service_key"], it["error_code"]) for it in r2["items"]],
+            [("decision_api", "uncovered_cross_poll")],
+        )
+        cur = r2["latest_check_id"]
+
+        self.store.record_service_health_checks([
+            {
+                "service_key": "decision_api",
+                "status": "down",
+                "error_code": "uncovered_cross_poll_dup",
+                "summary": "still down without fallback",
+            },
+        ])
+        r3 = self.store.poll_service_down_notifications(after_check_id=cur)
+        self.assertEqual(r3["items"], [])
+        cur = r3["latest_check_id"]
+
+        # 3) Fallback re-enabled then removed again during ongoing outage -> alerts on new uncovered transition
+        self.store.record_service_health_checks([
+            {
+                "service_key": "decision_api",
+                "status": "down",
+                "error_code": "fb_restored",
+                "summary": "fallback re-enabled",
+                "detail": {"has_fallback": True},
+            },
+        ])
+        r4 = self.store.poll_service_down_notifications(after_check_id=cur)
+        self.assertEqual(r4["items"], [])
+        cur = r4["latest_check_id"]
+
+        self.store.record_service_health_checks([
+            {
+                "service_key": "decision_api",
+                "status": "down",
+                "error_code": "uncovered_again",
+                "summary": "fallback removed again",
+            },
+        ])
+        r5 = self.store.poll_service_down_notifications(after_check_id=cur)
+        self.assertEqual(
+            [(it["service_key"], it["error_code"]) for it in r5["items"]],
+            [("decision_api", "uncovered_again")],
+        )
+
     def test_notification_client_js_levels_filtering_dedup_and_switching(self) -> None:
         import shutil
         import subprocess
