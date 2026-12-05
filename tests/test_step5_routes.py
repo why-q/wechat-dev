@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -933,6 +934,186 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         self.assertEqual(edit_row["status"], "draft")
         self.assertEqual(edit_row["title"], "并发修改后的新标题")
         self.assertIsNone(self.responder.preset_catalog.match_exact("并发编辑触发词"))
+
+    def test_preset_draft_revision_note_save_publish_audit_and_conflict(self):
+        from support_backend.preset_workflow import MAX_REVISION_NOTE_CHARS
+
+        admin_cookie = self._login("admin", "admin-secret-password")
+        draft = self.store.create_preset_draft(
+            source_question="新学期开馆时间改了吗？",
+            staff_reply="新学期每日 07:30-23:00 开放。",
+            mode="merge",
+            target_preset_id="preset_hours",
+            preset_id="preset_hours",
+            title="开馆时间",
+            aliases=("开馆时间", "闭馆时间"),
+            applicability="仅适用于查询图书馆日常开闭馆时间，不适用于节假日临时投诉。",
+            body="每日 07:30-23:00 开放。",
+            created_by="admin",
+        )
+        did = int(draft["draft_id"])
+
+        seen_payloads: list[dict[str, object]] = []
+        race_flag = {"mutate_note": False}
+
+        def fact_checking_auditor(sys_p: str, user_p: str) -> dict[str, object]:
+            payload = json.loads(user_p)
+            seen_payloads.append(payload)
+            if race_flag["mutate_note"]:
+                self.now[0] += 5
+                self.store.update_preset_draft(did, revision_note="并发修改后的说明")
+            note = str(payload.get("editor_revision_note") or "").strip()
+            if not note:
+                return {
+                    "passed": False,
+                    "reasons": ["新正文 07:30-23:00 与旧模板 08:00-22:30 事实不符，且未说明变更原因。"],
+                    "suggestion": "如属政策更新，请在「修改补充说明」栏注明变更依据后重新提交。",
+                    "suggested_mode": "",
+                    "suggested_target_id": "",
+                }
+            return {
+                "passed": True,
+                "reasons": [],
+                "suggestion": "已核对修改补充说明，可发布。",
+                "suggested_mode": "",
+                "suggested_target_id": "",
+            }
+
+        note_app = FastAPI()
+        note_app.include_router(
+            create_dashboard_router(
+                admin_password="admin-secret-password",
+                public_origin="https://dashboard.example",
+                preset_auditor_llm_fn=fact_checking_auditor,
+            )
+        )
+        note_app.state.support_pipeline = self.pipeline
+        note_app.state.support_responder = self.responder
+        note_client = _CookieASGIClient(note_app)
+
+        base_fields = {
+            "mode": "merge",
+            "target_preset_id": "preset_hours",
+            "preset_id": "preset_hours",
+            "title": "开馆时间",
+            "aliases": "开馆时间\n闭馆时间",
+            "applicability": "仅适用于查询图书馆日常开闭馆时间，不适用于节假日临时投诉。",
+            "body": "每日 07:30-23:00 开放。",
+        }
+
+        # 1) Save revision_note without publishing -> stored and prefilled in draft HTML.
+        save_resp = note_client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{did}/save",
+            body=urlencode(
+                {
+                    **base_fields,
+                    "intent": "save",
+                    "revision_note": "2026春季起开馆时间调整为 07:30-23:00，原 08:00-22:30 废止。",
+                }
+            ).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertEqual(save_resp.status_code, 303)
+        self.assertIn("result=saved", save_resp.headers["location"])
+        self.assertEqual(
+            self.store.get_preset_draft(did)["revision_note"],
+            "2026春季起开馆时间调整为 07:30-23:00，原 08:00-22:30 废止。",
+        )
+        draft_page = note_client.request(
+            "GET", "/dashboard/presets?tab=draft", headers={"cookie": admin_cookie}
+        )
+        self.assertEqual(draft_page.status_code, 200)
+        self.assertIn('name="revision_note"', draft_page.text)
+        self.assertIn("2026春季起开馆时间调整为 07:30-23:00，原 08:00-22:30 废止。", draft_page.text)
+
+        # 2) Overlong revision_note (> MAX_REVISION_NOTE_CHARS) is rejected before DB mutation.
+        too_long_resp = note_client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{did}/save",
+            body=urlencode(
+                {
+                    **base_fields,
+                    "intent": "save",
+                    "revision_note": "长" * (MAX_REVISION_NOTE_CHARS + 1),
+                }
+            ).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertEqual(too_long_resp.status_code, 303)
+        self.assertIn("result=invalid", too_long_resp.headers["location"])
+        self.assertEqual(
+            self.store.get_preset_draft(did)["revision_note"],
+            "2026春季起开馆时间调整为 07:30-23:00，原 08:00-22:30 废止。",
+        )
+
+        # 3) Publish without revision_note -> auditor rejects due to old vs new factual mismatch.
+        rej_resp = note_client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{did}/save",
+            body=urlencode({**base_fields, "intent": "publish", "revision_note": ""}).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertEqual(rej_resp.status_code, 303)
+        self.assertIn("result=ai-rejected", rej_resp.headers["location"])
+        self.assertNotIn("editor_revision_note", seen_payloads[-1])
+        self.assertIn("08:00-22:30", self.responder.preset_catalog.get_by_id("preset_hours").body)
+
+        # 4) Concurrent revision_note change during in-flight AI audit aborts publish with conflict.
+        race_flag["mutate_note"] = True
+        conflict_resp = note_client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{did}/save",
+            body=urlencode(
+                {
+                    **base_fields,
+                    "intent": "publish",
+                    "revision_note": "初始审核说明",
+                }
+            ).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        race_flag["mutate_note"] = False
+        self.assertEqual(conflict_resp.status_code, 303)
+        self.assertIn("result=conflict", conflict_resp.headers["location"])
+        self.assertEqual(self.store.get_preset_draft(did)["status"], "draft")
+        self.assertEqual(self.store.get_preset_draft(did)["revision_note"], "并发修改后的说明")
+
+        # 5) Publish WITH revision_note -> auditor receives editor_revision_note, passes,
+        #    hot-reloads preset WITHOUT leaking revision_note into published 1.*.md file.
+        final_note = "按馆务通知更新：2026春季起开馆时间调整为 07:30-23:00，旧时间作废。"
+        pub_resp = note_client.request(
+            "POST",
+            f"/dashboard/presets/drafts/{did}/save",
+            body=urlencode(
+                {
+                    **base_fields,
+                    "intent": "publish",
+                    "revision_note": final_note,
+                }
+            ).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertEqual(pub_resp.status_code, 303)
+        self.assertIn("result=published", pub_resp.headers["location"])
+        self.assertEqual(seen_payloads[-1]["editor_revision_note"], final_note)
+
+        live_preset = self.responder.preset_catalog.get_by_id("preset_hours")
+        self.assertIsNotNone(live_preset)
+        self.assertEqual(live_preset.body, "每日 07:30-23:00 开放。")
+        dynamic_files = list(self.dynamic_presets.glob("1.*.md"))
+        self.assertEqual(len(dynamic_files), 1)
+        written_text = dynamic_files[0].read_text(encoding="utf-8")
+        self.assertIn("07:30-23:00", written_text)
+        self.assertNotIn("按馆务通知更新", written_text)
+
+        # Published tab keeps revision_note visible as read-only audit trail.
+        pub_page = note_client.request(
+            "GET", "/dashboard/presets?tab=published", headers={"cookie": admin_cookie}
+        )
+        self.assertEqual(pub_page.status_code, 200)
+        self.assertIn('class="preset-revision-note"', pub_page.text)
+        self.assertIn(final_note, pub_page.text)
 
     def test_login_and_basic_auth_rate_limiting_per_router(self):
         import base64

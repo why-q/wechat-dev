@@ -782,6 +782,104 @@ class Step5StoreTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_v11_to_v12_preset_drafts_revision_note_migration_and_update(self):
+        # Seed a v11 preset_drafts table without revision_note column.
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE preset_drafts (
+                draft_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_case_id INTEGER,
+                source_event_seq INTEGER,
+                source_question TEXT NOT NULL DEFAULT '',
+                staff_reply TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL DEFAULT 'create',
+                target_preset_id TEXT NOT NULL DEFAULT '',
+                preset_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                applicability TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                ai_generation_note TEXT NOT NULL DEFAULT '',
+                ai_review_status TEXT NOT NULL DEFAULT 'pending',
+                ai_review_reasons_json TEXT NOT NULL DEFAULT '[]',
+                ai_review_suggestion TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'draft',
+                created_by TEXT NOT NULL DEFAULT '',
+                reviewed_by TEXT NOT NULL DEFAULT '',
+                created_at_epoch REAL NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                updated_at_epoch REAL NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                published_at_utc TEXT
+            );
+            INSERT INTO schema_meta(key, value) VALUES('schema_version', '11');
+            INSERT INTO preset_drafts(
+                mode, target_preset_id, preset_id, title, aliases_json,
+                applicability, body, ai_review_status, status, created_by,
+                created_at_epoch, created_at_utc, updated_at_epoch, updated_at_utc
+            ) VALUES (
+                'merge', 'preset_hours', 'preset_hours', '开馆时间', '["开馆时间"]',
+                '查询开闭馆时间', '每日 7:30-22:30 开放。', 'rejected', 'draft', 'admin',
+                1800000000.0, '2027-01-15T08:00:00+00:00',
+                1800000000.0, '2027-01-15T08:00:00+00:00'
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        clock = FakeClock(1_800_000_100.0)
+        store = SupportStore(self.db_path, clock=clock)
+        try:
+            self.assertGreaterEqual(SCHEMA_VERSION, 12)
+            self.assertEqual(store.overview_metrics()["schema_version"], SCHEMA_VERSION)
+
+            migrated = store.get_preset_draft(1)
+            self.assertIsNotNone(migrated)
+            assert migrated is not None
+            self.assertEqual(migrated["revision_note"], "")
+            self.assertEqual(migrated["ai_review_status"], "rejected")
+
+            # Updating revision_note alone persists normalized text and resets ai_review_status to pending.
+            clock.advance(5)
+            updated = store.update_preset_draft(
+                1,
+                revision_note="  2026春季开馆时间调整为 7:30-22:30\r\n原 8:00-22:00 作废  ",
+            )
+            self.assertIsNotNone(updated)
+            assert updated is not None
+            self.assertEqual(
+                updated["revision_note"],
+                "2026春季开馆时间调整为 7:30-22:30\n原 8:00-22:00 作废",
+            )
+            self.assertEqual(updated["ai_review_status"], "pending")
+
+            # Updating another field with revision_note=None preserves existing revision_note.
+            clock.advance(5)
+            updated2 = store.update_preset_draft(1, title="开馆时间（新版）")
+            self.assertIsNotNone(updated2)
+            assert updated2 is not None
+            self.assertEqual(
+                updated2["revision_note"],
+                "2026春季开馆时间调整为 7:30-22:30\n原 8:00-22:00 作废",
+            )
+
+            # create_preset_draft persists initial revision_note cleanly.
+            created = store.create_preset_draft(
+                mode="merge",
+                target_preset_id="preset_hours",
+                preset_id="preset_hours",
+                title="开馆时间",
+                body="每日 7:30-23:00 开放。",
+                revision_note="期末延长时间\r\n临时更新",
+                created_by="admin",
+            )
+            self.assertEqual(created["revision_note"], "期末延长时间\n临时更新")
+        finally:
+            store.close()
+
     def test_reopen_recent_closed_staff_case_preserves_continuity_without_hijacking_new_topics(self):
         now = [1_800_000_000.0]
         store = SupportStore(self.db_path, clock=lambda: now[0])

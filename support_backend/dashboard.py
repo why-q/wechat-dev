@@ -173,6 +173,7 @@ from .notifications import (
 )
 from .preset_workflow import (
     DETERMINISTIC_AUDIT_SUGGESTION,
+    MAX_REVISION_NOTE_CHARS,
     audit_preset_for_publish,
     deterministic_preset_guardrails,
     generate_preset_proposal,
@@ -3636,7 +3637,7 @@ _LIBRARIAN_REPLY_JSON_STATUS_MAP: dict[str, int] = {
 _PRESET_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "saved": ("模板草稿已保存（修改后需重新通过 AI 终审方可发布）。", "info"),
     "published": ("已通过校验与智能复核！常用模板已保存并立即生效。", "info"),
-    "ai-rejected": ("发布被驳回：未通过隐私/个案/分类重合双审校验，请根据下方审核意见修改后重试。", "error"),
+    "ai-rejected": ("发布被驳回：未通过双审校验，请根据审核意见修改正文或补充「修改补充说明」后重试。", "error"),
     "rejected": ("已将该模板草稿标记为驳回。", "info"),
     "conflict": ("草稿在审核期间已被修改或处理，已中止发布，请刷新页面核对最新内容。", "error"),
     "not-found": ("未找到该模板草稿。", "error"),
@@ -4473,6 +4474,7 @@ def _preset_draft_unchanged(
         tuple(current.get("aliases") or ()),
         current.get("applicability"),
         current.get("body"),
+        str(current.get("revision_note") or ""),
     ) == (
         expected.get("mode"),
         expected.get("target_preset_id"),
@@ -4481,6 +4483,7 @@ def _preset_draft_unchanged(
         tuple(expected.get("aliases") or ()),
         expected.get("applicability"),
         expected.get("body"),
+        str(expected.get("revision_note") or ""),
     )
 
 
@@ -8492,6 +8495,11 @@ def create_dashboard_router(
         aliases = tuple(line.strip() for line in raw_aliases.splitlines() if line.strip())
         applicability = form.get("applicability", "").strip()
         body = form.get("body", "").strip()
+        revision_note = (
+            form.get("revision_note", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        )
+        if len(revision_note) > MAX_REVISION_NOTE_CHARS:
+            return _redirect_presets("invalid", tab="draft")
 
         async with preset_publish_lock:
             existing = store.get_preset_draft(draft_id)
@@ -8506,6 +8514,7 @@ def create_dashboard_router(
                 aliases=aliases,
                 applicability=applicability,
                 body=body,
+                revision_note=revision_note,
             )
         if updated is None:
             return _redirect_presets("not-found", tab="draft")
@@ -8525,6 +8534,7 @@ def create_dashboard_router(
             applicability=applicability,
             body=body,
             catalog=catalog,
+            revision_note=revision_note,
             llm_fn=effective_auditor_fn,
         )
         async with preset_publish_lock:
@@ -8688,6 +8698,7 @@ def create_dashboard_router(
                 "draft_id": draft_id,
                 "preset_id": preset_id,
                 "mode": mode,
+                "has_revision_note": bool(revision_note),
                 "operator": principal.username,
             },
             store=store,

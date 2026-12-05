@@ -417,6 +417,10 @@ class SupportStore:
                 str(row["name"])
                 for row in self._conn.execute("PRAGMA table_info(inbound_events)").fetchall()
             }
+            preset_draft_cols = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(preset_drafts)").fetchall()
+            }
             with self._conn:
                 if "generation" not in existing_cols:
                     self._conn.execute(
@@ -477,6 +481,10 @@ class SupportStore:
                 if "ignored_by" not in inbound_cols:
                     self._conn.execute(
                         "ALTER TABLE inbound_events ADD COLUMN ignored_by TEXT NOT NULL DEFAULT ''"
+                    )
+                if "revision_note" not in preset_draft_cols:
+                    self._conn.execute(
+                        "ALTER TABLE preset_drafts ADD COLUMN revision_note TEXT NOT NULL DEFAULT ''"
                     )
                 self._conn.execute(
                     """
@@ -7289,6 +7297,7 @@ class SupportStore:
             "aliases": self._parse_json_str_list(row["aliases_json"]),
             "applicability": str(row["applicability"]),
             "body": str(row["body"]),
+            "revision_note": str(row["revision_note"]),
             "ai_generation_note": str(row["ai_generation_note"]),
             "ai_review_status": str(row["ai_review_status"]),
             "ai_review_reasons": self._parse_json_str_list(row["ai_review_reasons_json"]),
@@ -7317,6 +7326,7 @@ class SupportStore:
         aliases: Sequence[str] = (),
         applicability: str = "",
         body: str = "",
+        revision_note: str = "",
         ai_generation_note: str = "",
         created_by: str = "",
         now_epoch: float | None = None,
@@ -7327,6 +7337,11 @@ class SupportStore:
             raise ValueError(f"invalid draft mode: {mode!r}")
         aliases_list = self._clean_string_sequence(aliases, deduplicate=True)
         aliases_json = json.dumps(aliases_list, ensure_ascii=False, separators=(",", ":"))
+        clean_revision_note = (
+            revision_note.replace("\r\n", "\n").replace("\r", "\n").strip()
+            if isinstance(revision_note, str)
+            else ""
+        )
 
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
@@ -7337,11 +7352,11 @@ class SupportStore:
                     INSERT INTO preset_drafts(
                         source_case_id, source_event_seq, source_question, staff_reply,
                         mode, target_preset_id, preset_id, title, aliases_json,
-                        applicability, body, ai_generation_note,
+                        applicability, body, revision_note, ai_generation_note,
                         ai_review_status, ai_review_reasons_json, ai_review_suggestion,
                         status, created_by, reviewed_by,
                         created_at_epoch, created_at_utc, updated_at_epoch, updated_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '[]', '', 'draft', ?, '', ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '[]', '', 'draft', ?, '', ?, ?, ?, ?)
                     """,
                     (
                         source_case_id,
@@ -7355,6 +7370,7 @@ class SupportStore:
                         aliases_json,
                         applicability.strip(),
                         body.strip(),
+                        clean_revision_note,
                         ai_generation_note.strip(),
                         created_by.strip(),
                         now_val,
@@ -7444,6 +7460,7 @@ class SupportStore:
         aliases: Sequence[str] = (),
         applicability: str = "",
         body: str = "",
+        revision_note: str = "",
         ai_generation_note: str = "",
         created_by: str = "",
         now_epoch: float | None = None,
@@ -7469,6 +7486,7 @@ class SupportStore:
                 aliases=aliases,
                 applicability=applicability,
                 body=body,
+                revision_note=revision_note,
                 ai_generation_note=ai_generation_note,
                 created_by=created_by,
                 now_epoch=now_epoch,
@@ -7526,6 +7544,7 @@ class SupportStore:
         aliases: Sequence[str] | None = None,
         applicability: str | None = None,
         body: str | None = None,
+        revision_note: str | None = None,
         expected_updated_at_epoch: float | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
@@ -7560,6 +7579,11 @@ class SupportStore:
                 applicability.strip() if applicability is not None else str(existing["applicability"])
             )
             new_body = body.strip() if body is not None else str(existing["body"])
+            new_revision_note = (
+                revision_note.replace("\r\n", "\n").replace("\r", "\n").strip()
+                if revision_note is not None
+                else str(existing["revision_note"])
+            )
 
             content_changed = (
                 new_mode != str(existing["mode"])
@@ -7569,6 +7593,7 @@ class SupportStore:
                 or new_aliases_json != str(existing["aliases_json"])
                 or new_applicability != str(existing["applicability"])
                 or new_body != str(existing["body"])
+                or new_revision_note != str(existing["revision_note"])
             )
             new_review_status = "pending" if content_changed else str(existing["ai_review_status"])
             new_review_reasons = "[]" if content_changed else str(existing["ai_review_reasons_json"])
@@ -7588,6 +7613,7 @@ class SupportStore:
                 new_aliases_json,
                 new_applicability,
                 new_body,
+                new_revision_note,
                 new_review_status,
                 new_review_reasons,
                 new_review_suggestion,
@@ -7609,6 +7635,7 @@ class SupportStore:
                         aliases_json = ?,
                         applicability = ?,
                         body = ?,
+                        revision_note = ?,
                         ai_review_status = ?,
                         ai_review_reasons_json = ?,
                         ai_review_suggestion = ?,

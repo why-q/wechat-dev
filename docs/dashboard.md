@@ -31,6 +31,7 @@
 - **运行时叠加层**：只读仓库 `rag-poc/corpus/` 保持不动；已发布模板原子写入 `SUPPORT_DYNAMIC_PRESETS_DIR`（默认 `/var/lib/private/wechat-relay/presets/`），文件名带 `preset_id` 防同名覆盖。`PresetCatalog` 合并加载（同 `preset_id` 动态优先）并即刻热刷新运行时 `SupportResponder`。
 - **AI 生成与合并**：支持新建（`create`）或并入已有同类模板（`merge`，展示新旧 Diff）。
 - **双审门控**：发布前依次通过确定性护栏（别名冲突、单字泛化词、手机号/邮箱/学号/个案措辞检查）+ 独立 AI 审核器复核；同时以 `asyncio.Lock` 与 `preset_drafts` 乐观锁防止并发覆盖或绕过驳回。
+- **修改补充说明（`SCHEMA_VERSION = 12`，`preset_drafts.revision_note`）**：编辑待审核草稿时可填写「修改补充说明」（选填，上限 1000 字），保存草稿或点击「AI 终审并发布生效」时持久落库并作为顶层 `editor_revision_note` 字段一并提交 AI 终审，用于向终审模型说明政策更新、时间/地点/规则勘误或有意删减旧条款等背景，避免前后模板事实差异导致反复驳回；该说明不会写入对外发布的 `1.*.md` 模板文件，不触发面向读者的确定性脱敏拦截，也不可豁免候选正文的隐私/个案与触发安全红线，并在已发布/已驳回只读页签保留为审计记录。
 
 ## 4. 浏览器桌面通知与分级提醒（`notifications.py`）
 

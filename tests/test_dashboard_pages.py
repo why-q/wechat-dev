@@ -473,6 +473,54 @@ class PresetsReviewPageRenderTests(unittest.TestCase):
         self.assertIn('已驳回 <span class="view-tab-count">15</span>', html_out)
         self.assertIn('当前生效常用模板 <span class="view-tab-count">2</span>', html_out)
 
+    def test_preset_revision_note_rendered_in_draft_and_readonly_tabs_with_xss_escaping(self) -> None:
+        drafts_with_notes = [
+            {
+                **self.drafts[0],
+                "revision_note": '新学期开馆时间改为 7:30-22:30 <script>alert("x")</script>',
+            },
+            {
+                **self.drafts[1],
+                "revision_note": "同步更新研讨室最长预约时长规则 <b>new</b>",
+            },
+            {
+                **self.drafts[2],
+                "revision_note": "",
+            },
+        ]
+        draft_html = render_presets_review_page(
+            drafts_with_notes,
+            self.active_presets,
+            active_tab="draft",
+            can_review=True,
+        )
+        self.assertIn('name="revision_note"', draft_html)
+        self.assertIn('maxlength="1000"', draft_html)
+        self.assertIn("修改补充说明", draft_html)
+        self.assertIn(
+            "新学期开馆时间改为 7:30-22:30 &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;",
+            draft_html,
+        )
+        self.assertNotIn('<script>alert("x")</script>', draft_html)
+
+        pub_html = render_presets_review_page(
+            drafts_with_notes,
+            self.active_presets,
+            active_tab="published",
+            can_review=True,
+        )
+        self.assertIn('class="preset-revision-note"', pub_html)
+        self.assertIn("同步更新研讨室最长预约时长规则 &lt;b&gt;new&lt;/b&gt;", pub_html)
+        self.assertNotIn("<b>new</b>", pub_html)
+
+        rej_html = render_presets_review_page(
+            drafts_with_notes,
+            self.active_presets,
+            active_tab="rejected",
+            can_review=True,
+        )
+        self.assertNotIn('class="preset-revision-note"', rej_html)
+
 
 if __name__ == "__main__":
     unittest.main()

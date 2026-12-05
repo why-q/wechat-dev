@@ -4098,6 +4098,18 @@ textarea.form-control {
   color: var(--body-ink);
 }
 
+.preset-revision-note {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+  font-size: 13px;
+  color: var(--body-ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .preset-body-pre {
   margin: 0;
   padding: 12px 14px;

@@ -11,7 +11,7 @@ from .auth import (
     DEFAULT_LIBRARIAN_PERMISSIONS,
     PERMISSION_LABELS,
 )
-from .preset_workflow import compute_preset_diff
+from .preset_workflow import MAX_REVISION_NOTE_CHARS, compute_preset_diff
 from .shared import escape_html, render_notice_html
 
 _VALID_PRESET_TABS = frozenset({"draft", "published", "rejected", "active", "learned"})
@@ -645,6 +645,7 @@ def render_presets_review_page(
         aliases = _normalize_str_list(draft.get("aliases"))
         applicability = str(draft.get("applicability") or "").strip()
         body = str(draft.get("body") or "")
+        revision_note = str(draft.get("revision_note") or "").strip()
         created_by = str(draft.get("created_by") or "").strip() or "未知"
         created_at = str(draft.get("created_at_utc") or "").strip()
         reviewed_by = str(draft.get("reviewed_by") or "").strip()
@@ -754,6 +755,11 @@ def render_presets_review_page(
                 "<label>回复正文"
                 f'<textarea class="form-control" name="body" rows="6">{escape_html(body)}</textarea>'
                 "</label>"
+                "<label>修改补充说明（选填，随 AI 终审一并提交，不对外发布）"
+                f'<textarea class="form-control" name="revision_note" rows="2" maxlength="{MAX_REVISION_NOTE_CHARS}" '
+                'placeholder="如：新学期开馆时间调整、旧规则已废止或勘误原因，便于 AI 核对前后模板事实变更">'
+                f"{escape_html(revision_note)}</textarea>"
+                "</label>"
                 '<div class="draft-form-actions">'
                 '<button class="button button--quiet" type="submit" '
                 'data-pending-title="正在保存模板草稿" name="intent" value="save">保存修改</button>'
@@ -769,11 +775,17 @@ def render_presets_review_page(
                 meta_bits.append(f"审核人：{escape_html(reviewed_by)}")
             if published_at:
                 meta_bits.append(f"发布时间：{escape_html(published_at)}")
+            revision_note_html = (
+                f'<p class="preset-revision-note"><strong>修改补充说明：</strong>{escape_html(revision_note)}</p>'
+                if revision_note
+                else ""
+            )
             body_section = (
                 '<div class="draft-readonly">'
                 f'<p class="panel-note">{" · ".join(meta_bits)}</p>'
                 f"{_render_alias_tags(aliases)}"
                 f'<p class="preset-applicability"><strong>适用条件：</strong>{escape_html(applicability)}</p>'
+                f"{revision_note_html}"
                 f'<pre class="preset-body-pre">{escape_html(body)}</pre>'
                 "</div>"
             )

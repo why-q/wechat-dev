@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -641,6 +641,7 @@ CREATE TABLE IF NOT EXISTS preset_drafts (
     aliases_json TEXT NOT NULL DEFAULT '[]',
     applicability TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL DEFAULT '',
+    revision_note TEXT NOT NULL DEFAULT '',
     ai_generation_note TEXT NOT NULL DEFAULT '',
     ai_review_status TEXT NOT NULL DEFAULT 'pending',
     ai_review_reasons_json TEXT NOT NULL DEFAULT '[]',
