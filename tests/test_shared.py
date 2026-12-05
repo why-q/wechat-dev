@@ -195,6 +195,133 @@ class SharedHelpersTests(unittest.TestCase):
                     or "blocked" in str(ctx.exception).lower()
                 )
 
+    def test_ssrf_opener_ignores_env_proxies_blocks_non_http_and_tunnels(self) -> None:
+        import socket
+        from urllib.error import URLError
+        from urllib.request import (
+            DataHandler,
+            FTPHandler,
+            FileHandler,
+            HTTPRedirectHandler,
+            ProxyHandler,
+            Request as URLRequest,
+        )
+        from support_backend.shared import (
+            _NoRedirectHandler,
+            _SSRFSafeHTTPConnection,
+            _SSRFSafeHTTPSConnection,
+        )
+
+        disallowed_handlers = (ProxyHandler, FileHandler, FTPHandler, DataHandler)
+        public_proxy_env = {
+            "HTTP_PROXY": "http://93.184.216.34:8080",
+            "HTTPS_PROXY": "http://93.184.216.34:8080",
+            "http_proxy": "http://93.184.216.34:8080",
+            "https_proxy": "http://93.184.216.34:8080",
+            "ALL_PROXY": "http://93.184.216.34:8080",
+        }
+
+        with patch.dict(os.environ, public_proxy_env):
+            opener = build_ssrf_safe_opener(allow_private=False)
+            handler_types = tuple(type(h) for h in opener.handlers)
+            for forbidden in disallowed_handlers:
+                self.assertNotIn(forbidden, handler_types)
+            self.assertIn(_NoRedirectHandler, handler_types)
+
+            redirect_opener = build_ssrf_safe_opener(no_redirect=False, allow_private=False)
+            redirect_types = tuple(type(h) for h in redirect_opener.handlers)
+            for forbidden in disallowed_handlers:
+                self.assertNotIn(forbidden, redirect_types)
+            self.assertIn(HTTPRedirectHandler, redirect_types)
+            self.assertNotIn(_NoRedirectHandler, redirect_types)
+
+            # Public proxy env must NOT bypass metadata IP SSRF blocking for HTTP or HTTPS.
+            with patch("support_backend.shared.socket.create_connection") as mock_connect:
+                for meta_url in (
+                    "http://169.254.169.254/latest/meta-data/",
+                    "https://169.254.169.254/latest/meta-data/",
+                ):
+                    with self.subTest(url=meta_url):
+                        with self.assertRaises((SSRFBlockedError, URLError)) as ctx:
+                            opener.open(URLRequest(meta_url), timeout=1.0)
+                        exc = ctx.exception
+                        self.assertTrue(
+                            isinstance(exc, SSRFBlockedError)
+                            or isinstance(getattr(exc, "reason", None), SSRFBlockedError)
+                        )
+                mock_connect.assert_not_called()
+
+            # Non-HTTP(S) schemes must be rejected.
+            for bad_scheme in (
+                "file:///dev/null",
+                "ftp://example.com/resource",
+                "data:text/plain,hello",
+            ):
+                with self.subTest(url=bad_scheme):
+                    with self.assertRaises(URLError):
+                        opener.open(URLRequest(bad_scheme), timeout=1.0)
+
+            # Manual set_proxy / set_tunnel must be rejected before any TCP connect.
+            with patch("support_backend.shared.socket.create_connection") as mock_connect:
+                http_req = URLRequest("http://169.254.169.254/latest/meta-data/")
+                http_req.set_proxy("93.184.216.34:8080", "http")
+                with self.assertRaises(SSRFBlockedError):
+                    opener.open(http_req, timeout=1.0)
+
+                https_req = URLRequest("https://169.254.169.254/latest/meta-data/")
+                https_req.set_proxy("93.184.216.34:8080", "https")
+                with self.assertRaises(SSRFBlockedError):
+                    opener.open(https_req, timeout=1.0)
+
+                for conn_cls in (_SSRFSafeHTTPConnection, _SSRFSafeHTTPSConnection):
+                    conn = conn_cls("93.184.216.34", 8080, ssrf_allow_private=False)
+                    conn.set_tunnel("169.254.169.254", 80)
+                    with self.assertRaises(SSRFBlockedError):
+                        conn.connect()
+                mock_connect.assert_not_called()
+
+            # httpx client explicitly disables trust_env and ignores proxy env vars.
+            with build_ssrf_safe_httpx_client(timeout=1.0, allow_private=False) as client:
+                self.assertFalse(client.trust_env)
+                self.assertEqual(client._mounts, {})
+                with self.assertRaises(SSRFBlockedError):
+                    client.get("http://169.254.169.254/latest/meta-data/")
+
+        # Loopback proxy env must NOT hijack public URLs into 127.0.0.1 SSRFBlockedError.
+        loopback_proxy_env = {
+            "HTTP_PROXY": "http://127.0.0.1:7890",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "http_proxy": "http://127.0.0.1:7890",
+            "https_proxy": "http://127.0.0.1:7890",
+        }
+        with patch.dict(os.environ, loopback_proxy_env):
+            opener = build_ssrf_safe_opener(allow_private=False)
+            attempted: list[tuple[str, int]] = []
+
+            def _fake_getaddrinfo(host: str, port: int, *args, **kwargs):
+                self.assertEqual(host, "api.example.com")
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+            def _fake_connect(addr: tuple[str, int], timeout=None, source_address=None):
+                attempted.append(addr)
+                raise OSError("sentinel_direct_connect")
+
+            with (
+                patch("support_backend.shared.socket.getaddrinfo", side_effect=_fake_getaddrinfo),
+                patch("support_backend.shared.socket.create_connection", side_effect=_fake_connect),
+            ):
+                for public_url, expected_port in (
+                    ("http://api.example.com/v1", 80),
+                    ("https://api.example.com/v1", 443),
+                ):
+                    attempted.clear()
+                    with self.subTest(url=public_url):
+                        with self.assertRaises(URLError) as ctx:
+                            opener.open(URLRequest(public_url), timeout=1.0)
+                        self.assertNotIsInstance(ctx.exception.reason, SSRFBlockedError)
+                        self.assertIn("sentinel_direct_connect", str(ctx.exception.reason))
+                        self.assertEqual(attempted, [("93.184.216.34", expected_port)])
+
     def test_atomic_write_text_mode_and_contents(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "sub" / "secret.json"
