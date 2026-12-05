@@ -42,8 +42,8 @@ flowchart TD
 
 | 分类 | 触发条件 | 动作 |
 |---|---|---|
-| `unsupported` | 非文本（`event:VIEW`、图片、语音等）或纯 URL | 仅入库审计 |
-| `invalid` | 空白、纯标点/表情、测试词 | 仅入库审计 |
+| `unsupported` | 非文本（`event:VIEW`、图片、语音等）或孤立链接（纯 URL / `MsgType=link`）；图片按方案 A 静默入收件箱并待关联，孤立链接在 `SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内可与后续文字自动关联，已有活跃批次/澄清/工单时直接并入 | 仅入库审计 / 上下文关联 |
+| `invalid` | 空白、纯标点/Emoji（含变体选择符与 ZWJ）、微信表情包等不支持占位文本（`[收到不支持的消息类型，暂无法显示]` / `【…】`）、测试词 | 仅入库审计（不触发模板/AI/工单） |
 | `greeting` | 孤立问候（`你好`、`在吗`、`hi` 等） | 零延迟直返 `GREETING_REPLY`，不建单 |
 | `gray_enroll` | 整句匹配服务端环境变量 `SUPPORT_GRAY_ENROLL_KEYWORD`（未设默认关闭） | 原子写入 `auto_reply_allowlist` 并回执 |
 | `emergency` | 无歧义硬正则（火情、爆管、急救、人身被困，排除找书/储物柜/校园卡等） | 建 `emergency` 工单并立即回复热线 |
@@ -78,16 +78,18 @@ flowchart TD
 ## 4. Fallback 加固与出站灰度
 
 - **先建单再发信**：所有需人工介入的分支先写 `staff_cases` 再发信；`_escalate_failed_batch` 崩溃建单后会 best-effort 补发 `FALLBACK_TEMPLATE_REPLY`。
-- **微信直连重试与补单**：`_WeChatDirectClient.send_text` 遇瞬态网络/超时重试 1 次（`0.5s`），遇 token 失效（`40001`/`40014`/`42001`）自动刷新重发；自动问答出站失败且无关联工单时自动补建 `staff_todo`（不二次发信防循环）。
+- **微信直连重试与补单**：`_WeChatDirectClient.send_text` 与 `send_image`（先 `cgi-bin/media/upload?type=image` 后 `custom/send`）遇瞬态网络/超时重试 1 次（`0.5s`），遇 token 失效（`40001`/`40014`/`42001`）自动刷新重发；`download_media` 拉取入站图片临时素材（`cgi-bin/media/get`，受控白名单回退 `PicUrl`）并以 `0600` 落盘；自动问答出站失败且无关联工单时自动补建 `staff_todo`（不二次发信防循环）。
+- **多模态边界（[multimodal-messaging-plan.md](multimodal-messaging-plan.md)）**：不让 AI 理解图片；`SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内先发链接后打字自动将 `Title`/`Description`/`Url` 拼进分诊上下文，先发图后打字则仅在转人工建单/续单时自动把图片挂进工单时间线；已有 `open` 或 24h 内 `replied` 工单时发图/发链接直接追加进工单并将 `replied` 切回 `open`。
 - **灰度控制与额度**：`SUPPORT_AUTO_REPLY_ENABLED=true` 且 `SUPPORT_AUTO_REPLY_ALLOWLIST` 或 `SUPPORT_GRAY_ENROLL_KEYWORD` 任一非空时，仅白名单（静态 + 动态入组）实发 `custom/send`，其余读者记为 `outbound_replies(status='shadow')`。微信服务号 48h 内 `custom/send` 限 5 条，单条上限 1800 UTF-8 字节。
 
-## 5. SQLite 存储与留存（`SCHEMA_VERSION = 8`）
+## 5. SQLite 存储与留存（`SCHEMA_VERSION = 10`）
 
-默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）：
+默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；本地图片附件默认驻留同级 `media/` 目录（可由 `SUPPORT_MEDIA_DIR` 覆写，目录 `0700`、文件 `0600`）：
 
 | 表名 | 职责 |
 |---|---|
-| `inbound_events` | 全量入站审计、去重与 7 天过期清理基准（`expires_at_epoch`） |
+| `inbound_events` | 全量入站审计、去重、`link_meta_json` / 上下文消费标记与 7 天过期清理基准（`expires_at_epoch`） |
+| `media_attachments` | 入站/出站图片附件元数据（MIME、大小、本地文件名、拉取状态与 7 天同步删盘基准） |
 | `daily_inbound_stats` | 按日聚合统计，避免 7 天清理导致历史趋势失真 |
 | `merge_batches` / `batch_messages` | 活动/排队/已冲刷批次与构成文本 |
 | `staff_cases` / `staff_case_messages` | 紧急与待办工单（`open` / `replied` / `closed`）及对话时间线 |

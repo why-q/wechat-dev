@@ -5798,22 +5798,28 @@ class SupportStore:
                 + [int(r["case_id"]) for r in open_todo_rows]
                 + [int(r["case_id"]) for r in closed_detail_rows]
             )
-            messages_by_case: dict[int, list[dict[str, str]]] = {cid: [] for cid in msg_case_ids}
+            messages_by_case: dict[int, list[dict[str, Any]]] = {cid: [] for cid in msg_case_ids}
             if msg_case_ids:
                 placeholders = ",".join("?" for _ in msg_case_ids)
                 msg_rows = self._conn.execute(
                     f"""
-                    SELECT case_id, sender_role, content, operator_username, created_at_epoch
+                    SELECT case_id, sender_role, content, operator_username, created_at_epoch,
+                           attachment_id, link_meta_json
                     FROM staff_case_messages
                     WHERE case_id IN ({placeholders})
                     ORDER BY item_id ASC
                     """,
                     msg_case_ids,
                 ).fetchall()
+                att_map = self._load_public_attachments_by_ids_locked(
+                    int(mrow["attachment_id"])
+                    for mrow in msg_rows
+                    if mrow["attachment_id"] is not None
+                )
                 for mrow in msg_rows:
                     cid = int(mrow["case_id"])
                     if cid in messages_by_case:
-                        item_msg: dict[str, str] = {
+                        item_msg: dict[str, Any] = {
                             "sender_role": str(mrow["sender_role"]),
                             "content": str(mrow["content"]),
                             "created_hm": _epoch_to_utc8(float(mrow["created_at_epoch"])).strftime(
@@ -5823,6 +5829,12 @@ class SupportStore:
                         op_user = str(mrow["operator_username"] or "").strip()
                         if op_user:
                             item_msg["operator_username"] = op_user
+                        aid = mrow["attachment_id"]
+                        if aid is not None and int(aid) in att_map:
+                            item_msg["attachment"] = dict(att_map[int(aid)])
+                        lmeta = parse_link_metadata_json(mrow["link_meta_json"])
+                        if lmeta is not None:
+                            item_msg["link_meta"] = lmeta
                         messages_by_case[cid].append(item_msg)
 
             quota_cache: dict[tuple[str, str], dict[str, Any]] = {}
@@ -7884,6 +7896,7 @@ class SupportStore:
                         msg_type=msg_type,
                         filter_category=filter_category,
                         content=str(row["content"] or ""),
+                        filter_reason=filter_reason,
                     )
                     mtype_lower = msg_type.strip().lower()
                     if filter_reason == "wechat_unsupported_placeholder":

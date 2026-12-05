@@ -21,7 +21,7 @@
   - `open`：待回复（默认视图仅展示未结案，支持切换「显示全部」查看全部工单）；
   - `replied`：馆员已回复、等待读者反馈（脱离默认待回复队列；同主题追问自动翻回 `open`，简短致谢或超 24h 无追问自动结案为 `auto:reader_ack` / `auto:timeout`）；
   - `closed`：已结案（72h 内同主题追问可由决策模型语义识别后自动重开）。
-- **面板直连回复**：支持工单与 48h 内私信流直接补答；前端仅传 `case_id` / `event_seq`（绝不暴露 OpenID），后端实时计算 48h 窗口与 `x/5` 客服消息额度，超窗或满额提示改走公众号后台。馆员回复不受自动回复灰度白名单门控。
+- **面板直连回复与多模态看图/发图**：支持工单、48h 内私信流与对话历史弹窗直接补答；支持纯文字、纯图片（选图或 `Ctrl+V` 粘贴截图，PNG/JPG/GIF，上限 10MB）及图文同发（前端实时计算剩余额度并在图文同发时显著提示「本次将消耗 2 条额度」，后端前置校验剩余额度 ≥ 2 后经 `cgi-bin/media/upload` + `custom/send` 顺序发送，Nginx 对 `/dashboard/librarian/(cases|inbox)/` 放宽至 `12m`）。读者转发的公众号文章/链接以安全卡片展示，入站/出站图片经登录鉴权接口 `GET /dashboard/media/{attachment_id}`（符合 `img-src 'self' data:` CSP）呈现缩略图与点击大图预览；纯图片回复不触发 `1.*` 模板草稿扫描。馆员回复不受自动回复灰度白名单门控。
 - **影子回复确认实发**：私信流中的 `shadow`（影子未发送）卡片在具备 `reply_reader` 权限且处于 48h/5 条额度内时展示「采用并发送」（原生 `<details>` 两步二次确认 + 后端校验 `confirm=yes`，`POST /dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send`，同源 CSRF + 每读者并发锁 + 幂等防重发，发送成功后原地晋升为 `sent` 并记入 `operator_username`、扣减额度，失败则保留 `shadow` 便于重试）与「填入回复框」（前端将影子正文填入手工回复框，便于微调后再发）。
 - **自动模板草稿扫描**：每次馆员回复后，后台异步调用 `preset_workflow` 评估回复是否含可复用公共知识，自动生成待审 `1.*` 草稿。
 
@@ -58,9 +58,9 @@
 
 ## 7. 历史数据维护、一键备份与反馈导出
 
-- **一键备份（仅管理员）**：`POST /dashboard/admin/history/backup`（同源 CSRF 校验、`Cache-Control: no-store`），通过 SQLite 在线热备份（`sqlite3.Connection.backup`）原子打包 `support.sqlite`、`backup-manifest.json`（含各业务表行数与 `schema_version`）与 `relay-events.jsonl`（若存在）为 `wechat-support-backup-YYYYMMDD-HHMMSS.zip`，并记入 `system_logs` 审计日志。
-- **备份导入恢复（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/restore`（Nginx 单路由放宽至 `64m`，后端限上传 `64 MB` / 解压 `256 MB` 防 Zip Bomb、拒绝路径穿越与损坏/未来版本 SQLite）支持上传备份 `.zip` 或单个 `.sqlite` 文件；勾选确认后在单事务内按父表先于子表顺序恢复 11 张业务历史表及 `relay-events.jsonl`，可选勾选同步恢复白名单、模板草稿与自学习词库（恢复后自动热重载规则与内置模板），始终保留账号、当前登录会话、运行日志与探活历史；自动归档原备份中未完成的合批防重复发信，保持自增序列号单调不倒退，并记入 `history.restored` 审计日志。
-- **一键清空历史记录（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/clear` 执行；前端展开二次确认区后必须勾选确认框并手动完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录` 方可解锁提交，后端再次强校验管理员权限、同源 `Origin`、复选框与确认语句。清空前先取消并排空在途合批/分诊任务，随后按外键安全顺序原子清空 11 张对话与分流业务表（`triage_feedback`、`triage_runs`、`clarification_states`、`staff_case_messages`、`batch_messages`、`inbound_events`、`merge_batches`、`staff_cases`、`feedback_records`、`outbound_replies`、`daily_inbound_stats`）及 `relay-events.jsonl`；严格保留账号会话、白名单、标准模板与自学习词库、RAG 文档、模型配置、运行日志与服务探活历史，且不重置自增序列号以确保分流航图与桌面通知游标不卡死。
+- **一键备份（仅管理员）**：`POST /dashboard/admin/history/backup`（同源 CSRF 校验、`Cache-Control: no-store`），通过 SQLite 在线热备份（`sqlite3.Connection.backup`）原子打包 `support.sqlite`、`backup-manifest.json`（含各业务表行数、`schema_version` 与媒体计数）与 `relay-events.jsonl`（若存在）为 `wechat-support-backup-YYYYMMDD-HHMMSS.zip`；默认仅打包数据库与中继日志，勾选 `include_media=yes` 可选同时打包本地图片附件（`media/`）。
+- **备份导入恢复（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/restore`（Nginx 单路由放宽至 `64m`，后端限上传 `64 MB` / 解压 `256 MB` 防 Zip Bomb、拒绝路径穿越与损坏/未来版本 SQLite）支持上传备份 `.zip` 或单个 `.sqlite` 文件；勾选确认后在单事务内按父表先于子表顺序恢复 12 张业务历史表（含 `media_attachments`）及 `relay-events.jsonl`，若 ZIP 含 `media/` 图片则校验文件名与魔数后同步还原至本地图片目录（不含则清理旧残留图）；可选勾选同步恢复白名单、模板草稿与自学习词库（恢复后自动热重载规则与内置模板），始终保留账号、当前登录会话、运行日志与探活历史；自动归档原备份中未完成的合批防重复发信，保持自增序列号单调不倒退，并记入 `history.restored` 审计日志。
+- **一键清空历史记录（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/clear` 执行；前端展开二次确认区后必须勾选确认框并手动完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录` 方可解锁提交，后端再次强校验管理员权限、同源 `Origin`、复选框与确认语句。清空前先取消并排空在途合批/分诊任务，随后按外键安全顺序原子清空 12 张对话与分流业务表（含 `media_attachments`）、本地图片目录及 `relay-events.jsonl`；严格保留账号会话、白名单、标准模板与自学习词库、RAG 文档、模型配置、运行日志与服务探活历史，且不重置自增序列号以确保分流航图与桌面通知游标不卡死。
 - **意见反馈单独导出成文档**：`GET /dashboard/feedback/export?format=md|csv`（要求管理员或 `view_workbench`，阻止跨站请求，响应 `Cache-Control: no-store`），导出全量 `feedback_records`（不受面板 20 条预览截断），严格剥离 `reader_id` 与 `account_id`；支持 Markdown 文档（`.md`）与带 UTF-8 BOM 且防表格公式注入的 `.csv`，入口位于「馆员工作台 · 意见反馈」面板及「服务总览 · 历史数据维护」面板。
 
 ## 8. 「阅览室」视觉规范与宋体子集
