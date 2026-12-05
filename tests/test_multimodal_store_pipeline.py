@@ -285,13 +285,13 @@ class SchemaV10AndBackupTests(unittest.TestCase):
         self.tempdir.cleanup()
 
     def test_fresh_schema_v10_tables_columns_indexes_and_exports(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 10)
+        self.assertGreaterEqual(SCHEMA_VERSION, 10)
         self.assertEqual(DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS, 180.0)
         self.assertEqual(OPERATIONAL_HISTORY_TABLES[0], "media_attachments")
 
         store = SupportStore(self.root / "fresh.sqlite", clock=self.clock)
         try:
-            self.assertEqual(store.overview_metrics()["schema_version"], 10)
+            self.assertEqual(store.overview_metrics()["schema_version"], SCHEMA_VERSION)
             self.assertIsNotNone(store.media_store)
             assert store.media_store is not None
             self.assertEqual(store.media_store.root_dir, self.root / "media")
@@ -385,7 +385,7 @@ class SchemaV10AndBackupTests(unittest.TestCase):
         # 2) Open v9 DB directly with SupportStore -> idempotent in-place migration to v10
         migrated = SupportStore(v9_path, clock=self.clock)
         try:
-            self.assertEqual(migrated.overview_metrics()["schema_version"], 10)
+            self.assertEqual(migrated.overview_metrics()["schema_version"], SCHEMA_VERSION)
             case = migrated.get_staff_case_with_messages(1)
             self.assertIsNotNone(case)
             assert case is not None

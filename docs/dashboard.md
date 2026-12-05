@@ -9,7 +9,7 @@
 - **独立馆员账号与权限位**（`dashboard_users` / `dashboard_sessions`）：管理员可在 `/dashboard/admin/users` 增删改账号、启停与重置密码，按需勾选 5 项权限：
   - `view_workbench`：访问馆员工作台与只读服务监控页
   - `reply_reader`：通过面板直连 `custom/send` 回复读者
-  - `close_case`：手工结案工单
+  - `close_case`：手工结案与忽略/恢复工单及私信
   - `draft_preset`：创建/编辑 `1.*` 模板草稿
   - `review_preset`：审核并热发布 `1.*` 模板
 - **自助修改密码**（`/dashboard/account/password`）：所有已登录数据库账号（普通馆员与数据库管理员，不限细分权限位）均可通过侧边栏底部「修改密码」入口校验当前密码后自行改密；校验与哈希均在工作线程外锁执行，含 5 次/5 分钟独立失败限流、CAS 防并发覆盖与 `auth.password_changed` 审计日志，修改成功后立即清空该账号全量会话并跳转 `/dashboard/login?notice=pw-changed` 重新登录。环境变量内置兜底账号（`admin` / `librarian`）展示只读说明并拒绝网页端覆盖，仍由 `/etc/wechat-relay.env` 托管。
@@ -17,10 +17,11 @@
 
 ## 2. 馆员工作台、工单三态与直连回复
 
-- **工单三态**：
-  - `open`：待回复（默认视图仅展示未结案，支持切换「显示全部」查看全部工单）；
+- **工单四态与忽略机制**（`SCHEMA_VERSION = 11`）：
+  - `open`：待回复（默认视图仅展示未结案，支持切换「全部工单」查看已处理、已结案与已忽略记录）；
   - `replied`：馆员已回复、等待读者反馈（脱离默认待回复队列；同主题追问自动翻回 `open`，简短致谢或超 24h 无追问自动结案为 `auto:reader_ack` / `auto:timeout`）；
-  - `closed`：已结案（72h 内同主题追问可由决策模型语义识别后自动重开）。
+  - `closed`：已结案（72h 内同主题追问可由决策模型语义识别后自动重开）；
+  - `ignored`：已忽略（针对广告、收藏夹转发等无需回复的误放行消息，通过 `POST /dashboard/librarian/cases/{case_id}/ignore` 与 `POST /dashboard/librarian/inbox/{event_seq}/ignore` 标记，需 `close_case` 权限与同源 CSRF；普通待办一键忽略，紧急工单需二次勾选确认防误触；忽略后移出待办、不计入今日新进/结案/平均响应耗时与评测候选导出，且彻底退出 72h 续聊重开链路；私信侧同步打标并在「隐藏智能客服已回复」筛选下自动隐藏，支持在「全部工单」与「全部私信」随时一键恢复/撤销，直接回复已忽略记录也会自动清除忽略状态）。
 - **面板直连回复与多模态看图/发图**：支持工单、48h 内私信流与对话历史弹窗直接补答；支持纯文字、单次多图（选图或连续 `Ctrl+V` 粘贴截图，PNG/JPG/GIF，单张上限 10MB、单次最多 5 张，支持逐张预览与移除）及文字配多图同发（前端按 `文字数 + 图片数` 实时计算并在 ≥ 2 条时显著提示「本次将消耗 N 条额度」，后端前置校验全部图片与剩余额度 ≥ N 后经 `cgi-bin/media/upload` + `custom/send` 顺序发送，Nginx 对 `/dashboard/librarian/(cases|inbox)/` 放宽至 `52m` / `60s`）。读者转发的公众号文章/链接以安全卡片展示，入站/出站图片经登录鉴权接口 `GET /dashboard/media/{attachment_id}`（符合 `img-src 'self' data:` CSP）呈现缩略图与点击大图预览；纯图片回复不触发 `1.*` 模板草稿扫描。馆员回复不受自动回复灰度白名单门控。
 - **影子回复确认实发**：私信流中的 `shadow`（影子未发送）卡片在具备 `reply_reader` 权限且处于 48h/5 条额度内时展示「采用并发送」（原生 `<details>` 两步二次确认 + 后端校验 `confirm=yes`，`POST /dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send`，同源 CSRF + 每读者并发锁 + 幂等防重发，发送成功后原地晋升为 `sent` 并记入 `operator_username`、扣减额度，失败则保留 `shadow` 便于重试）与「填入回复框」（前端将影子正文填入手工回复框，便于微调后再发）。
 - **自动模板草稿扫描**：每次馆员回复后，后台异步调用 `preset_workflow` 评估回复是否含可复用公共知识，自动生成待审 `1.*` 草稿。

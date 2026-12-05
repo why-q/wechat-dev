@@ -223,6 +223,7 @@ _CASE_STATUS_LABELS = {
     "open": ("待回复", "ochre"),
     "replied": ("已处理 · 等待读者", "good"),
     "closed": ("已结案", "muted"),
+    "ignored": ("已忽略", "muted"),
 }
 
 
@@ -557,6 +558,8 @@ def _row_auto_reply_info(row: Mapping[str, object]) -> tuple[bool, list[str]]:
 
 
 def _render_inbox_state(row: Mapping[str, object]) -> str:
+    if bool(row.get("ignored")):
+        return '<span class="badge muted case-state">已忽略</span>'
     is_auto_replied, sent_kinds = _row_auto_reply_info(row)
     if is_auto_replied:
         latest_kind = sent_kinds[-1] if sent_kinds else ""
@@ -781,6 +784,45 @@ def _render_inbox_reply_control(
     )
 
 
+def _render_inbox_ignore_control(
+    row: Mapping[str, object],
+    *,
+    active_view: str,
+    show_closed: bool,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    inbox_page: int = 1,
+    cases_page: int = 1,
+    closed_page: int = 1,
+) -> str:
+    seq = _safe_int(row.get("seq"), 0)
+    if seq <= 0:
+        return ""
+    state_inputs = _inbox_form_state_inputs(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        page_size=page_size,
+        inbox_page=inbox_page,
+        cases_page=cases_page,
+        closed_page=closed_page,
+    )
+    if bool(row.get("ignored")):
+        return (
+            f'<form class="inbox-ignore-form" method="post" action="/dashboard/librarian/inbox/{seq}/restore">'
+            f"{state_inputs}"
+            '<button class="button button--quiet button--xs inbox-ignore-btn" type="submit">撤销忽略</button>'
+            "</form>"
+        )
+    return (
+        f'<form class="inbox-ignore-form" method="post" action="/dashboard/librarian/inbox/{seq}/ignore">'
+        f"{state_inputs}"
+        '<button class="button button--quiet button--xs inbox-ignore-btn" type="submit" '
+        'title="标记为无需回复（不发送微信消息）">忽略</button>'
+        "</form>"
+    )
+
+
 def render_inbox(
     store: SupportStore,
     *,
@@ -790,6 +832,7 @@ def render_inbox(
     cases_page: int = 1,
     closed_page: int = 1,
     can_reply: bool = False,
+    can_ignore: bool = False,
     can_draft_preset: bool = False,
     active_view: str = "all",
     show_closed: bool = False,
@@ -931,6 +974,20 @@ def render_inbox(
             closed_page=closed_page,
         )
         reply_logs_html = _render_staff_replies(row)
+        ignore_control_html = (
+            _render_inbox_ignore_control(
+                row,
+                active_view=view,
+                show_closed=show_closed,
+                hide_auto_replied=hide_auto_replied,
+                page_size=safe_size,
+                inbox_page=current_page,
+                cases_page=cases_page,
+                closed_page=closed_page,
+            )
+            if can_ignore
+            else ""
+        )
         reply_control_html = (
             _render_inbox_reply_control(
                 row,
@@ -948,7 +1005,10 @@ def render_inbox(
         )
 
         seq = _safe_int(row.get("seq"), 0)
+        is_ignored = bool(row.get("ignored"))
         auto_attr = "1" if is_auto_replied else "0"
+        ignored_attr = "1" if is_ignored else "0"
+        row_cls = "case-row case-row--compact case-row--ignored" if is_ignored else "case-row case-row--compact"
         id_attr = f' id="inbox-{seq}"' if seq > 0 else ""
         seq_attr = f' data-inbox-seq="{seq}"' if seq > 0 else ""
         if is_sticker_placeholder:
@@ -1001,11 +1061,12 @@ def render_inbox(
         else:
             text_html = f'<p class="inbox-text" title="{escape_html(content)}">{badge_html}{escape_html(content)}</p>'
         items.append(
-            f'<li class="case-row case-row--compact"{id_attr} data-auto-replied="{auto_attr}"{seq_attr}>'
+            f'<li class="{row_cls}"{id_attr} data-auto-replied="{auto_attr}" data-ignored="{ignored_attr}"{seq_attr}>'
             f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">{escape_html(short_time)}</time>'
             f"{text_html}"
             f"{state_html}"
             f"{reply_logs_html}"
+            f"{ignore_control_html}"
             f"{reply_control_html}"
             f"{auto_replies_html}"
             "</li>"

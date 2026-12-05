@@ -408,6 +408,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(qd&&qd.open)map[cid+':q']=1;"
     "var cd=el.querySelector('details.case-close-details');"
     "if(cd&&cd.open)map[cid+':c']=1;"
+    "var idet=el.querySelector('details.case-ignore-details');"
+    "if(idet&&idet.open)map[cid+':i']=1;"
     "});"
     "return map;"
     "}"
@@ -419,6 +421,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(qd&&map[cid+':q'])qd.open=true;"
     "var cd=el.querySelector('details.case-close-details');"
     "if(cd&&map[cid+':c'])cd.open=true;"
+    "var idet=el.querySelector('details.case-ignore-details');"
+    "if(idet&&map[cid+':i'])idet.open=true;"
     "});"
     "}"
     "function captureOpenInbox(root){"
@@ -3533,6 +3537,10 @@ _ACCOUNT_PASSWORD_NOTICES: dict[str, tuple[str, str]] = {
 }
 _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "closed": ("工单已标记结案。", "info"),
+    "ignored": ("工单已忽略，已移出待办队列（可在「全部工单」中查看或恢复）。", "info"),
+    "restored": ("工单已恢复为待跟进状态。", "info"),
+    "inbox-ignored": ("私信已标记忽略（无需回复）。", "info"),
+    "inbox-restored": ("已撤销该条私信的忽略标记。", "info"),
     "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或 24 小时无追问将自动结案）；系统将自动检查是否可整理为常用模板。", "info"),
     "shadow-sent": ("已将智能客服的参考回复通过微信发送给读者。", "info"),
     "shadow-already-sent": ("该条参考回复已发送给读者，无需重复发送。", "info"),
@@ -3664,6 +3672,7 @@ def _librarian_dashboard(
             cases_page=cases_page,
             closed_page=closed_page,
             can_reply=can_reply,
+            can_ignore=can_close,
             can_draft_preset=can_draft,
             active_view=view,
             show_closed=show_closed,
@@ -5170,6 +5179,7 @@ def create_dashboard_router(
             cases_page=cases_page,
             closed_page=closed_page,
             can_reply=principal.has_permission(PERM_REPLY_READER),
+            can_ignore=principal.has_permission(PERM_CLOSE_CASE),
             can_draft_preset=principal.has_permission(PERM_DRAFT_PRESET),
             active_view=active_view,
             show_closed=show_closed,
@@ -5263,6 +5273,7 @@ def create_dashboard_router(
                     cases_page=cases_page,
                     closed_page=closed_page,
                     can_reply=can_reply,
+                    can_ignore=can_close,
                     can_draft_preset=can_draft,
                     active_view=active_view,
                     show_closed=show_closed,
@@ -5765,6 +5776,8 @@ def create_dashboard_router(
                                 operator_username=principal.username,
                                 attachment_id=img_res.get("attachment_id"),
                             )
+                if int(delivery.get("sent_count", 0) or 0) > 0 or delivery.get("ok"):
+                    store.clear_inbox_event_ignored(event_seq)
                 if delivery.get("partial_sent"):
                     sent_n = int(delivery.get("sent_count", 0))
                     exp_n = int(delivery.get("expected_count", needed_quota))
@@ -5793,6 +5806,7 @@ def create_dashboard_router(
                         reply_text,
                         operator_username=principal.username,
                     )
+                store.clear_inbox_event_ignored(event_seq)
 
         will_scan_preset = (
             has_text
@@ -5944,6 +5958,178 @@ def create_dashboard_router(
             store=store,
         )
         return _redirect_librarian("closed", **redir_kw)
+
+    @router.post("/dashboard/librarian/cases/{case_id}/ignore")
+    async def ignore_case_from_dashboard(request: Request, case_id: int) -> Response:
+        principal, error = await _auth(
+            request,
+            required_permission=PERM_CLOSE_CASE,
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
+            return _redirect_librarian("invalid", **redir_kw)
+        reason = form.get("reason", "").strip()
+        if not _valid_resolution_note(reason):
+            return _redirect_librarian("invalid", **redir_kw)
+
+        target = store.get_staff_case_target(case_id)
+        if target is None or target.get("status") not in ("open", "replied"):
+            return _redirect_librarian("not-found", **redir_kw)
+        if str(target.get("case_kind") or "").strip().lower() == "emergency" and form.get("confirm") != "yes":
+            return _redirect_librarian("invalid", **redir_kw)
+
+        ignored = store.ignore_staff_case(
+            case_id,
+            reason=reason,
+            ignored_by=principal.username,
+        )
+        if ignored is None or ignored.status != "ignored":
+            return _redirect_librarian("not-found", **redir_kw)
+        log_info(
+            "case",
+            "case.ignored",
+            f"馆员忽略工单 #{case_id}",
+            flow_stage="馆员面板 → 忽略无需回复",
+            case_id=case_id,
+            detail={
+                "operator": principal.username,
+                "case_kind": str(target.get("case_kind") or ""),
+                "has_reason": bool(reason),
+            },
+            store=store,
+        )
+        return _redirect_librarian("ignored", **redir_kw)
+
+    @router.post("/dashboard/librarian/cases/{case_id}/restore")
+    async def restore_case_from_dashboard(request: Request, case_id: int) -> Response:
+        principal, error = await _auth(
+            request,
+            required_permission=PERM_CLOSE_CASE,
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
+            return _redirect_librarian("invalid", **redir_kw)
+
+        target = store.get_staff_case_target(case_id)
+        if target is None or target.get("status") != "ignored":
+            return _redirect_librarian("not-found", **redir_kw)
+        restored = store.restore_ignored_staff_case(case_id)
+        if restored is None or restored.status != "open":
+            return _redirect_librarian("not-found", **redir_kw)
+        log_info(
+            "case",
+            "case.restored",
+            f"馆员恢复已忽略工单 #{case_id}",
+            flow_stage="馆员面板 → 恢复待办",
+            case_id=case_id,
+            detail={"operator": principal.username},
+            store=store,
+        )
+        return _redirect_librarian("restored", **redir_kw)
+
+    @router.post("/dashboard/librarian/inbox/{event_seq}/ignore")
+    async def ignore_inbox_from_dashboard(request: Request, event_seq: int) -> Response:
+        principal, error = await _auth(
+            request,
+            required_permission=PERM_CLOSE_CASE,
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
+            return _redirect_librarian("invalid", **redir_kw)
+
+        result = store.ignore_inbox_event(
+            event_seq,
+            ignored_by=principal.username,
+        )
+        if result is None:
+            return _redirect_librarian("not-found", **redir_kw)
+        log_info(
+            "case",
+            "inbox.ignored",
+            f"馆员忽略读者私信 #{event_seq}",
+            flow_stage="馆员面板 → 忽略私信",
+            seq=event_seq,
+            case_id=result.get("ignored_case_id"),
+            detail={
+                "operator": principal.username,
+                "already_ignored": bool(result.get("already_ignored")),
+                "ignored_case_id": result.get("ignored_case_id"),
+            },
+            store=store,
+        )
+        return _redirect_librarian("inbox-ignored", **redir_kw)
+
+    @router.post("/dashboard/librarian/inbox/{event_seq}/restore")
+    async def restore_inbox_from_dashboard(request: Request, event_seq: int) -> Response:
+        principal, error = await _auth(
+            request,
+            required_permission=PERM_CLOSE_CASE,
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
+            return _redirect_librarian("invalid", **redir_kw)
+
+        result = store.restore_ignored_inbox_event(event_seq)
+        if result is None:
+            return _redirect_librarian("not-found", **redir_kw)
+        log_info(
+            "case",
+            "inbox.restored",
+            f"馆员撤销私信 #{event_seq} 的忽略标记",
+            flow_stage="馆员面板 → 撤销忽略",
+            seq=event_seq,
+            case_id=result.get("restored_case_id"),
+            detail={
+                "operator": principal.username,
+                "restored_case_id": result.get("restored_case_id"),
+            },
+            store=store,
+        )
+        return _redirect_librarian("inbox-restored", **redir_kw)
 
     @router.get("/dashboard/admin")
     async def admin_dashboard(request: Request) -> Response:

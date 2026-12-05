@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -412,7 +412,9 @@ CREATE TABLE IF NOT EXISTS inbound_events (
     raw_body TEXT NOT NULL,
     expires_at_epoch REAL,
     link_meta_json TEXT NOT NULL DEFAULT '',
-    context_consumed_at_epoch REAL
+    context_consumed_at_epoch REAL,
+    ignored_at_epoch REAL,
+    ignored_by TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbound_reader_time

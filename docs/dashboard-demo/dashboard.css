@@ -2051,11 +2051,32 @@ textarea.form-control {
   gap: 8px 12px;
 }
 
-.case-close-details {
+.case-secondary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 14px;
   margin-top: 6px;
 }
 
-.case-close-details > summary {
+.case-close-details,
+.case-ignore-details {
+  margin-top: 6px;
+}
+
+.case-secondary-actions > .case-close-details,
+.case-secondary-actions > .case-ignore-details {
+  margin-top: 0;
+}
+
+.case-secondary-actions > .case-close-details[open],
+.case-secondary-actions > .case-ignore-details[open] {
+  flex: 1 1 100%;
+}
+
+.case-close-details > summary,
+.case-ignore-details > summary {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -2066,12 +2087,26 @@ textarea.form-control {
   list-style: none;
 }
 
-.case-close-details > summary::-webkit-details-marker {
+.case-close-details > summary::-webkit-details-marker,
+.case-ignore-details > summary::-webkit-details-marker {
   display: none;
 }
 
-.case-close-details > summary:hover {
+.case-close-details > summary:hover,
+.case-ignore-details > summary:hover {
   color: var(--ink);
+}
+
+.case-ignore-form {
+  margin: 0;
+}
+
+.case-restore-form {
+  margin-top: 8px;
+}
+
+.queue-row--ignored h3 {
+  color: var(--slate);
 }
 
 .case-close-form {
@@ -2134,7 +2169,7 @@ textarea.form-control {
 
 .case-row--compact {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 4px 10px;
   padding: 9px 0;
@@ -2155,12 +2190,12 @@ textarea.form-control {
 }
 
 .case-row--compact > .inbox-text {
-  grid-column: 1 / 3;
+  grid-column: 1 / 4;
   grid-row: 1;
 }
 
 .case-row--compact > .inbox-time {
-  grid-column: 3;
+  grid-column: 4;
   grid-row: 1;
   justify-self: end;
 }
@@ -2179,10 +2214,38 @@ textarea.form-control {
   display: none;
 }
 
-.case-row--compact > .inbox-reply-details {
+.case-row--compact > .inbox-ignore-form {
   grid-column: 3;
   grid-row: 2;
   justify-self: end;
+  margin: 0;
+}
+
+.case-row--compact:not(:has(> .inbox-reply-details)) > .inbox-ignore-form {
+  grid-column: 4;
+}
+
+.case-row--compact > .inbox-reply-details {
+  grid-column: 4;
+  grid-row: 2;
+  justify-self: end;
+}
+
+.inbox-ignore-btn {
+  min-height: 22px;
+  padding: 1px 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.case-row--ignored > .inbox-text {
+  opacity: 0.68;
+}
+
+@media (hover: hover) {
+  .case-row--ignored:hover > .inbox-text {
+    opacity: 1;
+  }
 }
 
 .case-row--compact > .inbox-auto-replies {

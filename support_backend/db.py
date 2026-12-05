@@ -470,6 +470,14 @@ class SupportStore:
                     self._conn.execute(
                         "ALTER TABLE inbound_events ADD COLUMN context_consumed_at_epoch REAL"
                     )
+                if "ignored_at_epoch" not in inbound_cols:
+                    self._conn.execute(
+                        "ALTER TABLE inbound_events ADD COLUMN ignored_at_epoch REAL"
+                    )
+                if "ignored_by" not in inbound_cols:
+                    self._conn.execute(
+                        "ALTER TABLE inbound_events ADD COLUMN ignored_by TEXT NOT NULL DEFAULT ''"
+                    )
                 self._conn.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_inbound_pending_context
@@ -2594,7 +2602,8 @@ class SupportStore:
                 return False
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
-            next_status = "replied" if str(row["status"]) != "closed" else "closed"
+            prev_status = str(row["status"])
+            next_status = "replied" if prev_status != "closed" else "closed"
             with self._conn:
                 self._conn.execute(
                     """
@@ -2605,20 +2614,363 @@ class SupportStore:
                     """,
                     (case_id, text, operator_username.strip(), attachment_id, now_val, now_utc),
                 )
-                self._conn.execute(
-                    """
-                    UPDATE staff_cases
-                    SET status = ?, updated_at_epoch = ?, updated_at_utc = ?
-                    WHERE case_id = ?
-                    """,
-                    (next_status, now_val, now_utc, case_id),
-                )
+                if prev_status == "ignored":
+                    self._conn.execute(
+                        """
+                        UPDATE staff_cases
+                        SET status = ?,
+                            closed_at_utc = NULL,
+                            closed_by = '',
+                            resolution_note = '',
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?
+                        WHERE case_id = ?
+                        """,
+                        (next_status, now_val, now_utc, case_id),
+                    )
+                    self._set_case_events_ignored_locked(case_id, ignored_at_epoch=None, ignored_by="")
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE staff_cases
+                        SET status = ?, updated_at_epoch = ?, updated_at_utc = ?
+                        WHERE case_id = ?
+                        """,
+                        (next_status, now_val, now_utc, case_id),
+                    )
                 if attachment_id is not None:
                     self._conn.execute(
                         "UPDATE media_attachments SET case_id = ? WHERE attachment_id = ?",
                         (case_id, int(attachment_id)),
                     )
             return True
+
+    def _set_case_events_ignored_locked(
+        self,
+        case_id: int,
+        *,
+        ignored_at_epoch: float | None,
+        ignored_by: str,
+    ) -> None:
+        """Sync ignored state onto inbound_events linked to `case_id`."""
+        seqs: set[int] = set()
+        src_row = self._conn.execute(
+            "SELECT source_event_seq FROM staff_cases WHERE case_id = ?",
+            (int(case_id),),
+        ).fetchone()
+        if src_row is not None and src_row["source_event_seq"] is not None:
+            seqs.add(int(src_row["source_event_seq"]))
+        for erow in self._conn.execute(
+            """
+            SELECT seq FROM inbound_events WHERE staff_case_id = ?
+            UNION
+            SELECT event_seq AS seq FROM staff_case_messages
+            WHERE case_id = ? AND event_seq IS NOT NULL
+            """,
+            (int(case_id), int(case_id)),
+        ).fetchall():
+            if erow["seq"] is not None:
+                seqs.add(int(erow["seq"]))
+        if not seqs:
+            return
+        placeholders = ",".join("?" for _ in seqs)
+        sorted_seqs = sorted(seqs)
+        if ignored_at_epoch is None:
+            self._conn.execute(
+                f"""
+                UPDATE inbound_events
+                SET ignored_at_epoch = NULL, ignored_by = ''
+                WHERE seq IN ({placeholders})
+                """,
+                sorted_seqs,
+            )
+        else:
+            self._conn.execute(
+                f"""
+                UPDATE inbound_events
+                SET ignored_at_epoch = COALESCE(ignored_at_epoch, ?),
+                    ignored_by = CASE WHEN ignored_at_epoch IS NULL THEN ? ELSE ignored_by END
+                WHERE seq IN ({placeholders})
+                """,
+                (float(ignored_at_epoch), ignored_by.strip(), *sorted_seqs),
+            )
+
+    def ignore_staff_case(
+        self,
+        case_id: int,
+        *,
+        reason: str = "",
+        ignored_by: str = "",
+        now_epoch: float | None = None,
+    ) -> StaffCaseSnapshot | None:
+        """Mark an open/replied staff case as ignored (excluded from KPIs and 72h follow-up)."""
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            clean_reason = reason.strip()[:500]
+            clean_operator = ignored_by.strip()[:64]
+            with self._conn:
+                cursor = self._conn.execute(
+                    """
+                    UPDATE staff_cases
+                    SET status = 'ignored',
+                        closed_at_utc = ?,
+                        updated_at_epoch = ?,
+                        updated_at_utc = ?,
+                        resolution_note = ?,
+                        closed_by = ?
+                    WHERE case_id = ? AND status IN ('open', 'replied')
+                    """,
+                    (now_utc, now_val, now_utc, clean_reason, clean_operator, int(case_id)),
+                )
+                if cursor.rowcount > 0:
+                    self._set_case_events_ignored_locked(
+                        int(case_id),
+                        ignored_at_epoch=now_val,
+                        ignored_by=clean_operator,
+                    )
+            row = self._conn.execute(
+                "SELECT * FROM staff_cases WHERE case_id = ?", (int(case_id),)
+            ).fetchone()
+            return self._row_to_case(row) if row is not None else None
+
+    def restore_ignored_staff_case(
+        self,
+        case_id: int,
+        *,
+        now_epoch: float | None = None,
+    ) -> StaffCaseSnapshot | None:
+        """Restore an ignored staff case back to open and clear ignored flags on its events."""
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            with self._conn:
+                cursor = self._conn.execute(
+                    """
+                    UPDATE staff_cases
+                    SET status = 'open',
+                        closed_at_utc = NULL,
+                        closed_by = '',
+                        resolution_note = '',
+                        updated_at_epoch = ?,
+                        updated_at_utc = ?
+                    WHERE case_id = ? AND status = 'ignored'
+                    """,
+                    (now_val, now_utc, int(case_id)),
+                )
+                if cursor.rowcount > 0:
+                    self._set_case_events_ignored_locked(
+                        int(case_id),
+                        ignored_at_epoch=None,
+                        ignored_by="",
+                    )
+            row = self._conn.execute(
+                "SELECT * FROM staff_cases WHERE case_id = ?", (int(case_id),)
+            ).fetchone()
+            return self._row_to_case(row) if row is not None else None
+
+    def _find_linked_case_id_for_event_locked(
+        self,
+        *,
+        event_seq: int,
+        account_id: str,
+        reader_id: str,
+        direct_case_id: int | None,
+        statuses: tuple[str, ...],
+    ) -> int | None:
+        st_ph = ",".join("?" for _ in statuses)
+        if direct_case_id is not None:
+            direct_row = self._conn.execute(
+                f"SELECT case_id FROM staff_cases WHERE case_id = ? AND status IN ({st_ph})",
+                (int(direct_case_id), *statuses),
+            ).fetchone()
+            if direct_row is not None:
+                return int(direct_row["case_id"])
+        row = self._conn.execute(
+            f"""
+            SELECT case_id FROM staff_cases
+            WHERE account_id = ? AND reader_id = ? AND status IN ({st_ph})
+              AND (
+                  source_event_seq = ?
+                  OR case_id IN (
+                      SELECT case_id FROM staff_case_messages WHERE event_seq = ?
+                  )
+              )
+            ORDER BY updated_at_epoch DESC, case_id DESC
+            LIMIT 1
+            """,
+            (account_id, reader_id, *statuses, int(event_seq), int(event_seq)),
+        ).fetchone()
+        return int(row["case_id"]) if row is not None else None
+
+    def ignore_inbox_event(
+        self,
+        event_seq: int,
+        *,
+        ignored_by: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Mark a retained reader inbox event as ignored and also ignore its linked active case if any."""
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            clean_operator = ignored_by.strip()[:64]
+            clauses = [
+                "seq = ?",
+                "reader_id <> ''",
+                "LOWER(msg_type) <> 'event'",
+                "event = ''",
+                "(expires_at_epoch IS NULL OR expires_at_epoch > ?)",
+            ]
+            params: list[Any] = [int(event_seq), now_val]
+            if self.retention_seconds > 0:
+                clauses.append("received_at_epoch >= ?")
+                params.append(now_val - self.retention_seconds)
+            row = self._conn.execute(
+                f"""
+                SELECT seq, account_id, reader_id, staff_case_id, ignored_at_epoch
+                FROM inbound_events
+                WHERE {' AND '.join(clauses)}
+                """,
+                tuple(params),
+            ).fetchone()
+            if row is None:
+                return None
+
+            already_ignored = row["ignored_at_epoch"] is not None
+            direct_cid = int(row["staff_case_id"]) if row["staff_case_id"] is not None else None
+            linked_cid = self._find_linked_case_id_for_event_locked(
+                event_seq=int(event_seq),
+                account_id=str(row["account_id"]),
+                reader_id=str(row["reader_id"]),
+                direct_case_id=direct_cid,
+                statuses=("open", "replied"),
+            )
+            ignored_case_id: int | None = None
+            with self._conn:
+                if not already_ignored:
+                    self._conn.execute(
+                        """
+                        UPDATE inbound_events
+                        SET ignored_at_epoch = ?, ignored_by = ?
+                        WHERE seq = ?
+                        """,
+                        (now_val, clean_operator, int(event_seq)),
+                    )
+                if linked_cid is not None:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE staff_cases
+                        SET status = 'ignored',
+                            closed_at_utc = ?,
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?,
+                            closed_by = ?
+                        WHERE case_id = ? AND status IN ('open', 'replied')
+                        """,
+                        (now_utc, now_val, now_utc, clean_operator, linked_cid),
+                    )
+                    if cur.rowcount > 0:
+                        ignored_case_id = linked_cid
+                        self._set_case_events_ignored_locked(
+                            linked_cid,
+                            ignored_at_epoch=now_val,
+                            ignored_by=clean_operator,
+                        )
+            return {
+                "seq": int(event_seq),
+                "already_ignored": already_ignored,
+                "ignored_case_id": ignored_case_id,
+            }
+
+    def restore_ignored_inbox_event(
+        self,
+        event_seq: int,
+        *,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Undo ignore on a retained inbox event and reopen its linked ignored case if any."""
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            clauses = [
+                "seq = ?",
+                "reader_id <> ''",
+                "LOWER(msg_type) <> 'event'",
+                "event = ''",
+                "(expires_at_epoch IS NULL OR expires_at_epoch > ?)",
+            ]
+            params: list[Any] = [int(event_seq), now_val]
+            if self.retention_seconds > 0:
+                clauses.append("received_at_epoch >= ?")
+                params.append(now_val - self.retention_seconds)
+            row = self._conn.execute(
+                f"""
+                SELECT seq, account_id, reader_id, staff_case_id, ignored_at_epoch
+                FROM inbound_events
+                WHERE {' AND '.join(clauses)}
+                """,
+                tuple(params),
+            ).fetchone()
+            if row is None:
+                return None
+
+            was_ignored = row["ignored_at_epoch"] is not None
+            direct_cid = int(row["staff_case_id"]) if row["staff_case_id"] is not None else None
+            linked_cid = self._find_linked_case_id_for_event_locked(
+                event_seq=int(event_seq),
+                account_id=str(row["account_id"]),
+                reader_id=str(row["reader_id"]),
+                direct_case_id=direct_cid,
+                statuses=("ignored",),
+            )
+            restored_case_id: int | None = None
+            with self._conn:
+                if was_ignored:
+                    self._conn.execute(
+                        "UPDATE inbound_events SET ignored_at_epoch = NULL, ignored_by = '' WHERE seq = ?",
+                        (int(event_seq),),
+                    )
+                if linked_cid is not None:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE staff_cases
+                        SET status = 'open',
+                            closed_at_utc = NULL,
+                            closed_by = '',
+                            resolution_note = '',
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?
+                        WHERE case_id = ? AND status = 'ignored'
+                        """,
+                        (now_val, now_utc, linked_cid),
+                    )
+                    if cur.rowcount > 0:
+                        restored_case_id = linked_cid
+                        self._set_case_events_ignored_locked(
+                            linked_cid,
+                            ignored_at_epoch=None,
+                            ignored_by="",
+                        )
+            return {
+                "seq": int(event_seq),
+                "was_ignored": was_ignored,
+                "restored_case_id": restored_case_id,
+            }
+
+    def clear_inbox_event_ignored(self, event_seq: int) -> bool:
+        """Clear ignored flag on a single inbox event (e.g. when staff replies directly)."""
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE inbound_events
+                    SET ignored_at_epoch = NULL, ignored_by = ''
+                    WHERE seq = ? AND ignored_at_epoch IS NOT NULL
+                    """,
+                    (int(event_seq),),
+                )
+            return int(cur.rowcount or 0) > 0
 
     def close_staff_case(
         self,
@@ -2975,6 +3327,7 @@ class SupportStore:
                 clauses.append("ie.received_at_epoch >= ?")
                 params.append(now - self.retention_seconds)
             if hide_auto_replied:
+                clauses.append("ie.ignored_at_epoch IS NULL")
                 clauses.append(
                     f"""NOT EXISTS (
                         SELECT 1
@@ -3020,6 +3373,7 @@ class SupportStore:
                 clauses.append("ie.seq < ?")
                 params.append(int(before))
             if hide_auto_replied:
+                clauses.append("ie.ignored_at_epoch IS NULL")
                 clauses.append(
                     f"""NOT EXISTS (
                         SELECT 1
@@ -3033,6 +3387,7 @@ class SupportStore:
                 f"""
                 SELECT ie.seq, ie.received_at_utc, ie.msg_type, ie.content,
                        ie.filter_category, ie.filter_reason, ie.link_meta_json,
+                       ie.ignored_at_epoch, ie.ignored_by,
                        ie.account_id, ie.reader_id
                 FROM inbound_events AS ie
                 WHERE {' AND '.join(clauses)}
@@ -3163,6 +3518,8 @@ class SupportStore:
                         "staff_replies": list(replies_by_seq.get(seq, [])),
                         "auto_replies": auto_list,
                         "auto_replied": any(rep["status"] == "sent" for rep in auto_list),
+                        "ignored": row["ignored_at_epoch"] is not None,
+                        "ignored_by": str(row["ignored_by"] or ""),
                     }
                 )
             return results
@@ -5792,7 +6149,27 @@ class SupportStore:
                 """
             ).fetchall()
 
-            closed_detail_rows = (list(replied_rows) + list(recent_closed_rows))[:500] if include_closed else []
+            ignored_rows = (
+                self._conn.execute(
+                    """
+                    SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
+                           created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by
+                    FROM staff_cases
+                    WHERE status = 'ignored'
+                    ORDER BY updated_at_epoch DESC, case_id DESC
+                    LIMIT ?
+                    """,
+                    (closed_display_limit,),
+                ).fetchall()
+                if include_closed
+                else []
+            )
+            settled_rows = sorted(
+                [*recent_closed_rows, *ignored_rows],
+                key=lambda r: (float(r["updated_at_epoch"]), int(r["case_id"])),
+                reverse=True,
+            )
+            closed_detail_rows = (list(replied_rows) + settled_rows)[:500] if include_closed else []
             msg_case_ids = (
                 [int(r["case_id"]) for r in open_emerg_rows]
                 + [int(r["case_id"]) for r in open_todo_rows]
@@ -5914,6 +6291,7 @@ class SupportStore:
                 SELECT created_at_epoch
                 FROM staff_cases
                 WHERE created_at_epoch >= ? AND created_at_epoch < ?
+                  AND status <> 'ignored'
                 """,
                 (today_start_epoch, tomorrow_start_epoch),
             ).fetchall()

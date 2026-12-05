@@ -567,6 +567,113 @@ def _render_close_form(
     )
 
 
+def _render_ignore_form(
+    case_id: object,
+    *,
+    is_emergency: bool = False,
+    active_view: str,
+    show_closed: bool = False,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
+) -> str:
+    safe_id = _safe_case_id(case_id)
+    state_inputs = _render_librarian_state_inputs(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        page_size=page_size,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+    )
+    if is_emergency:
+        return (
+            '<details class="case-ignore-details">'
+            "<summary>忽略误报…</summary>"
+            f'<form class="case-close-form case-ignore-confirm-form" method="post" action="/dashboard/librarian/cases/{safe_id}/ignore">'
+            f"{state_inputs}"
+            '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
+            "确认非紧急求助，无需回复</label>"
+            '<button class="button button--quiet button--xs" type="submit">确认忽略</button>'
+            "</form>"
+            "</details>"
+        )
+    return (
+        f'<form class="case-ignore-form" method="post" action="/dashboard/librarian/cases/{safe_id}/ignore">'
+        f"{state_inputs}"
+        '<button class="button button--quiet button--xs" type="submit" title="无需回复，移出待办且不计入结案统计">忽略（无需回复）</button>'
+        "</form>"
+    )
+
+
+def _render_restore_case_form(
+    case_id: object,
+    *,
+    active_view: str,
+    show_closed: bool = True,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
+) -> str:
+    safe_id = _safe_case_id(case_id)
+    state_inputs = _render_librarian_state_inputs(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        page_size=page_size,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+    )
+    return (
+        f'<form class="case-restore-form" method="post" action="/dashboard/librarian/cases/{safe_id}/restore">'
+        f"{state_inputs}"
+        '<button class="button button--quiet button--xs" type="submit">恢复待办</button>'
+        "</form>"
+    )
+
+
+def _render_case_secondary_actions(
+    case_id: object,
+    *,
+    is_emergency: bool = False,
+    active_view: str,
+    show_closed: bool = False,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    cases_page: int = 1,
+    closed_page: int = 1,
+    inbox_page: int = 1,
+) -> str:
+    close_html = _render_close_form(
+        case_id,
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        page_size=page_size,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+    )
+    ignore_html = _render_ignore_form(
+        case_id,
+        is_emergency=is_emergency,
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        page_size=page_size,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+    )
+    return f'<div class="case-secondary-actions">{close_html}{ignore_html}</div>'
+
+
 def _render_draft_preset_form(
     case_id: object,
     *,
@@ -764,8 +871,9 @@ def _render_emergency_banners(
             inbox_page=inbox_page,
         )
         close_html = (
-            _render_close_form(
+            _render_case_secondary_actions(
                 case.get("case_id", ""),
+                is_emergency=True,
                 active_view=active_view,
                 show_closed=show_closed,
                 hide_auto_replied=hide_auto_replied,
@@ -805,6 +913,7 @@ def _render_closed_cases_section(
     *,
     active_view: str,
     can_reply: bool,
+    can_close: bool = True,
     can_draft_preset: bool,
     hide_auto_replied: bool = False,
     page_size: int = PAGE_SIZE,
@@ -842,11 +951,13 @@ def _render_closed_cases_section(
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "已处理工单"), limit=48)
         row_status = str(case.get("status") or "closed").strip().lower()
         is_replied = row_status == "replied"
-        status_badge = (
-            '<span class="badge good">已处理 · 等待读者</span>'
-            if is_replied
-            else '<span class="badge muted">已结案</span>'
-        )
+        is_ignored = row_status == "ignored"
+        if is_replied:
+            status_badge = '<span class="badge good">已处理 · 等待读者</span>'
+        elif is_ignored:
+            status_badge = '<span class="badge muted">已忽略</span>'
+        else:
+            status_badge = '<span class="badge muted">已结案</span>'
         closed_at = str(case.get("closed_at_utc8") or case.get("closed_hm") or "").strip()
         closed_by = str(case.get("closed_by") or "").strip()
         resolution_note = str(case.get("resolution_note") or "").strip()
@@ -856,6 +967,11 @@ def _render_closed_cases_section(
             if closed_at:
                 meta_parts.append(f"回复于 {closed_at}")
             meta_parts.append("读者致谢或 24 小时无追问将自动结案")
+        elif is_ignored:
+            if closed_at:
+                meta_parts.append(f"忽略于 {closed_at}")
+            if closed_by:
+                meta_parts.append(f"经办 {closed_by}")
         else:
             if closed_at:
                 meta_parts.append(f"结案于 {closed_at}")
@@ -879,6 +995,20 @@ def _render_closed_cases_section(
             closed_page=current_page,
             inbox_page=inbox_page,
         )
+        restore_form_html = (
+            _render_restore_case_form(
+                case.get("case_id", ""),
+                active_view=active_view,
+                show_closed=True,
+                hide_auto_replied=hide_auto_replied,
+                page_size=safe_size,
+                cases_page=cases_page,
+                closed_page=current_page,
+                inbox_page=inbox_page,
+            )
+            if (is_ignored and can_close)
+            else ""
+        )
         draft_form_html = (
             _render_draft_preset_form(
                 case.get("case_id", ""),
@@ -890,13 +1020,14 @@ def _render_closed_cases_section(
                 closed_page=current_page,
                 inbox_page=inbox_page,
             )
-            if (can_draft_preset and _has_staff_reply_or_note(closed_case_payload))
+            if (not is_ignored and can_draft_preset and _has_staff_reply_or_note(closed_case_payload))
             else ""
         )
         safe_id = _safe_case_id(case.get("case_id", ""))
         id_attr = f' id="case-{safe_id}"' if safe_id else ""
+        row_cls = "queue-row queue-row--closed queue-row--ignored" if is_ignored else "queue-row queue-row--closed"
         rows.append(
-            f'<li{id_attr} class="queue-row queue-row--closed">'
+            f'<li{id_attr} class="{row_cls}">'
             '<div class="queue-title-line">'
             f"{status_badge}"
             f"<h3>{escape_html(summary)}</h3>"
@@ -905,7 +1036,7 @@ def _render_closed_cases_section(
             f"{note_html}"
             '<details class="queue-details">'
             f"<summary>{details_label}</summary>"
-            f"{thread_html}{reply_html}{draft_form_html}"
+            f"{thread_html}{reply_html}{restore_form_html}{draft_form_html}"
             "</details>"
             "</li>"
         )
@@ -977,6 +1108,7 @@ def _render_open_todo_panel(
             closed_cases,
             active_view=active_view,
             can_reply=can_reply,
+            can_close=can_close,
             can_draft_preset=can_draft_preset,
             hide_auto_replied=hide_auto_replied,
             page_size=safe_size,
@@ -1047,8 +1179,9 @@ def _render_open_todo_panel(
             inbox_page=inbox_page,
         )
         close_html = (
-            _render_close_form(
+            _render_case_secondary_actions(
                 case.get("case_id", ""),
+                is_emergency=False,
                 active_view=active_view,
                 show_closed=show_closed,
                 hide_auto_replied=hide_auto_replied,

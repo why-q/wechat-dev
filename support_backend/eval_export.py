@@ -371,7 +371,8 @@ def export_eval_candidates(
                     created_at_epoch,
                     updated_at_epoch
                 FROM staff_cases
-                WHERE created_at_epoch >= ? OR updated_at_epoch >= ?
+                WHERE (created_at_epoch >= ? OR updated_at_epoch >= ?)
+                  AND status <> 'ignored'
                 ORDER BY COALESCE(updated_at_epoch, created_at_epoch) DESC, case_id DESC
                 """,
                 (cutoff_epoch, cutoff_epoch),
