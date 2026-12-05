@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlencode
 import zipfile
 
@@ -425,6 +426,51 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
         self.assertGreater(restored["inbound_events"], 0)
         self.assertEqual(reloaded, ["learned", "builtin"])
 
+    def test_reconcile_media_attachments_with_files_marks_missing_ready_rows_expired(self) -> None:
+        keep_name = "1" * 32 + ".png"
+        miss_name = "2" * 32 + ".png"
+        keep_id = self.store.create_outbound_image_attachment(
+            account_id="official-acct",
+            reader_id="openid-reconcile",
+            mime_type="image/png",
+            byte_size=32,
+            storage_name=keep_name,
+            sha256="c" * 64,
+            fetch_status="ready",
+        )
+        miss_id = self.store.create_outbound_image_attachment(
+            account_id="official-acct",
+            reader_id="openid-reconcile",
+            mime_type="image/png",
+            byte_size=32,
+            storage_name=miss_name,
+            sha256="d" * 64,
+            fetch_status="ready",
+        )
+        pending_id = self.store.create_outbound_image_attachment(
+            account_id="official-acct",
+            reader_id="openid-reconcile",
+            mime_type="image/png",
+            byte_size=0,
+            storage_name="",
+            sha256="",
+            fetch_status="pending",
+        )
+
+        expired_count = self.store.reconcile_media_attachments_with_files([keep_name])
+        self.assertEqual(expired_count, 1)
+
+        keep_att = self.store.get_media_attachment(keep_id)
+        miss_att = self.store.get_media_attachment(miss_id)
+        pending_att = self.store.get_media_attachment(pending_id)
+        assert keep_att is not None and miss_att is not None and pending_att is not None
+        self.assertEqual(keep_att["fetch_status"], "ready")
+        self.assertEqual(keep_att["storage_name"], keep_name)
+        self.assertEqual(miss_att["fetch_status"], "expired")
+        self.assertEqual(miss_att["storage_name"], "")
+        self.assertEqual(miss_att["fetch_error"], "not_in_backup")
+        self.assertEqual(pending_att["fetch_status"], "pending")
+
 
 class HistoryMaintenanceRouteTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -730,6 +776,197 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         self.assertEqual(r_sql.status_code, 303)
         self.assertIn("result=history-restored", r_sql.headers["location"])
         self.assertEqual(self.store.history_table_counts(), before_counts)
+
+    def test_backup_with_media_enforces_restore_upload_ceiling_and_roundtrips(self) -> None:
+        assert self.store.media_store is not None
+        self.assertLessEqual(
+            dashboard_module._MAX_BACKUP_MEDIA_TOTAL_BYTES,
+            dashboard_module._MAX_BACKUP_UPLOAD_BYTES,
+        )
+
+        # Save three distinct ~24 KiB PNG files and register ready attachment rows
+        att_ids: list[tuple[int, str, bytes]] = []
+        for idx in range(3):
+            raw_png = b"\x89PNG\r\n\x1a\n" + bytes([65 + idx]) * (24 * 1024 - 8)
+            stored = self.store.media_store.save_bytes(raw_png)
+            att_id = self.store.create_outbound_image_attachment(
+                account_id="official-acct",
+                reader_id="openid-media-cap",
+                mime_type=stored.mime_type,
+                byte_size=stored.byte_size,
+                storage_name=stored.storage_name,
+                sha256=stored.sha256,
+                fetch_status="ready",
+            )
+            att_ids.append((att_id, stored.storage_name, raw_png))
+
+        # Tight upload ceiling where 2 images + SQLite + relay fit, but all 3 (~72 KiB) exceed the cap
+        tight_limit = 80 * 1024
+        with patch.object(dashboard_module, "_MAX_BACKUP_UPLOAD_BYTES", tight_limit):
+            backup_resp = self.client.request(
+                "POST",
+                "/dashboard/admin/history/backup",
+                body=urlencode({"include_media": "yes"}).encode("utf-8"),
+                headers=self._admin_headers(same_origin=True),
+            )
+            self.assertEqual(backup_resp.status_code, 200)
+            zip_bytes = backup_resp.content
+            self.assertLessEqual(
+                len(zip_bytes),
+                tight_limit - dashboard_module._BACKUP_MULTIPART_HEADROOM_BYTES,
+            )
+
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                manifest = json.loads(zf.read("backup-manifest.json").decode("utf-8"))
+                bundled_media = {
+                    name.split("/", 1)[1]
+                    for name in zf.namelist()
+                    if name.startswith("media/")
+                }
+
+            self.assertTrue(manifest["includes_media"])
+            self.assertEqual(manifest["media_file_count"], len(bundled_media))
+            self.assertGreaterEqual(manifest["media_file_count"], 1)
+            self.assertLess(manifest["media_file_count"], 3)
+            self.assertTrue(manifest["media_truncated"])
+            self.assertEqual(manifest["media_omitted_count"], 3 - len(bundled_media))
+            self.assertEqual(
+                backup_resp.headers["x-backup-media-truncated"],
+                str(manifest["media_omitted_count"]),
+            )
+
+            # Clear state, then verify the exported ZIP round-trips through restore under the exact same limit
+            self.store.clear_operational_history()
+            body, ctype = self._multipart_body(
+                {"confirm": "yes"},
+                ("backup_file", "partial-media-backup.zip", zip_bytes),
+            )
+            self.assertLessEqual(len(body), tight_limit)
+            h_restore = self._admin_headers(same_origin=True)
+            h_restore["content-type"] = ctype
+            restore_resp = self.client.request(
+                "POST",
+                "/dashboard/admin/history/restore",
+                body=body,
+                headers=h_restore,
+            )
+
+        self.assertEqual(restore_resp.status_code, 303)
+        loc = restore_resp.headers["location"]
+        self.assertIn("result=history-restored", loc)
+        self.assertIn(f"media={len(bundled_media)}", loc)
+
+        # Included images stay ready and serve HTTP 200; omitted images transition cleanly to expired
+        for att_id, storage_name, raw_png in att_ids:
+            att = self.store.get_media_attachment(att_id)
+            assert att is not None
+            media_resp = self.client.request(
+                "GET",
+                f"/dashboard/media/{att_id}",
+                headers=self._librarian_headers(),
+            )
+            if storage_name in bundled_media:
+                self.assertEqual(att["fetch_status"], "ready")
+                self.assertEqual(att["storage_name"], storage_name)
+                self.assertEqual(media_resp.status_code, 200)
+                self.assertEqual(media_resp.content, raw_png)
+            else:
+                self.assertEqual(att["fetch_status"], "expired")
+                self.assertEqual(att["storage_name"], "")
+                self.assertEqual(att["fetch_error"], "not_in_backup")
+                self.assertEqual(media_resp.status_code, 404)
+
+    def test_restore_db_only_backup_reconciles_ready_media_to_unavailable_placeholder(self) -> None:
+        assert self.store.media_store is not None
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        stored = self.store.media_store.save_bytes(png_bytes)
+        inb = self.store.ingest_event(
+            {
+                "to_user": "official-acct",
+                "from_user": "openid-dbonly-img",
+                "msg_type": "image",
+                "msg_id": "msg-img-dbonly-1",
+                "content": "[图片消息]",
+                "media_id": "wx-media-dbonly-1",
+            },
+            FilterDecision(category="question", reason="normal", normalized_text=""),
+        )
+        assert inb.pending_media_attachment_id is not None
+        att_id = inb.pending_media_attachment_id
+        self.store.update_media_attachment_fetched(
+            att_id,
+            status="ready",
+            mime_type=stored.mime_type,
+            byte_size=stored.byte_size,
+            storage_name=stored.storage_name,
+            sha256=stored.sha256,
+        )
+
+        # Before backup/restore: media serves 200 and history reports ready
+        pre_media = self.client.request("GET", f"/dashboard/media/{att_id}", headers=self._librarian_headers())
+        self.assertEqual(pre_media.status_code, 200)
+        pre_hist = self.client.request(
+            "GET",
+            f"/dashboard/librarian/inbox/{inb.seq}/history",
+            headers=self._librarian_headers(),
+        )
+        self.assertEqual(pre_hist.status_code, 200)
+        pre_items = json.loads(pre_hist.text)["items"]
+        self.assertTrue(any(it.get("attachment", {}).get("fetch_status") == "ready" for it in pre_items))
+
+        # Default DB-only backup omits media files
+        backup_resp = self.client.request(
+            "POST",
+            "/dashboard/admin/history/backup",
+            headers=self._admin_headers(same_origin=True),
+        )
+        self.assertEqual(backup_resp.status_code, 200)
+        self.assertEqual(backup_resp.headers["x-backup-media-truncated"], "0")
+
+        # Restore default DB-only backup -> wipes disk media and reconciles ready rows to expired
+        body, ctype = self._multipart_body(
+            {"confirm": "yes"},
+            ("backup_file", "db-only-backup.zip", backup_resp.content),
+        )
+        h_restore = self._admin_headers(same_origin=True)
+        h_restore["content-type"] = ctype
+        restore_resp = self.client.request(
+            "POST",
+            "/dashboard/admin/history/restore",
+            body=body,
+            headers=h_restore,
+        )
+        self.assertEqual(restore_resp.status_code, 303)
+        self.assertIn("result=history-restored", restore_resp.headers["location"])
+        self.assertEqual(self.store.media_store.list_existing_files(), [])
+
+        # Restored attachment row must no longer be 'ready'
+        att_after = self.store.get_media_attachment(att_id)
+        assert att_after is not None
+        self.assertEqual(att_after["fetch_status"], "expired")
+        self.assertEqual(att_after["storage_name"], "")
+        self.assertEqual(att_after["fetch_error"], "not_in_backup")
+
+        # Media endpoint returns 404, history JSON reports 'expired', and workbench renders unavailable placeholder (no broken img)
+        post_media = self.client.request("GET", f"/dashboard/media/{att_id}", headers=self._librarian_headers())
+        self.assertEqual(post_media.status_code, 404)
+        post_hist = self.client.request(
+            "GET",
+            f"/dashboard/librarian/inbox/{inb.seq}/history",
+            headers=self._librarian_headers(),
+        )
+        self.assertEqual(post_hist.status_code, 200)
+        post_items = json.loads(post_hist.text)["items"]
+        self.assertTrue(any(it.get("attachment", {}).get("fetch_status") == "expired" for it in post_items))
+
+        workbench = self.client.request(
+            "GET",
+            "/dashboard/librarian?view=inbox",
+            headers=self._librarian_headers(),
+        )
+        self.assertEqual(workbench.status_code, 200)
+        self.assertNotIn(f'src="/dashboard/media/{att_id}"', workbench.text)
+        self.assertIn("图片暂不可查看", workbench.text)
 
     def test_feedback_export_markdown_and_csv_sanitized_full_count_and_rbac(self) -> None:
         # Seed 24 additional feedbacks (total 25 > 20 dashboard display cap) including formula payload

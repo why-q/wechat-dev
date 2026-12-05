@@ -202,7 +202,9 @@ _MAX_REPLY_UTF8_BYTES = 1800
 _MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024
 _MAX_BACKUP_SQLITE_BYTES = 256 * 1024 * 1024
 _MAX_BACKUP_RELAY_BYTES = 64 * 1024 * 1024
-_MAX_BACKUP_MEDIA_TOTAL_BYTES = 256 * 1024 * 1024
+_MAX_BACKUP_MEDIA_TOTAL_BYTES = _MAX_BACKUP_UPLOAD_BYTES
+_BACKUP_MULTIPART_HEADROOM_BYTES = 16 * 1024
+_BACKUP_ZIP_MANIFEST_RESERVE_BYTES = 4 * 1024
 _MAX_REPLY_IMAGES = 5
 _MAX_REPLY_MULTIPART_BYTES = 52 * 1024 * 1024
 _SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -1331,7 +1333,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var fm=e&&e.target&&e.target.closest?e.target.closest('form.reply-form'):null;"
     "if(!fm)return;"
     "var fi=fm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||fm.querySelector('input[type=\"file\"]');"
-    "var picked=(fi&&fi.files)?Array.prototype.slice.call(fi.files):[];"
+    "if(!fi||e.target!==fi)return;"
+    "var picked=fi.files?Array.prototype.slice.call(fi.files):[];"
     "var cur=Array.isArray(fm._replyImages)?fm._replyImages:[];"
     "var merged=appendValidatedImages(cur,picked);"
     "fm._replyImages=merged.files;"
@@ -3194,7 +3197,7 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         'data-download-submit="1" data-pending-immediate="1" '
         'data-pending-title="正在打包历史数据备份" '
         'data-pending-desc="正在在线热备份 SQLite 数据库与所选附件为 ZIP 压缩包，完成后将自动开始下载，请稍候…">'
-        '<label class="confirm-label"><input type="checkbox" name="include_media" value="yes"> 同时打包本地图片附件（默认仅备份数据库与中继日志）</label>'
+        '<label class="confirm-label"><input type="checkbox" name="include_media" value="yes"> 同时打包本地图片附件（受 64 MB 恢复上限约束，超出部分将自动略过；默认仅备份数据库与中继日志）</label>'
         '<button class="button" type="submit">一键备份全部数据</button>'
         "</form>"
         '<a class="button button--quiet" href="/dashboard/feedback/export?format=md" download>导出意见反馈 (.md)</a>'
@@ -3339,13 +3342,9 @@ def _build_history_backup_zip(
     operator: str,
     now_epoch: float,
     include_media: bool = False,
-) -> tuple[bytes, dict[str, int], bool, int]:
+) -> tuple[bytes, dict[str, int], bool, int, int]:
     dt_utc8 = datetime.fromtimestamp(float(now_epoch), tz=_UTC8)
     dt_utc = datetime.fromtimestamp(float(now_epoch), tz=timezone.utc)
-    with tempfile.TemporaryDirectory(prefix="wechat-support-backup-") as tmpdir:
-        sqlite_path = Path(tmpdir) / "support.sqlite"
-        counts = store.export_sqlite_backup(sqlite_path)
-        sqlite_bytes = sqlite_path.read_bytes()
 
     relay_bytes: bytes | None = None
     snapshot_fn = getattr(relay_store, "snapshot_bytes", None)
@@ -3354,52 +3353,94 @@ def _build_history_backup_zip(
         if isinstance(raw_snap, (bytes, bytearray)):
             relay_bytes = bytes(raw_snap)
 
-    media_files: list[tuple[str, bytes]] = []
+    includes_relay = relay_bytes is not None
+    relay_log_bytes = len(relay_bytes) if relay_bytes is not None else 0
+    max_zip_bytes = max(0, _MAX_BACKUP_UPLOAD_BYTES - _BACKUP_MULTIPART_HEADROOM_BYTES)
+    media_count = 0
     media_bytes_total = 0
-    if include_media:
-        media_store = getattr(store, "media_store", None)
-        if media_store is not None and hasattr(media_store, "read_bytes"):
-            for storage_name in store.list_retained_media_storage_names():
-                if not is_safe_storage_name(storage_name):
-                    continue
-                raw = media_store.read_bytes(storage_name)
-                if raw is None:
-                    continue
-                if media_bytes_total + len(raw) > _MAX_BACKUP_MEDIA_TOTAL_BYTES:
-                    break
-                media_files.append((storage_name, raw))
-                media_bytes_total += len(raw)
+    media_omitted_count = 0
 
-    media_count = len(media_files)
-    manifest = {
-        "exported_at_utc8": dt_utc8.strftime("%Y-%m-%d %H:%M:%S+08:00"),
-        "exported_at_utc": dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "operator": operator,
-        "schema_version": SCHEMA_VERSION,
-        "history_table_counts": counts,
-        "history_total_rows": sum(counts.values()),
-        "includes_relay_log": relay_bytes is not None,
-        "relay_log_bytes": len(relay_bytes) if relay_bytes is not None else 0,
-        "includes_media": bool(include_media and media_count > 0),
-        "media_file_count": media_count,
-        "media_total_bytes": media_bytes_total,
-    }
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("support.sqlite", sqlite_bytes)
-        zf.writestr(
-            "backup-manifest.json",
-            json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
-        )
-        if relay_bytes is not None:
-            zf.writestr("relay-events.jsonl", relay_bytes)
-        for storage_name, raw in media_files:
+    with tempfile.TemporaryDirectory(prefix="wechat-support-backup-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        sqlite_path = tmp_root / "support.sqlite"
+        counts = store.export_sqlite_backup(sqlite_path)
+        zip_path = tmp_root / "backup.zip"
+        with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(sqlite_path, arcname="support.sqlite")
+            try:
+                sqlite_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if relay_bytes is not None:
+                zf.writestr("relay-events.jsonl", relay_bytes)
+                relay_bytes = None
+
+            if include_media:
+                media_store = getattr(store, "media_store", None)
+                if media_store is not None and hasattr(media_store, "read_bytes"):
+                    exists_fn = getattr(media_store, "exists", None)
+                    central_dir_bytes = 22 + sum(
+                        46 + len(info.filename.encode("utf-8")) + len(info.extra) + len(info.comment)
+                        for info in zf.infolist()
+                    )
+                    for storage_name in store.list_retained_media_storage_names():
+                        if not is_safe_storage_name(storage_name):
+                            continue
+                        arcname = f"media/{storage_name}"
+                        arcname_len = len(arcname.encode("utf-8"))
+                        current_written = zf.fp.tell() if zf.fp is not None else 0
+                        base_zip_bytes = (
+                            current_written
+                            + central_dir_bytes
+                            + _BACKUP_ZIP_MANIFEST_RESERVE_BYTES
+                            + 76
+                            + 2 * arcname_len
+                        )
+                        remaining_zip_budget = max_zip_bytes - base_zip_bytes
+                        remaining_media_budget = _MAX_BACKUP_MEDIA_TOTAL_BYTES - media_bytes_total
+                        if remaining_zip_budget <= 0 or remaining_media_budget <= 0:
+                            if callable(exists_fn):
+                                if exists_fn(storage_name):
+                                    media_omitted_count += 1
+                            elif media_store.read_bytes(storage_name) is not None:
+                                media_omitted_count += 1
+                            continue
+                        raw = media_store.read_bytes(storage_name)
+                        if raw is None:
+                            continue
+                        if len(raw) > remaining_zip_budget or len(raw) > remaining_media_budget:
+                            media_omitted_count += 1
+                            continue
+                        zf.writestr(
+                            arcname,
+                            raw,
+                            compress_type=zipfile.ZIP_STORED,
+                        )
+                        central_dir_bytes += 46 + arcname_len
+                        media_count += 1
+                        media_bytes_total += len(raw)
+
+            manifest = {
+                "exported_at_utc8": dt_utc8.strftime("%Y-%m-%d %H:%M:%S+08:00"),
+                "exported_at_utc": dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "operator": operator,
+                "schema_version": SCHEMA_VERSION,
+                "history_table_counts": counts,
+                "history_total_rows": sum(counts.values()),
+                "includes_relay_log": includes_relay,
+                "relay_log_bytes": relay_log_bytes,
+                "includes_media": bool(include_media and media_count > 0),
+                "media_file_count": media_count,
+                "media_total_bytes": media_bytes_total,
+                "media_truncated": bool(media_omitted_count > 0),
+                "media_omitted_count": media_omitted_count,
+            }
             zf.writestr(
-                f"media/{storage_name}",
-                raw,
-                compress_type=zipfile.ZIP_STORED,
+                "backup-manifest.json",
+                json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
             )
-    return buf.getvalue(), counts, relay_bytes is not None, media_count
+        zip_bytes = zip_path.read_bytes()
+    return zip_bytes, counts, includes_relay, media_count, media_omitted_count
 
 
 def _read_zip_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, max_bytes: int) -> bytes:
@@ -6247,7 +6288,7 @@ def create_dashboard_router(
         )
         relay_store = getattr(request.app.state, "relay_store", None)
         now_epoch = store.now()
-        zip_bytes, counts, includes_relay, media_count = await asyncio.to_thread(
+        zip_bytes, counts, includes_relay, media_count, media_omitted_count = await asyncio.to_thread(
             _build_history_backup_zip,
             store,
             relay_store=relay_store,
@@ -6258,7 +6299,12 @@ def create_dashboard_router(
         total_rows = sum(counts.values())
         stamp = datetime.fromtimestamp(float(now_epoch), tz=_UTC8).strftime("%Y%m%d-%H%M%S")
         filename = f"wechat-support-backup-{stamp}.zip"
-        media_summary = f"，图片 {media_count} 张" if media_count > 0 else ""
+        media_parts: list[str] = []
+        if media_count > 0:
+            media_parts.append(f"图片 {media_count} 张")
+        if media_omitted_count > 0:
+            media_parts.append(f"略过 {media_omitted_count} 张")
+        media_summary = f"，{'，'.join(media_parts)}" if media_parts else ""
         log_info(
             "dashboard",
             "history.backed_up",
@@ -6270,6 +6316,8 @@ def create_dashboard_router(
                 "includes_relay_log": includes_relay,
                 "includes_media": bool(include_media and media_count > 0),
                 "media_file_count": media_count,
+                "media_truncated": media_omitted_count > 0,
+                "media_omitted_count": media_omitted_count,
                 "zip_bytes": len(zip_bytes),
                 "operator": principal.username,
             },
@@ -6279,6 +6327,7 @@ def create_dashboard_router(
             **_SECURITY_HEADERS,
             "Content-Disposition": f'attachment; filename="{filename}"',
             "X-Backup-Rows": str(total_rows),
+            "X-Backup-Media-Truncated": str(media_omitted_count),
         }
         return Response(content=zip_bytes, media_type="application/zip", headers=headers)
 
@@ -6326,6 +6375,7 @@ def create_dashboard_router(
                         include_config=include_config,
                     )
                 media_restored = 0
+                present_media_names: tuple[str, ...] | list[str] = ()
                 media_store = getattr(store, "media_store", None)
                 if media_store is not None:
                     if media_files:
@@ -6337,8 +6387,19 @@ def create_dashboard_router(
                             )
                             or 0
                         )
+                        list_existing_fn = getattr(media_store, "list_existing_files", None)
+                        if callable(list_existing_fn):
+                            present_media_names = await asyncio.to_thread(list_existing_fn)
+                        else:
+                            present_media_names = tuple(media_files.keys())
                     else:
                         await asyncio.to_thread(media_store.clear_all_files)
+                media_expired = 0
+                reconcile_fn = getattr(store, "reconcile_media_attachments_with_files", None)
+                if callable(reconcile_fn):
+                    media_expired = int(
+                        await asyncio.to_thread(reconcile_fn, present_media_names) or 0
+                    )
                 relay_restored = 0
                 restore_relay_fn = getattr(relay_store, "restore_bytes", None)
                 if relay_bytes is not None and callable(restore_relay_fn):
@@ -6355,6 +6416,7 @@ def create_dashboard_router(
                     "restored_tables": restored_counts,
                     "relay_restored": relay_restored,
                     "media_restored": media_restored,
+                    "media_expired": media_expired,
                     "include_config": include_config,
                     "operator": principal.username,
                 },

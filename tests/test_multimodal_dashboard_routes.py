@@ -742,6 +742,7 @@ class MediaBackupRestoreRouteTests(_BaseMultimodalRouteTestCase):
         # 4) Clear operational history -> removes media from disk
         self.store.clear_operational_history()
         self.assertEqual(self.store.media_store.list_existing_files(), [])
+        self.assertEqual(self.store.list_retained_media_storage_names(), [])
 
         # 5) Restore from media-inclusive ZIP -> restores DB + disk media file with 0600 mode
         body_ok, ctype_ok = _multipart_body(
@@ -822,6 +823,7 @@ class MediaBackupRestoreRouteTests(_BaseMultimodalRouteTestCase):
         self.assertIn("result=history-restored", r_db.headers["location"])
         self.assertNotIn("media=", r_db.headers["location"])
         self.assertEqual(self.store.media_store.list_existing_files(), [])
+        self.assertEqual(self.store.list_retained_media_storage_names(), [])
 
 
 class LibrarianMultimodalScriptTests(_BaseMultimodalRouteTestCase):
@@ -1192,7 +1194,7 @@ function clickTrig(t) {
   fm1.dispatch('submit', { preventDefault() {} });
   await flush();
 
-  // 5) Inline .reply-form (data-remaining-quota="1"): paste + text -> blocked; clear -> restored; empty submit prevented
+  // 5) Inline .reply-form (data-remaining-quota="1"): paste + text -> blocked; textarea blur change must NOT duplicate images; clear -> restored; sequential picks work; empty submit prevented
   document.dispatchDoc('paste', {
     target: inlineTa,
     preventDefault() {},
@@ -1200,6 +1202,11 @@ function clickTrig(t) {
   });
   inlineTa.value = '内联回复文字';
   document.dispatchDoc('input', { target: inlineTa });
+  // Textarea blur dispatches a bubbling 'change' event inside form.reply-form; must be ignored by file-input change handler
+  document.dispatchDoc('change', { target: inlineTa });
+  document.dispatchDoc('change', { target: inlineTa });
+  const inlineCountAfterTaChange = (inlineForm._replyImages || []).length;
+  const inlineFileCountAfterTaChange = (inlineFile.files || []).length;
   const inlineBlockedText = inlineCost.textContent;
   const inlineBlockedDisabled = inlineBtn.disabled;
   const inlinePreviewDataUri = inlinePrevImg.getAttribute('src') || '';
@@ -1209,6 +1216,21 @@ function clickTrig(t) {
   document.dispatchDoc('click', { target: inlineClear });
   const inlineAfterClearHidden = inlineCost.hidden;
   const inlineAfterClearDisabled = inlineBtn.disabled;
+
+  // Sequential file picker 'change' events on inlineFile accumulate properly while textarea 'change' is ignored
+  inlineFile.files = [fakePng];
+  document.dispatchDoc('change', { target: inlineFile });
+  document.dispatchDoc('change', { target: inlineTa });
+  const inlineCountAfterFirstPick = (inlineForm._replyImages || []).length;
+  const inlineFilesAfterFirstPick = (inlineFile.files || []).length;
+  inlineFile.files = [fakeJpg];
+  document.dispatchDoc('change', { target: inlineFile });
+  const inlineCountAfterSecondPick = (inlineForm._replyImages || []).length;
+  const inlineFilesAfterSecondPick = (inlineFile.files || []).length;
+
+  // Clear before empty submit check
+  inlineFile.files = [];
+  document.dispatchDoc('click', { target: inlineClear });
 
   // Empty submit prevented
   inlineTa.value = '';
@@ -1235,11 +1257,17 @@ function clickTrig(t) {
     rem1BlockedDisabled,
     rem1PureImgDisabled,
     rem1PureImgCostHidden,
+    inlineCountAfterTaChange,
+    inlineFileCountAfterTaChange,
     inlineBlockedText,
     inlineBlockedDisabled,
     inlinePreviewDataUri,
     inlineAfterClearHidden,
     inlineAfterClearDisabled,
+    inlineCountAfterFirstPick,
+    inlineFilesAfterFirstPick,
+    inlineCountAfterSecondPick,
+    inlineFilesAfterSecondPick,
     emptyPrevented,
     postCalls,
   }));
@@ -1276,11 +1304,17 @@ function clickTrig(t) {
         self.assertTrue(res["rem1BlockedDisabled"])
         self.assertFalse(res["rem1PureImgDisabled"])
         self.assertTrue(res["rem1PureImgCostHidden"])
+        self.assertEqual(res["inlineCountAfterTaChange"], 1)
+        self.assertEqual(res["inlineFileCountAfterTaChange"], 1)
         self.assertIn("本次将消耗 2 条额度", res["inlineBlockedText"])
         self.assertTrue(res["inlineBlockedDisabled"])
         self.assertTrue(res["inlinePreviewDataUri"].startswith("data:image/png;base64,"))
         self.assertTrue(res["inlineAfterClearHidden"])
         self.assertFalse(res["inlineAfterClearDisabled"])
+        self.assertEqual(res["inlineCountAfterFirstPick"], 1)
+        self.assertEqual(res["inlineFilesAfterFirstPick"], 1)
+        self.assertEqual(res["inlineCountAfterSecondPick"], 2)
+        self.assertEqual(res["inlineFilesAfterSecondPick"], 2)
         self.assertTrue(res["emptyPrevented"])
         self.assertEqual(len(res["postCalls"]), 2)
         self.assertTrue(res["postCalls"][0]["isFormData"])
