@@ -9392,24 +9392,19 @@ def create_dashboard_router(
             notice_kind=notice_kind,
             current_username=principal.username,
         )
-        is_eval_running = bool(
-            tab == "runs"
-            and isinstance(running_job, Mapping)
-            and str(running_job.get("status") or "").lower() == "running"
-        )
         return _response(
             _page_frame(
                 principal=principal,
                 active="eval",
                 main=main_html,
                 footer="评测工作台",
-                script=_EVAL_PROGRESS_SCRIPT if is_eval_running else "",
+                script=_EVAL_PROGRESS_SCRIPT,
                 extra_css=EVAL_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/eval"),
                 open_case_counts=_open_case_counts(_store_from_request(request)),
             ),
-            headers=_EVAL_SECURITY_HEADERS if is_eval_running else _PAGE_SECURITY_HEADERS,
+            headers=_EVAL_SECURITY_HEADERS,
         )
 
     @router.get("/dashboard/eval/status")
@@ -9612,12 +9607,13 @@ def create_dashboard_router(
                 active="eval",
                 main=main_html,
                 footer="评测工作台",
+                script=_EVAL_PROGRESS_SCRIPT,
                 extra_css=EVAL_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path="/dashboard/eval?tab=sandbox",
                 open_case_counts=_open_case_counts(_store_from_request(request)),
             ),
-            headers=_PAGE_SECURITY_HEADERS,
+            headers=_EVAL_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/eval/candidates/scan")
