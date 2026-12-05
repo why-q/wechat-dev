@@ -13,6 +13,9 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
+import time
+from typing import Any
 import unittest
 from unittest.mock import patch
 from urllib.parse import quote, urlencode
@@ -470,6 +473,390 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
         self.assertEqual(miss_att["storage_name"], "")
         self.assertEqual(miss_att["fetch_error"], "not_in_backup")
         self.assertEqual(pending_att["fetch_status"], "pending")
+
+    def test_restore_neutralizes_uncommitted_flushed_batches_for_recovery_and_media_binding(self) -> None:
+        now = [1_760_000_000.0]
+        store = SupportStore(
+            self.root / "r3_01.sqlite",
+            merge_enabled=True,
+            context_media_window_seconds=180.0,
+            clock=lambda: now[0],
+        )
+        try:
+            # 1) Uncommitted flushed batch (ready_for_triage, no triage_runs, no staff_case_id)
+            r_uncommitted = store.ingest_event(
+                {
+                    "to_user": "official-acct",
+                    "from_user": "openid-uncommitted",
+                    "msg_type": "text",
+                    "msg_id": "msg-r301-uncommitted",
+                    "content": "请问馆际互借怎么申请？",
+                },
+                FilterDecision(category="question", reason="normal", normalized_text="请问馆际互借怎么申请"),
+            )
+            assert r_uncommitted.batch is not None
+            uncommitted_batch_id = r_uncommitted.batch.batch_id
+            flushed_uncommitted = store.flush_batch(uncommitted_batch_id)
+            assert flushed_uncommitted is not None
+            self.assertEqual(flushed_uncommitted.route_stage, "ready_for_triage")
+
+            # 2) Completed flushed batch (has triage_runs -> route_stage should stay intact)
+            r_done = store.ingest_event(
+                {
+                    "to_user": "official-acct",
+                    "from_user": "openid-done",
+                    "msg_type": "text",
+                    "msg_id": "msg-r301-done",
+                    "content": "图书馆几点开门？",
+                },
+                FilterDecision(category="question", reason="normal", normalized_text="图书馆几点开门"),
+            )
+            assert r_done.batch is not None
+            done_batch_id = r_done.batch.batch_id
+            store.flush_batch(done_batch_id)
+            store.record_triage_run(
+                batch_id=done_batch_id,
+                account_id="official-acct",
+                reader_id="openid-done",
+                generation=1,
+                clarified_already=False,
+                stage_path="exact_alias",
+                decision_route="tier1_preset",
+            )
+
+            # 3) Active processing batch with route_stage='ready_for_triage'
+            r_active = store.ingest_event(
+                {
+                    "to_user": "official-acct",
+                    "from_user": "openid-active",
+                    "msg_type": "text",
+                    "msg_id": "msg-r301-active",
+                    "content": "查论文怎么用校外访问？",
+                },
+                FilterDecision(category="question", reason="normal", normalized_text="查论文怎么用校外访问"),
+            )
+            assert r_active.batch is not None
+            active_batch_id = r_active.batch.batch_id
+            with store._lock:
+                with store._conn:
+                    store._conn.execute(
+                        "UPDATE merge_batches SET status = 'processing', route_stage = 'ready_for_triage' WHERE batch_id = ?",
+                        (active_batch_id,),
+                    )
+
+            # Sanity check before backup: uncommitted batch IS recovered
+            pre_recovered = store.recover_uncommitted_flushed_batches()
+            self.assertEqual([o.batch.batch_id for o in pre_recovered], [uncommitted_batch_id])
+
+            backup_path = self.root / "r3_01_backup.sqlite"
+            store.export_sqlite_backup(backup_path)
+            store.clear_operational_history()
+            store.restore_from_sqlite(backup_path)
+
+            # After restore: startup recovery must NOT pick up restored uncommitted flushed batches
+            self.assertEqual(store.recover_uncommitted_flushed_batches(), [])
+            restored_uncommitted = store.get_batch(uncommitted_batch_id)
+            restored_done = store.get_batch(done_batch_id)
+            restored_active = store.get_batch(active_batch_id)
+            assert restored_uncommitted is not None and restored_done is not None and restored_active is not None
+            self.assertEqual(restored_uncommitted.status, "flushed")
+            self.assertEqual(restored_uncommitted.route_stage, "restored_from_backup")
+            self.assertEqual(restored_active.status, "flushed")
+            self.assertEqual(restored_active.route_stage, "restored_from_backup")
+            self.assertEqual(restored_done.route_stage, "ready_for_triage")
+
+            # Media arriving shortly after restore must NOT be hijacked by the neutralized batch
+            now[0] += 5.0
+            img_res = store.ingest_event(
+                {
+                    "to_user": "official-acct",
+                    "from_user": "openid-uncommitted",
+                    "msg_type": "image",
+                    "msg_id": "msg-r301-img",
+                    "media_id": "wx-r301-img",
+                    "pic_url": "https://mmbiz.qpic.cn/r301/0",
+                },
+                FilterDecision(category="unsupported", reason="image_message", normalized_text=""),
+            )
+            assert img_res.pending_media_attachment_id is not None
+            att = store.get_media_attachment(img_res.pending_media_attachment_id)
+            assert att is not None
+            self.assertIsNone(att["batch_id"])
+        finally:
+            store.close()
+
+    def test_inflight_inbound_media_download_cancelled_and_cannot_overwrite_restored_or_leak_files(
+        self,
+    ) -> None:
+        png_reader_b = b"\x89PNG\r\n\x1a\n" + b"B" * 40
+        jpeg_reader_a = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+        # Build a backup where attachment_id=1 belongs to Reader B with fetch_status='ready'
+        backup_path = self.root / "reader_b_backup.sqlite"
+        b_store = SupportStore(self.root / "reader_b_src.sqlite")
+        try:
+            assert b_store.media_store is not None
+            b_stored = b_store.media_store.save_bytes(png_reader_b)
+            b_ing = b_store.ingest_event(
+                {
+                    "to_user": "official-acct",
+                    "from_user": "openid-reader-b",
+                    "msg_type": "image",
+                    "msg_id": "msg-reader-b-1",
+                    "media_id": "wx-reader-b-media",
+                    "pic_url": "https://mmbiz.qpic.cn/reader-b/0",
+                },
+                FilterDecision(category="unsupported", reason="image_message", normalized_text=""),
+            )
+            assert b_ing.pending_media_attachment_id == 1
+            self.assertTrue(
+                b_store.update_media_attachment_fetched(
+                    1,
+                    status="ready",
+                    mime_type=b_stored.mime_type,
+                    byte_size=b_stored.byte_size,
+                    storage_name=b_stored.storage_name,
+                    sha256=b_stored.sha256,
+                )
+            )
+            b_store.export_sqlite_backup(backup_path)
+        finally:
+            b_store.close()
+
+        # Part A: Fresh deployment where Reader A also gets attachment_id=1 while download is in-flight
+        live_store = SupportStore(self.root / "live_r302.sqlite")
+        try:
+            assert live_store.media_store is not None
+            fetch_started = threading.Event()
+            allow_finish = threading.Event()
+
+            def _blocking_fetch(_mid: str, _url: str) -> bytes:
+                fetch_started.set()
+                allow_finish.wait(timeout=5.0)
+                return jpeg_reader_a
+
+            pipeline = SupportPipeline(live_store, fetch_media_fn=_blocking_fetch)
+            payload_a = {
+                "to_user": "official-acct",
+                "from_user": "openid-reader-a",
+                "msg_type": "image",
+                "msg_id": "msg-reader-a-1",
+                "media_id": "wx-reader-a-media",
+                "pic_url": "https://mmbiz.qpic.cn/reader-a/0",
+            }
+            res_a = pipeline.ingest_sync(payload_a)
+            self.assertEqual(res_a.pending_media_attachment_id, 1)
+
+            async def _run_restore_race() -> None:
+                bg_task = asyncio.create_task(pipeline.process_ingest_side_effects(res_a, payload_a))
+                await asyncio.to_thread(fetch_started.wait, 5.0)
+                self.assertEqual(len(pipeline._media_tasks), 1)
+                await pipeline.restore_from_sqlite(
+                    backup_path,
+                    media_files={b_stored.storage_name: png_reader_b},
+                    sync_media=True,
+                )
+                self.assertEqual(pipeline._media_tasks, set())
+                allow_finish.set()
+                await bg_task
+
+            asyncio.run(_run_restore_race())
+
+            att1 = live_store.get_media_attachment(1)
+            assert att1 is not None
+            self.assertEqual(att1["reader_id"], "openid-reader-b")
+            self.assertEqual(att1["wechat_media_id"], "wx-reader-b-media")
+            self.assertEqual(att1["storage_name"], b_stored.storage_name)
+            self.assertEqual(att1["sha256"], b_stored.sha256)
+            self.assertEqual(live_store.media_store.list_existing_files(), [b_stored.storage_name])
+
+            # Part B: Direct store.clear_operational_history() during download (without task cancel) leaks 0 files
+            fetch_started.clear()
+            allow_finish.clear()
+            payload_c = {
+                "to_user": "official-acct",
+                "from_user": "openid-reader-c",
+                "msg_type": "image",
+                "msg_id": "msg-reader-c-1",
+                "media_id": "wx-reader-c-media",
+                "pic_url": "https://mmbiz.qpic.cn/reader-c/0",
+            }
+            res_c = pipeline.ingest_sync(payload_c)
+            assert res_c.pending_media_attachment_id is not None
+
+            async def _run_clear_race() -> None:
+                bg_task = asyncio.create_task(pipeline.process_ingest_side_effects(res_c, payload_c))
+                await asyncio.to_thread(fetch_started.wait, 5.0)
+                await asyncio.to_thread(live_store.clear_operational_history)
+                allow_finish.set()
+                await bg_task
+
+            asyncio.run(_run_clear_race())
+            self.assertEqual(live_store.history_table_counts()["media_attachments"], 0)
+            self.assertEqual(live_store.media_store.list_existing_files(), [])
+        finally:
+            live_store.close()
+
+    def test_clear_and_restore_hold_lock_during_media_sync_and_neutralize_pending_rows(self) -> None:
+        png_backup = b"\x89PNG\r\n\x1a\n" + b"K" * 40
+        png_live_clear = b"\x89PNG\r\n\x1a\n" + b"C" * 40
+        png_live_restore = b"\x89PNG\r\n\x1a\n" + b"R" * 40
+        assert self.store.media_store is not None
+
+        # Seed one ready image (included in backup), one ready image (omitted), and one pending image
+        keep_stored = self.store.media_store.save_bytes(png_backup)
+        keep_id = self.store.create_outbound_image_attachment(
+            account_id="official-acct",
+            reader_id="openid-r303",
+            mime_type=keep_stored.mime_type,
+            byte_size=keep_stored.byte_size,
+            storage_name=keep_stored.storage_name,
+            sha256=keep_stored.sha256,
+            fetch_status="ready",
+        )
+        omitted_id = self.store.create_outbound_image_attachment(
+            account_id="official-acct",
+            reader_id="openid-r303",
+            mime_type="image/png",
+            byte_size=32,
+            storage_name="9" * 32 + ".png",
+            sha256="9" * 64,
+            fetch_status="ready",
+        )
+        pending_inb = self.store.ingest_event(
+            {
+                "to_user": "official-acct",
+                "from_user": "openid-r303-pending",
+                "msg_type": "image",
+                "msg_id": "msg-r303-pending",
+                "media_id": "wx-r303-pending",
+            },
+            FilterDecision(category="unsupported", reason="image_message", normalized_text=""),
+        )
+        assert pending_inb.pending_media_attachment_id is not None
+        pending_id = pending_inb.pending_media_attachment_id
+
+        backup_path = self.root / "r303_backup.sqlite"
+        self.store.export_sqlite_backup(backup_path)
+
+        # Invalid media_files during atomic restore must roll back DB and leave existing files untouched
+        with self.assertRaises(ValueError):
+            self.store.restore_from_sqlite(
+                backup_path,
+                media_files={"a" * 32 + ".png": b"not-a-valid-png"},
+                sync_media=True,
+            )
+        self.assertTrue(self.store.media_store.exists(keep_stored.storage_name))
+        self.assertEqual(self.store.get_media_attachment(pending_id)["fetch_status"], "pending")  # type: ignore[index]
+
+        # 1) Concurrent live staff image during clear_operational_history() must NOT be wiped
+        live_clear_result: dict[str, Any] = {}
+        live_clear_thread: list[threading.Thread] = []
+        orig_clear = self.store.media_store.clear_all_files
+
+        def _spawn_live_image_save(payload_bytes: bytes, out: dict[str, Any]) -> None:
+            with self.store._lock:
+                saved = self.store.media_store.save_bytes(payload_bytes, outbound_wechat_only=True)  # type: ignore[union-attr]
+                att_id = self.store.create_outbound_image_attachment(
+                    account_id="official-acct",
+                    reader_id="openid-live-concurrent",
+                    mime_type=saved.mime_type,
+                    byte_size=saved.byte_size,
+                    storage_name=saved.storage_name,
+                    sha256=saved.sha256,
+                    fetch_status="ready",
+                )
+                out["att_id"] = att_id
+                out["storage_name"] = saved.storage_name
+
+        def _hooked_clear() -> int:
+            t = threading.Thread(target=_spawn_live_image_save, args=(png_live_clear, live_clear_result))
+            live_clear_thread.append(t)
+            t.start()
+            time.sleep(0.05)
+            return orig_clear()
+
+        with patch.object(self.store.media_store, "clear_all_files", side_effect=_hooked_clear):
+            self.store.clear_operational_history()
+        for t in live_clear_thread:
+            t.join(timeout=5.0)
+        self.assertIn("att_id", live_clear_result)
+        live_after_clear = self.store.get_media_attachment(live_clear_result["att_id"])
+        assert live_after_clear is not None
+        self.assertEqual(live_after_clear["fetch_status"], "ready")
+        self.assertTrue(self.store.media_store.exists(live_clear_result["storage_name"]))
+
+        # 2) Concurrent live staff outbound image reply during restore_from_sqlite(..., sync_media=True)
+        #    must NOT be wiped or falsely expired, and restored pending attachment must become expired ('not_in_backup')
+        live_restore_result: dict[str, Any] = {}
+        live_restore_thread: list[threading.Thread] = []
+        orig_restore_files = self.store.media_store.restore_files
+        live_pipeline = SupportPipeline(
+            self.store,
+            send_image_fn=lambda _r, _b, _f, _m: {
+                "ok": True,
+                "errcode": 0,
+                "errmsg": "ok",
+                "wechat_media_id": "wx-live-restore",
+                "duration_ms": 5,
+            },
+        )
+
+        def _spawn_live_outbound_reply() -> None:
+            res = asyncio.run(
+                live_pipeline.deliver_staff_image_reply(
+                    account_id="official-acct",
+                    reader_id="openid-live-concurrent",
+                    trigger_ref_id=None,
+                    image_bytes=png_live_restore,
+                    filename="live.png",
+                    operator_username="lib1",
+                )
+            )
+            live_restore_result.update(res)
+
+        def _hooked_restore_files(files: Any, *, clear_existing: bool = True) -> int:
+            t = threading.Thread(target=_spawn_live_outbound_reply)
+            live_restore_thread.append(t)
+            t.start()
+            time.sleep(0.05)
+            return orig_restore_files(files, clear_existing=clear_existing)
+
+        media_stats: dict[str, int] = {}
+        with patch.object(self.store.media_store, "restore_files", side_effect=_hooked_restore_files):
+            self.store.restore_from_sqlite(
+                backup_path,
+                media_files={keep_stored.storage_name: png_backup},
+                sync_media=True,
+                media_stats=media_stats,
+            )
+        for t in live_restore_thread:
+            t.join(timeout=5.0)
+
+        self.assertEqual(media_stats["media_restored"], 1)
+        self.assertEqual(media_stats["media_expired"], 2)  # 1 pending + 1 omitted ready
+
+        # Restored backup attachments
+        keep_att = self.store.get_media_attachment(keep_id)
+        omitted_att = self.store.get_media_attachment(omitted_id)
+        pending_att = self.store.get_media_attachment(pending_id)
+        assert keep_att is not None and omitted_att is not None and pending_att is not None
+        self.assertEqual(keep_att["fetch_status"], "ready")
+        self.assertTrue(self.store.media_store.exists(keep_stored.storage_name))
+        self.assertEqual(omitted_att["fetch_status"], "expired")
+        self.assertEqual(omitted_att["fetch_error"], "not_in_backup")
+        self.assertEqual(pending_att["fetch_status"], "expired")
+        self.assertEqual(pending_att["storage_name"], "")
+        self.assertEqual(pending_att["fetch_error"], "not_in_backup")
+
+        # Concurrent live staff outbound image committed after restore lock released stays ready and intact on disk
+        self.assertTrue(live_restore_result.get("ok"))
+        self.assertIsNotNone(live_restore_result.get("attachment_id"))
+        live_after_restore = self.store.get_media_attachment(live_restore_result["attachment_id"])
+        assert live_after_restore is not None
+        self.assertEqual(live_after_restore["fetch_status"], "ready")
+        self.assertTrue(live_after_restore["storage_name"])
+        self.assertTrue(self.store.media_store.exists(live_after_restore["storage_name"]))
 
 
 class HistoryMaintenanceRouteTests(unittest.TestCase):
@@ -1020,6 +1407,49 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         self.assertEqual(workbench.status_code, 200)
         self.assertNotIn(f'src="/dashboard/media/{att_id}"', workbench.text)
         self.assertIn("图片暂不可查看", workbench.text)
+
+    def test_admin_restore_route_neutralizes_pending_backup_attachments_and_syncs_atomically(self) -> None:
+        assert self.store.media_store is not None
+        pending_inb = self.store.ingest_event(
+            {
+                "to_user": "official-acct",
+                "from_user": "openid-route-pending",
+                "msg_type": "image",
+                "msg_id": "msg-route-pending-1",
+                "media_id": "wx-route-pending-1",
+            },
+            FilterDecision(category="unsupported", reason="image_message", normalized_text=""),
+        )
+        assert pending_inb.pending_media_attachment_id is not None
+        pending_id = pending_inb.pending_media_attachment_id
+
+        backup_resp = self.client.request(
+            "POST",
+            "/dashboard/admin/history/backup",
+            headers=self._admin_headers(same_origin=True),
+        )
+        self.assertEqual(backup_resp.status_code, 200)
+
+        body, ctype = self._multipart_body(
+            {"confirm": "yes"},
+            ("backup_file", "pending-backup.zip", backup_resp.content),
+        )
+        h_restore = self._admin_headers(same_origin=True)
+        h_restore["content-type"] = ctype
+        restore_resp = self.client.request(
+            "POST",
+            "/dashboard/admin/history/restore",
+            body=body,
+            headers=h_restore,
+        )
+        self.assertEqual(restore_resp.status_code, 303)
+        self.assertIn("result=history-restored", restore_resp.headers["location"])
+
+        att = self.store.get_media_attachment(pending_id)
+        assert att is not None
+        self.assertEqual(att["fetch_status"], "expired")
+        self.assertEqual(att["storage_name"], "")
+        self.assertEqual(att["fetch_error"], "not_in_backup")
 
     def test_feedback_export_markdown_and_csv_sanitized_full_count_and_rbac(self) -> None:
         # Seed 24 additional feedbacks (total 25 > 20 dashboard display cap) including formula payload

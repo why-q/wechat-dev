@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import tempfile
+import threading
 import unittest
 from typing import Any
 
@@ -1946,6 +1947,155 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
                 att = store.get_media_attachment(res["attachment_id"])
                 assert att is not None
                 self.assertEqual(att["wechat_media_id"], want_mid)
+        finally:
+            store.close()
+
+    def test_update_media_attachment_fetched_guards_and_stop_cancels_inflight_media_tasks(self) -> None:
+        store = SupportStore(self.root / "media_guards.sqlite", clock=self.clock)
+        try:
+            assert store.media_store is not None
+            p1 = _image_payload(msg_id="guard-img-1", media_id="wx_guard_1", reader="r_guard_1")
+            r1 = store.ingest_event(p1, classify_message("image", ""))
+            assert r1.pending_media_attachment_id is not None
+            att_id = r1.pending_media_attachment_id
+            epoch0 = store.maintenance_epoch
+
+            # Wrong epoch / wrong event_seq / wrong wechat_media_id must be rejected
+            self.assertFalse(
+                store.update_media_attachment_fetched(
+                    att_id,
+                    status="ready",
+                    mime_type="image/png",
+                    byte_size=16,
+                    storage_name="a" * 32 + ".png",
+                    sha256="a" * 64,
+                    expected_maintenance_epoch=epoch0 + 1,
+                    expected_event_seq=r1.seq,
+                    expected_wechat_media_id="wx_guard_1",
+                )
+            )
+            self.assertFalse(
+                store.update_media_attachment_fetched(
+                    att_id,
+                    status="ready",
+                    mime_type="image/png",
+                    byte_size=16,
+                    storage_name="a" * 32 + ".png",
+                    sha256="a" * 64,
+                    expected_maintenance_epoch=epoch0,
+                    expected_event_seq=r1.seq + 99,
+                    expected_wechat_media_id="wx_guard_1",
+                )
+            )
+            self.assertFalse(
+                store.update_media_attachment_fetched(
+                    att_id,
+                    status="ready",
+                    mime_type="image/png",
+                    byte_size=16,
+                    storage_name="a" * 32 + ".png",
+                    sha256="a" * 64,
+                    expected_maintenance_epoch=epoch0,
+                    expected_event_seq=r1.seq,
+                    expected_wechat_media_id="wx_wrong_media",
+                )
+            )
+
+            # Matching pending row succeeds once, then subsequent overwrite is rejected (no longer 'pending')
+            self.assertTrue(
+                store.update_media_attachment_fetched(
+                    att_id,
+                    status="ready",
+                    mime_type="image/png",
+                    byte_size=16,
+                    storage_name="b" * 32 + ".png",
+                    sha256="b" * 64,
+                    expected_maintenance_epoch=epoch0,
+                    expected_event_seq=r1.seq,
+                    expected_wechat_media_id="wx_guard_1",
+                )
+            )
+            self.assertFalse(
+                store.update_media_attachment_fetched(
+                    att_id,
+                    status="ready",
+                    mime_type="image/jpeg",
+                    byte_size=99,
+                    storage_name="c" * 32 + ".jpg",
+                    sha256="c" * 64,
+                )
+            )
+            att = store.get_media_attachment(att_id)
+            assert att is not None
+            self.assertEqual(att["storage_name"], "b" * 32 + ".png")
+
+            # Outbound attachment rows cannot be overwritten by update_media_attachment_fetched
+            out_id = store.create_outbound_image_attachment(
+                account_id="gh_lib",
+                reader_id="r_guard_1",
+                mime_type="image/png",
+                byte_size=0,
+                storage_name="",
+                sha256="",
+                fetch_status="pending",
+            )
+            self.assertFalse(
+                store.update_media_attachment_fetched(
+                    out_id,
+                    status="ready",
+                    mime_type="image/png",
+                    byte_size=16,
+                    storage_name="d" * 32 + ".png",
+                    sha256="d" * 64,
+                )
+            )
+
+            # If DB row changes mid-download (e.g. flipped away from pending), newly saved file is immediately deleted
+            p2 = _image_payload(msg_id="guard-img-2", media_id="wx_guard_2", reader="r_guard_2")
+            r2 = store.ingest_event(p2, classify_message("image", ""))
+            assert r2.pending_media_attachment_id is not None
+            fetch_started = threading.Event()
+            allow_return = threading.Event()
+
+            def _fetch_then_conflict(_mid: str, _url: str) -> bytes:
+                fetch_started.set()
+                allow_return.wait(timeout=5.0)
+                return _PNG_BYTES
+
+            pipeline = SupportPipeline(store, fetch_media_fn=_fetch_then_conflict)
+
+            async def _run_orphan_cleanup() -> None:
+                bg = asyncio.create_task(pipeline.process_ingest_side_effects(r2, p2))
+                await asyncio.to_thread(fetch_started.wait, 5.0)
+                store.update_media_attachment_fetched(
+                    r2.pending_media_attachment_id,  # type: ignore[arg-type]
+                    status="failed",
+                    error="preempted",
+                )
+                allow_return.set()
+                await bg
+
+            asyncio.run(_run_orphan_cleanup())
+            self.assertEqual(store.media_store.list_existing_files(), [])
+
+            # pipeline.stop() drains/cancels tracked in-flight media download tasks
+            p3 = _image_payload(msg_id="guard-img-3", media_id="wx_guard_3", reader="r_guard_3")
+            r3 = store.ingest_event(p3, classify_message("image", ""))
+            assert r3.pending_media_attachment_id is not None
+            fetch_started.clear()
+            allow_return.clear()
+
+            async def _run_stop_cancels_media() -> None:
+                bg = asyncio.create_task(pipeline.process_ingest_side_effects(r3, p3))
+                await asyncio.to_thread(fetch_started.wait, 5.0)
+                self.assertEqual(len(pipeline._media_tasks), 1)
+                await pipeline.stop(drain_timeout_seconds=0.05)
+                self.assertEqual(pipeline._media_tasks, set())
+                allow_return.set()
+                await bg
+
+            asyncio.run(_run_stop_cancels_media())
+            self.assertEqual(store.media_store.list_existing_files(), [])
         finally:
             store.close()
 

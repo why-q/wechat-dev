@@ -6578,43 +6578,27 @@ def create_dashboard_router(
                     payload,
                     Path(tmpdir),
                 )
+                media_stats: dict[str, int] = {}
                 restore_pipeline_fn = getattr(pipeline, "restore_from_sqlite", None)
                 if callable(restore_pipeline_fn):
                     restored_counts = await restore_pipeline_fn(
-                        sqlite_path, include_config=include_config
+                        sqlite_path,
+                        include_config=include_config,
+                        media_files=media_files,
+                        sync_media=True,
+                        media_stats=media_stats,
                     )
                 else:
                     restored_counts = await asyncio.to_thread(
                         store.restore_from_sqlite,
                         sqlite_path,
                         include_config=include_config,
+                        media_files=media_files,
+                        sync_media=True,
+                        media_stats=media_stats,
                     )
-                media_restored = 0
-                present_media_names: tuple[str, ...] | list[str] = ()
-                media_store = getattr(store, "media_store", None)
-                if media_store is not None:
-                    if media_files:
-                        media_restored = int(
-                            await asyncio.to_thread(
-                                media_store.restore_files,
-                                media_files,
-                                clear_existing=True,
-                            )
-                            or 0
-                        )
-                        list_existing_fn = getattr(media_store, "list_existing_files", None)
-                        if callable(list_existing_fn):
-                            present_media_names = await asyncio.to_thread(list_existing_fn)
-                        else:
-                            present_media_names = tuple(media_files.keys())
-                    else:
-                        await asyncio.to_thread(media_store.clear_all_files)
-                media_expired = 0
-                reconcile_fn = getattr(store, "reconcile_media_attachments_with_files", None)
-                if callable(reconcile_fn):
-                    media_expired = int(
-                        await asyncio.to_thread(reconcile_fn, present_media_names) or 0
-                    )
+                media_restored = int(media_stats.get("media_restored", 0))
+                media_expired = int(media_stats.get("media_expired", 0))
                 relay_restored = 0
                 restore_relay_fn = getattr(relay_store, "restore_bytes", None)
                 if relay_bytes is not None and callable(restore_relay_fn):
