@@ -5777,6 +5777,31 @@ textarea.form-control {
   line-height: 1.45;
 }
 
+.inbox-image-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--body-ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.inbox-image-hint .reply-media-pick-icon {
+  color: var(--muted);
+  width: 14px;
+  height: 14px;
+}
+
+@media (hover: hover) {
+  .inbox-text--trigger:hover .inbox-image-hint {
+    color: var(--green-ink);
+  }
+  .inbox-text--trigger:hover .inbox-image-hint .reply-media-pick-icon {
+    color: var(--green);
+  }
+}
+
 .inbox-reply-log--media {
   display: flex;
   flex-wrap: wrap;

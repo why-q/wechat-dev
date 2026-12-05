@@ -314,12 +314,28 @@ class InboxMultimodalTests(unittest.TestCase):
                 self.assertIn("图书馆座位预约指南", rendered)
                 self.assertIn("微信内预约流程与违约规则", rendered)
 
-                # Inbound GIF thumbnail & outbound staff PNG thumbnail & pending pill
-                self.assertIn(f'data-media-full="/dashboard/media/{gif_att_id}"', rendered)
-                self.assertIn('<span class="media-gif-tag">GIF</span>', rendered)
-                self.assertIn(f'data-media-full="/dashboard/media/{out_att_id}"', rendered)
+                # Compact inbox queue shows image indicator triggers (no inline <img> thumbnails);
+                # full thumbnails are rendered inside the history dialog when clicked.
+                self.assertNotIn("<img ", rendered)
+                self.assertNotIn("media-thumb-btn", rendered)
+                self.assertIn('class="inbox-image-hint"', rendered)
+                self.assertIn("点击查看动图", rendered)
+                self.assertIn("图片加载中，点击查看", rendered)
                 self.assertIn("librarian_li", rendered)
-                self.assertIn('<span class="media-status-pill">图片加载中…</span>', rendered)
+                self.assertIn("[图片]", rendered)
+
+                # Clicking into history dialog still provides full image attachment URLs & GIF flag
+                hist_img = format_inbox_history_payload(
+                    store.get_inbox_message_history(ev_img.seq) or {},
+                    can_reply=True,
+                )
+                att_urls = [
+                    it["attachment"]["url"]
+                    for it in hist_img["items"]
+                    if isinstance(it.get("attachment"), dict)
+                ]
+                self.assertIn(f"/dashboard/media/{gif_att_id}", att_urls)
+                self.assertIn(f"/dashboard/media/{out_att_id}", att_urls)
 
                 # Composer form attributes: multipart, remaining quota, file input, quota cost, non-required textarea
                 self.assertIn('enctype="multipart/form-data"', rendered)
@@ -751,6 +767,7 @@ class MultimodalStylesheetTests(unittest.TestCase):
             ".reply-quota-cost.is-dual",
             ".reply-quota-cost.is-blocked",
             ".inbox-placeholder-note",
+            ".inbox-image-hint",
             ".history-backup-form",
         )
         for selector in required_selectors:

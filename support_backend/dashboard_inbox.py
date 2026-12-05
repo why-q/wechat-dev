@@ -744,13 +744,12 @@ def _render_staff_replies(row: Mapping[str, object]) -> str:
         who = f"{operator} {hm}" if hm else operator
         status = str(rep.get("status") or "").strip().lower()
         prefix = "发送失败" if status == "failed" else "已回复"
-        att_html = render_attachment_html(attachment) if attachment is not None else ""
-        if att_html:
+        if attachment is not None:
             body_text = "" if content in _IMAGE_PLACEHOLDER_TEXTS else content
-            label_text = f"{prefix}（{who}）：{body_text}" if body_text else f"{prefix}（{who}）："
+            img_tag = "[动图]" if attachment.get("is_gif") else "[图片]"
+            summary = f"{body_text} {img_tag}" if body_text else img_tag
             parts.append(
-                f'<p class="inbox-reply-log inbox-reply-log--media">'
-                f"<span>{escape_html(label_text)}</span>{att_html}</p>"
+                f'<p class="inbox-reply-log">{prefix}（{escape_html(who)}）：{escape_html(summary)}</p>'
             )
         else:
             parts.append(f'<p class="inbox-reply-log">{prefix}（{escape_html(who)}）：{escape_html(content)}</p>')
@@ -1057,19 +1056,31 @@ def render_inbox(
             else:
                 text_html = f'<p class="inbox-text" title="{escape_html(content)}">{inner_html}</p>'
         elif attachment is not None:
-            att_html = render_attachment_html(attachment)
             img_badge = badge_html or '<span class="badge muted">图片消息</span>'
             extra_text = raw_content if (raw_content and raw_content not in _IMAGE_PLACEHOLDER_TEXTS) else ""
+            f_status = attachment["fetch_status"]
+            is_gif = bool(attachment["is_gif"])
+            if f_status == "pending":
+                hint_label = "图片加载中，点击查看"
+            elif f_status != "ready":
+                hint_label = "图片暂不可查看"
+            elif is_gif:
+                hint_label = "点击查看动图"
+            else:
+                hint_label = "点击查看图片"
+            summary_text = f"{extra_text} · {hint_label}" if extra_text else hint_label
+            inner_html = (
+                f"{img_badge}"
+                f'<span class="inbox-image-hint">{_IMAGE_PICK_ICON_SVG}{escape_html(summary_text)}</span>'
+            )
             if seq > 0:
-                trigger_title = extra_text or "图片消息"
-                head_html = (
-                    f'<button type="button" class="inbox-text--trigger inbox-rich-trigger" '
+                text_html = (
+                    f'<button type="button" class="inbox-text inbox-text--trigger" '
                     f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
-                    f'title="{escape_html(trigger_title)}">{img_badge}{escape_html(extra_text)}</button>'
+                    f'title="{escape_html(summary_text)}">{inner_html}</button>'
                 )
             else:
-                head_html = f"{img_badge}{escape_html(extra_text)}"
-            text_html = f'<div class="inbox-text inbox-text--rich">{head_html}{att_html}</div>'
+                text_html = f'<p class="inbox-text" title="{escape_html(summary_text)}">{inner_html}</p>'
         elif link_meta is not None:
             card_html = render_link_card_html(link_meta)
             link_badge = badge_html if category == "emergency" else ""
