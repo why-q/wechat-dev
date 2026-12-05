@@ -532,7 +532,15 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
         empty = self.store.poll_announcement_notifications(after_seq=None)
         self.assertEqual(
             empty,
-            {"latest_seq": 0, "has_more": False, "items": [], "unread_count": 0, "total_count": 0},
+            {
+                "latest_seq": 0,
+                "has_more": False,
+                "items": [],
+                "unread_count": 0,
+                "total_count": 0,
+                "latest_id": None,
+                "latest_title": "",
+            },
         )
 
         # Seed historical announcement before client connects
@@ -551,6 +559,8 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
                 "items": [],
                 "unread_count": 0,
                 "total_count": 1,
+                "latest_id": None,
+                "latest_title": "",
             },
         )
         cursor = boot["latest_seq"]
@@ -937,7 +947,7 @@ function runAnnScenario(initialStorage, responses, opts) {
     createElement(tag) { return mkEl(tag); },
     addEventListener() {},
   };
-  global.setTimeout = (fn, ms) => { if (ms === 10000) scheduled = fn; return 1; };
+  global.setTimeout = (fn, ms) => { if (ms === 5000) scheduled = fn; return 1; };
   global.clearTimeout = () => {};
   global.fetch = (url) => {
     fetchedUrls.push(url);
@@ -1280,7 +1290,7 @@ function runModalScenario(hasAnnBtn, responses) {
     },
     addEventListener() {},
   };
-  global.setTimeout = (fn, ms) => { if (ms === 10000) scheduled = fn; return 1; };
+  global.setTimeout = (fn, ms) => { if (ms === 5000) scheduled = fn; return 1; };
   global.clearTimeout = () => {};
   global.fetch = (url) => {
     fetchedUrls.push(url);
@@ -1433,6 +1443,196 @@ function runModalScenario(hasAnnBtn, responses) {
                 "https://dashboard.example/dashboard/announcements#announcement-42",
             ],
         )
+
+    def test_notification_client_js_wakes_on_focus_visibility_and_propagates_latest_meta(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to execute NOTIFICATION_SCRIPT focus/visibility test")
+        harness = r"""
+const fs = require('fs');
+const scriptSrc = fs.readFileSync(0, 'utf8');
+
+function mkEl(tag) {
+  const attrs = {};
+  const listeners = {};
+  return {
+    tagName: String(tag || 'div').toUpperCase(),
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    title: '',
+    className: '',
+    children: [],
+    parentNode: null,
+    classList: { toggle() {}, add() {}, remove() {} },
+    getAttribute(k) { return attrs[k] !== undefined ? attrs[k] : null; },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    querySelectorAll() { return []; },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) {
+      const i = this.children.indexOf(c);
+      if (i >= 0) this.children.splice(i, 1);
+      c.parentNode = null;
+      return c;
+    },
+  };
+}
+
+let fakeNow = 100000;
+const origNow = Date.now;
+Date.now = () => fakeNow;
+
+const bar = mkEl('div');
+bar.setAttribute('data-poll-url', '/dashboard/notifications/poll');
+bar.setAttribute('data-icon-url', '/icon.png');
+bar.setAttribute('data-initial-open', '0');
+bar.setAttribute('data-initial-emergency', '0');
+const elems = {
+  'dashboard-notif-bar': bar,
+  'dashboard-notif-toggle': mkEl('button'),
+  'dashboard-notif-label': mkEl('span'),
+  'dashboard-notif-test': mkEl('button'),
+  'dashboard-notif-levels': mkEl('div'),
+  'dashboard-notif-toasts': mkEl('div'),
+  'dashboard-ann-btn': mkEl('button'),
+};
+const storage = {
+  library_dashboard_notif_cursor_v1: '0',
+  library_dashboard_notif_announcement_cursor_v1: '5',
+};
+const winListeners = {};
+const docListeners = {};
+const stateEvents = [];
+const scheduledDelays = [];
+const fetchedUrls = [];
+let scheduledFn = null;
+
+function FakeNotification() {}
+FakeNotification.permission = 'default';
+global.CustomEvent = function(type, init) { this.type = type; this.detail = init && init.detail; };
+global.window = {
+  Notification: FakeNotification,
+  isSecureContext: true,
+  localStorage: {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
+    setItem(k, v) { storage[k] = String(v); },
+    removeItem(k) { delete storage[k]; },
+  },
+  location: { href: 'https://dashboard.example/dashboard/librarian', pathname: '/dashboard/librarian', hash: '' },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+  dispatchEvent(ev) {
+    if (ev && ev.type === 'dashboard:announcement-state') stateEvents.push(ev.detail);
+    (winListeners[ev.type] || []).forEach((fn) => fn(ev));
+  },
+  focus() {},
+};
+global.document = {
+  title: 'Librarian',
+  hidden: false,
+  getElementById(id) { return elems[id] || null; },
+  querySelector() { return mkEl('span'); },
+  createElement(tag) { return mkEl(tag); },
+  addEventListener(ev, fn) { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+};
+global.setTimeout = (fn, ms) => {
+  if (ms === 5000 || ms === 10000 || ms === 15000 || ms === 20000) {
+    scheduledDelays.push(ms);
+    scheduledFn = fn;
+  }
+  return scheduledDelays.length;
+};
+global.clearTimeout = () => {};
+
+const responses = [
+  // Poll 1: initial load while visible -> seq=5, unread=0
+  { latest_id: 0, open_count: 0, emergency_count: 0, items: [], announcement_latest_seq: 5, announcement_has_more: false, announcement_unread_count: 0, announcement_total_count: 5, announcement_items: [] },
+  // Poll 2: after window.focus (2s later) -> admin published seq=6 while user was in admin window!
+  {
+    latest_id: 0, open_count: 0, emergency_count: 0, items: [],
+    announcement_latest_seq: 6, announcement_has_more: false,
+    announcement_unread_count: 1, announcement_total_count: 6,
+    announcement_latest_title: '窗口切换后新公告', announcement_latest_id: 60,
+    announcement_items: [{
+      announcement_id: 60, publish_seq: 6, title: '窗口切换后新公告',
+      content_preview: '内容', is_pinned: false, send_count: 1, is_resent: false,
+      sender_name: '管理员', published_hm: '15:30', target_url: '/dashboard/announcements#announcement-60',
+    }],
+  },
+  // Poll 3: background poll while hidden -> schedules 15s hidden timer; then visibilitychange within 500ms must reschedule to 5s!
+  { latest_id: 0, open_count: 0, emergency_count: 0, items: [], announcement_latest_seq: 6, announcement_has_more: false, announcement_unread_count: 1, announcement_total_count: 6, announcement_latest_title: '窗口切换后新公告', announcement_latest_id: 60, announcement_items: [] },
+  // Poll 4: visibilitychange >1s later with cursor already bumped by another tab (announcement_items=[]) still propagates announcement_latest_title/id!
+  { latest_id: 0, open_count: 0, emergency_count: 0, items: [], announcement_latest_seq: 7, announcement_has_more: false, announcement_unread_count: 2, announcement_total_count: 7, announcement_latest_title: '跨标签同步标题', announcement_latest_id: 70, announcement_items: [] },
+];
+let idx = 0;
+global.fetch = (url) => {
+  fetchedUrls.push(url);
+  const payload = responses[idx++];
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
+};
+
+eval(scriptSrc);
+
+async function flush() { for (let i = 0; i < 12; i++) await Promise.resolve(); }
+
+(async () => {
+  await flush();
+  const delayAfterPoll1 = scheduledDelays[scheduledDelays.length - 1];
+
+  // User returns to librarian window 2s later via window.focus -> must poll immediately!
+  fakeNow += 2000;
+  (winListeners['focus'] || []).forEach((fn) => fn());
+  await flush();
+  const countAfterFocus = fetchedUrls.length;
+
+  // Tab hides and a background poll runs -> schedules 15000ms timer
+  global.document.hidden = true;
+  fakeNow += 15000;
+  const bgFn = scheduledFn;
+  scheduledFn = null;
+  if (bgFn) bgFn();
+  await flush();
+  const delayWhileHidden = scheduledDelays[scheduledDelays.length - 1];
+
+  // Tab returns 500ms later (<=1000ms debounce): must NOT leave 15000ms timer armed; must reschedule to 5000ms!
+  global.document.hidden = false;
+  fakeNow += 500;
+  (docListeners['visibilitychange'] || []).forEach((fn) => fn());
+  await flush();
+  const delayAfterQuickReturn = scheduledDelays[scheduledDelays.length - 1];
+
+  // Tab returns 1500ms later (>1000ms debounce) -> polls immediately & propagates fallback title/id even when announcement_items=[]
+  fakeNow += 1500;
+  (docListeners['visibilitychange'] || []).forEach((fn) => fn());
+  await flush();
+
+  Date.now = origNow;
+  console.log(JSON.stringify({
+    delayAfterPoll1,
+    countAfterFocus,
+    delayWhileHidden,
+    delayAfterQuickReturn,
+    totalFetches: fetchedUrls.length,
+    stateEvents,
+  }));
+})();
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=NOTIFICATION_SCRIPT,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["delayAfterPoll1"], 5000)
+        self.assertEqual(out["countAfterFocus"], 2)
+        self.assertEqual(out["delayWhileHidden"], 15000)
+        self.assertEqual(out["delayAfterQuickReturn"], 5000)
+        self.assertEqual(out["totalFetches"], 4)
+        self.assertEqual(out["stateEvents"][-1]["latestTitle"], "跨标签同步标题")
+        self.assertEqual(out["stateEvents"][-1]["latestId"], 70)
+        self.assertEqual(out["stateEvents"][-1]["unreadCount"], 2)
 
 
 if __name__ == "__main__":

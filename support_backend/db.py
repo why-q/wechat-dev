@@ -9511,6 +9511,21 @@ class SupportStore:
                 )
             return self._announcement_read_seq_locked(clean_user)
 
+    def _latest_unread_announcement_meta_locked(self, last_read_seq: int) -> tuple[int | None, str]:
+        row = self._conn.execute(
+            """
+            SELECT announcement_id, title
+            FROM announcements
+            WHERE publish_seq > ?
+            ORDER BY publish_seq DESC
+            LIMIT 1
+            """,
+            (max(0, int(last_read_seq)),),
+        ).fetchone()
+        if row is None:
+            return (None, "")
+        return (int(row["announcement_id"]), str(row["title"] or ""))
+
     def get_announcement_unread_status(self, username: str) -> dict[str, int]:
         """Return announcement counts, latest_seq, user's last_read_seq, and unread_count."""
         with self._lock:
@@ -9528,6 +9543,22 @@ class SupportStore:
                 "latest_seq": latest_seq,
                 "last_read_seq": last_read_seq,
                 "unread_count": unread_count,
+            }
+
+    def get_announcement_status_summary(self, username: str) -> dict[str, Any]:
+        """Return unread counts plus latest unread announcement id/title for lightweight polling."""
+        with self._lock:
+            status = self.get_announcement_unread_status(username)
+            latest_id: int | None = None
+            latest_title = ""
+            if status["unread_count"] > 0:
+                latest_id, latest_title = self._latest_unread_announcement_meta_locked(
+                    status["last_read_seq"]
+                )
+            return {
+                **status,
+                "latest_id": latest_id,
+                "latest_title": latest_title,
             }
 
     def list_announcements_for_user(
@@ -9573,6 +9604,8 @@ class SupportStore:
             total_row = self._conn.execute("SELECT COUNT(*) FROM announcements").fetchone()
             total_count = int(total_row[0]) if total_row is not None else 0
             unread_count = 0
+            latest_unread_id: int | None = None
+            latest_unread_title = ""
             if clean_reader:
                 last_read_seq = self._announcement_read_seq_locked(clean_reader)
                 unread_row = self._conn.execute(
@@ -9580,6 +9613,10 @@ class SupportStore:
                     (last_read_seq,),
                 ).fetchone()
                 unread_count = int(unread_row[0]) if unread_row is not None else 0
+                if unread_count > 0:
+                    latest_unread_id, latest_unread_title = (
+                        self._latest_unread_announcement_meta_locked(last_read_seq)
+                    )
             if after_seq is None:
                 return {
                     "latest_seq": latest_seq,
@@ -9587,6 +9624,8 @@ class SupportStore:
                     "items": [],
                     "unread_count": unread_count,
                     "total_count": total_count,
+                    "latest_id": latest_unread_id,
+                    "latest_title": latest_unread_title,
                 }
             cursor_val = max(0, int(after_seq))
             if clean_exclude:
@@ -9648,4 +9687,6 @@ class SupportStore:
                 "items": items,
                 "unread_count": unread_count,
                 "total_count": total_count,
+                "latest_id": latest_unread_id,
+                "latest_title": latest_unread_title,
             }

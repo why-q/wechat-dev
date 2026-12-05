@@ -4920,6 +4920,8 @@ def create_dashboard_router(
         payload["announcement_items"] = ann_payload["items"]
         payload["announcement_unread_count"] = ann_payload["unread_count"]
         payload["announcement_total_count"] = ann_payload["total_count"]
+        payload["announcement_latest_id"] = ann_payload["latest_id"]
+        payload["announcement_latest_title"] = ann_payload["latest_title"]
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian")
@@ -7491,6 +7493,20 @@ def create_dashboard_router(
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
+
+    @router.get("/dashboard/announcements/status")
+    async def announcements_status(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        payload = await asyncio.to_thread(
+            store.get_announcement_status_summary,
+            principal.username,
+        )
+        return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/announcements/feed")
     async def announcements_feed(request: Request) -> Response:

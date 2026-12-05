@@ -596,6 +596,65 @@ class AnnouncementsRoutesTests(unittest.TestCase):
         ):
             self.assertEqual(self.client.request("GET", bad, headers=self.lib_headers).status_code, 400)
 
+    def test_announcement_status_endpoint_and_poll_latest_meta_for_all_librarians(self) -> None:
+        # Publish two announcements as admin
+        r1 = self._post_form(
+            "/dashboard/admin/announcements/create",
+            {"title": "旧公告", "content": "旧内容"},
+            auth_headers=self.admin_headers,
+        )
+        self.assertEqual(r1.status_code, 303)
+        r2 = self._post_form(
+            "/dashboard/admin/announcements/create",
+            {"title": "最新应急通知", "content": "立即生效"},
+            auth_headers=self.admin_headers,
+        )
+        self.assertEqual(r2.status_code, 303)
+
+        # Librarian WITHOUT PERM_VIEW_WORKBENCH cannot hit /dashboard/notifications/poll (403)
+        # but CAN poll lightweight /dashboard/announcements/status (200) for automatic detection!
+        self.assertEqual(
+            self.client.request("GET", "/dashboard/notifications/poll", headers=self.draft_lib_headers).status_code,
+            403,
+        )
+        status_resp = self.client.request(
+            "GET",
+            "/dashboard/announcements/status",
+            headers=self.draft_lib_headers,
+        )
+        self.assertEqual(status_resp.status_code, 200)
+        status_data = json.loads(status_resp.text)
+        self.assertEqual(status_data["unread_count"], 2)
+        self.assertEqual(status_data["total"], 2)
+        self.assertEqual(status_data["latest_seq"], 2)
+        self.assertEqual(status_data["latest_title"], "最新应急通知")
+        self.assertEqual(status_data["latest_id"], 2)
+
+        # Even when /dashboard/notifications/poll has cursor already at latest_seq=2 (items=[]),
+        # unread latest_title and latest_id are still returned so other tabs show the title preview.
+        poll_resp = self.client.request(
+            "GET",
+            "/dashboard/notifications/poll?after_announcement_seq=2",
+            headers=self.lib_headers,
+        )
+        self.assertEqual(poll_resp.status_code, 200)
+        poll_data = json.loads(poll_resp.text)
+        self.assertEqual(poll_data["announcement_items"], [])
+        self.assertEqual(poll_data["announcement_unread_count"], 2)
+        self.assertEqual(poll_data["announcement_latest_title"], "最新应急通知")
+        self.assertEqual(poll_data["announcement_latest_id"], 2)
+
+        # Unauthenticated status check returns 401
+        self.assertEqual(
+            self.client.request("GET", "/dashboard/announcements/status").status_code,
+            401,
+        )
+
+        # /dashboard/presets renders data-status-url on #dashboard-ann-btn for lib_draft
+        presets_page = self.client.request("GET", "/dashboard/presets", headers=self.draft_lib_headers)
+        self.assertEqual(presets_page.status_code, 200)
+        self.assertIn('data-status-url="/dashboard/announcements/status"', presets_page.text)
+
 
 if __name__ == "__main__":
     unittest.main()

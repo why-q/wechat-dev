@@ -794,7 +794,7 @@ function runScenario(initialCursor, responses) {
     addEventListener() {},
   };
   global.setTimeout = (fn, ms) => {
-    if (ms >= 10000) scheduledCallback = fn;
+    if (ms === 5000 || ms >= 10000) scheduledCallback = fn;
     return 1;
   };
   global.clearTimeout = () => {};
@@ -1554,7 +1554,7 @@ function runMonScenario(initialMon, responses, onFetch) {
     createElement() { return mkEl(); },
     addEventListener() {},
   };
-  global.setTimeout = (fn, ms) => { if (ms === 10000) scheduled = fn; return 1; };
+  global.setTimeout = (fn, ms) => { if (ms === 5000) scheduled = fn; return 1; };
   global.clearTimeout = () => {};
   global.fetch = (url) => {
     fetchedUrls.push(url);
@@ -1809,7 +1809,7 @@ function runLevelScenario(initialStorage, responses, opts) {
     createElement() { return mkEl(); },
     addEventListener() {},
   };
-  global.setTimeout = (fn, ms) => { if (ms === 10000) scheduled = fn; return 1; };
+  global.setTimeout = (fn, ms) => { if (ms === 5000) scheduled = fn; return 1; };
   global.clearTimeout = () => {};
   global.fetch = (url) => {
     fetchedUrls.push(url);

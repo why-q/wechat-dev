@@ -600,6 +600,8 @@ function runScenario(cfg) {
     },
     createElement(tag) { return mkNode(tag); },
   };
+  global.setTimeout = () => 1;
+  global.clearTimeout = () => {};
   let fetchIdx = 0;
   const fetchHandlers = cfg.fetchHandlers || [];
   global.fetch = (url, opts) => {
@@ -1017,6 +1019,282 @@ function runScenario(cfg) {
         self.assertEqual(ee["states"], ["管理员暂未发布公告。"])
         self.assertEqual(ee["dialogMeta"], "共 0 条 · 按日期排序")
         self.assertEqual(len(ee["fetchCalls"]), 2)
+
+    def test_modal_script_self_polls_without_notif_bar_and_defers_popover_while_open(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to execute ANNOUNCEMENT_MODAL_SCRIPT self-poll test")
+        harness = r"""
+const fs = require('fs');
+const scriptSrc = fs.readFileSync(0, 'utf8');
+
+function makeClassList(el) {
+  return {
+    add(...names) {
+      const cur = new Set(String(el.className || '').split(/\s+/).filter(Boolean));
+      names.forEach((n) => cur.add(n));
+      el.className = Array.from(cur).join(' ');
+    },
+    remove(...names) {
+      const cur = new Set(String(el.className || '').split(/\s+/).filter(Boolean));
+      names.forEach((n) => cur.delete(n));
+      el.className = Array.from(cur).join(' ');
+    },
+    contains(n) { return String(el.className || '').split(/\s+/).includes(n); },
+    toggle(n, force) {
+      const on = force === undefined ? !this.contains(n) : Boolean(force);
+      if (on) this.add(n); else this.remove(n);
+      return on;
+    },
+  };
+}
+
+function mkNode(tag, attrs) {
+  const listeners = {};
+  const node = {
+    tagName: String(tag || 'div').toUpperCase(),
+    attributes: Object.assign({}, attrs || {}),
+    dataset: {},
+    children: [],
+    parentNode: null,
+    id: (attrs && attrs.id) || '',
+    className: (attrs && attrs.class) || '',
+    textContent: '',
+    title: '',
+    hidden: Boolean(attrs && 'hidden' in attrs),
+    open: false,
+    get firstChild() { return this.children[0] || null; },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === 'open') this.open = true; },
+    removeAttribute(k) { delete this.attributes[k]; if (k === 'open') this.open = false; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, payload) { (listeners[ev] || []).forEach((fn) => fn(payload || { target: this })); },
+    click() { this.dispatch('click', { target: this, preventDefault() {} }); },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); c.parentNode = null; return c; },
+    showModal() { this.open = true; this.attributes.open = ''; },
+    close() { this.open = false; delete this.attributes.open; this.dispatch('close', { target: this }); },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const ch of n.children) {
+          const match = sel.startsWith('.') ? ch.classList.contains(sel.slice(1)) : (sel.startsWith('#') ? ch.id === sel.slice(1) : ch.tagName.toLowerCase() === sel.toLowerCase());
+          if (match) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    },
+  };
+  node.classList = makeClassList(node);
+  return node;
+}
+
+const nowDate = new Date();
+const todayStr = String(nowDate.getFullYear()) + '-' + String(nowDate.getMonth() + 1).padStart(2, '0') + '-' + String(nowDate.getDate()).padStart(2, '0');
+
+async function runCase(opts) {
+  let fakeNow = 200000;
+  const origNow = Date.now;
+  Date.now = () => fakeNow;
+
+  const body = mkNode('body');
+  const btn = mkNode('button', {
+    id: 'dashboard-ann-btn',
+    class: 'ann-bell-btn',
+    'data-feed-url': '/dashboard/announcements/feed',
+    'data-read-url': '/dashboard/announcements/read',
+    'data-status-url': '/dashboard/announcements/status',
+    'data-unread': '0',
+    'data-total': '1',
+    'data-latest-seq': '1',
+    'data-auto-open': '0',
+    'data-user': 'lib_draft',
+  });
+  btn.focus = () => {};
+  const dot = mkNode('span', { id: 'dashboard-ann-dot', class: 'ann-bell-dot', hidden: '' });
+  const pop = mkNode('div', { id: 'dashboard-ann-popover', class: 'ann-bell-popover', hidden: '' });
+  const popOpen = mkNode('button', { id: 'dashboard-ann-popover-open' });
+  const popTitle = mkNode('span', { id: 'dashboard-ann-popover-title' });
+  const popSub = mkNode('span', { id: 'dashboard-ann-popover-sub' });
+  const popClose = mkNode('button', { id: 'dashboard-ann-popover-close' });
+  popOpen.appendChild(popTitle); popOpen.appendChild(popSub);
+  pop.appendChild(popOpen); pop.appendChild(popClose);
+  body.appendChild(btn); body.appendChild(pop);
+  const elems = {
+    'dashboard-ann-btn': btn,
+    'dashboard-ann-dot': dot,
+    'dashboard-ann-popover': pop,
+    'dashboard-ann-popover-open': popOpen,
+    'dashboard-ann-popover-title': popTitle,
+    'dashboard-ann-popover-sub': popSub,
+    'dashboard-ann-popover-close': popClose,
+  };
+  if (opts.hasNotifBar) elems['dashboard-notif-bar'] = mkNode('div', { id: 'dashboard-notif-bar' });
+
+  const storage = { 'library_dashboard_ann_daily_shown_v1:lib_draft': todayStr };
+  const winListeners = {};
+  const docListeners = {};
+  const fetchCalls = [];
+  let timerFn = null;
+  let timerMs = null;
+
+  global.AbortController = function() { this.signal = { aborted: false }; this.abort = () => {}; };
+  global.window = {
+    AbortController: global.AbortController,
+    localStorage: {
+      getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
+      setItem(k, v) { storage[k] = String(v); },
+    },
+    location: { href: 'https://dashboard.example/dashboard/presets', pathname: '/dashboard/presets', search: '', hash: '' },
+    history: { replaceState() {} },
+    addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+    dispatchEvent(ev) { (winListeners[ev.type] || []).forEach((fn) => fn(ev)); },
+  };
+  global.document = {
+    body,
+    hidden: false,
+    contains() { return true; },
+    getElementById(id) { return elems[id] || body.querySelector('#' + id); },
+    createElement(tag) { return mkNode(tag); },
+    addEventListener(ev, fn) { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+  };
+  global.setTimeout = (fn, ms) => { timerFn = fn; timerMs = ms; return 1; };
+  global.clearTimeout = () => {};
+  let fIdx = 0;
+  const responses = opts.responses || [];
+  global.fetch = (url) => {
+    fetchCalls.push(url);
+    const resp = responses[fIdx++] || { total: 1, unread_count: 0, latest_seq: 1, latest_id: null, latest_title: '' };
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(resp) });
+  };
+
+  eval(scriptSrc);
+  async function flush() { for (let i = 0; i < 16; i++) await Promise.resolve(); }
+  await flush();
+
+  const res = await opts.run({
+    btn, dot, pop, popTitle, popSub, body, storage, fetchCalls, winListeners, docListeners,
+    getTimer: () => ({ fn: timerFn, ms: timerMs }),
+    advanceNow: (ms) => { fakeNow += ms; },
+    flush,
+  });
+  Date.now = origNow;
+  return res;
+}
+
+(async () => {
+  // Case 1: No #dashboard-notif-bar -> self-polls /dashboard/announcements/status on 5s timer & window.focus!
+  const noNotifBar = await runCase({
+    hasNotifBar: false,
+    responses: [
+      { total: 2, unread_count: 1, latest_seq: 2, latest_id: 22, latest_title: '编目部新规通知' },
+      { total: 3, unread_count: 2, latest_seq: 3, latest_id: 33, latest_title: '二次窗口聚焦检测' },
+    ],
+    run: async ({ dot, pop, popTitle, popSub, fetchCalls, winListeners, getTimer, advanceNow, flush }) => {
+      const firstTimer = getTimer();
+      const beforePollDot = dot.hidden;
+      if (firstTimer.fn) firstTimer.fn();
+      await flush();
+      const afterTimer = {
+        dotHidden: dot.hidden,
+        popHidden: pop.hidden,
+        popTitle: popTitle.textContent,
+        popSub: popSub.textContent,
+        urls: fetchCalls.slice(),
+      };
+      advanceNow(2000);
+      (winListeners['focus'] || []).forEach((fn) => fn());
+      await flush();
+      return {
+        firstTimerMs: firstTimer.ms,
+        beforePollDot,
+        afterTimer,
+        afterFocus: {
+          dotHidden: dot.hidden,
+          popHidden: pop.hidden,
+          popTitle: popTitle.textContent,
+          popSub: popSub.textContent,
+          urls: fetchCalls.slice(),
+        },
+      };
+    },
+  });
+
+  // Case 2: New announcement arrives while modal is open -> closing modal displays pending popover!
+  const whileOpen = await runCase({
+    hasNotifBar: true,
+    responses: [
+      { total: 1, unread_count: 0, latest_seq: 1, items: [{ announcement_id: 1, publish_seq: 1, title: '旧公告', content: '旧内容', is_pinned: false, is_unread: false, sender_name: '管理员', published_at_utc8: '2026-12-05 10:00' }] },
+    ],
+    run: async ({ btn, dot, pop, popTitle, popSub, body, winListeners, flush }) => {
+      btn.click();
+      await flush();
+      const dlg = body.querySelector('#dashboard-ann-dialog');
+      // New announcement arrives while modal is open
+      global.window.dispatchEvent({
+        type: 'dashboard:announcement-state',
+        detail: { unreadCount: 1, totalCount: 2, latestSeq: 2, hasNew: true, latestTitle: '弹窗期间新公告', latestId: 2 },
+      });
+      const duringOpen = { dlgOpen: dlg.open, dotHidden: dot.hidden, popHidden: pop.hidden };
+      dlg.close();
+      const afterClose = { dlgOpen: dlg.open, dotHidden: dot.hidden, popHidden: pop.hidden, popTitle: popTitle.textContent, popSub: popSub.textContent };
+      return { duringOpen, afterClose };
+    },
+  });
+
+  // Case 3: Cross-tab state sync via localStorage updates inactive/active sibling tab immediately!
+  const crossTab = await runCase({
+    hasNotifBar: true,
+    run: async ({ dot, pop, popTitle, popSub, storage, winListeners }) => {
+      const key = 'library_dashboard_ann_state_v1:lib_draft';
+      const val = JSON.stringify({ unreadCount: 1, totalCount: 2, latestSeq: 2, latestTitle: '跨标签即时弹窗', latestId: 99 });
+      storage[key] = val;
+      global.window.dispatchEvent({ type: 'storage', key, newValue: val });
+      return { dotHidden: dot.hidden, popHidden: pop.hidden, popTitle: popTitle.textContent, popSub: popSub.textContent };
+    },
+  });
+
+  console.log(JSON.stringify({ noNotifBar, whileOpen, crossTab }));
+})();
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=ANNOUNCEMENT_MODAL_SCRIPT,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout)
+
+        nb = out["noNotifBar"]
+        self.assertEqual(nb["firstTimerMs"], 5000)
+        self.assertTrue(nb["beforePollDot"])
+        self.assertFalse(nb["afterTimer"]["dotHidden"])
+        self.assertFalse(nb["afterTimer"]["popHidden"])
+        self.assertEqual(nb["afterTimer"]["popTitle"], "有新的公告")
+        self.assertEqual(nb["afterTimer"]["popSub"], "编目部新规通知")
+        self.assertEqual(nb["afterTimer"]["urls"], ["/dashboard/announcements/status"])
+        self.assertEqual(nb["afterFocus"]["popTitle"], "有 2 条新公告")
+        self.assertEqual(nb["afterFocus"]["popSub"], "二次窗口聚焦检测")
+        self.assertEqual(nb["afterFocus"]["urls"], ["/dashboard/announcements/status", "/dashboard/announcements/status"])
+
+        wo = out["whileOpen"]
+        self.assertTrue(wo["duringOpen"]["dlgOpen"])
+        self.assertFalse(wo["duringOpen"]["dotHidden"])
+        self.assertTrue(wo["duringOpen"]["popHidden"])
+        self.assertFalse(wo["afterClose"]["dlgOpen"])
+        self.assertFalse(wo["afterClose"]["popHidden"])
+        self.assertEqual(wo["afterClose"]["popTitle"], "有新的公告")
+        self.assertEqual(wo["afterClose"]["popSub"], "弹窗期间新公告")
+
+        ct = out["crossTab"]
+        self.assertFalse(ct["dotHidden"])
+        self.assertFalse(ct["popHidden"])
+        self.assertEqual(ct["popTitle"], "有新的公告")
+        self.assertEqual(ct["popSub"], "跨标签即时弹窗")
 
 
 class AnnouncementsCssCraftTests(unittest.TestCase):
