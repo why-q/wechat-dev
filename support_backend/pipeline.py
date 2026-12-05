@@ -26,6 +26,7 @@ from .filters import (
     GREETING_REPLY,
     classify_message,
 )
+from .media import MediaValidationError, validate_image_bytes
 from .runtime_logs import (
     format_exception_detail,
     log_debug,
@@ -37,6 +38,8 @@ from .runtime_logs import (
 from .shared import safe_errmsg as _safe_errmsg, safe_token
 
 SendTextFn = Callable[[str, str], dict[str, Any]]
+FetchMediaFn = Callable[[str, str], bytes]
+SendImageFn = Callable[[str, bytes, str, str], dict[str, Any]]
 BatchFlushedHook = Callable[[FlushOutcome], Awaitable[Any] | Any]
 CommitHandlerHook = Callable[[FlushOutcome, Any], Awaitable[None] | None]
 OnPurgeHook = Callable[[], Awaitable[Any] | Any]
@@ -57,6 +60,8 @@ class SupportPipeline:
         store: SupportStore,
         *,
         send_text_fn: SendTextFn | None = None,
+        fetch_media_fn: FetchMediaFn | None = None,
+        send_image_fn: SendImageFn | None = None,
         auto_reply_enabled: bool = False,
         auto_reply_allowlist: Iterable[str] | None = None,
         gray_enroll_keyword: str = DEFAULT_GRAY_ENROLL_KEYWORD,
@@ -76,6 +81,8 @@ class SupportPipeline:
     ) -> None:
         self.store = store
         self.send_text_fn = send_text_fn
+        self.fetch_media_fn = fetch_media_fn
+        self.send_image_fn = send_image_fn
         self.auto_reply_enabled = auto_reply_enabled
         self.auto_reply_allowlist: frozenset[str] = (
             frozenset(item.strip() for item in auto_reply_allowlist if isinstance(item, str) and item.strip())
@@ -588,6 +595,14 @@ class SupportPipeline:
         if result.duplicate:
             return
 
+        if result.pending_media_attachment_id is not None:
+            await self._download_inbound_media(
+                result.pending_media_attachment_id,
+                result.pending_media_wechat_id,
+                result.pending_media_pic_url,
+                seq=result.seq,
+            )
+
         category = result.filter_decision.category
         account_id = payload.get("to_user") if isinstance(payload.get("to_user"), str) else "default"
         reader_id = payload.get("from_user") if isinstance(payload.get("from_user"), str) else ""
@@ -704,6 +719,88 @@ class SupportPipeline:
                     detail={"queued_behind_batch_id": result.queued_behind_batch_id},
                     store=self.store,
                 )
+
+    async def _download_inbound_media(
+        self,
+        attachment_id: int,
+        wechat_media_id: str,
+        pic_url: str,
+        *,
+        seq: int | None = None,
+    ) -> None:
+        """Download and locally persist an inbound image attachment without raising."""
+        media_store = getattr(self.store, "media_store", None)
+        if self.fetch_media_fn is None or media_store is None:
+            try:
+                await asyncio.to_thread(
+                    self.store.update_media_attachment_fetched,
+                    attachment_id,
+                    status="failed",
+                    error="media_fetch_unavailable",
+                )
+            except Exception:
+                pass
+            return
+
+        try:
+            raw_bytes = await asyncio.to_thread(self.fetch_media_fn, wechat_media_id, pic_url)
+            stored = await asyncio.to_thread(media_store.save_bytes, raw_bytes)
+            await asyncio.to_thread(
+                self.store.update_media_attachment_fetched,
+                attachment_id,
+                status="ready",
+                mime_type=stored.mime_type,
+                byte_size=stored.byte_size,
+                storage_name=stored.storage_name,
+                sha256=stored.sha256,
+                error="",
+            )
+            log_info(
+                "pipeline",
+                "media.inbound_saved",
+                f"入站图片已下载并持久化（attachment #{attachment_id}，{stored.mime_type}，{stored.byte_size}B）",
+                flow_stage="入站媒体 → 本地持久化",
+                seq=seq,
+                detail={
+                    "attachment_id": attachment_id,
+                    "mime_type": stored.mime_type,
+                    "byte_size": stored.byte_size,
+                    "is_gif": stored.is_gif,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+        except Exception as exc:
+            err_code = str(exc) if isinstance(exc, MediaValidationError) else type(exc).__name__
+            try:
+                await asyncio.to_thread(
+                    self.store.update_media_attachment_fetched,
+                    attachment_id,
+                    status="failed",
+                    error=err_code,
+                )
+            except Exception:
+                pass
+            log_warning(
+                "pipeline",
+                "media.inbound_failed",
+                f"入站图片下载或校验失败（attachment #{attachment_id}：{err_code}）",
+                flow_stage="入站媒体 → 下载失败",
+                seq=seq,
+                detail={
+                    **format_exception_detail(exc),
+                    "attachment_id": attachment_id,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+            _LOGGER.warning(
+                "Inbound media fetch failed: attachment_id=%d seq=%s reason=%s",
+                attachment_id,
+                seq if seq is not None else "-",
+                err_code,
+                extra={"_runtime_log_recorded": True},
+            )
 
     async def flush_due_now(self) -> list[FlushOutcome]:
         """Flush all open debounce batches whose deadline has arrived and run downstream hooks."""
@@ -1510,6 +1607,348 @@ class SupportPipeline:
             "errcode": errcode,
             "errmsg": errmsg,
             "duration_ms": duration_ms,
+        }
+
+    async def deliver_staff_image_reply(
+        self,
+        *,
+        account_id: str,
+        reader_id: str,
+        trigger_ref_id: int | None,
+        image_bytes: bytes,
+        filename: str = "reply.png",
+        operator_username: str = "",
+        trigger_kind: str = "staff_dashboard_reply",
+        seq: int | None = None,
+        case_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Validate, deliver via WeChat custom/send image API, and locally persist a staff image reply."""
+        resolved_case_id = (
+            case_id
+            if type(case_id) is int
+            else (
+                trigger_ref_id
+                if trigger_kind == "staff_case_reply" and type(trigger_ref_id) is int
+                else None
+            )
+        )
+        resolved_seq = (
+            seq
+            if type(seq) is int
+            else (
+                trigger_ref_id
+                if trigger_kind == "staff_dashboard_reply" and type(trigger_ref_id) is int
+                else None
+            )
+        )
+        reader_hash = mask_reader_id(reader_id)
+
+        try:
+            mime_type, _ext = validate_image_bytes(image_bytes, outbound_wechat_only=True)
+        except MediaValidationError as exc:
+            return {
+                "ok": False,
+                "errcode": None,
+                "errmsg": str(exc),
+                "reply_id": None,
+                "attachment_id": None,
+            }
+
+        if self.send_image_fn is None:
+            reply_id = self.store.record_outbound_reply(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_kind=trigger_kind,
+                trigger_ref_id=trigger_ref_id,
+                content="[图片回复]",
+                delivery_mode="direct_https",
+                status="failed",
+                errmsg="send_client_unavailable",
+                operator_username=operator_username,
+                msg_type="image",
+            )
+            log_error(
+                "outbound",
+                "outbound.failed",
+                "馆员图片回复发送失败：微信图片发送客户端未就绪",
+                flow_stage="微信出站 → 发送异常",
+                seq=resolved_seq,
+                case_id=resolved_case_id,
+                reply_id=reply_id,
+                detail={
+                    "reason": "send_client_unavailable",
+                    "msg_type": "image",
+                    "trigger_kind": trigger_kind,
+                    "operator": operator_username or "-",
+                    "byte_size": len(image_bytes),
+                    "mime_type": mime_type,
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+            )
+            return {
+                "ok": False,
+                "reply_id": reply_id,
+                "attachment_id": None,
+                "errcode": None,
+                "errmsg": "send_client_unavailable",
+            }
+
+        try:
+            raw_result = await asyncio.to_thread(
+                self.send_image_fn, reader_id, image_bytes, filename, mime_type
+            )
+            result = raw_result if isinstance(raw_result, dict) else {}
+        except Exception as exc:
+            reply_id = self.store.record_outbound_reply(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_kind=trigger_kind,
+                trigger_ref_id=trigger_ref_id,
+                content="[图片回复]",
+                delivery_mode="direct_https",
+                status="failed",
+                errmsg=type(exc).__name__,
+                operator_username=operator_username,
+                msg_type="image",
+            )
+            log_error(
+                "outbound",
+                "outbound.failed",
+                f"馆员图片回复微信发送异常：{type(exc).__name__}",
+                flow_stage="微信出站 → 发送异常",
+                seq=resolved_seq,
+                case_id=resolved_case_id,
+                reply_id=reply_id,
+                detail={
+                    **format_exception_detail(exc),
+                    "msg_type": "image",
+                    "trigger_kind": trigger_kind,
+                    "operator": operator_username or "-",
+                    "byte_size": len(image_bytes),
+                    "mime_type": mime_type,
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+            _LOGGER.warning(
+                "Staff image reply failed: reply_id=%d ref_id=%s reason=%s",
+                reply_id,
+                trigger_ref_id if trigger_ref_id is not None else "-",
+                type(exc).__name__,
+                extra={"_runtime_log_recorded": True},
+            )
+            return {
+                "ok": False,
+                "reply_id": reply_id,
+                "attachment_id": None,
+                "errcode": None,
+                "errmsg": type(exc).__name__,
+            }
+
+        ok = bool(result.get("ok"))
+        errcode = result.get("errcode") if type(result.get("errcode")) is int else None
+        errmsg = _safe_errmsg(result.get("errmsg"))
+        duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
+        delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
+        wechat_media_id = (
+            str(result.get("media_id") or "").strip()
+            if isinstance(result.get("media_id"), str)
+            else ""
+        )
+
+        attachment_id: int | None = None
+        media_store = getattr(self.store, "media_store", None)
+        if ok and media_store is not None:
+            try:
+                stored = await asyncio.to_thread(
+                    media_store.save_bytes,
+                    image_bytes,
+                    outbound_wechat_only=True,
+                )
+                attachment_id = await asyncio.to_thread(
+                    self.store.create_outbound_image_attachment,
+                    account_id=account_id,
+                    reader_id=reader_id,
+                    mime_type=stored.mime_type,
+                    byte_size=stored.byte_size,
+                    storage_name=stored.storage_name,
+                    sha256=stored.sha256,
+                    wechat_media_id=wechat_media_id,
+                    case_id=resolved_case_id,
+                    fetch_status="ready",
+                )
+            except Exception as exc:
+                log_warning(
+                    "outbound",
+                    "media.outbound_save_failed",
+                    f"馆员图片回复已送达微信，但本地留存失败：{type(exc).__name__}",
+                    flow_stage="馆员图片回复 → 本地留存异常",
+                    seq=resolved_seq,
+                    case_id=resolved_case_id,
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
+
+        reply_id = self.store.record_outbound_reply(
+            account_id=account_id,
+            reader_id=reader_id,
+            trigger_kind=trigger_kind,
+            trigger_ref_id=trigger_ref_id,
+            content="[图片回复]",
+            delivery_mode=delivery_mode,
+            status="sent" if ok else "failed",
+            errcode=errcode,
+            errmsg=errmsg,
+            duration_ms=duration_ms,
+            operator_username=operator_username,
+            msg_type="image",
+            attachment_id=attachment_id,
+        )
+        if ok:
+            log_info(
+                "outbound",
+                "outbound.sent",
+                f"馆员图片回复微信出站成功（reply #{reply_id}）",
+                flow_stage="馆员直复 → 微信图片出站成功",
+                seq=resolved_seq,
+                case_id=resolved_case_id,
+                reply_id=reply_id,
+                duration_ms=duration_ms,
+                detail={
+                    "msg_type": "image",
+                    "attachment_id": attachment_id,
+                    "mime_type": mime_type,
+                    "byte_size": len(image_bytes),
+                    "trigger_kind": trigger_kind,
+                    "delivery_mode": delivery_mode,
+                    "errcode": errcode,
+                    "operator": operator_username or "-",
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+        else:
+            log_warning(
+                "outbound",
+                "outbound.rejected",
+                f"馆员图片回复被微信接口拒收（errcode={errcode if errcode is not None else '-'}）",
+                flow_stage="微信出站 → 接口拒收",
+                seq=resolved_seq,
+                case_id=resolved_case_id,
+                reply_id=reply_id,
+                duration_ms=duration_ms,
+                detail={
+                    "msg_type": "image",
+                    "errcode": errcode,
+                    "errmsg": errmsg or "-",
+                    "trigger_kind": trigger_kind,
+                    "delivery_mode": delivery_mode,
+                    "operator": operator_username or "-",
+                    "byte_size": len(image_bytes),
+                    "mime_type": mime_type,
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+        _LOGGER.info(
+            "Staff image reply finished: reply_id=%d attachment_id=%s ref_id=%s ok=%s errcode=%s duration_ms=%s",
+            reply_id,
+            attachment_id if attachment_id is not None else "-",
+            trigger_ref_id if trigger_ref_id is not None else "-",
+            str(ok).lower(),
+            errcode if errcode is not None else "-",
+            duration_ms if duration_ms is not None else "-",
+            extra={"_runtime_log_recorded": True},
+        )
+        return {
+            "ok": ok,
+            "reply_id": reply_id,
+            "attachment_id": attachment_id,
+            "errcode": errcode,
+            "errmsg": errmsg,
+            "duration_ms": duration_ms,
+        }
+
+    async def deliver_staff_multimodal_reply(
+        self,
+        *,
+        account_id: str,
+        reader_id: str,
+        trigger_ref_id: int | None,
+        text: str = "",
+        image_bytes: bytes | None = None,
+        image_filename: str = "reply.png",
+        operator_username: str = "",
+        trigger_kind: str = "staff_dashboard_reply",
+        seq: int | None = None,
+        case_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Deliver an optional staff text message followed by an optional staff image message."""
+        clean_text = (text or "").strip()
+        has_text = bool(clean_text)
+        has_image = image_bytes is not None
+        if not has_text and not has_image:
+            return {
+                "ok": False,
+                "partial_sent": False,
+                "sent_count": 0,
+                "text_result": None,
+                "image_result": None,
+                "errmsg": "empty_reply",
+            }
+
+        text_result: dict[str, Any] | None = None
+        image_result: dict[str, Any] | None = None
+
+        if has_text:
+            text_result = await self.deliver_staff_reply(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_ref_id=trigger_ref_id,
+                content=clean_text,
+                operator_username=operator_username,
+                trigger_kind=trigger_kind,
+                seq=seq,
+                case_id=case_id,
+            )
+        if has_image:
+            assert image_bytes is not None
+            image_result = await self.deliver_staff_image_reply(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_ref_id=trigger_ref_id,
+                image_bytes=image_bytes,
+                filename=image_filename,
+                operator_username=operator_username,
+                trigger_kind=trigger_kind,
+                seq=seq,
+                case_id=case_id,
+            )
+
+        expected_count = (1 if has_text else 0) + (1 if has_image else 0)
+        sent_count = (
+            (1 if (text_result is not None and text_result.get("ok")) else 0)
+            + (1 if (image_result is not None and image_result.get("ok")) else 0)
+        )
+        ok = sent_count == expected_count and expected_count > 0
+        partial_sent = 0 < sent_count < expected_count
+        errs: list[str] = []
+        if text_result is not None and not text_result.get("ok"):
+            errs.append(str(text_result.get("errmsg") or "text_send_failed"))
+        if image_result is not None and not image_result.get("ok"):
+            errs.append(str(image_result.get("errmsg") or "image_send_failed"))
+        return {
+            "ok": ok,
+            "partial_sent": partial_sent,
+            "sent_count": sent_count,
+            "text_result": text_result,
+            "image_result": image_result,
+            "errmsg": "; ".join(e for e in errs if e),
         }
 
     async def deliver_shadow_reply(

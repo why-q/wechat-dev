@@ -47,6 +47,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ClarificationSnapshot": (".schema", "ClarificationSnapshot"),
     "FlushOutcome": (".schema", "FlushOutcome"),
     "IngestResult": (".schema", "IngestResult"),
+    "MediaAttachmentSnapshot": (".schema", "MediaAttachmentSnapshot"),
     "ServiceHealthCheckSnapshot": (".schema", "ServiceHealthCheckSnapshot"),
     "StaffCaseSnapshot": (".schema", "StaffCaseSnapshot"),
     "SystemLogSnapshot": (".schema", "SystemLogSnapshot"),

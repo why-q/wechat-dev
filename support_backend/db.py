@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -39,6 +40,16 @@ from .learned_rules import (
     normalize_learned_pattern,
     validate_regex_pattern,
 )
+from .media import (
+    DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
+    MediaStore,
+    extract_image_metadata,
+    extract_link_metadata,
+    format_link_context_text,
+    format_link_display_summary,
+    parse_link_metadata_json,
+    serialize_link_metadata,
+)
 from .notifications import (
     build_announcement_target_url,
     build_case_target_url,
@@ -56,6 +67,7 @@ from .schema import (
     ClarificationSnapshot,
     FlushOutcome,
     IngestResult,
+    MediaAttachmentSnapshot,
     ServiceHealthCheckSnapshot,
     StaffCaseSnapshot,
     SystemLogSnapshot,
@@ -84,6 +96,7 @@ ANNOUNCEMENT_TITLE_MAX_LEN = 120
 ANNOUNCEMENT_CONTENT_MAX_LEN = 4000
 # FK-safe child-before-parent deletion order for clearing operational conversation & triage history.
 OPERATIONAL_HISTORY_TABLES: tuple[str, ...] = (
+    "media_attachments",
     "triage_feedback",
     "triage_runs",
     "clarification_states",
@@ -299,6 +312,9 @@ class SupportStore:
         clock: Callable[[], float] = time.time,
         same_case_matcher: SameCaseMatcher = _default_same_case_adapter,
         defer_case_routing_to_triage: bool = False,
+        context_media_window_seconds: float = DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
+        replied_continuity_window_seconds: float = DEFAULT_AUTO_CLOSE_REPLIED_SECONDS,
+        media_store: MediaStore | None = None,
     ) -> None:
         if quiet_seconds <= 0:
             raise ValueError("quiet_seconds must be positive")
@@ -313,6 +329,13 @@ class SupportStore:
         self.max_preempts = int(max_preempts)
         self.retention_seconds = float(retention_seconds)
         self.defer_case_routing_to_triage = bool(defer_case_routing_to_triage)
+        self.context_media_window_seconds = max(0.0, float(context_media_window_seconds))
+        self.replied_continuity_window_seconds = max(0.0, float(replied_continuity_window_seconds))
+        self.media_store: MediaStore | None = (
+            media_store
+            if media_store is not None
+            else (MediaStore(self.db_path.parent / "media") if str(self.db_path) != ":memory:" else None)
+        )
         self._clock = clock
         self._same_case_matcher = same_case_matcher
         self._lock = threading.RLock()
@@ -389,6 +412,10 @@ class SupportStore:
                 str(row["name"])
                 for row in self._conn.execute("PRAGMA table_info(triage_runs)").fetchall()
             }
+            inbound_cols = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(inbound_events)").fetchall()
+            }
             with self._conn:
                 if "generation" not in existing_cols:
                     self._conn.execute(
@@ -410,14 +437,44 @@ class SupportStore:
                     self._conn.execute(
                         "ALTER TABLE staff_case_messages ADD COLUMN operator_username TEXT NOT NULL DEFAULT ''"
                     )
+                if "attachment_id" not in case_msg_cols:
+                    self._conn.execute(
+                        "ALTER TABLE staff_case_messages ADD COLUMN attachment_id INTEGER"
+                    )
+                if "link_meta_json" not in case_msg_cols:
+                    self._conn.execute(
+                        "ALTER TABLE staff_case_messages ADD COLUMN link_meta_json TEXT NOT NULL DEFAULT ''"
+                    )
                 if "operator_username" not in outbound_cols:
                     self._conn.execute(
                         "ALTER TABLE outbound_replies ADD COLUMN operator_username TEXT NOT NULL DEFAULT ''"
+                    )
+                if "msg_type" not in outbound_cols:
+                    self._conn.execute(
+                        "ALTER TABLE outbound_replies ADD COLUMN msg_type TEXT NOT NULL DEFAULT 'text'"
+                    )
+                if "attachment_id" not in outbound_cols:
+                    self._conn.execute(
+                        "ALTER TABLE outbound_replies ADD COLUMN attachment_id INTEGER"
                     )
                 if "learned_rule_id" not in triage_cols:
                     self._conn.execute(
                         "ALTER TABLE triage_runs ADD COLUMN learned_rule_id INTEGER"
                     )
+                if "link_meta_json" not in inbound_cols:
+                    self._conn.execute(
+                        "ALTER TABLE inbound_events ADD COLUMN link_meta_json TEXT NOT NULL DEFAULT ''"
+                    )
+                if "context_consumed_at_epoch" not in inbound_cols:
+                    self._conn.execute(
+                        "ALTER TABLE inbound_events ADD COLUMN context_consumed_at_epoch REAL"
+                    )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_inbound_pending_context
+                    ON inbound_events(account_id, reader_id, context_consumed_at_epoch, received_at_epoch);
+                    """
+                )
                 self._conn.execute("DROP INDEX IF EXISTS idx_merge_open_reader;")
                 self._conn.execute(
                     """
@@ -598,6 +655,24 @@ class SupportStore:
             now_utc = _utc_iso(now_epoch)
             expires_at = now_epoch + self.retention_seconds if self.retention_seconds > 0 else None
             content_raw = _coerce_str(payload.get("content"))
+            raw_body = _coerce_str(payload.get("raw_body"))
+            link_meta = extract_link_metadata(
+                msg_type=msg_type,
+                content=content_raw,
+                raw_body=raw_body,
+                payload=payload,
+            )
+            image_meta = extract_image_metadata(
+                msg_type=msg_type,
+                raw_body=raw_body,
+                payload=payload,
+            )
+            link_meta_json = serialize_link_metadata(link_meta)
+            stored_content = (
+                format_link_display_summary(link_meta)
+                if msg_type == "link" and not content_raw.strip() and link_meta is not None
+                else content_raw
+            )
 
             with self._conn:
                 cursor = self._conn.execute(
@@ -606,8 +681,8 @@ class SupportStore:
                         dedup_key, transport, received_at_epoch, received_at_utc, create_time,
                         account_id, reader_id, msg_type, event, msg_id, content,
                         filter_category, filter_reason, client_ip, wx_headers_json, raw_body,
-                        expires_at_epoch
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        expires_at_epoch, link_meta_json, context_consumed_at_epoch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                     """,
                     (
                         dedup_key,
@@ -620,13 +695,14 @@ class SupportStore:
                         msg_type,
                         event_name,
                         msg_id or None,
-                        content_raw,
+                        stored_content,
                         decision.category,
                         decision.reason,
                         client_ip,
                         _coerce_headers_json(payload.get("wx_headers")),
-                        _coerce_str(payload.get("raw_body")),
+                        raw_body,
                         expires_at,
+                        link_meta_json,
                     ),
                 )
                 seq = int(cursor.lastrowid)
@@ -641,12 +717,16 @@ class SupportStore:
                         (day_utc8,),
                     )
 
+                effective_decision = decision
                 batch_snapshot: BatchSnapshot | None = None
                 feedback_id: int | None = None
                 staff_case_id: int | None = None
                 preempted_batch_id: int | None = None
                 queued_behind_batch_id: int | None = None
                 allowlist_enrolled: bool | None = None
+                pending_media_attachment_id: int | None = None
+                pending_media_wechat_id = ""
+                pending_media_pic_url = ""
 
                 if decision.category == "invalid" and reader_id and is_reader_closing_ack(content_raw):
                     closed_ack_id = self._auto_close_replied_case_on_ack_locked(
@@ -662,6 +742,208 @@ class SupportStore:
                             "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ?",
                             (staff_case_id, seq),
                         )
+
+                elif (msg_type == "link" or decision.reason == "text_only_url") and link_meta is not None and reader_id:
+                    link_ctx = format_link_context_text(link_meta)
+                    if link_ctx:
+                        active_batch_row = self._conn.execute(
+                            """
+                            SELECT batch_id FROM merge_batches
+                            WHERE account_id = ? AND reader_id = ? AND status IN ('open', 'processing')
+                            ORDER BY batch_id DESC
+                            LIMIT 1
+                            """,
+                            (account_id, reader_id),
+                        ).fetchone()
+                        if active_batch_row is not None:
+                            if self.merge_enabled:
+                                batch_id = self._enqueue_debounce_locked(
+                                    account_id=account_id,
+                                    reader_id=reader_id,
+                                    seq=seq,
+                                    text_content=link_ctx,
+                                    now_epoch=now_epoch,
+                                )
+                            else:
+                                batch_id, preempted_batch_id, queued_behind_batch_id = (
+                                    self._enqueue_immediate_locked(
+                                        account_id=account_id,
+                                        reader_id=reader_id,
+                                        seq=seq,
+                                        text_content=link_ctx,
+                                        now_epoch=now_epoch,
+                                    )
+                                )
+                            self._conn.execute(
+                                """
+                                UPDATE inbound_events
+                                SET filter_category = 'question',
+                                    filter_reason = 'context_link_batch',
+                                    context_consumed_at_epoch = ?
+                                WHERE seq = ?
+                                """,
+                                (now_epoch, seq),
+                            )
+                            batch_snapshot = self.get_batch(batch_id)
+                            effective_decision = FilterDecision(
+                                category="question",
+                                reason="context_link_batch",
+                                normalized_text=link_ctx,
+                            )
+                        else:
+                            active_clarify_row = self._conn.execute(
+                                """
+                                SELECT clarify_id FROM clarification_states
+                                WHERE account_id = ? AND reader_id = ?
+                                  AND status = 'awaiting_reply'
+                                  AND expires_at_epoch > ?
+                                ORDER BY clarify_id DESC
+                                LIMIT 1
+                                """,
+                                (account_id, reader_id, now_epoch),
+                            ).fetchone()
+                            if active_clarify_row is not None:
+                                if self.merge_enabled:
+                                    batch_id = self._enqueue_debounce_locked(
+                                        account_id=account_id,
+                                        reader_id=reader_id,
+                                        seq=seq,
+                                        text_content=link_ctx,
+                                        now_epoch=now_epoch,
+                                    )
+                                else:
+                                    batch_id, preempted_batch_id, queued_behind_batch_id = (
+                                        self._enqueue_immediate_locked(
+                                            account_id=account_id,
+                                            reader_id=reader_id,
+                                            seq=seq,
+                                            text_content=link_ctx,
+                                            now_epoch=now_epoch,
+                                        )
+                                    )
+                                self._conn.execute(
+                                    """
+                                    UPDATE inbound_events
+                                    SET filter_category = 'question',
+                                        filter_reason = 'context_link_clarify',
+                                        context_consumed_at_epoch = ?
+                                    WHERE seq = ?
+                                    """,
+                                    (now_epoch, seq),
+                                )
+                                batch_snapshot = self.get_batch(batch_id)
+                                effective_decision = FilterDecision(
+                                    category="question",
+                                    reason="context_link_clarify",
+                                    normalized_text=link_ctx,
+                                )
+                            else:
+                                active_case_id = self._find_active_staff_case_for_media_locked(
+                                    account_id=account_id,
+                                    reader_id=reader_id,
+                                    now_epoch=now_epoch,
+                                )
+                                if active_case_id is not None:
+                                    self._conn.execute(
+                                        """
+                                        INSERT INTO staff_case_messages(
+                                            case_id, event_seq, sender_role, content, link_meta_json,
+                                            created_at_epoch, created_at_utc
+                                        ) VALUES (?, ?, 'reader', ?, ?, ?, ?)
+                                        """,
+                                        (active_case_id, seq, link_ctx, link_meta_json, now_epoch, now_utc),
+                                    )
+                                    self._conn.execute(
+                                        """
+                                        UPDATE staff_cases
+                                        SET status = 'open',
+                                            latest_message = ?,
+                                            updated_at_epoch = ?,
+                                            updated_at_utc = ?
+                                        WHERE case_id = ?
+                                        """,
+                                        (link_ctx, now_epoch, now_utc, active_case_id),
+                                    )
+                                    self._conn.execute(
+                                        """
+                                        UPDATE inbound_events
+                                        SET staff_case_id = ?,
+                                            filter_reason = 'context_link_case',
+                                            context_consumed_at_epoch = ?
+                                        WHERE seq = ?
+                                        """,
+                                        (active_case_id, now_epoch, seq),
+                                    )
+                                    staff_case_id = active_case_id
+                                    effective_decision = FilterDecision(
+                                        category=decision.category,
+                                        reason="context_link_case",
+                                        normalized_text=link_ctx,
+                                    )
+
+                elif msg_type == "image" and reader_id:
+                    pending_media_wechat_id = image_meta.media_id if image_meta is not None else ""
+                    pending_media_pic_url = image_meta.pic_url if image_meta is not None else ""
+                    att_cursor = self._conn.execute(
+                        """
+                        INSERT INTO media_attachments(
+                            direction, account_id, reader_id, event_seq,
+                            wechat_media_id, source_url, fetch_status,
+                            created_at_epoch, created_at_utc, expires_at_epoch
+                        ) VALUES ('inbound', ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                        """,
+                        (
+                            account_id,
+                            reader_id,
+                            seq,
+                            pending_media_wechat_id,
+                            pending_media_pic_url,
+                            now_epoch,
+                            now_utc,
+                            expires_at,
+                        ),
+                    )
+                    pending_media_attachment_id = int(att_cursor.lastrowid)
+                    active_case_id = self._find_active_staff_case_for_media_locked(
+                        account_id=account_id,
+                        reader_id=reader_id,
+                        now_epoch=now_epoch,
+                    )
+                    if active_case_id is not None:
+                        self._conn.execute(
+                            """
+                            INSERT INTO staff_case_messages(
+                                case_id, event_seq, sender_role, content, attachment_id,
+                                created_at_epoch, created_at_utc
+                            ) VALUES (?, ?, 'reader', '[图片消息]', ?, ?, ?)
+                            """,
+                            (active_case_id, seq, pending_media_attachment_id, now_epoch, now_utc),
+                        )
+                        self._conn.execute(
+                            """
+                            UPDATE staff_cases
+                            SET status = 'open',
+                                latest_message = '[图片消息]',
+                                updated_at_epoch = ?,
+                                updated_at_utc = ?
+                            WHERE case_id = ?
+                            """,
+                            (now_epoch, now_utc, active_case_id),
+                        )
+                        self._conn.execute(
+                            "UPDATE media_attachments SET case_id = ? WHERE attachment_id = ?",
+                            (active_case_id, pending_media_attachment_id),
+                        )
+                        self._conn.execute(
+                            """
+                            UPDATE inbound_events
+                            SET staff_case_id = ?,
+                                context_consumed_at_epoch = ?
+                            WHERE seq = ?
+                            """,
+                            (active_case_id, now_epoch, seq),
+                        )
+                        staff_case_id = active_case_id
 
                 elif decision.category == "question" and reader_id:
                     if is_reader_closing_ack(content_raw):
@@ -679,12 +961,56 @@ class SupportStore:
                                 (staff_case_id, seq),
                             )
                     if staff_case_id is None:
+                        link_prefix_lines: list[str] = []
+                        consumed_ctx_seqs: list[int] = []
+                        pending_image_seqs: list[int] = []
+                        if self.context_media_window_seconds > 0:
+                            cutoff = now_epoch - self.context_media_window_seconds
+                            pending_ctx_rows = self._conn.execute(
+                                """
+                                SELECT seq, msg_type, filter_reason, link_meta_json
+                                FROM inbound_events
+                                WHERE account_id = ?
+                                  AND reader_id = ?
+                                  AND seq < ?
+                                  AND context_consumed_at_epoch IS NULL
+                                  AND batch_id IS NULL
+                                  AND staff_case_id IS NULL
+                                  AND received_at_epoch >= ?
+                                  AND (LOWER(msg_type) IN ('link', 'image') OR filter_reason = 'text_only_url')
+                                ORDER BY received_at_epoch ASC, seq ASC
+                                LIMIT 5
+                                """,
+                                (account_id, reader_id, seq, cutoff),
+                            ).fetchall()
+                            for ctx_row in pending_ctx_rows:
+                                ctx_seq = int(ctx_row["seq"])
+                                ctx_type = str(ctx_row["msg_type"] or "").strip().lower()
+                                ctx_reason = str(ctx_row["filter_reason"] or "").strip()
+                                if ctx_type == "image":
+                                    pending_image_seqs.append(ctx_seq)
+                                    consumed_ctx_seqs.append(ctx_seq)
+                                elif ctx_type == "link" or ctx_reason == "text_only_url":
+                                    parsed_ctx_meta = parse_link_metadata_json(ctx_row["link_meta_json"])
+                                    ctx_line = format_link_context_text(
+                                        parsed_ctx_meta,
+                                        prefix="读者附带链接",
+                                    )
+                                    if ctx_line:
+                                        link_prefix_lines.append(ctx_line)
+                                    consumed_ctx_seqs.append(ctx_seq)
+
+                        effective_text = (
+                            "\n".join([*link_prefix_lines, decision.normalized_text])
+                            if link_prefix_lines
+                            else decision.normalized_text
+                        )
                         if self.merge_enabled:
                             batch_id = self._enqueue_debounce_locked(
                                 account_id=account_id,
                                 reader_id=reader_id,
                                 seq=seq,
-                                text_content=decision.normalized_text,
+                                text_content=effective_text,
                                 now_epoch=now_epoch,
                             )
                         else:
@@ -693,9 +1019,27 @@ class SupportStore:
                                     account_id=account_id,
                                     reader_id=reader_id,
                                     seq=seq,
-                                    text_content=decision.normalized_text,
+                                    text_content=effective_text,
                                     now_epoch=now_epoch,
                                 )
+                            )
+                        for ctx_seq in consumed_ctx_seqs:
+                            self._conn.execute(
+                                """
+                                UPDATE inbound_events
+                                SET batch_id = ?, context_consumed_at_epoch = ?
+                                WHERE seq = ?
+                                """,
+                                (batch_id, now_epoch, ctx_seq),
+                            )
+                        for img_seq in pending_image_seqs:
+                            self._conn.execute(
+                                """
+                                UPDATE media_attachments
+                                SET batch_id = ?
+                                WHERE event_seq = ? AND batch_id IS NULL
+                                """,
+                                (batch_id, img_seq),
                             )
                         batch_snapshot = self.get_batch(batch_id)
 
@@ -734,7 +1078,7 @@ class SupportStore:
                 duplicate=False,
                 seq=seq,
                 received_at_epoch=now_epoch,
-                filter_decision=decision,
+                filter_decision=effective_decision,
                 batch=batch_snapshot,
                 feedback_id=feedback_id,
                 staff_case_id=staff_case_id,
@@ -742,6 +1086,152 @@ class SupportStore:
                 preempted_batch_id=preempted_batch_id,
                 queued_behind_batch_id=queued_behind_batch_id,
                 allowlist_enrolled=allowlist_enrolled,
+                pending_media_attachment_id=pending_media_attachment_id,
+                pending_media_wechat_id=pending_media_wechat_id,
+                pending_media_pic_url=pending_media_pic_url,
+            )
+
+    def _find_active_staff_case_for_media_locked(
+        self,
+        *,
+        account_id: str,
+        reader_id: str,
+        now_epoch: float,
+    ) -> int | None:
+        if not reader_id:
+            return None
+        acct = account_id or "default"
+        if self.replied_continuity_window_seconds > 0:
+            row = self._conn.execute(
+                """
+                SELECT case_id FROM staff_cases
+                WHERE account_id = ? AND reader_id = ?
+                  AND (
+                      status = 'open'
+                      OR (status = 'replied' AND updated_at_epoch >= ?)
+                  )
+                ORDER BY updated_at_epoch DESC, case_id DESC
+                LIMIT 1
+                """,
+                (acct, reader_id, now_epoch - self.replied_continuity_window_seconds),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                """
+                SELECT case_id FROM staff_cases
+                WHERE account_id = ? AND reader_id = ?
+                  AND status = 'open'
+                ORDER BY updated_at_epoch DESC, case_id DESC
+                LIMIT 1
+                """,
+                (acct, reader_id),
+            ).fetchone()
+        return int(row["case_id"]) if row is not None else None
+
+    def _attach_batch_context_to_case_locked(
+        self,
+        case_id: int,
+        batch_id: int,
+        now_epoch: float,
+        now_utc: str,
+    ) -> None:
+        """Auto-attach batch-linked inbound images and link cards onto a staff case thread."""
+        att_rows = self._conn.execute(
+            """
+            SELECT attachment_id, event_seq, created_at_epoch, created_at_utc
+            FROM media_attachments
+            WHERE batch_id = ? AND direction = 'inbound'
+            ORDER BY attachment_id ASC
+            """,
+            (batch_id,),
+        ).fetchall()
+        for arow in att_rows:
+            att_id = int(arow["attachment_id"])
+            ev_seq = int(arow["event_seq"]) if arow["event_seq"] is not None else None
+            self._conn.execute(
+                "UPDATE media_attachments SET case_id = ? WHERE attachment_id = ?",
+                (case_id, att_id),
+            )
+            if ev_seq is not None:
+                self._conn.execute(
+                    "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ? AND staff_case_id IS NULL",
+                    (case_id, ev_seq),
+                )
+            existing_att_msg = self._conn.execute(
+                """
+                SELECT 1 FROM staff_case_messages
+                WHERE case_id = ? AND attachment_id = ?
+                LIMIT 1
+                """,
+                (case_id, att_id),
+            ).fetchone()
+            if existing_att_msg is None:
+                att_epoch = (
+                    float(arow["created_at_epoch"])
+                    if arow["created_at_epoch"] is not None
+                    else now_epoch
+                )
+                att_utc = str(arow["created_at_utc"] or "") or now_utc
+                self._conn.execute(
+                    """
+                    INSERT INTO staff_case_messages(
+                        case_id, batch_id, event_seq, sender_role, content,
+                        attachment_id, created_at_epoch, created_at_utc
+                    ) VALUES (?, ?, ?, 'reader', '[图片消息]', ?, ?, ?)
+                    """,
+                    (case_id, batch_id, ev_seq, att_id, att_epoch, att_utc),
+                )
+
+        link_rows = self._conn.execute(
+            """
+            SELECT seq, link_meta_json, received_at_epoch, received_at_utc
+            FROM inbound_events
+            WHERE batch_id = ? AND link_meta_json <> ''
+            ORDER BY received_at_epoch ASC, seq ASC
+            """,
+            (batch_id,),
+        ).fetchall()
+        for lrow in link_rows:
+            ev_seq = int(lrow["seq"])
+            raw_link_json = str(lrow["link_meta_json"] or "").strip()
+            if not raw_link_json:
+                continue
+            self._conn.execute(
+                "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ? AND staff_case_id IS NULL",
+                (case_id, ev_seq),
+            )
+            existing_link_msg = self._conn.execute(
+                """
+                SELECT item_id, link_meta_json
+                FROM staff_case_messages
+                WHERE case_id = ? AND event_seq = ?
+                LIMIT 1
+                """,
+                (case_id, ev_seq),
+            ).fetchone()
+            if existing_link_msg is not None:
+                if not str(existing_link_msg["link_meta_json"] or "").strip():
+                    self._conn.execute(
+                        "UPDATE staff_case_messages SET link_meta_json = ? WHERE item_id = ?",
+                        (raw_link_json, int(existing_link_msg["item_id"])),
+                    )
+                continue
+            parsed_meta = parse_link_metadata_json(raw_link_json)
+            link_text = format_link_context_text(parsed_meta) or "[链接消息]"
+            ev_epoch = (
+                float(lrow["received_at_epoch"])
+                if lrow["received_at_epoch"] is not None
+                else now_epoch
+            )
+            ev_utc = str(lrow["received_at_utc"] or "") or now_utc
+            self._conn.execute(
+                """
+                INSERT INTO staff_case_messages(
+                    case_id, batch_id, event_seq, sender_role, content,
+                    link_meta_json, created_at_epoch, created_at_utc
+                ) VALUES (?, ?, ?, 'reader', ?, ?, ?, ?)
+                """,
+                (case_id, batch_id, ev_seq, link_text, raw_link_json, ev_epoch, ev_utc),
             )
 
     def _record_feedback_locked(
@@ -1366,6 +1856,9 @@ class SupportStore:
                 "UPDATE inbound_events SET staff_case_id = ? WHERE batch_id = ?",
                 (matched_case_id, batch_id),
             )
+            self._attach_batch_context_to_case_locked(
+                matched_case_id, batch_id, now_epoch, now_utc
+            )
         return True
 
     def _flush_batch_locked(self, batch_id: int, *, now_epoch: float) -> FlushOutcome | None:
@@ -1704,6 +2197,9 @@ class SupportStore:
                         "UPDATE inbound_events SET staff_case_id = ? WHERE batch_id = ?",
                         (case_id, source_batch_id),
                     )
+                    self._attach_batch_context_to_case_locked(
+                        case_id, source_batch_id, now_val, now_utc
+                    )
                 if source_event_seq is not None:
                     self._conn.execute(
                         "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ?",
@@ -1837,6 +2333,9 @@ class SupportStore:
                     self._conn.execute(
                         "UPDATE inbound_events SET staff_case_id = ? WHERE batch_id = ?",
                         (case_id, source_batch_id),
+                    )
+                    self._attach_batch_context_to_case_locked(
+                        case_id, source_batch_id, now_val, now_utc
                     )
                 elif source_event_seq is not None:
                     self._conn.execute(
@@ -2028,6 +2527,9 @@ class SupportStore:
                         "UPDATE inbound_events SET staff_case_id = ? WHERE batch_id = ?",
                         (case_id, source_batch_id),
                     )
+                    self._attach_batch_context_to_case_locked(
+                        case_id, source_batch_id, now_val, now_utc
+                    )
                 if source_event_seq is not None:
                     self._conn.execute(
                         "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ?",
@@ -2071,13 +2573,16 @@ class SupportStore:
     def mark_staff_case_replied(
         self,
         case_id: int,
-        reply_content: str,
+        reply_content: str = "",
         *,
         operator_username: str = "",
         now_epoch: float | None = None,
+        attachment_id: int | None = None,
     ) -> bool:
         """Append librarian reply and mark an open case as `replied` (handled, awaiting reader)."""
-        text = reply_content.strip()
+        text = (reply_content or "").strip()
+        if not text and attachment_id is not None:
+            text = "[图片回复]"
         if not text:
             return False
         with self._lock:
@@ -2093,10 +2598,11 @@ class SupportStore:
                 self._conn.execute(
                     """
                     INSERT INTO staff_case_messages(
-                        case_id, sender_role, content, operator_username, created_at_epoch, created_at_utc
-                    ) VALUES (?, 'staff', ?, ?, ?, ?)
+                        case_id, sender_role, content, operator_username,
+                        attachment_id, created_at_epoch, created_at_utc
+                    ) VALUES (?, 'staff', ?, ?, ?, ?, ?)
                     """,
-                    (case_id, text, operator_username.strip(), now_val, now_utc),
+                    (case_id, text, operator_username.strip(), attachment_id, now_val, now_utc),
                 )
                 self._conn.execute(
                     """
@@ -2106,6 +2612,11 @@ class SupportStore:
                     """,
                     (next_status, now_val, now_utc, case_id),
                 )
+                if attachment_id is not None:
+                    self._conn.execute(
+                        "UPDATE media_attachments SET case_id = ? WHERE attachment_id = ?",
+                        (case_id, int(attachment_id)),
+                    )
             return True
 
     def close_staff_case(
@@ -2163,7 +2674,10 @@ class SupportStore:
         duration_ms: int | None = None,
         operator_username: str = "",
         now_epoch: float | None = None,
+        msg_type: str = "text",
+        attachment_id: int | None = None,
     ) -> int:
+        clean_msg_type = (msg_type or "text").strip().lower() or "text"
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
@@ -2173,8 +2687,9 @@ class SupportStore:
                     INSERT INTO outbound_replies(
                         account_id, reader_id, trigger_kind, trigger_ref_id,
                         content, delivery_mode, status, errcode, errmsg, duration_ms,
-                        operator_username, created_at_epoch, created_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        operator_username, created_at_epoch, created_at_utc,
+                        msg_type, attachment_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         account_id or "default",
@@ -2190,9 +2705,191 @@ class SupportStore:
                         operator_username.strip(),
                         now_val,
                         now_utc,
+                        clean_msg_type,
+                        attachment_id,
+                    ),
+                )
+                reply_id = int(cursor.lastrowid)
+                if attachment_id is not None:
+                    self._conn.execute(
+                        "UPDATE media_attachments SET reply_id = ? WHERE attachment_id = ?",
+                        (reply_id, int(attachment_id)),
+                    )
+                return reply_id
+
+    # ------------------------------------------------------------------
+    # Media Attachments CRUD & Sanitized Projections
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _public_attachment_dict(row: sqlite3.Row | Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        aid = row["attachment_id"]
+        if aid is None:
+            return None
+        aid_int = int(aid)
+        mime_type = str(row["mime_type"] or "").strip()
+        return {
+            "attachment_id": aid_int,
+            "url": f"/dashboard/media/{aid_int}",
+            "mime_type": mime_type,
+            "byte_size": int(row["byte_size"] or 0),
+            "fetch_status": str(row["fetch_status"] or "pending"),
+            "is_gif": mime_type == "image/gif",
+        }
+
+    def _load_public_attachments_by_ids_locked(
+        self, attachment_ids: Iterable[int]
+    ) -> dict[int, dict[str, Any]]:
+        ids = sorted({int(aid) for aid in attachment_ids if aid is not None})
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        rows = self._conn.execute(
+            f"""
+            SELECT attachment_id, mime_type, byte_size, fetch_status
+            FROM media_attachments
+            WHERE attachment_id IN ({placeholders})
+            """,
+            ids,
+        ).fetchall()
+        out: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            proj = self._public_attachment_dict(r)
+            if proj is not None:
+                out[int(r["attachment_id"])] = proj
+        return out
+
+    def _load_public_attachments_by_event_seqs_locked(
+        self, event_seqs: Iterable[int]
+    ) -> dict[int, dict[str, Any]]:
+        seqs = sorted({int(s) for s in event_seqs if s is not None})
+        if not seqs:
+            return {}
+        placeholders = ",".join("?" for _ in seqs)
+        rows = self._conn.execute(
+            f"""
+            SELECT event_seq, attachment_id, mime_type, byte_size, fetch_status
+            FROM media_attachments
+            WHERE event_seq IN ({placeholders})
+            ORDER BY attachment_id ASC
+            """,
+            seqs,
+        ).fetchall()
+        out: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            ev_seq = r["event_seq"]
+            proj = self._public_attachment_dict(r)
+            if ev_seq is not None and proj is not None:
+                out[int(ev_seq)] = proj
+        return out
+
+    def get_media_attachment(self, attachment_id: int) -> dict[str, Any] | None:
+        """Fetch full internal metadata for one media attachment row (backend-only)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM media_attachments WHERE attachment_id = ?",
+                (int(attachment_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def update_media_attachment_fetched(
+        self,
+        attachment_id: int,
+        *,
+        status: str,
+        mime_type: str = "",
+        byte_size: int = 0,
+        storage_name: str = "",
+        sha256: str = "",
+        error: str = "",
+    ) -> None:
+        """Update fetch status and local file metadata after inbound media download completes."""
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE media_attachments
+                    SET fetch_status = ?,
+                        mime_type = ?,
+                        byte_size = ?,
+                        storage_name = ?,
+                        sha256 = ?,
+                        fetch_error = ?
+                    WHERE attachment_id = ?
+                    """,
+                    (
+                        str(status or "").strip() or "failed",
+                        str(mime_type or "").strip(),
+                        max(0, int(byte_size)),
+                        str(storage_name or "").strip(),
+                        str(sha256 or "").strip(),
+                        str(error or "").strip()[:500],
+                        int(attachment_id),
+                    ),
+                )
+
+    def create_outbound_image_attachment(
+        self,
+        *,
+        account_id: str,
+        reader_id: str,
+        mime_type: str,
+        byte_size: int,
+        storage_name: str,
+        sha256: str,
+        wechat_media_id: str = "",
+        case_id: int | None = None,
+        reply_id: int | None = None,
+        fetch_status: str = "ready",
+        now_epoch: float | None = None,
+    ) -> int:
+        """Persist metadata for a locally stored outbound staff image reply."""
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            expires_at = now_val + self.retention_seconds if self.retention_seconds > 0 else None
+            with self._conn:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO media_attachments(
+                        direction, account_id, reader_id, case_id, reply_id,
+                        wechat_media_id, mime_type, byte_size, storage_name, sha256,
+                        fetch_status, created_at_epoch, created_at_utc, expires_at_epoch
+                    ) VALUES ('outbound', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        (account_id or "default").strip() or "default",
+                        reader_id.strip() if isinstance(reader_id, str) else "",
+                        case_id,
+                        reply_id,
+                        str(wechat_media_id or "").strip()[:256],
+                        str(mime_type or "").strip(),
+                        max(0, int(byte_size)),
+                        str(storage_name or "").strip(),
+                        str(sha256 or "").strip(),
+                        str(fetch_status or "ready").strip() or "ready",
+                        now_val,
+                        now_utc,
+                        expires_at,
                     ),
                 )
                 return int(cursor.lastrowid)
+
+    def list_retained_media_storage_names(self) -> list[str]:
+        """Return sorted distinct non-empty storage names for ready media attachments."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT storage_name
+                FROM media_attachments
+                WHERE fetch_status = 'ready'
+                  AND storage_name <> ''
+                ORDER BY storage_name ASC
+                """
+            ).fetchall()
+            return [str(r["storage_name"]) for r in rows]
 
     def mark_shadow_reply_sent(
         self,
@@ -2334,7 +3031,8 @@ class SupportStore:
             rows = self._conn.execute(
                 f"""
                 SELECT ie.seq, ie.received_at_utc, ie.msg_type, ie.content,
-                       ie.filter_category, ie.account_id, ie.reader_id
+                       ie.filter_category, ie.filter_reason, ie.link_meta_json,
+                       ie.account_id, ie.reader_id
                 FROM inbound_events AS ie
                 WHERE {' AND '.join(clauses)}
                 ORDER BY ie.seq DESC
@@ -2353,7 +3051,9 @@ class SupportStore:
                        o.content,
                        o.created_at_utc,
                        o.operator_username,
-                       o.status
+                       o.status,
+                       o.msg_type,
+                       o.attachment_id
                 FROM inbound_events AS ie
                 JOIN outbound_replies AS o
                   ON o.account_id = ie.account_id
@@ -2382,15 +3082,25 @@ class SupportStore:
                 """,
                 seqs,
             ).fetchall()
-            replies_by_seq: dict[int, list[dict[str, str]]] = {}
+            inbound_att_by_seq = self._load_public_attachments_by_event_seqs_locked(seqs)
+            reply_att_by_id = self._load_public_attachments_by_ids_locked(
+                int(rrow["attachment_id"])
+                for rrow in reply_rows
+                if rrow["attachment_id"] is not None
+            )
+            replies_by_seq: dict[int, list[dict[str, Any]]] = {}
             for rrow in reply_rows:
                 ref_id = int(rrow["event_seq"])
+                rep_att_id = int(rrow["attachment_id"]) if rrow["attachment_id"] is not None else None
+                rep_att = reply_att_by_id.get(rep_att_id) if rep_att_id is not None else None
                 replies_by_seq.setdefault(ref_id, []).append(
                     {
                         "content": str(rrow["content"]),
                         "created_at_utc": str(rrow["created_at_utc"]),
                         "operator_username": str(rrow["operator_username"] or ""),
                         "status": str(rrow["status"]),
+                        "msg_type": str(rrow["msg_type"] or "text"),
+                        "attachment": dict(rep_att) if rep_att is not None else None,
                     }
                 )
 
@@ -2437,6 +3147,7 @@ class SupportStore:
                         key[0], key[1], now_epoch=now
                     )
                 auto_list = list(auto_replies_by_seq.get(seq, []))
+                inb_att = inbound_att_by_seq.get(seq)
                 results.append(
                     {
                         "seq": seq,
@@ -2444,6 +3155,9 @@ class SupportStore:
                         "msg_type": str(row["msg_type"]),
                         "content": str(row["content"]),
                         "filter_category": str(row["filter_category"]),
+                        "filter_reason": str(row["filter_reason"] or ""),
+                        "link_meta": parse_link_metadata_json(row["link_meta_json"]),
+                        "attachment": dict(inb_att) if inb_att is not None else None,
                         "reply_quota": dict(quota_cache[key]),
                         "staff_replies": list(replies_by_seq.get(seq, [])),
                         "auto_replies": auto_list,
@@ -2697,7 +3411,8 @@ class SupportStore:
             inbound_rows = self._conn.execute(
                 f"""
                 SELECT seq, received_at_epoch, received_at_utc, msg_type, content,
-                       filter_category, batch_id, staff_case_id, feedback_id
+                       filter_category, filter_reason, link_meta_json,
+                       batch_id, staff_case_id, feedback_id
                 FROM inbound_events
                 WHERE account_id = ? AND reader_id = ?
                   AND seq IN ({s_ph})
@@ -2706,6 +3421,7 @@ class SupportStore:
                 """,
                 (account_id, reader_id, *seq_list),
             ).fetchall()
+            inbound_att_by_seq = self._load_public_attachments_by_event_seqs_locked(seq_list)
 
             entries: list[dict[str, Any]] = []
             included_seqs: set[int] = set()
@@ -2725,12 +3441,16 @@ class SupportStore:
                 if bid is not None:
                     included_batch_ids.add(bid)
                     max_seq_by_batch[bid] = max(max_seq_by_batch.get(bid, 0), seq_val)
+                inb_att = inbound_att_by_seq.get(seq_val)
                 entries.append(
                     {
                         "role": "reader",
                         "seq": seq_val,
                         "msg_type": str(irow["msg_type"] or "").strip().lower(),
                         "filter_category": cat,
+                        "filter_reason": str(irow["filter_reason"] or ""),
+                        "link_meta": parse_link_metadata_json(irow["link_meta_json"]),
+                        "attachment": dict(inb_att) if inb_att is not None else None,
                         "content": safe_content,
                         "created_at_epoch": ts_epoch,
                         "created_at_utc": str(irow["received_at_utc"] or ""),
@@ -2754,6 +3474,7 @@ class SupportStore:
             case_info: dict[str, Any] | None = None
             case_rows_by_id: dict[int, dict[str, Any]] = {}
             case_msg_rows: list[sqlite3.Row] = []
+            case_msg_att_by_id: dict[int, dict[str, Any]] = {}
             if case_ids:
                 c_list = sorted(case_ids)
                 c_ph = ",".join("?" for _ in c_list)
@@ -2788,13 +3509,19 @@ class SupportStore:
                     case_msg_rows = self._conn.execute(
                         f"""
                         SELECT item_id, case_id, batch_id, event_seq, sender_role,
-                               content, operator_username, created_at_epoch, created_at_utc
+                               content, operator_username, attachment_id, link_meta_json,
+                               created_at_epoch, created_at_utc
                         FROM staff_case_messages
                         WHERE case_id IN ({vc_ph})
                         ORDER BY created_at_epoch ASC, item_id ASC
                         """,
                         tuple(valid_cids),
                     ).fetchall()
+                    case_msg_att_by_id = self._load_public_attachments_by_ids_locked(
+                        int(mrow["attachment_id"])
+                        for mrow in case_msg_rows
+                        if mrow["attachment_id"] is not None
+                    )
                     for mrow in case_msg_rows:
                         role_raw = str(mrow["sender_role"] or "").strip().lower()
                         if role_raw not in ("reader", "user"):
@@ -2808,12 +3535,18 @@ class SupportStore:
                         m_content = str(mrow["content"] or "").strip()
                         if not m_content:
                             continue
+                        m_att_id = int(mrow["attachment_id"]) if mrow["attachment_id"] is not None else None
+                        m_att = case_msg_att_by_id.get(m_att_id) if m_att_id is not None else None
+                        m_link_meta = parse_link_metadata_json(mrow["link_meta_json"])
                         entries.append(
                             {
                                 "role": "reader",
                                 "seq": m_seq,
-                                "msg_type": "text",
+                                "msg_type": "image" if m_att is not None else ("link" if m_link_meta is not None else "text"),
                                 "filter_category": "question",
+                                "filter_reason": "",
+                                "link_meta": m_link_meta,
+                                "attachment": dict(m_att) if m_att is not None else None,
                                 "content": m_content,
                                 "created_at_epoch": float(mrow["created_at_epoch"]),
                                 "created_at_utc": str(mrow["created_at_utc"] or ""),
@@ -2843,6 +3576,8 @@ class SupportStore:
                            o.delivery_mode,
                            o.status,
                            o.operator_username,
+                           o.msg_type,
+                           o.attachment_id,
                            o.created_at_epoch,
                            o.created_at_utc
                     FROM inbound_events AS ie
@@ -2865,6 +3600,7 @@ class SupportStore:
                     f"""
                     SELECT reply_id, trigger_kind, trigger_ref_id, content,
                            delivery_mode, status, operator_username,
+                           msg_type, attachment_id,
                            created_at_epoch, created_at_utc
                     FROM outbound_replies
                     WHERE account_id = ? AND reader_id = ?
@@ -2879,6 +3615,11 @@ class SupportStore:
                         auto_by_id[rid] = dict(arow)
                         auto_anchor_by_id[rid] = _anchor_seq_for_time(float(arow["created_at_epoch"]))
 
+            auto_att_by_id = self._load_public_attachments_by_ids_locked(
+                int(arow["attachment_id"])
+                for arow in auto_by_id.values()
+                if arow.get("attachment_id") is not None
+            )
             auto_trigger_keys: set[tuple[str, int | None]] = set()
             for rid, arow in sorted(auto_by_id.items()):
                 tkind = str(arow["trigger_kind"] or "").strip().lower()
@@ -2890,12 +3631,17 @@ class SupportStore:
                 content = str(arow["content"] or "").strip()
                 if not content:
                     continue
+                a_att_id = int(arow["attachment_id"]) if arow.get("attachment_id") is not None else None
+                a_att = auto_att_by_id.get(a_att_id) if a_att_id is not None else None
                 entries.append(
                     {
                         "role": "auto",
                         "seq": None,
-                        "msg_type": "",
+                        "msg_type": str(arow.get("msg_type") or "").strip().lower() if a_att is not None else "",
                         "filter_category": "",
+                        "filter_reason": "",
+                        "link_meta": None,
+                        "attachment": dict(a_att) if a_att is not None else None,
                         "content": content,
                         "created_at_epoch": float(arow["created_at_epoch"]),
                         "created_at_utc": str(arow["created_at_utc"] or ""),
@@ -2923,6 +3669,9 @@ class SupportStore:
                         "seq": None,
                         "msg_type": "",
                         "filter_category": "",
+                        "filter_reason": "",
+                        "link_meta": None,
+                        "attachment": None,
                         "content": cprompt,
                         "created_at_epoch": float(cmeta["asked_at_epoch"]),
                         "created_at_utc": str(cmeta["asked_at_utc"]),
@@ -2956,17 +3705,24 @@ class SupportStore:
 
             sent_staff_dedupe: list[dict[str, Any]] = []
             if staff_clauses:
-                for srow in self._conn.execute(
+                staff_out_rows = self._conn.execute(
                     f"""
                     SELECT reply_id, trigger_kind, trigger_ref_id, content,
-                           status, operator_username, created_at_epoch, created_at_utc
+                           status, operator_username, msg_type, attachment_id,
+                           created_at_epoch, created_at_utc
                     FROM outbound_replies
                     WHERE account_id = ? AND reader_id = ?
                       AND ({' OR '.join(staff_clauses)})
                     ORDER BY reply_id ASC
                     """,
                     tuple(staff_params),
-                ).fetchall():
+                ).fetchall()
+                staff_att_by_id = self._load_public_attachments_by_ids_locked(
+                    int(srow["attachment_id"])
+                    for srow in staff_out_rows
+                    if srow["attachment_id"] is not None
+                )
+                for srow in staff_out_rows:
                     content = str(srow["content"] or "").strip()
                     if not content:
                         continue
@@ -2978,6 +3734,9 @@ class SupportStore:
                         continue
                     op = str(srow["operator_username"] or "").strip()
                     ts_epoch = float(srow["created_at_epoch"])
+                    s_att_id = int(srow["attachment_id"]) if srow["attachment_id"] is not None else None
+                    s_att = staff_att_by_id.get(s_att_id) if s_att_id is not None else None
+                    s_msg_type = str(srow["msg_type"] or "").strip().lower()
                     anchor = (
                         tref
                         if (tkind == "staff_dashboard_reply" and tref is not None)
@@ -2985,14 +3744,23 @@ class SupportStore:
                     )
                     if st == "sent":
                         sent_staff_dedupe.append(
-                            {"content": content, "op": op, "ts": ts_epoch, "used": False}
+                            {
+                                "content": content,
+                                "op": op,
+                                "ts": ts_epoch,
+                                "attachment_id": s_att_id,
+                                "used": False,
+                            }
                         )
                     entries.append(
                         {
                             "role": "staff",
                             "seq": None,
-                            "msg_type": "",
+                            "msg_type": s_msg_type if s_msg_type and s_msg_type != "text" else "",
                             "filter_category": "",
+                            "filter_reason": "",
+                            "link_meta": None,
+                            "attachment": dict(s_att) if s_att is not None else None,
                             "content": content,
                             "created_at_epoch": ts_epoch,
                             "created_at_utc": str(srow["created_at_utc"] or ""),
@@ -3015,12 +3783,14 @@ class SupportStore:
                     continue
                 op = str(mrow["operator_username"] or "").strip()
                 ts_epoch = float(mrow["created_at_epoch"])
+                m_att_id = int(mrow["attachment_id"]) if mrow["attachment_id"] is not None else None
                 matched_outbound = False
                 for cand in sent_staff_dedupe:
                     if cand["used"]:
                         continue
                     if (
                         cand["content"] == content
+                        and cand["attachment_id"] == m_att_id
                         and (not cand["op"] or not op or cand["op"] == op)
                         and abs(cand["ts"] - ts_epoch) <= 10.0
                     ):
@@ -3035,12 +3805,16 @@ class SupportStore:
                     str(c_meta.get("status") or "") == "closed"
                     and str(c_meta.get("resolution_note") or "").strip() == content
                 )
+                m_att = case_msg_att_by_id.get(m_att_id) if m_att_id is not None else None
                 entries.append(
                     {
                         "role": "staff",
                         "seq": None,
-                        "msg_type": "",
+                        "msg_type": "image" if m_att is not None else "",
                         "filter_category": "",
+                        "filter_reason": "",
+                        "link_meta": parse_link_metadata_json(mrow["link_meta_json"]),
+                        "attachment": dict(m_att) if m_att is not None else None,
                         "content": content,
                         "created_at_epoch": ts_epoch,
                         "created_at_utc": str(mrow["created_at_utc"] or ""),
@@ -3084,6 +3858,9 @@ class SupportStore:
                         "seq": item["seq"],
                         "msg_type": item["msg_type"],
                         "filter_category": item["filter_category"],
+                        "filter_reason": item["filter_reason"],
+                        "link_meta": item["link_meta"],
+                        "attachment": item["attachment"],
                         "content": item["content"],
                         "created_at_utc": item["created_at_utc"],
                         "is_current": bool(item["is_current"]),
@@ -3155,15 +3932,23 @@ class SupportStore:
             msgs_by_case: dict[int, list[dict[str, Any]]] = {cid: [] for cid in case_ids}
             msg_rows = self._conn.execute(
                 f"""
-                SELECT case_id, item_id, batch_id, event_seq, sender_role, content, operator_username, created_at_utc
+                SELECT case_id, item_id, batch_id, event_seq, sender_role, content,
+                       operator_username, attachment_id, link_meta_json, created_at_utc
                 FROM staff_case_messages
                 WHERE case_id IN ({placeholders})
                 ORDER BY item_id ASC
                 """,
                 case_ids,
             ).fetchall()
+            att_by_id = self._load_public_attachments_by_ids_locked(
+                int(mrow["attachment_id"])
+                for mrow in msg_rows
+                if mrow["attachment_id"] is not None
+            )
             for mrow in msg_rows:
                 cid = int(mrow["case_id"])
+                m_att_id = int(mrow["attachment_id"]) if mrow["attachment_id"] is not None else None
+                m_att = att_by_id.get(m_att_id) if m_att_id is not None else None
                 msgs_by_case[cid].append(
                     {
                         "item_id": mrow["item_id"],
@@ -3173,6 +3958,8 @@ class SupportStore:
                         "content": mrow["content"],
                         "operator_username": mrow["operator_username"],
                         "created_at_utc": mrow["created_at_utc"],
+                        "link_meta": parse_link_metadata_json(mrow["link_meta_json"]),
+                        "attachment": dict(m_att) if m_att is not None else None,
                     }
                 )
             for item in cases:
@@ -3191,14 +3978,35 @@ class SupportStore:
             item = self._row_to_case(row).to_dict()
             msgs = self._conn.execute(
                 """
-                SELECT item_id, batch_id, event_seq, sender_role, content, operator_username, created_at_utc
+                SELECT item_id, batch_id, event_seq, sender_role, content,
+                       operator_username, attachment_id, link_meta_json, created_at_utc
                 FROM staff_case_messages
                 WHERE case_id = ?
                 ORDER BY item_id ASC
                 """,
                 (int(case_id),),
             ).fetchall()
-            item["messages"] = [dict(m) for m in msgs]
+            att_by_id = self._load_public_attachments_by_ids_locked(
+                int(m["attachment_id"]) for m in msgs if m["attachment_id"] is not None
+            )
+            item["messages"] = [
+                {
+                    "item_id": m["item_id"],
+                    "batch_id": m["batch_id"],
+                    "event_seq": m["event_seq"],
+                    "sender_role": m["sender_role"],
+                    "content": m["content"],
+                    "operator_username": m["operator_username"],
+                    "created_at_utc": m["created_at_utc"],
+                    "link_meta": parse_link_metadata_json(m["link_meta_json"]),
+                    "attachment": (
+                        dict(att_by_id[int(m["attachment_id"])])
+                        if m["attachment_id"] is not None and int(m["attachment_id"]) in att_by_id
+                        else None
+                    ),
+                }
+                for m in msgs
+            ]
             return item
 
     def get_active_clarification(
@@ -3466,7 +4274,8 @@ class SupportStore:
             }
 
     def purge_expired_events(self, *, now_epoch: float | None = None) -> int:
-        """Delete expired inbound_events not referenced by active merge batches while preserving FK integrity."""
+        """Delete expired inbound_events & media_attachments not referenced by active batches, cleaning local files."""
+        storage_names_to_delete: list[str] = []
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             rows = self._conn.execute(
@@ -3482,15 +4291,87 @@ class SupportStore:
                       WHERE bm.event_seq = ie.seq
                         AND mb.status IN ('open', 'processing', 'queued')
                   )
+                  AND (
+                      ie.batch_id IS NULL
+                      OR NOT EXISTS (
+                          SELECT 1
+                          FROM merge_batches AS mb2
+                          WHERE mb2.batch_id = ie.batch_id
+                            AND mb2.status IN ('open', 'processing', 'queued')
+                      )
+                  )
                 """,
                 (now_val,),
             ).fetchall()
             expired_seqs = [int(row["seq"]) for row in rows]
-            if not expired_seqs:
+
+            att_map: dict[int, str] = {}
+            expired_att_rows = self._conn.execute(
+                """
+                SELECT ma.attachment_id, ma.storage_name
+                FROM media_attachments AS ma
+                WHERE ma.expires_at_epoch IS NOT NULL
+                  AND ma.expires_at_epoch <= ?
+                  AND (
+                      ma.batch_id IS NULL
+                      OR NOT EXISTS (
+                          SELECT 1
+                          FROM merge_batches AS mb
+                          WHERE mb.batch_id = ma.batch_id
+                            AND mb.status IN ('open', 'processing', 'queued')
+                      )
+                  )
+                  AND (
+                      ma.event_seq IS NULL
+                      OR NOT EXISTS (
+                          SELECT 1
+                          FROM batch_messages AS bm
+                          JOIN merge_batches AS mb2 ON mb2.batch_id = bm.batch_id
+                          WHERE bm.event_seq = ma.event_seq
+                            AND mb2.status IN ('open', 'processing', 'queued')
+                      )
+                  )
+                """,
+                (now_val,),
+            ).fetchall()
+            for arow in expired_att_rows:
+                att_map[int(arow["attachment_id"])] = str(arow["storage_name"] or "")
+
+            for start in range(0, len(expired_seqs), _PURGE_CHUNK_SIZE):
+                chunk = expired_seqs[start : start + _PURGE_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                linked_att_rows = self._conn.execute(
+                    f"""
+                    SELECT attachment_id, storage_name
+                    FROM media_attachments
+                    WHERE event_seq IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for arow in linked_att_rows:
+                    att_map[int(arow["attachment_id"])] = str(arow["storage_name"] or "")
+
+            att_ids_to_delete = sorted(att_map)
+            if not expired_seqs and not att_ids_to_delete:
                 return 0
 
             deleted_total = 0
             with self._conn:
+                for start in range(0, len(att_ids_to_delete), _PURGE_CHUNK_SIZE):
+                    achunk = att_ids_to_delete[start : start + _PURGE_CHUNK_SIZE]
+                    aplaceholders = ",".join("?" for _ in achunk)
+                    self._conn.execute(
+                        f"UPDATE staff_case_messages SET attachment_id = NULL WHERE attachment_id IN ({aplaceholders})",
+                        achunk,
+                    )
+                    self._conn.execute(
+                        f"UPDATE outbound_replies SET attachment_id = NULL WHERE attachment_id IN ({aplaceholders})",
+                        achunk,
+                    )
+                    self._conn.execute(
+                        f"DELETE FROM media_attachments WHERE attachment_id IN ({aplaceholders})",
+                        achunk,
+                    )
                 for start in range(0, len(expired_seqs), _PURGE_CHUNK_SIZE):
                     chunk = expired_seqs[start : start + _PURGE_CHUNK_SIZE]
                     placeholders = ",".join("?" for _ in chunk)
@@ -3507,7 +4388,20 @@ class SupportStore:
                         chunk,
                     )
                     deleted_total += int(cursor.rowcount)
-            return deleted_total
+
+            candidate_names = {name for name in att_map.values() if name}
+            if candidate_names and self.media_store is not None:
+                remaining_names = {
+                    str(r["storage_name"])
+                    for r in self._conn.execute(
+                        "SELECT DISTINCT storage_name FROM media_attachments WHERE storage_name <> ''"
+                    ).fetchall()
+                }
+                storage_names_to_delete = sorted(candidate_names - remaining_names)
+
+        if storage_names_to_delete and self.media_store is not None:
+            self.media_store.delete_files(storage_names_to_delete)
+        return deleted_total
 
     def _history_table_counts_locked(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -3528,7 +4422,9 @@ class SupportStore:
                 counts = self._history_table_counts_locked()
                 for table in OPERATIONAL_HISTORY_TABLES:
                     self._conn.execute(f"DELETE FROM {table}")
-            return counts
+        if self.media_store is not None:
+            self.media_store.clear_all_files()
+        return counts
 
     def export_sqlite_backup(self, dest_path: str | Path) -> dict[str, int]:
         """Write a consistent WAL-safe SQLite snapshot to `dest_path` and return history table counts."""
@@ -5703,6 +6599,7 @@ class SupportStore:
                 "sent_in_window": 0,
                 "quota_limit": WECHAT_INTERACTION_QUOTA_LIMIT,
                 "quota_remaining": 0,
+                "remaining_quota": 0,
                 "can_reply": False,
                 "blocked_reason": "no_inbound",
             }
@@ -5722,6 +6619,7 @@ class SupportStore:
                 "sent_in_window": 0,
                 "quota_limit": WECHAT_INTERACTION_QUOTA_LIMIT,
                 "quota_remaining": 0,
+                "remaining_quota": 0,
                 "can_reply": False,
                 "blocked_reason": "no_inbound",
             }
@@ -5746,6 +6644,7 @@ class SupportStore:
         )
         quota_remaining = max(0, WECHAT_INTERACTION_QUOTA_LIMIT - sent_in_window)
         can_reply = window_open and quota_remaining > 0
+        remaining_quota = quota_remaining if can_reply else 0
         blocked_reason = "" if can_reply else ("window_expired" if not window_open else "quota_exhausted")
         return {
             "window_open": window_open,
@@ -5753,6 +6652,7 @@ class SupportStore:
             "sent_in_window": sent_in_window,
             "quota_limit": WECHAT_INTERACTION_QUOTA_LIMIT,
             "quota_remaining": quota_remaining,
+            "remaining_quota": remaining_quota,
             "can_reply": can_reply,
             "blocked_reason": blocked_reason,
         }
@@ -6956,6 +7856,8 @@ class SupportStore:
                         ie.msg_type,
                         ie.content,
                         ie.filter_category,
+                        ie.filter_reason,
+                        ie.link_meta_json,
                         ie.staff_case_id,
                         ie.received_at_epoch,
                         ie.received_at_utc
@@ -6973,6 +7875,7 @@ class SupportStore:
                     seq = int(row["seq"])
                     msg_type = str(row["msg_type"] or "text")
                     filter_category = str(row["filter_category"] or "")
+                    filter_reason = str(row["filter_reason"] or "").strip()
                     staff_case_id = (
                         int(row["staff_case_id"]) if row["staff_case_id"] is not None else None
                     )
@@ -6981,6 +7884,19 @@ class SupportStore:
                         filter_category=filter_category,
                         content=str(row["content"] or ""),
                     )
+                    mtype_lower = msg_type.strip().lower()
+                    if filter_reason == "wechat_unsupported_placeholder":
+                        preview = "表情包或微信暂不支持的消息"
+                    elif mtype_lower == "link":
+                        lmeta = parse_link_metadata_json(row["link_meta_json"])
+                        ltitle = (lmeta.get("title") or "").strip() if lmeta else ""
+                        preview = (
+                            truncate_notification_text(f"[链接] {ltitle}", limit=120)
+                            if ltitle
+                            else "[链接消息]"
+                        )
+                    elif mtype_lower == "image":
+                        preview = "[图片消息]"
                     received_dt = _epoch_to_utc8(float(row["received_at_epoch"]))
                     items.append(
                         {

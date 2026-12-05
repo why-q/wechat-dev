@@ -56,8 +56,8 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
         self.tempdir.cleanup()
 
     def test_fresh_schema_v9_and_v8_to_v9_migration(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 9)
-        self.assertEqual(self.store.overview_metrics()["schema_version"], 9)
+        self.assertGreaterEqual(SCHEMA_VERSION, 9)
+        self.assertEqual(self.store.overview_metrics()["schema_version"], SCHEMA_VERSION)
         self.assertIn("announcements", RESTORABLE_CONFIG_TABLES)
         self.assertNotIn("announcements", OPERATIONAL_HISTORY_TABLES)
 
@@ -105,7 +105,7 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
 
         migrated = SupportStore(v8_path, clock=self.clock)
         try:
-            self.assertEqual(migrated.overview_metrics()["schema_version"], 9)
+            self.assertEqual(migrated.overview_metrics()["schema_version"], SCHEMA_VERSION)
             self.assertEqual(len(migrated.list_staff_cases(status="open")), 1)
             created = migrated.create_announcement(
                 title="迁移后首条公告",
