@@ -3252,6 +3252,50 @@ class SupportStore:
             ).fetchall()
             return [str(r["storage_name"]) for r in rows]
 
+    def reconcile_media_attachments_with_files(
+        self,
+        present_storage_names: Iterable[str],
+        *,
+        reason: str = "not_in_backup",
+    ) -> int:
+        """Mark 'ready' media_attachments whose backing file is absent as expired."""
+        present = {
+            str(name or "").strip()
+            for name in present_storage_names
+            if str(name or "").strip()
+        }
+        error_text = str(reason or "not_in_backup").strip()[:500] or "not_in_backup"
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT attachment_id, storage_name
+                FROM media_attachments
+                WHERE fetch_status = 'ready'
+                """
+            ).fetchall()
+            missing_ids = [
+                int(row["attachment_id"])
+                for row in rows
+                if str(row["storage_name"] or "").strip() not in present
+            ]
+            if not missing_ids:
+                return 0
+            with self._conn:
+                for offset in range(0, len(missing_ids), _PURGE_CHUNK_SIZE):
+                    chunk = missing_ids[offset : offset + _PURGE_CHUNK_SIZE]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    self._conn.execute(
+                        f"""
+                        UPDATE media_attachments
+                        SET fetch_status = 'expired',
+                            storage_name = '',
+                            fetch_error = ?
+                        WHERE attachment_id IN ({placeholders})
+                        """,
+                        (error_text, *chunk),
+                    )
+            return len(missing_ids)
+
     def mark_shadow_reply_sent(
         self,
         reply_id: int,
