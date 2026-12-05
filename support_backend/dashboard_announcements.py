@@ -1,9 +1,11 @@
-"""Server-rendered Bulletin Board (公告板) HTML components and pinned announcement strip."""
+"""Server-rendered Bulletin Board (公告板) HTML components, librarian reminder trigger, and modal script."""
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping, Sequence
-from typing import Any
+import hashlib
+from typing import Any, Final
 from urllib.parse import quote
 
 from .shared import escape_html, render_notice_html
@@ -35,10 +37,14 @@ _PIN_ICON_SVG = (
     f'aria-hidden="true">{_PIN_ICON_PATHS}</svg>'
 )
 
-_STRIP_PIN_ICON_SVG = (
-    '<svg class="pinned-board-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+_ANNOUNCEMENT_ICON_SVG = (
+    '<svg class="ann-bell-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" '
     'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" '
-    f'aria-hidden="true">{_PIN_ICON_PATHS}</svg>'
+    'aria-hidden="true">'
+    '<path d="M2.5 6.4v3.2a1 1 0 0 0 1 1h1.7l4.8 2.4a.8.8 0 0 0 1.2-.7V3.7a.8.8 0 0 0-1.2-.7L5.2 5.4H3.5a1 1 0 0 0-1 1Z"/>'
+    '<path d="M5.2 10.6 6 13.5"/>'
+    '<path d="M13 6.2a2.4 2.4 0 0 1 0 3.6"/>'
+    "</svg>"
 )
 
 
@@ -88,82 +94,331 @@ def _published_at(item: Mapping[str, Any]) -> str:
     return ""
 
 
-def _preview_text(content: str, limit: int = 120) -> str:
-    cleaned = " ".join(str(content or "").split())
-    if len(cleaned) <= limit:
-        return cleaned
-    return f"{cleaned[: max(1, limit - 1)].rstrip()}…"
-
-
-def render_pinned_announcements_strip(
-    pinned_announcements: Sequence[Mapping[str, Any]],
+def render_librarian_announcement_trigger(
     *,
-    is_admin: bool = False,
+    unread_count: int = 0,
+    total_count: int = 0,
+    latest_seq: int = 0,
+    auto_open: bool = False,
 ) -> str:
-    """Render the compact pinned-announcements strip for the Librarian Workbench."""
-    items = (
-        [item for item in pinned_announcements if isinstance(item, Mapping)]
-        if isinstance(pinned_announcements, Sequence)
-        and not isinstance(pinned_announcements, (str, bytes))
-        else []
-    )
-    if not items:
-        return ""
-
-    link_label = "管理公告板 →" if is_admin else "查看全部公告 →"
-    rows: list[str] = []
-    for item in items:
-        aid = escape_html(_safe_announcement_id(item.get("announcement_id", "")))
-        title = str(item.get("title") or "").strip() or "（无标题）"
-        content = str(item.get("content") or "").strip()
-        sender = _sender_name(item)
-        published = _published_at(item)
-        send_count = _send_count(item)
-
-        resent_badge = '<span class="badge ochre">已修订重发</span>' if send_count > 1 else ""
-        meta_text = f"{sender} · {published}" if published else sender
-
-        if not content:
-            body_html = ""
-        elif len(content) <= 140 and content.count("\n") <= 1:
-            body_html = f'<p class="pinned-board-item-body">{escape_html(content)}</p>'
-        else:
-            preview = _preview_text(content, 120)
-            body_html = (
-                f'<p class="pinned-board-item-body">{escape_html(preview)}</p>'
-                '<details class="ann-strip-more">'
-                "<summary>展开全文</summary>"
-                f'<p class="pinned-board-item-full">{escape_html(content)}</p>'
-                "</details>"
-            )
-
-        href = f"/dashboard/announcements#announcement-{aid}" if aid else "/dashboard/announcements"
-        rows.append(
-            '<li class="pinned-board-item">'
-            '<div class="pinned-board-item-head">'
-            '<div class="pinned-board-item-title-group">'
-            f'<a class="pinned-board-item-title" href="{href}">{escape_html(title)}</a>'
-            f"{resent_badge}"
-            "</div>"
-            f'<span class="pinned-board-item-meta">{escape_html(meta_text)}</span>'
-            "</div>"
-            f"{body_html}"
-            "</li>"
-        )
-
+    """Render the top-right announcement reminder icon button for librarians."""
+    unread = max(0, _int(unread_count))
+    total = max(0, _int(total_count))
+    seq = max(0, _int(latest_seq))
+    label = f"查看公告（{unread} 条未读）" if unread > 0 else "查看公告"
+    safe_label = escape_html(label)
+    cls = "ann-bell-btn is-unread" if unread > 0 else "ann-bell-btn"
+    dot_hidden = "" if unread > 0 else " hidden"
+    auto_flag = "1" if auto_open else "0"
     return (
-        '<section class="pinned-board-strip" aria-labelledby="pinned-board-title">'
-        '<div class="pinned-board-head">'
-        '<div class="pinned-board-head-main">'
-        f"{_STRIP_PIN_ICON_SVG}"
-        '<h2 id="pinned-board-title">置顶公告</h2>'
-        f'<span class="badge ochre">{len(items)} 条</span>'
-        "</div>"
-        f'<a class="pinned-board-link" href="/dashboard/announcements">{link_label}</a>'
-        "</div>"
-        f'<ul class="pinned-board-list">{"".join(rows)}</ul>'
-        "</section>"
+        f'<button type="button" class="{cls}" id="dashboard-ann-btn" '
+        'data-feed-url="/dashboard/announcements/feed" '
+        'data-read-url="/dashboard/announcements/read" '
+        f'data-unread="{unread}" data-total="{total}" data-latest-seq="{seq}" '
+        f'data-auto-open="{auto_flag}" '
+        'aria-haspopup="dialog" aria-controls="dashboard-ann-dialog" '
+        f'aria-label="{safe_label}" title="{safe_label}">'
+        f"{_ANNOUNCEMENT_ICON_SVG}"
+        f'<span class="ann-bell-dot" id="dashboard-ann-dot"{dot_hidden} aria-hidden="true"></span>'
+        "</button>"
     )
+
+
+ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
+    "(function(){"
+    "var btn=document.getElementById('dashboard-ann-btn');"
+    "if(!btn)return;"
+    "var dot=document.getElementById('dashboard-ann-dot');"
+    "var feedUrl=btn.getAttribute('data-feed-url')||'/dashboard/announcements/feed';"
+    "var readUrl=btn.getAttribute('data-read-url')||'/dashboard/announcements/read';"
+    "var READ_SEQ_KEY='library_dashboard_ann_read_seq_v1';"
+    "function toNonNeg(v,fb){"
+    "var n=parseInt(String(v===undefined||v===null?'':v),10);"
+    "return (isFinite(n)&&n>=0)?n:(fb||0);"
+    "}"
+    "var unreadCount=toNonNeg(btn.getAttribute('data-unread'),0);"
+    "var totalCount=toNonNeg(btn.getAttribute('data-total'),0);"
+    "var latestSeq=toNonNeg(btn.getAttribute('data-latest-seq'),0);"
+    "var autoOpen=btn.getAttribute('data-auto-open')==='1';"
+    "var dlg=null,metaEl=null,bodyEl=null,reqId=0,ctrl=null;"
+    "function readStoredSeq(){"
+    "try{"
+    "var raw=window.localStorage?window.localStorage.getItem(READ_SEQ_KEY):null;"
+    "if(raw===null||raw==='')return 0;"
+    "return toNonNeg(raw,0);"
+    "}catch(e){return 0;}"
+    "}"
+    "function writeStoredSeq(seq){"
+    "var s=toNonNeg(seq,0);"
+    "if(s<=0)return;"
+    "try{"
+    "if(!window.localStorage)return;"
+    "if(s>readStoredSeq())window.localStorage.setItem(READ_SEQ_KEY,String(s));"
+    "}catch(e){}"
+    "}"
+    "function setUnreadUi(count,total,seq){"
+    "if(count!==undefined&&count!==null)unreadCount=toNonNeg(count,0);"
+    "if(total!==undefined&&total!==null)totalCount=toNonNeg(total,0);"
+    "if(seq!==undefined&&seq!==null)latestSeq=toNonNeg(seq,0);"
+    "btn.setAttribute('data-unread',String(unreadCount));"
+    "btn.setAttribute('data-total',String(totalCount));"
+    "btn.setAttribute('data-latest-seq',String(latestSeq));"
+    "if(btn.dataset){"
+    "btn.dataset.unread=String(unreadCount);"
+    "btn.dataset.total=String(totalCount);"
+    "btn.dataset.latestSeq=String(latestSeq);"
+    "}"
+    "if(btn.classList&&typeof btn.classList.toggle==='function'){"
+    "btn.classList.toggle('is-unread',unreadCount>0);"
+    "}"
+    "if(dot)dot.hidden=(unreadCount<=0);"
+    "var lbl=unreadCount>0?('查看公告（'+unreadCount+' 条未读）'):'查看公告';"
+    "btn.title=lbl;"
+    "btn.setAttribute('title',lbl);"
+    "btn.setAttribute('aria-label',lbl);"
+    "}"
+    "function mkEl(tag,cls,txt){"
+    "var el=document.createElement(tag);"
+    "if(cls)el.className=cls;"
+    "if(txt!==undefined&&txt!==null)el.textContent=String(txt);"
+    "return el;"
+    "}"
+    "function clearNode(node){if(!node)return;while(node.firstChild)node.removeChild(node.firstChild);}"
+    "function restoreFocus(){"
+    "if(btn&&typeof btn.focus==='function'&&(!document.contains||document.contains(btn))){"
+    "try{btn.focus();}catch(e){}"
+    "}"
+    "}"
+    "function closeModal(){"
+    "reqId+=1;"
+    "if(ctrl){try{ctrl.abort();}catch(e){}ctrl=null;}"
+    "if(!dlg)return;"
+    "if(typeof dlg.close==='function'&&dlg.open){dlg.close();}"
+    "else{dlg.open=false;dlg.removeAttribute('open');restoreFocus();}"
+    "}"
+    "function ensureDialog(){"
+    "if(dlg)return dlg;"
+    "if(!document.createElement||!document.body)return null;"
+    "var existing=document.getElementById('dashboard-ann-dialog');"
+    "if(existing){"
+    "dlg=existing;"
+    "metaEl=existing.querySelector('.ann-modal-meta');"
+    "bodyEl=existing.querySelector('.ann-modal-body');"
+    "return dlg;"
+    "}"
+    "var d=mkEl('dialog','ann-modal-dialog');"
+    "d.id='dashboard-ann-dialog';"
+    "d.setAttribute('aria-labelledby','dashboard-ann-title');"
+    "var shell=mkEl('div','ann-modal-shell');"
+    "var head=mkEl('div','ann-modal-head');"
+    "var hMain=mkEl('div','ann-modal-head-main');"
+    "var title=mkEl('h2','ann-modal-title','公告通知');"
+    "title.id='dashboard-ann-title';"
+    "var meta=mkEl('div','ann-modal-meta');"
+    "hMain.appendChild(title);hMain.appendChild(meta);"
+    "var closeX=mkEl('button','ann-modal-close','×');"
+    "closeX.type='button';closeX.setAttribute('type','button');closeX.setAttribute('aria-label','关闭公告');"
+    "closeX.addEventListener('click',closeModal);"
+    "head.appendChild(hMain);head.appendChild(closeX);"
+    "var body=mkEl('div','ann-modal-body');"
+    "var foot=mkEl('div','ann-modal-foot');"
+    "var fNote=mkEl('span','ann-modal-foot-note','置顶公告固定在顶部，其余按日期从新到旧排序');"
+    "var fBtn=mkEl('button','button button--quiet button--xs','我知道了');"
+    "fBtn.type='button';fBtn.setAttribute('type','button');"
+    "fBtn.addEventListener('click',closeModal);"
+    "foot.appendChild(fNote);foot.appendChild(fBtn);"
+    "shell.appendChild(head);shell.appendChild(body);shell.appendChild(foot);"
+    "d.appendChild(shell);"
+    "d.addEventListener('click',function(ev){if(ev&&ev.target===d)closeModal();});"
+    "d.addEventListener('close',function(){"
+    "reqId+=1;"
+    "if(ctrl){try{ctrl.abort();}catch(e){}ctrl=null;}"
+    "restoreFocus();"
+    "});"
+    "document.body.appendChild(d);"
+    "dlg=d;metaEl=meta;bodyEl=body;"
+    "return dlg;"
+    "}"
+    "function markRead(seq,total){"
+    "var s=toNonNeg(seq,0);"
+    "if(s<=0)return;"
+    "fetch(readUrl,{"
+    "method:'POST',"
+    "credentials:'same-origin',"
+    "cache:'no-store',"
+    "headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json','X-Requested-With':'fetch'},"
+    "body:'up_to_seq='+encodeURIComponent(String(s))"
+    "}).then(function(res){"
+    "if(res&&res.ok){"
+    "writeStoredSeq(s);"
+    "if(s>=latestSeq)setUnreadUi(0,total,s);"
+    "}"
+    "}).catch(function(){});"
+    "}"
+    "function renderItems(data,focusId){"
+    "clearNode(bodyEl);"
+    "var items=(data&&Array.isArray(data.items))?data.items:[];"
+    "var dTotal=(data&&typeof data.total==='number'&&isFinite(data.total))?toNonNeg(data.total,items.length):items.length;"
+    "var dUnread=(data&&data.unread_count!==undefined)?toNonNeg(data.unread_count,0):0;"
+    "var dSeq=(data&&data.latest_seq!==undefined)?toNonNeg(data.latest_seq,latestSeq):latestSeq;"
+    "if(metaEl){"
+    "metaEl.textContent=dUnread>0?(dUnread+' 条未读 · 共 '+dTotal+' 条 · 按日期排序'):('共 '+dTotal+' 条 · 按日期排序');"
+    "}"
+    "if(!items.length){"
+    "bodyEl.appendChild(mkEl('p','ann-modal-state','管理员暂未发布公告。'));"
+    "}else{"
+    "var ol=mkEl('ol','ann-modal-list');"
+    "var focusedNode=null;"
+    "items.forEach(function(it){"
+    "if(!it||typeof it!=='object')return;"
+    "var aid=(it.announcement_id!==undefined&&it.announcement_id!==null)?String(it.announcement_id):'';"
+    "var isPinned=Boolean(it.is_pinned);"
+    "var isUnread=Boolean(it.is_unread);"
+    "var sendCount=toNonNeg(it.send_count,0);"
+    "if(sendCount<=0)sendCount=Boolean(it.is_resent)?2:1;"
+    "var isResent=Boolean(it.is_resent)||sendCount>1;"
+    "var editedAfter=Boolean(it.edited_after_send);"
+    "var cls='ann-modal-item'+(isPinned?' ann-modal-item--pinned':'')+(isUnread?' ann-modal-item--unread':'');"
+    "var li=mkEl('li',cls);"
+    "if(aid)li.setAttribute('data-ann-id',aid);"
+    "var iHead=mkEl('div','ann-modal-item-head');"
+    "var tGroup=mkEl('div','ann-modal-item-title-group');"
+    "if(isPinned)tGroup.appendChild(mkEl('span','badge ochre','置顶'));"
+    "if(isUnread)tGroup.appendChild(mkEl('span','badge urgent ann-unread-badge','未读'));"
+    "var titleTxt=String(it.title||'').trim()||'（无标题）';"
+    "tGroup.appendChild(mkEl('h3','ann-modal-item-title',titleTxt));"
+    "if(isResent)tGroup.appendChild(mkEl('span','badge teal','已修订重发 · 第 '+sendCount+' 次发送'));"
+    "if(editedAfter)tGroup.appendChild(mkEl('span','badge muted','已编辑'));"
+    "var sender=String(it.sender_name||it.last_sent_by_display_name||it.last_sent_by||it.author_display_name||it.author_username||'').trim()||'管理员';"
+    "var pub=String(it.published_at_utc8||it.created_at_utc8||it.published_hm||'').trim();"
+    "var upd=String(it.updated_at_utc8||'').trim();"
+    "var mParts=[sender];"
+    "if(pub)mParts.push((isResent?'重发于 ':'发布于 ')+pub);"
+    "if(editedAfter&&upd)mParts.push('编辑于 '+upd);"
+    "iHead.appendChild(tGroup);"
+    "iHead.appendChild(mkEl('div','ann-modal-item-meta',mParts.join(' · ')));"
+    "li.appendChild(iHead);"
+    "li.appendChild(mkEl('p','ann-modal-item-body',String(it.content||'')));"
+    "if(focusId&&aid&&aid===focusId){"
+    "if(li.classList&&typeof li.classList.add==='function')li.classList.add('is-focused');"
+    "else li.className+=' is-focused';"
+    "focusedNode=li;"
+    "}"
+    "ol.appendChild(li);"
+    "});"
+    "bodyEl.appendChild(ol);"
+    "if(focusedNode&&typeof focusedNode.scrollIntoView==='function'){"
+    "try{focusedNode.scrollIntoView({block:'nearest'});}catch(e){}"
+    "}"
+    "}"
+    "if(dUnread>0&&dSeq>0){"
+    "setUnreadUi(dUnread,dTotal,dSeq);"
+    "markRead(dSeq,dTotal);"
+    "}else{"
+    "setUnreadUi(0,dTotal,dSeq);"
+    "if(dSeq>0)writeStoredSeq(dSeq);"
+    "}"
+    "}"
+    "function renderError(msg,opts){"
+    "clearNode(bodyEl);"
+    "var box=mkEl('div','ann-modal-error');"
+    "box.appendChild(mkEl('p','ann-modal-state',msg||'公告加载失败，请稍后重试。'));"
+    "var retry=mkEl('button','button button--quiet button--xs','重新加载');"
+    "retry.type='button';retry.setAttribute('type','button');"
+    "retry.addEventListener('click',function(){openModal(opts||{});});"
+    "box.appendChild(retry);"
+    "bodyEl.appendChild(box);"
+    "}"
+    "function openModal(opts){"
+    "opts=opts||{};"
+    "var focusId=(opts.focusId!==undefined&&opts.focusId!==null)?String(opts.focusId).trim():'';"
+    "var d=ensureDialog();"
+    "if(!d)return;"
+    "if(metaEl)metaEl.textContent='';"
+    "clearNode(bodyEl);"
+    "bodyEl.appendChild(mkEl('p','ann-modal-state','正在加载公告…'));"
+    "if(typeof d.showModal==='function'){if(!d.open)d.showModal();}else{d.open=true;d.setAttribute('open','');}"
+    "reqId+=1;var myId=reqId;"
+    "if(ctrl){try{ctrl.abort();}catch(e){}}"
+    "ctrl=typeof window.AbortController==='function'?new window.AbortController():null;"
+    "var fetchOpts={credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json','X-Requested-With':'fetch'}};"
+    "if(ctrl)fetchOpts.signal=ctrl.signal;"
+    "fetch(feedUrl,fetchOpts)"
+    ".then(function(res){"
+    "if(res.status===401||res.status===403)return {__err:'登录状态已过期，请刷新页面后重试。'};"
+    "if(!res.ok)throw new Error('http '+res.status);"
+    "return res.json();"
+    "})"
+    ".then(function(data){"
+    "if(myId!==reqId)return;"
+    "if(!data||typeof data!=='object'){renderError('公告加载失败，请稍后重试。',opts);return;}"
+    "if(data.__err){renderError(data.__err,opts);return;}"
+    "renderItems(data,focusId);"
+    "})"
+    ".catch(function(err){"
+    "if(err&&err.name==='AbortError')return;"
+    "if(myId!==reqId)return;"
+    "renderError('公告加载失败，请稍后重试。',opts);"
+    "});"
+    "}"
+    "btn.addEventListener('click',function(){openModal({});});"
+    "window.addEventListener('dashboard:announcement-state',function(ev){"
+    "var d=(ev&&ev.detail&&typeof ev.detail==='object')?ev.detail:null;"
+    "if(!d)return;"
+    "var u=d.unreadCount!==undefined?d.unreadCount:d.unread_count;"
+    "var t=d.totalCount!==undefined?d.totalCount:(d.total_count!==undefined?d.total_count:d.total);"
+    "var s=d.latestSeq!==undefined?d.latestSeq:d.latest_seq;"
+    "setUnreadUi(u!==undefined?u:unreadCount,t!==undefined?t:totalCount,s!==undefined?s:latestSeq);"
+    "});"
+    "window.addEventListener('dashboard:open-announcements',function(ev){"
+    "var fid=ev&&ev.detail&&ev.detail.focusId!==undefined?ev.detail.focusId:'';"
+    "openModal(fid?{focusId:fid}:{});"
+    "});"
+    "window.addEventListener('storage',function(ev){"
+    "if(!ev||ev.key!==READ_SEQ_KEY)return;"
+    "var s=(ev.newValue!==undefined&&ev.newValue!==null)?toNonNeg(ev.newValue,0):readStoredSeq();"
+    "var cur=readStoredSeq();"
+    "if(cur>s)s=cur;"
+    "if(s>0&&s>=latestSeq&&unreadCount>0){"
+    "setUnreadUi(0,totalCount,latestSeq);"
+    "}"
+    "});"
+    "var urlWantsOpen=false;"
+    "var hashFocusId='';"
+    "try{"
+    "var locHref=(window.location&&window.location.href)||'';"
+    "if(locHref){"
+    "var curUrl=new URL(locHref);"
+    "urlWantsOpen=curUrl.searchParams.get('announcements')==='open';"
+    "var hm=/^#announcement-(\\d+)$/.exec(curUrl.hash||(window.location&&window.location.hash)||'');"
+    "if(hm)hashFocusId=hm[1];"
+    "}"
+    "}catch(e){}"
+    "if(!hashFocusId){"
+    "var hm2=/^#announcement-(\\d+)$/.exec((window.location&&window.location.hash)||'');"
+    "if(hm2)hashFocusId=hm2[1];"
+    "}"
+    "if(autoOpen||urlWantsOpen){"
+    "btn.setAttribute('data-auto-open','0');"
+    "if(window.history&&typeof window.history.replaceState==='function'){"
+    "try{"
+    "var cleanUrl=new URL(window.location.href);"
+    "if(cleanUrl.searchParams.has('announcements')){"
+    "cleanUrl.searchParams.delete('announcements');"
+    "var qs=cleanUrl.searchParams.toString();"
+    "var nextPath=cleanUrl.pathname+(qs?('?'+qs):'')+(cleanUrl.hash||'');"
+    "window.history.replaceState(null,'',nextPath);"
+    "}"
+    "}catch(e){}"
+    "}"
+    "openModal(hashFocusId?{focusId:hashFocusId}:{});"
+    "}"
+    "})();"
+)
+
+ANNOUNCEMENT_MODAL_SCRIPT_SHA256: Final[str] = base64.b64encode(
+    hashlib.sha256(ANNOUNCEMENT_MODAL_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
 
 
 def _render_filter_tabs(*, active_filter: str, total_count: int, pinned_count: int) -> str:

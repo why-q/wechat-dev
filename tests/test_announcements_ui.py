@@ -1,22 +1,26 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import unittest
 
 from support_backend.dashboard_announcements import (
     ANNOUNCEMENT_CONTENT_MAX_LEN,
+    ANNOUNCEMENT_MODAL_SCRIPT,
+    ANNOUNCEMENT_MODAL_SCRIPT_SHA256,
     ANNOUNCEMENT_RESULT_NOTICES,
     ANNOUNCEMENT_TITLE_MAX_LEN,
     VALID_ANNOUNCEMENT_FILTERS,
     render_announcements_page,
-    render_pinned_announcements_strip,
+    render_librarian_announcement_trigger,
 )
-from support_backend.dashboard_librarian import (
-    render_librarian_pinned_announcements,
-    render_librarian_workbench,
-)
+from support_backend.dashboard_librarian import render_librarian_workbench
 
 
 class _VisibleTextExtractor(HTMLParser):
@@ -303,111 +307,600 @@ class AnnouncementsPageTests(unittest.TestCase):
         _assert_csp_safe(self, html_out)
 
 
-class PinnedAnnouncementsStripTests(unittest.TestCase):
-    def test_empty_returns_empty_string(self) -> None:
-        self.assertEqual(render_pinned_announcements_strip([]), "")
-        self.assertEqual(render_pinned_announcements_strip([], is_admin=True), "")
-        self.assertEqual(render_librarian_pinned_announcements([]), "")
+class LibrarianAnnouncementTriggerTests(unittest.TestCase):
+    def test_trigger_hides_dot_when_read_and_shows_when_unread(self) -> None:
+        read_html = render_librarian_announcement_trigger()
+        self.assertIn('id="dashboard-ann-btn"', read_html)
+        self.assertIn('class="ann-bell-btn"', read_html)
+        self.assertNotIn("is-unread", read_html)
+        self.assertIn('data-feed-url="/dashboard/announcements/feed"', read_html)
+        self.assertIn('data-read-url="/dashboard/announcements/read"', read_html)
+        self.assertIn('data-unread="0"', read_html)
+        self.assertIn('data-total="0"', read_html)
+        self.assertIn('data-latest-seq="0"', read_html)
+        self.assertIn('data-auto-open="0"', read_html)
+        self.assertIn('aria-haspopup="dialog"', read_html)
+        self.assertIn('aria-controls="dashboard-ann-dialog"', read_html)
+        self.assertIn('aria-label="查看公告"', read_html)
+        self.assertIn('title="查看公告"', read_html)
+        self.assertIn('width="18" height="18"', read_html)
+        self.assertIn('stroke-width="1.6"', read_html)
+        self.assertIn('<span class="ann-bell-dot" id="dashboard-ann-dot" hidden aria-hidden="true"></span>', read_html)
+        _assert_csp_safe(self, read_html)
 
-    def test_short_vs_long_and_multiline_items_and_role_links(self) -> None:
-        short_item = {
-            "announcement_id": 1,
-            "title": "今日闭馆提前半小时",
-            "content": "因电力检修，今晚 21:30 闭馆。\n请提前提醒阅览区读者。",
-            "is_pinned": True,
-            "author_display_name": "陈馆员",
-            "published_at_utc8": "2026-12-03 09:00",
-            "send_count": 1,
-        }
-        long_text = "这是一条较长的置顶通知内容，" * 15
-        long_item = {
-            "announcement_id": 2,
-            "title": "新学期馆际互借规则更新",
-            "content": long_text,
-            "is_pinned": True,
-            "last_sent_by": "admin_chen",
-            "published_at_utc8": "2026-12-03 10:30",
-            "send_count": 2,
-        }
-        multiline_item = {
-            "announcement_id": 3,
-            "title": "三行简要清单",
-            "content": "第一行\n第二行\n第三行",
-            "is_pinned": True,
-            "published_at_utc8": "2026-12-03 11:00",
-            "send_count": 1,
-        }
-
-        lib_strip = render_pinned_announcements_strip([short_item], is_admin=False)
-        self.assertIn('class="pinned-board-strip"', lib_strip)
-        self.assertIn('id="pinned-board-title">置顶公告</h2>', lib_strip)
-        self.assertIn('<span class="badge ochre">1 条</span>', lib_strip)
-        self.assertIn('>查看全部公告 →</a>', lib_strip)
-        self.assertIn('href="/dashboard/announcements#announcement-1"', lib_strip)
-        self.assertIn("陈馆员 · 2026-12-03 09:00", lib_strip)
-        self.assertIn('class="pinned-board-item-body"', lib_strip)
-        self.assertNotIn("ann-strip-more", lib_strip)
-        self.assertNotIn("已修订重发", lib_strip)
-
-        admin_strip = render_pinned_announcements_strip([long_item, multiline_item], is_admin=True)
-        self.assertIn('>管理公告板 →</a>', admin_strip)
-        self.assertIn('<span class="badge ochre">2 条</span>', admin_strip)
-        self.assertIn('<span class="badge ochre">已修订重发</span>', admin_strip)
-        self.assertIn("admin_chen · 2026-12-03 10:30", admin_strip)
-        self.assertIn("管理员 · 2026-12-03 11:00", admin_strip)
-        self.assertEqual(admin_strip.count('class="ann-strip-more"'), 2)
-        self.assertEqual(admin_strip.count("<summary>展开全文</summary>"), 2)
-        self.assertIn(long_text, admin_strip)
-        self.assertEqual(
-            admin_strip,
-            render_librarian_pinned_announcements([long_item, multiline_item], is_admin=True),
+        unread_html = render_librarian_announcement_trigger(
+            unread_count=3,
+            total_count=8,
+            latest_seq=14,
+            auto_open=True,
         )
+        self.assertIn('class="ann-bell-btn is-unread"', unread_html)
+        self.assertIn('data-unread="3"', unread_html)
+        self.assertIn('data-total="8"', unread_html)
+        self.assertIn('data-latest-seq="14"', unread_html)
+        self.assertIn('data-auto-open="1"', unread_html)
+        self.assertIn('aria-label="查看公告（3 条未读）"', unread_html)
+        self.assertIn('title="查看公告（3 条未读）"', unread_html)
+        self.assertIn('<span class="ann-bell-dot" id="dashboard-ann-dot" aria-hidden="true"></span>', unread_html)
+        _assert_csp_safe(self, unread_html)
 
-    def test_pinned_strip_xss_escaping(self) -> None:
-        xss = '<script>alert(1)</script><img src=x onerror=alert(2)>'
-        strip_html = render_pinned_announcements_strip(
-            [
-                {
-                    "announcement_id": 7,
-                    "title": xss,
-                    "content": xss * 5,
-                    "author_display_name": xss,
-                    "published_at_utc8": xss,
-                    "send_count": 2,
-                }
-            ]
-        )
-        self.assertNotIn("<script>", strip_html)
-        self.assertNotIn("<img ", strip_html)
-        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", strip_html)
-        _assert_csp_safe(self, strip_html)
+        # Negative values clamp cleanly to 0
+        clamped_html = render_librarian_announcement_trigger(unread_count=-5, total_count=-1, latest_seq=-2)
+        self.assertIn('data-unread="0"', clamped_html)
+        self.assertIn('data-total="0"', clamped_html)
+        self.assertIn('data-latest-seq="0"', clamped_html)
+        self.assertIn('id="dashboard-ann-dot" hidden', clamped_html)
 
-    def test_librarian_workbench_integration_and_backwards_compatibility(self) -> None:
-        # Backwards compatible default hides #pinned-announcements
-        default_html = render_librarian_workbench({}, inbox_html="")
-        self.assertIn('<div id="pinned-announcements" hidden></div>', default_html)
-
-        # Populated strip appears immediately after notice and before metric strip
-        pinned = [_sample_announcements()[0]]
-        html_out = render_librarian_workbench(
-            {},
-            inbox_html="",
-            notice="工单已更新。",
-            pinned_announcements=pinned,
-            is_admin=False,
-        )
-        self.assertIn('<div id="pinned-announcements"><section class="pinned-board-strip"', html_out)
-        notice_pos = html_out.index('class="form-notice"')
-        pinned_pos = html_out.index('id="pinned-announcements"')
-        metric_pos = html_out.index('class="metric-strip"')
-        self.assertLess(notice_pos, pinned_pos)
-        self.assertLess(pinned_pos, metric_pos)
-        self.assertNotIn("<script", html_out.lower())
-
-        visible = _visible_text(html_out)
+        visible = _visible_text(read_html + unread_html)
         for token in _FORBIDDEN_JARGON:
             self.assertNotIn(token, visible)
         self.assertIsNone(re.search(r"\bID\b", visible))
+
+    def test_modal_script_sha256_and_zero_innerhtml(self) -> None:
+        expected_sha = base64.b64encode(
+            hashlib.sha256(ANNOUNCEMENT_MODAL_SCRIPT.encode("utf-8")).digest()
+        ).decode("ascii")
+        self.assertEqual(ANNOUNCEMENT_MODAL_SCRIPT_SHA256, expected_sha)
+        self.assertNotIn("innerHTML", ANNOUNCEMENT_MODAL_SCRIPT)
+        self.assertNotIn("outerHTML", ANNOUNCEMENT_MODAL_SCRIPT)
+        self.assertNotIn("insertAdjacentHTML", ANNOUNCEMENT_MODAL_SCRIPT)
+
+    def test_librarian_workbench_no_longer_renders_inline_pinned_strip(self) -> None:
+        html_out = render_librarian_workbench({}, inbox_html="", notice="工单已更新。")
+        self.assertNotIn("pinned-announcements", html_out)
+        self.assertNotIn("pinned-board-strip", html_out)
+        self.assertIn('class="form-notice"', html_out)
+        self.assertIn('class="metric-strip"', html_out)
+        _assert_csp_safe(self, html_out)
+
+
+class AnnouncementModalScriptRuntimeTests(unittest.TestCase):
+    def test_modal_script_lifecycle_xss_auto_open_events_sync_and_retry(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to execute ANNOUNCEMENT_MODAL_SCRIPT runtime tests")
+
+        harness = r"""
+const fs = require('fs');
+const scriptSrc = fs.readFileSync(0, 'utf8');
+
+function runScenario(cfg) {
+  const storage = Object.assign({}, cfg.storage || {});
+  const fetchCalls = [];
+  const replaceCalls = [];
+  const winListeners = {};
+  let innerHtmlAssignments = 0;
+  let btnFocused = 0;
+
+  function makeClassList(el) {
+    return {
+      add(...names) {
+        const cur = new Set(String(el.className || '').split(/\s+/).filter(Boolean));
+        names.forEach((n) => cur.add(n));
+        el.className = Array.from(cur).join(' ');
+      },
+      remove(...names) {
+        const cur = new Set(String(el.className || '').split(/\s+/).filter(Boolean));
+        names.forEach((n) => cur.delete(n));
+        el.className = Array.from(cur).join(' ');
+      },
+      contains(n) {
+        return String(el.className || '').split(/\s+/).includes(n);
+      },
+      toggle(n, force) {
+        const has = this.contains(n);
+        const on = force === undefined ? !has : Boolean(force);
+        if (on) this.add(n);
+        else this.remove(n);
+        return on;
+      },
+    };
+  }
+
+  function mkNode(tag, attrs) {
+    const listeners = {};
+    const node = {
+      tagName: String(tag || 'div').toUpperCase(),
+      attributes: Object.assign({}, attrs || {}),
+      dataset: {},
+      children: [],
+      parentNode: null,
+      id: (attrs && attrs.id) || '',
+      className: (attrs && attrs.class) || '',
+      textContent: '',
+      title: (attrs && attrs.title) || '',
+      hidden: Boolean(attrs && 'hidden' in attrs),
+      open: false,
+      scrolledIntoView: null,
+      get firstChild() { return this.children[0] || null; },
+      get innerHTML() { return ''; },
+      set innerHTML(_v) { innerHtmlAssignments += 1; },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+      setAttribute(k, v) {
+        const sv = String(v);
+        this.attributes[k] = sv;
+        if (k === 'id') this.id = sv;
+        if (k === 'class') this.className = sv;
+        if (k === 'open') this.open = true;
+      },
+      removeAttribute(k) {
+        delete this.attributes[k];
+        if (k === 'open') this.open = false;
+      },
+      addEventListener(ev, fn) {
+        if (!listeners[ev]) listeners[ev] = [];
+        listeners[ev].push(fn);
+      },
+      dispatch(ev, payload) {
+        (listeners[ev] || []).forEach((fn) => fn(payload || { target: this, preventDefault() {} }));
+      },
+      click() { this.dispatch('click', { target: this, preventDefault() {} }); },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const i = this.children.indexOf(child);
+        if (i >= 0) {
+          this.children.splice(i, 1);
+          child.parentNode = null;
+        }
+        return child;
+      },
+      showModal() { this.open = true; this.attributes.open = ''; },
+      close() {
+        this.open = false;
+        delete this.attributes.open;
+        this.dispatch('close', { target: this });
+      },
+      scrollIntoView(arg) { this.scrolledIntoView = arg || true; },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children) {
+            let match = false;
+            if (sel.startsWith('.')) {
+              match = ch.classList.contains(sel.slice(1));
+            } else if (sel.startsWith('#')) {
+              match = ch.id === sel.slice(1);
+            } else {
+              match = ch.tagName.toLowerCase() === sel.toLowerCase();
+            }
+            if (match) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    node.classList = makeClassList(node);
+    return node;
+  }
+
+  const body = mkNode('body');
+  const elems = {};
+  let btn = null;
+  let dot = null;
+  if (!cfg.noButton) {
+    const unread = cfg.unread !== undefined ? cfg.unread : 0;
+    const total = cfg.total !== undefined ? cfg.total : 0;
+    const seq = cfg.latestSeq !== undefined ? cfg.latestSeq : 0;
+    const autoOpen = cfg.autoOpen ? '1' : '0';
+    btn = mkNode('button', {
+      id: 'dashboard-ann-btn',
+      class: unread > 0 ? 'ann-bell-btn is-unread' : 'ann-bell-btn',
+      'data-feed-url': '/dashboard/announcements/feed',
+      'data-read-url': '/dashboard/announcements/read',
+      'data-unread': String(unread),
+      'data-total': String(total),
+      'data-latest-seq': String(seq),
+      'data-auto-open': autoOpen,
+      'aria-label': unread > 0 ? ('查看公告（' + unread + ' 条未读）') : '查看公告',
+    });
+    btn.focus = () => { btnFocused += 1; };
+    dot = mkNode('span', { id: 'dashboard-ann-dot', class: 'ann-bell-dot' });
+    dot.hidden = unread <= 0;
+    btn.appendChild(dot);
+    body.appendChild(btn);
+    elems['dashboard-ann-btn'] = btn;
+    elems['dashboard-ann-dot'] = dot;
+  }
+
+  const locUrl = new URL(cfg.url || 'https://dashboard.example/dashboard/librarian');
+  global.AbortController = function() {
+    this.signal = { aborted: false };
+    this.abort = () => { this.signal.aborted = true; };
+  };
+  global.window = {
+    AbortController: global.AbortController,
+    localStorage: {
+      getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
+      setItem(k, v) { storage[k] = String(v); },
+    },
+    location: {
+      href: locUrl.toString(),
+      pathname: locUrl.pathname,
+      search: locUrl.search,
+      hash: locUrl.hash,
+    },
+    history: {
+      replaceState(_st, _t, nextUrl) { replaceCalls.push(nextUrl); },
+    },
+    addEventListener(ev, fn) {
+      if (!winListeners[ev]) winListeners[ev] = [];
+      winListeners[ev].push(fn);
+    },
+    dispatchEvent(ev) {
+      (winListeners[ev.type] || []).forEach((fn) => fn(ev));
+    },
+  };
+  global.document = {
+    body,
+    contains(el) {
+      let p = el;
+      while (p) { if (p === body) return true; p = p.parentNode; }
+      return false;
+    },
+    getElementById(id) {
+      if (elems[id]) return elems[id];
+      return body.querySelector('#' + id);
+    },
+    createElement(tag) { return mkNode(tag); },
+  };
+  let fetchIdx = 0;
+  const fetchHandlers = cfg.fetchHandlers || [];
+  global.fetch = (url, opts) => {
+    fetchCalls.push({ url, method: (opts && opts.method) || 'GET', opts: opts || {} });
+    const handler = fetchHandlers[fetchIdx++];
+    if (!handler) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ items: [], total: 0, unread_count: 0, latest_seq: 0 }) });
+    if (handler.reject) return Promise.reject(new Error(handler.reject));
+    return Promise.resolve({
+      ok: handler.ok !== undefined ? handler.ok : true,
+      status: handler.status || 200,
+      json: () => Promise.resolve(handler.json || {}),
+    });
+  };
+
+  eval(scriptSrc);
+
+  async function flush() {
+    for (let i = 0; i < 16; i++) await Promise.resolve();
+  }
+
+  return (async () => {
+    await flush();
+    if (cfg.run) {
+      await cfg.run({ btn, dot, body, storage, winListeners, flush });
+      await flush();
+    }
+    const dlg = body.querySelector('#dashboard-ann-dialog');
+    const items = dlg ? dlg.querySelectorAll('.ann-modal-item').map((li) => ({
+      id: li.getAttribute('data-ann-id'),
+      cls: li.className,
+      focused: li.classList.contains('is-focused'),
+      scrolled: li.scrolledIntoView,
+      title: (li.querySelector('.ann-modal-item-title') || {}).textContent || '',
+      meta: (li.querySelector('.ann-modal-item-meta') || {}).textContent || '',
+      body: (li.querySelector('.ann-modal-item-body') || {}).textContent || '',
+      badges: li.querySelectorAll('.badge').map((b) => b.textContent),
+    })) : [];
+    const states = dlg ? dlg.querySelectorAll('.ann-modal-state').map((p) => p.textContent) : [];
+    const metaEl = dlg ? dlg.querySelector('.ann-modal-meta') : null;
+    const titleEl = dlg ? dlg.querySelector('#dashboard-ann-title') : null;
+    return {
+      hasDialog: Boolean(dlg),
+      dialogOpen: Boolean(dlg && dlg.open),
+      dialogTitle: titleEl ? titleEl.textContent : '',
+      dialogMeta: metaEl ? metaEl.textContent : '',
+      items,
+      states,
+      fetchCalls,
+      replaceCalls,
+      storage: Object.assign({}, storage),
+      dotHidden: dot ? dot.hidden : null,
+      btnUnread: btn ? btn.getAttribute('data-unread') : null,
+      btnTotal: btn ? btn.getAttribute('data-total') : null,
+      btnSeq: btn ? btn.getAttribute('data-latest-seq') : null,
+      btnAria: btn ? btn.getAttribute('aria-label') : null,
+      btnIsUnread: btn ? btn.classList.contains('is-unread') : null,
+      btnFocused,
+      winListenerKeys: Object.keys(winListeners),
+      innerHtmlAssignments,
+    };
+  })();
+}
+
+(async () => {
+  const xss = '<script>alert("xss")<\/script><img src=x onerror=alert(1)>';
+  const sampleFeed = {
+    total: 2,
+    unread_count: 1,
+    latest_seq: 9,
+    items: [
+      {
+        announcement_id: 10,
+        title: xss,
+        content: '正文含 XSS：' + xss,
+        is_pinned: true,
+        is_unread: true,
+        send_count: 3,
+        is_resent: true,
+        edited_after_send: true,
+        sender_name: '王主任',
+        published_at_utc8: '2026-12-01 10:00',
+        updated_at_utc8: '2026-12-01 10:15',
+      },
+      {
+        announcement_id: 11,
+        title: '寒假开馆时间安排',
+        content: '每日 08:30–17:30 开放。',
+        is_pinned: false,
+        is_unread: false,
+        send_count: 1,
+        is_resent: false,
+        edited_after_send: false,
+        author_display_name: '赵老师',
+        published_at_utc8: '2026-12-02 08:30',
+      },
+    ],
+  };
+
+  // 1) Absent button: complete no-op
+  const absent = await runScenario({ noButton: true });
+
+  // 2) Click open -> fetch -> XSS-safe render -> POST markRead -> dot hidden + localStorage + backdrop close
+  let openState = null;
+  const clickFlow = await runScenario({
+    unread: 1,
+    total: 2,
+    latestSeq: 9,
+    fetchHandlers: [
+      { ok: true, status: 200, json: sampleFeed },
+      { ok: true, status: 200, json: { ok: true } },
+    ],
+    run: async ({ btn, body, flush }) => {
+      btn.click();
+      await flush();
+      const dlg = body.querySelector('#dashboard-ann-dialog');
+      openState = { open: dlg.open };
+      // Backdrop click closes dialog and restores focus to trigger button
+      dlg.dispatch('click', { target: dlg });
+    },
+  });
+
+  // 3) Auto-open on login (data-auto-open="1") + URL cleanup + hash focus
+  const loginAuto = await runScenario({
+    unread: 1,
+    total: 2,
+    latestSeq: 9,
+    autoOpen: true,
+    url: 'https://dashboard.example/dashboard/librarian?view=cases&announcements=open#announcement-11',
+    fetchHandlers: [
+      { ok: true, status: 200, json: sampleFeed },
+      { ok: true, status: 200, json: { ok: true } },
+    ],
+  });
+
+  // 4) Query param ?announcements=open triggers open even when data-auto-open="0"
+  const queryAuto = await runScenario({
+    unread: 0,
+    total: 2,
+    latestSeq: 9,
+    autoOpen: false,
+    url: 'https://dashboard.example/dashboard/librarian?announcements=open',
+    fetchHandlers: [
+      { ok: true, status: 200, json: Object.assign({}, sampleFeed, { unread_count: 0 }) },
+    ],
+  });
+
+  // 5) Custom events: dashboard:announcement-state + dashboard:open-announcements
+  let afterStateEvt = null;
+  const customEvents = await runScenario({
+    unread: 0,
+    total: 2,
+    latestSeq: 9,
+    fetchHandlers: [
+      { ok: true, status: 200, json: Object.assign({}, sampleFeed, { unread_count: 0, latest_seq: 15, total: 10 }) },
+    ],
+    run: async ({ dot, btn, flush }) => {
+      global.window.dispatchEvent({
+        type: 'dashboard:announcement-state',
+        detail: { unreadCount: 4, totalCount: 10, latestSeq: 15 },
+      });
+      afterStateEvt = {
+        dotHidden: dot.hidden,
+        aria: btn.getAttribute('aria-label'),
+        unread: btn.getAttribute('data-unread'),
+        total: btn.getAttribute('data-total'),
+        seq: btn.getAttribute('data-latest-seq'),
+        isUnread: btn.classList.contains('is-unread'),
+      };
+      global.window.dispatchEvent({
+        type: 'dashboard:open-announcements',
+        detail: { focusId: 10 },
+      });
+      await flush();
+    },
+  });
+
+  // 6) Cross-tab storage sync: lower seq keeps dot, >= latestSeq clears dot
+  let afterLowerSeq = null;
+  const storageSync = await runScenario({
+    unread: 2,
+    total: 5,
+    latestSeq: 7,
+    run: async ({ dot, btn, storage }) => {
+      storage['library_dashboard_ann_read_seq_v1'] = '5';
+      global.window.dispatchEvent({ type: 'storage', key: 'library_dashboard_ann_read_seq_v1', newValue: '5' });
+      afterLowerSeq = { dotHidden: dot.hidden, unread: btn.getAttribute('data-unread') };
+      storage['library_dashboard_ann_read_seq_v1'] = '7';
+      global.window.dispatchEvent({ type: 'storage', key: 'library_dashboard_ann_read_seq_v1', newValue: '7' });
+    },
+  });
+
+  // 7) Error state + retry -> empty state
+  let errSnapshot = null;
+  const errorAndEmpty = await runScenario({
+    unread: 0,
+    total: 0,
+    latestSeq: 0,
+    fetchHandlers: [
+      { reject: 'network down' },
+      { ok: true, status: 200, json: { items: [], total: 0, unread_count: 0, latest_seq: 0 } },
+    ],
+    run: async ({ btn, body, flush }) => {
+      btn.click();
+      await flush();
+      const dlg = body.querySelector('#dashboard-ann-dialog');
+      const errStates = dlg.querySelectorAll('.ann-modal-state').map((p) => p.textContent);
+      const retryBtn = dlg.querySelector('.ann-modal-error') && dlg.querySelector('.ann-modal-error').querySelector('button');
+      errSnapshot = { errStates, retryText: retryBtn ? retryBtn.textContent : '' };
+      retryBtn.click();
+      await flush();
+    },
+  });
+
+  console.log(JSON.stringify({
+    absent,
+    clickFlow,
+    openState,
+    loginAuto,
+    queryAuto,
+    customEvents,
+    afterStateEvt,
+    storageSync,
+    afterLowerSeq,
+    errorAndEmpty,
+    errSnapshot,
+  }));
+})();
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=ANNOUNCEMENT_MODAL_SCRIPT,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout)
+
+        # 1) Absent button does nothing
+        absent = out["absent"]
+        self.assertFalse(absent["hasDialog"])
+        self.assertEqual(absent["fetchCalls"], [])
+        self.assertEqual(absent["winListenerKeys"], [])
+        self.assertEqual(absent["innerHtmlAssignments"], 0)
+
+        # 2) Click open, XSS-safe render, mark read, localStorage sync, backdrop close
+        cf = out["clickFlow"]
+        self.assertTrue(out["openState"]["open"])
+        self.assertTrue(cf["hasDialog"])
+        self.assertFalse(cf["dialogOpen"])  # closed by backdrop click
+        self.assertEqual(cf["btnFocused"], 1)  # focus restored to trigger button
+        self.assertEqual(cf["dialogTitle"], "公告通知")
+        self.assertEqual(cf["dialogMeta"], "1 条未读 · 共 2 条 · 按日期排序")
+        self.assertEqual(cf["innerHtmlAssignments"], 0)
+
+        self.assertEqual(len(cf["items"]), 2)
+        pinned_it, plain_it = cf["items"]
+        self.assertEqual(pinned_it["id"], "10")
+        self.assertIn("ann-modal-item--pinned", pinned_it["cls"])
+        self.assertIn("ann-modal-item--unread", pinned_it["cls"])
+        self.assertEqual(pinned_it["badges"], ["置顶", "未读", "已修订重发 · 第 3 次发送", "已编辑"])
+        self.assertIn('<script>alert("xss")</script>', pinned_it["title"])
+        self.assertIn("正文含 XSS：<script>", pinned_it["body"])
+        self.assertEqual(pinned_it["meta"], "王主任 · 重发于 2026-12-01 10:00 · 编辑于 2026-12-01 10:15")
+
+        self.assertEqual(plain_it["id"], "11")
+        self.assertNotIn("ann-modal-item--pinned", plain_it["cls"])
+        self.assertNotIn("ann-modal-item--unread", plain_it["cls"])
+        self.assertEqual(plain_it["badges"], [])
+        self.assertEqual(plain_it["meta"], "赵老师 · 发布于 2026-12-02 08:30")
+
+        # Feed GET + read POST verified
+        self.assertEqual(len(cf["fetchCalls"]), 2)
+        self.assertEqual(cf["fetchCalls"][0]["url"], "/dashboard/announcements/feed")
+        self.assertEqual(cf["fetchCalls"][0]["method"], "GET")
+        self.assertEqual(cf["fetchCalls"][1]["url"], "/dashboard/announcements/read")
+        self.assertEqual(cf["fetchCalls"][1]["method"], "POST")
+        self.assertEqual(cf["fetchCalls"][1]["opts"]["body"], "up_to_seq=9")
+        self.assertEqual(
+            cf["fetchCalls"][1]["opts"]["headers"]["Content-Type"],
+            "application/x-www-form-urlencoded;charset=UTF-8",
+        )
+        # Dot cleared & localStorage written
+        self.assertTrue(cf["dotHidden"])
+        self.assertEqual(cf["btnUnread"], "0")
+        self.assertFalse(cf["btnIsUnread"])
+        self.assertEqual(cf["btnAria"], "查看公告")
+        self.assertEqual(cf["storage"]["library_dashboard_ann_read_seq_v1"], "9")
+
+        # 3) Login auto-open + URL replaceState + hash focus
+        la = out["loginAuto"]
+        self.assertTrue(la["dialogOpen"])
+        self.assertEqual(la["replaceCalls"], ["/dashboard/librarian?view=cases#announcement-11"])
+        self.assertFalse(la["items"][0]["focused"])
+        self.assertTrue(la["items"][1]["focused"])
+        self.assertEqual(la["items"][1]["scrolled"], {"block": "nearest"})
+
+        # 4) ?announcements=open triggers open and cleans URL
+        qa = out["queryAuto"]
+        self.assertTrue(qa["dialogOpen"])
+        self.assertEqual(qa["replaceCalls"], ["/dashboard/librarian"])
+        self.assertEqual(len(qa["fetchCalls"]), 1)  # unread_count=0 -> no POST /read
+
+        # 5) Custom events
+        ase = out["afterStateEvt"]
+        self.assertFalse(ase["dotHidden"])
+        self.assertTrue(ase["isUnread"])
+        self.assertEqual(ase["unread"], "4")
+        self.assertEqual(ase["total"], "10")
+        self.assertEqual(ase["seq"], "15")
+        self.assertEqual(ase["aria"], "查看公告（4 条未读）")
+        ce = out["customEvents"]
+        self.assertTrue(ce["dialogOpen"])
+        self.assertTrue(ce["items"][0]["focused"])
+        self.assertEqual(ce["items"][0]["scrolled"], {"block": "nearest"})
+
+        # 6) Cross-tab storage sync
+        self.assertFalse(out["afterLowerSeq"]["dotHidden"])
+        self.assertEqual(out["afterLowerSeq"]["unread"], "2")
+        ss = out["storageSync"]
+        self.assertTrue(ss["dotHidden"])
+        self.assertEqual(ss["btnUnread"], "0")
+        self.assertFalse(ss["btnIsUnread"])
+        self.assertEqual(ss["btnAria"], "查看公告")
+
+        # 7) Fetch error + retry -> empty state
+        self.assertEqual(out["errSnapshot"]["errStates"], ["公告加载失败，请稍后重试。"])
+        self.assertEqual(out["errSnapshot"]["retryText"], "重新加载")
+        ee = out["errorAndEmpty"]
+        self.assertEqual(ee["states"], ["管理员暂未发布公告。"])
+        self.assertEqual(ee["dialogMeta"], "共 0 条 · 按日期排序")
+        self.assertEqual(len(ee["fetchCalls"]), 2)
 
 
 class AnnouncementsCssCraftTests(unittest.TestCase):
@@ -415,21 +908,35 @@ class AnnouncementsCssCraftTests(unittest.TestCase):
         css_path = Path(__file__).resolve().parents[1] / "docs" / "dashboard-demo" / "dashboard.css"
         css_text = css_path.read_text(encoding="utf-8")
 
-        self.assertIn("html.theme-switching .pinned-board-strip", css_text)
+        self.assertNotIn("pinned-board-strip", css_text)
+        self.assertIn("html.theme-switching .ann-bell-btn", css_text)
+        self.assertIn("html.theme-switching .ann-modal-dialog", css_text)
         self.assertIn("html.theme-switching .ann-item", css_text)
 
         marker = "Bulletin Board (Announcements)"
         self.assertIn(marker, css_text)
         ann_css = css_text.split(marker, 1)[1]
-        # No one-sided left accent bar in bulletin board styles
+        # No one-sided left accent bar in bulletin board or modal styles
         self.assertNotIn("border-left:", ann_css)
         self.assertNotIn("border-left-width:", ann_css)
         self.assertIn("border: 1px solid var(--ochre-border);", ann_css)
-        # Dynamic titles explicitly use var(--font-sans)
+        # Trigger icon, unread dot, top-right placement, and floating modal rules present
+        self.assertIn(".ann-bell-btn", ann_css)
+        self.assertIn(".ann-bell-dot", ann_css)
+        self.assertIn(".workspace--has-ann", ann_css)
+        self.assertIn(".ann-modal-dialog", ann_css)
+        self.assertIn(".ann-modal-item--pinned", ann_css)
+        self.assertIn(".ann-modal-item.is-focused", ann_css)
+        # Static modal heading uses serif; dynamic modal & admin titles use var(--font-sans)
+        self.assertIn(".ann-modal-title", ann_css)
+        self.assertIn("font-family: var(--font-serif);", ann_css)
+        self.assertIn(".ann-modal-item-title", ann_css)
         self.assertIn(".ann-item-title", ann_css)
         self.assertIn("font-family: var(--font-sans);", ann_css)
-        # Target ring & responsive breakpoint present
+        # Target ring & responsive breakpoints present
         self.assertIn(".ann-item:target", ann_css)
+        self.assertIn("@media (min-width: 901px)", ann_css)
+        self.assertIn("@media (max-width: 900px)", ann_css)
         self.assertIn("@media (max-width: 640px)", ann_css)
 
 
