@@ -12,6 +12,7 @@ import stat
 import threading
 import time
 from typing import Any, Callable, Iterable, Sequence
+import unicodedata
 
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
@@ -39,6 +40,7 @@ from .learned_rules import (
     validate_regex_pattern,
 )
 from .notifications import (
+    build_announcement_target_url,
     build_case_target_url,
     build_inbox_target_url,
     classify_inbound_notification,
@@ -78,6 +80,8 @@ DEFAULT_LOG_DEBUG_RETENTION_SECONDS = 3 * 24 * 3600.0
 DEFAULT_LOG_MAX_ROWS = 50_000
 DEFAULT_LOG_EXPORT_LIMIT = 10_000
 DEFAULT_FEEDBACK_EXPORT_LIMIT = 10_000
+ANNOUNCEMENT_TITLE_MAX_LEN = 120
+ANNOUNCEMENT_CONTENT_MAX_LEN = 4000
 # FK-safe child-before-parent deletion order for clearing operational conversation & triage history.
 OPERATIONAL_HISTORY_TABLES: tuple[str, ...] = (
     "triage_feedback",
@@ -97,6 +101,7 @@ RESTORABLE_CONFIG_TABLES: tuple[str, ...] = (
     "preset_drafts",
     "learned_routing_rules",
     "builtin_template_overrides",
+    "announcements",
 )
 _REQUIRED_BACKUP_TABLES: frozenset[str] = frozenset(
     {"inbound_events", "merge_batches", "staff_cases"}
@@ -246,6 +251,34 @@ def _sanitize_json_floats(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_sanitize_json_floats(v) for v in value]
     return value
+
+
+def _normalize_announcement_fields(title: str, content: str) -> tuple[str, str]:
+    raw_title = "" if title is None else str(title)
+    if any(
+        ch not in ("\n", "\r", "\t") and unicodedata.category(ch) == "Cc"
+        for ch in raw_title
+    ):
+        raise ValueError("announcement title contains invalid control characters")
+    clean_title = " ".join(raw_title.split()).strip()
+    if not clean_title:
+        raise ValueError("announcement title cannot be empty")
+    if len(clean_title) > ANNOUNCEMENT_TITLE_MAX_LEN:
+        raise ValueError(f"announcement title exceeds {ANNOUNCEMENT_TITLE_MAX_LEN} characters")
+
+    raw_content = "" if content is None else str(content)
+    norm_content = raw_content.replace("\r\n", "\n").replace("\r", "\n")
+    if any(
+        ch not in ("\n", "\t") and unicodedata.category(ch) == "Cc"
+        for ch in norm_content
+    ):
+        raise ValueError("announcement content contains invalid control characters")
+    clean_content = norm_content.strip()
+    if not clean_content:
+        raise ValueError("announcement content cannot be empty")
+    if len(clean_content) > ANNOUNCEMENT_CONTENT_MAX_LEN:
+        raise ValueError(f"announcement content exceeds {ANNOUNCEMENT_CONTENT_MAX_LEN} characters")
+    return clean_title, clean_content
 
 
 SameCaseMatcher = Callable[[str, dict[str, Any], float], tuple[bool, str]]
@@ -3545,6 +3578,7 @@ class SupportStore:
             if not _REQUIRED_BACKUP_TABLES.issubset(src_tables):
                 raise ValueError("invalid_backup_schema")
 
+            src_announcement_publish_seq = 0
             if "schema_meta" in src_tables:
                 ver_row = src_conn.execute(
                     "SELECT value FROM schema_meta WHERE key = 'schema_version'"
@@ -3556,6 +3590,15 @@ class SupportStore:
                         raise ValueError("invalid_backup_schema_version") from exc
                     if src_ver > SCHEMA_VERSION:
                         raise ValueError("unsupported_future_schema_version")
+                if include_config:
+                    src_ann_row = src_conn.execute(
+                        "SELECT value FROM schema_meta WHERE key = 'announcement_publish_seq'"
+                    ).fetchone()
+                    if src_ann_row is not None:
+                        try:
+                            src_announcement_publish_seq = max(0, int(str(src_ann_row[0]).strip()))
+                        except ValueError:
+                            src_announcement_publish_seq = 0
 
             delete_order: list[str] = list(OPERATIONAL_HISTORY_TABLES)
             insert_order: list[str] = list(reversed(OPERATIONAL_HISTORY_TABLES))
@@ -3566,6 +3609,9 @@ class SupportStore:
             restored_counts: dict[str, int] = {tbl: 0 for tbl in insert_order}
             with self._lock:
                 with self._conn:
+                    prev_announcement_publish_seq = (
+                        self._current_announcement_publish_seq_locked() if include_config else 0
+                    )
                     prev_seq: dict[str, int] = {}
                     seq_exists = self._conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
@@ -3636,6 +3682,23 @@ class SupportStore:
                                     "UPDATE sqlite_sequence SET seq = ? WHERE name = ?",
                                     (old_seq, tbl),
                                 )
+                    if include_config:
+                        restored_ann_row = self._conn.execute(
+                            "SELECT COALESCE(MAX(publish_seq), 0) AS max_seq FROM announcements"
+                        ).fetchone()
+                        restored_max_publish_seq = (
+                            int(restored_ann_row["max_seq"]) if restored_ann_row is not None else 0
+                        )
+                        target_publish_seq = max(
+                            prev_announcement_publish_seq,
+                            restored_max_publish_seq,
+                            src_announcement_publish_seq,
+                        )
+                        if target_publish_seq > 0:
+                            self._conn.execute(
+                                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('announcement_publish_seq', ?)",
+                                (str(target_publish_seq),),
+                            )
             return restored_counts
         except sqlite3.DatabaseError as exc:
             raise ValueError("corrupt_sqlite_backup") from exc
@@ -8131,3 +8194,417 @@ class SupportStore:
                     (clean_id,),
                 )
                 return int(cur.rowcount or 0) > 0
+
+    # ------------------------------------------------------------------
+    # Bulletin board (announcements)
+    # ------------------------------------------------------------------
+
+    def _current_announcement_publish_seq_locked(self) -> int:
+        meta_row = self._conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'announcement_publish_seq'"
+        ).fetchone()
+        meta_seq = 0
+        if meta_row is not None:
+            try:
+                meta_seq = max(0, int(str(meta_row["value"]).strip()))
+            except ValueError:
+                meta_seq = 0
+        max_row = self._conn.execute(
+            "SELECT COALESCE(MAX(publish_seq), 0) AS max_seq FROM announcements"
+        ).fetchone()
+        max_seq = int(max_row["max_seq"]) if max_row is not None else 0
+        return max(meta_seq, max_seq, 0)
+
+    def _next_announcement_publish_seq_locked(self) -> int:
+        next_seq = self._current_announcement_publish_seq_locked() + 1
+        self._conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('announcement_publish_seq', ?)",
+            (str(next_seq),),
+        )
+        return next_seq
+
+    def _row_to_announcement(self, row: sqlite3.Row) -> dict[str, Any]:
+        created_epoch = float(row["created_at_epoch"])
+        updated_epoch = float(row["updated_at_epoch"])
+        published_epoch = float(row["published_at_epoch"])
+        send_count = int(row["send_count"] or 1)
+        created_dt = _epoch_to_utc8(created_epoch)
+        updated_dt = _epoch_to_utc8(updated_epoch)
+        published_dt = _epoch_to_utc8(published_epoch)
+        edited_after_send = updated_epoch > (published_epoch + 1e-6)
+        is_resent = send_count > 1
+        return {
+            "announcement_id": int(row["announcement_id"]),
+            "title": str(row["title"] or ""),
+            "content": str(row["content"] or ""),
+            "is_pinned": bool(row["is_pinned"]),
+            "pinned_at_epoch": (
+                float(row["pinned_at_epoch"]) if row["pinned_at_epoch"] is not None else None
+            ),
+            "author_username": str(row["author_username"] or ""),
+            "author_display_name": str(row["author_display_name"] or ""),
+            "created_at_epoch": created_epoch,
+            "created_at_utc": str(row["created_at_utc"] or ""),
+            "created_at_utc8": created_dt.strftime("%Y-%m-%d %H:%M"),
+            "updated_by": str(row["updated_by"] or ""),
+            "updated_by_display_name": str(row["updated_by_display_name"] or ""),
+            "updated_at_epoch": updated_epoch,
+            "updated_at_utc": str(row["updated_at_utc"] or ""),
+            "updated_at_utc8": updated_dt.strftime("%Y-%m-%d %H:%M"),
+            "last_sent_by": str(row["last_sent_by"] or ""),
+            "last_sent_by_display_name": str(row["last_sent_by_display_name"] or ""),
+            "published_at_epoch": published_epoch,
+            "published_at_utc": str(row["published_at_utc"] or ""),
+            "published_at_utc8": published_dt.strftime("%Y-%m-%d %H:%M"),
+            "published_hm": published_dt.strftime("%H:%M"),
+            "publish_seq": int(row["publish_seq"]),
+            "send_count": send_count,
+            "is_resent": is_resent,
+            "edited_after_send": edited_after_send,
+            "is_edited": is_resent or edited_after_send,
+        }
+
+    def create_announcement(
+        self,
+        *,
+        title: str,
+        content: str,
+        is_pinned: bool = False,
+        author_username: str,
+        author_display_name: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Create and publish a new bulletin board announcement with monotonic publish_seq."""
+        clean_title, clean_content = _normalize_announcement_fields(title, content)
+        clean_author = str(author_username or "").strip()[:64]
+        clean_display = str(author_display_name or "").strip()[:64] or clean_author
+        pinned_flag = bool(is_pinned)
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        now_utc = _utc_iso(now_val)
+        pinned_epoch = now_val if pinned_flag else None
+
+        with self._lock:
+            with self._conn:
+                publish_seq = self._next_announcement_publish_seq_locked()
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO announcements(
+                        title, content, is_pinned, pinned_at_epoch,
+                        author_username, author_display_name,
+                        created_at_epoch, created_at_utc,
+                        updated_by, updated_by_display_name,
+                        updated_at_epoch, updated_at_utc,
+                        last_sent_by, last_sent_by_display_name,
+                        published_at_epoch, published_at_utc,
+                        publish_seq, send_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (
+                        clean_title,
+                        clean_content,
+                        1 if pinned_flag else 0,
+                        pinned_epoch,
+                        clean_author,
+                        clean_display,
+                        now_val,
+                        now_utc,
+                        clean_author,
+                        clean_display,
+                        now_val,
+                        now_utc,
+                        clean_author,
+                        clean_display,
+                        now_val,
+                        now_utc,
+                        publish_seq,
+                    ),
+                )
+                aid = int(cur.lastrowid)
+            row = self._conn.execute(
+                "SELECT * FROM announcements WHERE announcement_id = ?",
+                (aid,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_announcement(row)
+
+    def update_announcement(
+        self,
+        announcement_id: int,
+        *,
+        title: str,
+        content: str,
+        is_pinned: bool,
+        operator_username: str,
+        operator_display_name: str = "",
+        resend: bool = True,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Edit an existing announcement, optionally republishing with a fresh publish_seq."""
+        clean_title, clean_content = _normalize_announcement_fields(title, content)
+        clean_op = str(operator_username or "").strip()[:64]
+        clean_display = str(operator_display_name or "").strip()[:64] or clean_op
+        pinned_flag = bool(is_pinned)
+        aid = int(announcement_id)
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        now_utc = _utc_iso(now_val)
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM announcements WHERE announcement_id = ?",
+                (aid,),
+            ).fetchone()
+            if existing is None:
+                return None
+
+            if not pinned_flag:
+                pinned_epoch: float | None = None
+            elif resend or not bool(existing["is_pinned"]) or existing["pinned_at_epoch"] is None:
+                pinned_epoch = now_val
+            else:
+                pinned_epoch = float(existing["pinned_at_epoch"])
+
+            with self._conn:
+                if resend:
+                    next_seq = self._next_announcement_publish_seq_locked()
+                    next_send_count = int(existing["send_count"] or 1) + 1
+                    self._conn.execute(
+                        """
+                        UPDATE announcements
+                        SET title = ?,
+                            content = ?,
+                            is_pinned = ?,
+                            pinned_at_epoch = ?,
+                            updated_by = ?,
+                            updated_by_display_name = ?,
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?,
+                            last_sent_by = ?,
+                            last_sent_by_display_name = ?,
+                            published_at_epoch = ?,
+                            published_at_utc = ?,
+                            publish_seq = ?,
+                            send_count = ?
+                        WHERE announcement_id = ?
+                        """,
+                        (
+                            clean_title,
+                            clean_content,
+                            1 if pinned_flag else 0,
+                            pinned_epoch,
+                            clean_op,
+                            clean_display,
+                            now_val,
+                            now_utc,
+                            clean_op,
+                            clean_display,
+                            now_val,
+                            now_utc,
+                            next_seq,
+                            next_send_count,
+                            aid,
+                        ),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE announcements
+                        SET title = ?,
+                            content = ?,
+                            is_pinned = ?,
+                            pinned_at_epoch = ?,
+                            updated_by = ?,
+                            updated_by_display_name = ?,
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?
+                        WHERE announcement_id = ?
+                        """,
+                        (
+                            clean_title,
+                            clean_content,
+                            1 if pinned_flag else 0,
+                            pinned_epoch,
+                            clean_op,
+                            clean_display,
+                            now_val,
+                            now_utc,
+                            aid,
+                        ),
+                    )
+            row = self._conn.execute(
+                "SELECT * FROM announcements WHERE announcement_id = ?",
+                (aid,),
+            ).fetchone()
+            return self._row_to_announcement(row) if row is not None else None
+
+    def set_announcement_pinned(
+        self,
+        announcement_id: int,
+        *,
+        is_pinned: bool,
+        operator_username: str = "",
+        operator_display_name: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Toggle announcement pin status without altering publish_seq, send_count, or updated_at_*."""
+        aid = int(announcement_id)
+        pinned_flag = bool(is_pinned)
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        pinned_epoch = now_val if pinned_flag else None
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT 1 FROM announcements WHERE announcement_id = ?",
+                (aid,),
+            ).fetchone()
+            if existing is None:
+                return None
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE announcements
+                    SET is_pinned = ?, pinned_at_epoch = ?
+                    WHERE announcement_id = ?
+                    """,
+                    (1 if pinned_flag else 0, pinned_epoch, aid),
+                )
+            row = self._conn.execute(
+                "SELECT * FROM announcements WHERE announcement_id = ?",
+                (aid,),
+            ).fetchone()
+            return self._row_to_announcement(row) if row is not None else None
+
+    def delete_announcement(self, announcement_id: int) -> bool:
+        """Delete an announcement by ID without rewinding schema_meta.announcement_publish_seq."""
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "DELETE FROM announcements WHERE announcement_id = ?",
+                    (int(announcement_id),),
+                )
+                return int(cur.rowcount or 0) > 0
+
+    def get_announcement(self, announcement_id: int) -> dict[str, Any] | None:
+        """Fetch a single announcement by ID."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM announcements WHERE announcement_id = ?",
+                (int(announcement_id),),
+            ).fetchone()
+            return self._row_to_announcement(row) if row is not None else None
+
+    def list_announcements(
+        self,
+        *,
+        pinned_only: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List announcements ordered by pinned status/time then publish time descending."""
+        safe_limit = max(1, min(int(limit), 500))
+        safe_offset = max(0, int(offset))
+        where_sql = "WHERE is_pinned = 1" if pinned_only else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM announcements
+                {where_sql}
+                ORDER BY is_pinned DESC, COALESCE(pinned_at_epoch, 0) DESC, published_at_epoch DESC, announcement_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (safe_limit, safe_offset),
+            ).fetchall()
+            return [self._row_to_announcement(row) for row in rows]
+
+    def count_announcements(self) -> dict[str, int]:
+        """Return total and pinned announcement counts."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN is_pinned = 1 THEN 1 ELSE 0 END), 0) AS pinned
+                FROM announcements
+                """
+            ).fetchone()
+            return {
+                "total": int(row["total"] or 0) if row is not None else 0,
+                "pinned": int(row["pinned"] or 0) if row is not None else 0,
+            }
+
+    def poll_announcement_notifications(
+        self,
+        *,
+        after_seq: int | None = None,
+        limit: int = 20,
+        exclude_operator: str = "",
+    ) -> dict[str, Any]:
+        """Return incremental admin announcement notifications ordered by publish_seq ASC."""
+        safe_limit = max(1, min(50, int(limit)))
+        clean_exclude = str(exclude_operator or "").strip()
+        with self._lock:
+            latest_seq = self._current_announcement_publish_seq_locked()
+            if after_seq is None:
+                return {
+                    "latest_seq": latest_seq,
+                    "has_more": False,
+                    "items": [],
+                }
+            cursor_val = max(0, int(after_seq))
+            if clean_exclude:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM announcements
+                    WHERE publish_seq > ? AND last_sent_by <> ?
+                    ORDER BY publish_seq ASC
+                    LIMIT ?
+                    """,
+                    (cursor_val, clean_exclude, safe_limit + 1),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM announcements
+                    WHERE publish_seq > ?
+                    ORDER BY publish_seq ASC
+                    LIMIT ?
+                    """,
+                    (cursor_val, safe_limit + 1),
+                ).fetchall()
+            has_more = len(rows) > safe_limit
+            rows = rows[:safe_limit]
+            items: list[dict[str, Any]] = []
+            for row in rows:
+                aid = int(row["announcement_id"])
+                send_count = int(row["send_count"] or 1)
+                published_dt = _epoch_to_utc8(float(row["published_at_epoch"]))
+                sender_name = (
+                    str(row["last_sent_by_display_name"] or "").strip()
+                    or str(row["last_sent_by"] or "").strip()
+                    or str(row["author_display_name"] or "").strip()
+                    or str(row["author_username"] or "").strip()
+                    or "管理员"
+                )
+                items.append(
+                    {
+                        "announcement_id": aid,
+                        "publish_seq": int(row["publish_seq"]),
+                        "title": str(row["title"] or ""),
+                        "content_preview": truncate_notification_text(
+                            str(row["content"] or ""), limit=120
+                        ),
+                        "is_pinned": bool(row["is_pinned"]),
+                        "send_count": send_count,
+                        "is_resent": send_count > 1,
+                        "sender_name": sender_name,
+                        "published_hm": published_dt.strftime("%H:%M"),
+                        "published_at_utc8": published_dt.strftime("%Y-%m-%d %H:%M"),
+                        "target_url": build_announcement_target_url(aid),
+                    }
+                )
+            if has_more and items:
+                latest_seq = items[-1]["publish_seq"]
+            return {
+                "latest_seq": latest_seq,
+                "has_more": has_more,
+                "items": items,
+            }

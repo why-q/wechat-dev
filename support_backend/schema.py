@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -675,4 +675,32 @@ CREATE TABLE IF NOT EXISTS builtin_template_overrides (
     updated_at_utc TEXT NOT NULL,
     updated_by TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS announcements (
+    announcement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    pinned_at_epoch REAL,
+    author_username TEXT NOT NULL DEFAULT '',
+    author_display_name TEXT NOT NULL DEFAULT '',
+    created_at_epoch REAL NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_by_display_name TEXT NOT NULL DEFAULT '',
+    updated_at_epoch REAL NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    last_sent_by TEXT NOT NULL DEFAULT '',
+    last_sent_by_display_name TEXT NOT NULL DEFAULT '',
+    published_at_epoch REAL NOT NULL,
+    published_at_utc TEXT NOT NULL,
+    publish_seq INTEGER NOT NULL UNIQUE,
+    send_count INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_announcements_order
+    ON announcements(is_pinned DESC, pinned_at_epoch DESC, published_at_epoch DESC, announcement_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_announcements_publish_seq
+    ON announcements(publish_seq DESC);
 """
