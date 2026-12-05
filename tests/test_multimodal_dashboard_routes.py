@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -11,12 +12,13 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 import zipfile
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 import relay_receiver
 from support_backend import SupportPipeline, SupportStore
@@ -668,6 +670,238 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         )
         self.assertEqual(r_insuff_html.status_code, 303)
         self.assertIn("result=quota-insufficient", r_insuff_html.headers["location"])
+
+    def test_multimodal_reply_quoted_boundary_chinese_filenames_binary_bytes_and_malformed_input(
+        self,
+    ) -> None:
+        case_id, seq = self._seed_reader_case_and_event("o_quoted_mp_reader")
+        boundary = "---Reply;Quoted=Boundary99"
+        png_with_tricky_tail = (
+            _PNG_BYTES
+            + b"\x00\r\n\r\r\n\n\xff--"
+            + boundary.encode("ascii")
+            + b"_not_end\r\n--"
+            + boundary.encode("ascii")
+            + b"--not_close"
+        )
+        jpg_with_nul_crlf = _JPG_BYTES[:-2] + b"\x00\r\n\xfe\x00\r\n" + _JPG_BYTES[-2:]
+        rfc2231_jpg_name = quote("图书馆入口.jpg", safe="")
+        raw_body = (
+            b"preamble ignored\r\n"
+            + f"--{boundary}  \t\r\n".encode("ascii")
+            + b'Content-Disposition: form-data; name="reply_text"\r\n\r\n'
+            + "请参考附图说明".encode("utf-8")
+            + b"\r\n"
+            + f"--{boundary}\r\n".encode("ascii")
+            + 'Content-Disposition: form-data; name="ignored_file"; filename="skip.png"\r\n'.encode("utf-8")
+            + b"Content-Type: image/png\r\n\r\n"
+            + _PNG_BYTES
+            + b"\r\n"
+            + f"--{boundary}\r\n".encode("ascii")
+            + 'Content-Disposition: form-data; name="reply_image"; filename="借阅路线图.png"\r\n'.encode("utf-8")
+            + b"Content-Type: image/png\r\n\r\n"
+            + png_with_tricky_tail
+            + b"\r\n"
+            + f"--{boundary}\r\n".encode("ascii")
+            + f"Content-Disposition: form-data; name=\"reply_image\"; filename*=UTF-8''{rfc2231_jpg_name}\r\n".encode("ascii")
+            + b"Content-Type: image/jpeg\r\n\r\n"
+            + jpg_with_nul_crlf
+            + b"\r\n"
+            + f"--{boundary}--  \r\n".encode("ascii")
+            + b"epilogue ignored"
+        )
+        quoted_ct = f'multipart/form-data; charset=utf-8; boundary="{boundary}"'
+        resp = self.client.request(
+            "POST",
+            f"/dashboard/librarian/cases/{case_id}/reply",
+            body=raw_body,
+            headers=self._headers(same_origin=True, accept="application/json", content_type=quoted_ct),
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(json.loads(resp.text)["ok"])
+        self.assertEqual(self.sent_texts, [("o_quoted_mp_reader", "请参考附图说明")])
+        self.assertEqual(len(self.sent_images), 2)
+        self.assertEqual(self.sent_images[0][1], png_with_tricky_tail)
+        self.assertEqual(self.sent_images[0][2], "借阅路线图.png")
+        self.assertEqual(self.sent_images[1][1], jpg_with_nul_crlf)
+        self.assertEqual(self.sent_images[1][2], "图书馆入口.jpg")
+
+        # Truncated multipart (missing closing --boundary--) must be rejected cleanly with 400
+        truncated_body = raw_body.rsplit(f"\r\n--{boundary}--".encode("ascii"), 1)[0] + b"\r\n"
+        bad_resp = self.client.request(
+            "POST",
+            f"/dashboard/librarian/inbox/{seq}/reply",
+            body=truncated_body,
+            headers=self._headers(same_origin=True, accept="application/json", content_type=quoted_ct),
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+        self.assertIn("invalid form", bad_resp.text)
+        self.assertEqual(len(self.sent_texts), 1)
+        self.assertEqual(len(self.sent_images), 2)
+
+
+class MultipartUploadParserTests(unittest.TestCase):
+    @staticmethod
+    def _make_request(content_type: str, body: bytes, *, chunk_size: int = 1024) -> Request:
+        chunks = [body[i : i + chunk_size] for i in range(0, len(body), chunk_size)] or [b""]
+        idx = 0
+
+        async def receive() -> dict[str, object]:
+            nonlocal idx
+            if idx < len(chunks):
+                chunk = chunks[idx]
+                idx += 1
+                return {"type": "http.request", "body": chunk, "more_body": idx < len(chunks)}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        headers = [(b"content-type", content_type.encode("latin-1"))] if content_type else []
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/upload",
+            "headers": headers,
+        }
+        return Request(scope, receive)
+
+    def test_read_multipart_uploads_offloads_to_thread_clears_buffer_and_preserves_binary_and_cte(
+        self,
+    ) -> None:
+        boundary = "B;quoted=42"
+        binary_payload = (
+            b"\x00\x01\r\n\r\r\n\n\xff\xfe"
+            + b"--" + boundary.encode("ascii") + b"_prefix\r\n"
+            + b"\r\n--" + boundary.encode("ascii") + b"--suffix\r\n"
+            + b"tail\r"
+        )
+        b64_source = b"\x89PNG\r\n\x1a\n\x00\xffbase64-binary-payload"
+        b64_wrapped = base64.b64encode(b64_source)[:16] + b"\r\n" + base64.b64encode(b64_source)[16:]
+        rfc2231_name = quote("中文 文件.bin", safe="")
+        raw = (
+            f"--{boundary}\r\n".encode("ascii")
+            + b'Content-Disposition: form-data; name="note"\r\n\r\n'
+            + "  说明文字  ".encode("utf-8")
+            + b"\r\n"
+            + f"--{boundary}\r\n".encode("ascii")
+            + 'Content-Disposition: form-data; name="files"; filename="原图 (1).bin"\r\n'.encode("utf-8")
+            + b"Content-Type: application/octet-stream\r\n\r\n"
+            + binary_payload
+            + b"\r\n"
+            + f"--{boundary}\r\n".encode("ascii")
+            + f"Content-Disposition: form-data; name=\"files\"; filename*=UTF-8''{rfc2231_name}\r\n".encode("ascii")
+            + b"Content-Transfer-Encoding: BASE64 \r\n\r\n"
+            + b64_wrapped
+            + b"\r\n"
+            + f"--{boundary}\r\n".encode("ascii")
+            + b'Content-Disposition: form-data; name="qp_field"\r\n'
+            + b"Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+            + b"hello=20world=0A\r\n"
+            + f"--{boundary}\r\n".encode("ascii")
+            + b'Content-Disposition: form-data; name="other"; filename="ignored.bin"\r\n\r\n'
+            + b"should-skip\r\n"
+            + f"--{boundary}--".encode("ascii")
+        )
+        ct = f'multipart/form-data; boundary="{boundary}"'
+
+        parser_thread_ids: list[int] = []
+        observed_buffers: list[bytearray] = []
+        orig_parse = dashboard_module._parse_multipart_body
+
+        def spy_parse(body: bytearray, bound: bytes, *, file_field: str | None = None):
+            parser_thread_ids.append(threading.get_ident())
+            observed_buffers.append(body)
+            return orig_parse(body, bound, file_field=file_field)
+
+        async def run() -> tuple[int, dict[str, str], list[tuple[str, bytes]], int]:
+            loop_tid = threading.get_ident()
+            req = self._make_request(ct, raw, chunk_size=128)
+            with mock.patch.object(dashboard_module, "_parse_multipart_body", side_effect=spy_parse):
+                fields, uploads, status = await dashboard_module._read_multipart_uploads(
+                    req, max_bytes=1024 * 1024, file_field="files"
+                )
+            return loop_tid, fields, uploads, status
+
+        loop_tid, fields, uploads, status = asyncio.run(run())
+        self.assertEqual(status, 200)
+        self.assertEqual(len(parser_thread_ids), 1)
+        self.assertNotEqual(parser_thread_ids[0], loop_tid)
+        # Raw buffered bytearray must be cleared immediately after slicing to prevent RAM retention
+        self.assertEqual(len(observed_buffers[0]), 0)
+        self.assertEqual(fields, {"note": "说明文字", "qp_field": "hello world"})
+        self.assertEqual(
+            uploads,
+            [
+                ("原图 (1).bin", binary_payload),
+                ("中文 文件.bin", b64_source),
+            ],
+        )
+
+        # LF-only framing and empty file input skipping also work cleanly
+        lf_raw = (
+            b"--LFBOUND\n"
+            b'Content-Disposition: form-data; name="k"\n\n'
+            b"v\n"
+            b"--LFBOUND\n"
+            b'Content-Disposition: form-data; name="files"; filename=""\n\n'
+            b"\n"
+            b"--LFBOUND--\n"
+        )
+        lf_fields, lf_uploads, lf_status = asyncio.run(
+            dashboard_module._read_multipart_uploads(
+                self._make_request("multipart/form-data; boundary=LFBOUND", lf_raw)
+            )
+        )
+        self.assertEqual(lf_status, 200)
+        self.assertEqual(lf_fields, {"k": "v"})
+        self.assertEqual(lf_uploads, [])
+
+    def test_read_multipart_uploads_rejects_malformed_and_oversized_inputs(self) -> None:
+        valid_body = (
+            b"--B\r\n"
+            b'Content-Disposition: form-data; name="a"\r\n\r\n'
+            b"ok\r\n"
+            b"--B--\r\n"
+        )
+        bad_cases = [
+            ("text/plain", valid_body),
+            ("multipart/form-data-extra; boundary=B", valid_body),
+            ("multipart/form-data", valid_body),
+            ('multipart/form-data; boundary=""', valid_body),
+            ('multipart/form-data; boundary="   "', valid_body),
+            ("multipart/form-data; boundary=B\r\nX-Evil: 1", valid_body),
+            ("multipart/form-data; boundary=B", b""),
+            ("multipart/form-data; boundary=B", b"not a multipart payload"),
+            ("multipart/form-data; boundary=B", b"--B--\r\n"),
+            # Truncated body missing closing --B--
+            (
+                "multipart/form-data; boundary=B",
+                b'--B\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n',
+            ),
+            # Missing blank line between part headers and next boundary
+            (
+                "multipart/form-data; boundary=B",
+                b'--B\r\nContent-Disposition: form-data; name="a"\r\n'
+                b'--B\r\nContent-Disposition: form-data; name="b"\r\n\r\nval\r\n--B--\r\n',
+            ),
+            # Invalid base64 Content-Transfer-Encoding payload
+            (
+                "multipart/form-data; boundary=B",
+                b'--B\r\nContent-Disposition: form-data; name="f"; filename="a.bin"\r\n'
+                b"Content-Transfer-Encoding: base64\r\n\r\n!!!bad-base64!!!\r\n--B--\r\n",
+            ),
+        ]
+        for ct, body in bad_cases:
+            req = self._make_request(ct, body)
+            fields, uploads, status = asyncio.run(
+                dashboard_module._read_multipart_uploads(req, max_bytes=4096)
+            )
+            self.assertEqual((fields, uploads, status), ({}, [], 400), f"expected 400 for ct={ct!r}, body={body!r}")
+
+        # Exceeding max_bytes returns 413
+        req_big = self._make_request("multipart/form-data; boundary=B", valid_body)
+        self.assertEqual(
+            asyncio.run(dashboard_module._read_multipart_uploads(req_big, max_bytes=16)),
+            ({}, [], 413),
+        )
 
 
 class MediaBackupRestoreRouteTests(_BaseMultimodalRouteTestCase):
