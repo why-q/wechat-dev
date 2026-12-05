@@ -17,7 +17,11 @@ from fastapi import FastAPI
 from support_backend import SupportPipeline, SupportStore
 from support_backend.auth import PERM_DRAFT_PRESET, PERM_VIEW_WORKBENCH
 from support_backend.dashboard import create_dashboard_router
-from support_backend.dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT_SHA256
+from support_backend.dashboard_announcements import (
+    ANNOUNCEMENT_CONTENT_MAX_LEN,
+    ANNOUNCEMENT_MODAL_SCRIPT_SHA256,
+    ANNOUNCEMENT_TITLE_MAX_LEN,
+)
 
 
 class _ASGIClient:
@@ -654,6 +658,95 @@ class AnnouncementsRoutesTests(unittest.TestCase):
         presets_page = self.client.request("GET", "/dashboard/presets", headers=self.draft_lib_headers)
         self.assertEqual(presets_page.status_code, 200)
         self.assertIn('data-status-url="/dashboard/announcements/status"', presets_page.text)
+
+    def test_create_and_edit_accept_max_length_multibyte_announcements(self) -> None:
+        zh_title = "公" * ANNOUNCEMENT_TITLE_MAX_LEN
+        zh_content = "告" * ANNOUNCEMENT_CONTENT_MAX_LEN
+        create_fields = {"title": zh_title, "content": zh_content, "is_pinned": "1"}
+        self.assertGreater(len(urlencode(create_fields).encode("utf-8")), 32768)
+
+        create_resp = self._post_form(
+            "/dashboard/admin/announcements/create",
+            create_fields,
+            auth_headers=self.admin_headers,
+        )
+        self.assertEqual(create_resp.status_code, 303)
+        self.assertEqual(
+            create_resp.headers.get("location"),
+            "/dashboard/announcements?result=created#announcement-1",
+        )
+        items = self.store.list_announcements()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], zh_title)
+        self.assertEqual(items[0]["content"], zh_content)
+
+        zh_title_updated = "通" * ANNOUNCEMENT_TITLE_MAX_LEN
+        zh_content_updated = "知" * ANNOUNCEMENT_CONTENT_MAX_LEN
+        edit_zh_fields = {
+            "title": zh_title_updated,
+            "content": zh_content_updated,
+            "is_pinned": "1",
+            "submit_action": "resend",
+            "filter": "all",
+        }
+        self.assertGreater(len(urlencode(edit_zh_fields).encode("utf-8")), 32768)
+
+        edit_zh_resp = self._post_form(
+            "/dashboard/admin/announcements/1/edit",
+            edit_zh_fields,
+            auth_headers=self.admin_headers,
+        )
+        self.assertEqual(edit_zh_resp.status_code, 303)
+        self.assertEqual(
+            edit_zh_resp.headers.get("location"),
+            "/dashboard/announcements?result=resent#announcement-1",
+        )
+        items = self.store.list_announcements()
+        self.assertEqual(items[0]["title"], zh_title_updated)
+        self.assertEqual(items[0]["content"], zh_content_updated)
+
+        emoji_title = "📢" * ANNOUNCEMENT_TITLE_MAX_LEN
+        emoji_content = "📌" * ANNOUNCEMENT_CONTENT_MAX_LEN
+        edit_emoji_fields = {
+            "title": emoji_title,
+            "content": emoji_content,
+            "is_pinned": "1",
+            "submit_action": "save",
+            "filter": "pinned",
+        }
+        self.assertGreater(len(urlencode(edit_emoji_fields).encode("utf-8")), 49000)
+
+        edit_emoji_resp = self._post_form(
+            "/dashboard/admin/announcements/1/edit",
+            edit_emoji_fields,
+            auth_headers=self.admin_headers,
+        )
+        self.assertEqual(edit_emoji_resp.status_code, 303)
+        self.assertEqual(
+            edit_emoji_resp.headers.get("location"),
+            "/dashboard/announcements?filter=pinned&result=saved#announcement-1",
+        )
+        items = self.store.list_announcements()
+        self.assertEqual(items[0]["title"], emoji_title)
+        self.assertEqual(items[0]["content"], emoji_content)
+
+        oversized_fields = {"title": "超限公告", "content": "x" * 70000}
+        self.assertEqual(
+            self._post_form(
+                "/dashboard/admin/announcements/create",
+                oversized_fields,
+                auth_headers=self.admin_headers,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self._post_form(
+                "/dashboard/admin/announcements/1/edit",
+                {**oversized_fields, "submit_action": "save"},
+                auth_headers=self.admin_headers,
+            ).status_code,
+            400,
+        )
 
 
 if __name__ == "__main__":
