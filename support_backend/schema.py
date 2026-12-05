@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -161,6 +161,57 @@ class IngestResult:
     preempted_batch_id: int | None = None
     queued_behind_batch_id: int | None = None
     allowlist_enrolled: bool | None = None
+    pending_media_attachment_id: int | None = None
+    pending_media_wechat_id: str = ""
+    pending_media_pic_url: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class MediaAttachmentSnapshot:
+    """Serializable metadata record for an inbound or outbound media attachment."""
+
+    attachment_id: int
+    direction: str
+    account_id: str
+    reader_id: str
+    event_seq: int | None = None
+    batch_id: int | None = None
+    case_id: int | None = None
+    reply_id: int | None = None
+    wechat_media_id: str = ""
+    source_url: str = ""
+    mime_type: str = ""
+    byte_size: int = 0
+    storage_name: str = ""
+    sha256: str = ""
+    fetch_status: str = "pending"
+    fetch_error: str = ""
+    created_at_epoch: float = 0.0
+    created_at_utc: str = ""
+    expires_at_epoch: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attachment_id": self.attachment_id,
+            "direction": self.direction,
+            "account_id": self.account_id,
+            "reader_id": self.reader_id,
+            "event_seq": self.event_seq,
+            "batch_id": self.batch_id,
+            "case_id": self.case_id,
+            "reply_id": self.reply_id,
+            "wechat_media_id": self.wechat_media_id,
+            "source_url": self.source_url,
+            "mime_type": self.mime_type,
+            "byte_size": self.byte_size,
+            "storage_name": self.storage_name,
+            "sha256": self.sha256,
+            "fetch_status": self.fetch_status,
+            "fetch_error": self.fetch_error,
+            "created_at_epoch": self.created_at_epoch,
+            "created_at_utc": self.created_at_utc,
+            "expires_at_epoch": self.expires_at_epoch,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,7 +410,9 @@ CREATE TABLE IF NOT EXISTS inbound_events (
     client_ip TEXT NOT NULL,
     wx_headers_json TEXT NOT NULL,
     raw_body TEXT NOT NULL,
-    expires_at_epoch REAL
+    expires_at_epoch REAL,
+    link_meta_json TEXT NOT NULL DEFAULT '',
+    context_consumed_at_epoch REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbound_reader_time
@@ -404,7 +457,9 @@ CREATE TABLE IF NOT EXISTS staff_case_messages (
     content TEXT NOT NULL,
     operator_username TEXT NOT NULL DEFAULT '',
     created_at_epoch REAL NOT NULL,
-    created_at_utc TEXT NOT NULL
+    created_at_utc TEXT NOT NULL,
+    attachment_id INTEGER,
+    link_meta_json TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_staff_case_messages_case_item
@@ -431,8 +486,47 @@ CREATE TABLE IF NOT EXISTS outbound_replies (
     duration_ms INTEGER,
     operator_username TEXT NOT NULL DEFAULT '',
     created_at_epoch REAL NOT NULL,
-    created_at_utc TEXT NOT NULL
+    created_at_utc TEXT NOT NULL,
+    msg_type TEXT NOT NULL DEFAULT 'text',
+    attachment_id INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS media_attachments (
+    attachment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    direction TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    reader_id TEXT NOT NULL,
+    event_seq INTEGER REFERENCES inbound_events(seq),
+    batch_id INTEGER REFERENCES merge_batches(batch_id),
+    case_id INTEGER REFERENCES staff_cases(case_id),
+    reply_id INTEGER REFERENCES outbound_replies(reply_id),
+    wechat_media_id TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL DEFAULT '',
+    byte_size INTEGER NOT NULL DEFAULT 0,
+    storage_name TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '',
+    fetch_status TEXT NOT NULL DEFAULT 'pending',
+    fetch_error TEXT NOT NULL DEFAULT '',
+    created_at_epoch REAL NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    expires_at_epoch REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_attachments_event_seq
+    ON media_attachments(event_seq);
+
+CREATE INDEX IF NOT EXISTS idx_media_attachments_batch_id
+    ON media_attachments(batch_id);
+
+CREATE INDEX IF NOT EXISTS idx_media_attachments_case_id
+    ON media_attachments(case_id);
+
+CREATE INDEX IF NOT EXISTS idx_media_attachments_reply_id
+    ON media_attachments(reply_id);
+
+CREATE INDEX IF NOT EXISTS idx_media_attachments_expires
+    ON media_attachments(expires_at_epoch);
 
 CREATE INDEX IF NOT EXISTS idx_outbound_reader_time
     ON outbound_replies(account_id, reader_id, created_at_epoch);

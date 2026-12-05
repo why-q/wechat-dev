@@ -99,7 +99,7 @@ def _seed_full_store(store: SupportStore) -> dict[str, int]:
         note="应命中开馆时间模板",
         operator_username="admin",
     )
-    store.record_outbound_reply(
+    reply_id = store.record_outbound_reply(
         account_id="official-acct",
         reader_id="openid-secret-reader-1",
         trigger_kind="tier2_short",
@@ -107,6 +107,16 @@ def _seed_full_store(store: SupportStore) -> dict[str, int]:
         content="主馆每日开放至 22:30。",
         delivery_mode="direct_https",
         status="sent",
+    )
+    store.create_outbound_image_attachment(
+        account_id="official-acct",
+        reader_id="openid-secret-reader-1",
+        mime_type="image/png",
+        byte_size=64,
+        storage_name="a" * 32 + ".png",
+        sha256="b" * 64,
+        case_id=case_id,
+        reply_id=reply_id,
     )
 
     # 2. Preserved tables (must survive history clear)

@@ -404,6 +404,7 @@ class Step5StoreTests(unittest.TestCase):
                     "sent_in_window": 0,
                     "quota_limit": WECHAT_INTERACTION_QUOTA_LIMIT,
                     "quota_remaining": 0,
+                    "remaining_quota": 0,
                     "can_reply": False,
                     "blocked_reason": "no_inbound",
                 },
