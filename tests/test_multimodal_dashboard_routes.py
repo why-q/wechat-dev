@@ -404,6 +404,119 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
             m_resp = self.client.request("GET", msg["attachment"]["url"], headers=self._headers())
             self.assertEqual(m_resp.status_code, 200)
 
+    def test_case_and_inbox_multi_image_reply_quota_validation_and_partial_sent(self) -> None:
+        case_id, seq = self._seed_reader_case_and_event("o_multi_img_reader")
+
+        # 1) > 5 images rejected upfront with 400 too-many-images without sending anything
+        too_many_body, too_many_ctype = _multipart_body(
+            {"reply_text": ""},
+            files=[(f"reply_image", f"img{i}.png", _PNG_BYTES, "image/png") for i in range(6)],
+        )
+        r_many = self.client.request(
+            "POST",
+            f"/dashboard/librarian/cases/{case_id}/reply",
+            body=too_many_body,
+            headers=self._headers(same_origin=True, accept="application/json", content_type=too_many_ctype),
+        )
+        self.assertEqual(r_many.status_code, 400)
+        self.assertEqual(json.loads(r_many.text)["result"], "too-many-images")
+        self.assertEqual(len(self.sent_images), 0)
+
+        # 2) Invalid 2nd image aborts before sending text or 1st image
+        bad2_body, bad2_ctype = _multipart_body(
+            {"reply_text": "先看这两张图"},
+            files=[
+                ("reply_image", "ok.png", _PNG_BYTES, "image/png"),
+                ("reply_image", "bad.svg", b"<svg>bad</svg>", "image/svg+xml"),
+            ],
+        )
+        r_bad2 = self.client.request(
+            "POST",
+            f"/dashboard/librarian/cases/{case_id}/reply",
+            body=bad2_body,
+            headers=self._headers(same_origin=True, accept="application/json", content_type=bad2_ctype),
+        )
+        self.assertEqual(r_bad2.status_code, 400)
+        self.assertEqual(json.loads(r_bad2.text)["result"], "image-invalid")
+        self.assertEqual(len(self.sent_texts), 0)
+        self.assertEqual(len(self.sent_images), 0)
+
+        # 3) Send 1 text + 2 images in one submission -> consumes 3 quota (remaining = 2)
+        multi3_body, multi3_ctype = _multipart_body(
+            {"reply_text": "请依次参考这两张步骤图"},
+            files=[
+                ("reply_image", "step1.png", _PNG_BYTES, "image/png"),
+                ("reply_image", "step2.jpg", _JPG_BYTES, "image/jpeg"),
+            ],
+        )
+        r_ok3 = self.client.request(
+            "POST",
+            f"/dashboard/librarian/cases/{case_id}/reply",
+            body=multi3_body,
+            headers=self._headers(same_origin=True, accept="application/json", content_type=multi3_ctype),
+        )
+        self.assertEqual(r_ok3.status_code, 200)
+        self.assertTrue(json.loads(r_ok3.text)["ok"])
+        self.assertEqual(len(self.sent_texts), 1)
+        self.assertEqual(len(self.sent_images), 2)
+        self.assertEqual(
+            self.store.get_reader_reply_quota("gh_lib", "o_multi_img_reader")["remaining_quota"],
+            2,
+        )
+        detail = self.store.get_staff_case_with_messages(case_id)
+        assert detail is not None
+        staff_msgs = [m for m in detail["messages"] if m["sender_role"] == "staff"]
+        self.assertEqual(len(staff_msgs), 3)
+        self.assertEqual(staff_msgs[0]["content"], "请依次参考这两张步骤图")
+        self.assertIsNotNone(staff_msgs[1]["attachment"])
+        self.assertIsNotNone(staff_msgs[2]["attachment"])
+
+        # 4) Remaining quota is 2; attempting 1 text + 2 images (=3) via inbox -> 409 quota-insufficient
+        r_insuff = self.client.request(
+            "POST",
+            f"/dashboard/librarian/inbox/{seq}/reply",
+            body=multi3_body,
+            headers=self._headers(same_origin=True, accept="application/json", content_type=multi3_ctype),
+        )
+        self.assertEqual(r_insuff.status_code, 409)
+        insuff_data = json.loads(r_insuff.text)
+        self.assertEqual(insuff_data["result"], "quota-insufficient")
+        self.assertIn("3 条", insuff_data["message"])
+        self.assertIn("仅剩 2 条", insuff_data["message"])
+
+        # 5) Pure 2 images via inbox with 2nd failing -> 502 partial-sent, 1st image still recorded on case
+        call_n = {"n": 0}
+        orig_send_image = self.pipeline.send_image_fn
+
+        def fail_second_img(to_user: str, data: bytes, fname: str, mime: str) -> dict[str, Any]:
+            call_n["n"] += 1
+            if call_n["n"] == 2:
+                return {"ok": False, "errcode": 45047, "errmsg": "limit", "duration_ms": 2, "mode": "direct_https"}
+            assert orig_send_image is not None
+            return orig_send_image(to_user, data, fname, mime)
+
+        self.pipeline.send_image_fn = fail_second_img
+        two_img_body, two_img_ctype = _multipart_body(
+            {"reply_text": ""},
+            files=[
+                ("reply_image", "extra1.png", _PNG_BYTES, "image/png"),
+                ("reply_image", "extra2.gif", _GIF_BYTES, "image/gif"),
+            ],
+        )
+        r_part = self.client.request(
+            "POST",
+            f"/dashboard/librarian/inbox/{seq}/reply",
+            body=two_img_body,
+            headers=self._headers(same_origin=True, accept="application/json", content_type=two_img_ctype),
+        )
+        self.assertEqual(r_part.status_code, 502)
+        part_data = json.loads(r_part.text)
+        self.assertEqual(part_data["result"], "partial-sent")
+        self.assertIn("1/2", part_data["message"])
+        detail2 = self.store.get_staff_case_with_messages(case_id)
+        assert detail2 is not None
+        self.assertEqual(len([m for m in detail2["messages"] if m["sender_role"] == "staff"]), 4)
+
     def test_case_and_inbox_dual_reply_quota_validation_invalid_oversize_and_partial_sent(self) -> None:
         case_id, seq = self._seed_reader_case_and_event("o_dual_reader")
 
@@ -500,7 +613,7 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         part_data = json.loads(r_part.text)
         self.assertFalse(part_data["ok"])
         self.assertEqual(part_data["result"], "partial-sent")
-        self.assertIn("文字回复已发送", part_data["message"])
+        self.assertIn("1/2", part_data["message"])
         # Quota now 3 (only succeeded text counts toward sent_in_window)
         self.assertEqual(self.store.get_reader_reply_quota("gh_lib", "o_dual_reader")["sent_in_window"], 3)
         case_after_part = self.store.get_staff_case_with_messages(case_id)
@@ -1023,19 +1136,31 @@ function clickTrig(t) {
   document.dispatchDoc('click', { target: evilBtn, preventDefault() {}, stopPropagation() {} });
   const lbOpenAfterEvil = !!(lb && lb.open);
 
-  // 3) History composer dual-quota (remaining=2): paste PNG + type text -> shows 2-credit warning, submits FormData
+  // 3) History composer multi-image + dual-quota (remaining=2): paste 2 PNGs + type text -> blocked (cost 3 > 2), remove 1 chip -> cost 2 allowed, submits FormData
   const replyBox = dlg.querySelector('.inbox-history-reply');
   const fm2 = replyBox.querySelector('.inbox-history-reply-form');
   const ta2 = replyBox.querySelector('.inbox-history-reply-textarea');
   const cost2 = replyBox.querySelector('.reply-quota-cost');
   const send2 = replyBox.querySelector('button[type="submit"]');
   const fakePng = { name: 'shot.png', type: 'image/png', size: 2048 };
+  const fakeJpg = { name: 'step2.jpg', type: 'image/jpeg', size: 3072 };
   ta2.dispatch('paste', {
     preventDefault() {},
     clipboardData: { items: [{ kind: 'file', type: 'image/png', getAsFile: () => fakePng }] },
   });
+  ta2.dispatch('paste', {
+    preventDefault() {},
+    clipboardData: { items: [{ kind: 'file', type: 'image/jpeg', getAsFile: () => fakeJpg }] },
+  });
   ta2.value = '请查看附图';
   ta2.dispatch('input', {});
+  const rem2TripleBlockedText = cost2.textContent;
+  const rem2TripleDisabled = send2.disabled;
+  // Remove 2nd chip -> cost drops from 3 to 2 (fits remaining=2)
+  const rmButtons = replyBox.querySelectorAll('.reply-media-chip-remove');
+  const rem2ChipCountBeforeRemove = rmButtons.length;
+  const prevWrap2 = replyBox.querySelector('.reply-media-preview');
+  prevWrap2.dispatch('click', { target: rmButtons[1] });
   const rem2DualText = cost2.textContent;
   const rem2DualCls = cost2.className;
   const rem2SendDisabled = send2.disabled;
@@ -1099,6 +1224,9 @@ function clickTrig(t) {
     lbSrc,
     lbOpenAfterEsc,
     lbOpenAfterEvil,
+    rem2TripleBlockedText,
+    rem2TripleDisabled,
+    rem2ChipCountBeforeRemove,
     rem2DualText,
     rem2DualCls,
     rem2SendDisabled,
@@ -1134,6 +1262,9 @@ function clickTrig(t) {
         self.assertEqual(res["lbSrc"], "/dashboard/media/7")
         self.assertFalse(res["lbOpenAfterEsc"])
         self.assertFalse(res["lbOpenAfterEvil"])
+        self.assertIn("本次将消耗 3 条额度", res["rem2TripleBlockedText"])
+        self.assertTrue(res["rem2TripleDisabled"])
+        self.assertEqual(res["rem2ChipCountBeforeRemove"], 2)
         self.assertEqual(res["rem2DualText"], "本次将消耗 2 条额度")
         self.assertIn("is-dual", res["rem2DualCls"])
         self.assertFalse(res["rem2SendDisabled"])

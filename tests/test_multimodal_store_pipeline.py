@@ -1131,6 +1131,76 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_deliver_staff_multimodal_reply_multiple_images_and_partial_failure(self) -> None:
+        store = SupportStore(self.root / "outbound_multi.sqlite", clock=self.clock)
+        try:
+            q_p = _text_payload("多图测试提问", msg_id="multi-img-q-1", reader="r_multi")
+            ing = store.ingest_event(q_p, classify_message("text", q_p["content"]))
+            sent_texts: list[str] = []
+            sent_imgs: list[tuple[str, str]] = []
+            fail_on_call = 0
+
+            def fake_text(to_user: str, content: str) -> dict[str, Any]:
+                sent_texts.append(content)
+                return {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 5, "mode": "direct_https"}
+
+            def fake_img(to_user: str, raw: bytes, filename: str, mime: str) -> dict[str, Any]:
+                sent_imgs.append((filename, mime))
+                if fail_on_call > 0 and len(sent_imgs) == fail_on_call:
+                    return {"ok": False, "errcode": 45047, "errmsg": "send failed", "duration_ms": 5, "mode": "direct_https"}
+                return {
+                    "ok": True,
+                    "errcode": 0,
+                    "errmsg": "ok",
+                    "duration_ms": 7,
+                    "mode": "direct_https",
+                    "wechat_media_id": f"wm_{len(sent_imgs)}",
+                }
+
+            pipeline = SupportPipeline(store, send_text_fn=fake_text, send_image_fn=fake_img)
+
+            # 1) 1 text + 2 images -> expected_count=3, sent_count=3
+            res_3 = asyncio.run(
+                pipeline.deliver_staff_multimodal_reply(
+                    account_id="gh_lib",
+                    reader_id="r_multi",
+                    trigger_ref_id=ing.seq,
+                    text="请看以下两张指引图",
+                    images=[("p1.png", _PNG_BYTES), ("p2.jpg", _JPEG_BYTES)],
+                    operator_username="lib1",
+                )
+            )
+            self.assertTrue(res_3["ok"])
+            self.assertFalse(res_3["partial_sent"])
+            self.assertEqual(res_3["expected_count"], 3)
+            self.assertEqual(res_3["sent_count"], 3)
+            self.assertEqual(len(res_3["image_results"]), 2)
+            self.assertEqual(res_3["image_result"], res_3["image_results"][0])
+            self.assertEqual(store.get_reader_reply_quota("gh_lib", "r_multi")["remaining_quota"], 2)
+
+            # 2) Pure 2 images where 2nd fails -> partial_sent=True, sent_count=1/2
+            fail_on_call = 4  # 4th overall image call (2nd in this batch)
+            res_part = asyncio.run(
+                pipeline.deliver_staff_multimodal_reply(
+                    account_id="gh_lib",
+                    reader_id="r_multi",
+                    trigger_ref_id=ing.seq,
+                    text="",
+                    images=[("p3.png", _PNG_BYTES), ("p4.gif", _GIF_BYTES)],
+                    operator_username="lib1",
+                )
+            )
+            self.assertFalse(res_part["ok"])
+            self.assertTrue(res_part["partial_sent"])
+            self.assertEqual(res_part["expected_count"], 2)
+            self.assertEqual(res_part["sent_count"], 1)
+            self.assertEqual(len(res_part["image_results"]), 2)
+            self.assertTrue(res_part["image_results"][0]["ok"])
+            self.assertFalse(res_part["image_results"][1]["ok"])
+            self.assertEqual(store.get_reader_reply_quota("gh_lib", "r_multi")["remaining_quota"], 1)
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

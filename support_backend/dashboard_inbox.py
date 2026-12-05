@@ -171,19 +171,18 @@ def render_attachment_html(attachment: Mapping[str, Any] | None) -> str:
 
 
 def render_reply_media_bar_html() -> str:
-    """Render the shared composer media picker, thumbnail preview, and dual-quota hint."""
+    """Render the shared composer multi-image picker, thumbnail preview strip, and quota hint."""
     return (
         '<div class="reply-media-bar">'
         '<label class="reply-media-pick button button--quiet button--xs">'
         "<span>附图片</span>"
         '<input type="file" name="reply_image" class="reply-image-input" '
-        'accept="image/png,image/jpeg,image/gif" hidden>'
+        'accept="image/png,image/jpeg,image/gif" multiple hidden>'
         "</label>"
-        '<span class="reply-media-hint">支持 PNG / JPG / GIF（10MB 以内），可在输入框直接粘贴截图</span>'
+        '<span class="reply-media-hint">支持多选 PNG / JPG / GIF（单张 10MB 以内，最多 5 张），可在输入框直接粘贴截图</span>'
         '<span class="reply-media-preview" hidden>'
-        '<img class="reply-media-preview-img" alt="待发送图片预览">'
-        '<span class="reply-media-preview-name"></span>'
-        '<button type="button" class="reply-media-clear" aria-label="移除图片">×</button>'
+        '<span class="reply-media-list"></span>'
+        '<button type="button" class="reply-media-clear" aria-label="清空全部图片">清空</button>'
         "</span>"
         '<span class="reply-quota-cost" hidden aria-live="polite"></span>'
         "</div>"

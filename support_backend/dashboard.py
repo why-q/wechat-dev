@@ -202,7 +202,8 @@ _MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024
 _MAX_BACKUP_SQLITE_BYTES = 256 * 1024 * 1024
 _MAX_BACKUP_RELAY_BYTES = 64 * 1024 * 1024
 _MAX_BACKUP_MEDIA_TOTAL_BYTES = 256 * 1024 * 1024
-_MAX_REPLY_MULTIPART_BYTES = 12 * 1024 * 1024
+_MAX_REPLY_IMAGES = 5
+_MAX_REPLY_MULTIPART_BYTES = 52 * 1024 * 1024
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _LOGGER = logging.getLogger("uvicorn.error")
 CLEAR_HISTORY_CONFIRM_PHRASE = "我明白此操作不可逆，确认清空全部历史记录"
@@ -393,6 +394,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "for(var i=0;i<fields.length;i++){if(String(fields[i].value||'').trim())return true;}"
     "var fileInputs=el.querySelectorAll('input[type=\"file\"]');"
     "for(var j=0;j<fileInputs.length;j++){if((fileInputs[j].files&&fileInputs[j].files.length)||String(fileInputs[j].value||'').trim())return true;}"
+    "var replyForms=el.querySelectorAll('form.reply-form');"
+    "for(var k=0;k<replyForms.length;k++){if(Array.isArray(replyForms[k]._replyImages)&&replyForms[k]._replyImages.length)return true;}"
     "if(el.querySelector('input[type=\"checkbox\"]:checked'))return true;"
     "return false;"
     "}"
@@ -801,65 +804,119 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "return 5;"
     "}"
-    "function renderImagePreview(fileObj,previewWrap,previewImg,previewName){"
+    "var MAX_REPLY_IMAGES=5;"
+    "function loadFileThumb(fileObj,imgEl){"
+    "if(!fileObj||!imgEl||typeof window.FileReader!=='function')return;"
+    "try{"
+    "var reader=new window.FileReader();"
+    "reader.onload=function(){"
+    "var res=String(reader.result||'');"
+    "if(res.indexOf('data:image/')===0){imgEl.src=res;imgEl.setAttribute('src',res);}"
+    "};"
+    "reader.readAsDataURL(fileObj);"
+    "}catch(err){}"
+    "}"
+    "function formatReplyFileLabel(fileObj){"
+    "var szKb=typeof fileObj.size==='number'?Math.max(1,Math.round(fileObj.size/1024))+' KB':'';"
+    "return (fileObj.name||'粘贴的图片')+(szKb?' ('+szKb+')':'');"
+    "}"
+    "function renderImagePreview(filesArg,previewWrap,previewImg,previewName){"
     "if(!previewWrap)return;"
-    "if(!fileObj){"
+    "var list=Array.isArray(filesArg)?filesArg:(filesArg?[filesArg]:[]);"
+    "var listBox=typeof previewWrap.querySelector==='function'?previewWrap.querySelector('.reply-media-list'):null;"
+    "var clearAllBtn=typeof previewWrap.querySelector==='function'?previewWrap.querySelector('.reply-media-clear'):null;"
+    "if(!list.length){"
     "previewWrap.hidden=true;"
+    "if(listBox)clearNode(listBox);"
     "if(previewImg){previewImg.removeAttribute('src');previewImg.src='';}"
     "if(previewName)previewName.textContent='';"
     "return;"
     "}"
     "previewWrap.hidden=false;"
-    "if(previewName){"
-    "var szKb=typeof fileObj.size==='number'?Math.max(1,Math.round(fileObj.size/1024))+' KB':'';"
-    "previewName.textContent=(fileObj.name||'粘贴的图片')+(szKb?' ('+szKb+')':'');"
+    "if(listBox){"
+    "clearNode(listBox);"
+    "list.forEach(function(fileObj,idx){"
+    "var chip=mkEl('span','reply-media-chip');"
+    "var img=mkEl('img','reply-media-preview-img');"
+    "img.alt='待发送图片预览';img.setAttribute('alt','待发送图片预览');"
+    "var nm=mkEl('span','reply-media-preview-name',formatReplyFileLabel(fileObj));"
+    "var rm=mkEl('button','reply-media-chip-remove','×');"
+    "rm.type='button';rm.setAttribute('type','button');"
+    "rm.setAttribute('data-remove-idx',String(idx));"
+    "rm.setAttribute('aria-label','移除图片');"
+    "chip.appendChild(img);chip.appendChild(nm);chip.appendChild(rm);"
+    "listBox.appendChild(chip);"
+    "loadFileThumb(fileObj,img);"
+    "});"
+    "if(clearAllBtn){clearAllBtn.hidden=(list.length<2);}"
+    "return;"
     "}"
-    "if(previewImg&&typeof window.FileReader==='function'){"
-    "try{"
-    "var reader=new window.FileReader();"
-    "reader.onload=function(){"
-    "var res=String(reader.result||'');"
-    "if(res.indexOf('data:image/')===0){previewImg.src=res;previewImg.setAttribute('src',res);}"
-    "};"
-    "reader.readAsDataURL(fileObj);"
-    "}catch(err){}"
+    "var first=list[0];"
+    "if(previewName){previewName.textContent=formatReplyFileLabel(first)+(list.length>1?' 等 '+list.length+' 张':'');}"
+    "if(previewImg)loadFileThumb(first,previewImg);"
     "}"
-    "}"
-    "function extractPastedImage(ev){"
+    "function extractPastedImages(ev){"
     "var cd=ev&&(ev.clipboardData||(ev.originalEvent&&ev.originalEvent.clipboardData));"
-    "if(!cd)return null;"
+    "if(!cd)return [];"
+    "var out=[];"
     "var items=cd.items;"
     "if(items&&items.length){"
     "for(var i=0;i<items.length;i++){"
     "var it=items[i];"
-    "if(it&&it.kind==='file'&&ALLOWED_REPLY_IMG_TYPES[String(it.type||'').toLowerCase()]&&typeof it.getAsFile==='function'){var pf=it.getAsFile();if(pf)return pf;}"
+    "if(it&&it.kind==='file'&&ALLOWED_REPLY_IMG_TYPES[String(it.type||'').toLowerCase()]&&typeof it.getAsFile==='function'){var pf=it.getAsFile();if(pf)out.push(pf);}"
     "}"
     "}"
+    "if(out.length)return out;"
     "var files=cd.files;"
     "if(files&&files.length){"
     "for(var j=0;j<files.length;j++){"
-    "if(files[j]&&ALLOWED_REPLY_IMG_TYPES[String(files[j].type||'').toLowerCase()])return files[j];"
+    "if(files[j]&&ALLOWED_REPLY_IMG_TYPES[String(files[j].type||'').toLowerCase()])out.push(files[j]);"
     "}"
     "}"
-    "return null;"
+    "return out;"
     "}"
-    "function updateReplyQuotaState(fm,ta,fileObj,costEl,sendBtn,remainingQuota){"
+    "function syncFilesToInput(fi,fileList){"
+    "if(!fi)return;"
+    "if(!fileList.length){try{fi.value='';}catch(err){}return;}"
+    "if(typeof window.DataTransfer==='function'){"
+    "try{"
+    "var dt=new window.DataTransfer();"
+    "fileList.forEach(function(f){dt.items.add(f);});"
+    "fi.files=dt.files;"
+    "}catch(err){}"
+    "}"
+    "}"
+    "function appendValidatedImages(existing,incoming){"
+    "var next=Array.isArray(existing)?existing.slice():[];"
+    "var errMsg='';"
+    "for(var i=0;i<incoming.length;i++){"
+    "var f=incoming[i];"
+    "if(!f)continue;"
+    "var chk=isValidReplyImageFile(f);"
+    "if(!chk.ok){errMsg=chk.msg;continue;}"
+    "if(next.length>=MAX_REPLY_IMAGES){errMsg='单次最多同时发送 '+MAX_REPLY_IMAGES+' 张图片。';break;}"
+    "next.push(f);"
+    "}"
+    "return {files:next,errMsg:errMsg};"
+    "}"
+    "function updateReplyQuotaState(fm,ta,filesArg,costEl,sendBtn,remainingQuota){"
     "var hasText=Boolean(String((ta&&ta.value)||'').trim());"
-    "var hasImg=Boolean(fileObj);"
+    "var imgCount=Array.isArray(filesArg)?filesArg.length:(filesArg?1:0);"
+    "var totalCost=(hasText?1:0)+imgCount;"
     "var rem=(typeof remainingQuota==='number'&&isFinite(remainingQuota))?Math.max(0,Math.floor(remainingQuota)):5;"
-    "if(hasText&&hasImg){"
+    "if(totalCost>=2){"
     "if(costEl){"
     "costEl.hidden=false;"
-    "if(rem>=2){"
+    "if(rem>=totalCost){"
     "costEl.className='reply-quota-cost is-dual';"
-    "costEl.textContent='本次将消耗 2 条额度';"
+    "costEl.textContent='本次将消耗 '+totalCost+' 条额度';"
     "}else{"
     "costEl.className='reply-quota-cost is-blocked';"
-    "costEl.textContent='本次将消耗 2 条额度（当前仅剩 '+rem+' 条，请仅发文字或仅发图片）';"
+    "costEl.textContent='本次将消耗 '+totalCost+' 条额度（当前仅剩 '+rem+' 条，请减少图片或分开发送）';"
     "}"
     "}"
-    "if(sendBtn)sendBtn.disabled=(rem<2);"
-    "return rem>=2;"
+    "if(sendBtn)sendBtn.disabled=(rem<totalCost);"
+    "return rem>=totalCost;"
     "}"
     "if(costEl){"
     "costEl.hidden=true;"
@@ -869,41 +926,39 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(sendBtn)sendBtn.disabled=false;"
     "return true;"
     "}"
-    "function syncInlineReplyForm(fm){"
+    "function getInlineFiles(fm,fi){"
+    "if(fm&&Array.isArray(fm._replyImages))return fm._replyImages;"
+    "var raw=(fi&&fi.files)?Array.prototype.slice.call(fi.files):[];"
+    "return raw;"
+    "}"
+    "function syncInlineReplyForm(fm,warnMsg){"
     "if(!fm||typeof fm.querySelector!=='function')return true;"
     "var ta=fm.querySelector('textarea[name=\"reply_text\"]');"
     "var fi=fm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||fm.querySelector('input[type=\"file\"]');"
     "var costEl=fm.querySelector('.reply-quota-cost');"
     "var sendBtn=fm.querySelector('button[type=\"submit\"]');"
     "var prevWrap=fm.querySelector('.reply-media-preview');"
-    "var prevImg=prevWrap&&prevWrap.querySelector('img');"
+    "var prevImg=prevWrap&&(prevWrap.querySelector('.reply-media-preview-img')||prevWrap.querySelector('img'));"
     "var prevName=prevWrap&&(prevWrap.querySelector('.reply-media-preview-name')||prevWrap.querySelector('.reply-media-name'));"
-    "var fileObj=(fi&&fi.files&&fi.files[0])||null;"
-    "if(fileObj){"
-    "var chk=isValidReplyImageFile(fileObj);"
-    "if(!chk.ok){"
-    "try{fi.value='';}catch(err){}"
-    "fileObj=null;"
-    "renderImagePreview(null,prevWrap,prevImg,prevName);"
-    "if(costEl){costEl.hidden=false;costEl.className='reply-quota-cost is-blocked';costEl.textContent=chk.msg;}"
-    "if(sendBtn)sendBtn.disabled=false;"
-    "return false;"
+    "var files=getInlineFiles(fm,fi);"
+    "renderImagePreview(files,prevWrap,prevImg,prevName);"
+    "var okQuota=updateReplyQuotaState(fm,ta,files,costEl,sendBtn,formRemainingQuota(fm));"
+    "if(warnMsg&&costEl&&okQuota){costEl.hidden=false;costEl.className='reply-quota-cost is-blocked';costEl.textContent=warnMsg;}"
+    "return okQuota;"
     "}"
-    "}"
-    "renderImagePreview(fileObj,prevWrap,prevImg,prevName);"
-    "return updateReplyQuotaState(fm,ta,fileObj,costEl,sendBtn,formRemainingQuota(fm));"
-    "}"
-    "function submitHistoryReply(fm,ta,getFile,sendBtn,statusEl,seqNum,remainingQuota,resetFile,onStateChange){"
+    "function submitHistoryReply(fm,ta,getFiles,sendBtn,statusEl,seqNum,remainingQuota,resetFiles,onStateChange){"
     "if(histReplying)return;"
     "var text=String((ta&&ta.value)||'').trim();"
-    "var fileObj=typeof getFile==='function'?getFile():null;"
-    "if(!text&&!fileObj){"
+    "var rawFiles=typeof getFiles==='function'?getFiles():[];"
+    "var files=Array.isArray(rawFiles)?rawFiles:(rawFiles?[rawFiles]:[]);"
+    "if(!text&&!files.length){"
     "setReplyStatus(statusEl,'error','请输入回复文字或选择要发送的图片。');"
     "if(ta&&typeof ta.focus==='function'){try{ta.focus();}catch(err){}}"
     "return;"
     "}"
-    "if(text&&fileObj&&remainingQuota<2){"
-    "setReplyStatus(statusEl,'error','同时发送文字与图片需要消耗 2 条回复额度，当前剩余额度不足。');"
+    "var totalCost=(text?1:0)+files.length;"
+    "if(totalCost>remainingQuota){"
+    "setReplyStatus(statusEl,'error','本次回复需要消耗 '+totalCost+' 条回复额度，当前仅剩 '+remainingQuota+' 条。');"
     "return;"
     "}"
     "histReplying=true;"
@@ -913,11 +968,11 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var actionUrl=(fm&&fm.getAttribute('action'))||('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/reply');"
     "var fetchHeaders={'Accept':'application/json','X-Requested-With':'fetch'};"
     "var reqBody;"
-    "if(fileObj&&typeof window.FormData==='function'){"
+    "if(files.length&&typeof window.FormData==='function'){"
     "var fd=new window.FormData();"
     "pairs.forEach(function(kv){fd.append(kv[0],kv[1]);});"
     "if(text)fd.append('reply_text',text);"
-    "fd.append('reply_image',fileObj,fileObj.name||'reply.png');"
+    "files.forEach(function(f,idx){fd.append('reply_image',f,f.name||('reply-'+(idx+1)+'.png'));});"
     "reqBody=fd;"
     "}else{"
     "pairs.push(['reply_text',text]);"
@@ -942,7 +997,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(seqNum!==histSeq)return;"
     "if(out&&out.ok){"
     "if(ta)ta.value='';"
-    "if(typeof resetFile==='function')resetFile();"
+    "if(typeof resetFiles==='function')resetFiles();"
     "var stillOpen=!!(histDlg&&(histDlg.open||(typeof histDlg.hasAttribute==='function'&&histDlg.hasAttribute('open'))));"
     "if(stillOpen){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'ok',text:out.message||'微信回复已发送。'}});}"
     "if(typeof autoRefresh==='function')autoRefresh();"
@@ -950,7 +1005,11 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "if(out&&out.result==='partial-sent'){"
     "if(ta)ta.value='';"
+    "if(typeof resetFiles==='function')resetFiles();"
+    "var openPartial=!!(histDlg&&(histDlg.open||(typeof histDlg.hasAttribute==='function'&&histDlg.hasAttribute('open'))));"
+    "if(openPartial){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'error',text:out.message||'部分回复已发出，其余图片发送失败。'}});}"
     "if(typeof autoRefresh==='function')autoRefresh();"
+    "return;"
     "}"
     "if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送微信回复';}"
     "if(typeof onStateChange==='function')onStateChange();"
@@ -981,7 +1040,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(rep.can_reply&&rep.action){"
     "var seqNum=parseInt(String((data&&data.seq)||histSeq||'0'),10)||histSeq;"
     "var remainingQuota=parseRemainingQuota(rep);"
-    "var selectedFile=null;"
+    "var selectedFiles=[];"
     "var fm=mkEl('form','inbox-history-reply-form');"
     "fm.method='post';fm.setAttribute('method','post');fm.setAttribute('action',rep.action);"
     "fm.setAttribute('enctype','multipart/form-data');"
@@ -989,24 +1048,23 @@ _LIBRARIAN_TABS_SCRIPT = (
     "collectReplyStateParams().forEach(function(kv){appendHiddenField(fm,kv[0],kv[1]);});"
     "var ta=mkEl('textarea','form-control reply-textarea inbox-history-reply-textarea');"
     "ta.name='reply_text';ta.rows=2;ta.maxLength=600;ta.required=false;"
-    "ta.placeholder='输入要直接发送给读者的微信回复（最多 600 字，支持 Ctrl+V 粘贴图片）';"
+    "ta.placeholder='输入要直接发送给读者的微信回复（最多 600 字，支持多选图片或 Ctrl+V 粘贴截图）';"
     "ta.setAttribute('name','reply_text');ta.setAttribute('rows','2');ta.setAttribute('maxlength','600');"
     "ta.setAttribute('aria-label','回复读者消息');"
-    "ta.setAttribute('placeholder','输入要直接发送给读者的微信回复（最多 600 字，支持 Ctrl+V 粘贴图片）');"
+    "ta.setAttribute('placeholder','输入要直接发送给读者的微信回复（最多 600 字，支持多选图片或 Ctrl+V 粘贴截图）');"
     "var mediaBar=mkEl('div','reply-media-bar');"
     "var pickerLbl=mkEl('label','reply-media-picker button button--quiet button--xs','选择图片');"
     "var fileInput=mkEl('input','reply-media-input');"
-    "fileInput.type='file';fileInput.name='reply_image';fileInput.accept='image/png,image/jpeg,image/gif';"
-    "fileInput.setAttribute('type','file');fileInput.setAttribute('name','reply_image');fileInput.setAttribute('accept','image/png,image/jpeg,image/gif');"
+    "fileInput.type='file';fileInput.name='reply_image';fileInput.accept='image/png,image/jpeg,image/gif';fileInput.multiple=true;"
+    "fileInput.setAttribute('type','file');fileInput.setAttribute('name','reply_image');fileInput.setAttribute('accept','image/png,image/jpeg,image/gif');fileInput.setAttribute('multiple','');"
     "pickerLbl.appendChild(fileInput);"
     "var prevWrap=mkEl('span','reply-media-preview');"
     "prevWrap.hidden=true;"
-    "var prevImg=mkEl('img','reply-media-preview-img');"
-    "prevImg.alt='待发送图片预览';prevImg.setAttribute('alt','待发送图片预览');"
-    "var prevName=mkEl('span','reply-media-preview-name');"
-    "var clearBtn=mkEl('button','reply-media-clear','×');"
-    "clearBtn.type='button';clearBtn.setAttribute('type','button');clearBtn.setAttribute('aria-label','移除图片');"
-    "prevWrap.appendChild(prevImg);prevWrap.appendChild(prevName);prevWrap.appendChild(clearBtn);"
+    "var prevList=mkEl('span','reply-media-list');"
+    "var clearBtn=mkEl('button','reply-media-clear','清空');"
+    "clearBtn.type='button';clearBtn.setAttribute('type','button');clearBtn.setAttribute('aria-label','清空全部图片');"
+    "clearBtn.hidden=true;"
+    "prevWrap.appendChild(prevList);prevWrap.appendChild(clearBtn);"
     "var costEl=mkEl('span','reply-quota-cost');"
     "costEl.hidden=true;costEl.setAttribute('aria-live','polite');"
     "mediaBar.appendChild(pickerLbl);mediaBar.appendChild(prevWrap);mediaBar.appendChild(costEl);"
@@ -1019,45 +1077,48 @@ _LIBRARIAN_TABS_SCRIPT = (
     "actRow.appendChild(statusEl);actRow.appendChild(sendBtn);"
     "fm.appendChild(ta);fm.appendChild(mediaBar);fm.appendChild(actRow);"
     "function syncQuota(){"
-    "updateReplyQuotaState(fm,ta,selectedFile,costEl,sendBtn,remainingQuota);"
+    "updateReplyQuotaState(fm,ta,selectedFiles,costEl,sendBtn,remainingQuota);"
     "}"
-    "function setSelectedFile(f){"
-    "if(f){"
-    "var chk=isValidReplyImageFile(f);"
-    "if(!chk.ok){"
+    "function addSelectedFiles(incoming){"
+    "var res=appendValidatedImages(selectedFiles,incoming);"
+    "selectedFiles=res.files;"
     "try{fileInput.value='';}catch(err){}"
-    "setReplyStatus(statusEl,'error',chk.msg);"
-    "return false;"
-    "}"
-    "selectedFile=f;"
-    "setReplyStatus(statusEl,'','');"
-    "}else{"
-    "selectedFile=null;"
-    "}"
-    "renderImagePreview(selectedFile,prevWrap,prevImg,prevName);"
+    "if(res.errMsg){setReplyStatus(statusEl,'error',res.errMsg);}else{setReplyStatus(statusEl,'','');}"
+    "renderImagePreview(selectedFiles,prevWrap,null,null);"
     "syncQuota();"
-    "return true;"
     "}"
-    "function clearSelectedFile(){"
+    "function clearSelectedFiles(){"
+    "selectedFiles=[];"
     "try{fileInput.value='';}catch(err){}"
-    "setSelectedFile(null);"
+    "renderImagePreview(selectedFiles,prevWrap,null,null);"
+    "syncQuota();"
     "}"
     "fileInput.addEventListener('change',function(){"
-    "var f=(fileInput.files&&fileInput.files[0])||null;"
-    "setSelectedFile(f);"
+    "var picked=fileInput.files?Array.prototype.slice.call(fileInput.files):[];"
+    "if(picked.length)addSelectedFiles(picked);"
     "});"
-    "clearBtn.addEventListener('click',clearSelectedFile);"
+    "prevWrap.addEventListener('click',function(ev){"
+    "var rm=ev&&ev.target&&ev.target.closest?ev.target.closest('.reply-media-chip-remove'):null;"
+    "if(!rm)return;"
+    "var idx=parseInt(rm.getAttribute('data-remove-idx')||'-1',10);"
+    "if(isFinite(idx)&&idx>=0&&idx<selectedFiles.length){"
+    "selectedFiles.splice(idx,1);"
+    "renderImagePreview(selectedFiles,prevWrap,null,null);"
+    "syncQuota();"
+    "}"
+    "});"
+    "clearBtn.addEventListener('click',clearSelectedFiles);"
     "ta.addEventListener('input',syncQuota);"
     "ta.addEventListener('paste',function(ev){"
-    "var f=extractPastedImage(ev);"
-    "if(f){if(ev&&typeof ev.preventDefault==='function')ev.preventDefault();setSelectedFile(f);}"
+    "var pasted=extractPastedImages(ev);"
+    "if(pasted.length){if(ev&&typeof ev.preventDefault==='function')ev.preventDefault();addSelectedFiles(pasted);}"
     "});"
     "ta.addEventListener('keydown',function(ev){"
-    "if(ev&&(ev.ctrlKey||ev.metaKey)&&ev.key==='Enter'){ev.preventDefault();submitHistoryReply(fm,ta,function(){return selectedFile;},sendBtn,statusEl,seqNum,remainingQuota,clearSelectedFile,syncQuota);}"
+    "if(ev&&(ev.ctrlKey||ev.metaKey)&&ev.key==='Enter'){ev.preventDefault();submitHistoryReply(fm,ta,function(){return selectedFiles;},sendBtn,statusEl,seqNum,remainingQuota,clearSelectedFiles,syncQuota);}"
     "});"
     "fm.addEventListener('submit',function(ev){"
     "if(ev&&typeof ev.preventDefault==='function')ev.preventDefault();"
-    "submitHistoryReply(fm,ta,function(){return selectedFile;},sendBtn,statusEl,seqNum,remainingQuota,clearSelectedFile,syncQuota);"
+    "submitHistoryReply(fm,ta,function(){return selectedFiles;},sendBtn,statusEl,seqNum,remainingQuota,clearSelectedFiles,syncQuota);"
     "});"
     "histReply.appendChild(fm);"
     "}else{"
@@ -1181,10 +1242,23 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "return;"
     "}"
+    "var rmChip=e&&e.target&&e.target.closest?e.target.closest('form.reply-form .reply-media-chip-remove'):null;"
+    "if(rmChip){"
+    "var rfm=rmChip.closest('form.reply-form');"
+    "var rfi=rfm&&(rfm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||rfm.querySelector('input[type=\"file\"]'));"
+    "var rIdx=parseInt(rmChip.getAttribute('data-remove-idx')||'-1',10);"
+    "var rList=getInlineFiles(rfm,rfi).slice();"
+    "if(isFinite(rIdx)&&rIdx>=0&&rIdx<rList.length){rList.splice(rIdx,1);}"
+    "if(rfm)rfm._replyImages=rList;"
+    "syncFilesToInput(rfi,rList);"
+    "if(rfm)syncInlineReplyForm(rfm);"
+    "return;"
+    "}"
     "var clrBtn=e&&e.target&&e.target.closest?e.target.closest('form.reply-form .reply-media-clear'):null;"
     "if(clrBtn){"
     "var cfm=clrBtn.closest('form.reply-form');"
     "var cfi=cfm&&(cfm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||cfm.querySelector('input[type=\"file\"]'));"
+    "if(cfm)cfm._replyImages=[];"
     "if(cfi){try{cfi.value='';}catch(err){}}"
     "if(cfm)syncInlineReplyForm(cfm);"
     "}"
@@ -1200,27 +1274,29 @@ _LIBRARIAN_TABS_SCRIPT = (
     "});"
     "document.addEventListener('change',function(e){"
     "var fm=e&&e.target&&e.target.closest?e.target.closest('form.reply-form'):null;"
-    "if(fm)syncInlineReplyForm(fm);"
+    "if(!fm)return;"
+    "var fi=fm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||fm.querySelector('input[type=\"file\"]');"
+    "var picked=(fi&&fi.files)?Array.prototype.slice.call(fi.files):[];"
+    "var cur=Array.isArray(fm._replyImages)?fm._replyImages:[];"
+    "var merged=appendValidatedImages(cur,picked);"
+    "fm._replyImages=merged.files;"
+    "syncFilesToInput(fi,merged.files);"
+    "syncInlineReplyForm(fm,merged.errMsg);"
     "});"
     "document.addEventListener('paste',function(e){"
     "var ta=e&&e.target&&e.target.closest?e.target.closest('form.reply-form textarea[name=\"reply_text\"]'):null;"
     "if(!ta)return;"
-    "var f=extractPastedImage(e);"
-    "if(!f)return;"
+    "var pasted=extractPastedImages(e);"
+    "if(!pasted.length)return;"
     "var fm=ta.closest('form.reply-form');"
     "var fi=fm&&(fm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||fm.querySelector('input[type=\"file\"]'));"
     "if(!fi)return;"
     "if(typeof e.preventDefault==='function')e.preventDefault();"
-    "var chk=isValidReplyImageFile(f);"
-    "if(!chk.ok){"
-    "var costEl=fm.querySelector('.reply-quota-cost');"
-    "if(costEl){costEl.hidden=false;costEl.className='reply-quota-cost is-blocked';costEl.textContent=chk.msg;}"
-    "return;"
-    "}"
-    "if(typeof window.DataTransfer==='function'){"
-    "try{var dt=new window.DataTransfer();dt.items.add(f);fi.files=dt.files;}catch(err){}"
-    "}"
-    "syncInlineReplyForm(fm);"
+    "var cur=getInlineFiles(fm,fi);"
+    "var merged=appendValidatedImages(cur,pasted);"
+    "fm._replyImages=merged.files;"
+    "syncFilesToInput(fi,merged.files);"
+    "syncInlineReplyForm(fm,merged.errMsg);"
     "});"
     "document.addEventListener('submit',function(e){"
     "var fm=e&&e.target&&e.target.closest?e.target.closest('form.reply-form'):null;"
@@ -1229,14 +1305,15 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var fi=fm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||fm.querySelector('input[type=\"file\"]');"
     "var costEl=fm.querySelector('.reply-quota-cost');"
     "var text=String((ta&&ta.value)||'').trim();"
-    "var fileObj=(fi&&fi.files&&fi.files[0])||null;"
-    "if(!text&&!fileObj){"
+    "var files=getInlineFiles(fm,fi);"
+    "if(!text&&!files.length){"
     "if(typeof e.preventDefault==='function')e.preventDefault();"
     "if(costEl){costEl.hidden=false;costEl.className='reply-quota-cost is-blocked';costEl.textContent='请输入回复文字或选择要发送的图片。';}"
     "if(ta&&typeof ta.focus==='function'){try{ta.focus();}catch(err){}}"
     "return;"
     "}"
-    "if(text&&fileObj&&formRemainingQuota(fm)<2){"
+    "var totalCost=(text?1:0)+files.length;"
+    "if(totalCost>formRemainingQuota(fm)){"
     "if(typeof e.preventDefault==='function')e.preventDefault();"
     "syncInlineReplyForm(fm);"
     "}"
@@ -3461,10 +3538,11 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "shadow-already-sent": ("该条参考回复已发送给读者，无需重复发送。", "info"),
     "draft-created": ("已生成常用模板草稿，请前往「模板与词库」查看审核。", "info"),
     "quota-blocked": ("已超过微信 48 小时回复时限或已达 5 条回复上限，无法在此直接发送，请前往微信公众号后台回复。", "error"),
-    "quota-insufficient": ("同时发送文字与图片需要消耗 2 条回复额度，当前剩余额度不足，请单独发送文字或图片。", "error"),
+    "quota-insufficient": ("本次回复所需条数超过当前剩余回复额度，请减少图片数量或分开发送。", "error"),
+    "too-many-images": ("单次最多同时发送 5 张图片，请减少图片数量后重试。", "error"),
     "image-invalid": ("图片格式不支持，请上传 PNG、JPG 或 GIF 图片。", "error"),
     "image-too-large": ("图片文件超过 10MB 上限，请压缩后再试。", "error"),
-    "partial-sent": ("文字回复已发送给读者，但图片发送失败，请稍后单独补发图片。", "error"),
+    "partial-sent": ("部分回复已发送给读者，其余图片发送失败，请稍后单独补发。", "error"),
     "send-failed": ("微信消息发送失败（工单状态未变更），请稍后重试或前往微信公众号后台回复。", "error"),
     "not-found": ("未找到对应工单或私信，或状态已变更。", "error"),
     "invalid": ("操作未执行，请检查回复内容（单条最多约 600 字且不能为空）或确认已勾选。", "error"),
@@ -3473,6 +3551,7 @@ _LIBRARIAN_REPLY_JSON_STATUS_MAP: dict[str, int] = {
     "replied": 200,
     "invalid": 400,
     "image-invalid": 400,
+    "too-many-images": 400,
     "not-found": 404,
     "quota-blocked": 409,
     "quota-insufficient": 409,
@@ -3989,8 +4068,8 @@ async def _read_multipart_uploads(
 
 async def _parse_librarian_reply_submission(
     request: Request,
-) -> tuple[dict[str, str], tuple[str, bytes] | None, int]:
-    """Parse either urlencoded or multipart librarian reply submission (optional `reply_image`)."""
+) -> tuple[dict[str, str], list[tuple[str, bytes]], int]:
+    """Parse either urlencoded or multipart librarian reply submission (zero or more `reply_image` files)."""
     content_type = (request.headers.get("content-type") or "").strip().lower()
     if content_type.startswith("multipart/form-data"):
         fields, uploads, status = await _read_multipart_uploads(
@@ -3999,19 +4078,18 @@ async def _parse_librarian_reply_submission(
             file_field="reply_image",
         )
         if status != 200:
-            return {}, None, status
-        image_upload: tuple[str, bytes] | None = None
-        for filename, payload_bytes in uploads:
+            return {}, [], status
+        image_uploads: list[tuple[str, bytes]] = []
+        for idx, (filename, payload_bytes) in enumerate(uploads, start=1):
             if payload_bytes:
-                clean_name = (filename or "").strip() or "reply.png"
-                image_upload = (clean_name, payload_bytes)
-                break
-        return fields, image_upload, 200
+                clean_name = (filename or "").strip() or f"reply-{idx}.png"
+                image_uploads.append((clean_name, payload_bytes))
+        return fields, image_uploads, 200
 
     form = await _read_form(request, max_bytes=16384, max_fields=16)
     if form is None:
-        return {}, None, 400
-    return form, None, 200
+        return {}, [], 400
+    return form, [], 200
 
 
 def _librarian_reply_response(
@@ -5276,7 +5354,7 @@ def create_dashboard_router(
             return error or _plain_error(403, "permission denied")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        fields, image_upload, parse_status = await _parse_librarian_reply_submission(request)
+        fields, image_uploads, parse_status = await _parse_librarian_reply_submission(request)
         if parse_status not in (200, 413):
             return _plain_error(400, "invalid form")
         pipeline = getattr(request.app.state, "support_pipeline", None)
@@ -5302,20 +5380,18 @@ def create_dashboard_router(
 
         reply_text = (fields.get("reply_text") or "").strip()
         has_text = bool(reply_text)
-        has_image = image_upload is not None
-        if not has_text and not has_image:
+        has_images = bool(image_uploads)
+        if not has_text and not has_images:
             return _reply_result("invalid")
         if has_text and not _valid_reply_text(reply_text):
             return _reply_result("invalid")
+        if len(image_uploads) > _MAX_REPLY_IMAGES:
+            return _reply_result("too-many-images")
 
-        image_filename = ""
-        image_bytes: bytes | None = None
-        if has_image:
-            assert image_upload is not None
-            image_filename, image_bytes = image_upload
+        for _img_name, img_bytes in image_uploads:
             try:
                 validate_image_bytes(
-                    image_bytes,
+                    img_bytes,
                     max_bytes=MAX_IMAGE_BYTES,
                     outbound_wechat_only=True,
                 )
@@ -5328,7 +5404,7 @@ def create_dashboard_router(
         if target is None:
             return _reply_result("not-found")
 
-        needed_quota = (1 if has_text else 0) + (1 if has_image else 0)
+        needed_quota = (1 if has_text else 0) + len(image_uploads)
         async with reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
             if not quota.get("can_reply"):
@@ -5340,39 +5416,51 @@ def create_dashboard_router(
                 )
             )
             if remaining < needed_quota:
-                return _reply_result("quota-insufficient")
+                return _reply_result(
+                    "quota-insufficient",
+                    message_override=f"本次回复需要消耗 {needed_quota} 条回复额度，当前仅剩 {remaining} 条，请减少图片数量或分开发送。",
+                )
 
-            if has_image:
+            if has_images:
                 delivery = await pipeline.deliver_staff_multimodal_reply(
                     account_id=target["account_id"],
                     reader_id=target["reader_id"],
                     trigger_ref_id=case_id,
                     text=reply_text,
-                    image_bytes=image_bytes,
-                    image_filename=image_filename,
+                    images=image_uploads,
                     operator_username=principal.username,
                     trigger_kind="staff_case_reply",
                     case_id=case_id,
                 )
                 text_res = delivery.get("text_result")
-                image_res = delivery.get("image_result")
+                raw_img_results = delivery.get("image_results")
+                if isinstance(raw_img_results, list):
+                    img_results = [r for r in raw_img_results if isinstance(r, Mapping)]
+                else:
+                    single_img = delivery.get("image_result")
+                    img_results = [single_img] if isinstance(single_img, Mapping) else []
                 text_ok = isinstance(text_res, Mapping) and bool(text_res.get("ok"))
-                image_ok = isinstance(image_res, Mapping) and bool(image_res.get("ok"))
                 if text_ok:
                     store.mark_staff_case_replied(
                         case_id,
                         reply_text,
                         operator_username=principal.username,
                     )
-                if image_ok:
-                    store.mark_staff_case_replied(
-                        case_id,
-                        "[图片回复]",
-                        operator_username=principal.username,
-                        attachment_id=image_res.get("attachment_id"),
-                    )
+                for img_res in img_results:
+                    if bool(img_res.get("ok")):
+                        store.mark_staff_case_replied(
+                            case_id,
+                            "[图片回复]",
+                            operator_username=principal.username,
+                            attachment_id=img_res.get("attachment_id"),
+                        )
                 if delivery.get("partial_sent"):
-                    return _reply_result("partial-sent")
+                    sent_n = int(delivery.get("sent_count", 0))
+                    exp_n = int(delivery.get("expected_count", needed_quota))
+                    return _reply_result(
+                        "partial-sent",
+                        message_override=f"已成功发送 {sent_n}/{exp_n} 条回复，其余内容发送失败，请稍后单独补发。",
+                    )
                 if not delivery.get("ok"):
                     return _reply_result("send-failed")
             else:
@@ -5408,8 +5496,12 @@ def create_dashboard_router(
                 llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
             )
         ok_msg = ""
-        if wants_json and has_image and not has_text:
-            ok_msg = "微信图片回复已发送，工单已标记为「已处理」。"
+        if wants_json and has_images and not has_text:
+            ok_msg = (
+                f"已发送 {len(image_uploads)} 张微信图片回复，工单已标记为「已处理」。"
+                if len(image_uploads) > 1
+                else "微信图片回复已发送，工单已标记为「已处理」。"
+            )
         return _reply_result("replied", message_override=ok_msg)
 
     @router.post("/dashboard/librarian/cases/{case_id}/draft-preset")
@@ -5561,7 +5653,7 @@ def create_dashboard_router(
             return error or _plain_error(403, "permission denied")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        fields, image_upload, parse_status = await _parse_librarian_reply_submission(request)
+        fields, image_uploads, parse_status = await _parse_librarian_reply_submission(request)
         if parse_status not in (200, 413):
             return _plain_error(400, "invalid form")
         pipeline = getattr(request.app.state, "support_pipeline", None)
@@ -5587,20 +5679,18 @@ def create_dashboard_router(
 
         reply_text = (fields.get("reply_text") or "").strip()
         has_text = bool(reply_text)
-        has_image = image_upload is not None
-        if not has_text and not has_image:
+        has_images = bool(image_uploads)
+        if not has_text and not has_images:
             return _reply_result("invalid")
         if has_text and not _valid_reply_text(reply_text):
             return _reply_result("invalid")
+        if len(image_uploads) > _MAX_REPLY_IMAGES:
+            return _reply_result("too-many-images")
 
-        image_filename = ""
-        image_bytes: bytes | None = None
-        if has_image:
-            assert image_upload is not None
-            image_filename, image_bytes = image_upload
+        for _img_name, img_bytes in image_uploads:
             try:
                 validate_image_bytes(
-                    image_bytes,
+                    img_bytes,
                     max_bytes=MAX_IMAGE_BYTES,
                     outbound_wechat_only=True,
                 )
@@ -5613,7 +5703,7 @@ def create_dashboard_router(
         if target is None:
             return _reply_result("not-found")
 
-        needed_quota = (1 if has_text else 0) + (1 if has_image else 0)
+        needed_quota = (1 if has_text else 0) + len(image_uploads)
         async with reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
             if not quota.get("can_reply"):
@@ -5625,7 +5715,10 @@ def create_dashboard_router(
                 )
             )
             if remaining < needed_quota:
-                return _reply_result("quota-insufficient")
+                return _reply_result(
+                    "quota-insufficient",
+                    message_override=f"本次回复需要消耗 {needed_quota} 条回复额度，当前仅剩 {remaining} 条，请减少图片数量或分开发送。",
+                )
 
             linked_case_id: int | None = (
                 int(target["staff_case_id"]) if target.get("staff_case_id") else None
@@ -5637,23 +5730,26 @@ def create_dashboard_router(
                 if latest_active is not None and latest_active.get("status") == "open":
                     linked_case_id = int(latest_active["case_id"])
 
-            if has_image:
+            if has_images:
                 delivery = await pipeline.deliver_staff_multimodal_reply(
                     account_id=target["account_id"],
                     reader_id=target["reader_id"],
                     trigger_ref_id=event_seq,
                     text=reply_text,
-                    image_bytes=image_bytes,
-                    image_filename=image_filename,
+                    images=image_uploads,
                     operator_username=principal.username,
                     trigger_kind="staff_dashboard_reply",
                     seq=event_seq,
                     case_id=linked_case_id,
                 )
                 text_res = delivery.get("text_result")
-                image_res = delivery.get("image_result")
+                raw_img_results = delivery.get("image_results")
+                if isinstance(raw_img_results, list):
+                    img_results = [r for r in raw_img_results if isinstance(r, Mapping)]
+                else:
+                    single_img = delivery.get("image_result")
+                    img_results = [single_img] if isinstance(single_img, Mapping) else []
                 text_ok = isinstance(text_res, Mapping) and bool(text_res.get("ok"))
-                image_ok = isinstance(image_res, Mapping) and bool(image_res.get("ok"))
                 if linked_case_id is not None:
                     if text_ok:
                         store.mark_staff_case_replied(
@@ -5661,15 +5757,21 @@ def create_dashboard_router(
                             reply_text,
                             operator_username=principal.username,
                         )
-                    if image_ok:
-                        store.mark_staff_case_replied(
-                            linked_case_id,
-                            "[图片回复]",
-                            operator_username=principal.username,
-                            attachment_id=image_res.get("attachment_id"),
-                        )
+                    for img_res in img_results:
+                        if bool(img_res.get("ok")):
+                            store.mark_staff_case_replied(
+                                linked_case_id,
+                                "[图片回复]",
+                                operator_username=principal.username,
+                                attachment_id=img_res.get("attachment_id"),
+                            )
                 if delivery.get("partial_sent"):
-                    return _reply_result("partial-sent")
+                    sent_n = int(delivery.get("sent_count", 0))
+                    exp_n = int(delivery.get("expected_count", needed_quota))
+                    return _reply_result(
+                        "partial-sent",
+                        message_override=f"已成功发送 {sent_n}/{exp_n} 条回复，其余内容发送失败，请稍后单独补发。",
+                    )
                 if not delivery.get("ok"):
                     return _reply_result("send-failed")
             else:
@@ -5713,8 +5815,12 @@ def create_dashboard_router(
             )
         ok_msg = ""
         if wants_json:
-            if has_image and not has_text:
-                ok_msg = "微信图片回复已发送。"
+            if has_images and not has_text:
+                ok_msg = (
+                    f"已发送 {len(image_uploads)} 张微信图片回复。"
+                    if len(image_uploads) > 1
+                    else "微信图片回复已发送。"
+                )
             elif linked_case_id is None:
                 ok_msg = (
                     "微信回复已发送，系统将自动检查是否可整理为常用模板。"
