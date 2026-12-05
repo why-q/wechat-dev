@@ -42,6 +42,18 @@ _URL_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 _WECHAT_EMOJI_RE = re.compile(r"(?:\[[^\]]{1,12}\]|/::?[A-Za-z)!$]{1,4})")
+_WECHAT_UNSUPPORTED_PLACEHOLDER_RE = re.compile(
+    r"^(?:[\[【]\s*"
+    r"(?:"
+    r"收到不支持的消息类型[，,\s]*暂无法显示[。.!]?"
+    r"|暂不支持的消息类型[，,\s]*暂无法显示[。.!]?"
+    r"|unsupported\s+message(?:\s+type)?\.?"
+    r"|received\s+an?\s+unsupported\s+message(?:\s+type)?\.?"
+    r")"
+    r"\s*[\]】])$",
+    re.IGNORECASE,
+)
+_EMOJI_MODIFIER_CODEPOINTS = frozenset({"\u200d", "\ufe0e", "\ufe0f", "\u20e3"})
 
 _GREETING_EXACT_TOKENS = frozenset(
     {
@@ -218,9 +230,19 @@ def _normalize_for_match(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).split()).strip()
 
 
+def is_wechat_unsupported_placeholder(text: str) -> bool:
+    """Return True when text is WeChat's server-generated placeholder for stickers/unsupported rich media."""
+    normalized = _normalize_for_match(text or "")
+    if not normalized:
+        return False
+    return _WECHAT_UNSUPPORTED_PLACEHOLDER_RE.match(normalized) is not None
+
+
 def _strip_edge_punctuation(text: str) -> str:
     chars: list[str] = []
     for ch in text:
+        if ch in _EMOJI_MODIFIER_CODEPOINTS:
+            continue
         cat = unicodedata.category(ch)
         if cat.startswith(("P", "S", "C", "Z")):
             continue
@@ -293,6 +315,13 @@ def classify_message(
 
     if _URL_ONLY_RE.match(normalized_text):
         return FilterDecision(category="unsupported", reason="text_only_url", normalized_text=trimmed_text)
+
+    if _WECHAT_UNSUPPORTED_PLACEHOLDER_RE.match(normalized_text):
+        return FilterDecision(
+            category="invalid",
+            reason="wechat_unsupported_placeholder",
+            normalized_text=trimmed_text,
+        )
 
     without_emoji = _normalize_for_match(_WECHAT_EMOJI_RE.sub("", normalized_text))
     if not without_emoji:

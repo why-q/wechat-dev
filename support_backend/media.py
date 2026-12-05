@@ -1,0 +1,534 @@
+"""Multimodal helpers: WeChat raw link/image parsing and local 0600 image storage."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any
+from urllib.parse import urlsplit
+import uuid
+import xml.etree.ElementTree as ET
+
+from defusedxml import ElementTree as SafeET
+from defusedxml.common import DefusedXmlException
+
+DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS = 180.0
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB (WeChat temporary image upload limit)
+MAX_LINK_TITLE_CHARS = 240
+MAX_LINK_DESCRIPTION_CHARS = 500
+MAX_LINK_URL_CHARS = 2048
+
+ALLOWED_INBOUND_IMAGE_MIMES = frozenset(
+    {
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+    }
+)
+ALLOWED_OUTBOUND_WECHAT_IMAGE_MIMES = frozenset(
+    {
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+    }
+)
+_MIME_TO_EXT: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+_EXT_TO_MIME: dict[str, str] = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+_SAFE_STORAGE_NAME_RE = re.compile(r"^[a-f0-9]{32}\.(?:jpg|png|gif|webp)$")
+_WECHAT_PIC_HOST_SUFFIXES = (
+    "qpic.cn",
+    "qq.com",
+    "wechat.com",
+)
+
+
+class MediaValidationError(ValueError):
+    """Raised when an image payload or media identifier fails validation."""
+
+
+@dataclass(frozen=True, slots=True)
+class LinkMetadata:
+    """Validated link card or bare URL metadata extracted from an inbound message."""
+
+    url: str
+    title: str = ""
+    description: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "url": self.url,
+            "title": self.title,
+            "description": self.description,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ImagePayloadMetadata:
+    """WeChat inbound image callback identifiers extracted from raw payload."""
+
+    media_id: str = ""
+    pic_url: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredMediaFile:
+    """Metadata returned after safely writing validated image bytes to disk."""
+
+    storage_name: str
+    mime_type: str
+    byte_size: int
+    sha256: str
+    is_gif: bool = False
+
+
+def sanitize_http_url(raw: object, *, max_chars: int = MAX_LINK_URL_CHARS) -> str:
+    """Return a clean http(s) URL without control characters, or empty string if unsafe."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > max_chars:
+        return ""
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return ""
+    if cleaned.lower().startswith("www."):
+        cleaned = "https://" + cleaned
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        return ""
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        return ""
+    return cleaned
+
+
+def is_allowed_wechat_pic_url(raw_url: str) -> bool:
+    """Return True only for https/http URLs hosted on official WeChat image CDN domains."""
+    clean = sanitize_http_url(raw_url)
+    if not clean:
+        return False
+    host = (urlsplit(clean).hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == suffix or host.endswith("." + suffix) for suffix in _WECHAT_PIC_HOST_SUFFIXES)
+
+
+def _clean_text_field(value: object, *, max_chars: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    collapsed = " ".join(value.split()).strip()
+    if len(collapsed) > max_chars:
+        return collapsed[: max(0, max_chars - 1)].rstrip() + "…"
+    return collapsed
+
+
+def _parse_raw_wechat_fields(raw_body: str) -> dict[str, str]:
+    """Extract scalar top-level XML or JSON fields from a WeChat callback raw_body."""
+    text = (raw_body or "").strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        out: dict[str, str] = {}
+        for k, v in parsed.items():
+            if not isinstance(k, str):
+                continue
+            if isinstance(v, str):
+                out[k] = v
+            elif type(v) is int:
+                out[k] = str(v)
+        return out
+    if text.startswith("<"):
+        try:
+            root = SafeET.fromstring(text, forbid_dtd=True)
+        except (ET.ParseError, DefusedXmlException, ValueError):
+            return {}
+        if root.tag != "xml":
+            return {}
+        out = {}
+        for child in root:
+            if isinstance(child.tag, str) and child.text is not None:
+                out[child.tag] = child.text
+        return out
+    return {}
+
+
+def extract_link_metadata(
+    *,
+    msg_type: str,
+    content: str = "",
+    raw_body: str = "",
+    payload: Mapping[str, Any] | None = None,
+) -> LinkMetadata | None:
+    """Extract validated LinkMetadata from a WeChat `link` callback or bare-URL text message."""
+    mtype = (msg_type or "").strip().lower()
+    raw_fields = _parse_raw_wechat_fields(raw_body)
+    payload_map = payload if isinstance(payload, Mapping) else {}
+
+    def _pick(*keys: str) -> str:
+        for key in keys:
+            val = raw_fields.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+            pval = payload_map.get(key)
+            if isinstance(pval, str) and pval.strip():
+                return pval
+        return ""
+
+    if mtype == "link":
+        url = sanitize_http_url(_pick("Url", "url"))
+        title = _clean_text_field(_pick("Title", "title"), max_chars=MAX_LINK_TITLE_CHARS)
+        desc = _clean_text_field(_pick("Description", "description"), max_chars=MAX_LINK_DESCRIPTION_CHARS)
+        if not url and not title and not desc:
+            return None
+        return LinkMetadata(url=url, title=title, description=desc)
+
+    if mtype == "text":
+        tokens = [tok.strip() for tok in (content or "").split() if tok.strip()]
+        if not tokens:
+            return None
+        urls = [sanitize_http_url(tok) for tok in tokens]
+        if urls and all(urls):
+            return LinkMetadata(url=urls[0], title="", description="")
+    return None
+
+
+def extract_image_metadata(
+    *,
+    msg_type: str,
+    raw_body: str = "",
+    payload: Mapping[str, Any] | None = None,
+) -> ImagePayloadMetadata | None:
+    """Extract WeChat MediaId and PicUrl from a WeChat `image` callback."""
+    if (msg_type or "").strip().lower() != "image":
+        return None
+    raw_fields = _parse_raw_wechat_fields(raw_body)
+    payload_map = payload if isinstance(payload, Mapping) else {}
+
+    def _pick(*keys: str) -> str:
+        for key in keys:
+            val = raw_fields.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            pval = payload_map.get(key)
+            if isinstance(pval, str) and pval.strip():
+                return pval.strip()
+        return ""
+
+    media_id = _pick("MediaId", "media_id")[:256]
+    pic_url = sanitize_http_url(_pick("PicUrl", "pic_url"))
+    return ImagePayloadMetadata(media_id=media_id, pic_url=pic_url)
+
+
+def serialize_link_metadata(meta: LinkMetadata | Mapping[str, Any] | None) -> str:
+    """Serialize LinkMetadata to compact JSON, or empty string when absent."""
+    if meta is None:
+        return ""
+    if isinstance(meta, LinkMetadata):
+        data = meta.to_dict()
+    else:
+        url = sanitize_http_url(meta.get("url"))
+        title = _clean_text_field(meta.get("title"), max_chars=MAX_LINK_TITLE_CHARS)
+        desc = _clean_text_field(meta.get("description"), max_chars=MAX_LINK_DESCRIPTION_CHARS)
+        if not url and not title and not desc:
+            return ""
+        data = {"url": url, "title": title, "description": desc}
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def parse_link_metadata_json(raw_json: object) -> dict[str, str] | None:
+    """Parse stored link_meta_json back into a sanitized dict, or None."""
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return None
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    url = sanitize_http_url(parsed.get("url"))
+    title = _clean_text_field(parsed.get("title"), max_chars=MAX_LINK_TITLE_CHARS)
+    desc = _clean_text_field(parsed.get("description"), max_chars=MAX_LINK_DESCRIPTION_CHARS)
+    if not url and not title and not desc:
+        return None
+    return {"url": url, "title": title, "description": desc}
+
+
+def format_link_context_text(
+    meta: LinkMetadata | Mapping[str, Any] | None,
+    *,
+    prefix: str = "附带链接",
+) -> str:
+    """Format LinkMetadata into concise, readable context text for AI triage or case logs."""
+    if meta is None:
+        return ""
+    if isinstance(meta, LinkMetadata):
+        title, desc, url = meta.title, meta.description, meta.url
+    else:
+        title = _clean_text_field(meta.get("title"), max_chars=MAX_LINK_TITLE_CHARS)
+        desc = _clean_text_field(meta.get("description"), max_chars=MAX_LINK_DESCRIPTION_CHARS)
+        url = sanitize_http_url(meta.get("url"))
+    parts: list[str] = []
+    if title:
+        parts.append(f"标题：{title}")
+    if desc and desc != title:
+        parts.append(f"摘要：{desc}")
+    if url:
+        parts.append(f"链接：{url}")
+    if not parts:
+        return ""
+    return f"[{prefix}] " + "｜".join(parts)
+
+
+def format_link_display_summary(meta: LinkMetadata | Mapping[str, Any] | None) -> str:
+    """Return a short human-readable summary string for inbound_events.content or notifications."""
+    if meta is None:
+        return ""
+    if isinstance(meta, LinkMetadata):
+        title, url = meta.title, meta.url
+    else:
+        title = _clean_text_field(meta.get("title"), max_chars=MAX_LINK_TITLE_CHARS)
+        url = sanitize_http_url(meta.get("url"))
+    if title:
+        return title
+    return url
+
+
+def detect_image_mime(data: bytes) -> tuple[str, str] | None:
+    """Detect raster image MIME and canonical extension strictly from file header magic bytes."""
+    if not data or len(data) < 12:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", ".png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif", ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    return None
+
+
+def validate_image_bytes(
+    data: bytes,
+    *,
+    max_bytes: int = MAX_IMAGE_BYTES,
+    outbound_wechat_only: bool = False,
+) -> tuple[str, str]:
+    """Validate image magic bytes and byte length; return `(mime_type, ext)` or raise MediaValidationError."""
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise MediaValidationError("empty_image")
+    raw = bytes(data)
+    if len(raw) > max_bytes:
+        raise MediaValidationError("image_too_large")
+    detected = detect_image_mime(raw)
+    if detected is None:
+        raise MediaValidationError("unsupported_image_format")
+    mime_type, ext = detected
+    allowed = ALLOWED_OUTBOUND_WECHAT_IMAGE_MIMES if outbound_wechat_only else ALLOWED_INBOUND_IMAGE_MIMES
+    if mime_type not in allowed:
+        raise MediaValidationError("unsupported_wechat_outbound_format")
+    return mime_type, ext
+
+
+def is_safe_storage_name(name: object) -> bool:
+    """Return True iff `name` matches our strict flat UUID+ext filename grammar."""
+    return isinstance(name, str) and _SAFE_STORAGE_NAME_RE.match(name) is not None
+
+
+class MediaStore:
+    """Local 0700/0600 raster image store with strict path containment and magic-byte validation."""
+
+    def __init__(self, root_dir: str | Path, *, max_bytes: int = MAX_IMAGE_BYTES) -> None:
+        self.root_dir = Path(root_dir)
+        self.max_bytes = max(1024, int(max_bytes))
+
+    def _ensure_dir(self) -> Path:
+        if self.root_dir.is_symlink():
+            raise MediaValidationError("media_dir_symlink_not_allowed")
+        if not self.root_dir.exists():
+            self.root_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.root_dir, 0o700)
+        except OSError:
+            pass
+        return self.root_dir.resolve()
+
+    def _safe_path(self, storage_name: str, *, require_existing_dir: bool = False) -> Path | None:
+        if not is_safe_storage_name(storage_name):
+            return None
+        if require_existing_dir and not self.root_dir.exists():
+            return None
+        if self.root_dir.is_symlink():
+            return None
+        root_resolved = self.root_dir.resolve()
+        candidate = root_resolved / storage_name
+        if candidate.parent != root_resolved:
+            return None
+        return candidate
+
+    def save_bytes(
+        self,
+        data: bytes,
+        *,
+        outbound_wechat_only: bool = False,
+        storage_name: str | None = None,
+    ) -> StoredMediaFile:
+        """Validate and atomically persist image bytes with mode 0600."""
+        mime_type, ext = validate_image_bytes(
+            data,
+            max_bytes=self.max_bytes,
+            outbound_wechat_only=outbound_wechat_only,
+        )
+        raw = bytes(data)
+        if storage_name is not None:
+            if not is_safe_storage_name(storage_name):
+                raise MediaValidationError("invalid_storage_name")
+            expected_mime = _EXT_TO_MIME.get(Path(storage_name).suffix.lower())
+            if expected_mime != mime_type:
+                raise MediaValidationError("storage_name_mime_mismatch")
+            final_name = storage_name
+        else:
+            final_name = f"{uuid.uuid4().hex}{ext}"
+
+        root_resolved = self._ensure_dir()
+        target = root_resolved / final_name
+        tmp_path = root_resolved / f".tmp-{uuid.uuid4().hex}"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        digest = hashlib.sha256(raw).hexdigest()
+        return StoredMediaFile(
+            storage_name=final_name,
+            mime_type=mime_type,
+            byte_size=len(raw),
+            sha256=digest,
+            is_gif=(mime_type == "image/gif"),
+        )
+
+    def read_bytes(self, storage_name: str) -> bytes | None:
+        """Read validated local image bytes, returning None if missing or unsafe."""
+        path = self._safe_path(storage_name, require_existing_dir=True)
+        if path is None or path.is_symlink() or not path.is_file():
+            return None
+        try:
+            size = path.stat().st_size
+            if size <= 0 or size > self.max_bytes:
+                return None
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    def exists(self, storage_name: str) -> bool:
+        path = self._safe_path(storage_name, require_existing_dir=True)
+        return path is not None and not path.is_symlink() and path.is_file()
+
+    def delete_files(self, storage_names: Iterable[str]) -> int:
+        """Delete the specified local media files safely, returning count removed."""
+        removed = 0
+        for name in storage_names:
+            path = self._safe_path(name, require_existing_dir=True)
+            if path is None or path.is_symlink():
+                continue
+            try:
+                if path.exists():
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def clear_all_files(self) -> int:
+        """Delete all valid stored media files under root_dir."""
+        if not self.root_dir.exists() or self.root_dir.is_symlink():
+            return 0
+        removed = 0
+        try:
+            entries = list(self.root_dir.iterdir())
+        except OSError:
+            return 0
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if not is_safe_storage_name(entry.name):
+                continue
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def list_existing_files(self) -> list[str]:
+        """Return sorted valid storage names currently present on disk."""
+        if not self.root_dir.exists() or self.root_dir.is_symlink():
+            return []
+        names: list[str] = []
+        try:
+            for entry in self.root_dir.iterdir():
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if is_safe_storage_name(entry.name):
+                    names.append(entry.name)
+        except OSError:
+            return []
+        names.sort()
+        return names
+
+    def restore_files(self, files: Mapping[str, bytes], *, clear_existing: bool = True) -> int:
+        """Validate and restore a map of `{storage_name: raw_bytes}` into root_dir."""
+        validated: list[tuple[str, bytes]] = []
+        for name, payload in files.items():
+            if not is_safe_storage_name(name):
+                raise MediaValidationError("invalid_backup_media_name")
+            mime_type, _ = validate_image_bytes(payload, max_bytes=self.max_bytes)
+            if _EXT_TO_MIME.get(Path(name).suffix.lower()) != mime_type:
+                raise MediaValidationError("backup_media_mime_mismatch")
+            validated.append((name, bytes(payload)))
+
+        if clear_existing:
+            self.clear_all_files()
+        restored = 0
+        for name, payload in validated:
+            self.save_bytes(payload, storage_name=name)
+            restored += 1
+        return restored
