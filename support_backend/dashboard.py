@@ -20,8 +20,9 @@ import json
 import logging
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -145,6 +146,14 @@ from .eval_schema import (
 from .eval_workspace import EvalWorkspace
 from .knowledge import _is_explicit_file_config_active
 from .llm_client import UnifiedModelRouter
+from .media import (
+    ALLOWED_INBOUND_IMAGE_MIMES,
+    MAX_IMAGE_BYTES,
+    MediaValidationError,
+    detect_image_mime,
+    is_safe_storage_name,
+    validate_image_bytes,
+)
 from .model_config import CANONICAL_SLOTS, SLOT_PRESET_WORKFLOW, SLOT_RAG_EMBEDDING, ModelRegistry
 from .monitor import (
     AI_DEEP_SERVICE_KEYS,
@@ -188,6 +197,8 @@ _MAX_REPLY_UTF8_BYTES = 1800
 _MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024
 _MAX_BACKUP_SQLITE_BYTES = 256 * 1024 * 1024
 _MAX_BACKUP_RELAY_BYTES = 64 * 1024 * 1024
+_MAX_BACKUP_MEDIA_TOTAL_BYTES = 256 * 1024 * 1024
+_MAX_REPLY_MULTIPART_BYTES = 12 * 1024 * 1024
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _LOGGER = logging.getLogger("uvicorn.error")
 CLEAR_HISTORY_CONFIRM_PHRASE = "我明白此操作不可逆，确认清空全部历史记录"
@@ -377,6 +388,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(ae&&el.contains(ae)&&/^(TEXTAREA|INPUT|SELECT)$/.test(ae.tagName))return true;"
     "var fields=el.querySelectorAll('textarea,input[type=\"text\"],input[type=\"search\"]');"
     "for(var i=0;i<fields.length;i++){if(String(fields[i].value||'').trim())return true;}"
+    "var fileInputs=el.querySelectorAll('input[type=\"file\"]');"
+    "for(var j=0;j<fileInputs.length;j++){if((fileInputs[j].files&&fileInputs[j].files.length)||String(fileInputs[j].value||'').trim())return true;}"
     "if(el.querySelector('input[type=\"checkbox\"]:checked'))return true;"
     "return false;"
     "}"
@@ -724,27 +737,223 @@ _LIBRARIAN_TABS_SCRIPT = (
     "el.className='inbox-history-reply-status'+(kind==='error'?' is-error':(kind==='ok'?' is-ok':''));"
     "el.setAttribute('role',kind==='error'?'alert':'status');"
     "}"
-    "function submitHistoryReply(fm,ta,sendBtn,statusEl,seqNum){"
+    "var lbDlg=null,lbImg=null,lbTrigger=null;"
+    "var ALLOWED_REPLY_IMG_TYPES={'image/png':1,'image/jpeg':1,'image/gif':1};"
+    "var MAX_REPLY_IMG_BYTES=10*1024*1024;"
+    "function isSafeMediaUrl(u){"
+    "var s=String(u||'').trim();"
+    "return s.indexOf('/dashboard/media/')===0&&s.indexOf('..')===-1;"
+    "}"
+    "function isSafeHttpUrl(u){"
+    "var s=String(u||'').trim();"
+    "return /^https?:\\/\\/[^\\s<>\"']+$/i.test(s);"
+    "}"
+    "function closeLightbox(){"
+    "if(!lbDlg)return;"
+    "if(typeof lbDlg.close==='function'&&lbDlg.open){lbDlg.close();}else{lbDlg.removeAttribute('open');}"
+    "}"
+    "function ensureLightboxDialog(){"
+    "if(lbDlg)return lbDlg;"
+    "if(!document.createElement||!document.body)return null;"
+    "var existing=document.getElementById('media-lightbox-dialog');"
+    "if(existing){"
+    "lbDlg=existing;"
+    "lbImg=existing.querySelector('.media-lightbox-img')||existing.querySelector('img');"
+    "return lbDlg;"
+    "}"
+    "var dlg=mkEl('dialog','media-lightbox-dialog');"
+    "dlg.id='media-lightbox-dialog';"
+    "dlg.setAttribute('aria-label','图片预览');"
+    "var shell=mkEl('div','media-lightbox-shell');"
+    "var closeBtn=mkEl('button','media-lightbox-close','×');"
+    "closeBtn.type='button';closeBtn.setAttribute('type','button');"
+    "closeBtn.setAttribute('aria-label','关闭图片预览');"
+    "closeBtn.addEventListener('click',closeLightbox);"
+    "var img=mkEl('img','media-lightbox-img');"
+    "img.alt='图片预览';img.setAttribute('alt','图片预览');"
+    "shell.appendChild(closeBtn);shell.appendChild(img);"
+    "dlg.appendChild(shell);"
+    "dlg.addEventListener('click',function(ev){if(ev&&ev.target===dlg)closeLightbox();});"
+    "dlg.addEventListener('close',function(){"
+    "if(lbImg){lbImg.removeAttribute('src');lbImg.src='';}"
+    "if(lbTrigger&&typeof lbTrigger.focus==='function'&&(!document.contains||document.contains(lbTrigger))){"
+    "try{lbTrigger.focus();}catch(err){}"
+    "}"
+    "lbTrigger=null;"
+    "});"
+    "document.body.appendChild(dlg);"
+    "lbDlg=dlg;lbImg=img;"
+    "return lbDlg;"
+    "}"
+    "function openLightbox(src,triggerEl){"
+    "if(!isSafeMediaUrl(src))return;"
+    "var dlg=ensureLightboxDialog();"
+    "if(!dlg||!lbImg)return;"
+    "lbTrigger=triggerEl||null;"
+    "lbImg.src=src;lbImg.setAttribute('src',src);"
+    "if(typeof dlg.showModal==='function'){if(!dlg.open)dlg.showModal();}else{dlg.setAttribute('open','');}"
+    "}"
+    "function isValidReplyImageFile(f){"
+    "if(!f)return {ok:false,msg:'图片格式不支持，请上传 PNG、JPG 或 GIF 图片。'};"
+    "var t=String(f.type||'').toLowerCase();"
+    "var nm=String(f.name||'').toLowerCase();"
+    "var typeOk=Boolean(ALLOWED_REPLY_IMG_TYPES[t])||(!t&&/\\.(png|jpe?g|gif)$/.test(nm));"
+    "if(!typeOk)return {ok:false,msg:'图片格式不支持，请上传 PNG、JPG 或 GIF 图片。'};"
+    "if(typeof f.size==='number'&&f.size>MAX_REPLY_IMG_BYTES){"
+    "return {ok:false,msg:'图片文件超过 10MB 上限，请压缩后再试。'};"
+    "}"
+    "return {ok:true,msg:''};"
+    "}"
+    "function parseRemainingQuota(rep){"
+    "if(rep&&typeof rep.remaining_quota==='number'&&isFinite(rep.remaining_quota)){"
+    "return Math.max(0,Math.floor(rep.remaining_quota));"
+    "}"
+    "var b=String((rep&&rep.quota_badge)||'');"
+    "var m=b.match(/(\\d+)\\s*\\/\\s*(\\d+)/);"
+    "if(m){"
+    "var used=parseInt(m[1],10),lim=parseInt(m[2],10);"
+    "if(isFinite(used)&&isFinite(lim))return Math.max(0,lim-used);"
+    "}"
+    "return 5;"
+    "}"
+    "function formRemainingQuota(fm){"
+    "if(!fm||typeof fm.getAttribute!=='function')return 5;"
+    "var raw=fm.getAttribute('data-remaining-quota');"
+    "if(raw!==null&&raw!==''){"
+    "var n=parseInt(raw,10);"
+    "if(isFinite(n))return Math.max(0,n);"
+    "}"
+    "return 5;"
+    "}"
+    "function renderImagePreview(fileObj,previewWrap,previewImg,previewName){"
+    "if(!previewWrap)return;"
+    "if(!fileObj){"
+    "previewWrap.hidden=true;"
+    "if(previewImg){previewImg.removeAttribute('src');previewImg.src='';}"
+    "if(previewName)previewName.textContent='';"
+    "return;"
+    "}"
+    "previewWrap.hidden=false;"
+    "if(previewName){"
+    "var szKb=typeof fileObj.size==='number'?Math.max(1,Math.round(fileObj.size/1024))+' KB':'';"
+    "previewName.textContent=(fileObj.name||'粘贴的图片')+(szKb?' ('+szKb+')':'');"
+    "}"
+    "if(previewImg&&typeof window.FileReader==='function'){"
+    "try{"
+    "var reader=new window.FileReader();"
+    "reader.onload=function(){"
+    "var res=String(reader.result||'');"
+    "if(res.indexOf('data:image/')===0){previewImg.src=res;previewImg.setAttribute('src',res);}"
+    "};"
+    "reader.readAsDataURL(fileObj);"
+    "}catch(err){}"
+    "}"
+    "}"
+    "function extractPastedImage(ev){"
+    "var cd=ev&&(ev.clipboardData||(ev.originalEvent&&ev.originalEvent.clipboardData));"
+    "if(!cd)return null;"
+    "var items=cd.items;"
+    "if(items&&items.length){"
+    "for(var i=0;i<items.length;i++){"
+    "var it=items[i];"
+    "if(it&&it.kind==='file'&&ALLOWED_REPLY_IMG_TYPES[String(it.type||'').toLowerCase()]&&typeof it.getAsFile==='function'){var pf=it.getAsFile();if(pf)return pf;}"
+    "}"
+    "}"
+    "var files=cd.files;"
+    "if(files&&files.length){"
+    "for(var j=0;j<files.length;j++){"
+    "if(files[j]&&ALLOWED_REPLY_IMG_TYPES[String(files[j].type||'').toLowerCase()])return files[j];"
+    "}"
+    "}"
+    "return null;"
+    "}"
+    "function updateReplyQuotaState(fm,ta,fileObj,costEl,sendBtn,remainingQuota){"
+    "var hasText=Boolean(String((ta&&ta.value)||'').trim());"
+    "var hasImg=Boolean(fileObj);"
+    "var rem=(typeof remainingQuota==='number'&&isFinite(remainingQuota))?Math.max(0,Math.floor(remainingQuota)):5;"
+    "if(hasText&&hasImg){"
+    "if(costEl){"
+    "costEl.hidden=false;"
+    "if(rem>=2){"
+    "costEl.className='reply-quota-cost is-dual';"
+    "costEl.textContent='本次将消耗 2 条额度';"
+    "}else{"
+    "costEl.className='reply-quota-cost is-blocked';"
+    "costEl.textContent='本次将消耗 2 条额度（当前仅剩 '+rem+' 条，请仅发文字或仅发图片）';"
+    "}"
+    "}"
+    "if(sendBtn)sendBtn.disabled=(rem<2);"
+    "return rem>=2;"
+    "}"
+    "if(costEl){"
+    "costEl.hidden=true;"
+    "costEl.className='reply-quota-cost';"
+    "costEl.textContent='';"
+    "}"
+    "if(sendBtn)sendBtn.disabled=false;"
+    "return true;"
+    "}"
+    "function syncInlineReplyForm(fm){"
+    "if(!fm||typeof fm.querySelector!=='function')return true;"
+    "var ta=fm.querySelector('textarea[name=\"reply_text\"]');"
+    "var fi=fm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||fm.querySelector('input[type=\"file\"]');"
+    "var costEl=fm.querySelector('.reply-quota-cost');"
+    "var sendBtn=fm.querySelector('button[type=\"submit\"]');"
+    "var prevWrap=fm.querySelector('.reply-media-preview');"
+    "var prevImg=prevWrap&&prevWrap.querySelector('img');"
+    "var prevName=prevWrap&&(prevWrap.querySelector('.reply-media-preview-name')||prevWrap.querySelector('.reply-media-name'));"
+    "var fileObj=(fi&&fi.files&&fi.files[0])||null;"
+    "if(fileObj){"
+    "var chk=isValidReplyImageFile(fileObj);"
+    "if(!chk.ok){"
+    "try{fi.value='';}catch(err){}"
+    "fileObj=null;"
+    "renderImagePreview(null,prevWrap,prevImg,prevName);"
+    "if(costEl){costEl.hidden=false;costEl.className='reply-quota-cost is-blocked';costEl.textContent=chk.msg;}"
+    "if(sendBtn)sendBtn.disabled=false;"
+    "return false;"
+    "}"
+    "}"
+    "renderImagePreview(fileObj,prevWrap,prevImg,prevName);"
+    "return updateReplyQuotaState(fm,ta,fileObj,costEl,sendBtn,formRemainingQuota(fm));"
+    "}"
+    "function submitHistoryReply(fm,ta,getFile,sendBtn,statusEl,seqNum,remainingQuota,resetFile,onStateChange){"
     "if(histReplying)return;"
     "var text=String((ta&&ta.value)||'').trim();"
-    "if(!text){"
-    "setReplyStatus(statusEl,'error','请输入要发送给读者的回复内容。');"
+    "var fileObj=typeof getFile==='function'?getFile():null;"
+    "if(!text&&!fileObj){"
+    "setReplyStatus(statusEl,'error','请输入回复文字或选择要发送的图片。');"
     "if(ta&&typeof ta.focus==='function'){try{ta.focus();}catch(err){}}"
+    "return;"
+    "}"
+    "if(text&&fileObj&&remainingQuota<2){"
+    "setReplyStatus(statusEl,'error','同时发送文字与图片需要消耗 2 条回复额度，当前剩余额度不足。');"
     "return;"
     "}"
     "histReplying=true;"
     "if(sendBtn){sendBtn.disabled=true;sendBtn.textContent='发送中…';}"
     "setReplyStatus(statusEl,'','');"
     "var pairs=collectReplyStateParams();"
-    "pairs.push(['reply_text',text]);"
-    "var bodyStr=pairs.map(function(kv){return encodeURIComponent(kv[0])+'='+encodeURIComponent(kv[1]);}).join('&');"
     "var actionUrl=(fm&&fm.getAttribute('action'))||('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/reply');"
+    "var fetchHeaders={'Accept':'application/json','X-Requested-With':'fetch'};"
+    "var reqBody;"
+    "if(fileObj&&typeof window.FormData==='function'){"
+    "var fd=new window.FormData();"
+    "pairs.forEach(function(kv){fd.append(kv[0],kv[1]);});"
+    "if(text)fd.append('reply_text',text);"
+    "fd.append('reply_image',fileObj,fileObj.name||'reply.png');"
+    "reqBody=fd;"
+    "}else{"
+    "pairs.push(['reply_text',text]);"
+    "fetchHeaders['Content-Type']='application/x-www-form-urlencoded;charset=UTF-8';"
+    "reqBody=pairs.map(function(kv){return encodeURIComponent(kv[0])+'='+encodeURIComponent(kv[1]);}).join('&');"
+    "}"
     "fetch(actionUrl,{"
     "method:'POST',"
     "credentials:'same-origin',"
     "cache:'no-store',"
-    "headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json','X-Requested-With':'fetch'},"
-    "body:bodyStr"
+    "headers:fetchHeaders,"
+    "body:reqBody"
     "}).then(function(res){"
     "if(res.status===401||res.status===403){return {ok:false,message:'登录状态已过期或无回复权限，请刷新页面后重试。'};}"
     "return res.json().then(function(d){"
@@ -757,17 +966,24 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(seqNum!==histSeq)return;"
     "if(out&&out.ok){"
     "if(ta)ta.value='';"
+    "if(typeof resetFile==='function')resetFile();"
     "var stillOpen=!!(histDlg&&(histDlg.open||(typeof histDlg.hasAttribute==='function'&&histDlg.hasAttribute('open'))));"
     "if(stillOpen){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'ok',text:out.message||'微信回复已发送。'}});}"
     "if(typeof autoRefresh==='function')autoRefresh();"
     "return;"
     "}"
+    "if(out&&out.result==='partial-sent'){"
+    "if(ta)ta.value='';"
+    "if(typeof autoRefresh==='function')autoRefresh();"
+    "}"
     "if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送微信回复';}"
+    "if(typeof onStateChange==='function')onStateChange();"
     "setReplyStatus(statusEl,'error',(out&&out.message)||'发送失败，请稍后重试。');"
     "}).catch(function(){"
     "histReplying=false;"
     "if(seqNum!==histSeq)return;"
     "if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送微信回复';}"
+    "if(typeof onStateChange==='function')onStateChange();"
     "setReplyStatus(statusEl,'error','网络异常，发送失败，请稍后重试。');"
     "});"
     "}"
@@ -788,15 +1004,36 @@ _LIBRARIAN_TABS_SCRIPT = (
     "histReply.appendChild(rHead);"
     "if(rep.can_reply&&rep.action){"
     "var seqNum=parseInt(String((data&&data.seq)||histSeq||'0'),10)||histSeq;"
+    "var remainingQuota=parseRemainingQuota(rep);"
+    "var selectedFile=null;"
     "var fm=mkEl('form','inbox-history-reply-form');"
     "fm.method='post';fm.setAttribute('method','post');fm.setAttribute('action',rep.action);"
+    "fm.setAttribute('enctype','multipart/form-data');"
+    "fm.setAttribute('data-remaining-quota',String(remainingQuota));"
     "collectReplyStateParams().forEach(function(kv){appendHiddenField(fm,kv[0],kv[1]);});"
     "var ta=mkEl('textarea','form-control reply-textarea inbox-history-reply-textarea');"
-    "ta.name='reply_text';ta.rows=2;ta.maxLength=600;ta.required=true;"
-    "ta.placeholder='输入要直接发送给读者的微信回复（最多 600 字）';"
+    "ta.name='reply_text';ta.rows=2;ta.maxLength=600;ta.required=false;"
+    "ta.placeholder='输入要直接发送给读者的微信回复（最多 600 字，支持 Ctrl+V 粘贴图片）';"
     "ta.setAttribute('name','reply_text');ta.setAttribute('rows','2');ta.setAttribute('maxlength','600');"
-    "ta.setAttribute('required','');ta.setAttribute('aria-label','回复读者消息');"
-    "ta.setAttribute('placeholder','输入要直接发送给读者的微信回复（最多 600 字）');"
+    "ta.setAttribute('aria-label','回复读者消息');"
+    "ta.setAttribute('placeholder','输入要直接发送给读者的微信回复（最多 600 字，支持 Ctrl+V 粘贴图片）');"
+    "var mediaBar=mkEl('div','reply-media-bar');"
+    "var pickerLbl=mkEl('label','reply-media-picker button button--quiet button--xs','选择图片');"
+    "var fileInput=mkEl('input','reply-media-input');"
+    "fileInput.type='file';fileInput.name='reply_image';fileInput.accept='image/png,image/jpeg,image/gif';"
+    "fileInput.setAttribute('type','file');fileInput.setAttribute('name','reply_image');fileInput.setAttribute('accept','image/png,image/jpeg,image/gif');"
+    "pickerLbl.appendChild(fileInput);"
+    "var prevWrap=mkEl('span','reply-media-preview');"
+    "prevWrap.hidden=true;"
+    "var prevImg=mkEl('img','reply-media-preview-img');"
+    "prevImg.alt='待发送图片预览';prevImg.setAttribute('alt','待发送图片预览');"
+    "var prevName=mkEl('span','reply-media-preview-name');"
+    "var clearBtn=mkEl('button','reply-media-clear','×');"
+    "clearBtn.type='button';clearBtn.setAttribute('type','button');clearBtn.setAttribute('aria-label','移除图片');"
+    "prevWrap.appendChild(prevImg);prevWrap.appendChild(prevName);prevWrap.appendChild(clearBtn);"
+    "var costEl=mkEl('span','reply-quota-cost');"
+    "costEl.hidden=true;costEl.setAttribute('aria-live','polite');"
+    "mediaBar.appendChild(pickerLbl);mediaBar.appendChild(prevWrap);mediaBar.appendChild(costEl);"
     "var actRow=mkEl('div','inbox-history-reply-actions');"
     "var statusEl=mkEl('span','inbox-history-reply-status');"
     "statusEl.setAttribute('role','status');"
@@ -804,13 +1041,47 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var sendBtn=mkEl('button','button button--xs','发送微信回复');"
     "sendBtn.type='submit';sendBtn.setAttribute('type','submit');"
     "actRow.appendChild(statusEl);actRow.appendChild(sendBtn);"
-    "fm.appendChild(ta);fm.appendChild(actRow);"
+    "fm.appendChild(ta);fm.appendChild(mediaBar);fm.appendChild(actRow);"
+    "function syncQuota(){"
+    "updateReplyQuotaState(fm,ta,selectedFile,costEl,sendBtn,remainingQuota);"
+    "}"
+    "function setSelectedFile(f){"
+    "if(f){"
+    "var chk=isValidReplyImageFile(f);"
+    "if(!chk.ok){"
+    "try{fileInput.value='';}catch(err){}"
+    "setReplyStatus(statusEl,'error',chk.msg);"
+    "return false;"
+    "}"
+    "selectedFile=f;"
+    "setReplyStatus(statusEl,'','');"
+    "}else{"
+    "selectedFile=null;"
+    "}"
+    "renderImagePreview(selectedFile,prevWrap,prevImg,prevName);"
+    "syncQuota();"
+    "return true;"
+    "}"
+    "function clearSelectedFile(){"
+    "try{fileInput.value='';}catch(err){}"
+    "setSelectedFile(null);"
+    "}"
+    "fileInput.addEventListener('change',function(){"
+    "var f=(fileInput.files&&fileInput.files[0])||null;"
+    "setSelectedFile(f);"
+    "});"
+    "clearBtn.addEventListener('click',clearSelectedFile);"
+    "ta.addEventListener('input',syncQuota);"
+    "ta.addEventListener('paste',function(ev){"
+    "var f=extractPastedImage(ev);"
+    "if(f){if(ev&&typeof ev.preventDefault==='function')ev.preventDefault();setSelectedFile(f);}"
+    "});"
     "ta.addEventListener('keydown',function(ev){"
-    "if(ev&&(ev.ctrlKey||ev.metaKey)&&ev.key==='Enter'){ev.preventDefault();submitHistoryReply(fm,ta,sendBtn,statusEl,seqNum);}"
+    "if(ev&&(ev.ctrlKey||ev.metaKey)&&ev.key==='Enter'){ev.preventDefault();submitHistoryReply(fm,ta,function(){return selectedFile;},sendBtn,statusEl,seqNum,remainingQuota,clearSelectedFile,syncQuota);}"
     "});"
     "fm.addEventListener('submit',function(ev){"
     "if(ev&&typeof ev.preventDefault==='function')ev.preventDefault();"
-    "submitHistoryReply(fm,ta,sendBtn,statusEl,seqNum);"
+    "submitHistoryReply(fm,ta,function(){return selectedFile;},sendBtn,statusEl,seqNum,remainingQuota,clearSelectedFile,syncQuota);"
     "});"
     "histReply.appendChild(fm);"
     "}else{"
@@ -859,8 +1130,46 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var tm=mkEl('time','inbox-history-time',it.time_short||'');"
     "if(it.time_full)tm.setAttribute('title',it.time_full);"
     "iHead.appendChild(who);iHead.appendChild(tm);"
-    "var txt=mkEl('p','inbox-history-item-body',it.content||'');"
-    "li.appendChild(iHead);li.appendChild(txt);"
+    "li.appendChild(iHead);"
+    "var lm=(it.link_meta&&typeof it.link_meta==='object')?it.link_meta:null;"
+    "var att=(it.attachment&&typeof it.attachment==='object')?it.attachment:null;"
+    "if(it.content||(!lm&&!att)){"
+    "li.appendChild(mkEl('p','inbox-history-item-body',it.content||''));"
+    "}"
+    "if(lm&&(lm.url||lm.title||lm.description)){"
+    "var safeHref=isSafeHttpUrl(lm.url)?String(lm.url).trim():'';"
+    "var card=mkEl(safeHref?'a':'div','msg-link-card');"
+    "if(safeHref){"
+    "card.href=safeHref;card.setAttribute('href',safeHref);"
+    "card.setAttribute('target','_blank');card.setAttribute('rel','noopener noreferrer');"
+    "}"
+    "var cardTop=mkEl('div','msg-link-head');"
+    "cardTop.appendChild(mkEl('span','msg-link-badge','链接'));"
+    "cardTop.appendChild(mkEl('span','msg-link-title',lm.title||safeHref||'链接消息'));"
+    "card.appendChild(cardTop);"
+    "if(lm.description&&lm.description!==lm.title){card.appendChild(mkEl('p','msg-link-desc',lm.description));}"
+    "if(safeHref){card.appendChild(mkEl('span','msg-link-url',safeHref));}"
+    "li.appendChild(card);"
+    "}"
+    "if(att){"
+    "var mWrap=mkEl('div','msg-media-wrap');"
+    "var attUrl=String(att.url||'');"
+    "if(att.fetch_status==='ready'&&isSafeMediaUrl(attUrl)){"
+    "var tBtn=mkEl('button','media-thumb-btn');"
+    "tBtn.type='button';tBtn.setAttribute('type','button');"
+    "tBtn.setAttribute('data-media-full',attUrl);tBtn.setAttribute('aria-label','查看大图');"
+    "var tImg=mkEl('img','media-thumb-img');"
+    "tImg.src=attUrl;tImg.setAttribute('src',attUrl);"
+    "tImg.setAttribute('loading','lazy');tImg.setAttribute('alt','图片消息');"
+    "tBtn.appendChild(tImg);"
+    "if(att.is_gif){tBtn.appendChild(mkEl('span','media-gif-tag','GIF'));}"
+    "mWrap.appendChild(tBtn);"
+    "}else{"
+    "var stTxt=att.fetch_status==='pending'?'图片加载中…':'图片暂不可查看';"
+    "mWrap.appendChild(mkEl('span','media-status-pill',stTxt));"
+    "}"
+    "li.appendChild(mWrap);"
+    "}"
     "ol.appendChild(li);"
     "});"
     "histBody.appendChild(ol);"
@@ -883,6 +1192,79 @@ _LIBRARIAN_TABS_SCRIPT = (
     "histFootNote.textContent='按时间顺序展示该话题全部历史记录';"
     "}"
     "}"
+    "}"
+    "if(document.addEventListener){"
+    "document.addEventListener('click',function(e){"
+    "var mBtn=e&&e.target&&e.target.closest?e.target.closest('[data-media-full]'):null;"
+    "if(mBtn){"
+    "var mUrl=mBtn.getAttribute('data-media-full')||'';"
+    "if(isSafeMediaUrl(mUrl)){"
+    "if(typeof e.preventDefault==='function')e.preventDefault();"
+    "if(typeof e.stopPropagation==='function')e.stopPropagation();"
+    "openLightbox(mUrl,mBtn);"
+    "}"
+    "return;"
+    "}"
+    "var clrBtn=e&&e.target&&e.target.closest?e.target.closest('form.reply-form .reply-media-clear'):null;"
+    "if(clrBtn){"
+    "var cfm=clrBtn.closest('form.reply-form');"
+    "var cfi=cfm&&(cfm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||cfm.querySelector('input[type=\"file\"]'));"
+    "if(cfi){try{cfi.value='';}catch(err){}}"
+    "if(cfm)syncInlineReplyForm(cfm);"
+    "}"
+    "});"
+    "document.addEventListener('keydown',function(e){"
+    "if(e&&e.key==='Escape'&&lbDlg&&(lbDlg.open||(typeof lbDlg.hasAttribute==='function'&&lbDlg.hasAttribute('open')))){"
+    "closeLightbox();"
+    "}"
+    "});"
+    "document.addEventListener('input',function(e){"
+    "var fm=e&&e.target&&e.target.closest?e.target.closest('form.reply-form'):null;"
+    "if(fm)syncInlineReplyForm(fm);"
+    "});"
+    "document.addEventListener('change',function(e){"
+    "var fm=e&&e.target&&e.target.closest?e.target.closest('form.reply-form'):null;"
+    "if(fm)syncInlineReplyForm(fm);"
+    "});"
+    "document.addEventListener('paste',function(e){"
+    "var ta=e&&e.target&&e.target.closest?e.target.closest('form.reply-form textarea[name=\"reply_text\"]'):null;"
+    "if(!ta)return;"
+    "var f=extractPastedImage(e);"
+    "if(!f)return;"
+    "var fm=ta.closest('form.reply-form');"
+    "var fi=fm&&(fm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||fm.querySelector('input[type=\"file\"]'));"
+    "if(!fi)return;"
+    "if(typeof e.preventDefault==='function')e.preventDefault();"
+    "var chk=isValidReplyImageFile(f);"
+    "if(!chk.ok){"
+    "var costEl=fm.querySelector('.reply-quota-cost');"
+    "if(costEl){costEl.hidden=false;costEl.className='reply-quota-cost is-blocked';costEl.textContent=chk.msg;}"
+    "return;"
+    "}"
+    "if(typeof window.DataTransfer==='function'){"
+    "try{var dt=new window.DataTransfer();dt.items.add(f);fi.files=dt.files;}catch(err){}"
+    "}"
+    "syncInlineReplyForm(fm);"
+    "});"
+    "document.addEventListener('submit',function(e){"
+    "var fm=e&&e.target&&e.target.closest?e.target.closest('form.reply-form'):null;"
+    "if(!fm)return;"
+    "var ta=fm.querySelector('textarea[name=\"reply_text\"]');"
+    "var fi=fm.querySelector('input[type=\"file\"][name=\"reply_image\"]')||fm.querySelector('input[type=\"file\"]');"
+    "var costEl=fm.querySelector('.reply-quota-cost');"
+    "var text=String((ta&&ta.value)||'').trim();"
+    "var fileObj=(fi&&fi.files&&fi.files[0])||null;"
+    "if(!text&&!fileObj){"
+    "if(typeof e.preventDefault==='function')e.preventDefault();"
+    "if(costEl){costEl.hidden=false;costEl.className='reply-quota-cost is-blocked';costEl.textContent='请输入回复文字或选择要发送的图片。';}"
+    "if(ta&&typeof ta.focus==='function'){try{ta.focus();}catch(err){}}"
+    "return;"
+    "}"
+    "if(text&&fileObj&&formRemainingQuota(fm)<2){"
+    "if(typeof e.preventDefault==='function')e.preventDefault();"
+    "syncInlineReplyForm(fm);"
+    "}"
+    "});"
     "}"
     "function openInboxHistory(seq,triggerEl,opts){"
     "opts=opts||{};"
@@ -939,7 +1321,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var body=card&&card.querySelector('.inbox-auto-reply-body');"
     "var det=row&&row.querySelector('details.inbox-reply-details');"
     "var ta=det&&det.querySelector('textarea[name=\"reply_text\"]');"
-    "if(det&&ta&&body){det.open=true;ta.value=body.textContent||'';ta.focus();}"
+    "if(det&&ta&&body){det.open=true;ta.value=body.textContent||'';var sfm=ta.closest&&ta.closest('form.reply-form');if(sfm)syncInlineReplyForm(sfm);ta.focus();}"
     "return;"
     "}"
     "var a=e.target&&e.target.closest?e.target.closest('a[data-inbox-filter],.inbox-paging a[href]'):null;"
@@ -954,7 +1336,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var hRow=e.target&&e.target.closest?e.target.closest('li.case-row--compact[data-inbox-seq]'):null;"
     "if(hRow&&ib.contains(hRow)){"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
-    "if(e.target.closest('a,button,summary,details,form,input,textarea,select,label,.inbox-reply-details,.shadow-send-details,.inbox-auto-reply-actions'))return;"
+    "if(e.target.closest('a,button,summary,details,form,input,textarea,select,label,[data-media-full],.inbox-reply-details,.shadow-send-details,.inbox-auto-reply-actions'))return;"
     "var selText=window.getSelection?String(window.getSelection()):'';"
     "if(selText&&selText.trim())return;"
     "openInboxHistory(hRow.getAttribute('data-inbox-seq'),hRow.querySelector('button[data-inbox-history-seq]')||hRow);"
@@ -2640,10 +3022,11 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         '<div class="history-maint-row">'
         '<div class="history-maint-copy">'
         '<h3 class="subsection-title">备份与反馈导出</h3>'
-        '<p class="panel-note">一键备份打包完整 SQLite 数据库在线热备份、中继事件日志与计数清单（ZIP，仅管理员可下载）；意见反馈支持单独导出脱敏文档或表格。</p>'
+        '<p class="panel-note">一键备份默认打包完整 SQLite 数据库在线热备份、中继事件日志与计数清单（ZIP，仅管理员可下载），也可勾选下方选项同时打包本地图片附件；意见反馈支持单独导出脱敏文档或表格。</p>'
         "</div>"
         '<div class="history-maint-actions">'
-        '<form method="post" action="/dashboard/admin/history/backup">'
+        '<form class="history-backup-form" method="post" action="/dashboard/admin/history/backup">'
+        '<label class="confirm-label"><input type="checkbox" name="include_media" value="yes"> 同时打包本地图片附件（默认仅备份数据库与中继日志）</label>'
         '<button class="button" type="submit">一键备份全部数据</button>'
         "</form>"
         '<a class="button button--quiet" href="/dashboard/feedback/export?format=md" download>导出意见反馈 (.md)</a>'
@@ -2783,7 +3166,8 @@ def _build_history_backup_zip(
     relay_store: object | None,
     operator: str,
     now_epoch: float,
-) -> tuple[bytes, dict[str, int], bool]:
+    include_media: bool = False,
+) -> tuple[bytes, dict[str, int], bool, int]:
     dt_utc8 = datetime.fromtimestamp(float(now_epoch), tz=_UTC8)
     dt_utc = datetime.fromtimestamp(float(now_epoch), tz=timezone.utc)
     with tempfile.TemporaryDirectory(prefix="wechat-support-backup-") as tmpdir:
@@ -2798,6 +3182,23 @@ def _build_history_backup_zip(
         if isinstance(raw_snap, (bytes, bytearray)):
             relay_bytes = bytes(raw_snap)
 
+    media_files: list[tuple[str, bytes]] = []
+    media_bytes_total = 0
+    if include_media:
+        media_store = getattr(store, "media_store", None)
+        if media_store is not None and hasattr(media_store, "read_bytes"):
+            for storage_name in store.list_retained_media_storage_names():
+                if not is_safe_storage_name(storage_name):
+                    continue
+                raw = media_store.read_bytes(storage_name)
+                if raw is None:
+                    continue
+                if media_bytes_total + len(raw) > _MAX_BACKUP_MEDIA_TOTAL_BYTES:
+                    break
+                media_files.append((storage_name, raw))
+                media_bytes_total += len(raw)
+
+    media_count = len(media_files)
     manifest = {
         "exported_at_utc8": dt_utc8.strftime("%Y-%m-%d %H:%M:%S+08:00"),
         "exported_at_utc": dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -2807,6 +3208,9 @@ def _build_history_backup_zip(
         "history_total_rows": sum(counts.values()),
         "includes_relay_log": relay_bytes is not None,
         "relay_log_bytes": len(relay_bytes) if relay_bytes is not None else 0,
+        "includes_media": bool(include_media and media_count > 0),
+        "media_file_count": media_count,
+        "media_total_bytes": media_bytes_total,
     }
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -2817,7 +3221,13 @@ def _build_history_backup_zip(
         )
         if relay_bytes is not None:
             zf.writestr("relay-events.jsonl", relay_bytes)
-    return buf.getvalue(), counts, relay_bytes is not None
+        for storage_name, raw in media_files:
+            zf.writestr(
+                f"media/{storage_name}",
+                raw,
+                compress_type=zipfile.ZIP_STORED,
+            )
+    return buf.getvalue(), counts, relay_bytes is not None, media_count
 
 
 def _read_zip_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, max_bytes: int) -> bytes:
@@ -2856,7 +3266,7 @@ def _extract_backup_upload(
     filename: str,
     payload: bytes,
     tmpdir: Path,
-) -> tuple[Path, bytes | None]:
+) -> tuple[Path, bytes | None, dict[str, bytes]]:
     """Validate and unpack an uploaded backup ZIP or standalone SQLite file into `tmpdir`."""
     if not payload:
         raise ValueError("empty_backup_upload")
@@ -2869,18 +3279,36 @@ def _extract_backup_upload(
         except zipfile.BadZipFile as exc:
             raise ValueError("invalid_zip_archive") from exc
         with zf:
-            infos = [info for info in zf.infolist() if not info.is_dir()]
+            all_infos = zf.infolist()
+            for info in all_infos:
+                name = info.filename
+                if (
+                    name.startswith("/")
+                    or name.startswith("\\")
+                    or "\\" in name
+                    or ".." in PurePosixPath(name).parts
+                ):
+                    raise ValueError("unsafe_zip_path")
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError("unsafe_zip_symlink")
+            infos = [info for info in all_infos if not info.is_dir()]
             sqlite_info: zipfile.ZipInfo | None = None
             relay_info: zipfile.ZipInfo | None = None
             flat_sqlites: list[zipfile.ZipInfo] = []
+            media_infos: dict[str, zipfile.ZipInfo] = {}
             for info in infos:
                 name = info.filename
-                if name.startswith("/") or ".." in Path(name).parts:
-                    raise ValueError("unsafe_zip_path")
                 if name == "support.sqlite":
                     sqlite_info = info
                 elif name == "relay-events.jsonl":
                     relay_info = info
+                elif name.startswith("media/"):
+                    parts = PurePosixPath(name).parts
+                    if len(parts) != 2 or parts[0] != "media" or not is_safe_storage_name(parts[1]):
+                        raise ValueError("unsafe_media_zip_path")
+                    if parts[1] in media_infos:
+                        raise ValueError("duplicate_media_zip_entry")
+                    media_infos[parts[1]] = info
                 elif "/" not in name and "\\" not in name and name.lower().endswith((".sqlite", ".db")):
                     flat_sqlites.append(info)
             if sqlite_info is None:
@@ -2895,9 +3323,27 @@ def _extract_backup_upload(
             if relay_info is not None:
                 relay_bytes = _read_zip_member_bounded(zf, relay_info, max_bytes=_MAX_BACKUP_RELAY_BYTES)
                 _validate_relay_jsonl_bytes(relay_bytes)
+            media_files: dict[str, bytes] = {}
+            media_total_bytes = 0
+            for storage_name, minfo in media_infos.items():
+                remaining_budget = _MAX_BACKUP_MEDIA_TOTAL_BYTES - media_total_bytes
+                if remaining_budget <= 0:
+                    raise ValueError("backup_too_large")
+                per_file_cap = min(MAX_IMAGE_BYTES, remaining_budget)
+                raw = _read_zip_member_bounded(zf, minfo, max_bytes=per_file_cap)
+                try:
+                    _mime_type, ext = validate_image_bytes(raw, max_bytes=MAX_IMAGE_BYTES)
+                except MediaValidationError as exc:
+                    if str(exc) == "image_too_large":
+                        raise ValueError("backup_too_large") from exc
+                    raise ValueError("invalid_backup_media") from exc
+                if PurePosixPath(storage_name).suffix.lower() != ext:
+                    raise ValueError("invalid_backup_media_ext")
+                media_files[storage_name] = raw
+                media_total_bytes += len(raw)
             sqlite_dest.write_bytes(sqlite_bytes)
             os.chmod(sqlite_dest, 0o600)
-            return sqlite_dest, relay_bytes
+            return sqlite_dest, relay_bytes, media_files
 
     if not payload.startswith(_SQLITE_MAGIC):
         raise ValueError("invalid_backup_format")
@@ -2905,7 +3351,7 @@ def _extract_backup_upload(
         raise ValueError("backup_too_large")
     sqlite_dest.write_bytes(payload)
     os.chmod(sqlite_dest, 0o600)
-    return sqlite_dest, None
+    return sqlite_dest, None, {}
 
 
 _ADMIN_RESULT_NOTICES = {
@@ -2950,9 +3396,11 @@ def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | Non
     if clean == "history-restored":
         restored = _parse_non_negative_notice_int(query_params.get("restored") if query_params else None, default=0)
         relay_n = _parse_non_negative_notice_int(query_params.get("relay") if query_params else None, default=0)
+        media_n = _parse_non_negative_notice_int(query_params.get("media") if query_params else None, default=0)
         relay_part = f"、中继日志 {relay_n:,} 条" if relay_n > 0 else ""
+        media_part = f"、本地图片 {media_n:,} 张" if media_n > 0 else ""
         return (
-            f"已从备份成功导入历史数据（恢复数据库记录 {restored:,} 条{relay_part}），账号与当前登录会话保持不变。",
+            f"已从备份成功导入历史数据（恢复数据库记录 {restored:,} 条{relay_part}{media_part}），账号与当前登录会话保持不变。",
             "info",
         )
     text = _ADMIN_RESULT_NOTICES.get(clean, "")
@@ -2989,9 +3437,24 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "shadow-already-sent": ("该条参考回复已发送给读者，无需重复发送。", "info"),
     "draft-created": ("已生成常用模板草稿，请前往「模板与词库」查看审核。", "info"),
     "quota-blocked": ("已超过微信 48 小时回复时限或已达 5 条回复上限，无法在此直接发送，请前往微信公众号后台回复。", "error"),
+    "quota-insufficient": ("同时发送文字与图片需要消耗 2 条回复额度，当前剩余额度不足，请单独发送文字或图片。", "error"),
+    "image-invalid": ("图片格式不支持，请上传 PNG、JPG 或 GIF 图片。", "error"),
+    "image-too-large": ("图片文件超过 10MB 上限，请压缩后再试。", "error"),
+    "partial-sent": ("文字回复已发送给读者，但图片发送失败，请稍后单独补发图片。", "error"),
     "send-failed": ("微信消息发送失败（工单状态未变更），请稍后重试或前往微信公众号后台回复。", "error"),
     "not-found": ("未找到对应工单或私信，或状态已变更。", "error"),
     "invalid": ("操作未执行，请检查回复内容（单条最多约 600 字且不能为空）或确认已勾选。", "error"),
+}
+_LIBRARIAN_REPLY_JSON_STATUS_MAP: dict[str, int] = {
+    "replied": 200,
+    "invalid": 400,
+    "image-invalid": 400,
+    "not-found": 404,
+    "quota-blocked": 409,
+    "quota-insufficient": 409,
+    "image-too-large": 413,
+    "send-failed": 502,
+    "partial-sent": 502,
 }
 _PRESET_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "saved": ("模板草稿已保存（修改后需重新通过 AI 终审方可发布）。", "info"),
@@ -3225,6 +3688,7 @@ def _redirect_admin(
     deleted: int | None = None,
     restored: int | None = None,
     relay: int | None = None,
+    media: int | None = None,
 ) -> RedirectResponse:
     params = [f"result={quote(result, safe='-_')}"]
     if deleted is not None:
@@ -3233,6 +3697,8 @@ def _redirect_admin(
         params.append(f"restored={max(0, int(restored))}")
     if relay is not None and int(relay) > 0:
         params.append(f"relay={int(relay)}")
+    if media is not None and int(media) > 0:
+        params.append(f"media={int(media)}")
     return RedirectResponse(
         f"/dashboard/admin?{'&'.join(params)}",
         status_code=303,
@@ -3450,6 +3916,7 @@ async def _read_multipart_uploads(
     request: Request,
     *,
     max_bytes: int = _MAX_UPLOAD_REQUEST_BYTES,
+    file_field: str | None = None,
 ) -> tuple[dict[str, str], list[tuple[str, bytes]], int]:
     """Parse ``multipart/form-data`` using stdlib email parser with strict size cap."""
     content_type = request.headers.get("content-type", "")
@@ -3486,11 +3953,64 @@ async def _read_multipart_uploads(
             raw_content = part.get_payload()
             payload_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else b""
         if filename is not None:
+            if file_field is not None and field_name != file_field:
+                continue
             if filename.strip() or payload_bytes:
                 uploads.append((filename, payload_bytes))
         else:
             fields[field_name] = payload_bytes.decode("utf-8", errors="replace").strip()
     return fields, uploads, 200
+
+
+async def _parse_librarian_reply_submission(
+    request: Request,
+) -> tuple[dict[str, str], tuple[str, bytes] | None, int]:
+    """Parse either urlencoded or multipart librarian reply submission (optional `reply_image`)."""
+    content_type = (request.headers.get("content-type") or "").strip().lower()
+    if content_type.startswith("multipart/form-data"):
+        fields, uploads, status = await _read_multipart_uploads(
+            request,
+            max_bytes=_MAX_REPLY_MULTIPART_BYTES,
+            file_field="reply_image",
+        )
+        if status != 200:
+            return {}, None, status
+        image_upload: tuple[str, bytes] | None = None
+        for filename, payload_bytes in uploads:
+            if payload_bytes:
+                clean_name = (filename or "").strip() or "reply.png"
+                image_upload = (clean_name, payload_bytes)
+                break
+        return fields, image_upload, 200
+
+    form = await _read_form(request, max_bytes=16384, max_fields=16)
+    if form is None:
+        return {}, None, 400
+    return form, None, 200
+
+
+def _librarian_reply_response(
+    code: str,
+    *,
+    wants_json: bool,
+    redir_kw: Mapping[str, Any],
+    message_override: str = "",
+) -> Response:
+    if not wants_json:
+        return _redirect_librarian(code, **redir_kw)
+    msg, kind = _LIBRARIAN_RESULT_NOTICES.get(code, ("操作已完成。", "info"))
+    if message_override:
+        msg = message_override
+    return JSONResponse(
+        {
+            "ok": code == "replied",
+            "result": code,
+            "message": msg,
+            "kind": kind,
+        },
+        status_code=_LIBRARIAN_REPLY_JSON_STATUS_MAP.get(code, 400),
+        headers=_SECURITY_HEADERS,
+    )
 
 
 def _parse_non_negative_notice_int(raw: str | None, *, default: int = 0) -> int:
@@ -4649,6 +5169,49 @@ def create_dashboard_router(
             )
         return resp
 
+    @router.get("/dashboard/media/{attachment_id}")
+    async def serve_dashboard_media(request: Request, attachment_id: int) -> Response:
+        principal, error = await _auth(
+            request,
+            any_permissions=(PERM_VIEW_WORKBENCH,),
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        if attachment_id < 1 or attachment_id > _MAX_SQLITE_INTEGER:
+            return _plain_error(404, "not found")
+        att = await asyncio.to_thread(store.get_media_attachment, attachment_id)
+        if att is None or str(att.get("fetch_status") or "").strip().lower() != "ready":
+            return _plain_error(404, "not found")
+        storage_name = str(att.get("storage_name") or "").strip()
+        mime_type = str(att.get("mime_type") or "").strip().lower()
+        if not storage_name or not is_safe_storage_name(storage_name):
+            return _plain_error(404, "not found")
+        if mime_type not in ALLOWED_INBOUND_IMAGE_MIMES:
+            return _plain_error(404, "not found")
+        media_store = getattr(store, "media_store", None)
+        if media_store is None or not hasattr(media_store, "read_bytes"):
+            return _plain_error(404, "not found")
+        raw = await asyncio.to_thread(media_store.read_bytes, storage_name)
+        if raw is None:
+            return _plain_error(404, "not found")
+        detected = detect_image_mime(raw)
+        if detected is None or detected[0] not in ALLOWED_INBOUND_IMAGE_MIMES:
+            return _plain_error(404, "not found")
+        return Response(
+            content=raw,
+            media_type=detected[0],
+            headers={
+                **_SECURITY_HEADERS,
+                "Cache-Control": "private, max-age=300",
+                "Content-Disposition": "inline",
+            },
+        )
+
     @router.post("/dashboard/librarian/cases/{case_id}/reply")
     async def reply_case_from_dashboard(
         request: Request,
@@ -4663,46 +5226,125 @@ def create_dashboard_router(
             return error or _plain_error(403, "permission denied")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=16384, max_fields=16)
-        if form is None:
+        fields, image_upload, parse_status = await _parse_librarian_reply_submission(request)
+        if parse_status not in (200, 413):
             return _plain_error(400, "invalid form")
         pipeline = getattr(request.app.state, "support_pipeline", None)
         store = _store_from_request(request)
         if pipeline is None or store is None:
             return _plain_error(503, "dashboard data unavailable")
 
-        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
-        if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
-            return _redirect_librarian("invalid", **redir_kw)
+        redir_kw = _librarian_redirect_kwargs(fields, request.query_params)
+        wants_json = "application/json" in (request.headers.get("accept") or "").lower()
 
-        reply_text = form.get("reply_text", "").strip()
-        if not _valid_reply_text(reply_text):
-            return _redirect_librarian("invalid", **redir_kw)
+        def _reply_result(code: str, *, message_override: str = "") -> Response:
+            return _librarian_reply_response(
+                code,
+                wants_json=wants_json,
+                redir_kw=redir_kw,
+                message_override=message_override,
+            )
+
+        if parse_status == 413:
+            return _reply_result("image-too-large")
+        if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
+            return _reply_result("invalid")
+
+        reply_text = (fields.get("reply_text") or "").strip()
+        has_text = bool(reply_text)
+        has_image = image_upload is not None
+        if not has_text and not has_image:
+            return _reply_result("invalid")
+        if has_text and not _valid_reply_text(reply_text):
+            return _reply_result("invalid")
+
+        image_filename = ""
+        image_bytes: bytes | None = None
+        if has_image:
+            assert image_upload is not None
+            image_filename, image_bytes = image_upload
+            try:
+                validate_image_bytes(
+                    image_bytes,
+                    max_bytes=MAX_IMAGE_BYTES,
+                    outbound_wechat_only=True,
+                )
+            except MediaValidationError as exc:
+                if str(exc) == "image_too_large":
+                    return _reply_result("image-too-large")
+                return _reply_result("image-invalid")
 
         target = store.get_staff_case_target(case_id)
         if target is None:
-            return _redirect_librarian("not-found", **redir_kw)
+            return _reply_result("not-found")
 
+        needed_quota = (1 if has_text else 0) + (1 if has_image else 0)
         async with reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
             if not quota.get("can_reply"):
-                return _redirect_librarian("quota-blocked", **redir_kw)
-
-            delivery = await pipeline.deliver_staff_reply(
-                account_id=target["account_id"],
-                reader_id=target["reader_id"],
-                trigger_ref_id=case_id,
-                content=reply_text,
-                operator_username=principal.username,
-                trigger_kind="staff_case_reply",
-                case_id=case_id,
+                return _reply_result("quota-blocked")
+            remaining = int(
+                quota.get(
+                    "remaining_quota",
+                    max(0, int(quota.get("quota_limit", 5)) - int(quota.get("sent_in_window", 0))),
+                )
             )
-            if not delivery.get("ok"):
-                return _redirect_librarian("send-failed", **redir_kw)
+            if remaining < needed_quota:
+                return _reply_result("quota-insufficient")
 
-            store.mark_staff_case_replied(case_id, reply_text, operator_username=principal.username)
+            if has_image:
+                delivery = await pipeline.deliver_staff_multimodal_reply(
+                    account_id=target["account_id"],
+                    reader_id=target["reader_id"],
+                    trigger_ref_id=case_id,
+                    text=reply_text,
+                    image_bytes=image_bytes,
+                    image_filename=image_filename,
+                    operator_username=principal.username,
+                    trigger_kind="staff_case_reply",
+                    case_id=case_id,
+                )
+                text_res = delivery.get("text_result")
+                image_res = delivery.get("image_result")
+                text_ok = isinstance(text_res, Mapping) and bool(text_res.get("ok"))
+                image_ok = isinstance(image_res, Mapping) and bool(image_res.get("ok"))
+                if text_ok:
+                    store.mark_staff_case_replied(
+                        case_id,
+                        reply_text,
+                        operator_username=principal.username,
+                    )
+                if image_ok:
+                    store.mark_staff_case_replied(
+                        case_id,
+                        "[图片回复]",
+                        operator_username=principal.username,
+                        attachment_id=image_res.get("attachment_id"),
+                    )
+                if delivery.get("partial_sent"):
+                    return _reply_result("partial-sent")
+                if not delivery.get("ok"):
+                    return _reply_result("send-failed")
+            else:
+                delivery = await pipeline.deliver_staff_reply(
+                    account_id=target["account_id"],
+                    reader_id=target["reader_id"],
+                    trigger_ref_id=case_id,
+                    content=reply_text,
+                    operator_username=principal.username,
+                    trigger_kind="staff_case_reply",
+                    case_id=case_id,
+                )
+                if not delivery.get("ok"):
+                    return _reply_result("send-failed")
 
-        if principal.has_permission(PERM_DRAFT_PRESET):
+                store.mark_staff_case_replied(
+                    case_id,
+                    reply_text,
+                    operator_username=principal.username,
+                )
+
+        if has_text and principal.has_permission(PERM_DRAFT_PRESET):
             catalog = _active_preset_catalog(request)
             question = target["latest_message"] or target["summary"]
             background_tasks.add_task(
@@ -4715,7 +5357,10 @@ def create_dashboard_router(
                 source_case_id=case_id,
                 llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
             )
-        return _redirect_librarian("replied", **redir_kw)
+        ok_msg = ""
+        if wants_json and has_image and not has_text:
+            ok_msg = "微信图片回复已发送，工单已标记为「已处理」。"
+        return _reply_result("replied", message_override=ok_msg)
 
     @router.post("/dashboard/librarian/cases/{case_id}/draft-preset")
     async def draft_preset_from_case(request: Request, case_id: int) -> Response:
@@ -4866,56 +5511,71 @@ def create_dashboard_router(
             return error or _plain_error(403, "permission denied")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=16384, max_fields=16)
-        if form is None:
+        fields, image_upload, parse_status = await _parse_librarian_reply_submission(request)
+        if parse_status not in (200, 413):
             return _plain_error(400, "invalid form")
         pipeline = getattr(request.app.state, "support_pipeline", None)
         store = _store_from_request(request)
         if pipeline is None or store is None:
             return _plain_error(503, "dashboard data unavailable")
 
-        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        redir_kw = _librarian_redirect_kwargs(fields, request.query_params)
         wants_json = "application/json" in (request.headers.get("accept") or "").lower()
 
         def _reply_result(code: str, *, message_override: str = "") -> Response:
-            if not wants_json:
-                return _redirect_librarian(code, **redir_kw)
-            msg, kind = _LIBRARIAN_RESULT_NOTICES.get(code, ("操作已完成。", "info"))
-            if message_override:
-                msg = message_override
-            status_map = {
-                "replied": 200,
-                "invalid": 400,
-                "not-found": 404,
-                "quota-blocked": 409,
-                "send-failed": 502,
-            }
-            return JSONResponse(
-                {
-                    "ok": code == "replied",
-                    "result": code,
-                    "message": msg,
-                    "kind": kind,
-                },
-                status_code=status_map.get(code, 400),
-                headers=_SECURITY_HEADERS,
+            return _librarian_reply_response(
+                code,
+                wants_json=wants_json,
+                redir_kw=redir_kw,
+                message_override=message_override,
             )
 
+        if parse_status == 413:
+            return _reply_result("image-too-large")
         if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
             return _reply_result("invalid")
 
-        reply_text = form.get("reply_text", "").strip()
-        if not _valid_reply_text(reply_text):
+        reply_text = (fields.get("reply_text") or "").strip()
+        has_text = bool(reply_text)
+        has_image = image_upload is not None
+        if not has_text and not has_image:
             return _reply_result("invalid")
+        if has_text and not _valid_reply_text(reply_text):
+            return _reply_result("invalid")
+
+        image_filename = ""
+        image_bytes: bytes | None = None
+        if has_image:
+            assert image_upload is not None
+            image_filename, image_bytes = image_upload
+            try:
+                validate_image_bytes(
+                    image_bytes,
+                    max_bytes=MAX_IMAGE_BYTES,
+                    outbound_wechat_only=True,
+                )
+            except MediaValidationError as exc:
+                if str(exc) == "image_too_large":
+                    return _reply_result("image-too-large")
+                return _reply_result("image-invalid")
 
         target = store.get_inbox_event_target(event_seq)
         if target is None:
             return _reply_result("not-found")
 
+        needed_quota = (1 if has_text else 0) + (1 if has_image else 0)
         async with reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
             if not quota.get("can_reply"):
                 return _reply_result("quota-blocked")
+            remaining = int(
+                quota.get(
+                    "remaining_quota",
+                    max(0, int(quota.get("quota_limit", 5)) - int(quota.get("sent_in_window", 0))),
+                )
+            )
+            if remaining < needed_quota:
+                return _reply_result("quota-insufficient")
 
             linked_case_id: int | None = (
                 int(target["staff_case_id"]) if target.get("staff_case_id") else None
@@ -4927,27 +5587,64 @@ def create_dashboard_router(
                 if latest_active is not None and latest_active.get("status") == "open":
                     linked_case_id = int(latest_active["case_id"])
 
-            delivery = await pipeline.deliver_staff_reply(
-                account_id=target["account_id"],
-                reader_id=target["reader_id"],
-                trigger_ref_id=event_seq,
-                content=reply_text,
-                operator_username=principal.username,
-                seq=event_seq,
-                case_id=linked_case_id,
-            )
-            if not delivery.get("ok"):
-                return _reply_result("send-failed")
-
-            if linked_case_id is not None:
-                store.mark_staff_case_replied(
-                    linked_case_id,
-                    reply_text,
+            if has_image:
+                delivery = await pipeline.deliver_staff_multimodal_reply(
+                    account_id=target["account_id"],
+                    reader_id=target["reader_id"],
+                    trigger_ref_id=event_seq,
+                    text=reply_text,
+                    image_bytes=image_bytes,
+                    image_filename=image_filename,
                     operator_username=principal.username,
+                    trigger_kind="staff_dashboard_reply",
+                    seq=event_seq,
+                    case_id=linked_case_id,
                 )
+                text_res = delivery.get("text_result")
+                image_res = delivery.get("image_result")
+                text_ok = isinstance(text_res, Mapping) and bool(text_res.get("ok"))
+                image_ok = isinstance(image_res, Mapping) and bool(image_res.get("ok"))
+                if linked_case_id is not None:
+                    if text_ok:
+                        store.mark_staff_case_replied(
+                            linked_case_id,
+                            reply_text,
+                            operator_username=principal.username,
+                        )
+                    if image_ok:
+                        store.mark_staff_case_replied(
+                            linked_case_id,
+                            "[图片回复]",
+                            operator_username=principal.username,
+                            attachment_id=image_res.get("attachment_id"),
+                        )
+                if delivery.get("partial_sent"):
+                    return _reply_result("partial-sent")
+                if not delivery.get("ok"):
+                    return _reply_result("send-failed")
+            else:
+                delivery = await pipeline.deliver_staff_reply(
+                    account_id=target["account_id"],
+                    reader_id=target["reader_id"],
+                    trigger_ref_id=event_seq,
+                    content=reply_text,
+                    operator_username=principal.username,
+                    seq=event_seq,
+                    case_id=linked_case_id,
+                )
+                if not delivery.get("ok"):
+                    return _reply_result("send-failed")
+
+                if linked_case_id is not None:
+                    store.mark_staff_case_replied(
+                        linked_case_id,
+                        reply_text,
+                        operator_username=principal.username,
+                    )
 
         will_scan_preset = (
-            principal.has_permission(PERM_DRAFT_PRESET)
+            has_text
+            and principal.has_permission(PERM_DRAFT_PRESET)
             and str(target.get("filter_category") or "").strip().lower() != "gray_enroll"
         )
         if will_scan_preset:
@@ -4965,12 +5662,15 @@ def create_dashboard_router(
                 llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
             )
         ok_msg = ""
-        if wants_json and linked_case_id is None:
-            ok_msg = (
-                "微信回复已发送，系统将自动检查是否可整理为常用模板。"
-                if will_scan_preset
-                else "微信回复已发送。"
-            )
+        if wants_json:
+            if has_image and not has_text:
+                ok_msg = "微信图片回复已发送。"
+            elif linked_case_id is None:
+                ok_msg = (
+                    "微信回复已发送，系统将自动检查是否可整理为常用模板。"
+                    if will_scan_preset
+                    else "微信回复已发送。"
+                )
         return _reply_result("replied", message_override=ok_msg)
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send")
@@ -5121,27 +5821,35 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
+        form = await _read_form(request, max_bytes=4096)
+        include_media = bool(
+            form and form.get("include_media", "").strip().lower() in {"1", "true", "on", "yes"}
+        )
         relay_store = getattr(request.app.state, "relay_store", None)
         now_epoch = store.now()
-        zip_bytes, counts, includes_relay = await asyncio.to_thread(
+        zip_bytes, counts, includes_relay, media_count = await asyncio.to_thread(
             _build_history_backup_zip,
             store,
             relay_store=relay_store,
             operator=principal.username,
             now_epoch=now_epoch,
+            include_media=include_media,
         )
         total_rows = sum(counts.values())
         stamp = datetime.fromtimestamp(float(now_epoch), tz=_UTC8).strftime("%Y%m%d-%H%M%S")
         filename = f"wechat-support-backup-{stamp}.zip"
+        media_summary = f"，图片 {media_count} 张" if media_count > 0 else ""
         log_info(
             "dashboard",
             "history.backed_up",
-            f"管理员一键备份历史数据（业务表 {total_rows} 行，ZIP {len(zip_bytes)} 字节）",
+            f"管理员一键备份历史数据（业务表 {total_rows} 行{media_summary}，ZIP {len(zip_bytes)} 字节）",
             flow_stage="服务总览 → 一键备份数据",
             detail={
                 "history_total_rows": total_rows,
                 "table_counts": counts,
                 "includes_relay_log": includes_relay,
+                "includes_media": bool(include_media and media_count > 0),
+                "media_file_count": media_count,
                 "zip_bytes": len(zip_bytes),
                 "operator": principal.username,
             },
@@ -5180,7 +5888,7 @@ def create_dashboard_router(
         relay_store = getattr(request.app.state, "relay_store", None)
         try:
             with tempfile.TemporaryDirectory(prefix="wechat-support-restore-") as tmpdir:
-                sqlite_path, relay_bytes = await asyncio.to_thread(
+                sqlite_path, relay_bytes, media_files = await asyncio.to_thread(
                     _extract_backup_upload,
                     filename,
                     payload,
@@ -5197,26 +5905,47 @@ def create_dashboard_router(
                         sqlite_path,
                         include_config=include_config,
                     )
+                media_restored = 0
+                media_store = getattr(store, "media_store", None)
+                if media_store is not None:
+                    if media_files:
+                        media_restored = int(
+                            await asyncio.to_thread(
+                                media_store.restore_files,
+                                media_files,
+                                clear_existing=True,
+                            )
+                            or 0
+                        )
+                    else:
+                        await asyncio.to_thread(media_store.clear_all_files)
                 relay_restored = 0
                 restore_relay_fn = getattr(relay_store, "restore_bytes", None)
                 if relay_bytes is not None and callable(restore_relay_fn):
                     relay_restored = int(await asyncio.to_thread(restore_relay_fn, relay_bytes) or 0)
             total_restored = sum(int(v) for v in restored_counts.values())
+            media_summary = f"，本地图片 {media_restored} 张" if media_restored > 0 else ""
             log_info(
                 "dashboard",
                 "history.restored",
-                f"管理员导入备份恢复历史数据（数据库 {total_restored} 行，中继日志 {relay_restored} 条）",
+                f"管理员导入备份恢复历史数据（数据库 {total_restored} 行，中继日志 {relay_restored} 条{media_summary}）",
                 flow_stage="服务总览 → 导入备份恢复",
                 detail={
                     "restored_total": total_restored,
                     "restored_tables": restored_counts,
                     "relay_restored": relay_restored,
+                    "media_restored": media_restored,
                     "include_config": include_config,
                     "operator": principal.username,
                 },
                 store=store,
             )
-            return _redirect_admin("history-restored", restored=total_restored, relay=relay_restored)
+            return _redirect_admin(
+                "history-restored",
+                restored=total_restored,
+                relay=relay_restored,
+                media=media_restored,
+            )
         except ValueError as exc:
             reason = str(exc)
             log_warning(
