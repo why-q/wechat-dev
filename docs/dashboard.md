@@ -21,7 +21,7 @@
   - `open`：待回复（默认视图仅展示未结案，支持切换「显示全部」查看全部工单）；
   - `replied`：馆员已回复、等待读者反馈（脱离默认待回复队列；同主题追问自动翻回 `open`，简短致谢或超 24h 无追问自动结案为 `auto:reader_ack` / `auto:timeout`）；
   - `closed`：已结案（72h 内同主题追问可由决策模型语义识别后自动重开）。
-- **面板直连回复与多模态看图/发图**：支持工单、48h 内私信流与对话历史弹窗直接补答；支持纯文字、纯图片（选图或 `Ctrl+V` 粘贴截图，PNG/JPG/GIF，上限 10MB）及图文同发（前端实时计算剩余额度并在图文同发时显著提示「本次将消耗 2 条额度」，后端前置校验剩余额度 ≥ 2 后经 `cgi-bin/media/upload` + `custom/send` 顺序发送，Nginx 对 `/dashboard/librarian/(cases|inbox)/` 放宽至 `12m`）。读者转发的公众号文章/链接以安全卡片展示，入站/出站图片经登录鉴权接口 `GET /dashboard/media/{attachment_id}`（符合 `img-src 'self' data:` CSP）呈现缩略图与点击大图预览；纯图片回复不触发 `1.*` 模板草稿扫描。馆员回复不受自动回复灰度白名单门控。
+- **面板直连回复与多模态看图/发图**：支持工单、48h 内私信流与对话历史弹窗直接补答；支持纯文字、单次多图（选图或连续 `Ctrl+V` 粘贴截图，PNG/JPG/GIF，单张上限 10MB、单次最多 5 张，支持逐张预览与移除）及文字配多图同发（前端按 `文字数 + 图片数` 实时计算并在 ≥ 2 条时显著提示「本次将消耗 N 条额度」，后端前置校验全部图片与剩余额度 ≥ N 后经 `cgi-bin/media/upload` + `custom/send` 顺序发送，Nginx 对 `/dashboard/librarian/(cases|inbox)/` 放宽至 `52m` / `60s`）。读者转发的公众号文章/链接以安全卡片展示，入站/出站图片经登录鉴权接口 `GET /dashboard/media/{attachment_id}`（符合 `img-src 'self' data:` CSP）呈现缩略图与点击大图预览；纯图片回复不触发 `1.*` 模板草稿扫描。馆员回复不受自动回复灰度白名单门控。
 - **影子回复确认实发**：私信流中的 `shadow`（影子未发送）卡片在具备 `reply_reader` 权限且处于 48h/5 条额度内时展示「采用并发送」（原生 `<details>` 两步二次确认 + 后端校验 `confirm=yes`，`POST /dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send`，同源 CSRF + 每读者并发锁 + 幂等防重发，发送成功后原地晋升为 `sent` 并记入 `operator_username`、扣减额度，失败则保留 `shadow` 便于重试）与「填入回复框」（前端将影子正文填入手工回复框，便于微调后再发）。
 - **自动模板草稿扫描**：每次馆员回复后，后台异步调用 `preset_workflow` 评估回复是否含可复用公共知识，自动生成待审 `1.*` 草稿。
 

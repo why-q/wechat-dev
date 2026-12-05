@@ -6008,6 +6008,26 @@ a.msg-link-card:focus-visible {
 }
 
 .reply-media-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-basis: 100%;
+  max-width: 100%;
+}
+
+.reply-media-preview[hidden] {
+  display: none;
+}
+
+.reply-media-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.reply-media-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -6018,8 +6038,24 @@ a.msg-link-card:focus-visible {
   background: var(--green-soft);
 }
 
-.reply-media-preview[hidden] {
-  display: none;
+.reply-media-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.reply-media-chip-remove:hover {
+  background: var(--rule);
+  color: var(--ink);
 }
 
 .reply-media-preview-img {
@@ -6045,20 +6081,25 @@ a.msg-link-card:focus-visible {
 .reply-media-clear {
   appearance: none;
   -webkit-appearance: none;
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--rule);
   border-radius: 4px;
   background: transparent;
   color: var(--muted);
-  font-size: 15px;
+  font-size: 11.5px;
   line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
   transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.reply-media-clear[hidden] {
+  display: none;
 }
 
 @media (hover: hover) {

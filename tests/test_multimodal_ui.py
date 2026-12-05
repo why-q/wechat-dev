@@ -327,7 +327,8 @@ class InboxMultimodalTests(unittest.TestCase):
                 self.assertIn('data-remaining-quota="5"', rendered)  # reader_a/b/d used 0/5
                 self.assertIn('name="reply_image"', rendered)
                 self.assertIn('class="reply-quota-cost"', rendered)
-                self.assertIn('class="reply-media-preview-img"', rendered)
+                self.assertIn('class="reply-media-list"', rendered)
+                self.assertIn('multiple hidden', rendered)
                 for match in re.finditer(r"<textarea\b[^>]*name=\"reply_text\"[^>]*>", rendered):
                     self.assertNotIn("required", match.group(0))
 
@@ -733,6 +734,9 @@ class MultimodalStylesheetTests(unittest.TestCase):
             ".reply-media-pick",
             ".reply-media-hint",
             ".reply-media-preview",
+            ".reply-media-list",
+            ".reply-media-chip",
+            ".reply-media-chip-remove",
             ".reply-media-preview-img",
             ".reply-media-preview-name",
             ".reply-media-clear",

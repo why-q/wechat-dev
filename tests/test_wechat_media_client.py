@@ -601,7 +601,7 @@ class StartupWiringAndDeployConfigTests(unittest.TestCase):
         self.assertEqual(mm_pipe_kw["fetch_media_fn"], relay_receiver._DIRECT_CLIENT.download_media)
         self.assertEqual(mm_pipe_kw["send_image_fn"], relay_receiver._DIRECT_CLIENT.send_image)
 
-    def test_nginx_config_has_12m_librarian_upload_prefixes_and_keeps_dashboard_128k(self):
+    def test_nginx_config_has_52m_librarian_upload_prefixes_and_keeps_dashboard_128k(self):
         conf_path = Path(__file__).resolve().parents[1] / "deploy" / "nginx-wechat-dev-test.conf"
         text = conf_path.read_text(encoding="utf-8")
 
@@ -621,9 +621,9 @@ class StartupWiringAndDeployConfigTests(unittest.TestCase):
 
         for name, block in (("cases", cases_block), ("inbox", inbox_block)):
             with self.subTest(block=name):
-                self.assertIn("client_max_body_size 12m;", block)
-                self.assertIn("proxy_read_timeout 30s;", block)
-                self.assertIn("proxy_send_timeout 30s;", block)
+                self.assertIn("client_max_body_size 52m;", block)
+                self.assertIn("proxy_read_timeout 60s;", block)
+                self.assertIn("proxy_send_timeout 60s;", block)
                 self.assertIn("return 308 https://wechat-dev.997881.xyz$request_uri;", block)
                 self.assertIn("proxy_pass http://127.0.0.1:8090;", block)
                 self.assertIn("proxy_set_header Host $host;", block)

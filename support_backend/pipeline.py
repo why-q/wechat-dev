@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 import inspect
 import logging
 import sqlite3
@@ -1883,27 +1883,40 @@ class SupportPipeline:
         text: str = "",
         image_bytes: bytes | None = None,
         image_filename: str = "reply.png",
+        images: Sequence[tuple[str, bytes]] | None = None,
         operator_username: str = "",
         trigger_kind: str = "staff_dashboard_reply",
         seq: int | None = None,
         case_id: int | None = None,
     ) -> dict[str, Any]:
-        """Deliver an optional staff text message followed by an optional staff image message."""
+        """Deliver an optional staff text message followed by zero or more staff image messages."""
         clean_text = (text or "").strip()
         has_text = bool(clean_text)
-        has_image = image_bytes is not None
-        if not has_text and not has_image:
+        if images is not None:
+            image_items = [
+                (str(fname or "").strip() or "reply.png", bytes(data))
+                for fname, data in images
+                if data
+            ]
+        elif image_bytes is not None:
+            image_items = [(image_filename or "reply.png", image_bytes)]
+        else:
+            image_items = []
+        has_images = bool(image_items)
+        if not has_text and not has_images:
             return {
                 "ok": False,
                 "partial_sent": False,
                 "sent_count": 0,
+                "expected_count": 0,
                 "text_result": None,
                 "image_result": None,
+                "image_results": [],
                 "errmsg": "empty_reply",
             }
 
         text_result: dict[str, Any] | None = None
-        image_result: dict[str, Any] | None = None
+        image_results: list[dict[str, Any]] = []
 
         if has_text:
             text_result = await self.deliver_staff_reply(
@@ -1916,38 +1929,41 @@ class SupportPipeline:
                 seq=seq,
                 case_id=case_id,
             )
-        if has_image:
-            assert image_bytes is not None
-            image_result = await self.deliver_staff_image_reply(
+        for img_fname, img_data in image_items:
+            img_res = await self.deliver_staff_image_reply(
                 account_id=account_id,
                 reader_id=reader_id,
                 trigger_ref_id=trigger_ref_id,
-                image_bytes=image_bytes,
-                filename=image_filename,
+                image_bytes=img_data,
+                filename=img_fname,
                 operator_username=operator_username,
                 trigger_kind=trigger_kind,
                 seq=seq,
                 case_id=case_id,
             )
+            image_results.append(img_res)
 
-        expected_count = (1 if has_text else 0) + (1 if has_image else 0)
+        expected_count = (1 if has_text else 0) + len(image_items)
         sent_count = (
             (1 if (text_result is not None and text_result.get("ok")) else 0)
-            + (1 if (image_result is not None and image_result.get("ok")) else 0)
+            + sum(1 for item in image_results if item.get("ok"))
         )
         ok = sent_count == expected_count and expected_count > 0
         partial_sent = 0 < sent_count < expected_count
         errs: list[str] = []
         if text_result is not None and not text_result.get("ok"):
             errs.append(str(text_result.get("errmsg") or "text_send_failed"))
-        if image_result is not None and not image_result.get("ok"):
-            errs.append(str(image_result.get("errmsg") or "image_send_failed"))
+        for item in image_results:
+            if not item.get("ok"):
+                errs.append(str(item.get("errmsg") or "image_send_failed"))
         return {
             "ok": ok,
             "partial_sent": partial_sent,
             "sent_count": sent_count,
+            "expected_count": expected_count,
             "text_result": text_result,
-            "image_result": image_result,
+            "image_result": image_results[0] if image_results else None,
+            "image_results": image_results,
             "errmsg": "; ".join(e for e in errs if e),
         }
 
