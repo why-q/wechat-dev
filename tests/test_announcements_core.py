@@ -1384,8 +1384,22 @@ function runModalScenario(hasAnnBtn, responses) {
         self.assertEqual(
             lib["stateEvents"],
             [
-                {"unreadCount": 2, "totalCount": 4, "latestSeq": 6},
-                {"unreadCount": 0, "totalCount": 4, "latestSeq": 6},
+                {
+                    "unreadCount": 2,
+                    "totalCount": 4,
+                    "latestSeq": 6,
+                    "hasNew": True,
+                    "latestTitle": "馆员弹窗公告",
+                    "latestId": 42,
+                },
+                {
+                    "unreadCount": 0,
+                    "totalCount": 4,
+                    "latestSeq": 6,
+                    "hasNew": False,
+                    "latestTitle": "",
+                    "latestId": None,
+                },
             ],
         )
         self.assertEqual(lib["linkTexts"], ["查看公告 →"])
@@ -1397,7 +1411,19 @@ function runModalScenario(hasAnnBtn, responses) {
         self.assertEqual(lib["openEvents"], [{"focusId": 42}, {"focusId": 42}])
 
         adm = out["admin"]
-        self.assertEqual(adm["stateEvents"], [{"unreadCount": 1, "totalCount": 4, "latestSeq": 6}])
+        self.assertEqual(
+            adm["stateEvents"],
+            [
+                {
+                    "unreadCount": 1,
+                    "totalCount": 4,
+                    "latestSeq": 6,
+                    "hasNew": True,
+                    "latestTitle": "管理员跳页公告",
+                    "latestId": 42,
+                }
+            ],
+        )
         self.assertEqual(adm["linkTexts"], ["查看公告板 →"])
         self.assertEqual(adm["openEvents"], [])
         self.assertEqual(

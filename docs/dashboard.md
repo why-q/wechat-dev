@@ -53,7 +53,7 @@
 
 - **角色分层交互**：
   - **管理员**：左侧导航保留「公告板」管理页（`/dashboard/announcements`），支持全部/置顶筛选、发布新公告（`POST /dashboard/admin/announcements/create`）、置顶/取消置顶（`POST /dashboard/admin/announcements/{id}/pin`）、编辑并重新发送或仅保存修改（`POST /dashboard/admin/announcements/{id}/edit`）及两步确认删除（`POST /dashboard/admin/announcements/{id}/delete`），所有写操作强制同源 `Origin` CSRF 校验并记入 `system_logs` 审计日志。
-  - **馆员**：侧边栏不展示独立公告页（直接访问 `/dashboard/announcements` 将 303 重定向至默认工作台并自动唤起浮窗 `?announcements=open`）；改在工作区右上角常驻公告提醒图标，存在未读公告时亮起红点，点击弹出原生 `<dialog>` 浮窗阅读；同时馆员通过 `/dashboard/login` 登录时借一次性短效 Cookie（`library_dashboard_login_announce=1`）默认弹出公告浮窗（若有公告），以滚动列表呈现并按置顶优先 + 发布日期从新到旧排序。
+  - **馆员**：侧边栏不展示独立公告页（直接访问 `/dashboard/announcements` 将 303 重定向至默认工作台并自动唤起浮窗 `?announcements=open`）；改在工作区右上角常驻公告提醒图标，存在未读公告时亮起红点并弹出小框提醒「有新的公告」，点击图标或小框弹出原生 `<dialog>` 浮窗阅读（正文下仅展示管理员名称与日期，不显示重发/编辑字样）；馆员经 `/dashboard/login` 登录时（一次性 Cookie `library_dashboard_login_announce=1`）及**每天首次进入页面时**（按账号记录当日日期 `library_dashboard_ann_daily_shown_v1:<user>`）均默认自动弹出公告浮窗（若有公告），以滚动列表呈现并按置顶优先 + 发布日期从新到旧排序。
 - **未读追踪、编辑重发与实时推送**：`announcements` 表与按账号记录已读水位的 `announcement_reads` 表（均归入 `RESTORABLE_CONFIG_TABLES`，清空业务历史时保留）由全局单调 `schema_meta.announcement_publish_seq` 驱动。管理员发布或「保存并重新发送」时递增 `publish_seq` 与 `send_count`、刷新发送时间并重新点亮馆员未读红点，「仅保存修改」与置顶切换则静默更新不重亮红点。`GET /dashboard/announcements/feed` 提供滚动列表数据，`POST /dashboard/announcements/read`（同源 CSRF 校验、钳制至当前最大 `publish_seq`）在打开浮窗后自动标为已读并跨标签清除红点；`GET /dashboard/notifications/poll` 同步返回 `announcement_unread_count` 与增量新/重发公告，实时更新右上角红点并向其他在线馆员跨 L1/L2/L3 推送提醒，馆员点击页内 Toast 原地打开浮窗定位至对应公告。
 
 ## 7. 历史数据维护、一键备份与反馈导出

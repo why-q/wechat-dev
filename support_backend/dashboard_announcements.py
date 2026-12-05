@@ -100,27 +100,42 @@ def render_librarian_announcement_trigger(
     total_count: int = 0,
     latest_seq: int = 0,
     auto_open: bool = False,
+    username: str = "",
 ) -> str:
-    """Render the top-right announcement reminder icon button for librarians."""
+    """Render the top-right announcement reminder icon button and new-notice popover for librarians."""
     unread = max(0, _int(unread_count))
     total = max(0, _int(total_count))
     seq = max(0, _int(latest_seq))
+    clean_user = str(username or "").strip()
     label = f"查看公告（{unread} 条未读）" if unread > 0 else "查看公告"
     safe_label = escape_html(label)
     cls = "ann-bell-btn is-unread" if unread > 0 else "ann-bell-btn"
     dot_hidden = "" if unread > 0 else " hidden"
     auto_flag = "1" if auto_open else "0"
+    user_attr = f' data-user="{escape_html(clean_user)}"' if clean_user else ""
     return (
+        '<div class="ann-bell-wrap" id="dashboard-ann-wrap">'
         f'<button type="button" class="{cls}" id="dashboard-ann-btn" '
         'data-feed-url="/dashboard/announcements/feed" '
         'data-read-url="/dashboard/announcements/read" '
         f'data-unread="{unread}" data-total="{total}" data-latest-seq="{seq}" '
-        f'data-auto-open="{auto_flag}" '
+        f'data-auto-open="{auto_flag}"{user_attr} '
         'aria-haspopup="dialog" aria-controls="dashboard-ann-dialog" '
         f'aria-label="{safe_label}" title="{safe_label}">'
         f"{_ANNOUNCEMENT_ICON_SVG}"
         f'<span class="ann-bell-dot" id="dashboard-ann-dot"{dot_hidden} aria-hidden="true"></span>'
         "</button>"
+        '<div class="ann-bell-popover" id="dashboard-ann-popover" role="status" aria-live="polite" hidden>'
+        '<button type="button" class="ann-bell-popover-main" id="dashboard-ann-popover-open">'
+        '<span class="ann-bell-popover-dot" aria-hidden="true"></span>'
+        '<span class="ann-bell-popover-copy">'
+        '<span class="ann-bell-popover-title" id="dashboard-ann-popover-title">有新的公告</span>'
+        '<span class="ann-bell-popover-sub" id="dashboard-ann-popover-sub">点击查看最新公告</span>'
+        "</span>"
+        "</button>"
+        '<button type="button" class="ann-bell-popover-close" id="dashboard-ann-popover-close" aria-label="关闭提醒">×</button>'
+        "</div>"
+        "</div>"
     )
 
 
@@ -129,18 +144,30 @@ ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
     "var btn=document.getElementById('dashboard-ann-btn');"
     "if(!btn)return;"
     "var dot=document.getElementById('dashboard-ann-dot');"
+    "var pop=document.getElementById('dashboard-ann-popover');"
+    "var popOpen=document.getElementById('dashboard-ann-popover-open');"
+    "var popClose=document.getElementById('dashboard-ann-popover-close');"
+    "var popTitle=document.getElementById('dashboard-ann-popover-title');"
+    "var popSub=document.getElementById('dashboard-ann-popover-sub');"
     "var feedUrl=btn.getAttribute('data-feed-url')||'/dashboard/announcements/feed';"
     "var readUrl=btn.getAttribute('data-read-url')||'/dashboard/announcements/read';"
+    "var userKey=String(btn.getAttribute('data-user')||'').trim();"
     "var READ_SEQ_KEY='library_dashboard_ann_read_seq_v1';"
+    "var DAILY_KEY='library_dashboard_ann_daily_shown_v1'+(userKey?(':'+userKey):'');"
     "function toNonNeg(v,fb){"
     "var n=parseInt(String(v===undefined||v===null?'':v),10);"
     "return (isFinite(n)&&n>=0)?n:(fb||0);"
+    "}"
+    "function todayStr(){"
+    "var now=new Date();"
+    "var y=now.getFullYear(),m=now.getMonth()+1,day=now.getDate();"
+    "return String(y)+'-'+(m<10?'0':'')+String(m)+'-'+(day<10?'0':'')+String(day);"
     "}"
     "var unreadCount=toNonNeg(btn.getAttribute('data-unread'),0);"
     "var totalCount=toNonNeg(btn.getAttribute('data-total'),0);"
     "var latestSeq=toNonNeg(btn.getAttribute('data-latest-seq'),0);"
     "var autoOpen=btn.getAttribute('data-auto-open')==='1';"
-    "var dlg=null,metaEl=null,bodyEl=null,reqId=0,ctrl=null;"
+    "var dlg=null,metaEl=null,bodyEl=null,reqId=0,ctrl=null,popoverFocusId='';"
     "function readStoredSeq(){"
     "try{"
     "var raw=window.localStorage?window.localStorage.getItem(READ_SEQ_KEY):null;"
@@ -155,6 +182,29 @@ ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
     "if(!window.localStorage)return;"
     "if(s>readStoredSeq())window.localStorage.setItem(READ_SEQ_KEY,String(s));"
     "}catch(e){}"
+    "}"
+    "function readDailyShown(){"
+    "try{return (window.localStorage&&window.localStorage.getItem(DAILY_KEY))||'';}catch(e){return '';}"
+    "}"
+    "function writeDailyShown(day){"
+    "if(!day)return;"
+    "try{if(window.localStorage)window.localStorage.setItem(DAILY_KEY,String(day));}catch(e){}"
+    "}"
+    "function isDialogOpen(){"
+    "return Boolean(dlg&&(dlg.open||(typeof dlg.hasAttribute==='function'&&dlg.hasAttribute('open'))));"
+    "}"
+    "function hidePopover(){"
+    "popoverFocusId='';"
+    "if(pop)pop.hidden=true;"
+    "}"
+    "function showPopover(count,titlePreview,focusId){"
+    "if(!pop||isDialogOpen())return;"
+    "var c=toNonNeg(count,0);"
+    "if(c<=0){hidePopover();return;}"
+    "popoverFocusId=(focusId!==undefined&&focusId!==null)?String(focusId).trim():'';"
+    "if(popTitle)popTitle.textContent=c>1?('有 '+c+' 条新公告'):'有新的公告';"
+    "if(popSub)popSub.textContent=(titlePreview&&String(titlePreview).trim())?String(titlePreview).trim():'点击查看最新公告';"
+    "pop.hidden=false;"
     "}"
     "function setUnreadUi(count,total,seq){"
     "if(count!==undefined&&count!==null)unreadCount=toNonNeg(count,0);"
@@ -323,6 +373,8 @@ ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
     "}"
     "function openModal(opts){"
     "opts=opts||{};"
+    "hidePopover();"
+    "writeDailyShown(todayStr());"
     "var focusId=(opts.focusId!==undefined&&opts.focusId!==null)?String(opts.focusId).trim():'';"
     "var d=ensureDialog();"
     "if(!d)return;"
@@ -354,13 +406,20 @@ ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
     "});"
     "}"
     "btn.addEventListener('click',function(){openModal({});});"
+    "if(popOpen){popOpen.addEventListener('click',function(){var fid=popoverFocusId;hidePopover();openModal(fid?{focusId:fid}:{});});}"
+    "if(popClose){popClose.addEventListener('click',function(ev){if(ev&&typeof ev.stopPropagation==='function')ev.stopPropagation();hidePopover();});}"
     "window.addEventListener('dashboard:announcement-state',function(ev){"
     "var d=(ev&&ev.detail&&typeof ev.detail==='object')?ev.detail:null;"
     "if(!d)return;"
+    "var prevUnread=unreadCount,prevSeq=latestSeq;"
     "var u=d.unreadCount!==undefined?d.unreadCount:d.unread_count;"
     "var t=d.totalCount!==undefined?d.totalCount:(d.total_count!==undefined?d.total_count:d.total);"
     "var s=d.latestSeq!==undefined?d.latestSeq:d.latest_seq;"
     "setUnreadUi(u!==undefined?u:unreadCount,t!==undefined?t:totalCount,s!==undefined?s:latestSeq);"
+    "if(unreadCount<=0){hidePopover();}"
+    "else if(Boolean(d.hasNew)||unreadCount>prevUnread||(latestSeq>prevSeq&&unreadCount>0)){"
+    "showPopover(unreadCount,d.latestTitle||'',d.latestId||'');"
+    "}"
     "});"
     "window.addEventListener('dashboard:open-announcements',function(ev){"
     "var fid=ev&&ev.detail&&ev.detail.focusId!==undefined?ev.detail.focusId:'';"
@@ -373,6 +432,7 @@ ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
     "if(cur>s)s=cur;"
     "if(s>0&&s>=latestSeq&&unreadCount>0){"
     "setUnreadUi(0,totalCount,latestSeq);"
+    "hidePopover();"
     "}"
     "});"
     "var urlWantsOpen=false;"
@@ -390,7 +450,9 @@ ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
     "var hm2=/^#announcement-(\\d+)$/.exec((window.location&&window.location.hash)||'');"
     "if(hm2)hashFocusId=hm2[1];"
     "}"
-    "if(autoOpen||urlWantsOpen){"
+    "var today=todayStr();"
+    "var dailyDue=(totalCount>0&&readDailyShown()!==today);"
+    "if(autoOpen||urlWantsOpen||dailyDue){"
     "btn.setAttribute('data-auto-open','0');"
     "if(window.history&&typeof window.history.replaceState==='function'){"
     "try{"
@@ -404,6 +466,8 @@ ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
     "}catch(e){}"
     "}"
     "openModal(hashFocusId?{focusId:hashFocusId}:{});"
+    "}else if(unreadCount>0){"
+    "showPopover(unreadCount,'','');"
     "}"
     "})();"
 )

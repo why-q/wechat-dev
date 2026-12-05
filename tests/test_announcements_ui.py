@@ -309,8 +309,14 @@ class AnnouncementsPageTests(unittest.TestCase):
 
 class LibrarianAnnouncementTriggerTests(unittest.TestCase):
     def test_trigger_hides_dot_when_read_and_shows_when_unread(self) -> None:
-        read_html = render_librarian_announcement_trigger()
+        read_html = render_librarian_announcement_trigger(username="lib_zhang")
+        self.assertIn('id="dashboard-ann-wrap"', read_html)
         self.assertIn('id="dashboard-ann-btn"', read_html)
+        self.assertIn('data-user="lib_zhang"', read_html)
+        self.assertIn('id="dashboard-ann-popover"', read_html)
+        self.assertIn('id="dashboard-ann-popover-open"', read_html)
+        self.assertIn('id="dashboard-ann-popover-close"', read_html)
+        self.assertIn("有新的公告", read_html)
         self.assertIn('class="ann-bell-btn"', read_html)
         self.assertNotIn("is-unread", read_html)
         self.assertIn('data-feed-url="/dashboard/announcements/feed"', read_html)
@@ -503,11 +509,17 @@ function runScenario(cfg) {
   const elems = {};
   let btn = null;
   let dot = null;
+  let pop = null;
+  let popOpen = null;
+  let popClose = null;
+  let popTitle = null;
+  let popSub = null;
   if (!cfg.noButton) {
     const unread = cfg.unread !== undefined ? cfg.unread : 0;
     const total = cfg.total !== undefined ? cfg.total : 0;
     const seq = cfg.latestSeq !== undefined ? cfg.latestSeq : 0;
     const autoOpen = cfg.autoOpen ? '1' : '0';
+    const user = cfg.user !== undefined ? cfg.user : 'lib_zhang';
     btn = mkNode('button', {
       id: 'dashboard-ann-btn',
       class: unread > 0 ? 'ann-bell-btn is-unread' : 'ann-bell-btn',
@@ -517,15 +529,34 @@ function runScenario(cfg) {
       'data-total': String(total),
       'data-latest-seq': String(seq),
       'data-auto-open': autoOpen,
+      'data-user': user,
       'aria-label': unread > 0 ? ('查看公告（' + unread + ' 条未读）') : '查看公告',
     });
     btn.focus = () => { btnFocused += 1; };
     dot = mkNode('span', { id: 'dashboard-ann-dot', class: 'ann-bell-dot' });
     dot.hidden = unread <= 0;
     btn.appendChild(dot);
+    pop = mkNode('div', { id: 'dashboard-ann-popover', class: 'ann-bell-popover' });
+    pop.hidden = true;
+    popOpen = mkNode('button', { id: 'dashboard-ann-popover-open', class: 'ann-bell-popover-main' });
+    popTitle = mkNode('span', { id: 'dashboard-ann-popover-title', class: 'ann-bell-popover-title' });
+    popTitle.textContent = '有新的公告';
+    popSub = mkNode('span', { id: 'dashboard-ann-popover-sub', class: 'ann-bell-popover-sub' });
+    popSub.textContent = '点击查看最新公告';
+    popOpen.appendChild(popTitle);
+    popOpen.appendChild(popSub);
+    popClose = mkNode('button', { id: 'dashboard-ann-popover-close', class: 'ann-bell-popover-close' });
+    pop.appendChild(popOpen);
+    pop.appendChild(popClose);
     body.appendChild(btn);
+    body.appendChild(pop);
     elems['dashboard-ann-btn'] = btn;
     elems['dashboard-ann-dot'] = dot;
+    elems['dashboard-ann-popover'] = pop;
+    elems['dashboard-ann-popover-open'] = popOpen;
+    elems['dashboard-ann-popover-close'] = popClose;
+    elems['dashboard-ann-popover-title'] = popTitle;
+    elems['dashboard-ann-popover-sub'] = popSub;
   }
 
   const locUrl = new URL(cfg.url || 'https://dashboard.example/dashboard/librarian');
@@ -592,7 +623,7 @@ function runScenario(cfg) {
   return (async () => {
     await flush();
     if (cfg.run) {
-      await cfg.run({ btn, dot, body, storage, winListeners, flush });
+      await cfg.run({ btn, dot, pop, popOpen, popClose, popTitle, popSub, body, storage, winListeners, flush });
       await flush();
     }
     const dlg = body.querySelector('#dashboard-ann-dialog');
@@ -620,6 +651,9 @@ function runScenario(cfg) {
       replaceCalls,
       storage: Object.assign({}, storage),
       dotHidden: dot ? dot.hidden : null,
+      popHidden: pop ? pop.hidden : null,
+      popTitle: popTitle ? popTitle.textContent : '',
+      popSub: popSub ? popSub.textContent : '',
       btnUnread: btn ? btn.getAttribute('data-unread') : null,
       btnTotal: btn ? btn.getAttribute('data-total') : null,
       btnSeq: btn ? btn.getAttribute('data-latest-seq') : null,
@@ -667,27 +701,60 @@ function runScenario(cfg) {
     ],
   };
 
+  const _now = new Date();
+  const todayStr = String(_now.getFullYear()) + '-' + (_now.getMonth() + 1 < 10 ? '0' : '') + String(_now.getMonth() + 1) + '-' + (_now.getDate() < 10 ? '0' : '') + String(_now.getDate());
+  const seenTodayStorage = () => ({ 'library_dashboard_ann_daily_shown_v1:lib_zhang': todayStr });
+
   // 1) Absent button: complete no-op
   const absent = await runScenario({ noButton: true });
 
-  // 2) Click open -> fetch -> XSS-safe render -> POST markRead -> dot hidden + localStorage + backdrop close
+  // 2) Click open (already seen today, has 1 unread -> popover visible initially, click hides popover & marks read)
   let openState = null;
+  let initialPopState = null;
   const clickFlow = await runScenario({
     unread: 1,
     total: 2,
     latestSeq: 9,
+    storage: seenTodayStorage(),
     fetchHandlers: [
       { ok: true, status: 200, json: sampleFeed },
       { ok: true, status: 200, json: { ok: true } },
     ],
-    run: async ({ btn, body, flush }) => {
+    run: async ({ btn, pop, popTitle, popSub, body, flush }) => {
+      initialPopState = { hidden: pop.hidden, title: popTitle.textContent, sub: popSub.textContent };
       btn.click();
       await flush();
       const dlg = body.querySelector('#dashboard-ann-dialog');
-      openState = { open: dlg.open };
+      openState = { open: dlg.open, popHidden: pop.hidden };
       // Backdrop click closes dialog and restores focus to trigger button
       dlg.dispatch('click', { target: dlg });
     },
+  });
+
+  // 2b) Daily first visit auto-opens once per day (when total > 0) even without login cookie
+  const dailyFirstVisit = await runScenario({
+    unread: 0,
+    total: 2,
+    latestSeq: 9,
+    autoOpen: false,
+    storage: { 'library_dashboard_ann_daily_shown_v1:lib_zhang': '2026-01-01' },
+    fetchHandlers: [
+      { ok: true, status: 200, json: Object.assign({}, sampleFeed, { unread_count: 0 }) },
+    ],
+  });
+  const dailySecondVisit = await runScenario({
+    unread: 0,
+    total: 2,
+    latestSeq: 9,
+    autoOpen: false,
+    storage: seenTodayStorage(),
+  });
+  const dailyZeroAnnouncements = await runScenario({
+    unread: 0,
+    total: 0,
+    latestSeq: 0,
+    autoOpen: false,
+    storage: {},
   });
 
   // 3) Auto-open on login (data-auto-open="1") + URL cleanup + hash focus
@@ -696,6 +763,7 @@ function runScenario(cfg) {
     total: 2,
     latestSeq: 9,
     autoOpen: true,
+    storage: seenTodayStorage(),
     url: 'https://dashboard.example/dashboard/librarian?view=cases&announcements=open#announcement-11',
     fetchHandlers: [
       { ok: true, status: 200, json: sampleFeed },
@@ -709,52 +777,62 @@ function runScenario(cfg) {
     total: 2,
     latestSeq: 9,
     autoOpen: false,
+    storage: seenTodayStorage(),
     url: 'https://dashboard.example/dashboard/librarian?announcements=open',
     fetchHandlers: [
       { ok: true, status: 200, json: Object.assign({}, sampleFeed, { unread_count: 0 }) },
     ],
   });
 
-  // 5) Custom events: dashboard:announcement-state + dashboard:open-announcements
+  // 5) Custom events: dashboard:announcement-state shows popover with title, close dismisses popover keeping dot, popover click opens modal focused on latestId
   let afterStateEvt = null;
+  let afterPopClose = null;
   const customEvents = await runScenario({
     unread: 0,
     total: 2,
     latestSeq: 9,
+    storage: seenTodayStorage(),
     fetchHandlers: [
-      { ok: true, status: 200, json: Object.assign({}, sampleFeed, { unread_count: 0, latest_seq: 15, total: 10 }) },
+      { ok: true, status: 200, json: Object.assign({}, sampleFeed, { unread_count: 0, latest_seq: 16, total: 10 }) },
     ],
-    run: async ({ dot, btn, flush }) => {
+    run: async ({ dot, btn, pop, popOpen, popClose, popTitle, popSub, flush }) => {
       global.window.dispatchEvent({
         type: 'dashboard:announcement-state',
-        detail: { unreadCount: 4, totalCount: 10, latestSeq: 15 },
+        detail: { unreadCount: 4, totalCount: 10, latestSeq: 15, hasNew: true, latestTitle: '紧急闭馆通知', latestId: 10 },
       });
       afterStateEvt = {
         dotHidden: dot.hidden,
+        popHidden: pop.hidden,
+        popTitle: popTitle.textContent,
+        popSub: popSub.textContent,
         aria: btn.getAttribute('aria-label'),
         unread: btn.getAttribute('data-unread'),
         total: btn.getAttribute('data-total'),
         seq: btn.getAttribute('data-latest-seq'),
         isUnread: btn.classList.contains('is-unread'),
       };
+      popClose.click();
+      afterPopClose = { popHidden: pop.hidden, dotHidden: dot.hidden };
       global.window.dispatchEvent({
-        type: 'dashboard:open-announcements',
-        detail: { focusId: 10 },
+        type: 'dashboard:announcement-state',
+        detail: { unreadCount: 1, totalCount: 10, latestSeq: 16, hasNew: true, latestTitle: '系统恢复通知', latestId: 10 },
       });
+      popOpen.click();
       await flush();
     },
   });
 
-  // 6) Cross-tab storage sync: lower seq keeps dot, >= latestSeq clears dot
+  // 6) Cross-tab storage sync: lower seq keeps dot & popover, >= latestSeq clears both
   let afterLowerSeq = null;
   const storageSync = await runScenario({
     unread: 2,
     total: 5,
     latestSeq: 7,
-    run: async ({ dot, btn, storage }) => {
+    storage: seenTodayStorage(),
+    run: async ({ dot, pop, btn, storage }) => {
       storage['library_dashboard_ann_read_seq_v1'] = '5';
       global.window.dispatchEvent({ type: 'storage', key: 'library_dashboard_ann_read_seq_v1', newValue: '5' });
-      afterLowerSeq = { dotHidden: dot.hidden, unread: btn.getAttribute('data-unread') };
+      afterLowerSeq = { dotHidden: dot.hidden, popHidden: pop.hidden, unread: btn.getAttribute('data-unread') };
       storage['library_dashboard_ann_read_seq_v1'] = '7';
       global.window.dispatchEvent({ type: 'storage', key: 'library_dashboard_ann_read_seq_v1', newValue: '7' });
     },
@@ -763,6 +841,7 @@ function runScenario(cfg) {
   // 7) Error state + retry -> empty state
   let errSnapshot = null;
   const errorAndEmpty = await runScenario({
+    storage: seenTodayStorage(),
     unread: 0,
     total: 0,
     latestSeq: 0,
@@ -783,13 +862,19 @@ function runScenario(cfg) {
   });
 
   console.log(JSON.stringify({
+    todayStr,
     absent,
+    initialPopState,
     clickFlow,
     openState,
+    dailyFirstVisit,
+    dailySecondVisit,
+    dailyZeroAnnouncements,
     loginAuto,
     queryAuto,
     customEvents,
     afterStateEvt,
+    afterPopClose,
     storageSync,
     afterLowerSeq,
     errorAndEmpty,
@@ -815,8 +900,27 @@ function runScenario(cfg) {
         self.assertEqual(absent["innerHtmlAssignments"], 0)
 
         # 2) Click open, XSS-safe render, mark read, localStorage sync, backdrop close
+        self.assertFalse(out["initialPopState"]["hidden"])
+        self.assertEqual(out["initialPopState"]["title"], "有新的公告")
+        self.assertEqual(out["initialPopState"]["sub"], "点击查看最新公告")
         cf = out["clickFlow"]
         self.assertTrue(out["openState"]["open"])
+        self.assertTrue(out["openState"]["popHidden"])
+
+        # 2b) Daily first visit auto-opens once per calendar day (when total > 0)
+        dfv = out["dailyFirstVisit"]
+        self.assertTrue(dfv["dialogOpen"])
+        self.assertTrue(dfv["popHidden"])
+        self.assertEqual(
+            dfv["storage"]["library_dashboard_ann_daily_shown_v1:lib_zhang"],
+            out["todayStr"],
+        )
+        dsv = out["dailySecondVisit"]
+        self.assertFalse(dsv["dialogOpen"])
+        self.assertEqual(dsv["fetchCalls"], [])
+        dza = out["dailyZeroAnnouncements"]
+        self.assertFalse(dza["dialogOpen"])
+        self.assertEqual(dza["fetchCalls"], [])
         self.assertTrue(cf["hasDialog"])
         self.assertFalse(cf["dialogOpen"])  # closed by backdrop click
         self.assertEqual(cf["btnFocused"], 1)  # focus restored to trigger button
@@ -874,24 +978,32 @@ function runScenario(cfg) {
         self.assertEqual(qa["replaceCalls"], ["/dashboard/librarian"])
         self.assertEqual(len(qa["fetchCalls"]), 1)  # unread_count=0 -> no POST /read
 
-        # 5) Custom events
+        # 5) Custom events + popover reminder box
         ase = out["afterStateEvt"]
         self.assertFalse(ase["dotHidden"])
+        self.assertFalse(ase["popHidden"])
+        self.assertEqual(ase["popTitle"], "有 4 条新公告")
+        self.assertEqual(ase["popSub"], "紧急闭馆通知")
         self.assertTrue(ase["isUnread"])
         self.assertEqual(ase["unread"], "4")
         self.assertEqual(ase["total"], "10")
         self.assertEqual(ase["seq"], "15")
         self.assertEqual(ase["aria"], "查看公告（4 条未读）")
+        self.assertTrue(out["afterPopClose"]["popHidden"])
+        self.assertFalse(out["afterPopClose"]["dotHidden"])
         ce = out["customEvents"]
         self.assertTrue(ce["dialogOpen"])
+        self.assertTrue(ce["popHidden"])
         self.assertTrue(ce["items"][0]["focused"])
         self.assertEqual(ce["items"][0]["scrolled"], {"block": "nearest"})
 
         # 6) Cross-tab storage sync
         self.assertFalse(out["afterLowerSeq"]["dotHidden"])
+        self.assertFalse(out["afterLowerSeq"]["popHidden"])
         self.assertEqual(out["afterLowerSeq"]["unread"], "2")
         ss = out["storageSync"]
         self.assertTrue(ss["dotHidden"])
+        self.assertTrue(ss["popHidden"])
         self.assertEqual(ss["btnUnread"], "0")
         self.assertFalse(ss["btnIsUnread"])
         self.assertEqual(ss["btnAria"], "查看公告")

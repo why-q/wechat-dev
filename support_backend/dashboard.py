@@ -2791,6 +2791,7 @@ def _page_frame(
             total_count=max(0, int(ann_map.get("total", 0) or 0)),
             latest_seq=max(0, int(ann_map.get("latest_seq", 0) or 0)),
             auto_open=auto_open_announcements,
+            username=principal.username,
         )
         script_parts.append(f"<script>{ANNOUNCEMENT_MODAL_SCRIPT}</script>")
     else:
