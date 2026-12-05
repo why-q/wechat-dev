@@ -1,39 +1,35 @@
 # 公告板功能设计方案（Bulletin Board）
 
-## 1. 目标
+## 1. 目标与角色交互差异
 
-为管理后台新增「公告板」（`/dashboard/announcements`），支持管理员向全体馆员发布信息、置顶重要公告，以及对已发布公告进行编辑并重新发送。
+为管理后台提供管理员向全体馆员发布内部通知的能力，支持置顶与编辑后重新发送，并针对管理员与馆员区分交互形态：
 
-## 2. 权限与角色
+- **管理员（`principal.is_admin`）**：侧边栏保留「公告板」管理页（`/dashboard/announcements`），支持发布新公告、置顶/取消置顶、编辑并重新发送（或仅保存修改）、两步确认删除与按全部/置顶筛选；所有写接口强制同源 `Origin` CSRF 校验并记入 `system_logs` 审计日志。
+- **馆员（`not principal.is_admin`）**：
+  - **不提供独立公告板页面**：侧边栏不显示「公告板」入口；若直接访问 `/dashboard/announcements`，303 重定向至默认工作台并自动唤起公告浮窗（`?announcements=open`）。
+  - **右上角提醒图标 + 未读红点**：在工作区右上角常驻公告提醒图标（桌面端与页头同行右对齐、不增加顶栏高度；侧栏收起与移动端自然融入顶部导航条右侧），存在未读公告时亮起红点；点击图标弹出浮窗阅读。
+  - **登录默认显示公告浮窗**：馆员通过 `/dashboard/login` 登录成功时设置一次性短效 Cookie（`library_dashboard_login_announce=1`），首次落页时若有公告则自动弹出公告浮窗并清除该 Cookie（后续刷新或切换页签不重复打扰）。
+  - **浮窗滚动列表与排序**：浮窗采用原生 `<dialog>` 居中展示滚动列表，置顶公告固定在顶部，其余按发布/重发日期从新到旧倒序排列，清晰标注日期、发送者、`置顶`、`未读` 与 `已修订重发` 状态；打开阅读后自动调用 `POST /dashboard/announcements/read` 标记已读并消除红点（跨标签同步）。
 
-- **所有已登录账号（管理员与馆员）**：可访问 `/dashboard/announcements` 浏览公告板，并在「馆员工作台」（`/dashboard/librarian`）顶部直接看到置顶公告摘要。
-- **仅管理员（`principal.is_admin`）**：可发布新公告、置顶/取消置顶、编辑并重新发送（或仅保存修改）、删除公告；所有写接口强制同源 `Origin` CSRF 校验并写入 `system_logs` 审计日志。
+## 2. 数据模型（`SCHEMA_VERSION = 10`）
 
-## 3. 数据模型（`SCHEMA_VERSION = 9`）
+1. **`announcements` 表**（`SCHEMA_VERSION = 9` 引入）：
+   - `announcement_id`、`title`（1–120 字）、`content`（1–4000 字）
+   - `is_pinned`、`pinned_at_epoch`
+   - `author_username` / `author_display_name` / `created_at_*`
+   - `updated_by` / `updated_by_display_name` / `updated_at_*`
+   - `last_sent_by` / `last_sent_by_display_name` / `published_at_*`
+   - `publish_seq`（全局单调递增序列，由 `schema_meta.announcement_publish_seq` 维护）
+   - `send_count`（首次发布为 1，每次「保存并重新发送」+1）
+2. **`announcement_reads` 表**（`SCHEMA_VERSION = 10` 新增）：
+   - `username TEXT PRIMARY KEY`、`last_read_publish_seq INTEGER NOT NULL DEFAULT 0`、`read_at_epoch REAL`、`read_at_utc TEXT`
+   - 未读判定：`publish_seq > last_read_publish_seq`。发布新公告或管理员「编辑并重新发送」时分配更高 `publish_seq`，自动重新点亮馆员未读红点；「仅保存修改」与置顶切换不递增 `publish_seq`，不产生误报。
+   - `mark_announcements_read` 将 `up_to_seq` 钳制至当前最大 `publish_seq` 并单调推进，防止客户端传入过大游标导致永久静音。
 
-新增 SQLite 表 `announcements`：
+保留策略：`announcements` 与 `announcement_reads` 均归入 `RESTORABLE_CONFIG_TABLES`（不在 `OPERATIONAL_HISTORY_TABLES` 中），清空读者对话历史时完整保留。
 
-- `announcement_id`：自增主键
-- `title`（1–120 字，单行归一化）、`content`（1–4000 字，保留换行）
-- `is_pinned`（0/1）、`pinned_at_epoch`（置顶时间，置顶区按其倒序）
-- `author_username` / `author_display_name` / `created_at_epoch` / `created_at_utc`
-- `updated_by` / `updated_by_display_name` / `updated_at_epoch` / `updated_at_utc`
-- `last_sent_by` / `last_sent_by_display_name` / `published_at_epoch` / `published_at_utc`
-- `publish_seq`（全局单调递增序列，由 `schema_meta.announcement_publish_seq` 维护，删除/恢复不倒退）
-- `send_count`（发送次数：首次发布为 1，每次「保存并重新发送」+1）
+## 3. 实时触达与接口
 
-排序规则：`is_pinned DESC, COALESCE(pinned_at_epoch, 0) DESC, published_at_epoch DESC, announcement_id DESC`。
-
-保留策略：`announcements` 归入 `RESTORABLE_CONFIG_TABLES`（不在 `OPERATIONAL_HISTORY_TABLES` 中），清空读者对话历史时保留公告，备份恢复勾选配置时可一并恢复且保持 `announcement_publish_seq` 单调。
-
-## 4. 重新发送与实时触达
-
-- **发布公告**与**编辑并重新发送**均分配新的单调 `publish_seq`，刷新 `published_at_epoch`（置顶公告同步刷新 `pinned_at_epoch` 使其回到置顶首位），并递增 `send_count`。
-- **仅保存修改**仅更新标题/正文/置顶状态与 `updated_at_*`，不递增 `publish_seq` / `send_count`，不重复打扰在线馆员。
-- 扩展 `GET /dashboard/notifications/poll`（可选游标 `after_announcement_seq`）与 `notifications.py` 客户端脚本：在线馆员收到管理员新发布或修订重发的公告时（排除发布者本人，且覆盖 L1/L2/L3 全部提醒等级），触发桌面通知与页内 Toast，并自动刷新工作台置顶公告条。
-
-## 5. 页面与视觉规范
-
-- 沿用「阅览室」暖纸色/黑夜双主题令牌，纯服务端渲染（零新增页面脚本、遵循既有 SHA-256 CSP）。
-- 公告板侧边栏入口置于「馆员工作台」下方；置顶公告使用完整赭色细边框与浅暖底色（不使用单侧色条）；动态标题与正文使用无衬线字体，静态标题纳入宋体子集。
-- 馆员可见文案保持前台口语化中文，零技术术语。
+- `GET /dashboard/announcements/feed`：所有已登录账号可用，返回按置顶优先 + 日期倒序排列的公告列表与当前用户的 `unread_count`、`last_read_seq`、`latest_seq`。
+- `POST /dashboard/announcements/read`：同源 CSRF 校验，标记当前账号已读至指定 `up_to_seq` 并返回最新 `unread_count`。
+- `GET /dashboard/notifications/poll`：支持 `after_announcement_seq`，同步返回 `announcement_unread_count` 与 `announcement_total_count`，在线实时点亮/同步右上角红点；收到新公告或重发公告时向其他在线馆员跨 L1/L2/L3 推送桌面通知与页内 Toast，馆员点击 Toast 直接原地唤起公告浮窗并定位至对应公告。

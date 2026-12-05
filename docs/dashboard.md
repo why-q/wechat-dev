@@ -51,9 +51,10 @@
 
 ## 6. 公告板（`dashboard_announcements.py`）
 
-- **独立页签与权限**：左侧导航新增「公告板」（`/dashboard/announcements`），所有已登录账号（管理员与馆员）均可查看与筛选（「全部公告」/「置顶公告」）；仅管理员可发布新公告（`POST /dashboard/admin/announcements/create`）、置顶/取消置顶（`POST /dashboard/admin/announcements/{id}/pin`）、编辑并重新发送或仅保存修改（`POST /dashboard/admin/announcements/{id}/edit`）及两步确认删除（`POST /dashboard/admin/announcements/{id}/delete`），所有写操作强制同源 `Origin` CSRF 校验并记入 `system_logs` 审计日志。
-- **置顶与工作台直达**：置顶公告在公告板最上方按置顶时间倒序呈现（暖赭色边框与底色），同时在「馆员工作台」（`/dashboard/librarian`）顶部自动呈现精炼置顶公告条（超长正文默认折叠为「展开全文」），并随工作台 `lists-fragment` 静默刷新同步更新；无置顶公告时不占位。
-- **编辑并重新发送与实时推送**：`announcements` 表（`SCHEMA_VERSION = 9`）维护由 `schema_meta.announcement_publish_seq` 驱动的全局单调 `publish_seq`（删除与备份恢复均不倒退）与 `send_count`。管理员发布或「保存并重新发送」时递增 `publish_seq` 与 `send_count`、刷新发送时间并标注「已修订重发 · 第 N 次发送」，同时通过 `GET /dashboard/notifications/poll?after_announcement_seq=...` 向其他在线馆员推送桌面通知与页内 Toast（覆盖 L1/L2/L3 全部提醒等级，置顶公告常驻提醒，并排除发送者本人避免自提醒）；「仅保存修改」则静默更新正文与「已编辑」标记，不重复打扰在线馆员。清空业务历史时保留公告，备份恢复勾选配置时一并恢复。
+- **角色分层交互**：
+  - **管理员**：左侧导航保留「公告板」管理页（`/dashboard/announcements`），支持全部/置顶筛选、发布新公告（`POST /dashboard/admin/announcements/create`）、置顶/取消置顶（`POST /dashboard/admin/announcements/{id}/pin`）、编辑并重新发送或仅保存修改（`POST /dashboard/admin/announcements/{id}/edit`）及两步确认删除（`POST /dashboard/admin/announcements/{id}/delete`），所有写操作强制同源 `Origin` CSRF 校验并记入 `system_logs` 审计日志。
+  - **馆员**：侧边栏不展示独立公告页（直接访问 `/dashboard/announcements` 将 303 重定向至默认工作台并自动唤起浮窗 `?announcements=open`）；改在工作区右上角常驻公告提醒图标，存在未读公告时亮起红点，点击弹出原生 `<dialog>` 浮窗阅读；同时馆员通过 `/dashboard/login` 登录时借一次性短效 Cookie（`library_dashboard_login_announce=1`）默认弹出公告浮窗（若有公告），以滚动列表呈现并按置顶优先 + 发布日期从新到旧排序。
+- **未读追踪、编辑重发与实时推送**：`announcements` 表与按账号记录已读水位的 `announcement_reads` 表（均归入 `RESTORABLE_CONFIG_TABLES`，清空业务历史时保留）由全局单调 `schema_meta.announcement_publish_seq` 驱动。管理员发布或「保存并重新发送」时递增 `publish_seq` 与 `send_count`、刷新发送时间并重新点亮馆员未读红点，「仅保存修改」与置顶切换则静默更新不重亮红点。`GET /dashboard/announcements/feed` 提供滚动列表数据，`POST /dashboard/announcements/read`（同源 CSRF 校验、钳制至当前最大 `publish_seq`）在打开浮窗后自动标为已读并跨标签清除红点；`GET /dashboard/notifications/poll` 同步返回 `announcement_unread_count` 与增量新/重发公告，实时更新右上角红点并向其他在线馆员跨 L1/L2/L3 推送提醒，馆员点击页内 Toast 原地打开浮窗定位至对应公告。
 
 ## 7. 历史数据维护、一键备份与反馈导出
 

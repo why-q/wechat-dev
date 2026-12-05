@@ -47,7 +47,7 @@
 | 2026-12-03 | 扩展评测基准至 68 道静态题，并新增覆盖当前公开 `0.*` 语料的 43 道动态补充题。CLI 与 `/dashboard/eval` 共用编译器；动态题须通过当前来源、章节和声明事实校验，且仅在证据有效时替换对应缺口题；馆员审核题保留基于当前出处的判分同义项。实库只读验证默认集为 109 题（54 dev / 55 holdout）。 | [evaluation.md](docs/evaluation.md) |
 | 2026-12-03 | Tier 2（RAG）自动命中回复也可触发 `1.*` 模板沉淀扫描：扫描逻辑下沉为共享 `maybe_scan_preset_draft`（`preset_workflow.py`），馆员回复路由与 RAG 回复路径复用；新增按 `normalize_alias_text` 归一化问题的去重与 `｜来源：RAG 自动命中` 来源标注，草稿仍为 `draft` 待双审发布。默认关闭，需开启 `SUPPORT_RAG_PRESET_SCAN_ENABLED` 才启用，避免无人值守时扩大 LLM 花费与审核队列噪声。 | [architecture.md](docs/architecture.md) |
 | 2026-12-04 | 上线浏览器通知三级提醒频率设置（`L1 全部` / `L2 人工`[默认] / `L3 紧急`）：扩展 `GET /dashboard/notifications/poll` 支持按需 `after_inbound_id` 增量拉取去噪脱敏的读者来信流（剔除微信菜单 `event` 并脱敏灰度入组口令），侧边栏通知条内嵌三级分段切换器并按浏览器 `localStorage` 跨标签同步；`L1` 自动对同轮询工单去重并直达 `#inbox-{seq}`，`L3` 仅弹紧急求助与服务宕机告警且保持角标与工作台静默刷新，放宽等级时自动重锚游标防止回放历史消息。 | [dashboard.md](docs/dashboard.md) |
-| 2026-12-05 | 上线公告板功能（`SCHEMA_VERSION = 9`、`announcements` 表、`/dashboard/announcements`）：所有已登录馆员与管理员可浏览全部/置顶公告，置顶公告同步展示于「馆员工作台」顶部并随工作台自动刷新；管理员可发布公告、置顶/取消置顶、删除及编辑后「保存并重新发送」（分配单调 `publish_seq`、递增发送次数并通过 `/dashboard/notifications/poll` 跨全提醒等级实时推送给其他在线馆员）或「仅保存修改」，全部写操作校验同源 CSRF 并入 `system_logs` 审计日志。 | [dashboard.md](docs/dashboard.md)、[announcements-plan.md](docs/announcements-plan.md) |
+| 2026-12-05 | 上线公告板功能与馆员浮窗阅读体验（`announcements` + `announcement_reads` 表、`/dashboard/announcements`、`/dashboard/announcements/feed`、`/dashboard/announcements/read`）：管理员在侧边栏「公告板」页发布、置顶/取消置顶、删除及编辑后「保存并重新发送」（分配单调 `publish_seq`、递增发送次数并重亮未读红点与推送提醒）或「仅保存修改」，全部写操作校验同源 CSRF 并入 `system_logs` 审计日志；馆员侧不设独立页面，改以右上角提醒图标 + 未读红点展示，点击唤起原生 `<dialog>` 滚动列表浮窗（置顶优先 + 按日期倒序，打开即标已读并跨标签消红点），且登录时默认自动弹出公告浮窗阅读。 | [dashboard.md](docs/dashboard.md)、[announcements-plan.md](docs/announcements-plan.md) |
 
 ## 参考资料
 

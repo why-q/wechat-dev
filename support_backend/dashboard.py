@@ -47,9 +47,12 @@ from .auth import (
     valid_username,
 )
 from .dashboard_announcements import (
+    ANNOUNCEMENT_MODAL_SCRIPT,
+    ANNOUNCEMENT_MODAL_SCRIPT_SHA256,
     ANNOUNCEMENT_RESULT_NOTICES,
     VALID_ANNOUNCEMENT_FILTERS,
     render_announcements_page,
+    render_librarian_announcement_trigger,
 )
 from .dashboard_charts import render_admin_overview
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
@@ -81,7 +84,6 @@ from .learned_rules import (
 )
 from .dashboard_librarian import (
     render_librarian_emergency_banners,
-    render_librarian_pinned_announcements,
     render_librarian_queue_panel,
     render_librarian_workbench,
 )
@@ -180,6 +182,8 @@ from .shared import escape_html, render_notice_html
 
 _SESSION_COOKIE_NAME = "library_dashboard_session"
 _SESSION_TTL_SECONDS = 12 * 3600
+_LOGIN_ANNOUNCE_COOKIE_NAME = "library_dashboard_login_announce"
+_LOGIN_ANNOUNCE_TTL_SECONDS = 120
 _THEME_COOKIE_NAME = "library_dashboard_theme"
 _PAGE_SIZE_COOKIE_NAME = "library_dashboard_page_size"
 _THEME_TTL_SECONDS = 365 * 24 * 3600
@@ -259,7 +263,6 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var grid=document.querySelector('.dashboard-grid');"
     "var ib=document.getElementById('inbox');"
     "var ubWrap=document.getElementById('urgent-banners');"
-    "var pinWrap=document.getElementById('pinned-announcements');"
     "var q=grid?grid.querySelector('.panel--queue-main'):null;"
     "var fb=document.getElementById('feedback');"
     "var cl=grid?grid.querySelector('.panel--recent-closed'):null;"
@@ -418,7 +421,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(fm&&map[fm.getAttribute('action')||''])d.open=true;"
     "});"
     "}"
-    "var lastQueueHtml=null,lastInboxHtml=null,lastUrgentHtml=null,lastPinnedHtml=null;"
+    "var lastQueueHtml=null,lastInboxHtml=null,lastUrgentHtml=null;"
     "function swapFragment(html,f,silent){"
     "if(!ib)return false;"
     "var openMap=silent?captureOpenInbox(ib):null;"
@@ -477,33 +480,6 @@ _LIBRARIAN_TABS_SCRIPT = (
     "ubWrap.hidden=!sc;"
     "ubWrap.querySelectorAll('.urgent-banner').forEach(function(ub){ub.hidden=!sc;});"
     "return true;"
-    "}"
-    "function swapPinnedAnnouncements(html,silent){"
-    "if(!pinWrap||typeof html!=='string')return false;"
-    "if(silent&&lastPinnedHtml===html)return false;"
-    "if(!html.trim()){"
-    "while(pinWrap.firstChild)pinWrap.removeChild(pinWrap.firstChild);"
-    "pinWrap.hidden=true;lastPinnedHtml=html;return true;"
-    "}"
-    "var openHrefs=Object.create(null);"
-    "if(silent){"
-    "pinWrap.querySelectorAll('details.ann-strip-more[open]').forEach(function(d){"
-    "var li=d.closest('li.pinned-board-item');"
-    "var a=li&&li.querySelector('a.pinned-board-item-title');"
-    "if(a)openHrefs[a.getAttribute('href')||'']=1;"
-    "});"
-    "}"
-    "var doc=new DOMParser().parseFromString(html,'text/html');"
-    "while(pinWrap.firstChild)pinWrap.removeChild(pinWrap.firstChild);"
-    "while(doc.body&&doc.body.firstChild)pinWrap.appendChild(doc.body.firstChild);"
-    "if(silent){"
-    "pinWrap.querySelectorAll('details.ann-strip-more').forEach(function(d){"
-    "var li=d.closest('li.pinned-board-item');"
-    "var a=li&&li.querySelector('a.pinned-board-item-title');"
-    "if(a&&openHrefs[a.getAttribute('href')||''])d.open=true;"
-    "});"
-    "}"
-    "pinWrap.hidden=false;lastPinnedHtml=html;return true;"
     "}"
     "function syncShowUi(showAll){"
     "document.querySelectorAll('.panel--queue-main .case-filter-toggle a[href]').forEach(function(a){"
@@ -1054,7 +1030,6 @@ _LIBRARIAN_TABS_SCRIPT = (
     "})"
     ".then(function(data){"
     "if(!data||typeof data!=='object')return;"
-    "if(typeof data.pinned_announcements_html==='string')swapPinnedAnnouncements(data.pinned_announcements_html,true);"
     "if(!onlyI){"
     "if(typeof data.open_total==='number')syncCasesCount(data.open_total);"
     "if(typeof data.urgent_html==='string')swapUrgentBanners(data.urgent_html,true);"
@@ -1394,13 +1369,13 @@ def _csp_headers(*script_hashes: str) -> dict[str, str]:
 
 
 _THEME_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256)
-_PAGE_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256)
+_PAGE_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256)
 _ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
-_FLOW_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, FLOW_SCRIPT_SHA256)
-_LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
+_FLOW_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, FLOW_SCRIPT_SHA256)
+_LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
 _EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
 _RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
-_MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
+_MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
 _LOGS_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LOGS_SCRIPT_SHA256)
 _TRASH_ICON_SVG = (
     '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
@@ -1834,6 +1809,8 @@ def _is_path_allowed_for_principal(path: str, principal: DashboardPrincipal) -> 
     if clean_path in ("/dashboard/login", "/dashboard/logout"):
         return False
     if clean_path == "/dashboard/admin" or clean_path.startswith("/dashboard/admin/"):
+        return principal.is_admin
+    if clean_path == "/dashboard/announcements":
         return principal.is_admin
     if clean_path == "/dashboard/eval" or clean_path.startswith("/dashboard/eval/"):
         return principal.is_admin
@@ -2325,6 +2302,35 @@ def _open_case_counts_from_analytics(
     return _open_case_counts(store)
 
 
+def _librarian_announcement_state(
+    request: Request,
+    principal: DashboardPrincipal,
+    store: SupportStore | None,
+) -> tuple[dict[str, int] | None, bool, bool]:
+    """Return (unread_status, auto_open_modal, should_clear_login_cookie) for librarian pages."""
+    has_cookie = (request.cookies.get(_LOGIN_ANNOUNCE_COOKIE_NAME) or "").strip() == "1"
+    if principal.is_admin or store is None:
+        return None, False, has_cookie
+    try:
+        status = store.get_announcement_unread_status(principal.username)
+    except Exception:
+        status = {"total": 0, "pinned": 0, "latest_seq": 0, "last_read_seq": 0, "unread_count": 0}
+    query_open = request.query_params.get("announcements", "").strip().lower() == "open"
+    auto_open = (has_cookie and int(status.get("total", 0) or 0) > 0) or query_open
+    return status, auto_open, has_cookie
+
+
+def _clear_login_announce_cookie(resp: Response) -> Response:
+    resp.delete_cookie(
+        key=_LOGIN_ANNOUNCE_COOKIE_NAME,
+        path="/dashboard/",
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
+    return resp
+
+
 def _page_frame(
     *,
     principal: DashboardPrincipal,
@@ -2337,11 +2343,14 @@ def _page_frame(
     theme: str = "system",
     current_path: str = "/dashboard/librarian",
     open_case_counts: Mapping[str, int] | None = None,
+    announcement_status: Mapping[str, int] | None = None,
+    auto_open_announcements: bool = False,
 ) -> str:
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
         nav_items.append(("librarian", "/dashboard/librarian", "馆员工作台"))
-    nav_items.append(("announcements", "/dashboard/announcements", "公告板"))
+    if principal.is_admin:
+        nav_items.append(("announcements", "/dashboard/announcements", "公告板"))
     if principal.is_admin:
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
     if principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -2392,6 +2401,19 @@ def _page_frame(
     ]
     if can_notify:
         script_parts.append(f"<script>{NOTIFICATION_SCRIPT}</script>")
+    has_librarian_ann = not principal.is_admin
+    if has_librarian_ann:
+        ann_map = announcement_status or {}
+        ann_trigger_html = render_librarian_announcement_trigger(
+            unread_count=max(0, int(ann_map.get("unread_count", 0) or 0)),
+            total_count=max(0, int(ann_map.get("total", 0) or 0)),
+            latest_seq=max(0, int(ann_map.get("latest_seq", 0) or 0)),
+            auto_open=auto_open_announcements,
+        )
+        script_parts.append(f"<script>{ANNOUNCEMENT_MODAL_SCRIPT}</script>")
+    else:
+        ann_trigger_html = ""
+    workspace_cls = "workspace workspace--has-ann" if has_librarian_ann else "workspace"
     if script:
         script_parts.append(f"<script>{script}</script>")
     for extra_script in extra_scripts:
@@ -2466,7 +2488,7 @@ def _page_frame(
         </div>
       </div>
     </aside>
-    <div class="workspace">
+    <div class="{workspace_cls}">
       <header class="workspace-topbar">
         <div class="workspace-topbar-inner">
           <label for="sidebar-toggle" class="sidebar-open-btn" title="展开侧边栏" aria-label="展开侧边栏">
@@ -2479,6 +2501,7 @@ def _page_frame(
             <span class="brand-name">图书馆智能客服</span>
           </a>
           <span class="mobile-page-label">{escape_html(active_label)}</span>
+          {ann_trigger_html}
         </div>
       </header>
       <main id="main-content">{main}</main>
@@ -3067,6 +3090,8 @@ def _librarian_dashboard(
     result: str = "",
     theme: str = "system",
     current_path: str = "/dashboard/librarian",
+    announcement_status: Mapping[str, int] | None = None,
+    auto_open_announcements: bool = False,
 ) -> str:
     view = active_view if active_view in _VALID_LIBRARIAN_VIEWS else "all"
     safe_page_size = normalize_page_size(page_size)
@@ -3107,7 +3132,6 @@ def _librarian_dashboard(
     )
     notice, notice_kind = _LIBRARIAN_RESULT_NOTICES.get(result, ("", "info"))
     snapshot = str(analytics.get("snapshot_at_utc8") or "")
-    pinned_announcements = store.list_announcements(pinned_only=True, limit=5)
 
     workbench = render_librarian_workbench(
         analytics,
@@ -3124,8 +3148,6 @@ def _librarian_dashboard(
         can_draft_preset=can_draft,
         notice=notice,
         notice_kind=notice_kind,
-        pinned_announcements=pinned_announcements,
-        is_admin=principal.is_admin,
     )
     main = (
         _compact_page_head(
@@ -3144,6 +3166,8 @@ def _librarian_dashboard(
         theme=theme,
         current_path=current_path,
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_counts"), store),
+        announcement_status=announcement_status,
+        auto_open_announcements=auto_open_announcements,
     )
 
 
@@ -4087,6 +4111,16 @@ def create_dashboard_router(
         )
         dest = _clamp_destination_for_principal(next_path, principal)
         resp = RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
+        if not principal.is_admin:
+            resp.set_cookie(
+                key=_LOGIN_ANNOUNCE_COOKIE_NAME,
+                value="1",
+                max_age=_LOGIN_ANNOUNCE_TTL_SECONDS,
+                path="/dashboard/",
+                secure=True,
+                httponly=True,
+                samesite="lax",
+            )
         resp.set_cookie(
             key=_SESSION_COOKIE_NAME,
             value=cookie_val,
@@ -4110,6 +4144,7 @@ def create_dashboard_router(
             store.delete_dashboard_session(raw_token)
         resp = RedirectResponse("/dashboard/login", status_code=303, headers=_SECURITY_HEADERS)
         resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/dashboard/", secure=True, httponly=True, samesite="lax")
+        _clear_login_announce_cookie(resp)
         return resp
 
     def _redirect_account_password(result: str) -> RedirectResponse:
@@ -4145,7 +4180,10 @@ def create_dashboard_router(
             if (principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH))
             else None
         )
-        return _response(
+        ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
+            request, principal, store
+        )
+        resp = _response(
             _page_frame(
                 principal=principal,
                 active="account",
@@ -4156,9 +4194,14 @@ def create_dashboard_router(
                     request, default="/dashboard/account/password"
                 ),
                 open_case_counts=open_counts,
+                announcement_status=ann_status,
+                auto_open_announcements=auto_open_ann,
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
+        if clear_ann_cookie:
+            _clear_login_announce_cookie(resp)
+        return resp
 
     @router.post("/dashboard/account/password")
     async def account_password_submit(request: Request) -> Response:
@@ -4343,6 +4386,7 @@ def create_dashboard_router(
             after_seq=after_announcement_seq,
             limit=limit,
             exclude_operator=principal.username,
+            reader_username=principal.username,
         )
         payload["monitor_latest_id"] = mon_payload["latest_check_id"]
         payload["monitor_has_more"] = mon_payload["has_more"]
@@ -4353,6 +4397,8 @@ def create_dashboard_router(
         payload["announcement_latest_seq"] = ann_payload["latest_seq"]
         payload["announcement_has_more"] = ann_payload["has_more"]
         payload["announcement_items"] = ann_payload["items"]
+        payload["announcement_unread_count"] = ann_payload["unread_count"]
+        payload["announcement_total_count"] = ann_payload["total_count"]
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian")
@@ -4401,6 +4447,9 @@ def create_dashboard_router(
         closed_page = _parse_positive_page(request.query_params.get("closed_page"))
         inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
         result = request.query_params.get("result", "").strip().lower()
+        ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
+            request, principal, store
+        )
         resp = _response(
             _librarian_dashboard(
                 pipeline,
@@ -4419,9 +4468,13 @@ def create_dashboard_router(
                 result=result,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/librarian"),
+                announcement_status=ann_status,
+                auto_open_announcements=auto_open_ann,
             ),
             headers=_LIBRARIAN_SECURITY_HEADERS,
         )
+        if clear_ann_cookie:
+            _clear_login_announce_cookie(resp)
         if explicit_page_size:
             resp.delete_cookie(
                 _PAGE_SIZE_COOKIE_NAME,
@@ -4614,16 +4667,10 @@ def create_dashboard_router(
                     show_closed=show_closed,
                     hide_auto_replied=hide_auto_replied,
                 )
-            pinned_items = store.list_announcements(pinned_only=True, limit=5)
-            pinned_announcements_html = render_librarian_pinned_announcements(
-                pinned_items,
-                is_admin=principal.is_admin,
-            )
             return {
                 "page_size": page_size,
                 "queue_html": queue_html,
                 "urgent_html": urgent_html,
-                "pinned_announcements_html": pinned_announcements_html,
                 "inbox_html": inbox_html,
                 "open_total": open_total,
             }
@@ -5372,7 +5419,10 @@ def create_dashboard_router(
             + render_flow_radar_panel(flow_payload)
             + "</div>"
         )
-        return _response(
+        ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
+            request, principal, store
+        )
+        resp = _response(
             _page_frame(
                 principal=principal,
                 active="flow",
@@ -5383,9 +5433,14 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default=FLOW_PAGE_PATH),
                 open_case_counts=_open_case_counts(store),
+                announcement_status=ann_status,
+                auto_open_announcements=auto_open_ann,
             ),
             headers=_FLOW_SECURITY_HEADERS,
         )
+        if clear_ann_cookie:
+            _clear_login_announce_cookie(resp)
+        return resp
 
     @router.get(FLOW_FEED_PATH)
     async def dashboard_flow_feed(request: Request) -> Response:
@@ -5974,7 +6029,11 @@ def create_dashboard_router(
                 can_probe=principal.is_admin,
             )
         )
-        return _response(
+        store_for_monitor = _store_from_request(request)
+        ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
+            request, principal, store_for_monitor
+        )
+        resp = _response(
             _page_frame(
                 principal=principal,
                 active="monitor",
@@ -5984,10 +6043,15 @@ def create_dashboard_router(
                 extra_css=MONITOR_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/monitor"),
-                open_case_counts=_open_case_counts(_store_from_request(request)),
+                open_case_counts=_open_case_counts(store_for_monitor),
+                announcement_status=ann_status,
+                auto_open_announcements=auto_open_ann,
             ),
             headers=_MONITOR_SECURITY_HEADERS,
         )
+        if clear_ann_cookie:
+            _clear_login_announce_cookie(resp)
+        return resp
 
     @router.post("/dashboard/admin/monitor/probe")
     async def admin_monitor_probe(request: Request) -> Response:
@@ -6648,6 +6712,14 @@ def create_dashboard_router(
         principal, error = await _auth(request)
         if error is not None or principal is None:
             return error or _plain_error(401, "authentication required")
+        if not principal.is_admin:
+            home = _default_home_for_principal(principal)
+            sep = "&" if "?" in home else "?"
+            return RedirectResponse(
+                f"{home}{sep}announcements=open",
+                status_code=303,
+                headers=_SECURITY_HEADERS,
+            )
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
@@ -6663,20 +6735,15 @@ def create_dashboard_router(
             request.query_params.get("result", "").strip().lower(),
             ("", "info"),
         )
-        subtitle = (
-            "发布与置顶馆内工作通知，支持编辑后重新发送"
-            if principal.is_admin
-            else "查看管理员发布的置顶与最新工作通知"
-        )
         main = (
             _compact_page_head(
                 title="公告板",
-                subtitle=subtitle,
+                subtitle="发布与置顶馆内工作通知，支持编辑后重新发送",
             )
             + render_announcements_page(
                 announcements,
                 counts=counts,
-                is_admin=principal.is_admin,
+                is_admin=True,
                 active_filter=active_filter,
                 notice=notice,
                 notice_kind=notice_kind,
@@ -6693,6 +6760,59 @@ def create_dashboard_router(
                 open_case_counts=_open_case_counts(store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.get("/dashboard/announcements/feed")
+    async def announcements_feed(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        payload = await asyncio.to_thread(
+            store.list_announcements_for_user,
+            principal.username,
+            limit=100,
+        )
+        return JSONResponse(payload, headers=_SECURITY_HEADERS)
+
+    @router.post("/dashboard/announcements/read")
+    async def announcements_mark_read(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=1024, max_fields=4)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_seq = form.get("up_to_seq", "").strip()
+        up_to_seq: int | None = None
+        if raw_seq:
+            try:
+                up_to_seq = int(raw_seq)
+            except ValueError:
+                return _plain_error(400, "invalid announcement cursor")
+            if up_to_seq < 0 or up_to_seq > _MAX_SQLITE_INTEGER:
+                return _plain_error(400, "invalid announcement cursor")
+
+        def _mark_and_read_status() -> dict[str, int]:
+            store.mark_announcements_read(principal.username, up_to_seq=up_to_seq)
+            return store.get_announcement_unread_status(principal.username)
+
+        status = await asyncio.to_thread(_mark_and_read_status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "last_read_seq": status["last_read_seq"],
+                "unread_count": status["unread_count"],
+                "latest_seq": status["latest_seq"],
+            },
+            headers=_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/admin/announcements/create")
@@ -7147,7 +7267,10 @@ def create_dashboard_router(
                 learned_html=learned_html,
             )
         )
-        return _response(
+        ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
+            request, principal, store
+        )
+        resp = _response(
             _page_frame(
                 principal=principal,
                 active="presets",
@@ -7157,9 +7280,14 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/presets"),
                 open_case_counts=_open_case_counts(store),
+                announcement_status=ann_status,
+                auto_open_announcements=auto_open_ann,
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
+        if clear_ann_cookie:
+            _clear_login_announce_cookie(resp)
+        return resp
 
     @router.post("/dashboard/presets/drafts/{draft_id}/save")
     async def mutate_preset_draft(request: Request, draft_id: int) -> Response:

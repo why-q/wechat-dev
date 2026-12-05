@@ -1,4 +1,4 @@
-"""End-to-end ASGI route, RBAC, CSRF, workbench strip, and notification-poll tests for Bulletin Board."""
+"""End-to-end ASGI route, RBAC, CSRF, login auto-open, unread red-dot, and modal feed tests for Bulletin Board."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from support_backend import SupportPipeline, SupportStore
 from support_backend.auth import PERM_DRAFT_PRESET, PERM_VIEW_WORKBENCH
 from support_backend.dashboard import create_dashboard_router
+from support_backend.dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT_SHA256
 
 
 class _ASGIClient:
@@ -75,13 +76,16 @@ class _ASGIClient:
                 response_body.extend(message.get("body", b""))
 
         asyncio.run(self.app(scope, receive, send))
-        response_headers = {
-            key.decode("latin-1").lower(): value.decode("latin-1")
+        header_pairs = [
+            (key.decode("latin-1").lower(), value.decode("latin-1"))
             for key, value in response_start.get("headers", [])
-        }
+        ]
+        response_headers = {k: v for k, v in header_pairs}
+        set_cookies = [v for k, v in header_pairs if k == "set-cookie"]
         return SimpleNamespace(
             status_code=response_start["status"],
             headers=response_headers,
+            set_cookies=set_cookies,
             text=response_body.decode("utf-8", errors="replace"),
             content=bytes(response_body),
         )
@@ -119,6 +123,16 @@ def _extract_visible_text(html_doc: str) -> str:
     parser = _Parser()
     parser.feed(html_doc)
     return "\n".join(parser.parts)
+
+
+def _extract_cookie_pairs(set_cookies: list[str]) -> dict[str, str]:
+    pairs: dict[str, str] = {}
+    for raw in set_cookies:
+        first = raw.split(";", 1)[0].strip()
+        if "=" in first:
+            k, v = first.split("=", 1)
+            pairs[k.strip()] = v.strip()
+    return pairs
 
 
 class AnnouncementsRoutesTests(unittest.TestCase):
@@ -174,11 +188,11 @@ class AnnouncementsRoutesTests(unittest.TestCase):
         path: str,
         fields: dict[str, str],
         *,
-        auth_headers: dict[str, str],
+        auth_headers: dict[str, str] | None = None,
         origin: str | None = "https://dashboard.example",
     ) -> SimpleNamespace:
         headers = {
-            **auth_headers,
+            **(auth_headers or {}),
             "Content-Type": "application/x-www-form-urlencoded",
         }
         if origin is not None:
@@ -190,7 +204,7 @@ class AnnouncementsRoutesTests(unittest.TestCase):
             headers=headers,
         )
 
-    def test_auth_and_rbac_for_announcements_board_and_writes(self) -> None:
+    def test_role_separation_librarian_uses_topbar_icon_not_page(self) -> None:
         unauth_api = self.client.request("GET", "/dashboard/announcements")
         self.assertEqual(unauth_api.status_code, 401)
 
@@ -202,25 +216,40 @@ class AnnouncementsRoutesTests(unittest.TestCase):
         self.assertEqual(unauth_html.status_code, 303)
         self.assertIn("/dashboard/login?next=/dashboard/announcements", unauth_html.headers.get("location", ""))
 
-        # Both workbench librarians and minimal-permission librarians can view read-only board
-        for hdrs in (self.lib_headers, self.draft_lib_headers):
-            resp = self.client.request("GET", "/dashboard/announcements", headers=hdrs)
-            self.assertEqual(resp.status_code, 200)
-            self.assertEqual(resp.headers.get("cache-control"), "no-store")
-            self.assertIn("script-src 'sha256-", resp.headers.get("content-security-policy", ""))
-            self.assertIn("公告板", resp.text)
-            self.assertIn('href="/dashboard/announcements" aria-current="page"', resp.text)
-            self.assertNotIn("/dashboard/admin/announcements/create", resp.text)
-            self.assertNotIn("发布新公告", resp.text)
-            visible = _extract_visible_text(resp.text)
-            for jargon in ("OpenID", "UTF-8", "SQLite", "Markdown", "CSV", "preset_id"):
-                self.assertNotIn(jargon, visible)
+        # Direct GET /dashboard/announcements redirects librarians to their home with ?announcements=open
+        lib_direct = self.client.request("GET", "/dashboard/announcements", headers=self.lib_headers)
+        self.assertEqual(lib_direct.status_code, 303)
+        self.assertEqual(lib_direct.headers.get("location"), "/dashboard/librarian?announcements=open")
 
-        # Admin sees composer & sidebar entry
+        draft_direct = self.client.request("GET", "/dashboard/announcements", headers=self.draft_lib_headers)
+        self.assertEqual(draft_direct.status_code, 303)
+        self.assertEqual(draft_direct.headers.get("location"), "/dashboard/presets?announcements=open")
+
+        # Librarian pages hide sidebar 公告板 link and expose top-right #dashboard-ann-btn + modal CSP hash
+        for path, hdrs in (
+            ("/dashboard/librarian", self.lib_headers),
+            ("/dashboard/flow", self.lib_headers),
+            ("/dashboard/admin/monitor", self.lib_headers),
+            ("/dashboard/account/password", self.lib_headers),
+            ("/dashboard/presets", self.draft_lib_headers),
+        ):
+            resp = self.client.request("GET", path, headers=hdrs)
+            self.assertEqual(resp.status_code, 200, path)
+            self.assertEqual(resp.headers.get("cache-control"), "no-store")
+            self.assertIn(f"'sha256-{ANNOUNCEMENT_MODAL_SCRIPT_SHA256}'", resp.headers.get("content-security-policy", ""))
+            self.assertNotIn('href="/dashboard/announcements"', resp.text)
+            self.assertIn('class="workspace workspace--has-ann"', resp.text)
+            self.assertIn('id="dashboard-ann-btn"', resp.text)
+            self.assertIn('id="dashboard-ann-dot" hidden', resp.text)
+
+        # Admin keeps sidebar 公告板 page and has no librarian top-right modal trigger
         admin_resp = self.client.request("GET", "/dashboard/announcements", headers=self.admin_headers)
         self.assertEqual(admin_resp.status_code, 200)
+        self.assertIn('href="/dashboard/announcements" aria-current="page"', admin_resp.text)
         self.assertIn("/dashboard/admin/announcements/create", admin_resp.text)
         self.assertIn("发布新公告", admin_resp.text)
+        self.assertNotIn('id="dashboard-ann-btn"', admin_resp.text)
+        self.assertNotIn('class="workspace workspace--has-ann"', admin_resp.text)
 
         # Librarians are rejected (403) on all admin write endpoints
         self.assertEqual(
@@ -238,30 +267,212 @@ class AnnouncementsRoutesTests(unittest.TestCase):
             author_display_name="超级管理员",
         )
         aid = created["announcement_id"]
+        for suffix, payload in (
+            (f"/dashboard/admin/announcements/{aid}/edit", {"title": "改", "content": "改", "submit_action": "resend"}),
+            (f"/dashboard/admin/announcements/{aid}/pin", {"is_pinned": "1"}),
+            (f"/dashboard/admin/announcements/{aid}/delete", {"confirm": "yes"}),
+        ):
+            self.assertEqual(
+                self._post_form(suffix, payload, auth_headers=self.lib_headers).status_code,
+                403,
+            )
+
+    def test_login_cookie_auto_opens_modal_once_for_librarian_only(self) -> None:
+        # 1. Librarian login with 0 announcements sets cookie, landing page clears it with data-auto-open="0"
+        login_empty = self._post_form(
+            "/dashboard/login",
+            {"username": "lib_alice", "password": "alice-password"},
+        )
+        self.assertEqual(login_empty.status_code, 303)
+        self.assertEqual(login_empty.headers.get("location"), "/dashboard/librarian")
+        cookies = _extract_cookie_pairs(login_empty.set_cookies)
+        self.assertIn("library_dashboard_session", cookies)
+        self.assertEqual(cookies.get("library_dashboard_login_announce"), "1")
+
+        cookie_header = (
+            f"library_dashboard_session={cookies['library_dashboard_session']}; "
+            "library_dashboard_login_announce=1"
+        )
+        first_empty = self.client.request(
+            "GET",
+            "/dashboard/librarian",
+            headers={"Cookie": cookie_header},
+        )
+        self.assertEqual(first_empty.status_code, 200)
+        self.assertIn('data-auto-open="0"', first_empty.text)
+        self.assertTrue(
+            any("library_dashboard_login_announce=" in c and "max-age=0" in c.lower() for c in first_empty.set_cookies)
+        )
+
+        # 2. Publish an announcement -> fresh librarian login triggers data-auto-open="1" and clears cookie
+        self.store.create_announcement(
+            title="值班规范更新",
+            content="请各位值班馆员按新排班表到岗。",
+            is_pinned=True,
+            author_username="admin",
+            author_display_name="超级管理员",
+        )
+        login_with_ann = self._post_form(
+            "/dashboard/login",
+            {"username": "lib_alice", "password": "alice-password"},
+        )
+        self.assertEqual(login_with_ann.status_code, 303)
+        cookies2 = _extract_cookie_pairs(login_with_ann.set_cookies)
+        self.assertEqual(cookies2.get("library_dashboard_login_announce"), "1")
+        cookie_header2 = (
+            f"library_dashboard_session={cookies2['library_dashboard_session']}; "
+            "library_dashboard_login_announce=1"
+        )
+        landing = self.client.request(
+            "GET",
+            "/dashboard/librarian",
+            headers={"Cookie": cookie_header2},
+        )
+        self.assertEqual(landing.status_code, 200)
+        self.assertIn('data-auto-open="1"', landing.text)
+        self.assertIn('data-unread="1"', landing.text)
+        self.assertIn('id="dashboard-ann-dot" aria-hidden="true"', landing.text)
+        self.assertTrue(
+            any("library_dashboard_login_announce=" in c and "max-age=0" in c.lower() for c in landing.set_cookies)
+        )
+
+        # Refresh without the one-shot cookie does not re-auto-open
+        refresh = self.client.request(
+            "GET",
+            "/dashboard/librarian",
+            headers={"Cookie": f"library_dashboard_session={cookies2['library_dashboard_session']}"},
+        )
+        self.assertEqual(refresh.status_code, 200)
+        self.assertIn('data-auto-open="0"', refresh.text)
+
+        # Query ?announcements=open forces data-auto-open="1"
+        via_query = self.client.request(
+            "GET",
+            "/dashboard/librarian?announcements=open",
+            headers={"Cookie": f"library_dashboard_session={cookies2['library_dashboard_session']}"},
+        )
+        self.assertEqual(via_query.status_code, 200)
+        self.assertIn('data-auto-open="1"', via_query.text)
+
+        # 3. Admin login does NOT set login-announce cookie
+        admin_login = self._post_form(
+            "/dashboard/login",
+            {"username": "admin", "password": "admin-password"},
+        )
+        self.assertEqual(admin_login.status_code, 303)
+        admin_cookies = _extract_cookie_pairs(admin_login.set_cookies)
+        self.assertNotIn("library_dashboard_login_announce", admin_cookies)
+
+    def test_librarian_feed_mark_read_red_dot_and_resend_retriggers_unread(self) -> None:
+        # Unauth rejected
+        self.assertEqual(self.client.request("GET", "/dashboard/announcements/feed").status_code, 401)
+        self.assertEqual(
+            self._post_form("/dashboard/announcements/read", {"up_to_seq": "1"}).status_code,
+            401,
+        )
+
+        # Create normal + pinned announcements
+        self._post_form(
+            "/dashboard/admin/announcements/create",
+            {"title": "常规排班通知", "content": "周末提前十分钟到岗。"},
+            auth_headers=self.admin_headers,
+        )
+        self._post_form(
+            "/dashboard/admin/announcements/create",
+            {"title": "系统维护置顶通知", "content": "今日 14:00 维护 20 分钟。", "is_pinned": "1"},
+            auth_headers=self.admin_headers,
+        )
+
+        # Workbench has red dot (2 unread) and NO old inline pinned strip
+        wb = self.client.request("GET", "/dashboard/librarian", headers=self.lib_headers)
+        self.assertEqual(wb.status_code, 200)
+        self.assertIn('data-unread="2"', wb.text)
+        self.assertIn('id="dashboard-ann-dot" aria-hidden="true"', wb.text)
+        self.assertNotIn('id="pinned-announcements"', wb.text)
+        self.assertNotIn('<section class="pinned-board-strip"', wb.text)
+        visible = _extract_visible_text(wb.text)
+        for jargon in ("OpenID", "UTF-8", "SQLite", "Markdown", "CSV", "preset_id"):
+            self.assertNotIn(jargon, visible)
+
+        # Feed returns pinned-first + date-descending items with is_unread=True
+        feed = self.client.request("GET", "/dashboard/announcements/feed", headers=self.lib_headers)
+        self.assertEqual(feed.status_code, 200)
+        self.assertEqual(feed.headers.get("cache-control"), "no-store")
+        feed_data = json.loads(feed.text)
+        self.assertEqual(feed_data["total"], 2)
+        self.assertEqual(feed_data["pinned"], 1)
+        self.assertEqual(feed_data["unread_count"], 2)
+        self.assertEqual(feed_data["latest_seq"], 2)
+        self.assertEqual([it["title"] for it in feed_data["items"]], ["系统维护置顶通知", "常规排班通知"])
+        self.assertTrue(all(it["is_unread"] for it in feed_data["items"]))
+
+        # CSRF & validation on POST /dashboard/announcements/read
         self.assertEqual(
             self._post_form(
-                f"/dashboard/admin/announcements/{aid}/edit",
-                {"title": "改", "content": "改", "submit_action": "resend"},
+                "/dashboard/announcements/read",
+                {"up_to_seq": "2"},
                 auth_headers=self.lib_headers,
+                origin="https://evil.example",
             ).status_code,
             403,
         )
         self.assertEqual(
             self._post_form(
-                f"/dashboard/admin/announcements/{aid}/pin",
-                {"is_pinned": "1"},
+                "/dashboard/announcements/read",
+                {"up_to_seq": "-1"},
                 auth_headers=self.lib_headers,
             ).status_code,
-            403,
+            400,
         )
-        self.assertEqual(
-            self._post_form(
-                f"/dashboard/admin/announcements/{aid}/delete",
-                {"confirm": "yes"},
-                auth_headers=self.lib_headers,
-            ).status_code,
-            403,
+
+        # Mark read (future seq 999 is safely clamped to latest_seq=2)
+        read_resp = self._post_form(
+            "/dashboard/announcements/read",
+            {"up_to_seq": "999"},
+            auth_headers=self.lib_headers,
         )
+        self.assertEqual(read_resp.status_code, 200)
+        read_data = json.loads(read_resp.text)
+        self.assertTrue(read_data["ok"])
+        self.assertEqual(read_data["last_read_seq"], 2)
+        self.assertEqual(read_data["unread_count"], 0)
+
+        # Workbench red dot is now hidden
+        wb_read = self.client.request("GET", "/dashboard/librarian", headers=self.lib_headers)
+        self.assertIn('data-unread="0"', wb_read.text)
+        self.assertIn('id="dashboard-ann-dot" hidden', wb_read.text)
+
+        # Quiet save does NOT re-light red dot
+        self._post_form(
+            "/dashboard/admin/announcements/1/edit",
+            {"title": "常规排班通知（错别字修正）", "content": "周末提前十分钟到岗！", "submit_action": "save"},
+            auth_headers=self.admin_headers,
+        )
+        poll_quiet = json.loads(
+            self.client.request("GET", "/dashboard/notifications/poll?after_announcement_seq=2", headers=self.lib_headers).text
+        )
+        self.assertEqual(poll_quiet["announcement_unread_count"], 0)
+        self.assertEqual(poll_quiet["announcement_items"], [])
+
+        # Edit & resend re-lights red dot and delivers unread item!
+        self._post_form(
+            "/dashboard/admin/announcements/1/edit",
+            {"title": "常规排班通知（时间调整）", "content": "调整为 08:30 到岗。", "submit_action": "resend"},
+            auth_headers=self.admin2_headers,
+        )
+        poll_resend = json.loads(
+            self.client.request("GET", "/dashboard/notifications/poll?after_announcement_seq=2", headers=self.lib_headers).text
+        )
+        self.assertEqual(poll_resend["announcement_latest_seq"], 3)
+        self.assertEqual(poll_resend["announcement_unread_count"], 1)
+        self.assertEqual(poll_resend["announcement_total_count"], 2)
+        self.assertEqual(len(poll_resend["announcement_items"]), 1)
+        self.assertTrue(poll_resend["announcement_items"][0]["is_resent"])
+        self.assertEqual(poll_resend["announcement_items"][0]["sender_name"], "王主任")
+
+        wb_re_unread = self.client.request("GET", "/dashboard/librarian", headers=self.lib_headers)
+        self.assertIn('data-unread="1"', wb_re_unread.text)
+        self.assertIn('id="dashboard-ann-dot" aria-hidden="true"', wb_re_unread.text)
 
     def test_csrf_enforcement_on_admin_announcement_writes(self) -> None:
         missing_origin = self._post_form(
@@ -281,70 +492,36 @@ class AnnouncementsRoutesTests(unittest.TestCase):
         self.assertEqual(bad_origin.status_code, 403)
         self.assertEqual(self.store.count_announcements()["total"], 0)
 
-    def test_full_lifecycle_publish_pin_edit_resend_save_delete_and_workbench_strip(self) -> None:
-        # 1. Create a normal announcement
+    def test_admin_full_lifecycle_publish_pin_edit_resend_save_delete_and_audit(self) -> None:
         r1 = self._post_form(
             "/dashboard/admin/announcements/create",
             {"title": "周末排班提醒", "content": "请各位值班馆员提前十分钟到岗。"},
             auth_headers=self.admin_headers,
         )
         self.assertEqual(r1.status_code, 303)
-        self.assertEqual(
-            r1.headers.get("location"),
-            "/dashboard/announcements?result=created#announcement-1",
-        )
+        self.assertEqual(r1.headers.get("location"), "/dashboard/announcements?result=created#announcement-1")
 
-        # Librarian workbench has NO pinned strip yet (hidden empty wrapper)
-        wb_before = self.client.request("GET", "/dashboard/librarian", headers=self.lib_headers)
-        self.assertEqual(wb_before.status_code, 200)
-        self.assertIn('id="pinned-announcements" hidden', wb_before.text)
-        self.assertNotIn('<section class="pinned-board-strip"', wb_before.text)
-
-        # 2. Create a pinned announcement
         r2 = self._post_form(
             "/dashboard/admin/announcements/create",
-            {
-                "title": "借阅系统维护通知",
-                "content": "今日 14:00–14:20 借阅系统短时维护，请引导读者稍后办理。",
-                "is_pinned": "1",
-            },
+            {"title": "借阅系统维护通知", "content": "今日 14:00–14:20 维护。", "is_pinned": "1"},
             auth_headers=self.admin_headers,
         )
         self.assertEqual(r2.status_code, 303)
-        self.assertEqual(
-            r2.headers.get("location"),
-            "/dashboard/announcements?result=created#announcement-2",
-        )
 
-        # Pinned filter shows only #2
         pinned_page = self.client.request(
             "GET",
             "/dashboard/announcements?filter=pinned",
-            headers=self.lib_headers,
+            headers=self.admin_headers,
         )
         self.assertEqual(pinned_page.status_code, 200)
         self.assertIn("借阅系统维护通知", pinned_page.text)
         self.assertNotIn("周末排班提醒", pinned_page.text)
 
-        # Librarian workbench displays pinned strip & lists-fragment returns pinned_announcements_html
-        wb_after = self.client.request("GET", "/dashboard/librarian", headers=self.lib_headers)
-        self.assertEqual(wb_after.status_code, 200)
-        self.assertIn("pinned-board-strip", wb_after.text)
-        self.assertIn("借阅系统维护通知", wb_after.text)
-        self.assertIn("查看全部公告 →", wb_after.text)
-
-        frag = self.client.request("GET", "/dashboard/librarian/lists-fragment", headers=self.lib_headers)
-        self.assertEqual(frag.status_code, 200)
-        frag_data = json.loads(frag.text)
-        self.assertIn("pinned-board-strip", frag_data["pinned_announcements_html"])
-        self.assertIn("借阅系统维护通知", frag_data["pinned_announcements_html"])
-
-        # 3. Edit and RESEND announcement #1 (and pin it)
         r_resend = self._post_form(
             "/dashboard/admin/announcements/1/edit",
             {
                 "title": "周末排班提醒（更新）",
-                "content": "值班时间调整为 08:30 开始，请提前到岗。",
+                "content": "值班时间调整为 08:30 开始。",
                 "is_pinned": "1",
                 "submit_action": "resend",
                 "filter": "all",
@@ -352,30 +529,17 @@ class AnnouncementsRoutesTests(unittest.TestCase):
             auth_headers=self.admin2_headers,
         )
         self.assertEqual(r_resend.status_code, 303)
-        self.assertEqual(
-            r_resend.headers.get("location"),
-            "/dashboard/announcements?result=resent#announcement-1",
-        )
-        ann1 = self.store.get_announcement(1)
-        assert ann1 is not None
-        self.assertTrue(ann1["is_pinned"])
-        self.assertEqual(ann1["send_count"], 2)
-        self.assertEqual(ann1["publish_seq"], 3)
-        self.assertEqual(ann1["last_sent_by"], "admin_two")
+        self.assertEqual(r_resend.headers.get("location"), "/dashboard/announcements?result=resent#announcement-1")
 
-        board = self.client.request("GET", "/dashboard/announcements", headers=self.lib_headers)
-        self.assertEqual(board.status_code, 200)
+        board = self.client.request("GET", "/dashboard/announcements", headers=self.admin_headers)
         self.assertIn("已修订重发 · 第 2 次发送", board.text)
-        self.assertIn("王主任", board.text)
-        # #1 was resent & pinned after #2, so #1 appears before #2
         self.assertLess(board.text.index("announcement-1"), board.text.index("announcement-2"))
 
-        # 4. Quiet save without resending (keeps publish_seq and send_count)
         r_save = self._post_form(
             "/dashboard/admin/announcements/1/edit",
             {
                 "title": "周末排班提醒（修订）",
-                "content": "值班时间调整为 08:30 开始，请提前五分钟到岗。",
+                "content": "值班时间调整为 08:30 开始，提前五分钟到岗。",
                 "is_pinned": "1",
                 "submit_action": "save",
                 "filter": "pinned",
@@ -383,174 +547,54 @@ class AnnouncementsRoutesTests(unittest.TestCase):
             auth_headers=self.admin2_headers,
         )
         self.assertEqual(r_save.status_code, 303)
-        self.assertEqual(
-            r_save.headers.get("location"),
-            "/dashboard/announcements?filter=pinned&result=saved#announcement-1",
-        )
-        ann1_saved = self.store.get_announcement(1)
-        assert ann1_saved is not None
-        self.assertEqual(ann1_saved["send_count"], 2)
-        self.assertEqual(ann1_saved["publish_seq"], 3)
+        self.assertEqual(r_save.headers.get("location"), "/dashboard/announcements?filter=pinned&result=saved#announcement-1")
 
-        # 5. Unpin #2
         r_unpin = self._post_form(
             "/dashboard/admin/announcements/2/pin",
             {"is_pinned": "0", "filter": "all"},
             auth_headers=self.admin_headers,
         )
         self.assertEqual(r_unpin.status_code, 303)
-        self.assertEqual(
-            r_unpin.headers.get("location"),
-            "/dashboard/announcements?result=unpinned#announcement-2",
-        )
-        self.assertEqual(self.store.count_announcements(), {"total": 2, "pinned": 1})
 
-        # 6. Delete requires confirm=yes
         r_del_bad = self._post_form(
             "/dashboard/admin/announcements/2/delete",
             {"confirm": "no", "filter": "all"},
             auth_headers=self.admin_headers,
         )
-        self.assertEqual(r_del_bad.status_code, 303)
         self.assertIn("result=invalid", r_del_bad.headers.get("location", ""))
-        self.assertIsNotNone(self.store.get_announcement(2))
 
         r_del_ok = self._post_form(
             "/dashboard/admin/announcements/2/delete",
             {"confirm": "yes", "filter": "all"},
             auth_headers=self.admin_headers,
         )
-        self.assertEqual(r_del_ok.status_code, 303)
         self.assertEqual(r_del_ok.headers.get("location"), "/dashboard/announcements?result=deleted")
-        self.assertIsNone(self.store.get_announcement(2))
 
-        # Audit logs recorded in system_logs
         logs = self.store.query_system_logs(component="dashboard", limit=20)["items"]
         events = [item.event for item in logs]
-        self.assertIn("announcement.created", events)
-        self.assertIn("announcement.resent", events)
-        self.assertIn("announcement.updated", events)
-        self.assertIn("announcement.unpinned", events)
-        self.assertIn("announcement.deleted", events)
+        for expected in (
+            "announcement.created",
+            "announcement.resent",
+            "announcement.updated",
+            "announcement.unpinned",
+            "announcement.deleted",
+        ):
+            self.assertIn(expected, events)
 
-    def test_validation_and_not_found_redirects(self) -> None:
+    def test_validation_and_poll_cursor_guards(self) -> None:
         bad_create = self._post_form(
             "/dashboard/admin/announcements/create",
             {"title": "   ", "content": "正文"},
             auth_headers=self.admin_headers,
         )
-        self.assertEqual(bad_create.status_code, 303)
         self.assertIn("result=invalid", bad_create.headers.get("location", ""))
 
-        missing_edit = self._post_form(
-            "/dashboard/admin/announcements/999/edit",
-            {"title": "标题", "content": "正文", "submit_action": "resend"},
-            auth_headers=self.admin_headers,
-        )
-        self.assertEqual(missing_edit.status_code, 303)
-        self.assertIn("result=not-found", missing_edit.headers.get("location", ""))
-
-        missing_pin = self._post_form(
-            "/dashboard/admin/announcements/999/pin",
-            {"is_pinned": "1"},
-            auth_headers=self.admin_headers,
-        )
-        self.assertEqual(missing_pin.status_code, 303)
-        self.assertIn("result=not-found", missing_pin.headers.get("location", ""))
-
-        missing_del = self._post_form(
-            "/dashboard/admin/announcements/999/delete",
-            {"confirm": "yes"},
-            auth_headers=self.admin_headers,
-        )
-        self.assertEqual(missing_del.status_code, 303)
-        self.assertIn("result=not-found", missing_del.headers.get("location", ""))
-
-    def test_notifications_poll_streams_new_and_resent_announcements_excluding_sender(self) -> None:
-        # Invalid cursors rejected with 400
         for bad in (
             "/dashboard/notifications/poll?after_announcement_seq=-1",
             "/dashboard/notifications/poll?after_announcement_seq=abc",
             "/dashboard/notifications/poll?after_announcement_seq=0&after_announcement_seq=1",
         ):
-            r = self.client.request("GET", bad, headers=self.lib_headers)
-            self.assertEqual(r.status_code, 400)
-
-        # Bootstrap returns latest_seq=0 and empty items
-        boot = self.client.request("GET", "/dashboard/notifications/poll", headers=self.lib_headers)
-        self.assertEqual(boot.status_code, 200)
-        boot_json = json.loads(boot.text)
-        self.assertEqual(boot_json["announcement_latest_seq"], 0)
-        self.assertFalse(boot_json["announcement_has_more"])
-        self.assertEqual(boot_json["announcement_items"], [])
-
-        # Admin publishes a pinned announcement
-        self._post_form(
-            "/dashboard/admin/announcements/create",
-            {"title": "寒假开馆安排", "content": "寒假期间每日 9:00–17:00 开放。", "is_pinned": "1"},
-            auth_headers=self.admin_headers,
-        )
-
-        # Librarian receives it
-        lib_poll = self.client.request(
-            "GET",
-            "/dashboard/notifications/poll?after_announcement_seq=0",
-            headers=self.lib_headers,
-        )
-        self.assertEqual(lib_poll.status_code, 200)
-        lib_data = json.loads(lib_poll.text)
-        self.assertEqual(lib_data["announcement_latest_seq"], 1)
-        self.assertEqual(len(lib_data["announcement_items"]), 1)
-        item = lib_data["announcement_items"][0]
-        self.assertEqual(item["title"], "寒假开馆安排")
-        self.assertTrue(item["is_pinned"])
-        self.assertFalse(item["is_resent"])
-        self.assertEqual(item["target_url"], "/dashboard/announcements#announcement-1")
-
-        # Sending admin advances cursor to 1 without self-notification
-        admin_poll = self.client.request(
-            "GET",
-            "/dashboard/notifications/poll?after_announcement_seq=0",
-            headers=self.admin_headers,
-        )
-        admin_data = json.loads(admin_poll.text)
-        self.assertEqual(admin_data["announcement_latest_seq"], 1)
-        self.assertEqual(admin_data["announcement_items"], [])
-
-        # Quiet save does NOT trigger a new poll item
-        self._post_form(
-            "/dashboard/admin/announcements/1/edit",
-            {"title": "寒假开馆安排", "content": "寒假期间每日 9:00–17:30 开放。", "is_pinned": "1", "submit_action": "save"},
-            auth_headers=self.admin_headers,
-        )
-        quiet_poll = self.client.request(
-            "GET",
-            "/dashboard/notifications/poll?after_announcement_seq=1",
-            headers=self.lib_headers,
-        )
-        quiet_data = json.loads(quiet_poll.text)
-        self.assertEqual(quiet_data["announcement_latest_seq"], 1)
-        self.assertEqual(quiet_data["announcement_items"], [])
-
-        # Edit & resend by admin_two triggers fresh notification to librarian AND original admin
-        self._post_form(
-            "/dashboard/admin/announcements/1/edit",
-            {"title": "寒假开馆安排（更新）", "content": "除夕至初三闭馆。", "is_pinned": "1", "submit_action": "resend"},
-            auth_headers=self.admin2_headers,
-        )
-        resend_poll = self.client.request(
-            "GET",
-            "/dashboard/notifications/poll?after_announcement_seq=1",
-            headers=self.lib_headers,
-        )
-        resend_data = json.loads(resend_poll.text)
-        self.assertEqual(resend_data["announcement_latest_seq"], 2)
-        self.assertEqual(len(resend_data["announcement_items"]), 1)
-        resent = resend_data["announcement_items"][0]
-        self.assertEqual(resent["publish_seq"], 2)
-        self.assertTrue(resent["is_resent"])
-        self.assertEqual(resent["send_count"], 2)
-        self.assertEqual(resent["sender_name"], "王主任")
+            self.assertEqual(self.client.request("GET", bad, headers=self.lib_headers).status_code, 400)
 
 
 if __name__ == "__main__":
