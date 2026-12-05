@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import http.client
+import inspect
 import json
 import logging
 import os
+import re
 import threading
 import time
 import traceback
+import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -48,6 +52,14 @@ from support_backend import (
 from support_backend.articles import ArticleArchiveError
 from support_backend.dashboard import router as _dashboard_router
 from support_backend.llm_client import UnifiedModelRouter
+from support_backend.media import (
+    DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
+    MAX_IMAGE_BYTES,
+    MediaStore,
+    MediaValidationError,
+    is_allowed_wechat_pic_url,
+    validate_image_bytes,
+)
 from support_backend.model_config import ModelRegistry
 from support_backend.rag_pipeline import RagPromotionManager
 from support_backend.runtime_logs import (
@@ -65,6 +77,7 @@ from support_backend.runtime_logs import (
 
 from support_backend.shared import (
     atomic_write_text as _atomic_write_text,
+    build_ssrf_safe_opener,
     env_bool as _env_bool,
     env_float as _env_float,
     env_int as _env_int,
@@ -95,7 +108,12 @@ _SUPPORT_GRAY_ENROLL_KEYWORD = os.environ.get(
 ).strip()
 _SUPPORT_CORPUS_DIR_RAW = os.environ.get("SUPPORT_CORPUS_DIR", "rag-poc/corpus").strip()
 _SUPPORT_ARTICLES_DIR_RAW = os.environ.get("SUPPORT_ARTICLES_DIR", "").strip()
+_SUPPORT_MEDIA_DIR_RAW = os.environ.get("SUPPORT_MEDIA_DIR", "").strip()
 _SUPPORT_INDEX_DIR_RAW = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
+_SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS = max(
+    0.0,
+    _env_float("SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS", DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS),
+)
 _SUPPORT_PRESET_MIN_CONFIDENCE = _env_float(
     "SUPPORT_PRESET_MIN_CONFIDENCE", DEFAULT_PRESET_MIN_CONFIDENCE
 )
@@ -147,9 +165,57 @@ MAX_CASE_SUMMARY_CHARS = 512
 MAX_CASE_MESSAGE_CHARS = 4096
 _MAX_RECENT_EVENTS = 200
 _HTTP_TIMEOUT_SECONDS = 5
+_MEDIA_HTTP_TIMEOUT_SECONDS = 15
+_PIC_URL_HTTP_TIMEOUT_SECONDS = 10
 _ACCESS_TOKEN_REFRESH_MARGIN_SECONDS = 60
 _HEADERS = {"Cache-Control": "no-store"}
 _LOGGER = logging.getLogger("uvicorn.error")
+
+_MULTIPART_MIME_TO_EXT: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_SAFE_MIME_RE = re.compile(r"^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+$")
+
+
+def _sanitize_multipart_filename(filename: str, *, mime_type: str) -> str:
+    ext = _MULTIPART_MIME_TO_EXT.get((mime_type or "").strip().lower(), ".png")
+    raw = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    stem = raw.rsplit(".", 1)[0] if "." in raw else raw
+    ascii_stem = "".join(ch for ch in stem if ch.isascii())
+    cleaned = _SAFE_FILENAME_RE.sub("_", ascii_stem).strip("_-")[:64].strip("_-")
+    if not cleaned:
+        cleaned = "reply"
+    return f"{cleaned}{ext}"
+
+
+def _build_multipart_image_body(
+    image_bytes: bytes,
+    *,
+    filename: str,
+    mime_type: str,
+    field_name: str = "media",
+) -> tuple[bytes, str]:
+    raw_mime = (mime_type or "").strip().lower()
+    safe_mime = raw_mime if _SAFE_MIME_RE.match(raw_mime) else "application/octet-stream"
+    safe_filename = _sanitize_multipart_filename(filename, mime_type=safe_mime)
+    raw_field = "".join(ch for ch in str(field_name or "") if ch.isascii())
+    safe_field = _SAFE_FILENAME_RE.sub("_", raw_field).strip("_-") or "media"
+    payload = bytes(image_bytes)
+    boundary = f"----WeChatRelayBoundary{uuid.uuid4().hex}"
+    while boundary.encode("ascii") in payload:
+        boundary = f"----WeChatRelayBoundary{uuid.uuid4().hex}"
+    header = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{safe_field}"; filename="{safe_filename}"\r\n'
+        f"Content-Type: {safe_mime}\r\n"
+        f"\r\n"
+    ).encode("ascii")
+    trailer = f"\r\n--{boundary}--\r\n".encode("ascii")
+    return header + payload + trailer, f"multipart/form-data; boundary={boundary}"
 
 
 class WeChatCredentialsMissingError(RuntimeError):
@@ -234,13 +300,210 @@ class _WeChatDirectClient:
 
     _TRANSIENT_SEND_RETRY_DELAY_SECONDS = 0.5
 
-    def send_text(self, to_user: str, content: str) -> dict[str, Any]:
-        payload = {
-            "touser": to_user,
-            "msgtype": "text",
-            "text": {"content": _truncate_utf8(content, MAX_CUSTOMER_MESSAGE_BYTES)},
-        }
+    def _download_wechat_pic_url(
+        self,
+        pic_url: str,
+        *,
+        max_bytes: int = MAX_IMAGE_BYTES,
+    ) -> bytes:
+        clean_url = pic_url.strip() if isinstance(pic_url, str) else ""
+        if (
+            not clean_url
+            or not clean_url.lower().startswith(("http://", "https://"))
+            or not is_allowed_wechat_pic_url(clean_url)
+        ):
+            raise WeChatTransportError("disallowed_pic_url")
+        req = URLRequest(
+            clean_url,
+            headers={"User-Agent": "WeChatRelay/1.0"},
+            method="GET",
+        )
+        opener = build_ssrf_safe_opener(allow_private=False)
+        try:
+            with opener.open(req, timeout=_PIC_URL_HTTP_TIMEOUT_SECONDS) as response:
+                raw = response.read(max_bytes + 1)
+        except (TimeoutError, URLError, OSError, http.client.HTTPException) as exc:
+            raise WeChatTransportError(f"pic_url_{type(exc).__name__}") from None
+        except Exception as exc:
+            raise WeChatTransportError(f"pic_url_{type(exc).__name__}") from None
+        if len(raw) > max_bytes:
+            raise WeChatTransportError("pic_url_image_too_large")
+        try:
+            validate_image_bytes(raw, max_bytes=max_bytes)
+        except MediaValidationError as exc:
+            raise WeChatTransportError(f"pic_url_{exc}") from None
+        return bytes(raw)
+
+    def download_media(self, media_id: str, pic_url: str = "") -> bytes:
+        clean_media_id = media_id.strip() if isinstance(media_id, str) else ""
+        clean_pic_url = pic_url.strip() if isinstance(pic_url, str) else ""
+        last_error = ""
+        creds_missing = False
+
+        if clean_media_id:
+            for attempt in range(2):
+                try:
+                    token = self._get_access_token()
+                except WeChatCredentialsMissingError:
+                    creds_missing = True
+                    last_error = "credentials_missing"
+                    break
+                except WeChatTransportError as exc:
+                    last_error = str(exc) or "token_error"
+                    break
+                query = urlencode({"access_token": token, "media_id": clean_media_id})
+                req = URLRequest(
+                    f"https://api.weixin.qq.com/cgi-bin/media/get?{query}",
+                    headers={"Accept": "*/*"},
+                    method="GET",
+                )
+                try:
+                    with urlopen(req, timeout=_MEDIA_HTTP_TIMEOUT_SECONDS) as response:
+                        headers_obj = getattr(response, "headers", None)
+                        raw_ct = ""
+                        if headers_obj is not None:
+                            val = headers_obj.get("Content-Type") or headers_obj.get("content-type") or ""
+                            if isinstance(val, str):
+                                raw_ct = val.strip().lower()
+                        raw = response.read(MAX_IMAGE_BYTES + 1)
+                except (TimeoutError, URLError, OSError, http.client.HTTPException) as exc:
+                    if attempt == 0:
+                        if self._TRANSIENT_SEND_RETRY_DELAY_SECONDS > 0:
+                            time.sleep(self._TRANSIENT_SEND_RETRY_DELAY_SECONDS)
+                        continue
+                    last_error = f"media_get_{type(exc).__name__}"
+                    break
+                except Exception as exc:
+                    last_error = f"media_get_{type(exc).__name__}"
+                    break
+
+                looks_json = (
+                    raw_ct.startswith("application/json")
+                    or raw_ct.startswith("text/plain")
+                    or raw.lstrip()[:1] == b"{"
+                )
+                if looks_json:
+                    if len(raw) > MAX_UPSTREAM_RESPONSE_BYTES:
+                        last_error = "media_get_error"
+                        break
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        last_error = "media_get_error"
+                        break
+                    if isinstance(parsed, dict):
+                        errcode = parsed.get("errcode")
+                        if type(errcode) is int and errcode in _RETRYABLE_TOKEN_ERRCODES and attempt == 0:
+                            self.invalidate_if_matches(token)
+                            continue
+                        last_error = (
+                            f"media_get_errcode_{errcode}"
+                            if type(errcode) is int
+                            else "media_get_error"
+                        )
+                    else:
+                        last_error = "media_get_error"
+                    break
+
+                if len(raw) > MAX_IMAGE_BYTES:
+                    last_error = "media_get_image_too_large"
+                    break
+                try:
+                    validate_image_bytes(raw, max_bytes=MAX_IMAGE_BYTES)
+                except MediaValidationError as exc:
+                    last_error = f"media_get_{exc}"
+                    break
+                return bytes(raw)
+
+        if clean_pic_url:
+            if is_allowed_wechat_pic_url(clean_pic_url):
+                return self._download_wechat_pic_url(clean_pic_url, max_bytes=MAX_IMAGE_BYTES)
+            if not last_error:
+                last_error = "disallowed_pic_url"
+
+        if creds_missing and not clean_pic_url:
+            raise WeChatCredentialsMissingError("WeChat API credentials are unavailable")
+        raise WeChatTransportError(last_error or "missing_media_id")
+
+    def upload_image_media(
+        self,
+        image_bytes: bytes,
+        *,
+        filename: str = "reply.png",
+        mime_type: str = "",
+    ) -> dict[str, Any]:
+        detected_mime, _ = validate_image_bytes(
+            image_bytes,
+            max_bytes=MAX_IMAGE_BYTES,
+            outbound_wechat_only=True,
+        )
+        body, content_type = _build_multipart_image_body(
+            bytes(image_bytes),
+            filename=filename,
+            mime_type=detected_mime,
+        )
         started_at = time.monotonic()
+        for attempt in range(2):
+            token = self._get_access_token()
+            query = urlencode({"access_token": token, "type": "image"})
+            req = URLRequest(
+                f"https://api.weixin.qq.com/cgi-bin/media/upload?{query}",
+                data=body,
+                headers={
+                    "Content-Type": content_type,
+                    "Accept": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urlopen(req, timeout=_MEDIA_HTTP_TIMEOUT_SECONDS) as response:
+                    raw = response.read(MAX_UPSTREAM_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_UPSTREAM_RESPONSE_BYTES:
+                    raise ValueError(f"WeChat API response exceeded {MAX_UPSTREAM_RESPONSE_BYTES} bytes")
+                result = json.loads(raw.decode("utf-8"))
+                if not isinstance(result, dict):
+                    raise ValueError("WeChat API returned a non-object response")
+            except (TimeoutError, URLError, OSError, http.client.HTTPException) as exc:
+                if attempt == 0:
+                    if self._TRANSIENT_SEND_RETRY_DELAY_SECONDS > 0:
+                        time.sleep(self._TRANSIENT_SEND_RETRY_DELAY_SECONDS)
+                    continue
+                raise WeChatTransportError(type(exc).__name__) from None
+            except Exception as exc:
+                raise WeChatTransportError(type(exc).__name__) from None
+
+            raw_errcode = result.get("errcode")
+            raw_media_id = result.get("media_id")
+            media_id = raw_media_id.strip() if isinstance(raw_media_id, str) else ""
+            if raw_errcode is None:
+                if not media_id:
+                    raise WeChatTransportError("media_upload_incomplete")
+                errcode = 0
+            else:
+                if type(raw_errcode) is not int:
+                    raise WeChatTransportError("invalid_errcode")
+                errcode = raw_errcode
+            if errcode in _RETRYABLE_TOKEN_ERRCODES and attempt == 0:
+                self.invalidate_if_matches(token)
+                continue
+            if errcode == 0 and not media_id:
+                raise WeChatTransportError("media_upload_incomplete")
+            return {
+                "ok": errcode == 0,
+                "media_id": media_id if errcode == 0 else "",
+                "errcode": errcode,
+                "errmsg": _safe_errmsg(result.get("errmsg")),
+                "duration_ms": round((time.monotonic() - started_at) * 1000),
+            }
+        raise WeChatTransportError("retry_exhausted")
+
+    def _send_custom_message(
+        self,
+        payload: dict[str, object],
+        *,
+        started_at: float | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic() if started_at is None else started_at
         for attempt in range(2):
             token = self._get_access_token()
             query = urlencode({"access_token": token})
@@ -249,7 +512,7 @@ class _WeChatDirectClient:
                     f"https://api.weixin.qq.com/cgi-bin/message/custom/send?{query}",
                     payload,
                 )
-            except (TimeoutError, URLError, OSError) as exc:
+            except (TimeoutError, URLError, OSError, http.client.HTTPException) as exc:
                 if attempt == 0:
                     if self._TRANSIENT_SEND_RETRY_DELAY_SECONDS > 0:
                         time.sleep(self._TRANSIENT_SEND_RETRY_DELAY_SECONDS)
@@ -267,10 +530,50 @@ class _WeChatDirectClient:
                 "ok": errcode == 0,
                 "errcode": errcode,
                 "errmsg": _safe_errmsg(result.get("errmsg")),
-                "duration_ms": round((time.monotonic() - started_at) * 1000),
+                "duration_ms": round((time.monotonic() - t0) * 1000),
                 "mode": "direct_https",
             }
         raise WeChatTransportError("retry_exhausted")
+
+    def send_text(self, to_user: str, content: str) -> dict[str, Any]:
+        payload: dict[str, object] = {
+            "touser": to_user,
+            "msgtype": "text",
+            "text": {"content": _truncate_utf8(content, MAX_CUSTOMER_MESSAGE_BYTES)},
+        }
+        return self._send_custom_message(payload)
+
+    def send_image(
+        self,
+        to_user: str,
+        image_bytes: bytes,
+        filename: str = "reply.png",
+        mime_type: str = "",
+    ) -> dict[str, Any]:
+        started_at = time.monotonic()
+        upload = self.upload_image_media(
+            image_bytes,
+            filename=filename,
+            mime_type=mime_type,
+        )
+        if not upload.get("ok") or not upload.get("media_id"):
+            return {
+                "ok": False,
+                "errcode": upload.get("errcode"),
+                "errmsg": upload.get("errmsg", ""),
+                "duration_ms": upload.get("duration_ms", round((time.monotonic() - started_at) * 1000)),
+                "mode": "direct_https",
+                "wechat_media_id": "",
+            }
+        media_id = str(upload["media_id"])
+        payload: dict[str, object] = {
+            "touser": to_user,
+            "msgtype": "image",
+            "image": {"media_id": media_id},
+        }
+        sent = self._send_custom_message(payload, started_at=started_at)
+        sent["wechat_media_id"] = media_id
+        return sent
 
 
 _DIRECT_CLIENT = _WeChatDirectClient()
@@ -603,6 +906,71 @@ def _resolve_articles_dir(db_path: Path | None = None) -> Path:
     return _LOG_PATH.parent / "articles"
 
 
+def _resolve_media_dir(db_path: Path | None = None) -> Path:
+    if _SUPPORT_MEDIA_DIR_RAW:
+        return Path(_SUPPORT_MEDIA_DIR_RAW)
+    if db_path is not None:
+        return db_path.parent / "media"
+    if _SUPPORT_DB_PATH_RAW:
+        return Path(_SUPPORT_DB_PATH_RAW).parent / "media"
+    return _LOG_PATH.parent / "media"
+
+
+def _accepted_init_params(cls: type[Any]) -> tuple[frozenset[str], bool]:
+    params = inspect.signature(cls.__init__).parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return frozenset(params.keys()), has_var_kw
+
+
+def _build_support_store_kwargs(
+    *,
+    max_wait_seconds: float,
+    media_store: MediaStore,
+    store_cls: type[Any] | None = None,
+) -> dict[str, Any]:
+    target_cls = SupportStore if store_cls is None else store_cls
+    kwargs: dict[str, Any] = {
+        "quiet_seconds": _SUPPORT_QUIET_SECONDS,
+        "max_wait_seconds": max_wait_seconds,
+        "merge_enabled": _SUPPORT_MERGE_ENABLED,
+        "max_preempts": _SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+        "defer_case_routing_to_triage": True,
+    }
+    accepted, has_var_kw = _accepted_init_params(target_cls)
+    if has_var_kw or "context_media_window_seconds" in accepted:
+        kwargs["context_media_window_seconds"] = _SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS
+    if has_var_kw or "media_store" in accepted:
+        kwargs["media_store"] = media_store
+    return kwargs
+
+
+def _build_support_pipeline_kwargs(
+    *,
+    triage_fn: Any,
+    on_purge: Any,
+    pipeline_cls: type[Any] | None = None,
+) -> dict[str, Any]:
+    target_cls = SupportPipeline if pipeline_cls is None else pipeline_cls
+    kwargs: dict[str, Any] = {
+        "send_text_fn": _DIRECT_CLIENT.send_text,
+        "auto_reply_enabled": _SUPPORT_AUTO_REPLY_ENABLED,
+        "auto_reply_allowlist": _SUPPORT_AUTO_REPLY_ALLOWLIST,
+        "gray_enroll_keyword": _SUPPORT_GRAY_ENROLL_KEYWORD,
+        "triage_fn": triage_fn,
+        "on_purge": on_purge,
+        "max_concurrent_triage": _SUPPORT_MAX_CONCURRENT_TRIAGE,
+        "log_retention_seconds": _SUPPORT_LOG_RETENTION_DAYS * 86400.0,
+        "log_debug_retention_seconds": _SUPPORT_LOG_DEBUG_RETENTION_DAYS * 86400.0,
+        "log_max_rows": _SUPPORT_LOG_MAX_ROWS,
+    }
+    accepted, has_var_kw = _accepted_init_params(target_cls)
+    if has_var_kw or "fetch_media_fn" in accepted:
+        kwargs["fetch_media_fn"] = _DIRECT_CLIENT.download_media
+    if has_var_kw or "send_image_fn" in accepted:
+        kwargs["send_image_fn"] = _DIRECT_CLIENT.send_image
+    return kwargs
+
+
 def _get_article_store(application: FastAPI) -> ArticleArchiveStore:
     store = getattr(application.state, "article_store", None)
     if isinstance(store, ArticleArchiveStore):
@@ -687,14 +1055,15 @@ async def _lifespan(application: FastAPI):
             if _SUPPORT_DB_PATH_RAW
             else (_LOG_PATH.parent / "library-support.db")
         )
+        media_store = MediaStore(_resolve_media_dir(db_path))
+        application.state.media_store = media_store
         max_wait_seconds = max(_SUPPORT_MAX_WAIT_SECONDS, _SUPPORT_QUIET_SECONDS)
         support_store = SupportStore(
             db_path,
-            quiet_seconds=_SUPPORT_QUIET_SECONDS,
-            max_wait_seconds=max_wait_seconds,
-            merge_enabled=_SUPPORT_MERGE_ENABLED,
-            max_preempts=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
-            defer_case_routing_to_triage=True,
+            **_build_support_store_kwargs(
+                max_wait_seconds=max_wait_seconds,
+                media_store=media_store,
+            ),
         )
         attach_log_store(support_store)
         install_stdlib_log_handler()
@@ -807,16 +1176,10 @@ async def _lifespan(application: FastAPI):
 
         pipeline = SupportPipeline(
             support_store,
-            send_text_fn=_DIRECT_CLIENT.send_text,
-            auto_reply_enabled=_SUPPORT_AUTO_REPLY_ENABLED,
-            auto_reply_allowlist=_SUPPORT_AUTO_REPLY_ALLOWLIST,
-            gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
-            triage_fn=responder.triage,
-            on_purge=_compact_relay_log,
-            max_concurrent_triage=_SUPPORT_MAX_CONCURRENT_TRIAGE,
-            log_retention_seconds=_SUPPORT_LOG_RETENTION_DAYS * 86400.0,
-            log_debug_retention_seconds=_SUPPORT_LOG_DEBUG_RETENTION_DAYS * 86400.0,
-            log_max_rows=_SUPPORT_LOG_MAX_ROWS,
+            **_build_support_pipeline_kwargs(
+                triage_fn=responder.triage,
+                on_purge=_compact_relay_log,
+            ),
         )
         pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
             outcome, plan, deliver_reply_fn=pipeline.deliver_reply
@@ -923,6 +1286,7 @@ async def _lifespan(application: FastAPI):
         application.state.model_router = None
         application.state.model_registry = None
         application.state.article_store = None
+        application.state.media_store = None
         application.state.relay_store = None
         application.state.rag_promotion_manager = None
         application.state.eval_workspace = None
