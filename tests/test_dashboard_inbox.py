@@ -844,6 +844,310 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_shadow_reply_hides_by_default_when_staff_replied_or_ignored(self):
+        import re
+
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "shadow_hide.db", merge_enabled=True, clock=lambda: now[0])
+            try:
+                def _row_li(html_text: str, seq: int) -> str:
+                    m = re.search(rf'<li\b[^>]*id="inbox-{seq}"[^>]*>.*?</li>', html_text, re.S)
+                    self.assertIsNotNone(m, f"Missing inbox row for seq={seq}")
+                    assert m is not None
+                    return m.group(0)
+
+                # 1) Direct inbox message with shadow reply: visible while unhandled, even after failed staff reply
+                ev_direct = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "sh-hide-direct",
+                        "from_user": "o_reader_direct",
+                        "to_user": "library",
+                        "content": "请问借书证丢失怎么补办？",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="请问借书证丢失怎么补办？"),
+                    client_ip="",
+                )
+                assert ev_direct.batch is not None
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_reader_direct",
+                    trigger_kind="preset_exact",
+                    trigger_ref_id=ev_direct.batch.batch_id,
+                    content="携带校园卡前往总服务台挂失补办。",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=now[0] + 1,
+                )
+                # Failed staff reply must NOT hide the shadow draft
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_reader_direct",
+                    trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=ev_direct.seq,
+                    content="尝试回复失败",
+                    delivery_mode="direct_https",
+                    status="failed",
+                    operator_username="alice",
+                    now_epoch=now[0] + 2,
+                )
+
+                html_before = render_inbox(store, can_reply=True, can_ignore=True, active_view="inbox")
+                li_before = _row_li(html_before, ev_direct.seq)
+                self.assertIn("inbox-auto-reply--shadow", li_before)
+                self.assertNotIn("inbox-shadow-collapsed", li_before)
+                self.assertNotIn("影子", html_before)
+
+                # Sent manual inbox reply -> shadow draft collapses by default
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_reader_direct",
+                    trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=ev_direct.seq,
+                    content="请携带一卡通到二楼总台办理挂失。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    operator_username="alice",
+                    now_epoch=now[0] + 3,
+                )
+                html_replied = render_inbox(store, can_reply=True, can_ignore=True, active_view="inbox")
+                li_replied = _row_li(html_replied, ev_direct.seq)
+                self.assertIn(
+                    f'<details class="inbox-shadow-collapsed" data-shadow-collapsed="1" data-shadow-toggle-key="shadow-{ev_direct.seq}">',
+                    li_replied,
+                )
+                self.assertNotIn('class="inbox-shadow-collapsed" open', li_replied)
+                self.assertIn('<summary class="inbox-shadow-toggle">查看参考草稿（未发送）</summary>', li_replied)
+                self.assertIn("携带校园卡前往总服务台挂失补办。", li_replied)
+                self.assertNotIn("影子", html_replied)
+
+                # 2) Ignored inbox message -> shadow draft collapses, restore -> expands again
+                now[0] += 20
+                ev_ign = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "sh-hide-ign",
+                        "from_user": "o_reader_ign",
+                        "to_user": "library",
+                        "content": "收藏文章转发测试",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="收藏文章转发测试"),
+                    client_ip="",
+                )
+                assert ev_ign.batch is not None
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_reader_ign",
+                    trigger_kind="fallback_unknown",
+                    trigger_ref_id=ev_ign.batch.batch_id,
+                    content="如需馆藏帮助请直接说明问题。",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=now[0] + 1,
+                )
+                self.assertIsNotNone(store.ignore_inbox_event(ev_ign.seq, ignored_by="alice"))
+                html_ign = render_inbox(store, can_reply=True, can_ignore=True, active_view="inbox")
+                li_ign = _row_li(html_ign, ev_ign.seq)
+                self.assertIn('data-ignored="1"', li_ign)
+                self.assertIn("inbox-shadow-collapsed", li_ign)
+                self.assertIn("查看参考草稿（未发送）", li_ign)
+
+                self.assertIsNotNone(store.restore_ignored_inbox_event(ev_ign.seq))
+                html_restored = render_inbox(store, can_reply=True, can_ignore=True, active_view="inbox")
+                li_restored = _row_li(html_restored, ev_ign.seq)
+                self.assertIn('data-ignored="0"', li_restored)
+                self.assertIn("inbox-auto-reply--shadow", li_restored)
+                self.assertNotIn("inbox-shadow-collapsed", li_restored)
+
+                # 3) Merged batch sibling reply collapses shared shadow draft on both messages
+                now[0] += 20
+                ev_b1 = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "sh-hide-b1",
+                        "from_user": "o_reader_batch",
+                        "to_user": "library",
+                        "content": "请问",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="请问"),
+                    client_ip="",
+                )
+                now[0] += 1
+                ev_b2 = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "sh-hide-b2",
+                        "from_user": "o_reader_batch",
+                        "to_user": "library",
+                        "content": "论文查重怎么预约？",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="论文查重怎么预约？"),
+                    client_ip="",
+                )
+                assert ev_b1.batch is not None and ev_b2.batch is not None
+                self.assertEqual(ev_b1.batch.batch_id, ev_b2.batch.batch_id)
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_reader_batch",
+                    trigger_kind="tier2_short",
+                    trigger_ref_id=ev_b1.batch.batch_id,
+                    content="查重服务可通过学科服务预约。",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=now[0] + 2,
+                )
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_reader_batch",
+                    trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=ev_b2.seq,
+                    content="请发邮件至查重邮箱预约。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    operator_username="bob",
+                    now_epoch=now[0] + 3,
+                )
+                html_batch = render_inbox(store, can_reply=True, active_view="inbox")
+                self.assertIn("inbox-shadow-collapsed", _row_li(html_batch, ev_b1.seq))
+                self.assertIn("inbox-shadow-collapsed", _row_li(html_batch, ev_b2.seq))
+
+                # 4) Multi-batch staff case: replying to case collapses earlier turns' shadow drafts,
+                #    but a newer follow-up message after the reply keeps its shadow draft visible.
+                now[0] += 30
+                ev_c1 = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "sh-hide-c1",
+                        "from_user": "o_reader_case",
+                        "to_user": "library",
+                        "content": "我的借阅记录有异常",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="我的借阅记录有异常"),
+                    client_ip="",
+                )
+                assert ev_c1.batch is not None
+                store.flush_batch(ev_c1.batch.batch_id)
+                case = store.create_staff_case(
+                    account_id="library",
+                    reader_id="o_reader_case",
+                    summary="借阅记录异常",
+                    latest_message="我的借阅记录有异常",
+                    source_batch_id=ev_c1.batch.batch_id,
+                    source_event_seq=ev_c1.seq,
+                    now_epoch=now[0] + 1,
+                )
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_reader_case",
+                    trigger_kind="fallback_staff",
+                    trigger_ref_id=case.case_id,
+                    content="已转交馆员核查您的借阅记录。",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=now[0] + 2,
+                )
+                now[0] += 20
+                ev_c2 = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "sh-hide-c2",
+                        "from_user": "o_reader_case",
+                        "to_user": "library",
+                        "content": "补充一下学号是 2024001",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="补充一下学号是 2024001"),
+                    client_ip="",
+                )
+                assert ev_c2.batch is not None
+                store.flush_batch(ev_c2.batch.batch_id)
+                store.append_followup_to_staff_case(
+                    case.case_id,
+                    merged_text="补充一下学号是 2024001",
+                    source_batch_id=ev_c2.batch.batch_id,
+                    source_event_seq=ev_c2.seq,
+                    now_epoch=now[0] + 1,
+                )
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_reader_case",
+                    trigger_kind="staff_case_reply",
+                    trigger_ref_id=case.case_id,
+                    content="已为您核查并消除异常记录。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    operator_username="alice",
+                    now_epoch=now[0] + 5,
+                )
+                # Reader sends a new follow-up AFTER the librarian reply -> new shadow draft stays expanded
+                now[0] += 30
+                ev_c3 = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "text",
+                        "event": "",
+                        "msg_id": "sh-hide-c3",
+                        "from_user": "o_reader_case",
+                        "to_user": "library",
+                        "content": "另外请问欠费怎么交？",
+                        "create_time": str(int(now[0])),
+                    },
+                    classify_message(msg_type="text", content="另外请问欠费怎么交？"),
+                    client_ip="",
+                )
+                assert ev_c3.batch is not None
+                store.flush_batch(ev_c3.batch.batch_id)
+                store.append_followup_to_staff_case(
+                    case.case_id,
+                    merged_text="另外请问欠费怎么交？",
+                    source_batch_id=ev_c3.batch.batch_id,
+                    source_event_seq=ev_c3.seq,
+                    now_epoch=now[0] + 1,
+                )
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_reader_case",
+                    trigger_kind="fallback_staff",
+                    trigger_ref_id=case.case_id,
+                    content="已补充转交馆员为您说明缴费流程。",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=now[0] + 2,
+                )
+
+                inbox_by_seq = {item["seq"]: item for item in store.list_librarian_inbox(limit=20)}
+                self.assertTrue(inbox_by_seq[ev_c1.seq]["staff_replied"])
+                self.assertTrue(inbox_by_seq[ev_c2.seq]["staff_replied"])
+                self.assertFalse(inbox_by_seq[ev_c3.seq]["staff_replied"])
+
+                html_case = render_inbox(store, can_reply=True, active_view="inbox")
+                li_c1 = _row_li(html_case, ev_c1.seq)
+                li_c3 = _row_li(html_case, ev_c3.seq)
+                self.assertIn("inbox-shadow-collapsed", li_c1)
+                self.assertIn("查看参考草稿（2 条未发送）", li_c1)
+                self.assertIn("inbox-auto-reply--shadow", li_c3)
+                self.assertNotIn("inbox-shadow-collapsed", li_c3)
+            finally:
+                store.close()
+
     def test_replying_to_gray_enroll_inbox_item_skips_preset_draft_scan_and_redacts_target(self):
         import asyncio
         import base64

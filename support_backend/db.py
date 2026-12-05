@@ -3388,6 +3388,7 @@ class SupportStore:
                 SELECT ie.seq, ie.received_at_utc, ie.msg_type, ie.content,
                        ie.filter_category, ie.filter_reason, ie.link_meta_json,
                        ie.ignored_at_epoch, ie.ignored_by,
+                       ie.batch_id, ie.staff_case_id,
                        ie.account_id, ie.reader_id
                 FROM inbound_events AS ie
                 WHERE {' AND '.join(clauses)}
@@ -3460,6 +3461,68 @@ class SupportStore:
                     }
                 )
 
+            staff_replied_seqs = {
+                ev_seq
+                for ev_seq, reps in replies_by_seq.items()
+                if any(str(rep.get("status") or "").strip().lower() == "sent" for rep in reps)
+            }
+            related_reply_check_seqs = [
+                int(row["seq"])
+                for row in rows
+                if int(row["seq"]) not in staff_replied_seqs
+                and (row["batch_id"] is not None or row["staff_case_id"] is not None)
+            ]
+            if related_reply_check_seqs:
+                rel_ph = ",".join("?" for _ in related_reply_check_seqs)
+                rel_rows = self._conn.execute(
+                    f"""
+                    SELECT ie.seq
+                    FROM inbound_events AS ie
+                    WHERE ie.seq IN ({rel_ph})
+                      AND EXISTS (
+                          SELECT 1
+                          FROM outbound_replies AS o
+                          WHERE o.account_id = ie.account_id
+                            AND o.reader_id = ie.reader_id
+                            AND o.status = 'sent'
+                            AND (
+                                (
+                                    ie.batch_id IS NOT NULL
+                                    AND o.trigger_kind = 'staff_dashboard_reply'
+                                    AND EXISTS (
+                                        SELECT 1
+                                        FROM inbound_events AS ie_b
+                                        WHERE ie_b.seq = o.trigger_ref_id
+                                          AND ie_b.account_id = ie.account_id
+                                          AND ie_b.reader_id = ie.reader_id
+                                          AND ie_b.batch_id = ie.batch_id
+                                    )
+                                )
+                                OR (
+                                    ie.staff_case_id IS NOT NULL
+                                    AND o.created_at_epoch >= ie.received_at_epoch
+                                    AND (
+                                        (o.trigger_kind = 'staff_case_reply' AND o.trigger_ref_id = ie.staff_case_id)
+                                        OR (
+                                            o.trigger_kind = 'staff_dashboard_reply'
+                                            AND EXISTS (
+                                                SELECT 1
+                                                FROM inbound_events AS ie_c
+                                                WHERE ie_c.seq = o.trigger_ref_id
+                                                  AND ie_c.account_id = ie.account_id
+                                                  AND ie_c.reader_id = ie.reader_id
+                                                  AND ie_c.staff_case_id = ie.staff_case_id
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                      )
+                    """,
+                    related_reply_check_seqs,
+                ).fetchall()
+                staff_replied_seqs.update(int(r["seq"]) for r in rel_rows)
+
             auto_reply_rows = self._conn.execute(
                 f"""
                 SELECT ie.seq AS event_seq,
@@ -3516,6 +3579,7 @@ class SupportStore:
                         "attachment": dict(inb_att) if inb_att is not None else None,
                         "reply_quota": dict(quota_cache[key]),
                         "staff_replies": list(replies_by_seq.get(seq, [])),
+                        "staff_replied": seq in staff_replied_seqs,
                         "auto_replies": auto_list,
                         "auto_replied": any(rep["status"] == "sent" for rep in auto_list),
                         "ignored": row["ignored_at_epoch"] is not None,

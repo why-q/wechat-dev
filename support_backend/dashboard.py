@@ -432,6 +432,10 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var fm=d.querySelector('form[action]');"
     "if(fm)map[fm.getAttribute('action')||'']=1;"
     "});"
+    "root.querySelectorAll('details.inbox-shadow-collapsed[open]').forEach(function(d){"
+    "var key=d.getAttribute('data-shadow-toggle-key')||'';"
+    "if(key)map[key]=1;"
+    "});"
     "return map;"
     "}"
     "function restoreOpenInbox(root,map){"
@@ -439,6 +443,10 @@ _LIBRARIAN_TABS_SCRIPT = (
     "root.querySelectorAll('details.inbox-reply-details,details.shadow-send-details').forEach(function(d){"
     "var fm=d.querySelector('form[action]');"
     "if(fm&&map[fm.getAttribute('action')||''])d.open=true;"
+    "});"
+    "root.querySelectorAll('details.inbox-shadow-collapsed').forEach(function(d){"
+    "var key=d.getAttribute('data-shadow-toggle-key')||'';"
+    "if(key&&map[key])d.open=true;"
     "});"
     "}"
     "var lastQueueHtml=null,lastInboxHtml=null,lastUrgentHtml=null;"
@@ -5938,6 +5946,7 @@ def create_dashboard_router(
             )
             if not delivery.get("ok"):
                 return _redirect_librarian("send-failed", **redir_kw)
+            store.clear_inbox_event_ignored(event_seq)
 
         return _redirect_librarian("shadow-sent", **redir_kw)
 

@@ -2370,6 +2370,52 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         self.assertIn("result=quota-blocked", quota_resp.headers["location"])
         self.assertEqual(len(self.sent_messages), 1)
 
+        # 9) Ignoring an inbox event collapses its shadow draft by default; confirming shadow-send un-ignores it
+        self.now[0] += 10
+        ev_d = self.store.ingest_event(
+            {
+                "transport": "cloud",
+                "msg_type": "text",
+                "event": "",
+                "msg_id": "sh-route-d",
+                "from_user": "o_reader_shadow_ignore",
+                "to_user": "gh_lib",
+                "content": "忽略后隐藏草稿测试",
+                "create_time": str(int(self.now[0])),
+            },
+            classify_message(msg_type="text", content="忽略后隐藏草稿测试"),
+            client_ip="",
+        )
+        assert ev_d.batch is not None
+        shadow_d_id = self.store.record_outbound_reply(
+            account_id="gh_lib",
+            reader_id="o_reader_shadow_ignore",
+            trigger_kind="preset_exact",
+            trigger_ref_id=ev_d.batch.batch_id,
+            content="忽略消息对应的参考草稿。",
+            delivery_mode="shadow",
+            status="shadow",
+            now_epoch=self.now[0] + 1,
+        )
+        self.assertIsNotNone(self.store.ignore_inbox_event(ev_d.seq, ignored_by="shadow_sender"))
+        ignored_page = self.client.request(
+            "GET", "/dashboard/librarian?view=inbox", headers={"cookie": sender_cookie}
+        )
+        self.assertEqual(ignored_page.status_code, 200)
+        self.assertIn(f'data-shadow-toggle-key="shadow-{ev_d.seq}"', ignored_page.text)
+        self.assertIn("查看参考草稿（未发送）", ignored_page.text)
+
+        send_d_resp = self.client.request(
+            "POST",
+            f"/dashboard/librarian/inbox/{ev_d.seq}/shadow/{shadow_d_id}/send",
+            body=form_body,
+            headers={**self.same_origin, "cookie": sender_cookie},
+        )
+        self.assertEqual(send_d_resp.status_code, 303)
+        self.assertIn("result=shadow-sent", send_d_resp.headers["location"])
+        inbox_after_d = {row["seq"]: row for row in self.store.list_librarian_inbox(limit=20)}
+        self.assertFalse(inbox_after_d[ev_d.seq]["ignored"])
+
     def test_self_service_password_change_librarian_admin_and_guards(self):
         # 1) Unauthenticated access: HTML redirects to login with next, non-HTML returns 401
         unauth_html = self.client.request(

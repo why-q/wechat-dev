@@ -639,6 +639,19 @@ def _inbox_form_state_inputs(
     )
 
 
+def _row_has_staff_reply(row: Mapping[str, object]) -> bool:
+    if bool(row.get("staff_replied")):
+        return True
+    raw_staff = row.get("staff_replies")
+    if isinstance(raw_staff, Sequence) and not isinstance(raw_staff, (str, bytes)):
+        return any(
+            isinstance(rep, Mapping)
+            and str(rep.get("status") or "").strip().lower() == "sent"
+            for rep in raw_staff
+        )
+    return False
+
+
 def _render_auto_replies(
     row: Mapping[str, object],
     *,
@@ -671,7 +684,18 @@ def _render_auto_replies(
         if (can_reply and quota_can_reply)
         else ""
     )
-    parts: list[str] = []
+    hide_shadow = (
+        bool(row.get("ignored"))
+        or _row_has_staff_reply(row)
+        or any(
+            isinstance(rep, Mapping)
+            and str(rep.get("status") or "").strip().lower() == "sent"
+            and bool(str(rep.get("operator_username") or "").strip())
+            for rep in raw_replies
+        )
+    )
+    visible_parts: list[str] = []
+    collapsed_shadow_parts: list[str] = []
     for rep in raw_replies:
         if not isinstance(rep, Mapping):
             continue
@@ -715,16 +739,33 @@ def _render_auto_replies(
         if hm:
             meta_parts.append(hm)
         meta = " · ".join(meta_parts)
-        parts.append(
+        card_html = (
             f'<div class="{cls}">'
             f'<span class="inbox-auto-reply-meta">{escape_html(meta)}</span>'
             f'<p class="inbox-auto-reply-body">{escape_html(content)}</p>'
             f"{actions_html}"
             "</div>"
         )
-    if not parts:
+        if status == "shadow" and hide_shadow:
+            collapsed_shadow_parts.append(card_html)
+        else:
+            visible_parts.append(card_html)
+    if collapsed_shadow_parts:
+        toggle_label = (
+            "查看参考草稿（未发送）"
+            if len(collapsed_shadow_parts) == 1
+            else f"查看参考草稿（{len(collapsed_shadow_parts)} 条未发送）"
+        )
+        toggle_key_attr = f' data-shadow-toggle-key="shadow-{seq}"' if seq > 0 else ""
+        visible_parts.append(
+            f'<details class="inbox-shadow-collapsed" data-shadow-collapsed="1"{toggle_key_attr}>'
+            f'<summary class="inbox-shadow-toggle">{escape_html(toggle_label)}</summary>'
+            f'<div class="inbox-shadow-collapsed-list">{"".join(collapsed_shadow_parts)}</div>'
+            "</details>"
+        )
+    if not visible_parts:
         return ""
-    return f'<div class="inbox-auto-replies">{"".join(parts)}</div>'
+    return f'<div class="inbox-auto-replies">{"".join(visible_parts)}</div>'
 
 
 def _render_staff_replies(row: Mapping[str, object]) -> str:

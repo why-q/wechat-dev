@@ -2258,6 +2258,10 @@ textarea.form-control {
   margin-top: 4px;
 }
 
+.case-row--compact > .inbox-auto-replies:has(> .inbox-shadow-collapsed:only-child:not([open])) {
+  margin-top: 2px;
+}
+
 .case-row--compact > .inbox-reply-details[open] {
   grid-column: 1 / -1;
   grid-row: 3;
@@ -2778,6 +2782,56 @@ textarea.form-control {
   color: var(--muted);
   font-size: 11.5px;
   line-height: 1.4;
+}
+
+.inbox-shadow-collapsed {
+  margin: 0;
+}
+
+.inbox-shadow-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: color 140ms var(--ease);
+}
+
+.inbox-shadow-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.inbox-shadow-toggle::before {
+  content: "";
+  display: inline-block;
+  width: 0;
+  height: 0;
+  border-top: 3.5px solid transparent;
+  border-bottom: 3.5px solid transparent;
+  border-left: 5px solid currentColor;
+  transition: transform 150ms var(--ease);
+}
+
+.inbox-shadow-collapsed[open] > .inbox-shadow-toggle::before {
+  transform: rotate(90deg);
+}
+
+.inbox-shadow-toggle:hover,
+.inbox-shadow-toggle:focus-visible {
+  color: var(--ink);
+}
+
+.inbox-shadow-collapsed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 5px;
 }
 
 .inbox-reply-details {
