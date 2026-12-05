@@ -853,6 +853,699 @@ class ImageSchemeAAndRetentionTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_text_then_image_during_inflight_batch_attaches_on_case_and_stays_visible_on_auto_reply(self) -> None:
+        # 1) Immediate mode (merge_enabled=False): text -> image during `processing` batch -> staff case
+        store_imm = SupportStore(
+            self.root / "img_after_text_imm.sqlite",
+            merge_enabled=False,
+            max_preempts=0,
+            context_media_window_seconds=180.0,
+            clock=self.clock,
+        )
+        pipe_imm = SupportPipeline(store_imm, fetch_media_fn=lambda _m, _u: _PNG_BYTES)
+        try:
+            q_imm = _text_payload("老师我借阅系统登录报错，截图发给您", msg_id="imm-q-1", reader="r_imm_case")
+            r_q = pipe_imm.ingest_sync(q_imm)
+            assert r_q.batch is not None
+            self.assertEqual(r_q.batch.status, "processing")
+
+            self.clock.advance(2.0)
+            p_img = _image_payload(msg_id="imm-img-1", reader="r_imm_case")
+            r_img = pipe_imm.ingest_sync(p_img)
+            asyncio.run(pipe_imm.process_ingest_side_effects(r_img, p_img))
+            self.assertIsNone(r_img.batch)
+            self.assertIsNone(r_img.staff_case_id)
+            assert r_img.pending_media_attachment_id is not None
+
+            # Scheme A: batch text / generation / message_count remain pure text (AI never sees image)
+            batch_mid = store_imm.get_batch(r_q.batch.batch_id)
+            assert batch_mid is not None
+            self.assertEqual(batch_mid.message_count, 1)
+            self.assertEqual(batch_mid.generation, 1)
+            self.assertEqual(batch_mid.merged_text, "老师我借阅系统登录报错，截图发给您")
+
+            att_mid = store_imm.get_media_attachment(r_img.pending_media_attachment_id)
+            assert att_mid is not None
+            self.assertEqual(att_mid["batch_id"], r_q.batch.batch_id)
+            self.assertIsNone(att_mid["case_id"])
+
+            self.clock.advance(2.0)
+            store_imm.commit_batch_generation(
+                r_q.batch.batch_id,
+                expected_generation=r_q.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            case_imm = store_imm.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_imm_case",
+                summary="借阅系统登录报错",
+                latest_message="老师我借阅系统登录报错，截图发给您",
+                source_batch_id=r_q.batch.batch_id,
+                source_event_seq=r_q.seq,
+            )
+            detail_imm = store_imm.get_staff_case_with_messages(case_imm.case_id)
+            assert detail_imm is not None
+            att_ids_imm = [
+                m["attachment"]["attachment_id"]
+                for m in detail_imm["messages"]
+                if m["attachment"] is not None
+            ]
+            self.assertEqual(att_ids_imm, [r_img.pending_media_attachment_id])
+            att_after = store_imm.get_media_attachment(r_img.pending_media_attachment_id)
+            assert att_after is not None
+            self.assertEqual(att_after["case_id"], case_imm.case_id)
+
+            # Inbox topic history for seq=1 includes the screenshot seq=2 (and vice versa)
+            hist_q = store_imm.get_inbox_message_history(r_q.seq)
+            assert hist_q is not None
+            hist_seqs = [it["seq"] for it in hist_q["items"] if it["role"] == "reader"]
+            self.assertEqual(hist_seqs, [r_q.seq, r_img.seq])
+
+            # 2) Immediate mode queued batch (preempt_locked=1): image binds to latest queued batch
+            q_lock_1 = _text_payload("第一个问题处理中", msg_id="imm-lock-1", reader="r_imm_queued")
+            r_lock_1 = pipe_imm.ingest_sync(q_lock_1)
+            assert r_lock_1.batch is not None
+            self.clock.advance(1.0)
+            q_lock_2 = _text_payload("第二个排队问题附图", msg_id="imm-lock-2", reader="r_imm_queued")
+            r_lock_2 = pipe_imm.ingest_sync(q_lock_2)
+            assert r_lock_2.batch is not None
+            self.assertEqual(r_lock_2.batch.status, "queued")
+            self.clock.advance(1.0)
+            p_img_q = _image_payload(msg_id="imm-queued-img", reader="r_imm_queued")
+            r_img_q = pipe_imm.ingest_sync(p_img_q)
+            asyncio.run(pipe_imm.process_ingest_side_effects(r_img_q, p_img_q))
+            assert r_img_q.pending_media_attachment_id is not None
+            att_q = store_imm.get_media_attachment(r_img_q.pending_media_attachment_id)
+            assert att_q is not None
+            self.assertEqual(att_q["batch_id"], r_lock_2.batch.batch_id)
+
+            # 3) Immediate mode auto-reply without creating a case must NOT hide the unseen image
+            q_auto = _text_payload("图书馆几点开门？", msg_id="imm-auto-q", reader="r_imm_auto")
+            r_auto = pipe_imm.ingest_sync(q_auto)
+            assert r_auto.batch is not None
+            self.clock.advance(1.0)
+            p_auto_img = _image_payload(msg_id="imm-auto-img", reader="r_imm_auto")
+            r_auto_img = pipe_imm.ingest_sync(p_auto_img)
+            asyncio.run(pipe_imm.process_ingest_side_effects(r_auto_img, p_auto_img))
+            store_imm.commit_batch_generation(
+                r_auto.batch.batch_id,
+                expected_generation=r_auto.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            store_imm.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="r_imm_auto",
+                trigger_kind="tier2_short",
+                trigger_ref_id=r_auto.batch.batch_id,
+                content="图书馆开馆时间为 08:00-22:00。",
+                delivery_mode="direct_https",
+                status="sent",
+            )
+            visible_seqs_imm = {
+                row["seq"]
+                for row in store_imm.list_librarian_inbox(limit=50, hide_auto_replied=True)
+            }
+            self.assertNotIn(r_auto.seq, visible_seqs_imm)
+            self.assertIn(r_auto_img.seq, visible_seqs_imm)
+            self.assertEqual(store_imm.count_librarian_inbox(hide_auto_replied=True), len(visible_seqs_imm))
+
+            # 3b) Reopening a closed case via follow-up batch with post-text image also attaches screenshot
+            store_imm.close_staff_case(case_imm.case_id, resolution_note="已处理", closed_by="lib1")
+            self.clock.advance(10.0)
+            q_reopen = _text_payload("刚才那个借阅系统登录报错还是出现，附新截图", msg_id="imm-reopen-q", reader="r_imm_case")
+            r_reopen = pipe_imm.ingest_sync(q_reopen)
+            assert r_reopen.batch is not None
+            self.clock.advance(1.0)
+            p_reopen_img = _image_payload(msg_id="imm-reopen-img", reader="r_imm_case")
+            r_reopen_img = pipe_imm.ingest_sync(p_reopen_img)
+            asyncio.run(pipe_imm.process_ingest_side_effects(r_reopen_img, p_reopen_img))
+            assert r_reopen_img.pending_media_attachment_id is not None
+            store_imm.commit_batch_generation(
+                r_reopen.batch.batch_id,
+                expected_generation=r_reopen.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            reopened = store_imm.reopen_recent_closed_staff_case_if_matching(
+                account_id="gh_lib",
+                reader_id="r_imm_case",
+                merged_text="刚才那个借阅系统登录报错还是出现，附新截图",
+                source_batch_id=r_reopen.batch.batch_id,
+                source_event_seq=r_reopen.seq,
+            )
+            assert reopened is not None
+            self.assertEqual(reopened.case_id, case_imm.case_id)
+            reopened_detail = store_imm.get_staff_case_with_messages(case_imm.case_id)
+            assert reopened_detail is not None
+            self.assertEqual(
+                [m["attachment"]["attachment_id"] for m in reopened_detail["messages"] if m["attachment"] is not None],
+                [r_img.pending_media_attachment_id, r_reopen_img.pending_media_attachment_id],
+            )
+        finally:
+            store_imm.close()
+
+        # 4) Debounce mode (merge_enabled=True): images during `open` AND during post-flush triage,
+        #    plus auto-reply with text->image->text keeping the unseen image visible
+        store_db = SupportStore(
+            self.root / "img_after_text_deb.sqlite",
+            merge_enabled=True,
+            context_media_window_seconds=180.0,
+            clock=self.clock,
+        )
+        pipe_db = SupportPipeline(store_db, fetch_media_fn=lambda _m, _u: _JPEG_BYTES)
+        try:
+            q_d = _text_payload("馆际互借申请失败，马上发截图", msg_id="deb-q-1", reader="r_deb_case")
+            r_qd = pipe_db.ingest_sync(q_d)
+            assert r_qd.batch is not None
+            self.assertEqual(r_qd.batch.status, "open")
+
+            # Image 1 arrives during `open` debounce window
+            self.clock.advance(1.0)
+            p_d1 = _image_payload(msg_id="deb-img-1", reader="r_deb_case")
+            r_d1 = pipe_db.ingest_sync(p_d1)
+            asyncio.run(pipe_db.process_ingest_side_effects(r_d1, p_d1))
+            assert r_d1.pending_media_attachment_id is not None
+
+            # Debounce flushes batch -> LLM triage runs -> Image 2 arrives before case creation
+            self.clock.advance(3.0)
+            out_d = store_db.flush_batch(r_qd.batch.batch_id)
+            assert out_d is not None
+            self.assertEqual(out_d.batch.merged_text, "馆际互借申请失败，马上发截图")
+
+            self.clock.advance(2.0)
+            p_d2 = _image_payload(msg_id="deb-img-2", reader="r_deb_case")
+            r_d2 = pipe_db.ingest_sync(p_d2)
+            asyncio.run(pipe_db.process_ingest_side_effects(r_d2, p_d2))
+            assert r_d2.pending_media_attachment_id is not None
+
+            self.clock.advance(1.0)
+            case_d = store_db.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_deb_case",
+                summary="馆际互借申请失败",
+                latest_message=out_d.batch.merged_text or "",
+                source_batch_id=r_qd.batch.batch_id,
+                source_event_seq=r_qd.seq,
+            )
+            detail_d = store_db.get_staff_case_with_messages(case_d.case_id)
+            assert detail_d is not None
+            att_ids_d = [
+                m["attachment"]["attachment_id"]
+                for m in detail_d["messages"]
+                if m["attachment"] is not None
+            ]
+            self.assertEqual(
+                att_ids_d,
+                [r_d1.pending_media_attachment_id, r_d2.pending_media_attachment_id],
+            )
+            hist_d = store_db.get_inbox_message_history(r_qd.seq)
+            assert hist_d is not None
+            self.assertEqual(
+                [it["seq"] for it in hist_d["items"] if it["role"] == "reader"],
+                [r_qd.seq, r_d1.seq, r_d2.seq],
+            )
+
+            # Auto-reply on text -> image -> text in debounce mode must NOT hide the unseen image
+            q_da1 = _text_payload("请问周末几点闭馆", msg_id="deb-auto-1", reader="r_deb_auto")
+            r_da1 = pipe_db.ingest_sync(q_da1)
+            assert r_da1.batch is not None
+            self.clock.advance(1.0)
+            p_da_img = _image_payload(msg_id="deb-auto-img", reader="r_deb_auto")
+            r_da_img = pipe_db.ingest_sync(p_da_img)
+            asyncio.run(pipe_db.process_ingest_side_effects(r_da_img, p_da_img))
+            self.clock.advance(1.0)
+            q_da2 = _text_payload("周日也是一样吗", msg_id="deb-auto-2", reader="r_deb_auto")
+            r_da2 = pipe_db.ingest_sync(q_da2)
+            assert r_da2.batch is not None
+            self.assertEqual(r_da2.batch.batch_id, r_da1.batch.batch_id)
+
+            store_db.flush_batch(r_da1.batch.batch_id)
+            store_db.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="r_deb_auto",
+                trigger_kind="preset_decision",
+                trigger_ref_id=r_da1.batch.batch_id,
+                content="周末闭馆时间均为 22:00。",
+                delivery_mode="direct_https",
+                status="sent",
+            )
+            visible_seqs_db = {
+                row["seq"]
+                for row in store_db.list_librarian_inbox(limit=50, hide_auto_replied=True)
+            }
+            self.assertNotIn(r_da1.seq, visible_seqs_db)
+            self.assertNotIn(r_da2.seq, visible_seqs_db)
+            self.assertIn(r_da_img.seq, visible_seqs_db)
+        finally:
+            store_db.close()
+
+    def test_pre_emergency_image_and_link_auto_attach_within_window(self) -> None:
+        store = SupportStore(
+            self.root / "img_emergency.sqlite",
+            merge_enabled=False,
+            context_media_window_seconds=180.0,
+            clock=self.clock,
+        )
+        pipeline = SupportPipeline(store, fetch_media_fn=lambda _m, _u: _JPEG_BYTES)
+        try:
+            # 1) Photo + link sent within context_media_window_seconds before emergency text attach to case
+            p_img = _image_payload(msg_id="emg-img-1", reader="r_emg")
+            r_img = pipeline.ingest_sync(p_img)
+            asyncio.run(pipeline.process_ingest_side_effects(r_img, p_img))
+            assert r_img.pending_media_attachment_id is not None
+            self.assertIsNone(r_img.staff_case_id)
+
+            self.clock.advance(2.0)
+            p_link = _link_payload(
+                msg_id="emg-link-1",
+                reader="r_emg",
+                title="楼层平面位置",
+                url="https://lib.stu.edu.cn/map/3f",
+            )
+            r_link = pipeline.ingest_sync(p_link)
+            self.assertIsNone(r_link.staff_case_id)
+
+            self.clock.advance(1.0)
+            p_bare_url = _text_payload("https://lib.stu.edu.cn/hazard/3f-pipe", msg_id="emg-url-1", reader="r_emg")
+            r_bare_url = pipeline.ingest_sync(p_bare_url)
+            self.assertEqual(r_bare_url.filter_decision.reason, "text_only_url")
+            self.assertIsNone(r_bare_url.staff_case_id)
+
+            self.clock.advance(2.0)
+            p_emg = _text_payload("三楼阅览室大量漏水了！", msg_id="emg-txt-1", reader="r_emg")
+            r_emg = pipeline.ingest_sync(p_emg)
+            self.assertEqual(r_emg.filter_decision.category, "emergency")
+            assert r_emg.staff_case_id is not None
+
+            detail = store.get_staff_case_with_messages(r_emg.staff_case_id)
+            assert detail is not None
+            self.assertEqual(detail["case_kind"], "emergency")
+            self.assertEqual(detail["messages"][0]["content"], "三楼阅览室大量漏水了！")
+            att_msgs = [m for m in detail["messages"] if m["attachment"] is not None]
+            link_msgs = [m for m in detail["messages"] if m["link_meta"] is not None]
+            self.assertEqual(len(att_msgs), 1)
+            self.assertEqual(att_msgs[0]["attachment"]["attachment_id"], r_img.pending_media_attachment_id)
+            self.assertEqual(att_msgs[0]["attachment"]["mime_type"], "image/jpeg")
+            self.assertEqual(
+                [m["link_meta"]["url"] for m in link_msgs],
+                ["https://lib.stu.edu.cn/map/3f", "https://lib.stu.edu.cn/hazard/3f-pipe"],
+            )
+
+            att_row = store.get_media_attachment(r_img.pending_media_attachment_id)
+            assert att_row is not None
+            self.assertEqual(att_row["case_id"], r_emg.staff_case_id)
+
+            hist = store.get_inbox_message_history(r_emg.seq)
+            assert hist is not None
+            self.assertEqual(
+                [it["seq"] for it in hist["items"] if it["role"] == "reader"],
+                [r_img.seq, r_link.seq, r_bare_url.seq, r_emg.seq],
+            )
+
+            # Already-consumed image/link must NOT be re-attached to a later emergency case
+            self.clock.advance(5.0)
+            p_emg2 = _text_payload("二楼水管爆管了！", msg_id="emg-txt-2", reader="r_emg")
+            r_emg2 = pipeline.ingest_sync(p_emg2)
+            self.assertEqual(r_emg2.filter_decision.category, "emergency")
+            assert r_emg2.staff_case_id is not None
+            detail2 = store.get_staff_case_with_messages(r_emg2.staff_case_id)
+            assert detail2 is not None
+            self.assertEqual([m for m in detail2["messages"] if m["attachment"] is not None], [])
+            self.assertEqual([m for m in detail2["messages"] if m["link_meta"] is not None], [])
+
+            # 2) Image older than context_media_window_seconds is NOT attached to emergency case
+            p_old_img = _image_payload(msg_id="emg-old-img", reader="r_emg_old")
+            r_old_img = pipeline.ingest_sync(p_old_img)
+            asyncio.run(pipeline.process_ingest_side_effects(r_old_img, p_old_img))
+            assert r_old_img.pending_media_attachment_id is not None
+
+            self.clock.advance(181.0)
+            p_emg_late = _text_payload("四楼有人晕倒了需要急救", msg_id="emg-txt-late", reader="r_emg_old")
+            r_emg_late = pipeline.ingest_sync(p_emg_late)
+            self.assertEqual(r_emg_late.filter_decision.category, "emergency")
+            assert r_emg_late.staff_case_id is not None
+
+            detail_late = store.get_staff_case_with_messages(r_emg_late.staff_case_id)
+            assert detail_late is not None
+            self.assertEqual([m for m in detail_late["messages"] if m["attachment"] is not None], [])
+            old_att = store.get_media_attachment(r_old_img.pending_media_attachment_id)
+            assert old_att is not None
+            self.assertIsNone(old_att["case_id"])
+        finally:
+            store.close()
+
+    def test_replied_case_within_continuity_window_does_not_hijack_new_batch_screenshot(self) -> None:
+        # 1) Immediate mode: replied case within 24h + new-topic text + screenshot -> Case #1 untouched, Case #2 gets screenshot
+        store_imm = SupportStore(
+            self.root / "replied_no_hijack_imm.sqlite",
+            merge_enabled=False,
+            defer_case_routing_to_triage=True,
+            replied_continuity_window_seconds=24 * 3600.0,
+            context_media_window_seconds=180.0,
+            clock=self.clock,
+        )
+        pipe_imm = SupportPipeline(store_imm, fetch_media_fn=lambda _m, _u: _PNG_BYTES)
+        try:
+            case1 = store_imm.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_newtopic",
+                summary="静音舱预约故障",
+                latest_message="静音舱预约页面打不开",
+            )
+            self.assertTrue(
+                store_imm.mark_staff_case_replied(case1.case_id, "已修复静音舱预约", operator_username="lib1")
+            )
+            self.clock.advance(2 * 3600.0)
+
+            p_q2 = _text_payload("老师我借阅系统登录报错，截图发给您", msg_id="nt-q2", reader="r_newtopic")
+            r_q2 = pipe_imm.ingest_sync(p_q2)
+            assert r_q2.batch is not None
+            self.clock.advance(2.0)
+
+            p_img2 = _image_payload(msg_id="nt-img2", reader="r_newtopic")
+            r_img2 = pipe_imm.ingest_sync(p_img2)
+            asyncio.run(pipe_imm.process_ingest_side_effects(r_img2, p_img2))
+            self.assertIsNone(r_img2.staff_case_id)
+            assert r_img2.pending_media_attachment_id is not None
+
+            # Case #1 stays replied with zero attachments
+            case1_mid = store_imm.get_staff_case_with_messages(case1.case_id)
+            assert case1_mid is not None
+            self.assertEqual(case1_mid["status"], "replied")
+            self.assertEqual([m for m in case1_mid["messages"] if m["attachment"] is not None], [])
+
+            # Triage creates Case #2 for new_topic -> Case #2 receives screenshot
+            store_imm.commit_batch_generation(
+                r_q2.batch.batch_id,
+                expected_generation=r_q2.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            case2 = store_imm.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_newtopic",
+                summary="借阅系统登录报错",
+                latest_message="老师我借阅系统登录报错，截图发给您",
+                source_batch_id=r_q2.batch.batch_id,
+                source_event_seq=r_q2.seq,
+            )
+            case2_detail = store_imm.get_staff_case_with_messages(case2.case_id)
+            assert case2_detail is not None
+            self.assertEqual(
+                [m["attachment"]["attachment_id"] for m in case2_detail["messages"] if m["attachment"] is not None],
+                [r_img2.pending_media_attachment_id],
+            )
+            case1_after = store_imm.get_staff_case_with_messages(case1.case_id)
+            assert case1_after is not None
+            self.assertEqual(case1_after["status"], "replied")
+            self.assertEqual([m for m in case1_after["messages"] if m["attachment"] is not None], [])
+
+            # 2) Same-topic follow-up text + screenshot while Case #3 is replied -> append_followup attaches screenshot to Case #3
+            case3 = store_imm.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_followup",
+                summary="账号被锁",
+                latest_message="借书账号提示被锁",
+            )
+            self.assertTrue(
+                store_imm.mark_staff_case_replied(case3.case_id, "请重试并提供报错截图", operator_username="lib1")
+            )
+            self.clock.advance(600.0)
+
+            p_fq = _text_payload("还是不行，发您最新报错截图", msg_id="fu-q", reader="r_followup")
+            r_fq = pipe_imm.ingest_sync(p_fq)
+            assert r_fq.batch is not None
+            self.clock.advance(2.0)
+
+            p_fimg = _image_payload(msg_id="fu-img", reader="r_followup")
+            r_fimg = pipe_imm.ingest_sync(p_fimg)
+            asyncio.run(pipe_imm.process_ingest_side_effects(r_fimg, p_fimg))
+            self.assertIsNone(r_fimg.staff_case_id)
+            assert r_fimg.pending_media_attachment_id is not None
+
+            store_imm.commit_batch_generation(
+                r_fq.batch.batch_id,
+                expected_generation=r_fq.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            appended = store_imm.append_followup_to_staff_case(
+                case3.case_id,
+                merged_text="还是不行，发您最新报错截图",
+                source_batch_id=r_fq.batch.batch_id,
+                source_event_seq=r_fq.seq,
+            )
+            assert appended is not None
+            case3_detail = store_imm.get_staff_case_with_messages(case3.case_id)
+            assert case3_detail is not None
+            self.assertEqual(case3_detail["status"], "open")
+            self.assertEqual(
+                [m["attachment"]["attachment_id"] for m in case3_detail["messages"] if m["attachment"] is not None],
+                [r_fimg.pending_media_attachment_id],
+            )
+
+            # 3) Photo sent right after a brand-new emergency case attaches directly to emergency case even if an older batch is processing
+            p_old_q = _text_payload("借阅规则怎么查？", msg_id="emg-older-q", reader="r_emg_newer")
+            r_old_q = pipe_imm.ingest_sync(p_old_q)
+            assert r_old_q.batch is not None
+            self.clock.advance(2.0)
+            p_emg = _text_payload("三楼阅览室大量漏水了！", msg_id="emg-newer-txt", reader="r_emg_newer")
+            r_emg = pipe_imm.ingest_sync(p_emg)
+            assert r_emg.staff_case_id is not None
+            self.clock.advance(1.0)
+            p_emg_after_img = _image_payload(msg_id="emg-newer-img", reader="r_emg_newer")
+            r_emg_after_img = pipe_imm.ingest_sync(p_emg_after_img)
+            asyncio.run(pipe_imm.process_ingest_side_effects(r_emg_after_img, p_emg_after_img))
+            self.assertEqual(r_emg_after_img.staff_case_id, r_emg.staff_case_id)
+        finally:
+            store_imm.close()
+
+        # 4) Debounce post-flush in-triage batch also prevents replied Case #1 from hijacking new-topic screenshot
+        store_db = SupportStore(
+            self.root / "replied_no_hijack_deb.sqlite",
+            merge_enabled=True,
+            defer_case_routing_to_triage=True,
+            replied_continuity_window_seconds=24 * 3600.0,
+            context_media_window_seconds=180.0,
+            clock=self.clock,
+        )
+        pipe_db = SupportPipeline(store_db, fetch_media_fn=lambda _m, _u: _JPEG_BYTES)
+        try:
+            c_old = store_db.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_deb_nt",
+                summary="静音舱预约故障",
+                latest_message="静音舱预约异常",
+            )
+            self.assertTrue(
+                store_db.mark_staff_case_replied(c_old.case_id, "已恢复正常", operator_username="lib1")
+            )
+            self.clock.advance(3600.0)
+
+            p_dq = _text_payload("借阅系统报错，发图给老师看", msg_id="deb-nt-q", reader="r_deb_nt")
+            r_dq = pipe_db.ingest_sync(p_dq)
+            assert r_dq.batch is not None
+            self.clock.advance(4.0)
+            # Flushed into ready_for_triage while LLM triage is running (no triage_runs/outbound_replies yet)
+            out_dq = store_db.flush_batch(r_dq.batch.batch_id)
+            assert out_dq is not None
+            self.assertEqual(out_dq.batch.status, "flushed")
+
+            self.clock.advance(2.0)
+            p_dimg = _image_payload(msg_id="deb-nt-img", reader="r_deb_nt")
+            r_dimg = pipe_db.ingest_sync(p_dimg)
+            asyncio.run(pipe_db.process_ingest_side_effects(r_dimg, p_dimg))
+            self.assertIsNone(r_dimg.staff_case_id)
+            assert r_dimg.pending_media_attachment_id is not None
+
+            c_old_mid = store_db.get_staff_case_with_messages(c_old.case_id)
+            assert c_old_mid is not None
+            self.assertEqual(c_old_mid["status"], "replied")
+            self.assertEqual([m for m in c_old_mid["messages"] if m["attachment"] is not None], [])
+
+            c_new = store_db.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_deb_nt",
+                summary="借阅系统报错",
+                latest_message="借阅系统报错，发图给老师看",
+                source_batch_id=r_dq.batch.batch_id,
+                source_event_seq=r_dq.seq,
+            )
+            c_new_detail = store_db.get_staff_case_with_messages(c_new.case_id)
+            assert c_new_detail is not None
+            self.assertEqual(
+                [m["attachment"]["attachment_id"] for m in c_new_detail["messages"] if m["attachment"] is not None],
+                [r_dimg.pending_media_attachment_id],
+            )
+        finally:
+            store_db.close()
+
+    def test_reclaim_uncased_image_after_auto_reply_clarification_or_emergency(self) -> None:
+        store = SupportStore(
+            self.root / "reclaim_img.sqlite",
+            merge_enabled=False,
+            context_media_window_seconds=180.0,
+            clock=self.clock,
+        )
+        pipeline = SupportPipeline(store, fetch_media_fn=lambda _m, _u: _PNG_BYTES)
+        try:
+            # 1) Auto-replied batch -> image bound to batch #1 is reclaimed by next question's staff case
+            p_q1 = _text_payload("图书馆几点开门？", msg_id="rec-auto-q1", reader="r_rec_auto")
+            r_q1 = pipeline.ingest_sync(p_q1)
+            assert r_q1.batch is not None
+            self.clock.advance(1.0)
+            p_img1 = _image_payload(msg_id="rec-auto-img1", reader="r_rec_auto")
+            r_img1 = pipeline.ingest_sync(p_img1)
+            asyncio.run(pipeline.process_ingest_side_effects(r_img1, p_img1))
+            assert r_img1.pending_media_attachment_id is not None
+            att1_mid = store.get_media_attachment(r_img1.pending_media_attachment_id)
+            assert att1_mid is not None
+            self.assertEqual(att1_mid["batch_id"], r_q1.batch.batch_id)
+
+            self.clock.advance(2.0)
+            store.commit_batch_generation(
+                r_q1.batch.batch_id,
+                expected_generation=r_q1.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            store.record_outbound_reply(
+                account_id="gh_lib",
+                reader_id="r_rec_auto",
+                trigger_kind="preset_exact",
+                trigger_ref_id=r_q1.batch.batch_id,
+                content="开馆时间 08:00-22:00。",
+                delivery_mode="direct_https",
+                status="sent",
+            )
+
+            self.clock.advance(5.0)
+            p_q2 = _text_payload("顺便帮我看看上面截图里的登录报错", msg_id="rec-auto-q2", reader="r_rec_auto")
+            r_q2 = pipeline.ingest_sync(p_q2)
+            assert r_q2.batch is not None
+            att1_rebound = store.get_media_attachment(r_img1.pending_media_attachment_id)
+            assert att1_rebound is not None
+            self.assertEqual(att1_rebound["batch_id"], r_q2.batch.batch_id)
+
+            store.commit_batch_generation(
+                r_q2.batch.batch_id,
+                expected_generation=r_q2.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            case_auto = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_rec_auto",
+                summary="登录报错",
+                latest_message="顺便帮我看看上面截图里的登录报错",
+                source_batch_id=r_q2.batch.batch_id,
+                source_event_seq=r_q2.seq,
+            )
+            detail_auto = store.get_staff_case_with_messages(case_auto.case_id)
+            assert detail_auto is not None
+            self.assertEqual(
+                [m["attachment"]["attachment_id"] for m in detail_auto["messages"] if m["attachment"] is not None],
+                [r_img1.pending_media_attachment_id],
+            )
+
+            # 2) In-flight normal batch -> hazard photo -> emergency reclaims photo and clears batch_id
+            p_norm = _text_payload("图书馆今天开到几点？", msg_id="rec-emg-q1", reader="r_rec_emg")
+            r_norm = pipeline.ingest_sync(p_norm)
+            assert r_norm.batch is not None
+            self.clock.advance(1.0)
+            p_hazard = _image_payload(msg_id="rec-emg-img", reader="r_rec_emg")
+            r_hazard = pipeline.ingest_sync(p_hazard)
+            asyncio.run(pipeline.process_ingest_side_effects(r_hazard, p_hazard))
+            assert r_hazard.pending_media_attachment_id is not None
+            att_haz_mid = store.get_media_attachment(r_hazard.pending_media_attachment_id)
+            assert att_haz_mid is not None
+            self.assertEqual(att_haz_mid["batch_id"], r_norm.batch.batch_id)
+
+            self.clock.advance(1.0)
+            p_emg = _text_payload("三楼阅览室大量漏水了！", msg_id="rec-emg-txt", reader="r_rec_emg")
+            r_emg = pipeline.ingest_sync(p_emg)
+            self.assertEqual(r_emg.filter_decision.category, "emergency")
+            assert r_emg.staff_case_id is not None
+
+            detail_emg = store.get_staff_case_with_messages(r_emg.staff_case_id)
+            assert detail_emg is not None
+            self.assertEqual(
+                [m["attachment"]["attachment_id"] for m in detail_emg["messages"] if m["attachment"] is not None],
+                [r_hazard.pending_media_attachment_id],
+            )
+            att_haz_after = store.get_media_attachment(r_hazard.pending_media_attachment_id)
+            assert att_haz_after is not None
+            self.assertEqual(att_haz_after["case_id"], r_emg.staff_case_id)
+            self.assertIsNone(att_haz_after["batch_id"])
+
+            # Even if the earlier normal batch later escalates to its own case, it must not steal the emergency photo
+            store.commit_batch_generation(
+                r_norm.batch.batch_id,
+                expected_generation=r_norm.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            case_norm = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_rec_emg",
+                summary="开馆时间",
+                latest_message="图书馆今天开到几点？",
+                source_batch_id=r_norm.batch.batch_id,
+                source_event_seq=r_norm.seq,
+            )
+            detail_norm = store.get_staff_case_with_messages(case_norm.case_id)
+            assert detail_norm is not None
+            self.assertEqual([m for m in detail_norm["messages"] if m["attachment"] is not None], [])
+
+            # 3) Scheme A clarification turn: text + screenshot -> clarify -> follow-up escalates and reclaims screenshot
+            p_c1 = _text_payload("老师帮我看看这个报错怎么回事", msg_id="rec-cl-q1", reader="r_rec_cl")
+            r_c1 = pipeline.ingest_sync(p_c1)
+            assert r_c1.batch is not None
+            self.clock.advance(1.0)
+            p_cimg = _image_payload(msg_id="rec-cl-img", reader="r_rec_cl")
+            r_cimg = pipeline.ingest_sync(p_cimg)
+            asyncio.run(pipeline.process_ingest_side_effects(r_cimg, p_cimg))
+            assert r_cimg.pending_media_attachment_id is not None
+
+            self.clock.advance(2.0)
+            store.commit_batch_generation(
+                r_c1.batch.batch_id,
+                expected_generation=r_c1.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            store.set_active_clarification(
+                account_id="gh_lib",
+                reader_id="r_rec_cl",
+                original_batch_id=r_c1.batch.batch_id,
+                original_question="老师帮我看看这个报错怎么回事",
+                clarify_prompt="请问您是在哪个系统遇到的报错？",
+                ttl_seconds=600.0,
+            )
+
+            self.clock.advance(15.0)
+            p_c2 = _text_payload("是借阅系统登录提示账号异常", msg_id="rec-cl-q2", reader="r_rec_cl")
+            r_c2 = pipeline.ingest_sync(p_c2)
+            assert r_c2.batch is not None
+            store.commit_batch_generation(
+                r_c2.batch.batch_id,
+                expected_generation=r_c2.batch.generation,
+                route_stage="ready_for_triage",
+            )
+            case_cl = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_rec_cl",
+                summary="借阅系统账号异常",
+                latest_message="是借阅系统登录提示账号异常",
+                source_batch_id=r_c2.batch.batch_id,
+                source_event_seq=r_c2.seq,
+            )
+            detail_cl = store.get_staff_case_with_messages(case_cl.case_id)
+            assert detail_cl is not None
+            self.assertEqual(
+                [m["attachment"]["attachment_id"] for m in detail_cl["messages"] if m["attachment"] is not None],
+                [r_cimg.pending_media_attachment_id],
+            )
+            att_cl = store.get_media_attachment(r_cimg.pending_media_attachment_id)
+            assert att_cl is not None
+            self.assertEqual(att_cl["case_id"], case_cl.case_id)
+            self.assertEqual(att_cl["batch_id"], r_c2.batch.batch_id)
+        finally:
+            store.close()
+
     def test_purge_expired_events_and_clear_history_delete_disk_files(self) -> None:
         store = SupportStore(
             self.root / "purge_media.sqlite",
