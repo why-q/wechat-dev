@@ -49,14 +49,20 @@
 - **航图结构与动态效果**：采用阅览室航空航图视觉（自适应白天/黑夜/系统主题与 `prefers-reduced-motion`），以 5 个空域扇区 + 6 个中继节点（`微信入站`、`前置过滤`、`合批调度`、`Tier 1a 快道`、`Tier 1b 决策`、`Tier 2 RAG`）+ 7 个处理方法闸口呈现完整分流拓扑。每条入站消息以双行信息卡片矢量航机（直接展示读者原文与具体分流方法/耗时，不含无意义编号）沿贝塞尔航路飞行并留下尾流与节点雷达脉冲；在途批次在 `合批调度` / `Tier 1b` 盘旋待命，分诊完成后自动离轨落地。
 - **速度调节与原地详情**：工具栏内置实时速度调节器（`0.25×` / `0.5×` / `1×` / `2×` / `4×`，支持飞行中平滑变速并持久化）；全程原地检视不跳转其他 Tab，点击任意消息在航图下方原地展示读者原文、中文路径步进、过滤/决策置信度、模板或知识库出处、工单状态及系统完整回复正文；同时支持点击节点筛选航路、一键「重放最近」与「模拟试飞」（7 航路演示，不写库）。
 
-## 6. 历史数据维护、一键备份与反馈导出
+## 6. 公告板（`dashboard_announcements.py`）
+
+- **独立页签与权限**：左侧导航新增「公告板」（`/dashboard/announcements`），所有已登录账号（管理员与馆员）均可查看与筛选（「全部公告」/「置顶公告」）；仅管理员可发布新公告（`POST /dashboard/admin/announcements/create`）、置顶/取消置顶（`POST /dashboard/admin/announcements/{id}/pin`）、编辑并重新发送或仅保存修改（`POST /dashboard/admin/announcements/{id}/edit`）及两步确认删除（`POST /dashboard/admin/announcements/{id}/delete`），所有写操作强制同源 `Origin` CSRF 校验并记入 `system_logs` 审计日志。
+- **置顶与工作台直达**：置顶公告在公告板最上方按置顶时间倒序呈现（暖赭色边框与底色），同时在「馆员工作台」（`/dashboard/librarian`）顶部自动呈现精炼置顶公告条（超长正文默认折叠为「展开全文」），并随工作台 `lists-fragment` 静默刷新同步更新；无置顶公告时不占位。
+- **编辑并重新发送与实时推送**：`announcements` 表（`SCHEMA_VERSION = 9`）维护由 `schema_meta.announcement_publish_seq` 驱动的全局单调 `publish_seq`（删除与备份恢复均不倒退）与 `send_count`。管理员发布或「保存并重新发送」时递增 `publish_seq` 与 `send_count`、刷新发送时间并标注「已修订重发 · 第 N 次发送」，同时通过 `GET /dashboard/notifications/poll?after_announcement_seq=...` 向其他在线馆员推送桌面通知与页内 Toast（覆盖 L1/L2/L3 全部提醒等级，置顶公告常驻提醒，并排除发送者本人避免自提醒）；「仅保存修改」则静默更新正文与「已编辑」标记，不重复打扰在线馆员。清空业务历史时保留公告，备份恢复勾选配置时一并恢复。
+
+## 7. 历史数据维护、一键备份与反馈导出
 
 - **一键备份（仅管理员）**：`POST /dashboard/admin/history/backup`（同源 CSRF 校验、`Cache-Control: no-store`），通过 SQLite 在线热备份（`sqlite3.Connection.backup`）原子打包 `support.sqlite`、`backup-manifest.json`（含各业务表行数与 `schema_version`）与 `relay-events.jsonl`（若存在）为 `wechat-support-backup-YYYYMMDD-HHMMSS.zip`，并记入 `system_logs` 审计日志。
 - **备份导入恢复（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/restore`（Nginx 单路由放宽至 `64m`，后端限上传 `64 MB` / 解压 `256 MB` 防 Zip Bomb、拒绝路径穿越与损坏/未来版本 SQLite）支持上传备份 `.zip` 或单个 `.sqlite` 文件；勾选确认后在单事务内按父表先于子表顺序恢复 11 张业务历史表及 `relay-events.jsonl`，可选勾选同步恢复白名单、模板草稿与自学习词库（恢复后自动热重载规则与内置模板），始终保留账号、当前登录会话、运行日志与探活历史；自动归档原备份中未完成的合批防重复发信，保持自增序列号单调不倒退，并记入 `history.restored` 审计日志。
 - **一键清空历史记录（仅管理员）**：位于「服务总览」（`/dashboard/admin#history-maintenance`），通过 `POST /dashboard/admin/history/clear` 执行；前端展开二次确认区后必须勾选确认框并手动完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录` 方可解锁提交，后端再次强校验管理员权限、同源 `Origin`、复选框与确认语句。清空前先取消并排空在途合批/分诊任务，随后按外键安全顺序原子清空 11 张对话与分流业务表（`triage_feedback`、`triage_runs`、`clarification_states`、`staff_case_messages`、`batch_messages`、`inbound_events`、`merge_batches`、`staff_cases`、`feedback_records`、`outbound_replies`、`daily_inbound_stats`）及 `relay-events.jsonl`；严格保留账号会话、白名单、标准模板与自学习词库、RAG 文档、模型配置、运行日志与服务探活历史，且不重置自增序列号以确保分流航图与桌面通知游标不卡死。
 - **意见反馈单独导出成文档**：`GET /dashboard/feedback/export?format=md|csv`（要求管理员或 `view_workbench`，阻止跨站请求，响应 `Cache-Control: no-store`），导出全量 `feedback_records`（不受面板 20 条预览截断），严格剥离 `reader_id` 与 `account_id`；支持 Markdown 文档（`.md`）与带 UTF-8 BOM 且防表格公式注入的 `.csv`，入口位于「馆员工作台 · 意见反馈」面板及「服务总览 · 历史数据维护」面板。
 
-## 7. 「阅览室」视觉规范与宋体子集
+## 8. 「阅览室」视觉规范与宋体子集
 
 - **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`228px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
 - **样式与字体挂载**：样式位于 [docs/dashboard-demo/dashboard.css](dashboard-demo/dashboard.css)，自托管 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）位于 `docs/dashboard-demo/fonts/`，由 `wechat-relay.service` 只读挂载至 `/srv/wechat-relay/`。动态读者文本强制使用无衬线字体，避免缺字混排。

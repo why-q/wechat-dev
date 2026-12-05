@@ -46,6 +46,11 @@ from .auth import (
     valid_password,
     valid_username,
 )
+from .dashboard_announcements import (
+    ANNOUNCEMENT_RESULT_NOTICES,
+    VALID_ANNOUNCEMENT_FILTERS,
+    render_announcements_page,
+)
 from .dashboard_charts import render_admin_overview
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_flow import (
@@ -76,6 +81,7 @@ from .learned_rules import (
 )
 from .dashboard_librarian import (
     render_librarian_emergency_banners,
+    render_librarian_pinned_announcements,
     render_librarian_queue_panel,
     render_librarian_workbench,
 )
@@ -253,6 +259,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var grid=document.querySelector('.dashboard-grid');"
     "var ib=document.getElementById('inbox');"
     "var ubWrap=document.getElementById('urgent-banners');"
+    "var pinWrap=document.getElementById('pinned-announcements');"
     "var q=grid?grid.querySelector('.panel--queue-main'):null;"
     "var fb=document.getElementById('feedback');"
     "var cl=grid?grid.querySelector('.panel--recent-closed'):null;"
@@ -411,7 +418,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(fm&&map[fm.getAttribute('action')||''])d.open=true;"
     "});"
     "}"
-    "var lastQueueHtml=null,lastInboxHtml=null,lastUrgentHtml=null;"
+    "var lastQueueHtml=null,lastInboxHtml=null,lastUrgentHtml=null,lastPinnedHtml=null;"
     "function swapFragment(html,f,silent){"
     "if(!ib)return false;"
     "var openMap=silent?captureOpenInbox(ib):null;"
@@ -470,6 +477,33 @@ _LIBRARIAN_TABS_SCRIPT = (
     "ubWrap.hidden=!sc;"
     "ubWrap.querySelectorAll('.urgent-banner').forEach(function(ub){ub.hidden=!sc;});"
     "return true;"
+    "}"
+    "function swapPinnedAnnouncements(html,silent){"
+    "if(!pinWrap||typeof html!=='string')return false;"
+    "if(silent&&lastPinnedHtml===html)return false;"
+    "if(!html.trim()){"
+    "while(pinWrap.firstChild)pinWrap.removeChild(pinWrap.firstChild);"
+    "pinWrap.hidden=true;lastPinnedHtml=html;return true;"
+    "}"
+    "var openHrefs=Object.create(null);"
+    "if(silent){"
+    "pinWrap.querySelectorAll('details.ann-strip-more[open]').forEach(function(d){"
+    "var li=d.closest('li.pinned-board-item');"
+    "var a=li&&li.querySelector('a.pinned-board-item-title');"
+    "if(a)openHrefs[a.getAttribute('href')||'']=1;"
+    "});"
+    "}"
+    "var doc=new DOMParser().parseFromString(html,'text/html');"
+    "while(pinWrap.firstChild)pinWrap.removeChild(pinWrap.firstChild);"
+    "while(doc.body&&doc.body.firstChild)pinWrap.appendChild(doc.body.firstChild);"
+    "if(silent){"
+    "pinWrap.querySelectorAll('details.ann-strip-more').forEach(function(d){"
+    "var li=d.closest('li.pinned-board-item');"
+    "var a=li&&li.querySelector('a.pinned-board-item-title');"
+    "if(a&&openHrefs[a.getAttribute('href')||''])d.open=true;"
+    "});"
+    "}"
+    "pinWrap.hidden=false;lastPinnedHtml=html;return true;"
     "}"
     "function syncShowUi(showAll){"
     "document.querySelectorAll('.panel--queue-main .case-filter-toggle a[href]').forEach(function(a){"
@@ -1020,6 +1054,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "})"
     ".then(function(data){"
     "if(!data||typeof data!=='object')return;"
+    "if(typeof data.pinned_announcements_html==='string')swapPinnedAnnouncements(data.pinned_announcements_html,true);"
     "if(!onlyI){"
     "if(typeof data.open_total==='number')syncCasesCount(data.open_total);"
     "if(typeof data.urgent_html==='string')swapUrgentBanners(data.urgent_html,true);"
@@ -2102,6 +2137,14 @@ _NAV_ICONS = {
         '<path d="M1.5 8.5h3.5l1.2 1.8h3.6L11 8.5h3.5"/>'
         "</svg>"
     ),
+    "announcements": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M2.5 6.4v3.2a1 1 0 0 0 1 1h1.7l4.8 2.4a.8.8 0 0 0 1.2-.7V3.7a.8.8 0 0 0-1.2-.7L5.2 5.4H3.5a1 1 0 0 0-1 1Z"/>'
+        '<path d="M5.2 10.6 6 13.5"/>'
+        '<path d="M13 6.2a2.4 2.4 0 0 1 0 3.6"/>'
+        "</svg>"
+    ),
     "presets": (
         '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
         'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -2298,6 +2341,7 @@ def _page_frame(
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
         nav_items.append(("librarian", "/dashboard/librarian", "馆员工作台"))
+    nav_items.append(("announcements", "/dashboard/announcements", "公告板"))
     if principal.is_admin:
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
     if principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -3063,6 +3107,7 @@ def _librarian_dashboard(
     )
     notice, notice_kind = _LIBRARIAN_RESULT_NOTICES.get(result, ("", "info"))
     snapshot = str(analytics.get("snapshot_at_utc8") or "")
+    pinned_announcements = store.list_announcements(pinned_only=True, limit=5)
 
     workbench = render_librarian_workbench(
         analytics,
@@ -3079,6 +3124,8 @@ def _librarian_dashboard(
         can_draft_preset=can_draft,
         notice=notice,
         notice_kind=notice_kind,
+        pinned_announcements=pinned_announcements,
+        is_admin=principal.is_admin,
     )
     main = (
         _compact_page_head(
@@ -3196,6 +3243,26 @@ def _redirect_admin(
 def _redirect_users(result: str) -> RedirectResponse:
     return RedirectResponse(
         f"/dashboard/admin/users?result={result}",
+        status_code=303,
+        headers=_SECURITY_HEADERS,
+    )
+
+
+def _redirect_announcements(
+    result: str,
+    *,
+    active_filter: str = "all",
+    anchor_id: int | None = None,
+) -> RedirectResponse:
+    params: list[str] = []
+    if active_filter == "pinned":
+        params.append("filter=pinned")
+    if result:
+        params.append(f"result={quote(result, safe='-_')}")
+    query = f"?{'&'.join(params)}" if params else ""
+    anchor = f"#announcement-{int(anchor_id)}" if anchor_id and anchor_id > 0 else ""
+    return RedirectResponse(
+        f"/dashboard/announcements{query}{anchor}",
         status_code=303,
         headers=_SECURITY_HEADERS,
     )
@@ -4245,6 +4312,18 @@ def create_dashboard_router(
             if after_inbound_id < 0 or after_inbound_id > _MAX_SQLITE_INTEGER:
                 return _plain_error(400, "invalid inbound cursor")
 
+        after_ann_values = request.query_params.getlist("after_announcement_seq")
+        if len(after_ann_values) > 1:
+            return _plain_error(400, "invalid announcement cursor")
+        after_announcement_seq: int | None = None
+        if after_ann_values and after_ann_values[0].strip() != "":
+            try:
+                after_announcement_seq = int(after_ann_values[0].strip())
+            except ValueError:
+                return _plain_error(400, "invalid announcement cursor")
+            if after_announcement_seq < 0 or after_announcement_seq > _MAX_SQLITE_INTEGER:
+                return _plain_error(400, "invalid announcement cursor")
+
         payload = await asyncio.to_thread(
             store.poll_manual_reply_notifications,
             after_id=after_id,
@@ -4259,12 +4338,21 @@ def create_dashboard_router(
             after_seq=after_inbound_id,
             limit=limit,
         )
+        ann_payload = await asyncio.to_thread(
+            store.poll_announcement_notifications,
+            after_seq=after_announcement_seq,
+            limit=limit,
+            exclude_operator=principal.username,
+        )
         payload["monitor_latest_id"] = mon_payload["latest_check_id"]
         payload["monitor_has_more"] = mon_payload["has_more"]
         payload["monitor_alerts"] = mon_payload["items"]
         payload["inbound_latest_id"] = inb_payload["latest_seq"]
         payload["inbound_has_more"] = inb_payload["has_more"]
         payload["inbound_items"] = inb_payload["items"]
+        payload["announcement_latest_seq"] = ann_payload["latest_seq"]
+        payload["announcement_has_more"] = ann_payload["has_more"]
+        payload["announcement_items"] = ann_payload["items"]
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian")
@@ -4526,10 +4614,16 @@ def create_dashboard_router(
                     show_closed=show_closed,
                     hide_auto_replied=hide_auto_replied,
                 )
+            pinned_items = store.list_announcements(pinned_only=True, limit=5)
+            pinned_announcements_html = render_librarian_pinned_announcements(
+                pinned_items,
+                is_admin=principal.is_admin,
+            )
             return {
                 "page_size": page_size,
                 "queue_html": queue_html,
                 "urgent_html": urgent_html,
+                "pinned_announcements_html": pinned_announcements_html,
                 "inbox_html": inbox_html,
                 "open_total": open_total,
             }
@@ -6548,6 +6642,247 @@ def create_dashboard_router(
             return _redirect_logs("purged-debug", deleted=deleted)
         except Exception:
             return _redirect_logs("purge-failed")
+
+    @router.get("/dashboard/announcements")
+    async def announcements_board_page(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_filter = request.query_params.get("filter", "all").strip().lower()
+        active_filter = raw_filter if raw_filter in VALID_ANNOUNCEMENT_FILTERS else "all"
+        announcements, counts = await asyncio.to_thread(
+            lambda: (
+                store.list_announcements(pinned_only=(active_filter == "pinned"), limit=200),
+                store.count_announcements(),
+            )
+        )
+        notice, notice_kind = ANNOUNCEMENT_RESULT_NOTICES.get(
+            request.query_params.get("result", "").strip().lower(),
+            ("", "info"),
+        )
+        subtitle = (
+            "发布与置顶馆内工作通知，支持编辑后重新发送"
+            if principal.is_admin
+            else "查看管理员发布的置顶与最新工作通知"
+        )
+        main = (
+            _compact_page_head(
+                title="公告板",
+                subtitle=subtitle,
+            )
+            + render_announcements_page(
+                announcements,
+                counts=counts,
+                is_admin=principal.is_admin,
+                active_filter=active_filter,
+                notice=notice,
+                notice_kind=notice_kind,
+            )
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="announcements",
+                main=main,
+                footer="公告板",
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/announcements"),
+                open_case_counts=_open_case_counts(store),
+            ),
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/announcements/create")
+    async def admin_create_announcement(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=32768, max_fields=12)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        title = form.get("title", "")
+        content = form.get("content", "")
+        is_pinned = form.get("is_pinned", "").strip().lower() in {"1", "true", "on", "yes"}
+        try:
+            created = await asyncio.to_thread(
+                store.create_announcement,
+                title=title,
+                content=content,
+                is_pinned=is_pinned,
+                author_username=principal.username,
+                author_display_name=principal.display_name,
+            )
+        except ValueError:
+            return _redirect_announcements("invalid")
+        log_info(
+            "dashboard",
+            "announcement.created",
+            f"管理员发布公告 #{created['announcement_id']}：{created['title']}",
+            flow_stage="公告板 → 发布公告",
+            detail={
+                "announcement_id": created["announcement_id"],
+                "is_pinned": created["is_pinned"],
+                "publish_seq": created["publish_seq"],
+                "operator": principal.username,
+            },
+            store=store,
+        )
+        return _redirect_announcements("created", anchor_id=int(created["announcement_id"]))
+
+    @router.post("/dashboard/admin/announcements/{announcement_id}/edit")
+    async def admin_edit_announcement(request: Request, announcement_id: int) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=32768, max_fields=12)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_filter = form.get("filter", "all").strip().lower()
+        active_filter = raw_filter if raw_filter in VALID_ANNOUNCEMENT_FILTERS else "all"
+        if announcement_id < 1 or announcement_id > _MAX_SQLITE_INTEGER:
+            return _redirect_announcements("not-found", active_filter=active_filter)
+        submit_action = form.get("submit_action", "resend").strip().lower()
+        if submit_action not in {"resend", "save"}:
+            return _redirect_announcements("invalid", active_filter=active_filter)
+        resend = submit_action != "save"
+        is_pinned = form.get("is_pinned", "").strip().lower() in {"1", "true", "on", "yes"}
+        try:
+            updated = await asyncio.to_thread(
+                store.update_announcement,
+                announcement_id,
+                title=form.get("title", ""),
+                content=form.get("content", ""),
+                is_pinned=is_pinned,
+                operator_username=principal.username,
+                operator_display_name=principal.display_name,
+                resend=resend,
+            )
+        except ValueError:
+            return _redirect_announcements("invalid", active_filter=active_filter)
+        if updated is None:
+            return _redirect_announcements("not-found", active_filter=active_filter)
+        log_info(
+            "dashboard",
+            "announcement.resent" if resend else "announcement.updated",
+            (
+                f"管理员编辑并重新发送公告 #{announcement_id}（第 {updated['send_count']} 次发送）：{updated['title']}"
+                if resend
+                else f"管理员保存公告修改 #{announcement_id}：{updated['title']}"
+            ),
+            flow_stage="公告板 → 编辑并重新发送" if resend else "公告板 → 保存公告修改",
+            detail={
+                "announcement_id": announcement_id,
+                "resend": resend,
+                "is_pinned": updated["is_pinned"],
+                "publish_seq": updated["publish_seq"],
+                "send_count": updated["send_count"],
+                "operator": principal.username,
+            },
+            store=store,
+        )
+        dest_filter = active_filter if (updated["is_pinned"] or active_filter != "pinned") else "all"
+        return _redirect_announcements(
+            "resent" if resend else "saved",
+            active_filter=dest_filter,
+            anchor_id=announcement_id,
+        )
+
+    @router.post("/dashboard/admin/announcements/{announcement_id}/pin")
+    async def admin_pin_announcement(request: Request, announcement_id: int) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_filter = form.get("filter", "all").strip().lower()
+        active_filter = raw_filter if raw_filter in VALID_ANNOUNCEMENT_FILTERS else "all"
+        if announcement_id < 1 or announcement_id > _MAX_SQLITE_INTEGER:
+            return _redirect_announcements("not-found", active_filter=active_filter)
+        raw_pin = form.get("is_pinned", "").strip().lower()
+        if raw_pin not in {"1", "0", "true", "false"}:
+            return _redirect_announcements("invalid", active_filter=active_filter)
+        is_pinned = raw_pin in {"1", "true"}
+        updated = await asyncio.to_thread(
+            store.set_announcement_pinned,
+            announcement_id,
+            is_pinned=is_pinned,
+            operator_username=principal.username,
+            operator_display_name=principal.display_name,
+        )
+        if updated is None:
+            return _redirect_announcements("not-found", active_filter=active_filter)
+        log_info(
+            "dashboard",
+            "announcement.pinned" if is_pinned else "announcement.unpinned",
+            f"管理员{'置顶' if is_pinned else '取消置顶'}公告 #{announcement_id}：{updated['title']}",
+            flow_stage="公告板 → 置顶管理",
+            detail={
+                "announcement_id": announcement_id,
+                "is_pinned": is_pinned,
+                "operator": principal.username,
+            },
+            store=store,
+        )
+        anchor_id = announcement_id if (is_pinned or active_filter != "pinned") else None
+        return _redirect_announcements(
+            "pinned" if is_pinned else "unpinned",
+            active_filter=active_filter,
+            anchor_id=anchor_id,
+        )
+
+    @router.post("/dashboard/admin/announcements/{announcement_id}/delete")
+    async def admin_delete_announcement(request: Request, announcement_id: int) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_filter = form.get("filter", "all").strip().lower()
+        active_filter = raw_filter if raw_filter in VALID_ANNOUNCEMENT_FILTERS else "all"
+        if announcement_id < 1 or announcement_id > _MAX_SQLITE_INTEGER:
+            return _redirect_announcements("not-found", active_filter=active_filter)
+        if form.get("confirm", "").strip().lower() != "yes":
+            return _redirect_announcements("invalid", active_filter=active_filter)
+        deleted = await asyncio.to_thread(store.delete_announcement, announcement_id)
+        if not deleted:
+            return _redirect_announcements("not-found", active_filter=active_filter)
+        log_info(
+            "dashboard",
+            "announcement.deleted",
+            f"管理员删除公告 #{announcement_id}",
+            flow_stage="公告板 → 删除公告",
+            detail={
+                "announcement_id": announcement_id,
+                "operator": principal.username,
+            },
+            store=store,
+        )
+        return _redirect_announcements("deleted", active_filter=active_filter)
 
     @router.get("/dashboard/admin/users")
     async def admin_users_page(request: Request) -> Response:
