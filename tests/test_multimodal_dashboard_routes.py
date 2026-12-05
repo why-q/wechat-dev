@@ -1262,6 +1262,8 @@ function clickTrig(t) {
         self.assertEqual(res["lbSrc"], "/dashboard/media/7")
         self.assertFalse(res["lbOpenAfterEsc"])
         self.assertFalse(res["lbOpenAfterEvil"])
+        self.assertIn("fileInput.hidden=true;", _LIBRARIAN_TABS_SCRIPT)
+        self.assertIn("var composer=mkEl('div','reply-composer');", _LIBRARIAN_TABS_SCRIPT)
         self.assertIn("本次将消耗 3 条额度", res["rem2TripleBlockedText"])
         self.assertTrue(res["rem2TripleDisabled"])
         self.assertEqual(res["rem2ChipCountBeforeRemove"], 2)

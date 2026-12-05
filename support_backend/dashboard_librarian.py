@@ -23,6 +23,7 @@ from .dashboard_inbox import (
     normalize_page_size,
     render_attachment_html,
     render_link_card_html,
+    render_reply_composer_html,
     render_reply_media_bar_html,
 )
 from .filters import is_wechat_unsupported_placeholder
@@ -520,13 +521,7 @@ def _render_reply_form(
         f'<form class="reply-form" method="post" action="/dashboard/librarian/cases/{safe_id}/reply" '
         f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}">'
         f"{state_inputs}"
-        '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
-        'placeholder="输入直接发送给读者的微信回复（最多 600 字），也可附图片或粘贴截图"></textarea>'
-        f"{render_reply_media_bar_html()}"
-        '<div class="reply-form-actions">'
-        f"{hint_html}"
-        '<button class="button button--xs" type="submit">发送回复</button>'
-        "</div>"
+        f"{render_reply_composer_html(placeholder='输入直接发送给读者的微信回复（最多 600 字），也可直接粘贴截图', submit_label='发送回复', draft_hint_html=hint_html)}"
         "</form>"
     )
 

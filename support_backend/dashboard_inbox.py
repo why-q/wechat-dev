@@ -170,22 +170,63 @@ def render_attachment_html(attachment: Mapping[str, Any] | None) -> str:
     return '<span class="media-status-pill media-status-pill--muted">图片暂不可查看</span>'
 
 
-def render_reply_media_bar_html() -> str:
-    """Render the shared composer multi-image picker, thumbnail preview strip, and quota hint."""
+_IMAGE_PICK_ICON_SVG = (
+    '<svg class="reply-media-pick-icon" viewBox="0 0 16 16" width="15" height="15" '
+    'fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" '
+    'stroke-linejoin="round" aria-hidden="true">'
+    '<rect x="2" y="2.5" width="12" height="11" rx="1.8"/>'
+    '<circle cx="5.8" cy="6.2" r="1.1"/>'
+    '<path d="M2.5 11.5l3.2-3.2a.8.8 0 0 1 1.1 0l1.9 1.9 1.6-1.6a.8.8 0 0 1 1.1 0l2.1 2.1"/>'
+    "</svg>"
+)
+
+
+def render_reply_media_bar_html(*, submit_label: str = "") -> str:
+    """Render the composer bottom toolbar with hidden multi-image picker, quota pill, and optional submit button."""
+    submit_html = (
+        f'<div class="reply-composer-submit">'
+        f'<button class="button button--xs" type="submit">{escape_html(submit_label)}</button>'
+        f"</div>"
+        if submit_label
+        else ""
+    )
     return (
-        '<div class="reply-media-bar">'
-        '<label class="reply-media-pick button button--quiet button--xs">'
+        '<div class="reply-media-bar reply-composer-toolbar">'
+        '<div class="reply-composer-tools">'
+        '<label class="reply-media-pick" '
+        'title="支持多选 PNG / JPG / GIF（单张 10MB 以内，最多 5 张），也可直接粘贴截图">'
+        f"{_IMAGE_PICK_ICON_SVG}"
         "<span>附图片</span>"
         '<input type="file" name="reply_image" class="reply-image-input" '
         'accept="image/png,image/jpeg,image/gif" multiple hidden>'
         "</label>"
-        '<span class="reply-media-hint">支持多选 PNG / JPG / GIF（单张 10MB 以内，最多 5 张），可在输入框直接粘贴截图</span>'
-        '<span class="reply-media-preview" hidden>'
-        '<span class="reply-media-list"></span>'
-        '<button type="button" class="reply-media-clear" aria-label="清空全部图片">清空</button>'
-        "</span>"
+        '<span class="reply-media-hint">粘贴截图 · 最多 5 张</span>'
         '<span class="reply-quota-cost" hidden aria-live="polite"></span>'
         "</div>"
+        f"{submit_html}"
+        "</div>"
+    )
+
+
+def render_reply_composer_html(
+    *,
+    placeholder: str,
+    submit_label: str,
+    draft_hint_html: str = "",
+) -> str:
+    """Render a unified Reading Room reply composer card (textarea + preview strip + toolbar)."""
+    meta_html = f'<div class="reply-composer-meta">{draft_hint_html}</div>' if draft_hint_html else ""
+    return (
+        '<div class="reply-composer">'
+        '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
+        f'placeholder="{escape_html(placeholder)}"></textarea>'
+        '<div class="reply-media-preview" hidden>'
+        '<span class="reply-media-list"></span>'
+        '<button type="button" class="reply-media-clear" aria-label="清空全部图片" hidden>清空</button>'
+        "</div>"
+        f"{render_reply_media_bar_html(submit_label=submit_label)}"
+        "</div>"
+        f"{meta_html}"
     )
 
 
@@ -764,13 +805,7 @@ def _render_inbox_reply_control(
             f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply" '
             f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}">'
             f"{state_inputs}"
-            '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
-            'placeholder="输入要直接发送给读者的微信回复（最多 600 字），也可附图片或粘贴截图"></textarea>'
-            f"{render_reply_media_bar_html()}"
-            '<div class="reply-form-actions">'
-            f"{hint_html}"
-            '<button class="button button--xs" type="submit">发送微信回复</button>'
-            "</div>"
+            f"{render_reply_composer_html(placeholder='输入要直接发送给读者的微信回复（最多 600 字），也可直接粘贴截图', submit_label='发送微信回复', draft_hint_html=hint_html)}"
             "</form>"
             "</details>"
         )
