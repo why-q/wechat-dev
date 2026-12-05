@@ -291,6 +291,26 @@ class DashboardFlowUnitTests(unittest.TestCase):
             html_out,
         )
 
+    def test_flow_reduced_motion_css_preserves_essential_radar_animations(self) -> None:
+        reduced_block = re.search(
+            r"@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{(.*)\}\s*$",
+            FLOW_EXTRA_CSS,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(reduced_block)
+        assert reduced_block is not None
+        block = reduced_block.group(1)
+        self.assertNotIn("animation: none", block)
+        self.assertRegex(block, r"\.flow-live-dot\s*\{[^}]*animation-duration:\s*2\.2s\s*!important;")
+        self.assertRegex(
+            block,
+            r"\.flow-corridor\.is-busy\s+\.flow-corridor-flow\s*\{[^}]*animation-duration:\s*var\(--flow-airway-dur\)\s*!important;",
+        )
+        self.assertRegex(
+            block,
+            r"\.flow-hold-orbit\.is-holding\s*\{[^}]*animation-duration:\s*var\(--flow-orbit-dur\)\s*!important;",
+        )
+
     def test_flow_script_scroll_to_visualizer_runtime_behavior(self) -> None:
         seed_items = [
             resolve_flight_plan(
@@ -614,8 +634,10 @@ function createEnv(opts) {
 
   const timeouts = [];
   const intervals = [];
+  const rafQueue = [];
   let nextTimerId = 1;
   let nextRafId = 1;
+  let rafClock = 1000;
   const storage = Object.create(null);
 
   const documentMock = {
@@ -667,10 +689,14 @@ function createEnv(opts) {
     clearInterval(id) {
       intervals.forEach((t) => { if (t.id === id) t.cleared = true; });
     },
-    requestAnimationFrame() {
-      return nextRafId++;
+    requestAnimationFrame(fn) {
+      const id = nextRafId++;
+      rafQueue.push({ id, fn, cancelled: false });
+      return id;
     },
-    cancelAnimationFrame() {},
+    cancelAnimationFrame(id) {
+      rafQueue.forEach((r) => { if (r.id === id) r.cancelled = true; });
+    },
     fetch() {
       fetchCount += 1;
       return Promise.resolve({
@@ -692,18 +718,29 @@ function createEnv(opts) {
     }
   }
 
+  function stepRaf(dtMs) {
+    rafClock += Number(dtMs || 16);
+    const batch = rafQueue.splice(0, rafQueue.length);
+    batch.forEach((r) => { if (!r.cancelled && typeof r.fn === 'function') r.fn(rafClock); });
+  }
+
   return {
     panel,
     stageWrap,
     svg,
+    trailsLayer,
+    pulsesLayer,
+    aircraftLayer,
     stripList,
     detailCard,
     replayBtn,
     demoBtn,
     speedGroup,
     filterClear,
+    timeouts,
     intervals,
     flushTimeouts,
+    stepRaf,
     getFetchCount: () => fetchCount,
   };
 }
@@ -725,7 +762,7 @@ async function runAll() {
     assert(env.detailCard.textContent.includes('周末 8:00 至 22:00 开放。'));
   }
 
-  // (b) prefers-reduced-motion: reduce -> behavior: 'auto'
+  // (b) prefers-reduced-motion: reduce -> behavior: 'auto' AND flight animation still plays
   {
     const env = createEnv({
       panelRect: { top: -360, bottom: 260, height: 620 },
@@ -733,23 +770,102 @@ async function runAll() {
       viewportHeight: 900,
       reducedMotion: true,
     });
+    // Boot playback must still schedule and launch flights under reduced motion
+    assert(env.timeouts.length > 0, 'boot flights must be scheduled under prefers-reduced-motion');
+    env.flushTimeouts();
+    assert(env.aircraftLayer.children.length >= 2, 'boot flights must spawn aircraft under prefers-reduced-motion');
+    assert(env.trailsLayer.children.length >= 2, 'boot flights must spawn contrails under prefers-reduced-motion');
+    assert(env.pulsesLayer.children.length >= 1, 'boot flights must spawn pulses under prefers-reduced-motion');
+
+    // Explicit row click uses instant 'auto' scroll AND immediately launches visible animation
     const rows = env.stripList.querySelectorAll('.flow-strip-row');
+    const beforeCount = env.aircraftLayer.children.length;
     rows[1].click();
     assert.deepStrictEqual(env.panel.scrollCalls, [{ behavior: 'auto', block: 'start' }]);
     assert(env.detailCard.textContent.includes('第二条：图书馆周末几点开门'));
+    assert(env.aircraftLayer.children.length >= 1, 'clicked row must display aircraft under prefers-reduced-motion');
+    const lastPlane = env.aircraftLayer.children[env.aircraftLayer.children.length - 1];
+    assert(
+      String(lastPlane.getAttribute('transform') || '').startsWith('translate('),
+      'newly launched aircraft must have initial translate transform'
+    );
+    const tf0 = lastPlane.getAttribute('transform');
+    env.stepRaf(16);
+    env.stepRaf(64);
+    env.stepRaf(64);
+    assert.notStrictEqual(lastPlane.getAttribute('transform'), tf0, 'aircraft must animate along corridor');
+
+    // Demo wave ("模拟试飞") and replay recent ("重放最近") must also spawn aircraft under reduced motion
+    env.demoBtn.click();
+    env.flushTimeouts();
+    assert(
+      env.aircraftLayer.children.length > beforeCount,
+      'demo wave must spawn simulated aircraft under prefers-reduced-motion'
+    );
   }
 
-  // (c) Panel and stage already fully visible in viewport -> no redundant scroll
+  // (c) Panel and stage already fully visible in viewport -> no redundant scroll, immediate launch
   {
     const env = createEnv({
       panelRect: { top: 24, bottom: 720, height: 696 },
       stageRect: { top: 80, bottom: 520, height: 440 },
       viewportHeight: 900,
     });
+    // Clear boot timers first so we isolate the row click
+    env.timeouts.forEach((t) => { t.cleared = true; });
     const rows = env.stripList.querySelectorAll('.flow-strip-row');
     rows[1].click();
     assert.strictEqual(env.panel.scrollCalls.length, 0);
     assert(env.detailCard.textContent.includes('第二条：图书馆周末几点开门'));
+    assert.strictEqual(env.aircraftLayer.children.length, 1, 'already-visible click must launch immediately');
+  }
+
+  // (g) Scrolled off-screen smooth scroll delays takeoff slightly so plane isn't missed mid-scroll
+  {
+    const env = createEnv({
+      panelRect: { top: -360, bottom: 260, height: 620 },
+      stageRect: { top: -300, bottom: 120, height: 420 },
+      viewportHeight: 900,
+    });
+    env.timeouts.forEach((t) => { t.cleared = true; });
+    const rows = env.stripList.querySelectorAll('.flow-strip-row');
+    rows[1].click();
+    assert.deepStrictEqual(env.panel.scrollCalls, [{ behavior: 'smooth', block: 'start' }]);
+    assert(env.detailCard.textContent.includes('第二条：图书馆周末几点开门'));
+    assert.strictEqual(env.aircraftLayer.children.length, 0, 'smooth scroll click should wait briefly before takeoff');
+    env.flushTimeouts();
+    assert.strictEqual(env.aircraftLayer.children.length, 1, 'aircraft must take off once smooth-scroll delay fires');
+    const plane = env.aircraftLayer.children[0];
+    assert.strictEqual(plane.getAttribute('transform'), 'translate(0.0,200.0)');
+    env.stepRaf(16);
+    env.stepRaf(64);
+    assert.notStrictEqual(plane.getAttribute('transform'), 'translate(0.0,200.0)');
+  }
+
+  // (h) Clicking a landed message row that is already mid-flight restarts replay cleanly from start
+  {
+    const env = createEnv({
+      panelRect: { top: 24, bottom: 720, height: 696 },
+      stageRect: { top: 80, bottom: 520, height: 440 },
+      viewportHeight: 900,
+    });
+    env.timeouts.forEach((t) => { t.cleared = true; });
+    let rows = env.stripList.querySelectorAll('.flow-strip-row');
+    rows[1].click();
+    assert.strictEqual(env.aircraftLayer.children.length, 1);
+    for (let i = 0; i < 6; i += 1) env.stepRaf(64);
+    const midTransform = env.aircraftLayer.children[0].getAttribute('transform');
+    assert.notStrictEqual(midTransform, 'translate(0.0,200.0)');
+
+    // Clicking the same row again must replace the mid-flight plane and restart at segment 0
+    rows = env.stripList.querySelectorAll('.flow-strip-row');
+    rows[1].click();
+    assert.strictEqual(env.aircraftLayer.children.length, 1, 're-clicking same landed row must replace active flight');
+    assert.strictEqual(
+      env.aircraftLayer.children[0].getAttribute('transform'),
+      'translate(0.0,200.0)',
+      're-clicked landed row must restart from start of corridor'
+    );
   }
 
   // (d) Sticky .workspace-topbar overlaps #flow-radar-panel -> DOES call scrollIntoView
