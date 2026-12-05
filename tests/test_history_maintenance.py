@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 import zipfile
 
 from fastapi import FastAPI
@@ -775,6 +775,59 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         r_sql = self.client.request("POST", "/dashboard/admin/history/restore", body=body_sql, headers=h_sql)
         self.assertEqual(r_sql.status_code, 303)
         self.assertIn("result=history-restored", r_sql.headers["location"])
+        self.assertEqual(self.store.history_table_counts(), before_counts)
+
+    def test_admin_restore_quoted_boundary_rfc2231_filename_and_truncated_multipart_rejected(
+        self,
+    ) -> None:
+        before_counts = self.store.history_table_counts()
+        backup_resp = self.client.request(
+            "POST",
+            "/dashboard/admin/history/backup",
+            headers=self._admin_headers(same_origin=True),
+        )
+        self.assertEqual(backup_resp.status_code, 200)
+        backup_zip = backup_resp.content
+
+        boundary = "---Backup;Quoted=Boundary88"
+        rfc2231_zip_name = quote("历史备份 2026.zip", safe="")
+        quoted_body = (
+            f"--{boundary}\r\n".encode("ascii")
+            + b'Content-Disposition: form-data; name="confirm"\r\n\r\n'
+            + b"yes\r\n"
+            + f"--{boundary}\r\n".encode("ascii")
+            + f"Content-Disposition: form-data; name=\"backup_file\"; filename*=UTF-8''{rfc2231_zip_name}\r\n".encode("ascii")
+            + b"Content-Type: application/zip\r\n\r\n"
+            + backup_zip
+            + b"\r\n"
+            + f"--{boundary}--\r\n".encode("ascii")
+        )
+        quoted_ct = f'multipart/form-data; boundary="{boundary}"'
+
+        self.store.clear_operational_history()
+        self.assertEqual(sum(self.store.history_table_counts().values()), 0)
+
+        h_ok = self._admin_headers(same_origin=True)
+        h_ok["content-type"] = quoted_ct
+        r_ok = self.client.request(
+            "POST",
+            "/dashboard/admin/history/restore",
+            body=quoted_body,
+            headers=h_ok,
+        )
+        self.assertEqual(r_ok.status_code, 303)
+        self.assertIn("result=history-restored", r_ok.headers["location"])
+        self.assertEqual(self.store.history_table_counts(), before_counts)
+
+        # Truncated multipart upload (missing closing --boundary--) rejected with 400 without mutating DB
+        truncated_body = quoted_body.rsplit(f"\r\n--{boundary}--".encode("ascii"), 1)[0] + b"\r\n"
+        r_trunc = self.client.request(
+            "POST",
+            "/dashboard/admin/history/restore",
+            body=truncated_body,
+            headers=h_ok,
+        )
+        self.assertEqual(r_trunc.status_code, 400)
         self.assertEqual(self.store.history_table_counts(), before_counts)
 
     def test_backup_with_media_enforces_restore_upload_ceiling_and_roundtrips(self) -> None:
