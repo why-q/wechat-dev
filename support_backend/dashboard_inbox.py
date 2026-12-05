@@ -7,7 +7,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .db import SupportStore
+from .filters import is_wechat_unsupported_placeholder
+from .media import sanitize_http_url
 from .shared import escape_html
+
+WECHAT_UNSUPPORTED_FRIENDLY_TEXT = "表情包或微信暂不支持的消息"
+_IMAGE_PLACEHOLDER_TEXTS = frozenset({"[图片消息]", "[图片回复]", "[图片]"})
 
 PAGE_SIZE = 50
 MIN_PAGE_SIZE = 5
@@ -73,6 +78,116 @@ def _safe_int(value: object, default: int = 0) -> int:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _normalize_link_meta(raw: object) -> dict[str, str] | None:
+    """Validate and normalize a link metadata mapping, stripping unsafe URLs."""
+    if not isinstance(raw, Mapping):
+        return None
+    url = sanitize_http_url(raw.get("url"))
+    title = str(raw.get("title") or "").strip()
+    description = str(raw.get("description") or "").strip()
+    if not url and not title and not description:
+        return None
+    return {
+        "url": url,
+        "title": title,
+        "description": description,
+    }
+
+
+def _normalize_attachment(raw: object) -> dict[str, Any] | None:
+    """Validate and normalize a public media attachment projection."""
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    aid = _safe_int(raw.get("attachment_id"), 0)
+    raw_url = str(raw.get("url") or "").strip()
+    if not raw_url and aid > 0:
+        raw_url = f"/dashboard/media/{aid}"
+    if raw_url and (
+        not raw_url.startswith("/dashboard/media/")
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url)
+    ):
+        raw_url = ""
+    mime_type = str(raw.get("mime_type") or "").strip()
+    fetch_status = str(raw.get("fetch_status") or "pending").strip().lower() or "pending"
+    is_gif = bool(raw.get("is_gif")) or mime_type.lower() == "image/gif"
+    return {
+        "attachment_id": aid,
+        "url": raw_url,
+        "mime_type": mime_type,
+        "byte_size": max(0, _safe_int(raw.get("byte_size"), 0)),
+        "fetch_status": fetch_status,
+        "is_gif": is_gif,
+    }
+
+
+def render_link_card_html(link_meta: Mapping[str, Any] | None) -> str:
+    """Render a sanitized link card (safe http(s) anchor or static card)."""
+    meta = _normalize_link_meta(link_meta)
+    if meta is None:
+        return ""
+    url = meta["url"]
+    title = meta["title"]
+    description = meta["description"]
+    primary_title = title or url or description
+    parts = [
+        '<span class="msg-link-badge">链接</span>',
+        f'<span class="msg-link-title">{escape_html(primary_title)}</span>',
+    ]
+    if description and description != title and description != primary_title:
+        parts.append(f'<span class="msg-link-desc">{escape_html(description)}</span>')
+    if title and url:
+        parts.append(f'<span class="msg-link-url">{escape_html(url)}</span>')
+    inner = "".join(parts)
+    if url:
+        return (
+            f'<a class="msg-link-card" href="{escape_html(url)}" '
+            f'target="_blank" rel="noopener noreferrer">{inner}</a>'
+        )
+    return f'<div class="msg-link-card">{inner}</div>'
+
+
+def render_attachment_html(attachment: Mapping[str, Any] | None) -> str:
+    """Render an image attachment thumbnail button or loading/unavailable status pill."""
+    att = _normalize_attachment(attachment)
+    if att is None:
+        return ""
+    fetch_status = att["fetch_status"]
+    url = att["url"]
+    if fetch_status == "ready" and url.startswith("/dashboard/media/"):
+        safe_url = escape_html(url)
+        gif_tag = '<span class="media-gif-tag">GIF</span>' if att["is_gif"] else ""
+        return (
+            f'<button type="button" class="media-thumb-btn" data-media-full="{safe_url}" '
+            f'data-media-label="图片附件" aria-label="查看大图">'
+            f'<img class="media-thumb-img" src="{safe_url}" alt="图片消息" loading="lazy">'
+            f"{gif_tag}"
+            "</button>"
+        )
+    if fetch_status == "pending":
+        return '<span class="media-status-pill">图片加载中…</span>'
+    return '<span class="media-status-pill media-status-pill--muted">图片暂不可查看</span>'
+
+
+def render_reply_media_bar_html() -> str:
+    """Render the shared composer media picker, thumbnail preview, and dual-quota hint."""
+    return (
+        '<div class="reply-media-bar">'
+        '<label class="reply-media-pick button button--quiet button--xs">'
+        "<span>附图片</span>"
+        '<input type="file" name="reply_image" class="reply-image-input" '
+        'accept="image/png,image/jpeg,image/gif" hidden>'
+        "</label>"
+        '<span class="reply-media-hint">支持 PNG / JPG / GIF（10MB 以内），可在输入框直接粘贴截图</span>'
+        '<span class="reply-media-preview" hidden>'
+        '<img class="reply-media-preview-img" alt="待发送图片预览">'
+        '<span class="reply-media-preview-name"></span>'
+        '<button type="button" class="reply-media-clear" aria-label="移除图片">×</button>'
+        "</span>"
+        '<span class="reply-quota-cost" hidden aria-live="polite"></span>'
+        "</div>"
+    )
 
 
 def _format_remaining_short(seconds: int) -> str:
@@ -180,6 +295,9 @@ def format_inbox_history_payload(
         role_label = "读者"
         sub_label = ""
         badge_tone = ""
+        filter_reason = str(entry.get("filter_reason") or "").strip().lower()
+        link_meta = _normalize_link_meta(entry.get("link_meta"))
+        attachment = _normalize_attachment(entry.get("attachment"))
 
         if role == "reader":
             cat = str(entry.get("filter_category") or "").strip().lower()
@@ -188,11 +306,25 @@ def format_inbox_history_payload(
                 sub_label = "测试名单入组消息"
                 badge_tone = "muted"
                 content = "测试名单入组消息，内容不展示"
+                link_meta = None
+                attachment = None
+            elif filter_reason == "wechat_unsupported_placeholder" or is_wechat_unsupported_placeholder(content):
+                sub_label = "表情包或暂不支持"
+                badge_tone = "muted"
+                content = WECHAT_UNSUPPORTED_FRIENDLY_TEXT
             elif cat == "emergency":
                 sub_label = "紧急消息"
                 badge_tone = "urgent"
                 if not content:
                     content = "[紧急消息]"
+            elif mtype == "image" and attachment:
+                sub_label = "图片消息"
+                badge_tone = "muted"
+                content = content or "[图片消息]"
+            elif link_meta:
+                sub_label = "链接消息"
+                badge_tone = "muted"
+                content = content or link_meta.get("title") or link_meta.get("url") or "[链接消息]"
             elif mtype and mtype != "text":
                 type_label = _NON_TEXT_TYPES.get(mtype, "其他消息")
                 sub_label = type_label
@@ -210,6 +342,8 @@ def format_inbox_history_payload(
             else:
                 role_label = f"智能客服（{op} 确认发送）" if op else "智能客服"
                 badge_tone = "ochre" if tkind in _HANDOFF_TRIGGER_KINDS else "good"
+            if attachment and not content:
+                content = "[图片回复]"
         else:
             role_label = f"馆员 ({op})" if op else "馆员"
             if status == "failed":
@@ -221,6 +355,8 @@ def format_inbox_history_payload(
             else:
                 sub_label = "人工回复"
                 badge_tone = "good"
+            if attachment and not content:
+                content = "[图片回复]"
 
         if not content:
             continue
@@ -236,6 +372,8 @@ def format_inbox_history_payload(
                 "seq": entry_seq,
                 "is_current": is_current,
                 "status": status,
+                "link_meta": link_meta,
+                "attachment": attachment,
             }
         )
 
@@ -288,11 +426,17 @@ def format_inbox_history_payload(
         quota_tone = "muted"
         blocked_note = "已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。"
 
+    remaining_quota = (
+        max(0, _safe_int(quota.get("remaining_quota"), max(0, limit - sent)))
+        if quota_can_reply
+        else 0
+    )
     reply_meta = {
         "permitted": bool(can_reply),
         "can_reply": bool(can_reply and quota_can_reply and seq > 0),
         "action": f"/dashboard/librarian/inbox/{seq}/reply" if seq > 0 else "",
         "can_draft_preset": bool(can_reply and can_draft_preset),
+        "remaining_quota": remaining_quota,
         "quota_badge": quota_badge,
         "quota_tone": quota_tone,
         "blocked_note": blocked_note,
@@ -549,14 +693,24 @@ def _render_staff_replies(row: Mapping[str, object]) -> str:
         if not isinstance(rep, Mapping):
             continue
         content = str(rep.get("content") or "").strip()
-        if not content:
+        attachment = _normalize_attachment(rep.get("attachment"))
+        if not content and attachment is None:
             continue
         operator = str(rep.get("operator_username") or "").strip() or "馆员"
         hm = _format_reply_hm(rep.get("created_hm") or rep.get("created_at_utc") or "")
         who = f"{operator} {hm}" if hm else operator
         status = str(rep.get("status") or "").strip().lower()
         prefix = "发送失败" if status == "failed" else "已回复"
-        parts.append(f'<p class="inbox-reply-log">{prefix}（{escape_html(who)}）：{escape_html(content)}</p>')
+        att_html = render_attachment_html(attachment) if attachment is not None else ""
+        if att_html:
+            body_text = "" if content in _IMAGE_PLACEHOLDER_TEXTS else content
+            label_text = f"{prefix}（{who}）：{body_text}" if body_text else f"{prefix}（{who}）："
+            parts.append(
+                f'<p class="inbox-reply-log inbox-reply-log--media">'
+                f"<span>{escape_html(label_text)}</span>{att_html}</p>"
+            )
+        else:
+            parts.append(f'<p class="inbox-reply-log">{prefix}（{escape_html(who)}）：{escape_html(content)}</p>')
     return "".join(parts)
 
 
@@ -587,6 +741,7 @@ def _render_inbox_reply_control(
             summary_text = f"回复（剩{_format_remaining_short(rem_sec)}·{sent}/{limit}）"
         else:
             summary_text = "回复"
+        remaining_quota = max(0, _safe_int(quota.get("remaining_quota"), max(0, limit - sent)))
         state_inputs = _inbox_form_state_inputs(
             active_view=active_view,
             show_closed=show_closed,
@@ -604,10 +759,12 @@ def _render_inbox_reply_control(
         return (
             '<details class="inbox-reply-details">'
             f"<summary>{escape_html(summary_text)}</summary>"
-            f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply">'
+            f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply" '
+            f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}">'
             f"{state_inputs}"
             '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
-            'required placeholder="输入要直接发送给读者的微信回复（最多 600 字）"></textarea>'
+            'placeholder="输入要直接发送给读者的微信回复（最多 600 字），也可附图片或粘贴截图"></textarea>'
+            f"{render_reply_media_bar_html()}"
             '<div class="reply-form-actions">'
             f"{hint_html}"
             '<button class="button button--xs" type="submit">发送微信回复</button>'
@@ -709,13 +866,31 @@ def render_inbox(
 
     items: list[str] = []
     for row in page_rows:
-        content = str(row["content"] or "").strip()
+        raw_content = str(row["content"] or "").strip()
+        content = raw_content
         msg_type = str(row["msg_type"] or "").strip().lower()
-        category = str(row["filter_category"] or "")
+        category = str(row["filter_category"] or "").strip().lower()
+        filter_reason = str(row.get("filter_reason") or "").strip().lower()
+        link_meta = _normalize_link_meta(row.get("link_meta"))
+        attachment = _normalize_attachment(row.get("attachment"))
+        is_sticker_placeholder = (
+            category != "gray_enroll"
+            and (
+                filter_reason == "wechat_unsupported_placeholder"
+                or is_wechat_unsupported_placeholder(raw_content)
+            )
+        )
         badge_html = ""
         if category == "gray_enroll":
             badge_html = '<span class="badge muted">测试名单入组消息</span>'
             content = "测试名单入组消息，内容不展示"
+            link_meta = None
+            attachment = None
+        elif is_sticker_placeholder:
+            badge_html = '<span class="badge muted">表情包或暂不支持</span>'
+            content = WECHAT_UNSUPPORTED_FRIENDLY_TEXT
+            link_meta = None
+            attachment = None
         elif category == "emergency":
             badge_html = '<span class="badge urgent">紧急消息</span>'
             if not content:
@@ -777,7 +952,48 @@ def render_inbox(
         auto_attr = "1" if is_auto_replied else "0"
         id_attr = f' id="inbox-{seq}"' if seq > 0 else ""
         seq_attr = f' data-inbox-seq="{seq}"' if seq > 0 else ""
-        if seq > 0:
+        if is_sticker_placeholder:
+            inner_html = f'{badge_html}<span class="inbox-placeholder-note">{escape_html(content)}</span>'
+            if seq > 0:
+                text_html = (
+                    f'<button type="button" class="inbox-text inbox-text--trigger" '
+                    f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
+                    f'title="{escape_html(content)}">{inner_html}</button>'
+                )
+            else:
+                text_html = f'<p class="inbox-text" title="{escape_html(content)}">{inner_html}</p>'
+        elif attachment is not None:
+            att_html = render_attachment_html(attachment)
+            img_badge = badge_html or '<span class="badge muted">图片消息</span>'
+            extra_text = raw_content if (raw_content and raw_content not in _IMAGE_PLACEHOLDER_TEXTS) else ""
+            if seq > 0:
+                trigger_title = extra_text or "图片消息"
+                head_html = (
+                    f'<button type="button" class="inbox-text--trigger inbox-rich-trigger" '
+                    f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
+                    f'title="{escape_html(trigger_title)}">{img_badge}{escape_html(extra_text)}</button>'
+                )
+            else:
+                head_html = f"{img_badge}{escape_html(extra_text)}"
+            text_html = f'<div class="inbox-text inbox-text--rich">{head_html}{att_html}</div>'
+        elif link_meta is not None:
+            card_html = render_link_card_html(link_meta)
+            link_badge = badge_html if category == "emergency" else ""
+            redundant_texts = {"", "[链接消息]", link_meta["url"], link_meta["title"]}
+            extra_text = "" if raw_content in redundant_texts else raw_content
+            head_html = ""
+            if link_badge or extra_text:
+                if seq > 0:
+                    trigger_title = extra_text or link_meta["title"] or link_meta["url"]
+                    head_html = (
+                        f'<button type="button" class="inbox-text--trigger inbox-rich-trigger" '
+                        f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
+                        f'title="{escape_html(trigger_title)}">{link_badge}{escape_html(extra_text)}</button>'
+                    )
+                else:
+                    head_html = f"{link_badge}{escape_html(extra_text)}"
+            text_html = f'<div class="inbox-text inbox-text--rich">{head_html}{card_html}</div>'
+        elif seq > 0:
             text_html = (
                 f'<button type="button" class="inbox-text inbox-text--trigger" '
                 f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '

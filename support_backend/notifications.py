@@ -7,6 +7,8 @@ import hashlib
 import html
 from typing import Final
 
+from .filters import is_wechat_unsupported_placeholder
+
 FALLBACK_STAGE_PATHS: Final[frozenset[str]] = frozenset(
     {
         "tier2_fallback",
@@ -141,17 +143,30 @@ def classify_inbound_notification(
     msg_type: str = "text",
     filter_category: str = "",
     content: str = "",
+    filter_reason: str = "",
 ) -> tuple[str, str, str]:
     """Return (reason_code, reason_label, preview_text) for a Level-1 inbound message alert."""
     mtype = (msg_type or "").strip().lower()
     cat = (filter_category or "").strip().lower()
+    reason = (filter_reason or "").strip().lower()
     raw_content = str(content or "").strip()
     if cat == "gray_enroll":
         return ("gray_enroll", "测试入组", "测试名单入组消息，内容不展示")
+    if reason == "wechat_unsupported_placeholder" or is_wechat_unsupported_placeholder(raw_content):
+        return ("unsupported_placeholder", "表情包/暂不支持", "表情包或微信暂不支持的消息")
     if cat == "emergency":
         return ("emergency", "紧急私信", truncate_notification_text(raw_content or "[紧急消息]", limit=120))
     if cat == "feedback":
         return ("feedback", "意见反馈", truncate_notification_text(raw_content or "[意见反馈]", limit=120))
+    if mtype == "link":
+        if raw_content:
+            prefixed = (
+                raw_content
+                if raw_content.startswith(("[链接]", "[链接消息]"))
+                else f"[链接] {raw_content}"
+            )
+            return ("media", "链接消息", truncate_notification_text(prefixed, limit=120))
+        return ("media", "链接消息", "[链接消息]")
     if mtype and mtype != "text":
         type_label = _NON_TEXT_INBOUND_LABELS.get(mtype, "其他消息")
         return ("media", type_label, truncate_notification_text(raw_content or f"[{type_label}]", limit=120))

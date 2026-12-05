@@ -280,7 +280,8 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         )
 
         self.assertNotIn("<script>", html_out)
-        self.assertNotIn("<img ", html_out)
+        self.assertNotIn("<img src=x", html_out)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html_out)
         self.assertNotIn("<b>custom</b>", html_out)
         self.assertIn("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;", html_out)
         self.assertIn("&lt;b&gt;custom&lt;/b&gt;", html_out)
@@ -523,7 +524,8 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn("可回复 · 剩 15分钟 · 0/5", html_out)
         self.assertNotIn("o_secret_", html_out)
         self.assertNotIn("<script>", html_out)
-        self.assertNotIn("<img ", html_out)
+        self.assertNotIn("<img src=x", html_out)
+        self.assertIn("&lt;img src=x onerror=alert(2)&gt;", html_out)
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", html_out)
         self.assertIsNone(re.search(r"<[^>]*\bon[a-z]+\s*=", html_out, re.IGNORECASE))
 
