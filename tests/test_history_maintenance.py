@@ -476,6 +476,7 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn('id="history-maintenance"', resp.text)
         self.assertIn("一键备份全部数据", resp.text)
+        self.assertIn('name="include_media"', resp.text)
         self.assertIn("/dashboard/admin/history/backup", resp.text)
         self.assertIn("/dashboard/admin/history/restore", resp.text)
         self.assertIn('id="history-restore-details"', resp.text)
@@ -591,6 +592,8 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             manifest = json.loads(zf.read("backup-manifest.json").decode("utf-8"))
             self.assertEqual(manifest["operator"], "admin")
             self.assertTrue(manifest["includes_relay_log"])
+            self.assertFalse(manifest["includes_media"])
+            self.assertEqual(manifest["media_file_count"], 0)
             self.assertGreater(manifest["history_total_rows"], 0)
 
             extracted_db = self.root / "restored.sqlite"
