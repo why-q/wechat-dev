@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+import contextlib
 import inspect
 import logging
 import sqlite3
@@ -113,6 +114,7 @@ class SupportPipeline:
         self._triage_sem_loop: asyncio.AbstractEventLoop | None = None
         self._active_tasks: dict[int, tuple[int, asyncio.Task[None]]] = {}
         self._draining_tasks: set[asyncio.Task[None]] = set()
+        self._media_tasks: set[asyncio.Task[None]] = set()
         self._pending_promoted_batches: set[int] = set()
         self._last_purge_epoch: float = 0.0
         self._last_stale_recovery_epoch: float = 0.0
@@ -229,12 +231,16 @@ class SupportPipeline:
         for task in self._draining_tasks:
             if not task.done() and task.get_loop() is running_loop:
                 tasks_to_cancel.add(task)
+        for task in self._media_tasks:
+            if not task.done() and task.get_loop() is running_loop:
+                tasks_to_cancel.add(task)
         for task in tasks_to_cancel:
             task.cancel()
         if tasks_to_cancel:
             done, pending = await asyncio.wait(tasks_to_cancel, timeout=2.0)
             if done:
                 await asyncio.gather(*done, return_exceptions=True)
+                self._media_tasks.difference_update(done)
             for task in pending:
                 self._track_draining_task(task)
         self._active_tasks.clear()
@@ -260,8 +266,11 @@ class SupportPipeline:
         source_path: str | Any,
         *,
         include_config: bool = False,
+        media_files: Mapping[str, bytes] | None = None,
+        sync_media: bool = False,
+        media_stats: dict[str, int] | None = None,
     ) -> dict[str, int]:
-        """Cancel in-flight batch tasks and atomically restore history (and optional config) from backup."""
+        """Cancel in-flight batch/media tasks and atomically restore history (and optional config/media) from backup."""
         if self._flush_lock is None:
             self._flush_lock = asyncio.Lock()
         async with self._flush_lock:
@@ -270,6 +279,9 @@ class SupportPipeline:
                 self.store.restore_from_sqlite,
                 source_path,
                 include_config=include_config,
+                media_files=media_files,
+                sync_media=sync_media,
+                media_stats=media_stats,
             )
         if include_config and self.responder is not None:
             for reload_name in ("reload_learned_rules", "reload_builtin_templates"):
@@ -378,6 +390,9 @@ class SupportPipeline:
         for _, task in self._active_tasks.values():
             tasks_to_drain.add(task)
         tasks_to_drain.update(self._draining_tasks)
+        for task in self._media_tasks:
+            if not task.done() and task.get_loop() is loop:
+                tasks_to_drain.add(task)
 
         if tasks_to_drain:
             remaining = max(0.0, deadline - loop.time())
@@ -399,6 +414,7 @@ class SupportPipeline:
         self._scheduler_task = None
         self._active_tasks.clear()
         self._draining_tasks.clear()
+        self._media_tasks.clear()
         self._pending_promoted_batches.clear()
         self._wakeup = None
         self._loop = None
@@ -728,7 +744,41 @@ class SupportPipeline:
         *,
         seq: int | None = None,
     ) -> None:
-        """Download and locally persist an inbound image attachment without raising."""
+        """Download and locally persist an inbound image attachment as a tracked task without raising."""
+        task = asyncio.create_task(
+            self._run_inbound_media_download(
+                attachment_id,
+                wechat_media_id,
+                pic_url,
+                seq=seq,
+            ),
+            name=f"support-media-{attachment_id}",
+        )
+        self._media_tasks.add(task)
+        task.add_done_callback(self._media_tasks.discard)
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not task.done():
+                self._track_draining_task(task)
+                task.cancel()
+                raise
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+            return
+
+    async def _run_inbound_media_download(
+        self,
+        attachment_id: int,
+        wechat_media_id: str,
+        pic_url: str,
+        *,
+        seq: int | None = None,
+    ) -> None:
+        """Execute one tracked inbound media download guarded by maintenance epoch and attachment identity."""
+        expected_epoch = getattr(self.store, "maintenance_epoch", None)
+        expected_media_id = str(wechat_media_id or "").strip()[:256]
         media_store = getattr(self.store, "media_store", None)
         if self.fetch_media_fn is None or media_store is None:
             try:
@@ -737,24 +787,70 @@ class SupportPipeline:
                     attachment_id,
                     status="failed",
                     error="media_fetch_unavailable",
+                    expected_maintenance_epoch=expected_epoch,
+                    expected_event_seq=seq,
+                    expected_wechat_media_id=expected_media_id,
                 )
             except Exception:
                 pass
             return
 
+        get_att_fn = getattr(self.store, "get_media_attachment", None)
+        if callable(get_att_fn):
+            existing = await asyncio.to_thread(get_att_fn, attachment_id)
+            if (
+                existing is None
+                or existing.get("direction") != "inbound"
+                or existing.get("fetch_status") != "pending"
+                or (seq is not None and existing.get("event_seq") != seq)
+                or str(existing.get("wechat_media_id") or "") != expected_media_id
+            ):
+                return
+
         try:
             raw_bytes = await asyncio.to_thread(self.fetch_media_fn, wechat_media_id, pic_url)
-            stored = await asyncio.to_thread(media_store.save_bytes, raw_bytes)
-            await asyncio.to_thread(
-                self.store.update_media_attachment_fetched,
-                attachment_id,
-                status="ready",
-                mime_type=stored.mime_type,
-                byte_size=stored.byte_size,
-                storage_name=stored.storage_name,
-                sha256=stored.sha256,
-                error="",
-            )
+            if (
+                expected_epoch is not None
+                and getattr(self.store, "maintenance_epoch", None) != expected_epoch
+            ):
+                return
+
+            def _save_and_commit() -> tuple[Any, bool]:
+                lock = getattr(self.store, "_lock", None)
+                with (lock if lock is not None else contextlib.nullcontext()):
+                    if (
+                        expected_epoch is not None
+                        and getattr(self.store, "maintenance_epoch", None) != expected_epoch
+                    ):
+                        return None, False
+                    stored_file = media_store.save_bytes(raw_bytes)
+                    updated = False
+                    try:
+                        updated = bool(
+                            self.store.update_media_attachment_fetched(
+                                attachment_id,
+                                status="ready",
+                                mime_type=stored_file.mime_type,
+                                byte_size=stored_file.byte_size,
+                                storage_name=stored_file.storage_name,
+                                sha256=stored_file.sha256,
+                                error="",
+                                expected_maintenance_epoch=expected_epoch,
+                                expected_event_seq=seq,
+                                expected_wechat_media_id=expected_media_id,
+                            )
+                        )
+                    finally:
+                        if not updated:
+                            try:
+                                media_store.delete_files([stored_file.storage_name])
+                            except Exception:
+                                pass
+                    return stored_file, updated
+
+            stored, updated = await asyncio.to_thread(_save_and_commit)
+            if not updated or stored is None:
+                return
             log_info(
                 "pipeline",
                 "media.inbound_saved",
@@ -770,17 +866,32 @@ class SupportPipeline:
                 store=self.store,
                 also_stdlib=False,
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
+            if (
+                expected_epoch is not None
+                and getattr(self.store, "maintenance_epoch", None) != expected_epoch
+            ):
+                return
             err_code = str(exc) if isinstance(exc, MediaValidationError) else type(exc).__name__
+            updated = False
             try:
-                await asyncio.to_thread(
-                    self.store.update_media_attachment_fetched,
-                    attachment_id,
-                    status="failed",
-                    error=err_code,
+                updated = bool(
+                    await asyncio.to_thread(
+                        self.store.update_media_attachment_fetched,
+                        attachment_id,
+                        status="failed",
+                        error=err_code,
+                        expected_maintenance_epoch=expected_epoch,
+                        expected_event_seq=seq,
+                        expected_wechat_media_id=expected_media_id,
+                    )
                 )
             except Exception:
                 pass
+            if not updated:
+                return
             log_warning(
                 "pipeline",
                 "media.inbound_failed",
@@ -827,10 +938,14 @@ class SupportPipeline:
             return outcomes
 
     async def wait_for_idle(self, timeout: float = 5.0) -> None:
-        """Await any currently running or draining immediate generation tasks (for testing/shutdown)."""
+        """Await any currently running or draining immediate generation or media tasks (for testing/shutdown)."""
         deadline = asyncio.get_running_loop().time() + timeout
-        while self._active_tasks or self._draining_tasks:
-            tasks = {task for _, task in self._active_tasks.values()} | set(self._draining_tasks)
+        while self._active_tasks or self._draining_tasks or self._media_tasks:
+            tasks = (
+                {task for _, task in self._active_tasks.values()}
+                | set(self._draining_tasks)
+                | set(self._media_tasks)
+            )
             remaining = max(0.0, deadline - asyncio.get_running_loop().time())
             if remaining == 0.0:
                 raise asyncio.TimeoutError("Timed out waiting for immediate tasks")
@@ -1759,55 +1874,66 @@ class SupportPipeline:
                 wechat_media_id = raw_media_id.strip()
                 break
 
-        attachment_id: int | None = None
         media_store = getattr(self.store, "media_store", None)
-        if ok and media_store is not None:
-            try:
-                stored = await asyncio.to_thread(
-                    media_store.save_bytes,
-                    image_bytes,
-                    outbound_wechat_only=True,
-                )
-                attachment_id = await asyncio.to_thread(
-                    self.store.create_outbound_image_attachment,
+
+        def _record_outbound_image_reply() -> tuple[int, int | None]:
+            lock = getattr(self.store, "_lock", None)
+            with (lock if lock is not None else contextlib.nullcontext()):
+                att_id: int | None = None
+                if ok and media_store is not None:
+                    try:
+                        stored = media_store.save_bytes(
+                            image_bytes,
+                            outbound_wechat_only=True,
+                        )
+                        try:
+                            att_id = self.store.create_outbound_image_attachment(
+                                account_id=account_id,
+                                reader_id=reader_id,
+                                mime_type=stored.mime_type,
+                                byte_size=stored.byte_size,
+                                storage_name=stored.storage_name,
+                                sha256=stored.sha256,
+                                wechat_media_id=wechat_media_id,
+                                case_id=resolved_case_id,
+                                fetch_status="ready",
+                            )
+                        except Exception:
+                            try:
+                                media_store.delete_files([stored.storage_name])
+                            except Exception:
+                                pass
+                            raise
+                    except Exception as exc:
+                        log_warning(
+                            "outbound",
+                            "media.outbound_save_failed",
+                            f"馆员图片回复已送达微信，但本地留存失败：{type(exc).__name__}",
+                            flow_stage="馆员图片回复 → 本地留存异常",
+                            seq=resolved_seq,
+                            case_id=resolved_case_id,
+                            detail=format_exception_detail(exc),
+                            store=self.store,
+                            also_stdlib=False,
+                        )
+                rep_id = self.store.record_outbound_reply(
                     account_id=account_id,
                     reader_id=reader_id,
-                    mime_type=stored.mime_type,
-                    byte_size=stored.byte_size,
-                    storage_name=stored.storage_name,
-                    sha256=stored.sha256,
-                    wechat_media_id=wechat_media_id,
-                    case_id=resolved_case_id,
-                    fetch_status="ready",
+                    trigger_kind=trigger_kind,
+                    trigger_ref_id=trigger_ref_id,
+                    content="[图片回复]",
+                    delivery_mode=delivery_mode,
+                    status="sent" if ok else "failed",
+                    errcode=errcode,
+                    errmsg=errmsg,
+                    duration_ms=duration_ms,
+                    operator_username=operator_username,
+                    msg_type="image",
+                    attachment_id=att_id,
                 )
-            except Exception as exc:
-                log_warning(
-                    "outbound",
-                    "media.outbound_save_failed",
-                    f"馆员图片回复已送达微信，但本地留存失败：{type(exc).__name__}",
-                    flow_stage="馆员图片回复 → 本地留存异常",
-                    seq=resolved_seq,
-                    case_id=resolved_case_id,
-                    detail=format_exception_detail(exc),
-                    store=self.store,
-                    also_stdlib=False,
-                )
+                return rep_id, att_id
 
-        reply_id = self.store.record_outbound_reply(
-            account_id=account_id,
-            reader_id=reader_id,
-            trigger_kind=trigger_kind,
-            trigger_ref_id=trigger_ref_id,
-            content="[图片回复]",
-            delivery_mode=delivery_mode,
-            status="sent" if ok else "failed",
-            errcode=errcode,
-            errmsg=errmsg,
-            duration_ms=duration_ms,
-            operator_username=operator_username,
-            msg_type="image",
-            attachment_id=attachment_id,
-        )
+        reply_id, attachment_id = await asyncio.to_thread(_record_outbound_image_reply)
         if ok:
             log_info(
                 "outbound",

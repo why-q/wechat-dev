@@ -386,6 +386,7 @@ class SupportStore:
         self._same_case_matcher = same_case_matcher
         self._lock = threading.RLock()
         self._wal_perms_checked = False
+        self._maintenance_epoch: int = 0
         self._conn = self._open_connection()
         try:
             self._init_schema()
@@ -393,6 +394,12 @@ class SupportStore:
         except BaseException:
             self._conn.close()
             raise
+
+    @property
+    def maintenance_epoch(self) -> int:
+        """Monotonic counter incremented on every history clear or backup restore."""
+        with self._lock:
+            return self._maintenance_epoch
 
     def _open_connection(self) -> sqlite3.Connection:
         parent = self.db_path.parent
@@ -3501,12 +3508,44 @@ class SupportStore:
         storage_name: str = "",
         sha256: str = "",
         error: str = "",
-    ) -> None:
-        """Update fetch status and local file metadata after inbound media download completes."""
+        expected_maintenance_epoch: int | None = None,
+        expected_event_seq: int | None = None,
+        expected_wechat_media_id: str | None = None,
+    ) -> bool:
+        """Update fetch status and local file metadata for a pending inbound media attachment.
+
+        Returns True iff the target row matched all identity/epoch guards and was updated.
+        """
         with self._lock:
+            if (
+                expected_maintenance_epoch is not None
+                and self._maintenance_epoch != int(expected_maintenance_epoch)
+            ):
+                return False
+            clauses = [
+                "attachment_id = ?",
+                "direction = 'inbound'",
+                "fetch_status = 'pending'",
+            ]
+            params: list[Any] = [
+                str(status or "").strip() or "failed",
+                str(mime_type or "").strip(),
+                max(0, int(byte_size)),
+                str(storage_name or "").strip(),
+                str(sha256 or "").strip(),
+                str(error or "").strip()[:500],
+                int(attachment_id),
+            ]
+            if expected_event_seq is not None:
+                clauses.append("event_seq IS ?")
+                params.append(int(expected_event_seq))
+            if expected_wechat_media_id is not None:
+                clauses.append("wechat_media_id = ?")
+                params.append(str(expected_wechat_media_id).strip()[:256])
+            where_sql = " AND ".join(clauses)
             with self._conn:
-                self._conn.execute(
-                    """
+                cursor = self._conn.execute(
+                    f"""
                     UPDATE media_attachments
                     SET fetch_status = ?,
                         mime_type = ?,
@@ -3514,18 +3553,11 @@ class SupportStore:
                         storage_name = ?,
                         sha256 = ?,
                         fetch_error = ?
-                    WHERE attachment_id = ?
+                    WHERE {where_sql}
                     """,
-                    (
-                        str(status or "").strip() or "failed",
-                        str(mime_type or "").strip(),
-                        max(0, int(byte_size)),
-                        str(storage_name or "").strip(),
-                        str(sha256 or "").strip(),
-                        str(error or "").strip()[:500],
-                        int(attachment_id),
-                    ),
+                    params,
                 )
+                return cursor.rowcount > 0
 
     def create_outbound_image_attachment(
         self,
@@ -3588,6 +3620,48 @@ class SupportStore:
             ).fetchall()
             return [str(r["storage_name"]) for r in rows]
 
+    def _reconcile_media_attachments_with_files_locked(
+        self,
+        present_storage_names: Iterable[str],
+        *,
+        reason: str = "not_in_backup",
+    ) -> int:
+        """Mark 'ready' media_attachments whose backing file is absent as expired (caller holds lock & tx)."""
+        present = {
+            str(name or "").strip()
+            for name in present_storage_names
+            if str(name or "").strip()
+        }
+        error_text = str(reason or "not_in_backup").strip()[:500] or "not_in_backup"
+        rows = self._conn.execute(
+            """
+            SELECT attachment_id, storage_name
+            FROM media_attachments
+            WHERE fetch_status = 'ready'
+            """
+        ).fetchall()
+        missing_ids = [
+            int(row["attachment_id"])
+            for row in rows
+            if str(row["storage_name"] or "").strip() not in present
+        ]
+        if not missing_ids:
+            return 0
+        for offset in range(0, len(missing_ids), _PURGE_CHUNK_SIZE):
+            chunk = missing_ids[offset : offset + _PURGE_CHUNK_SIZE]
+            placeholders = ", ".join("?" for _ in chunk)
+            self._conn.execute(
+                f"""
+                UPDATE media_attachments
+                SET fetch_status = 'expired',
+                    storage_name = '',
+                    fetch_error = ?
+                WHERE attachment_id IN ({placeholders})
+                """,
+                (error_text, *chunk),
+            )
+        return len(missing_ids)
+
     def reconcile_media_attachments_with_files(
         self,
         present_storage_names: Iterable[str],
@@ -3595,42 +3669,12 @@ class SupportStore:
         reason: str = "not_in_backup",
     ) -> int:
         """Mark 'ready' media_attachments whose backing file is absent as expired."""
-        present = {
-            str(name or "").strip()
-            for name in present_storage_names
-            if str(name or "").strip()
-        }
-        error_text = str(reason or "not_in_backup").strip()[:500] or "not_in_backup"
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT attachment_id, storage_name
-                FROM media_attachments
-                WHERE fetch_status = 'ready'
-                """
-            ).fetchall()
-            missing_ids = [
-                int(row["attachment_id"])
-                for row in rows
-                if str(row["storage_name"] or "").strip() not in present
-            ]
-            if not missing_ids:
-                return 0
             with self._conn:
-                for offset in range(0, len(missing_ids), _PURGE_CHUNK_SIZE):
-                    chunk = missing_ids[offset : offset + _PURGE_CHUNK_SIZE]
-                    placeholders = ", ".join("?" for _ in chunk)
-                    self._conn.execute(
-                        f"""
-                        UPDATE media_attachments
-                        SET fetch_status = 'expired',
-                            storage_name = '',
-                            fetch_error = ?
-                        WHERE attachment_id IN ({placeholders})
-                        """,
-                        (error_text, *chunk),
-                    )
-            return len(missing_ids)
+                return self._reconcile_media_attachments_with_files_locked(
+                    present_storage_names,
+                    reason=reason,
+                )
 
     def mark_shadow_reply_sent(
         self,
@@ -5232,8 +5276,9 @@ class SupportStore:
                 counts = self._history_table_counts_locked()
                 for table in OPERATIONAL_HISTORY_TABLES:
                     self._conn.execute(f"DELETE FROM {table}")
-        if self.media_store is not None:
-            self.media_store.clear_all_files()
+            self._maintenance_epoch += 1
+            if self.media_store is not None:
+                self.media_store.clear_all_files()
         return counts
 
     def export_sqlite_backup(self, dest_path: str | Path) -> dict[str, int]:
@@ -5257,8 +5302,11 @@ class SupportStore:
         source_path: str | Path,
         *,
         include_config: bool = False,
+        media_files: Mapping[str, bytes] | None = None,
+        sync_media: bool = False,
+        media_stats: dict[str, int] | None = None,
     ) -> dict[str, int]:
-        """Validate and atomically restore operational history (and optional config tables) from a SQLite backup."""
+        """Validate and atomically restore operational history (and optional config/media) from a SQLite backup."""
         src_file = Path(source_path)
         if not src_file.is_file():
             raise ValueError("backup_file_missing")
@@ -5312,7 +5360,10 @@ class SupportStore:
                 delete_order.extend(RESTORABLE_CONFIG_TABLES)
                 insert_order.extend(RESTORABLE_CONFIG_TABLES)
 
+            should_sync_media = bool(sync_media or media_files is not None)
             restored_counts: dict[str, int] = {tbl: 0 for tbl in insert_order}
+            media_restored = 0
+            media_expired = 0
             with self._lock:
                 with self._conn:
                     prev_announcement_publish_seq = (
@@ -5356,18 +5407,43 @@ class SupportStore:
                             tbl_count += len(batch)
                         restored_counts[tbl] = tbl_count
 
-                    # Neutralize active batches from backup so scheduler never re-replies to old readers.
+                    # Neutralize active or uncommitted flushed batches from backup so recovery/media binding never re-triggers them.
                     self._conn.execute(
                         """
                         UPDATE merge_batches
                         SET status = 'flushed',
                             route_stage = CASE
-                                WHEN route_stage = '' OR route_stage = 'pending' THEN 'restored_from_backup'
+                                WHEN route_stage IN ('', 'pending', 'ready_for_triage') THEN 'restored_from_backup'
                                 ELSE route_stage
                             END
                         WHERE status IN ('open', 'processing', 'queued')
                         """
                     )
+                    self._conn.execute(
+                        """
+                        UPDATE merge_batches
+                        SET route_stage = 'restored_from_backup'
+                        WHERE status = 'flushed'
+                          AND route_stage = 'ready_for_triage'
+                          AND staff_case_id IS NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM triage_runs AS tr
+                              WHERE tr.batch_id = merge_batches.batch_id
+                          )
+                        """
+                    )
+
+                    # Neutralize historical pending attachments captured mid-download so they never remain stuck in 'pending'.
+                    pending_cursor = self._conn.execute(
+                        """
+                        UPDATE media_attachments
+                        SET fetch_status = 'expired',
+                            storage_name = '',
+                            fetch_error = 'not_in_backup'
+                        WHERE fetch_status = 'pending'
+                        """
+                    )
+                    pending_expired = max(0, int(pending_cursor.rowcount or 0))
 
                     # Keep AUTOINCREMENT sequences monotonic so active browser cursors never stall.
                     if prev_seq:
@@ -5405,6 +5481,37 @@ class SupportStore:
                                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('announcement_publish_seq', ?)",
                                 (str(target_publish_seq),),
                             )
+
+                    if should_sync_media:
+                        present_media_names: Sequence[str] = ()
+                        if self.media_store is not None:
+                            if media_files:
+                                media_restored = int(
+                                    self.media_store.restore_files(
+                                        media_files,
+                                        clear_existing=True,
+                                    )
+                                    or 0
+                                )
+                                list_existing_fn = getattr(self.media_store, "list_existing_files", None)
+                                if callable(list_existing_fn):
+                                    present_media_names = list_existing_fn()
+                                else:
+                                    present_media_names = tuple(media_files.keys())
+                            else:
+                                self.media_store.clear_all_files()
+                        ready_expired = self._reconcile_media_attachments_with_files_locked(
+                            present_media_names,
+                            reason="not_in_backup",
+                        )
+                        media_expired = pending_expired + ready_expired
+                    else:
+                        media_expired = pending_expired
+
+                self._maintenance_epoch += 1
+                if media_stats is not None:
+                    media_stats["media_restored"] = media_restored
+                    media_stats["media_expired"] = media_expired
             return restored_counts
         except sqlite3.DatabaseError as exc:
             raise ValueError("corrupt_sqlite_backup") from exc
