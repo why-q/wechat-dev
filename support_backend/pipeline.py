@@ -224,24 +224,34 @@ class SupportPipeline:
 
     async def _cancel_inflight_tasks_locked(self) -> None:
         running_loop = asyncio.get_running_loop()
-        tasks_to_cancel: set[asyncio.Task[None]] = set()
-        for _, task in self._active_tasks.values():
-            if not task.done() and task.get_loop() is running_loop:
-                tasks_to_cancel.add(task)
-        for task in self._draining_tasks:
-            if not task.done() and task.get_loop() is running_loop:
-                tasks_to_cancel.add(task)
-        for task in self._media_tasks:
-            if not task.done() and task.get_loop() is running_loop:
-                tasks_to_cancel.add(task)
-        for task in tasks_to_cancel:
-            task.cancel()
-        if tasks_to_cancel:
-            done, pending = await asyncio.wait(tasks_to_cancel, timeout=2.0)
+        deadline = running_loop.time() + 2.0
+        timed_out: set[asyncio.Task[None]] = set()
+        for _ in range(16):
+            tasks_to_cancel: set[asyncio.Task[None]] = set()
+            for _, task in self._active_tasks.values():
+                if not task.done() and task.get_loop() is running_loop and task not in timed_out:
+                    tasks_to_cancel.add(task)
+            for task in self._draining_tasks:
+                if not task.done() and task.get_loop() is running_loop and task not in timed_out:
+                    tasks_to_cancel.add(task)
+            for task in self._media_tasks:
+                if not task.done() and task.get_loop() is running_loop and task not in timed_out:
+                    tasks_to_cancel.add(task)
+            if not tasks_to_cancel:
+                break
+            for task in tasks_to_cancel:
+                task.cancel()
+            remaining = max(0.0, deadline - running_loop.time())
+            done, pending = await asyncio.wait(tasks_to_cancel, timeout=remaining)
             if done:
                 await asyncio.gather(*done, return_exceptions=True)
                 self._media_tasks.difference_update(done)
             for task in pending:
+                self._track_draining_task(task)
+                timed_out.add(task)
+        for _, task in list(self._active_tasks.values()):
+            if not task.done() and task.get_loop() is running_loop:
+                task.cancel()
                 self._track_draining_task(task)
         self._active_tasks.clear()
         self._pending_promoted_batches.clear()
@@ -1133,6 +1143,7 @@ class SupportPipeline:
             )
 
     async def _run_immediate_task(self, batch_id: int, expected_generation: int) -> None:
+        maintenance_epoch = getattr(self.store, "maintenance_epoch", None)
         try:
             prepared = await self._call_store_with_sqlite_retry(
                 self.store.prepare_immediate_generation, batch_id, expected_generation
@@ -1192,8 +1203,15 @@ class SupportPipeline:
                 )
                 return
 
+            if (
+                maintenance_epoch is not None
+                and getattr(self.store, "maintenance_epoch", None) != maintenance_epoch
+            ):
+                return
+
             if promoted is not None:
                 self._pending_promoted_batches.add(promoted.batch_id)
+            cancelled = False
             try:
                 await self._dispatch_flushed_outcome(
                     committed,
@@ -1201,19 +1219,30 @@ class SupportPipeline:
                     triage_result=triage_result,
                     triage_failed=triage_failed,
                 )
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
             finally:
                 if promoted is not None:
                     self._pending_promoted_batches.discard(promoted.batch_id)
-                    log_info(
-                        "pipeline",
-                        "batch.queued_promoted",
-                        f"排队批次晋升处理（batch #{promoted.batch_id} gen={promoted.generation}）",
-                        flow_stage="排队队列 → 晋升处理",
-                        batch_id=promoted.batch_id,
-                        detail={"previous_batch_id": batch_id, "gen": promoted.generation},
-                        store=self.store,
-                    )
-                    self._spawn_immediate_task(promoted.batch_id, promoted.generation)
+                    if (
+                        not cancelled
+                        and not self._stop_requested
+                        and (
+                            maintenance_epoch is None
+                            or getattr(self.store, "maintenance_epoch", None) == maintenance_epoch
+                        )
+                    ):
+                        log_info(
+                            "pipeline",
+                            "batch.queued_promoted",
+                            f"排队批次晋升处理（batch #{promoted.batch_id} gen={promoted.generation}）",
+                            flow_stage="排队队列 → 晋升处理",
+                            batch_id=promoted.batch_id,
+                            detail={"previous_batch_id": batch_id, "gen": promoted.generation},
+                            store=self.store,
+                        )
+                        self._spawn_immediate_task(promoted.batch_id, promoted.generation)
         except asyncio.CancelledError:
             log_info(
                 "pipeline",
