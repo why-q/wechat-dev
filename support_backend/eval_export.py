@@ -246,6 +246,11 @@ def _existing_tables(conn: sqlite3.Connection) -> set[str]:
     return {str(row["name"]) for row in rows}
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+    return {str(row["name"]) for row in rows}
+
+
 def export_eval_candidates(
     *,
     db_path: Path,
@@ -322,6 +327,63 @@ def export_eval_candidates(
 
         if "triage_runs" in tables and "merge_batches" in tables:
             placeholders = ", ".join("?" for _ in CANDIDATE_STAGE_PATHS)
+            tr_cols = _table_columns(conn, "triage_runs")
+            mb_cols = _table_columns(conn, "merge_batches")
+            extra_clauses: list[str] = []
+
+            if "staff_cases" in tables and {"case_id", "status"} <= _table_columns(
+                conn, "staff_cases"
+            ):
+                for col_set, ref_expr in (
+                    (tr_cols, "tr.staff_case_id"),
+                    (mb_cols, "mb.staff_case_id"),
+                ):
+                    if "staff_case_id" in col_set:
+                        extra_clauses.append(
+                            f"NOT EXISTS (SELECT 1 FROM staff_cases AS sc "
+                            f"WHERE sc.case_id = {ref_expr} AND sc.status = 'ignored')"
+                        )
+
+            if "inbound_events" in tables:
+                ie_cols = _table_columns(conn, "inbound_events")
+                if "ignored_at_epoch" in ie_cols:
+                    any_parts: list[str] = []
+                    active_parts: list[str] = []
+                    if "batch_id" in ie_cols:
+                        any_parts.append(
+                            "SELECT 1 FROM inbound_events AS ie WHERE ie.batch_id = tr.batch_id"
+                        )
+                        active_parts.append(
+                            "SELECT 1 FROM inbound_events AS ie "
+                            "WHERE ie.batch_id = tr.batch_id AND ie.ignored_at_epoch IS NULL"
+                        )
+                    if (
+                        "batch_messages" in tables
+                        and "seq" in ie_cols
+                        and {"batch_id", "event_seq"}
+                        <= _table_columns(conn, "batch_messages")
+                    ):
+                        any_parts.append(
+                            "SELECT 1 FROM batch_messages AS bm "
+                            "JOIN inbound_events AS ie ON ie.seq = bm.event_seq "
+                            "WHERE bm.batch_id = tr.batch_id"
+                        )
+                        active_parts.append(
+                            "SELECT 1 FROM batch_messages AS bm "
+                            "JOIN inbound_events AS ie ON ie.seq = bm.event_seq "
+                            "WHERE bm.batch_id = tr.batch_id AND ie.ignored_at_epoch IS NULL"
+                        )
+                    if any_parts:
+                        # Drop only when retained batch events exist and all are ignored;
+                        # expired non-ignored batches stay exportable unless their case is ignored.
+                        extra_clauses.append(
+                            f"(EXISTS ({' UNION ALL '.join(active_parts)}) "
+                            f"OR NOT EXISTS ({' UNION ALL '.join(any_parts)}))"
+                        )
+
+            extra_where = "".join(
+                f"\n                  AND {clause}" for clause in extra_clauses
+            )
             rows = conn.execute(
                 f"""
                 SELECT
@@ -335,7 +397,7 @@ def export_eval_candidates(
                   AND (
                       tr.stage_path IN ({placeholders})
                       OR (tr.decision_confidence IS NOT NULL AND tr.decision_confidence < ?)
-                  )
+                  ){extra_where}
                 ORDER BY tr.created_at_epoch DESC, tr.run_id DESC
                 """,
                 (cutoff_epoch, *CANDIDATE_STAGE_PATHS, conf_threshold),

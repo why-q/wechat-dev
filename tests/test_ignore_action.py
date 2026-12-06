@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -302,6 +303,296 @@ class IgnoreStoreTests(unittest.TestCase):
         self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "replied")
         inbox_now = self.store.list_librarian_inbox()
         self.assertFalse(inbox_now[0]["ignored"])
+
+    def _ingest_flushed_triage(
+        self,
+        *,
+        reader_id: str,
+        msg_id: str,
+        content: str,
+        stage_path: str,
+        decision_route: str = "tier2",
+        decision_confidence: float | None = 0.35,
+        with_case: bool = False,
+    ) -> tuple[int, int, int | None]:
+        ing = self.store.ingest_event(
+            {
+                "transport": "cloud",
+                "to_user": "gh_lib",
+                "from_user": reader_id,
+                "msg_type": "text",
+                "msg_id": msg_id,
+                "content": content,
+            },
+            classify_message("text", content),
+        )
+        assert ing.batch is not None
+        batch_id = ing.batch.batch_id
+        outcome, _ = self.store.commit_batch_generation(
+            batch_id,
+            ing.batch.generation,
+            route_stage="ready_for_triage",
+        )
+        assert outcome is not None
+        case_id: int | None = None
+        if with_case:
+            case = self.store.create_staff_case(
+                account_id="gh_lib",
+                reader_id=reader_id,
+                summary=content,
+                latest_message=content,
+                source_batch_id=batch_id,
+                source_event_seq=ing.seq,
+                case_kind="staff_todo",
+            )
+            case_id = case.case_id
+        self.store.record_triage_run(
+            batch_id=batch_id,
+            account_id="gh_lib",
+            reader_id=reader_id,
+            generation=ing.batch.generation,
+            clarified_already=False,
+            stage_path=stage_path,
+            decision_route=decision_route,
+            decision_confidence=decision_confidence,
+            staff_case_id=case_id,
+        )
+        return ing.seq, batch_id, case_id
+
+    def _export_records(self, *, days: int = 7, out_name: str = "candidates.jsonl") -> tuple[dict[str, object], list[dict[str, object]]]:
+        out_path = self.root / out_name
+        summary = export_eval_candidates(
+            db_path=self.root / "ignore.db",
+            out_path=out_path,
+            days=days,
+            now_epoch=self.now,
+        )
+        raw = out_path.read_text(encoding="utf-8")
+        records = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        return summary, records
+
+    def test_eval_export_excludes_ignored_triaged_fallback_case_and_restores(self) -> None:
+        seq, _batch_id, case_id = self._ingest_flushed_triage(
+            reader_id="reader_spam_fb",
+            msg_id="m_spam_fb_1",
+            content="兼职刷单日结300加微信abc123",
+            stage_path="tier2_fallback",
+            decision_confidence=0.35,
+            with_case=True,
+        )
+        assert case_id is not None
+
+        summary_before, recs_before = self._export_records(out_name="before.jsonl")
+        self.assertEqual(summary_before["exported_count"], 1)
+        self.assertEqual(recs_before[0]["sources"], ["staff_cases", "triage_runs"])
+
+        # Ignore via staff case -> excluded from BOTH staff_cases and triage_runs
+        self.now += 60.0
+        self.assertIsNotNone(self.store.ignore_staff_case(case_id, ignored_by="librarian_a"))
+        summary_ignored, recs_ignored = self._export_records(out_name="ignored.jsonl")
+        self.assertEqual(summary_ignored["exported_count"], 0)
+        self.assertEqual(recs_ignored, [])
+
+        # Restore staff case -> re-included from BOTH sources
+        self.now += 60.0
+        self.assertIsNotNone(self.store.restore_ignored_staff_case(case_id))
+        summary_restored, recs_restored = self._export_records(out_name="restored.jsonl")
+        self.assertEqual(summary_restored["exported_count"], 1)
+        self.assertEqual(recs_restored[0]["sources"], ["staff_cases", "triage_runs"])
+
+        # Ignore via inbox event -> also excludes linked case & triage_runs
+        self.now += 60.0
+        res = self.store.ignore_inbox_event(seq, ignored_by="librarian_b")
+        self.assertIsNotNone(res)
+        summary_inbox_ign, _ = self._export_records(out_name="inbox_ignored.jsonl")
+        self.assertEqual(summary_inbox_ign["exported_count"], 0)
+
+    def test_eval_export_excludes_ignored_inbox_triage_runs_without_case(self) -> None:
+        seq_clarify, _, _ = self._ingest_flushed_triage(
+            reader_id="reader_clarify_ign",
+            msg_id="m_clarify_1",
+            content="加群领资料链接点这里",
+            stage_path="decision_clarify",
+            decision_route="clarify",
+            decision_confidence=0.88,
+            with_case=False,
+        )
+        seq_lowconf, _, _ = self._ingest_flushed_triage(
+            reader_id="reader_lowconf_ign",
+            msg_id="m_lowconf_1",
+            content="发错窗口了买点苹果香蕉",
+            stage_path="tier2_short",
+            decision_route="tier2",
+            decision_confidence=0.45,
+            with_case=False,
+        )
+
+        summary_before, _ = self._export_records(out_name="nocase_before.jsonl")
+        self.assertEqual(summary_before["exported_count"], 2)
+
+        self.assertIsNotNone(self.store.ignore_inbox_event(seq_clarify, ignored_by="librarian_a"))
+        summary_mid, recs_mid = self._export_records(out_name="nocase_mid.jsonl")
+        self.assertEqual(summary_mid["exported_count"], 1)
+        self.assertEqual(recs_mid[0]["question"], "发错窗口了买点苹果香蕉")
+
+        self.assertIsNotNone(self.store.ignore_inbox_event(seq_lowconf, ignored_by="librarian_a"))
+        summary_all_ign, _ = self._export_records(out_name="nocase_all_ign.jsonl")
+        self.assertEqual(summary_all_ign["exported_count"], 0)
+
+        # Restoring an ignored inbox event re-includes its triage_run
+        self.assertIsNotNone(self.store.restore_ignored_inbox_event(seq_clarify))
+        summary_restored, recs_restored = self._export_records(out_name="nocase_restored.jsonl")
+        self.assertEqual(summary_restored["exported_count"], 1)
+        self.assertEqual(recs_restored[0]["question"], "加群领资料链接点这里")
+
+        # Multi-message merged batch without case: excluded only when ALL retained events are ignored
+        merge_db = self.root / "merge_ignore.db"
+        merge_now = self.now
+        merge_store = SupportStore(merge_db, merge_enabled=True, clock=lambda: merge_now)
+        try:
+            e1 = merge_store.ingest_event(
+                {
+                    "transport": "cloud",
+                    "to_user": "gh_lib",
+                    "from_user": "reader_multi",
+                    "msg_type": "text",
+                    "msg_id": "m_multi_1",
+                    "content": "发错了第一条",
+                },
+                classify_message("text", "发错了第一条"),
+            )
+            merge_now += 1.0
+            e2 = merge_store.ingest_event(
+                {
+                    "transport": "cloud",
+                    "to_user": "gh_lib",
+                    "from_user": "reader_multi",
+                    "msg_type": "text",
+                    "msg_id": "m_multi_2",
+                    "content": "发错了第二条",
+                },
+                classify_message("text", "发错了第二条"),
+            )
+            merge_now += 5.0
+            flushed = merge_store.flush_due_batches()
+            self.assertEqual(len(flushed), 1)
+            merge_store.record_triage_run(
+                batch_id=flushed[0].batch.batch_id,
+                account_id="gh_lib",
+                reader_id="reader_multi",
+                generation=flushed[0].batch.generation,
+                clarified_already=False,
+                stage_path="decision_clarify",
+                decision_route="clarify",
+                decision_confidence=0.85,
+            )
+
+            # Ignoring only 1 of 2 messages keeps the batch eligible
+            self.assertIsNotNone(merge_store.ignore_inbox_event(e1.seq, ignored_by="librarian_a"))
+            partial = export_eval_candidates(
+                db_path=merge_db,
+                out_path=self.root / "multi_partial.jsonl",
+                days=7,
+                now_epoch=merge_now,
+            )
+            self.assertEqual(partial["exported_count"], 1)
+
+            # Ignoring both excludes the batch
+            self.assertIsNotNone(merge_store.ignore_inbox_event(e2.seq, ignored_by="librarian_a"))
+            both = export_eval_candidates(
+                db_path=merge_db,
+                out_path=self.root / "multi_both.jsonl",
+                days=7,
+                now_epoch=merge_now,
+            )
+            self.assertEqual(both["exported_count"], 0)
+        finally:
+            merge_store.close()
+
+    def test_eval_export_keeps_expired_non_ignored_batches_and_excludes_expired_ignored_case(
+        self,
+    ) -> None:
+        # 1) Non-ignored clarify batch (no staff case) -> should survive inbound_events expiry
+        self._ingest_flushed_triage(
+            reader_id="reader_legit_old",
+            msg_id="m_legit_old",
+            content="研讨室预约规则是什么",
+            stage_path="decision_clarify",
+            decision_route="clarify",
+            decision_confidence=0.85,
+            with_case=False,
+        )
+        # 2) Ignored fallback case -> must stay excluded even after inbound_events expiry
+        _, _, ignored_case_id = self._ingest_flushed_triage(
+            reader_id="reader_spam_old",
+            msg_id="m_spam_old",
+            content="高薪兼职扫码进群",
+            stage_path="tier2_fallback",
+            decision_confidence=0.30,
+            with_case=True,
+        )
+        assert ignored_case_id is not None
+        self.assertIsNotNone(self.store.ignore_staff_case(ignored_case_id, ignored_by="librarian_a"))
+
+        # Advance past 7-day retention and purge expired inbound_events & batch_messages
+        self.now += 8 * 86400.0
+        purged = self.store.purge_expired_events(now_epoch=self.now)
+        self.assertGreaterEqual(purged, 2)
+        with self.store._lock:
+            ie_cnt = self.store._conn.execute("SELECT COUNT(*) FROM inbound_events").fetchone()[0]
+            bm_cnt = self.store._conn.execute("SELECT COUNT(*) FROM batch_messages").fetchone()[0]
+        self.assertEqual(ie_cnt, 0)
+        self.assertEqual(bm_cnt, 0)
+
+        summary, recs = self._export_records(days=14, out_name="after_expiry.jsonl")
+        self.assertEqual(summary["exported_count"], 1)
+        self.assertEqual(recs[0]["question"], "研讨室预约规则是什么")
+        self.assertEqual(recs[0]["sources"], ["triage_runs"])
+
+    def test_eval_export_triage_runs_compatible_with_pre_v11_db(self) -> None:
+        legacy_db = self.root / "legacy_pre_v11_export.db"
+        conn = sqlite3.connect(str(legacy_db))
+        ts = self.now - 3600.0
+        conn.executescript(
+            """
+            CREATE TABLE merge_batches (
+                batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                merged_text TEXT
+            );
+            CREATE TABLE triage_runs (
+                run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER NOT NULL,
+                stage_path TEXT NOT NULL,
+                decision_confidence REAL,
+                created_at_epoch REAL NOT NULL
+            );
+            CREATE TABLE inbound_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER,
+                content TEXT NOT NULL
+            );
+            """
+        )
+        with conn:
+            conn.execute("INSERT INTO merge_batches(batch_id, merged_text) VALUES (1, '静音舱怎么预约')")
+            conn.execute(
+                "INSERT INTO triage_runs(batch_id, stage_path, decision_confidence, created_at_epoch) "
+                "VALUES (1, 'tier2_fallback', 0.4, ?)",
+                (ts,),
+            )
+            conn.execute("INSERT INTO inbound_events(batch_id, content) VALUES (1, '静音舱怎么预约')")
+        conn.close()
+
+        out_path = self.root / "legacy_out.jsonl"
+        summary = export_eval_candidates(
+            db_path=legacy_db,
+            out_path=out_path,
+            days=7,
+            now_epoch=self.now,
+        )
+        self.assertEqual(summary["exported_count"], 1)
+        recs = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(recs[0]["question"], "静音舱怎么预约")
 
 
 class IgnoreDashboardRouteTests(unittest.TestCase):
