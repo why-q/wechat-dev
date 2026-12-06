@@ -5129,7 +5129,6 @@ class SupportStore:
 
     def purge_expired_events(self, *, now_epoch: float | None = None) -> int:
         """Delete expired inbound_events & media_attachments not referenced by active batches, cleaning local files."""
-        storage_names_to_delete: list[str] = []
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             rows = self._conn.execute(
@@ -5252,9 +5251,8 @@ class SupportStore:
                     ).fetchall()
                 }
                 storage_names_to_delete = sorted(candidate_names - remaining_names)
-
-        if storage_names_to_delete and self.media_store is not None:
-            self.media_store.delete_files(storage_names_to_delete)
+                if storage_names_to_delete:
+                    self.media_store.delete_files(storage_names_to_delete)
         return deleted_total
 
     def _history_table_counts_locked(self) -> dict[str, int]:

@@ -858,6 +858,79 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
         self.assertTrue(live_after_restore["storage_name"])
         self.assertTrue(self.store.media_store.exists(live_after_restore["storage_name"]))
 
+    def test_purge_expired_events_holds_lock_during_media_delete_against_restore(self) -> None:
+        now = [1_760_000_000.0]
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"P" * 40
+        store = SupportStore(
+            self.root / "r5_02_purge_restore.sqlite",
+            retention_seconds=10.0,
+            clock=lambda: now[0],
+        )
+        try:
+            assert store.media_store is not None
+            stored = store.media_store.save_bytes(png_bytes)
+            att_id = store.create_outbound_image_attachment(
+                account_id="official-acct",
+                reader_id="openid-r502",
+                mime_type=stored.mime_type,
+                byte_size=stored.byte_size,
+                storage_name=stored.storage_name,
+                sha256=stored.sha256,
+                fetch_status="ready",
+            )
+            backup_path = self.root / "r5_02_backup.sqlite"
+            store.export_sqlite_backup(backup_path)
+
+            # Expire the attachment so purge_expired_events deletes the DB row and unlinks stored.storage_name
+            now[0] += 20.0
+
+            restore_started = threading.Event()
+            restore_completed = threading.Event()
+            restore_errors: list[BaseException] = []
+            restore_threads: list[threading.Thread] = []
+            completed_during_delete = [False]
+            orig_delete_files = store.media_store.delete_files
+
+            def _spawn_restore() -> None:
+                restore_started.set()
+                try:
+                    store.restore_from_sqlite(
+                        backup_path,
+                        media_files={stored.storage_name: png_bytes},
+                        sync_media=True,
+                    )
+                except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                    restore_errors.append(exc)
+                finally:
+                    restore_completed.set()
+
+            def _hooked_delete_files(storage_names: Any) -> int:
+                t = threading.Thread(target=_spawn_restore)
+                restore_threads.append(t)
+                t.start()
+                restore_started.wait(timeout=5.0)
+                completed_during_delete[0] = restore_completed.wait(timeout=0.15)
+                return orig_delete_files(storage_names)
+
+            with patch.object(store.media_store, "delete_files", side_effect=_hooked_delete_files):
+                store.purge_expired_events()
+
+            for t in restore_threads:
+                t.join(timeout=5.0)
+
+            self.assertEqual(len(restore_threads), 1)
+            self.assertEqual(restore_errors, [])
+            self.assertFalse(completed_during_delete[0])
+
+            restored_att = store.get_media_attachment(att_id)
+            assert restored_att is not None
+            self.assertEqual(restored_att["fetch_status"], "ready")
+            self.assertEqual(restored_att["storage_name"], stored.storage_name)
+            self.assertTrue(store.media_store.exists(stored.storage_name))
+            self.assertEqual(store.media_store.read_bytes(stored.storage_name), png_bytes)
+        finally:
+            store.close()
+
 
 class HistoryMaintenanceRouteTests(unittest.TestCase):
     def setUp(self) -> None:
