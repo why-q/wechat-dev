@@ -21,6 +21,7 @@ from support_backend.dashboard_announcements import (
     render_librarian_announcement_trigger,
 )
 from support_backend.dashboard_librarian import render_librarian_workbench
+from support_backend.notifications import NOTIFICATION_SCRIPT
 
 
 class _VisibleTextExtractor(HTMLParser):
@@ -832,11 +833,11 @@ function runScenario(cfg) {
     latestSeq: 7,
     storage: seenTodayStorage(),
     run: async ({ dot, pop, btn, storage }) => {
-      storage['library_dashboard_ann_read_seq_v1'] = '5';
-      global.window.dispatchEvent({ type: 'storage', key: 'library_dashboard_ann_read_seq_v1', newValue: '5' });
+      storage['library_dashboard_ann_read_seq_v1:lib_zhang'] = '5';
+      global.window.dispatchEvent({ type: 'storage', key: 'library_dashboard_ann_read_seq_v1:lib_zhang', newValue: '5' });
       afterLowerSeq = { dotHidden: dot.hidden, popHidden: pop.hidden, unread: btn.getAttribute('data-unread') };
-      storage['library_dashboard_ann_read_seq_v1'] = '7';
-      global.window.dispatchEvent({ type: 'storage', key: 'library_dashboard_ann_read_seq_v1', newValue: '7' });
+      storage['library_dashboard_ann_read_seq_v1:lib_zhang'] = '7';
+      global.window.dispatchEvent({ type: 'storage', key: 'library_dashboard_ann_read_seq_v1:lib_zhang', newValue: '7' });
     },
   });
 
@@ -966,7 +967,7 @@ function runScenario(cfg) {
         self.assertEqual(cf["btnUnread"], "0")
         self.assertFalse(cf["btnIsUnread"])
         self.assertEqual(cf["btnAria"], "查看公告")
-        self.assertEqual(cf["storage"]["library_dashboard_ann_read_seq_v1"], "9")
+        self.assertEqual(cf["storage"]["library_dashboard_ann_read_seq_v1:lib_zhang"], "9")
 
         # 3) Login auto-open + URL replaceState + hash focus
         la = out["loginAuto"]
@@ -1295,6 +1296,367 @@ async function runCase(opts) {
         self.assertFalse(ct["popHidden"])
         self.assertEqual(ct["popTitle"], "有新的公告")
         self.assertEqual(ct["popSub"], "跨标签即时弹窗")
+
+    def test_closing_opened_announcement_never_resurrects_dot_or_popover_on_stale_polls(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to execute announcement read-sync regression tests")
+
+        harness = r"""
+const payload = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+
+function makeClassList(el) {
+  return {
+    add(...names) { const s = new Set(String(el.className || '').split(/\s+/).filter(Boolean)); names.forEach((n) => s.add(n)); el.className = [...s].join(' '); },
+    remove(...names) { const s = new Set(String(el.className || '').split(/\s+/).filter(Boolean)); names.forEach((n) => s.delete(n)); el.className = [...s].join(' '); },
+    contains(n) { return String(el.className || '').split(/\s+/).includes(n); },
+    toggle(n, f) { const on = f === undefined ? !this.contains(n) : Boolean(f); if (on) this.add(n); else this.remove(n); return on; },
+  };
+}
+
+function mkNode(tag, attrs) {
+  const listeners = {};
+  const node = {
+    tagName: String(tag || 'div').toUpperCase(),
+    attributes: Object.assign({}, attrs || {}),
+    dataset: {}, children: [], parentNode: null,
+    id: (attrs && attrs.id) || '', className: (attrs && attrs.class) || '',
+    textContent: '', title: '', hidden: Boolean(attrs && 'hidden' in attrs), open: false,
+    get firstChild() { return this.children[0] || null; },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === 'open') this.open = true; },
+    removeAttribute(k) { delete this.attributes[k]; if (k === 'open') this.open = false; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, p) { (listeners[ev] || []).forEach((fn) => fn(p || { target: this, preventDefault() {} })); },
+    click() { this.dispatch('click', { target: this, preventDefault() {} }); },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); c.parentNode = null; return c; },
+    showModal() { this.open = true; this.attributes.open = ''; },
+    close() { this.open = false; delete this.attributes.open; this.dispatch('close', { target: this }); },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const ch of n.children) {
+          const m = sel.startsWith('.') ? ch.classList.contains(sel.slice(1)) : (sel.startsWith('#') ? ch.id === sel.slice(1) : ch.tagName.toLowerCase() === sel.toLowerCase());
+          if (m) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    },
+  };
+  node.classList = makeClassList(node);
+  return node;
+}
+
+async function runCombined(opts) {
+  const storage = Object.assign({}, opts.storage || {});
+  const body = mkNode('body');
+  const bar = mkNode('div', { id: 'dashboard-notif-bar', 'data-poll-url': '/dashboard/notifications/poll', 'data-initial-open': '0', 'data-initial-emergency': '0' });
+  const toasts = mkNode('div', { id: 'dashboard-notif-toasts' });
+  const btn = mkNode('button', {
+    id: 'dashboard-ann-btn', class: opts.unread > 0 ? 'ann-bell-btn is-unread' : 'ann-bell-btn',
+    'data-feed-url': '/dashboard/announcements/feed', 'data-read-url': '/dashboard/announcements/read',
+    'data-status-url': '/dashboard/announcements/status',
+    'data-unread': String(opts.unread || 0), 'data-total': String(opts.total || 1),
+    'data-latest-seq': String(opts.latestSeq || 5), 'data-auto-open': opts.autoOpen ? '1' : '0',
+    'data-user': opts.user || 'lib_alice',
+  });
+  btn.focus = () => {};
+  const dot = mkNode('span', { id: 'dashboard-ann-dot', class: 'ann-bell-dot' });
+  dot.hidden = !(opts.unread > 0);
+  const pop = mkNode('div', { id: 'dashboard-ann-popover', class: 'ann-bell-popover', hidden: '' });
+  const popOpen = mkNode('button', { id: 'dashboard-ann-popover-open' });
+  const popTitle = mkNode('span', { id: 'dashboard-ann-popover-title' });
+  const popSub = mkNode('span', { id: 'dashboard-ann-popover-sub' });
+  const popClose = mkNode('button', { id: 'dashboard-ann-popover-close' });
+  popOpen.appendChild(popTitle); popOpen.appendChild(popSub);
+  pop.appendChild(popOpen); pop.appendChild(popClose);
+  body.appendChild(bar); body.appendChild(toasts); body.appendChild(btn); body.appendChild(pop);
+  const elems = {
+    'dashboard-notif-bar': bar, 'dashboard-notif-toasts': toasts,
+    'dashboard-ann-btn': btn, 'dashboard-ann-dot': dot,
+    'dashboard-ann-popover': pop, 'dashboard-ann-popover-open': popOpen,
+    'dashboard-ann-popover-title': popTitle, 'dashboard-ann-popover-sub': popSub,
+    'dashboard-ann-popover-close': popClose,
+  };
+  const winListeners = {}, docListeners = {};
+  global.CustomEvent = function(type, init) { this.type = type; this.detail = init && init.detail; };
+  global.AbortController = function() { this.signal = { aborted: false }; this.abort = () => { this.signal.aborted = true; }; };
+  global.window = {
+    AbortController: global.AbortController,
+    CustomEvent: global.CustomEvent,
+    isSecureContext: true,
+    localStorage: {
+      getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
+      setItem(k, v) { storage[k] = String(v); },
+      removeItem(k) { delete storage[k]; },
+    },
+    location: { href: 'https://dashboard.example/dashboard/librarian', pathname: '/dashboard/librarian', search: '', hash: '' },
+    history: { replaceState() {} },
+    addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+    dispatchEvent(ev) { (winListeners[ev.type] || []).forEach((fn) => fn(ev)); },
+  };
+  global.document = {
+    body, hidden: false, title: '工作台',
+    contains() { return true; },
+    getElementById(id) { return elems[id] || body.querySelector('#' + id); },
+    querySelector() { return null; },
+    createElement(tag) { return mkNode(tag); },
+    addEventListener(ev, fn) { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+  };
+  global.setTimeout = () => 1;
+  global.clearTimeout = () => {};
+
+  const pendingFetches = [];
+  global.fetch = (url, fetchOpts) => new Promise((resolve, reject) => {
+    pendingFetches.push({ url, method: (fetchOpts && fetchOpts.method) || 'GET', opts: fetchOpts || {}, resolve, reject });
+  });
+
+  eval(payload.notif);
+  eval(payload.ann);
+
+  const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+  return await opts.run({ btn, dot, pop, popOpen, popTitle, popSub, body, storage, pendingFetches, winListeners, flush });
+}
+
+(async () => {
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const seenAlice = { 'library_dashboard_ann_daily_shown_v1:lib_alice': today };
+
+  // 1) Page-load auto-open where initial /notifications/poll resolves AFTER /feed + POST /read with stale unread_count=1
+  const autoOpenStalePoll = await runCombined({
+    unread: 1, total: 2, latestSeq: 5, autoOpen: true,
+    storage: Object.assign({ library_dashboard_notif_announcement_cursor_v1: '4' }, seenAlice),
+    run: async ({ btn, dot, pop, body, storage, pendingFetches, flush }) => {
+      const pollReq = pendingFetches.find((f) => f.url.includes('/notifications/poll'));
+      const feedReq = pendingFetches.find((f) => f.url.includes('/announcements/feed'));
+      feedReq.resolve({ ok: true, status: 200, json: async () => ({ total: 2, unread_count: 1, latest_seq: 5, items: [{ announcement_id: 5, publish_seq: 5, title: '新公告', content: '内容', is_unread: true }] }) });
+      await flush();
+      const readReq = pendingFetches.find((f) => f.url.includes('/announcements/read'));
+      readReq.resolve({ ok: true, status: 200, json: async () => ({ ok: true, last_read_seq: 5, unread_count: 0, latest_seq: 5 }) });
+      await flush();
+      pollReq.resolve({ ok: true, status: 200, json: async () => ({
+        open_count: 0, emergency_count: 0, latest_id: 0, items: [],
+        announcement_latest_seq: 5, announcement_has_more: false,
+        announcement_items: [{ announcement_id: 5, publish_seq: 5, title: '新公告', content_preview: '内容', published_hm: '09:00' }],
+        announcement_unread_count: 1, announcement_total_count: 2,
+        announcement_latest_id: 5, announcement_latest_title: '新公告',
+      }) });
+      await flush();
+      const dlg = body.querySelector('#dashboard-ann-dialog');
+      dlg.close();
+      await flush();
+      return {
+        dlgOpen: dlg.open,
+        dotHidden: dot.hidden,
+        popHidden: pop.hidden,
+        btnUnread: btn.getAttribute('data-unread'),
+        btnIsUnread: btn.classList.contains('is-unread'),
+        sharedState: JSON.parse(storage['library_dashboard_ann_state_v1:lib_alice'] || '{}'),
+      };
+    },
+  });
+
+  // 2) Focus+click collision (clicking popover in unfocused window or desktop notification click)
+  const focusClickRace = await runCombined({
+    unread: 1, total: 2, latestSeq: 5, autoOpen: false,
+    storage: Object.assign({ library_dashboard_notif_announcement_cursor_v1: '5' }, seenAlice),
+    run: async ({ btn, dot, pop, popOpen, body, pendingFetches, winListeners, flush }) => {
+      pendingFetches.shift().resolve({ ok: true, status: 200, json: async () => ({
+        open_count: 0, emergency_count: 0, latest_id: 0, items: [],
+        announcement_latest_seq: 5, announcement_items: [],
+        announcement_unread_count: 1, announcement_total_count: 2,
+        announcement_latest_id: 5, announcement_latest_title: '新公告',
+      }) });
+      await flush();
+      const origNow = Date.now;
+      Date.now = () => origNow() + 3000;
+      (winListeners['focus'] || []).forEach((fn) => fn());
+      popOpen.click();
+      Date.now = origNow;
+      const pollReq = pendingFetches.find((f) => f.url.includes('/notifications/poll'));
+      const feedReq = pendingFetches.find((f) => f.url.includes('/announcements/feed'));
+      feedReq.resolve({ ok: true, status: 200, json: async () => ({ total: 2, unread_count: 1, latest_seq: 5, items: [{ announcement_id: 5, publish_seq: 5, title: '新公告', content: '内容', is_unread: true }] }) });
+      await flush();
+      const readReq = pendingFetches.find((f) => f.url.includes('/announcements/read'));
+      readReq.resolve({ ok: true, status: 200, json: async () => ({ ok: true, last_read_seq: 5, unread_count: 0, latest_seq: 5 }) });
+      await flush();
+      pollReq.resolve({ ok: true, status: 200, json: async () => ({
+        open_count: 0, emergency_count: 0, latest_id: 0, items: [],
+        announcement_latest_seq: 5, announcement_items: [],
+        announcement_unread_count: 1, announcement_total_count: 2,
+        announcement_latest_id: 5, announcement_latest_title: '新公告',
+      }) });
+      await flush();
+      const dlg = body.querySelector('#dashboard-ann-dialog');
+      dlg.close();
+      await flush();
+      return { dlgOpen: dlg.open, dotHidden: dot.hidden, popHidden: pop.hidden, btnUnread: btn.getAttribute('data-unread') };
+    },
+  });
+
+  // 3) User closes modal while POST /read is still in flight (after poll already dispatched hasNew=true for same seq 5)
+  const closeBeforeReadAck = await runCombined({
+    unread: 1, total: 2, latestSeq: 5, autoOpen: true,
+    storage: Object.assign({ library_dashboard_notif_announcement_cursor_v1: '4' }, seenAlice),
+    run: async ({ dot, pop, body, pendingFetches, flush }) => {
+      const pollReq = pendingFetches.find((f) => f.url.includes('/notifications/poll'));
+      const feedReq = pendingFetches.find((f) => f.url.includes('/announcements/feed'));
+      pollReq.resolve({ ok: true, status: 200, json: async () => ({
+        open_count: 0, emergency_count: 0, latest_id: 0, items: [],
+        announcement_latest_seq: 5, announcement_items: [{ announcement_id: 5, publish_seq: 5, title: '新公告', content_preview: '内容', published_hm: '09:00' }],
+        announcement_unread_count: 1, announcement_total_count: 2,
+        announcement_latest_id: 5, announcement_latest_title: '新公告',
+      }) });
+      await flush();
+      feedReq.resolve({ ok: true, status: 200, json: async () => ({ total: 2, unread_count: 1, latest_seq: 5, items: [{ announcement_id: 5, publish_seq: 5, title: '新公告', content: '内容', is_unread: true }] }) });
+      await flush();
+      const readReq = pendingFetches.find((f) => f.url.includes('/announcements/read'));
+      const dlg = body.querySelector('#dashboard-ann-dialog');
+      dlg.close();
+      await flush();
+      const immediatelyOnClose = { dotHidden: dot.hidden, popHidden: pop.hidden };
+      readReq.resolve({ ok: true, status: 200, json: async () => ({ ok: true, last_read_seq: 5, unread_count: 0, latest_seq: 5 }) });
+      await flush();
+      return { immediatelyOnClose, afterAck: { dotHidden: dot.hidden, popHidden: pop.hidden }, keepalive: Boolean(readReq.opts.keepalive) };
+    },
+  });
+
+  // 4) Cross-tab stale STATE_KEY echo + sibling tab receiving READ_SEQ_KEY ignores subsequent stale poll
+  const crossTabStale = await runCombined({
+    unread: 1, total: 2, latestSeq: 5, autoOpen: false,
+    storage: Object.assign({ library_dashboard_notif_announcement_cursor_v1: '5' }, seenAlice),
+    run: async ({ dot, pop, storage, pendingFetches, flush }) => {
+      const pollReq = pendingFetches.find((f) => f.url.includes('/notifications/poll'));
+      // Another tab marked seq 5 read
+      const rKey = 'library_dashboard_ann_read_seq_v1:lib_alice';
+      storage[rKey] = '5';
+      global.window.dispatchEvent({ type: 'storage', key: rKey, newValue: '5' });
+      // Then our own in-flight poll resolves with stale unread_count=1 for seq 5
+      pollReq.resolve({ ok: true, status: 200, json: async () => ({
+        open_count: 0, emergency_count: 0, latest_id: 0, items: [],
+        announcement_latest_seq: 5, announcement_items: [],
+        announcement_unread_count: 1, announcement_total_count: 2,
+        announcement_latest_id: 5, announcement_latest_title: '新公告',
+      }) });
+      await flush();
+      // And a stale STATE_KEY broadcast for seq 5 also arrives
+      const sKey = 'library_dashboard_ann_state_v1:lib_alice';
+      const staleVal = JSON.stringify({ unreadCount: 1, totalCount: 2, latestSeq: 5, latestTitle: '新公告', latestId: 5 });
+      storage[sKey] = staleVal;
+      global.window.dispatchEvent({ type: 'storage', key: sKey, newValue: staleVal });
+      await flush();
+      return { dotHidden: dot.hidden, popHidden: pop.hidden };
+    },
+  });
+
+  // 5) Paired positive check: genuinely newer announcement #6 arriving while modal is open for #5 STILL shows dot & popover on close!
+  const newerWhileOpenPositive = await runCombined({
+    unread: 1, total: 2, latestSeq: 5, autoOpen: true,
+    storage: Object.assign({ library_dashboard_notif_announcement_cursor_v1: '5' }, seenAlice),
+    run: async ({ btn, dot, pop, popSub, body, pendingFetches, flush }) => {
+      const pollReq = pendingFetches.find((f) => f.url.includes('/notifications/poll'));
+      const feedReq = pendingFetches.find((f) => f.url.includes('/announcements/feed'));
+      feedReq.resolve({ ok: true, status: 200, json: async () => ({ total: 2, unread_count: 1, latest_seq: 5, items: [{ announcement_id: 5, publish_seq: 5, title: '旧公告5', content: '内容', is_unread: true }] }) });
+      await flush();
+      const readReq = pendingFetches.find((f) => f.url.includes('/announcements/read'));
+      readReq.resolve({ ok: true, status: 200, json: async () => ({ ok: true, last_read_seq: 5, unread_count: 0, latest_seq: 5 }) });
+      await flush();
+      // Brand new announcement #6 arrives while modal showing #5 is still open!
+      pollReq.resolve({ ok: true, status: 200, json: async () => ({
+        open_count: 0, emergency_count: 0, latest_id: 0, items: [],
+        announcement_latest_seq: 6, announcement_has_more: false,
+        announcement_items: [{ announcement_id: 6, publish_seq: 6, title: '更新公告6', content_preview: '新内容', published_hm: '09:05' }],
+        announcement_unread_count: 1, announcement_total_count: 3,
+        announcement_latest_id: 6, announcement_latest_title: '更新公告6',
+      }) });
+      await flush();
+      const dlg = body.querySelector('#dashboard-ann-dialog');
+      dlg.close();
+      await flush();
+      return { dotHidden: dot.hidden, popHidden: pop.hidden, popSub: popSub.textContent, btnUnread: btn.getAttribute('data-unread') };
+    },
+  });
+
+  // 6) Paired positive check: failed POST /read restores red dot (does not falsely suppress unread)
+  const failedReadRestoresDot = await runCombined({
+    unread: 1, total: 2, latestSeq: 5, autoOpen: false,
+    storage: Object.assign({ library_dashboard_notif_announcement_cursor_v1: '5' }, seenAlice),
+    run: async ({ btn, dot, pop, body, pendingFetches, flush }) => {
+      pendingFetches.shift().resolve({ ok: true, status: 200, json: async () => ({ open_count: 0, emergency_count: 0, latest_id: 0, items: [], announcement_latest_seq: 5, announcement_items: [], announcement_unread_count: 1, announcement_total_count: 2 }) });
+      await flush();
+      btn.click();
+      const feedReq = pendingFetches.find((f) => f.url.includes('/announcements/feed'));
+      feedReq.resolve({ ok: true, status: 200, json: async () => ({ total: 2, unread_count: 1, latest_seq: 5, items: [{ announcement_id: 5, publish_seq: 5, title: '新公告', content: '内容', is_unread: true }] }) });
+      await flush();
+      const readReq = pendingFetches.find((f) => f.url.includes('/announcements/read'));
+      readReq.resolve({ ok: false, status: 500, json: async () => ({}) });
+      await flush();
+      const dlg = body.querySelector('#dashboard-ann-dialog');
+      dlg.close();
+      await flush();
+      return { dotHidden: dot.hidden, popHidden: pop.hidden, btnUnread: btn.getAttribute('data-unread') };
+    },
+  });
+
+  console.log(JSON.stringify({
+    autoOpenStalePoll,
+    focusClickRace,
+    closeBeforeReadAck,
+    crossTabStale,
+    newerWhileOpenPositive,
+    failedReadRestoresDot,
+  }));
+})();
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=json.dumps({"notif": NOTIFICATION_SCRIPT, "ann": ANNOUNCEMENT_MODAL_SCRIPT}),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout)
+
+        r1 = out["autoOpenStalePoll"]
+        self.assertFalse(r1["dlgOpen"])
+        self.assertTrue(r1["dotHidden"])
+        self.assertTrue(r1["popHidden"])
+        self.assertEqual(r1["btnUnread"], "0")
+        self.assertFalse(r1["btnIsUnread"])
+        self.assertEqual(r1["sharedState"].get("unreadCount"), 0)
+
+        r2 = out["focusClickRace"]
+        self.assertFalse(r2["dlgOpen"])
+        self.assertTrue(r2["dotHidden"])
+        self.assertTrue(r2["popHidden"])
+        self.assertEqual(r2["btnUnread"], "0")
+
+        r3 = out["closeBeforeReadAck"]
+        self.assertTrue(r3["immediatelyOnClose"]["dotHidden"])
+        self.assertTrue(r3["immediatelyOnClose"]["popHidden"])
+        self.assertTrue(r3["afterAck"]["dotHidden"])
+        self.assertTrue(r3["afterAck"]["popHidden"])
+        self.assertTrue(r3["keepalive"])
+
+        r4 = out["crossTabStale"]
+        self.assertTrue(r4["dotHidden"])
+        self.assertTrue(r4["popHidden"])
+
+        r5 = out["newerWhileOpenPositive"]
+        self.assertFalse(r5["dotHidden"])
+        self.assertFalse(r5["popHidden"])
+        self.assertEqual(r5["popSub"], "更新公告6")
+        self.assertEqual(r5["btnUnread"], "1")
+
+        r6 = out["failedReadRestoresDot"]
+        self.assertFalse(r6["dotHidden"])
+        self.assertTrue(r6["popHidden"])
+        self.assertEqual(r6["btnUnread"], "1")
 
 
 class AnnouncementsCssCraftTests(unittest.TestCase):
