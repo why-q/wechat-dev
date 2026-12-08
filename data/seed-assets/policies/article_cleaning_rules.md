@@ -1,0 +1,60 @@
+---
+id: "article_cleaning_rules"
+title: "推文清洗与标题提升规则"
+slot: "article_cleaning_rules"
+required: true
+enabled: true
+description: "控制微信推文与 Obsidian Clipper 清洗时的平台噪音行、编校署名、口语括号后缀及伪标题提升排除词"
+chrome_patterns:
+  - "^Read\\s+more\\.?$"
+  - "^阅读原文$"
+  - "^点击[“\\\"']?阅读原文[”\\\"']?[^\\n]*$"
+  - "^汕头大学图书馆宗旨$"
+unambiguous_credit_roles:
+  - "文案"
+  - "排版"
+  - "责编"
+  - "美编"
+  - "摄影"
+  - "图源"
+  - "审校"
+  - "校对"
+  - "初审"
+  - "复审"
+  - "终审"
+  - "供稿"
+  - "撰稿"
+  - "统筹"
+  - "监制"
+casual_paren_fillers:
+  - "超简单"
+  - "很简单"
+  - "超方便"
+  - "必看"
+  - "重点"
+  - "福利"
+  - "速看"
+  - "干货"
+  - "划重点"
+  - "太棒了"
+  - "快来看看"
+  - "快收藏"
+  - "免费参加"
+  - "免费参与"
+  - "名额有限"
+  - "限时福利"
+plain_list_headings:
+  - "温馨提示"
+  - "注意事项"
+  - "相关要求"
+  - "活动亮点"
+  - "参与方式"
+  - "预约方式"
+  - "签到规则"
+  - "联系方式"
+excluded_pseudo_headings:
+  - "图书馆"
+  - "汕头大学图书馆"
+---
+
+用于控制微信公众号推文 HTML 转换和 Obsidian Clipper Markdown 清洗行为。
