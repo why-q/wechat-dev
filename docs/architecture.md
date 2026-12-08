@@ -36,9 +36,9 @@ flowchart TD
     T2 -->|无依据 / 异常 / 澄清超限| FBK
 ```
 
-## 1. 前置过滤（`filters.py`）
+## 1. 前置过滤（`filters.py` + `filter_rules.py`）
 
-按优先级判定 7 类消息：
+结构化协议检查（非文本、空文本、纯 URL、表情/标点剥离、环境变量灰度口令）保留于 `filters.py`，业务词集与正则规则由 `SUPPORT_FILTERS_DIR`（`/var/lib/private/wechat-relay/filters/*.md`）经 `FilterRuleCatalog` 编译为线程安全不可变快照并支持零停机热重载；所有系统固定回复文案由 `SUPPORT_TEMPLATES_DIR`（`/var/lib/private/wechat-relay/templates/*.md`）经 `TemplateCatalog` 提供（必需槽位损坏时自动回退内置默认文案并在健康监控告警）。按优先级判定 7 类消息：
 
 | 分类 | 触发条件 | 动作 |
 |---|---|---|

@@ -10517,9 +10517,10 @@ def create_dashboard_router(
             summary = await asyncio.to_thread(store.learned_rules_summary)
             learned_candidate_count = int(summary.get("candidate", 0))
             builtin_overrides = dict(await asyncio.to_thread(store.get_builtin_template_overrides))
-            templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
+            templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
             responder = _responder_from_request(request)
             get_tpl_cat_fn = getattr(responder, "get_template_catalog", None) if responder is not None else None
+            tpl_cat = None
             if callable(get_tpl_cat_fn) or _templates_dir_active_for_presets(request, templates_dir):
                 tpl_cat = (
                     await asyncio.to_thread(get_tpl_cat_fn)
@@ -10535,9 +10536,17 @@ def create_dashboard_router(
                             builtin_overrides[tid] = tdoc.body
                         elif templates_dir.is_dir():
                             builtin_overrides.pop(tid, None)
+            get_filter_cat_fn = getattr(responder, "get_filter_rule_catalog", None) if responder is not None else None
+            filter_cat = None
+            if callable(get_filter_cat_fn):
+                filter_cat = await asyncio.to_thread(get_filter_cat_fn)
+            elif filters_dir.is_dir():
+                filter_cat = await asyncio.to_thread(FilterRuleCatalog.from_dir, filters_dir)
             templates = build_target_template_registry(
                 catalog,
                 builtin_overrides=builtin_overrides,
+                template_catalog=tpl_cat if templates_dir.is_dir() else None,
+                filter_rule_catalog=filter_cat,
             )
             templates_total_count = len(templates)
             if tab in ("active", "learned"):
@@ -11050,6 +11059,7 @@ def create_dashboard_router(
             if candidate_idx.exists():
                 resolved_index_dir = candidate_idx
 
+        templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
         existing = getattr(request.app.state, "eval_workspace", None)
         if isinstance(existing, EvalWorkspace):
             if getattr(request.app.state, "_eval_workspace_managed", False):
@@ -11057,6 +11067,8 @@ def create_dashboard_router(
                     with existing._lock:
                         existing.runtime_index_dir = runtime_index_dir
                         existing.dynamic_corpus_dir = dynamic_corpus_dir
+                        existing.templates_dir = templates_dir
+                        existing.filters_dir = filters_dir
             return existing
 
         static_index_dir = resolved_index_dir
@@ -11102,6 +11114,8 @@ def create_dashboard_router(
             index_dir=static_index_dir,
             runtime_index_dir=runtime_index_dir,
             dynamic_presets_dir=dyn_presets,
+            templates_dir=templates_dir,
+            filters_dir=filters_dir,
             db_path=db_path,
             model_router=model_router,
         )
