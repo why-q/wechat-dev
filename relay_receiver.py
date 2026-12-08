@@ -50,7 +50,12 @@ from support_backend import (
 )
 
 from support_backend.articles import ArticleArchiveError
+from support_backend.assets_migration import (
+    migrate_runtime_assets,
+    resolve_active_presets_dirs,
+)
 from support_backend.dashboard import router as _dashboard_router
+from support_backend.filter_rules import FilterRuleCatalog
 from support_backend.llm_client import UnifiedModelRouter
 from support_backend.media import (
     DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
@@ -62,6 +67,7 @@ from support_backend.media import (
 )
 from support_backend.model_config import ModelRegistry
 from support_backend.rag_pipeline import RagPromotionManager
+from support_backend.templates import TemplateCatalog
 from support_backend.runtime_logs import (
     attach_log_store,
     detach_log_store,
@@ -1086,7 +1092,82 @@ async def _lifespan(application: FastAPI):
             if runtime_index_raw
             else (db_path.parent / "index_v2")
         )
-        preset_catalog = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
+        templates_dir_raw = os.environ.get("SUPPORT_TEMPLATES_DIR", "").strip()
+        templates_dir = (
+            Path(templates_dir_raw)
+            if templates_dir_raw
+            else (db_path.parent / "templates")
+        )
+        filters_dir_raw = os.environ.get("SUPPORT_FILTERS_DIR", "").strip()
+        filters_dir = (
+            Path(filters_dir_raw)
+            if filters_dir_raw
+            else (db_path.parent / "filters")
+        )
+        seed_assets_raw = os.environ.get("SUPPORT_SEED_ASSETS_DIR", "").strip()
+        seed_assets_dir = (
+            Path(seed_assets_raw)
+            if seed_assets_raw
+            else (Path(__file__).resolve().parent / "data" / "seed-assets")
+        )
+
+        try:
+            migration_report = migrate_runtime_assets(
+                runtime_root=db_path.parent,
+                static_corpus_dir=corpus_dir,
+                dynamic_corpus_dir=dynamic_corpus_dir,
+                dynamic_presets_dir=dynamic_presets_dir,
+                templates_dir=templates_dir,
+                filters_dir=filters_dir,
+                seed_assets_dir=seed_assets_dir if seed_assets_dir.is_dir() else None,
+                db_path=db_path,
+            )
+            seeded_now = [
+                cat
+                for cat, info in (migration_report.get("categories") or {}).items()
+                if isinstance(info, dict) and info.get("seeded_now")
+            ]
+            if seeded_now:
+                log_info(
+                    "system",
+                    "assets.migrated",
+                    f"运行时动态资产初始化完成（seeded={','.join(seeded_now)}）",
+                    flow_stage="系统启动 → 动态资产初始化",
+                    detail={"seeded_categories": seeded_now, "runtime_root": str(db_path.parent)},
+                    store=support_store,
+                    also_stdlib=False,
+                )
+        except Exception as exc:
+            log_warning(
+                "system",
+                "assets.migration_failed",
+                f"运行时动态资产迁移跳过（{type(exc).__name__}）",
+                flow_stage="系统启动 → 动态资产迁移异常",
+                detail=format_exception_detail(exc),
+                store=support_store,
+                also_stdlib=False,
+            )
+            _LOGGER.warning(
+                "Runtime asset migration skipped: reason=%s",
+                type(exc).__name__,
+                extra={"_runtime_log_recorded": True},
+            )
+
+        active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
+            corpus_dir, dynamic_presets_dir
+        )
+        preset_catalog = PresetCatalog.from_corpus_dirs(
+            active_static_presets, active_dynamic_presets
+        )
+        try:
+            fallback_template_overrides = support_store.get_builtin_template_overrides()
+        except Exception:
+            fallback_template_overrides = {}
+        template_catalog = TemplateCatalog.from_dir(
+            templates_dir,
+            fallback_overrides=fallback_template_overrides,
+        )
+        filter_rule_catalog = FilterRuleCatalog.from_dir(filters_dir)
 
         models_config_raw = os.environ.get("SUPPORT_MODELS_CONFIG_PATH", "").strip()
         models_config_path = (
@@ -1152,6 +1233,11 @@ async def _lifespan(application: FastAPI):
             corpus_dir=corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,
             dynamic_presets_dir=dynamic_presets_dir,
+            templates_dir=templates_dir,
+            filters_dir=filters_dir,
+            seed_assets_dir=seed_assets_dir,
+            template_catalog=template_catalog,
+            filter_rule_catalog=filter_rule_catalog,
             runtime_index_dir=runtime_index_dir,
             baseline_index_dir=baseline_index_dir if _SUPPORT_INDEX_DIR_RAW else None,
             tier2_enabled=_SUPPORT_TIER2_ENABLED,
@@ -1161,6 +1247,11 @@ async def _lifespan(application: FastAPI):
             gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
             rag_preset_scan_enabled=_SUPPORT_RAG_PRESET_SCAN_ENABLED,
         )
+
+        support_store.set_filter_rules_getter(responder.get_filter_rule_catalog)
+        application.state.templates_dir = templates_dir
+        application.state.filters_dir = filters_dir
+        application.state.seed_assets_dir = seed_assets_dir
 
         async def _compact_relay_log() -> None:
             try:
@@ -1290,6 +1381,9 @@ async def _lifespan(application: FastAPI):
         application.state.relay_store = None
         application.state.rag_promotion_manager = None
         application.state.eval_workspace = None
+        application.state.templates_dir = None
+        application.state.filters_dir = None
+        application.state.seed_assets_dir = None
 
 
 app = FastAPI(

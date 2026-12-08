@@ -294,7 +294,14 @@ class SupportPipeline:
                 media_stats=media_stats,
             )
         if include_config and self.responder is not None:
-            for reload_name in ("reload_learned_rules", "reload_builtin_templates"):
+            has_reload_templates = callable(getattr(self.responder, "reload_templates", None))
+            reload_names: list[str] = ["reload_learned_rules"]
+            if has_reload_templates:
+                reload_names.append("reload_templates")
+            else:
+                reload_names.append("reload_builtin_templates")
+            reload_names.extend(("reload_filter_rules", "reload_presets"))
+            for reload_name in reload_names:
                 reload_fn = getattr(self.responder, reload_name, None)
                 if callable(reload_fn):
                     try:
@@ -442,6 +449,17 @@ class SupportPipeline:
         else:
             self._loop.call_soon_threadsafe(self._wakeup.set)
 
+    def _resolve_template_reply(self, template_id: str, fallback_const: str) -> str:
+        """Resolve a fixed reply template from responder's dynamic catalog, falling back safely."""
+        if self.responder is not None and hasattr(self.responder, "get_builtin_reply"):
+            try:
+                resolved = self.responder.get_builtin_reply(template_id)
+                if isinstance(resolved, str) and resolved:
+                    return resolved
+            except Exception:
+                pass
+        return fallback_const
+
     def ingest_sync(self, payload: dict[str, Any], *, client_ip: str = "") -> IngestResult:
         """Synchronously classify and commit one inbound payload to SQLite."""
         msg_type = payload.get("msg_type") if isinstance(payload.get("msg_type"), str) else ""
@@ -455,6 +473,12 @@ class SupportPipeline:
                 extra_greetings, extra_invalids = self.responder.get_learned_filter_tokens()
             except Exception:
                 extra_greetings, extra_invalids = frozenset(), frozenset()
+        rule_catalog: Any = None
+        if self.responder is not None and hasattr(self.responder, "get_filter_rule_catalog"):
+            try:
+                rule_catalog = self.responder.get_filter_rule_catalog()
+            except Exception:
+                rule_catalog = None
         decision = classify_message(
             msg_type=msg_type,
             content=content,
@@ -462,6 +486,7 @@ class SupportPipeline:
             gray_enroll_keyword=self.gray_enroll_keyword,
             extra_greeting_tokens=extra_greetings,
             extra_invalid_tokens=extra_invalids,
+            rule_catalog=rule_catalog,
         )
         result = self.store.ingest_event(payload, decision, client_ip=client_ip)
         if (
@@ -639,7 +664,7 @@ class SupportPipeline:
                 reader_id=reader_id,
                 trigger_kind="emergency",
                 trigger_ref_id=result.staff_case_id,
-                content=EMERGENCY_CONTACT_REPLY,
+                content=self._resolve_template_reply("emergency", EMERGENCY_CONTACT_REPLY),
                 case_id=result.staff_case_id,
                 seq=result.seq,
             )
@@ -649,22 +674,16 @@ class SupportPipeline:
                 reader_id=reader_id,
                 trigger_kind="feedback",
                 trigger_ref_id=result.feedback_id,
-                content=FEEDBACK_RECEIVED_REPLY,
+                content=self._resolve_template_reply("feedback", FEEDBACK_RECEIVED_REPLY),
                 seq=result.seq,
             )
         elif category == "greeting" and reader_id:
-            greeting_reply = GREETING_REPLY
-            if self.responder is not None and hasattr(self.responder, "get_builtin_reply"):
-                try:
-                    greeting_reply = self.responder.get_builtin_reply("greeting") or GREETING_REPLY
-                except Exception:
-                    greeting_reply = GREETING_REPLY
             await self._deliver_reply(
                 account_id=account_id,
                 reader_id=reader_id,
                 trigger_kind="greeting",
                 trigger_ref_id=result.seq,
-                content=greeting_reply,
+                content=self._resolve_template_reply("greeting", GREETING_REPLY),
                 seq=result.seq,
             )
         elif category == "gray_enroll" and reader_id:
@@ -695,7 +714,11 @@ class SupportPipeline:
                 reader_id=reader_id,
                 trigger_kind="gray_enroll",
                 trigger_ref_id=result.seq,
-                content=GRAY_ENROLL_ADDED_REPLY if newly_added else GRAY_ENROLL_ALREADY_REPLY,
+                content=(
+                    self._resolve_template_reply("gray_enroll_added", GRAY_ENROLL_ADDED_REPLY)
+                    if newly_added
+                    else self._resolve_template_reply("gray_enroll_already", GRAY_ENROLL_ALREADY_REPLY)
+                ),
                 seq=result.seq,
             )
         elif category == "question" and result.batch is not None:
@@ -1106,7 +1129,7 @@ class SupportPipeline:
                     reader_id=outcome.batch.reader_id,
                     trigger_kind="fallback_tier2_error",
                     trigger_ref_id=created_case_id if created_case_id is not None else outcome.batch.batch_id,
-                    content=FALLBACK_TEMPLATE_REPLY,
+                    content=self._resolve_template_reply("fallback", FALLBACK_TEMPLATE_REPLY),
                     case_id=created_case_id,
                     batch_id=outcome.batch.batch_id,
                     seq=source_seq,

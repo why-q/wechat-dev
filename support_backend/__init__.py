@@ -15,6 +15,17 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "normalize_wechat_article_items": (".articles", "normalize_wechat_article_items"),
     "render_article_markdown": (".articles", "render_article_markdown"),
     "safe_article_filename": (".articles", "safe_article_filename"),
+    # assets_migration
+    "ASSET_CATEGORIES": (".assets_migration", "ASSET_CATEGORIES"),
+    "SEED_STATE_FILENAME": (".assets_migration", "SEED_STATE_FILENAME"),
+    "export_runtime_assets": (".assets_migration", "export_runtime_assets"),
+    "is_category_seeded": (".assets_migration", "is_category_seeded"),
+    "mark_category_seeded": (".assets_migration", "mark_category_seeded"),
+    "migrate_runtime_assets": (".assets_migration", "migrate_runtime_assets"),
+    "read_seed_state": (".assets_migration", "read_seed_state"),
+    "resolve_active_corpus_dirs": (".assets_migration", "resolve_active_corpus_dirs"),
+    "resolve_active_presets_dirs": (".assets_migration", "resolve_active_presets_dirs"),
+    "resolve_runtime_root": (".assets_migration", "resolve_runtime_root"),
     # auth
     "ALL_LIBRARIAN_PERMISSIONS": (".auth", "ALL_LIBRARIAN_PERMISSIONS"),
     "DEFAULT_LIBRARIAN_PERMISSIONS": (".auth", "DEFAULT_LIBRARIAN_PERMISSIONS"),
@@ -98,6 +109,23 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "default_same_case_matcher": (".filters", "default_same_case_matcher"),
     "is_reader_closing_ack": (".filters", "is_reader_closing_ack"),
     "is_wechat_unsupported_placeholder": (".filters", "is_wechat_unsupported_placeholder"),
+    # filter_rules
+    "FilterLoadError": (".filter_rules", "FilterLoadError"),
+    "FilterRuleCatalog": (".filter_rules", "FilterRuleCatalog"),
+    "FilterRuleDocument": (".filter_rules", "FilterRuleDocument"),
+    "FilterRuleValidation": (".filter_rules", "FilterRuleValidation"),
+    "SameCaseRuleConfig": (".filter_rules", "SameCaseRuleConfig"),
+    "VALID_FILTER_CATEGORIES": (".filter_rules", "VALID_FILTER_CATEGORIES"),
+    "delete_filter_rule_file": (".filter_rules", "delete_filter_rule_file"),
+    "render_filter_rule_markdown": (".filter_rules", "render_filter_rule_markdown"),
+    "reset_filter_rule_to_default": (".filter_rules", "reset_filter_rule_to_default"),
+    "save_filter_rule_markdown": (".filter_rules", "save_filter_rule_markdown"),
+    "test_filter_message": (".filter_rules", "test_filter_message"),
+    "toggle_filter_rule_enabled": (".filter_rules", "toggle_filter_rule_enabled"),
+    "validate_filter_regex": (".filter_rules", "validate_filter_regex"),
+    "validate_filter_rule_markdown": (".filter_rules", "validate_filter_rule_markdown"),
+    # eval_schema
+    "run_filter_regression_check": (".eval_schema", "run_filter_regression_check"),
     # media
     "ALLOWED_INBOUND_IMAGE_MIMES": (".media", "ALLOWED_INBOUND_IMAGE_MIMES"),
     "ALLOWED_OUTBOUND_WECHAT_IMAGE_MIMES": (".media", "ALLOWED_OUTBOUND_WECHAT_IMAGE_MIMES"),
@@ -162,6 +190,21 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FALLBACK_TEMPLATE_REPLY": (".responder", "FALLBACK_TEMPLATE_REPLY"),
     "SupportResponder": (".responder", "SupportResponder"),
     "TriagePlan": (".responder", "TriagePlan"),
+    # templates
+    "REQUIRED_SYSTEM_TEMPLATE_IDS": (".templates", "REQUIRED_SYSTEM_TEMPLATE_IDS"),
+    "SYSTEM_TEMPLATE_MAP": (".templates", "SYSTEM_TEMPLATE_MAP"),
+    "SYSTEM_TEMPLATE_SPECS": (".templates", "SYSTEM_TEMPLATE_SPECS"),
+    "SystemTemplateSpec": (".templates", "SystemTemplateSpec"),
+    "TemplateCatalog": (".templates", "TemplateCatalog"),
+    "TemplateDocument": (".templates", "TemplateDocument"),
+    "TemplateLoadError": (".templates", "TemplateLoadError"),
+    "TemplateMarkdownValidation": (".templates", "TemplateMarkdownValidation"),
+    "delete_template_file": (".templates", "delete_template_file"),
+    "render_template_markdown": (".templates", "render_template_markdown"),
+    "reset_system_template_to_default": (".templates", "reset_system_template_to_default"),
+    "save_template_markdown": (".templates", "save_template_markdown"),
+    "validate_template_markdown": (".templates", "validate_template_markdown"),
+    "write_template_file": (".templates", "write_template_file"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS)

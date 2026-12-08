@@ -12,6 +12,7 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .assets_migration import resolve_active_presets_dirs
 from .db import BatchSnapshot, FlushOutcome, SupportStore
 from .decision_client import (
     DEFAULT_DECISION_MODEL,
@@ -25,6 +26,7 @@ from .eval_schema import (
     grade_case_outcome,
     normalize_section_title,
 )
+from .filter_rules import FilterRuleCatalog
 from .filters import classify_message
 from .knowledge import (
     DEFAULT_MIN_SCORE,
@@ -532,6 +534,9 @@ def run_e2e_eval(
     env: Mapping[str, str] | None = None,
     dynamic_corpus_dir: Path | None = None,
     dynamic_presets_dir: Path | None = None,
+    templates_dir: Path | None = None,
+    filters_dir: Path | None = None,
+    filter_rule_catalog: Any = None,
     concurrency: int = 1,
     retry_errors: int = 0,
     retry_backoff_seconds: float = 2.5,
@@ -549,8 +554,18 @@ def run_e2e_eval(
     corpus_path = Path(corpus_dir)
     dynamic_corpus_path = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
     dynamic_path = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
+    templates_path = Path(templates_dir) if templates_dir is not None else None
+    filters_path = Path(filters_dir) if filters_dir is not None else None
+    active_filter_catalog = filter_rule_catalog
+    if active_filter_catalog is None and filters_path is not None and filters_path.is_dir():
+        active_filter_catalog = FilterRuleCatalog.from_dir(filters_path)
     with override_log_store(None):
-        preset_catalog = PresetCatalog.from_corpus_dirs(corpus_path, dynamic_path)
+        active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
+            corpus_path, dynamic_path
+        )
+        preset_catalog = PresetCatalog.from_corpus_dirs(
+            active_static_presets, active_dynamic_presets
+        )
 
         if decision_client is not None:
             active_decision_client = decision_client
@@ -650,7 +665,12 @@ def run_e2e_eval(
 
         async def _eval_one(idx: int, case: EvalCase) -> dict[str, Any]:
             async with sem:
-                decision = classify_message(case.msg_type, case.question, case.event)
+                decision = classify_message(
+                    case.msg_type,
+                    case.question,
+                    case.event,
+                    rule_catalog=active_filter_catalog,
+                )
                 if decision.category != "question":
                     stage_path = f"filter_{decision.category}"
                     grading = grade_case_outcome(
@@ -658,6 +678,7 @@ def run_e2e_eval(
                         filter_category=decision.category,
                         stage_path=stage_path,
                         require_decision_model=False,
+                        filter_rule_catalog=active_filter_catalog,
                     )
                     record = grading.to_dict()
                     record.update(
@@ -690,7 +711,14 @@ def run_e2e_eval(
                     if attempt > 1 and backoff_base > 0.0:
                         await asyncio.sleep(min(15.0, backoff_base * (2 ** (attempt - 2))))
                     with tempfile.TemporaryDirectory(prefix="eval-e2e-") as tmp_dir:
-                        store = SupportStore(Path(tmp_dir) / "eval.db")
+                        store = SupportStore(
+                            Path(tmp_dir) / "eval.db",
+                            filter_rules_getter=(
+                                (lambda: active_filter_catalog)
+                                if active_filter_catalog is not None
+                                else None
+                            ),
+                        )
                         try:
                             account_id = "eval_account"
                             reader_id = f"eval_reader_{case.case_id}"
@@ -710,6 +738,9 @@ def run_e2e_eval(
                                 corpus_dir=corpus_path,
                                 dynamic_corpus_dir=dynamic_corpus_path,
                                 dynamic_presets_dir=dynamic_path,
+                                templates_dir=templates_path,
+                                filters_dir=filters_path,
+                                filter_rule_catalog=active_filter_catalog,
                             )
                             now_epoch = time.time()
                             batch = BatchSnapshot(
@@ -785,6 +816,7 @@ def run_e2e_eval(
                         require_decision_model=require_decision_model,
                         decision_error_code=plan.decision_error_code,
                         tier2_error_code=plan.tier2_error_code,
+                        filter_rule_catalog=active_filter_catalog,
                     )
                     final_reply_text = plan.reply_text or ""
                     final_record = grading.to_dict()

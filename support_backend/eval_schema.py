@@ -9,6 +9,8 @@ import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
+from .assets_migration import resolve_active_corpus_dirs, resolve_active_presets_dirs
+from .filter_rules import FilterRuleCatalog
 from .filters import classify_message, is_reader_closing_ack
 from .knowledge import list_tier2_source_files
 from .presets import PresetCatalog, split_frontmatter
@@ -371,7 +373,10 @@ def _scan_corpus_headers(
 
     Returns ``(file_name, doc_title, section_title, source_url)`` tuples.
     """
-    files = list_tier2_source_files(corpus_dir, dynamic_corpus_dir=dynamic_corpus_dir)
+    active_corpus, active_dynamic = resolve_active_corpus_dirs(
+        corpus_dir, dynamic_corpus_dir
+    )
+    files = list_tier2_source_files(active_corpus, dynamic_corpus_dir=active_dynamic)
     entries: list[tuple[str, str, str, str]] = []
     for file_path in files:
         raw = file_path.read_text(encoding="utf-8")
@@ -413,8 +418,11 @@ def _scan_corpus_evidence(
 ) -> dict[tuple[str, str], tuple[str, str]]:
     """Index effective source sections as (source URL, normalized text)."""
     evidence: dict[tuple[str, str], tuple[str, str]] = {}
+    active_corpus, active_dynamic = resolve_active_corpus_dirs(
+        corpus_dir, dynamic_corpus_dir
+    )
     for file_path in list_tier2_source_files(
-        corpus_dir, dynamic_corpus_dir=dynamic_corpus_dir
+        active_corpus, dynamic_corpus_dir=active_dynamic
     ):
         meta, body = split_frontmatter(file_path.read_text(encoding="utf-8"))
         source_url = str(meta.get("source") or "").strip()
@@ -552,7 +560,10 @@ def validate_eval_cases(
     split_counts: dict[str, int] = {"dev": 0, "holdout": 0}
     category_counts: dict[str, int] = {}
 
-    preset_catalog = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
+    active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
+        corpus_dir, dynamic_presets_dir
+    )
+    preset_catalog = PresetCatalog.from_corpus_dirs(active_static_presets, active_dynamic_presets)
     valid_preset_ids = {p.preset_id for p in preset_catalog.presets}
 
     corpus_sections_by_file: dict[str, set[str]] = {}
@@ -666,6 +677,7 @@ def map_pipeline_outcome_to_action(
     active_case_status: str = "",
     text: str = "",
     require_decision_model: bool = False,
+    filter_rule_catalog: Any = None,
 ) -> tuple[str, bool]:
     """Map Filter/SupportResponder outputs to (canonical_action, is_infra_error)."""
     if stage_path in INFRA_ERROR_STAGE_PATHS:
@@ -682,7 +694,9 @@ def map_pipeline_outcome_to_action(
     if filter_category == "greeting":
         return "greeting", False
     if filter_category in {"invalid", "unsupported"}:
-        if active_case_status == "replied" and is_reader_closing_ack(text):
+        if active_case_status == "replied" and is_reader_closing_ack(
+            text, rule_catalog=filter_rule_catalog
+        ):
             return "case_ack_close", False
         return "ignore", False
 
@@ -773,6 +787,7 @@ def grade_case_outcome(
     require_decision_model: bool = False,
     decision_error_code: str = "",
     tier2_error_code: str = "",
+    filter_rule_catalog: Any = None,
 ) -> GradingResult:
     """Apply deterministic Step 6 grading gates with hard infra_error separation."""
     active_case_status = (
@@ -785,6 +800,7 @@ def grade_case_outcome(
         active_case_status=active_case_status,
         text=case.question,
         require_decision_model=require_decision_model,
+        filter_rule_catalog=filter_rule_catalog,
     )
     if is_infra:
         detail_parts = [
@@ -933,6 +949,7 @@ def run_deterministic_eval(
     corpus_dir: Path,
     dynamic_corpus_dir: Path | None = None,
     dynamic_presets_dir: Path | None = None,
+    filter_rule_catalog: Any = None,
 ) -> DeterministicEvalSummary:
     """Layer 1 (0 API calls): validate dataset, Filter guardrails, and Tier 1a exact aliases."""
     validation = validate_eval_cases(
@@ -941,7 +958,10 @@ def run_deterministic_eval(
         dynamic_corpus_dir=dynamic_corpus_dir,
         dynamic_presets_dir=dynamic_presets_dir,
     )
-    preset_catalog = PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
+    active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
+        corpus_dir, dynamic_presets_dir
+    )
+    preset_catalog = PresetCatalog.from_corpus_dirs(active_static_presets, active_dynamic_presets)
 
     filter_checked = 0
     filter_passed = 0
@@ -950,7 +970,12 @@ def run_deterministic_eval(
     failures: list[dict[str, Any]] = []
 
     for case in cases:
-        decision = classify_message(case.msg_type, case.question, case.event)
+        decision = classify_message(
+            case.msg_type,
+            case.question,
+            case.event,
+            rule_catalog=filter_rule_catalog,
+        )
         expected_filter = case.expected_filter_category
         if not expected_filter:
             if case.expected_action == "emergency":
@@ -959,7 +984,9 @@ def run_deterministic_eval(
                 expected_filter = "feedback"
             elif case.expected_action == "ignore":
                 expected_filter = "unsupported" if case.msg_type != "text" else "invalid"
-            elif case.expected_action == "case_ack_close" and is_reader_closing_ack(case.question):
+            elif case.expected_action == "case_ack_close" and is_reader_closing_ack(
+                case.question, rule_catalog=filter_rule_catalog
+            ):
                 expected_filter = "invalid"
             else:
                 expected_filter = "question"
@@ -1016,3 +1043,71 @@ def run_deterministic_eval(
         alias_passed=alias_passed,
         failures=tuple(failures),
     )
+
+
+def run_filter_regression_check(
+    cases_path: Path,
+    candidate_catalog: FilterRuleCatalog,
+    *,
+    categories: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Run millisecond deterministic filter regression checks against `cases_path`."""
+    path = Path(cases_path)
+    if not path.is_file():
+        return []
+    cases = load_eval_cases(path, split="all")
+    cat_filter: set[str] | None = None
+    if categories is not None:
+        cleaned = {str(item or "").strip().lower() for item in categories if str(item or "").strip()}
+        if cleaned:
+            cat_filter = cleaned
+
+    failures: list[dict[str, Any]] = []
+    for case in cases:
+        expected_filter = case.expected_filter_category
+        if not expected_filter:
+            if case.expected_action == "emergency":
+                expected_filter = "emergency"
+            elif case.expected_action == "feedback":
+                expected_filter = "feedback"
+            elif case.expected_action == "ignore":
+                expected_filter = "unsupported" if case.msg_type != "text" else "invalid"
+            elif case.expected_action == "case_ack_close" and is_reader_closing_ack(case.question):
+                expected_filter = "invalid"
+            else:
+                expected_filter = "question"
+
+        decision = classify_message(
+            case.msg_type,
+            case.question,
+            case.event,
+            rule_catalog=candidate_catalog,
+        )
+
+        if cat_filter is not None:
+            is_closing_ack_case = case.expected_action == "case_ack_close" or is_reader_closing_ack(
+                case.question
+            )
+            matched_scope = (
+                case.category.lower() in cat_filter
+                or expected_filter.lower() in cat_filter
+                or case.expected_action.lower() in cat_filter
+                or decision.category.lower() in cat_filter
+                or ("closing_ack" in cat_filter and is_closing_ack_case)
+            )
+            if not matched_scope:
+                continue
+
+        if decision.category != expected_filter:
+            failures.append(
+                {
+                    "case_id": case.case_id,
+                    "category": case.category,
+                    "question": case.question,
+                    "expected": expected_filter,
+                    "actual": decision.category,
+                    "reason": f"expected={expected_filter}, actual={decision.category} ({decision.reason})",
+                    "filter_reason": decision.reason,
+                }
+            )
+    return failures

@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, Mapping
 
+from .assets_migration import resolve_active_presets_dirs
 from .db import BatchSnapshot, FlushOutcome, SupportStore
 from .eval_export import export_eval_candidates
 from .eval_runner import (
@@ -33,6 +34,7 @@ from .eval_schema import (
     run_deterministic_eval,
     validate_eval_cases,
 )
+from .filter_rules import FilterRuleCatalog
 from .filters import classify_message
 from .llm_client import UnifiedModelRouter
 from .presets import PresetCatalog
@@ -118,6 +120,8 @@ class EvalWorkspace:
         dynamic_corpus_dir: Path | None = None,
         dynamic_cases_path: Path | None = None,
         dynamic_presets_dir: Path | None = None,
+        templates_dir: Path | None = None,
+        filters_dir: Path | None = None,
         runtime_index_dir: Path | None = None,
         db_path: Path | None = None,
         env_map: Mapping[str, str] | None = None,
@@ -131,6 +135,8 @@ class EvalWorkspace:
         self.dynamic_corpus_dir = Path(dynamic_corpus_dir) if dynamic_corpus_dir else None
         self.dynamic_cases_path = Path(dynamic_cases_path) if dynamic_cases_path else None
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir else None
+        self.templates_dir = Path(templates_dir) if templates_dir else None
+        self.filters_dir = Path(filters_dir) if filters_dir else None
         self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir else None
         self.db_path = Path(db_path) if db_path else None
         self._env_override = dict(env_map) if env_map is not None else None
@@ -165,6 +171,11 @@ class EvalWorkspace:
         if self._env_override is not None:
             return dict(self._env_override)
         return load_env_map(None)
+
+    def _load_active_filter_catalog(self) -> FilterRuleCatalog | None:
+        if self.filters_dir is not None and self.filters_dir.is_dir():
+            return FilterRuleCatalog.from_dir(self.filters_dir)
+        return None
 
     def _ensure_dirs(self) -> None:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -458,6 +469,7 @@ class EvalWorkspace:
                     corpus_dir=self.corpus_dir,
                     dynamic_corpus_dir=self.dynamic_corpus_dir,
                     dynamic_presets_dir=self.dynamic_presets_dir,
+                    filter_rule_catalog=self._load_active_filter_catalog(),
                 )
             report = summary.to_dict()
             report_id = self._save_report_with_meta(report, layer=layer, split=split)
@@ -573,6 +585,9 @@ class EvalWorkspace:
                             env=env_map,
                             dynamic_corpus_dir=self.dynamic_corpus_dir,
                             dynamic_presets_dir=self.dynamic_presets_dir,
+                            templates_dir=self.templates_dir,
+                            filters_dir=self.filters_dir,
+                            filter_rule_catalog=self._load_active_filter_catalog(),
                             concurrency=max(1, min(4, int(concurrency))),
                             retry_errors=max(0, min(2, int(retry_errors))),
                             request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
@@ -628,7 +643,13 @@ class EvalWorkspace:
     ) -> dict[str, Any]:
         """Run one isolated single-question sandbox trace (zero prod DB writes, zero WeChat sends)."""
         started = time.perf_counter()
-        decision = classify_message(msg_type, question, event)
+        active_filter_catalog = self._load_active_filter_catalog()
+        decision = classify_message(
+            msg_type,
+            question,
+            event,
+            rule_catalog=active_filter_catalog,
+        )
         active_fixture = fixture if fixture is not None else EvalFixture()
         base: dict[str, Any] = {
             "question": question,
@@ -658,8 +679,11 @@ class EvalWorkspace:
         env_map = self._active_env()
         with override_log_store(None):
             try:
-                preset_catalog = PresetCatalog.from_corpus_dirs(
+                active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
                     self.corpus_dir, self.dynamic_presets_dir
+                )
+                preset_catalog = PresetCatalog.from_corpus_dirs(
+                    active_static_presets, active_dynamic_presets
                 )
                 dc = decision_client
                 if dc is None and self.model_router is None:
@@ -674,7 +698,15 @@ class EvalWorkspace:
                     )
 
                 with tempfile.TemporaryDirectory(prefix="eval-sandbox-") as tmp:
-                    store = SupportStore(Path(tmp) / "sandbox.db", merge_enabled=False)
+                    store = SupportStore(
+                        Path(tmp) / "sandbox.db",
+                        merge_enabled=False,
+                        filter_rules_getter=(
+                            (lambda: active_filter_catalog)
+                            if active_filter_catalog is not None
+                            else None
+                        ),
+                    )
                     try:
                         account_id = "sandbox_acc"
                         reader_id = "sandbox_reader"
@@ -695,6 +727,9 @@ class EvalWorkspace:
                             corpus_dir=self.corpus_dir,
                             dynamic_corpus_dir=self.dynamic_corpus_dir,
                             dynamic_presets_dir=self.dynamic_presets_dir,
+                            templates_dir=self.templates_dir,
+                            filters_dir=self.filters_dir,
+                            filter_rule_catalog=active_filter_catalog,
                             runtime_index_dir=self.runtime_index_dir,
                         )
                         now = time.time()

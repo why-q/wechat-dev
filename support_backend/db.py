@@ -361,6 +361,7 @@ class SupportStore:
         context_media_window_seconds: float = DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
         replied_continuity_window_seconds: float = DEFAULT_AUTO_CLOSE_REPLIED_SECONDS,
         media_store: MediaStore | None = None,
+        filter_rules_getter: Callable[[], Any] | None = None,
     ) -> None:
         if quiet_seconds <= 0:
             raise ValueError("quiet_seconds must be positive")
@@ -384,6 +385,7 @@ class SupportStore:
         )
         self._clock = clock
         self._same_case_matcher = same_case_matcher
+        self._filter_rules_getter: Callable[[], Any] | None = filter_rules_getter
         self._lock = threading.RLock()
         self._wal_perms_checked = False
         self._maintenance_epoch: int = 0
@@ -400,6 +402,20 @@ class SupportStore:
         """Monotonic counter incremented on every history clear or backup restore."""
         with self._lock:
             return self._maintenance_epoch
+
+    def set_filter_rules_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Attach or clear a zero-arg callable returning the live FilterRuleCatalog."""
+        with self._lock:
+            self._filter_rules_getter = getter
+
+    def _get_filter_rule_catalog(self) -> Any:
+        getter = self._filter_rules_getter
+        if getter is None:
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
 
     def _open_connection(self) -> sqlite3.Connection:
         parent = self.db_path.parent
@@ -797,7 +813,11 @@ class SupportStore:
                 pending_media_wechat_id = ""
                 pending_media_pic_url = ""
 
-                if decision.category == "invalid" and reader_id and is_reader_closing_ack(content_raw):
+                if (
+                    decision.category == "invalid"
+                    and reader_id
+                    and is_reader_closing_ack(content_raw, rule_catalog=self._get_filter_rule_catalog())
+                ):
                     closed_ack_id = self._auto_close_replied_case_on_ack_locked(
                         account_id=account_id,
                         reader_id=reader_id,
@@ -1028,7 +1048,7 @@ class SupportStore:
                         staff_case_id = active_case_id
 
                 elif decision.category == "question" and reader_id:
-                    if is_reader_closing_ack(content_raw):
+                    if is_reader_closing_ack(content_raw, rule_catalog=self._get_filter_rule_catalog()):
                         closed_ack_id = self._auto_close_replied_case_on_ack_locked(
                             account_id=account_id,
                             reader_id=reader_id,
@@ -2142,7 +2162,15 @@ class SupportStore:
         if active_case_row is not None:
             case_dict = self._row_to_case(active_case_row).to_dict()
             case_dict["recent_messages_text"] = self._recent_case_messages_text_locked(int(active_case_row["case_id"]))
-            is_same, same_case_reason = self._same_case_matcher(merged_text, case_dict, now_epoch)
+            if self._same_case_matcher is _default_same_case_adapter:
+                is_same, same_case_reason = default_same_case_matcher(
+                    merged_text,
+                    case_dict,
+                    now_epoch=now_epoch,
+                    rule_catalog=self._get_filter_rule_catalog(),
+                )
+            else:
+                is_same, same_case_reason = self._same_case_matcher(merged_text, case_dict, now_epoch)
             if is_same:
                 matched_case_id = int(active_case_row["case_id"])
                 route_stage = "staff_case_appended"
@@ -2802,6 +2830,7 @@ class SupportStore:
                 case_dict,
                 now_epoch=now_epoch,
                 continuation_window_seconds=reopen_window_seconds,
+                rule_catalog=self._get_filter_rule_catalog(),
             )
         else:
             is_same, reason = self._same_case_matcher(merged_text, case_dict, now_epoch)
