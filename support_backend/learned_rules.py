@@ -133,9 +133,10 @@ def validate_exact_candidate(
     target_id: str,
     existing_preset_aliases: Mapping[str, str] | None = None,
     gray_enroll_keyword: str = "",
-    min_len: int = DEFAULT_LEARN_MIN_PATTERN_LEN,
-    max_len: int = DEFAULT_LEARN_MAX_PATTERN_LEN,
+    min_len: int | None = None,
+    max_len: int | None = None,
     filter_rule_catalog: Any = None,
+    policy_catalog: Any = None,
 ) -> tuple[bool, str, str]:
     """Run deterministic admission guardrails on a candidate exact phrase.
 
@@ -160,17 +161,46 @@ def validate_exact_candidate(
         return False, "contains_email", ""
     if _LONG_DIGITS_RE.search(text):
         return False, "contains_long_digits", ""
-    if _PERSONAL_CASE_RE.search(text):
-        return False, "personal_or_case_specific", ""
-    if _HARD_SAFETY_BLOCK_RE.search(text):
-        return False, "safety_keyword_blocked", ""
-    if clean_kind != "vague_complaint" and _INCIDENT_OR_ERROR_BLOCK_RE.search(text):
-        return False, "incident_or_error_blocked", ""
+
+    guardrails_cfg = policy_catalog.learned_guardrails if policy_catalog is not None else None
+    if guardrails_cfg is not None:
+        if guardrails_cfg.matches_personal_case(text):
+            return False, "personal_or_case_specific", ""
+        if guardrails_cfg.matches_hard_safety_block(text):
+            return False, "safety_keyword_blocked", ""
+        if clean_kind != "vague_complaint" and guardrails_cfg.matches_incident_or_error_block(text):
+            return False, "incident_or_error_blocked", ""
+    else:
+        if _PERSONAL_CASE_RE.search(text):
+            return False, "personal_or_case_specific", ""
+        if _HARD_SAFETY_BLOCK_RE.search(text):
+            return False, "safety_keyword_blocked", ""
+        if clean_kind != "vague_complaint" and _INCIDENT_OR_ERROR_BLOCK_RE.search(text):
+            return False, "incident_or_error_blocked", ""
+
+    eff_min_len = (
+        int(min_len)
+        if min_len is not None
+        else (
+            int(guardrails_cfg.min_pattern_len)
+            if guardrails_cfg is not None
+            else DEFAULT_LEARN_MIN_PATTERN_LEN
+        )
+    )
+    eff_max_len = (
+        int(max_len)
+        if max_len is not None
+        else (
+            int(guardrails_cfg.max_pattern_len)
+            if guardrails_cfg is not None
+            else DEFAULT_LEARN_MAX_PATTERN_LEN
+        )
+    )
 
     normalized = normalize_learned_pattern(text)
-    if len(normalized) < int(min_len):
+    if len(normalized) < eff_min_len:
         return False, "too_short", normalized
-    if len(normalized) > int(max_len):
+    if len(normalized) > eff_max_len:
         return False, "too_long", normalized
 
     enroll_norm = _normalize_keyword(gray_enroll_keyword)
@@ -205,12 +235,17 @@ def validate_exact_candidate(
     return True, "ok", normalized
 
 
-def validate_regex_pattern(pattern: str) -> tuple[bool, str]:
+def validate_regex_pattern(pattern: str, *, policy_catalog: Any = None) -> tuple[bool, str]:
     """Validate a human-approved regex rule: must be whole-message anchored, bounded, and safe."""
     raw = str(pattern or "").strip()
     if not raw:
         return False, "empty_pattern"
-    if len(raw) > DEFAULT_LEARN_MAX_REGEX_LEN:
+    max_regex_len = (
+        int(policy_catalog.learned_guardrails.max_regex_len)
+        if policy_catalog is not None
+        else DEFAULT_LEARN_MAX_REGEX_LEN
+    )
+    if len(raw) > max_regex_len:
         return False, "pattern_too_long"
     if "\n" in raw or "\r" in raw:
         return False, "multiline_pattern"

@@ -28,6 +28,8 @@ Environment=SUPPORT_DYNAMIC_PRESETS_DIR=/var/lib/private/wechat-relay/presets
 Environment=SUPPORT_SEED_ASSETS_DIR=/srv/wechat-relay/data/seed-assets
 Environment=SUPPORT_TEMPLATES_DIR=/var/lib/private/wechat-relay/templates
 Environment=SUPPORT_FILTERS_DIR=/var/lib/private/wechat-relay/filters
+Environment=SUPPORT_PROMPTS_DIR=/var/lib/private/wechat-relay/prompts
+Environment=SUPPORT_POLICIES_DIR=/var/lib/private/wechat-relay/policies
 Environment=SUPPORT_ARTICLES_DIR=/var/lib/private/wechat-relay/articles
 Environment=SUPPORT_EVAL_CASES_PATH=/srv/wechat-relay/data/eval/eval_cases.v1.jsonl
 Environment=SUPPORT_EVAL_DIR=/var/lib/private/wechat-relay/eval

@@ -74,7 +74,11 @@ CSV_FIELDNAMES: tuple[str, ...] = (
 )
 
 
-def redact_eval_text(text: str) -> tuple[str, tuple[str, ...]]:
+def redact_eval_text(
+    text: str,
+    *,
+    policy_catalog: Any = None,
+) -> tuple[str, tuple[str, ...]]:
     """Deterministically scrub PII while preserving STU library phone numbers.
 
     Returns ``(redacted_text, sorted_unique_tags)``.
@@ -104,6 +108,11 @@ def redact_eval_text(text: str) -> tuple[str, tuple[str, ...]]:
     while sentinel_base in working:
         sentinel_base += "X"
 
+    preserve_phone_regexes = (
+        policy_catalog.preset_and_redaction_guardrails.eval_preserve_phone_regexes
+        if policy_catalog is not None
+        else (_LIB_PHONE_RE,)
+    )
     stashed: dict[str, str] = {}
 
     def _stash_lib_phone(match: re.Match[str]) -> str:
@@ -111,7 +120,8 @@ def redact_eval_text(text: str) -> tuple[str, tuple[str, ...]]:
         stashed[token] = match.group(0)
         return token
 
-    working = _LIB_PHONE_RE.sub(_stash_lib_phone, working)
+    for rx in preserve_phone_regexes:
+        working = rx.sub(_stash_lib_phone, working)
     _apply(_LONG_ID_RE, "[REDACTED_ID]", "long_id")
 
     for token, original in stashed.items():
@@ -259,6 +269,7 @@ def export_eval_candidates(
     limit: int = 100,
     min_confidence_threshold: float = 0.75,
     now_epoch: float | None = None,
+    policy_catalog: Any = None,
 ) -> dict[str, Any]:
     """Read-only export of redacted, deduplicated evaluation candidates from SQLite."""
     if days <= 0:
@@ -292,7 +303,7 @@ def export_eval_candidates(
         cleaned = (raw_text or "").strip()
         if not cleaned:
             return
-        scrubbed, tags = redact_eval_text(cleaned)
+        scrubbed, tags = redact_eval_text(cleaned, policy_catalog=policy_catalog)
         scrubbed = scrubbed.strip()
         norm_key = normalize_match_text(scrubbed)
         if not norm_key:

@@ -32,7 +32,9 @@ from .learned_rules import export_learned_rules
 from .llm_client import UnifiedModelRouter
 from .model_config import ModelRegistry
 from .obsidian_cleaner import main as obsidian_cleaner_main
+from .policies import PolicyCatalog
 from .presets import export_dynamic_presets
+from .prompts import PromptCatalog
 from .rag_pipeline import export_dynamic_corpus
 
 
@@ -51,7 +53,7 @@ def _parse_categories_arg(raw_values: list[str] | None) -> list[str] | None:
 def _migrate_assets_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m support_backend migrate-assets",
-        description="Idempotently seed runtime Markdown assets (corpus, presets, templates, filters).",
+        description="Idempotently seed runtime Markdown assets (corpus, presets, templates, filters, prompts, policies).",
     )
     parser.add_argument(
         "--runtime-root",
@@ -69,7 +71,19 @@ def _migrate_assets_cli(argv: list[str]) -> int:
         "--seed-assets",
         type=Path,
         default=Path("data/seed-assets"),
-        help="Seed assets root directory containing templates/ and filters/ subdirs",
+        help="Seed assets root directory containing templates/, filters/, prompts/, and policies/ subdirs",
+    )
+    parser.add_argument(
+        "--prompts-dir",
+        type=Path,
+        default=None,
+        help="Optional target prompts directory (default: <runtime-root>/prompts)",
+    )
+    parser.add_argument(
+        "--policies-dir",
+        type=Path,
+        default=None,
+        help="Optional target policies directory (default: <runtime-root>/policies)",
     )
     parser.add_argument(
         "--db",
@@ -81,7 +95,7 @@ def _migrate_assets_cli(argv: list[str]) -> int:
         "--categories",
         nargs="+",
         default=None,
-        help="Optional asset categories subset (corpus, presets, templates, filters; comma or space separated)",
+        help="Optional asset categories subset (corpus, presets, templates, filters, prompts, policies; comma or space separated)",
     )
     parser.add_argument(
         "--dry-run",
@@ -100,6 +114,8 @@ def _migrate_assets_cli(argv: list[str]) -> int:
         report = migrate_runtime_assets(
             runtime_root=args.runtime_root,
             static_corpus_dir=args.static_corpus,
+            prompts_dir=args.prompts_dir,
+            policies_dir=args.policies_dir,
             seed_assets_dir=args.seed_assets,
             db_path=db_path,
             categories=cats,
@@ -134,7 +150,7 @@ def _migrate_assets_cli(argv: list[str]) -> int:
 def _export_assets_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m support_backend export-assets",
-        description="Export runtime Markdown assets cleanly into <to>/{corpus,presets,templates,filters}.",
+        description="Export runtime Markdown assets cleanly into <to>/{corpus,presets,templates,filters,prompts,policies}.",
     )
     parser.add_argument(
         "--runtime-root",
@@ -150,10 +166,22 @@ def _export_assets_cli(argv: list[str]) -> int:
         help="Target export root directory",
     )
     parser.add_argument(
+        "--prompts-dir",
+        type=Path,
+        default=None,
+        help="Optional runtime prompts directory (default: <runtime-root>/prompts)",
+    )
+    parser.add_argument(
+        "--policies-dir",
+        type=Path,
+        default=None,
+        help="Optional runtime policies directory (default: <runtime-root>/policies)",
+    )
+    parser.add_argument(
         "--categories",
         nargs="+",
         default=None,
-        help="Optional asset categories subset (corpus, presets, templates, filters; comma or space separated)",
+        help="Optional asset categories subset (corpus, presets, templates, filters, prompts, policies; comma or space separated)",
     )
     parser.add_argument(
         "--json",
@@ -166,6 +194,8 @@ def _export_assets_cli(argv: list[str]) -> int:
         exported = export_runtime_assets(
             runtime_root=args.runtime_root,
             target_dir=args.target_dir,
+            prompts_dir=args.prompts_dir,
+            policies_dir=args.policies_dir,
             categories=cats,
         )
     except ValueError as exc:
@@ -376,6 +406,18 @@ def _eval_cli(argv: list[str]) -> int:
         help="Optional runtime dynamic filters directory (default: SUPPORT_FILTERS_DIR)",
     )
     parser.add_argument(
+        "--prompts-dir",
+        type=Path,
+        default=None,
+        help="Optional runtime dynamic prompts directory (default: SUPPORT_PROMPTS_DIR)",
+    )
+    parser.add_argument(
+        "--policies-dir",
+        type=Path,
+        default=None,
+        help="Optional runtime dynamic policies directory (default: SUPPORT_POLICIES_DIR)",
+    )
+    parser.add_argument(
         "--index-dir",
         type=Path,
         default=None,
@@ -461,6 +503,8 @@ def _eval_cli(argv: list[str]) -> int:
             "SUPPORT_DYNAMIC_CORPUS_DIR",
             "SUPPORT_DYNAMIC_PRESETS_DIR",
             "SUPPORT_FILTERS_DIR",
+            "SUPPORT_PROMPTS_DIR",
+            "SUPPORT_POLICIES_DIR",
             "SUPPORT_RUNTIME_INDEX_DIR",
             "SUPPORT_INDEX_DIR",
         )
@@ -502,6 +546,20 @@ def _eval_cli(argv: list[str]) -> int:
     filter_rule_catalog = (
         FilterRuleCatalog.from_dir(filters_dir)
         if filters_dir is not None and filters_dir.is_dir()
+        else None
+    )
+    prompts_dir_raw = env_map.get("SUPPORT_PROMPTS_DIR", "").strip()
+    prompts_dir = args.prompts_dir or (Path(prompts_dir_raw) if prompts_dir_raw else None)
+    prompt_catalog = (
+        PromptCatalog.from_dir(prompts_dir)
+        if prompts_dir is not None and prompts_dir.is_dir()
+        else None
+    )
+    policies_dir_raw = env_map.get("SUPPORT_POLICIES_DIR", "").strip()
+    policies_dir = args.policies_dir or (Path(policies_dir_raw) if policies_dir_raw else None)
+    policy_catalog = (
+        PolicyCatalog.from_dir(policies_dir)
+        if policies_dir is not None and policies_dir.is_dir()
         else None
     )
     runtime_index_raw = env_map.get("SUPPORT_RUNTIME_INDEX_DIR", "").strip()
@@ -581,7 +639,11 @@ def _eval_cli(argv: list[str]) -> int:
             dynamic_corpus_dir=dynamic_corpus_dir,
             dynamic_presets_dir=dynamic_presets_dir,
             filters_dir=filters_dir,
+            prompts_dir=prompts_dir,
+            policies_dir=policies_dir,
             filter_rule_catalog=filter_rule_catalog,
+            prompt_catalog=prompt_catalog,
+            policy_catalog=policy_catalog,
             concurrency=args.concurrency,
             retry_errors=args.retry_errors,
             request_delay_seconds=args.delay,
@@ -618,7 +680,7 @@ commands:
   eval                   Run Step 6 layered evaluation (deterministic / retrieval / e2e)
   export-corpus          Export runtime dynamic corpus overlay files to Git corpus directory
   export-presets         Export runtime dynamic presets to Git corpus directory
-  migrate-assets         Idempotently seed runtime Markdown assets (corpus/presets/templates/filters)
+  migrate-assets         Idempotently seed runtime Markdown assets (corpus/presets/templates/filters/prompts/policies)
   export-assets          Export runtime Markdown assets cleanly to a target directory
   export-learned-rules   Write back active learned routing rules to 1.*.md aliases & lexicon JSON
   clean-obsidian         Clean Obsidian clipper markdown files into corpus format

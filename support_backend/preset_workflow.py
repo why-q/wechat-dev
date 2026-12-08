@@ -254,7 +254,9 @@ def _is_official_library_email(email: str) -> bool:
     return False
 
 
-def _strip_allowed_public_tokens(text: str) -> str:
+def _strip_allowed_public_tokens(text: str, *, policy_catalog: Any = None) -> str:
+    if policy_catalog is not None:
+        return policy_catalog.preset_and_redaction_guardrails.strip_allowed_public_tokens(text)
     cleaned = _URL_RE.sub(" ", text)
     cleaned = _LIB_PHONE_AREA_RE.sub(" ", cleaned)
     cleaned = _LIB_PHONE_LOCAL_RE.sub(" ", cleaned)
@@ -287,6 +289,7 @@ def deterministic_preset_guardrails(
     applicability: str,
     body: str,
     catalog: PresetCatalog,
+    policy_catalog: Any = None,
 ) -> list[str]:
     """Run deterministic format, collision, and PII/one-off leakage guardrails."""
     reasons: list[str] = []
@@ -349,7 +352,7 @@ def deterministic_preset_guardrails(
         reasons.append("至少需要 1 个有效触发别名（aliases）。")
 
     all_text = "\n".join([clean_title, *cleaned_aliases, clean_applicability, clean_body])
-    stripped_for_pii = _strip_allowed_public_tokens(all_text)
+    stripped_for_pii = _strip_allowed_public_tokens(all_text, policy_catalog=policy_catalog)
 
     if _MOBILE_PHONE_RE.search(stripped_for_pii):
         reasons.append("检测到疑似个人手机号，请脱敏删除后再提交。")
@@ -361,7 +364,12 @@ def deterministic_preset_guardrails(
     if _LONG_DIGITS_RE.search(without_mobile):
         reasons.append("检测到疑似学号、借阅证号、图书条码或证件号（8-18 位连续数字），请脱敏删除。")
 
-    matched_phrases = [phrase for phrase in _ONE_OFF_PHRASES if phrase in all_text]
+    one_off_phrases = (
+        policy_catalog.preset_and_redaction_guardrails.one_off_phrases
+        if policy_catalog is not None
+        else _ONE_OFF_PHRASES
+    )
+    matched_phrases = [phrase for phrase in one_off_phrases if phrase in all_text]
     if matched_phrases:
         reasons.append(
             "检测到一次性人工个案处理措辞（" + "、".join(matched_phrases) + "），请改写为通用规则说明。"
@@ -429,6 +437,8 @@ def generate_preset_proposal(
     staff_reply: str,
     catalog: PresetCatalog,
     llm_fn: Callable[[str, str], dict[str, Any]] | None = None,
+    prompt_catalog: Any = None,
+    policy_catalog: Any = None,
 ) -> PresetDraftProposal:
     """Use LLM (or safe fallback) to generalize a staff reply into a create/merge `1.` preset proposal."""
     caller = llm_fn
@@ -438,7 +448,7 @@ def generate_preset_proposal(
             return _build_fallback_proposal(question, staff_reply, catalog)
         caller = client.complete_json
 
-    system_prompt = (
+    default_system_prompt = (
         "你是汕头大学图书馆客服知识库整理专家，负责将馆员对读者的具体答复转换为可复用的 `1.` 标准固定答案模板。\n"
         "严格要求：\n"
         "1. 必须彻底去除所有个人隐私信息与个案细节（姓名、学号、借阅证号、手机号、邮箱、具体图书条码、一次性人工处理措辞如「已帮您」「刚为您」等），改写为面向全体读者的通用规则与操作指南。\n"
@@ -448,6 +458,12 @@ def generate_preset_proposal(
         "5. applicability 必须清晰界定适用场景与排除边界（至少 8 个字符）。\n"
         "6. 仅输出严格 JSON 对象，包含字段：mode, target_preset_id, preset_id, title, aliases, applicability, body, note。"
     )
+    custom_prompt = (
+        prompt_catalog.get_prompt_text("preset_draft_generate")
+        if prompt_catalog is not None
+        else ""
+    )
+    system_prompt = custom_prompt or default_system_prompt
     user_payload = {
         "reader_question": question.strip(),
         "staff_reply": staff_reply.strip(),
@@ -511,6 +527,8 @@ def evaluate_and_generate_preset_proposal(
     staff_reply: str,
     catalog: PresetCatalog,
     llm_fn: LlmJsonFn | None = None,
+    prompt_catalog: Any = None,
+    policy_catalog: Any = None,
 ) -> PresetDraftProposal | None:
     """Automatically judge whether a librarian reply can become a reusable `1.` preset and generate a draft.
 
@@ -522,7 +540,7 @@ def evaluate_and_generate_preset_proposal(
     if len(clean_r) < 12:
         return None
 
-    system_prompt = (
+    default_system_prompt = (
         "你是高校图书馆知识库筛选与模板整理专家。你需要先判断一轮「读者提问 + 馆员回复」"
         "是否包含可复用的公共图书馆规则、服务流程或通用指引，决定是否值得沉淀为 `1.` 标准问答模板。\n"
         "如果只是纯个案处理（如单独查某人账号/罚款/特例放行/已帮您处理）、纯礼貌寒暄、或信息太少无法形成通用答案，"
@@ -534,6 +552,12 @@ def evaluate_and_generate_preset_proposal(
         '"mode": "create"|"merge", "target_preset_id": "...", "preset_id": "...", '
         '"title": "...", "aliases": ["..."], "applicability": "...", "body": "...", "note": "..."}'
     )
+    custom_prompt = (
+        prompt_catalog.get_prompt_text("preset_auto_scan")
+        if prompt_catalog is not None
+        else ""
+    )
+    system_prompt = custom_prompt or default_system_prompt
     user_payload = {
         "reader_question": clean_q,
         "staff_reply": clean_r,
@@ -569,6 +593,8 @@ def evaluate_and_generate_preset_proposal(
         staff_reply=clean_r,
         catalog=catalog,
         llm_fn=lambda _s, _u: raw,
+        prompt_catalog=prompt_catalog,
+        policy_catalog=policy_catalog,
     )
 
 
@@ -599,6 +625,8 @@ def maybe_scan_preset_draft(
     note_suffix: str = "",
     llm_fn: LlmJsonFn | None = None,
     cancel_event: threading.Event | None = None,
+    prompt_catalog: Any = None,
+    policy_catalog: Any = None,
 ) -> bool:
     """Evaluate one 问答轮次 and, when reusable, persist a ``1.`` preset draft.
 
@@ -645,6 +673,8 @@ def maybe_scan_preset_draft(
             staff_reply=staff_reply,
             catalog=catalog,
             llm_fn=llm_fn,
+            prompt_catalog=prompt_catalog,
+            policy_catalog=policy_catalog,
         )
         if proposal is None or (cancel_event is not None and cancel_event.is_set()):
             return False
@@ -687,6 +717,8 @@ def audit_preset_for_publish(
     catalog: PresetCatalog,
     revision_note: str = "",
     llm_fn: Callable[[str, str], dict[str, Any]] | None = None,
+    prompt_catalog: Any = None,
+    policy_catalog: Any = None,
 ) -> PresetAuditResult:
     """Two-stage publish gate: deterministic guardrails + fail-closed independent AI review."""
     deterministic_reasons = deterministic_preset_guardrails(
@@ -698,6 +730,7 @@ def audit_preset_for_publish(
         applicability=applicability,
         body=body,
         catalog=catalog,
+        policy_catalog=policy_catalog,
     )
     if deterministic_reasons:
         return PresetAuditResult(
@@ -729,7 +762,7 @@ def audit_preset_for_publish(
     )
     existing_target = catalog.get_by_id(clean_target_id) if clean_mode == "merge" else None
 
-    system_prompt = (
+    default_system_prompt = (
         "你是汕头大学图书馆客服知识库独立终审员，对即将发布上线的 `1.` 固定答案模板执行严格上线前安全与质量审查。\n"
         "必须逐项核查以下 4 点，只要存在任何问题就必须判定 passed=false：\n"
         "1. 隐私与个案残留：检查 candidate 的 title、aliases、applicability、body 是否仍包含任何个人姓名、学号、借阅证号、联系方式、具体册次/条码、一次性特例承诺、或仅供馆员内部查看的备注。\n"
@@ -742,6 +775,12 @@ def audit_preset_for_publish(
         "仅输出严格 JSON 对象："
         '{"passed": true/false, "reasons": ["具体驳回原因"], "suggestion": "修改建议", "suggested_mode": "", "suggested_target_id": ""}。'
     )
+    custom_prompt = (
+        prompt_catalog.get_prompt_text("preset_dual_audit")
+        if prompt_catalog is not None
+        else ""
+    )
+    system_prompt = custom_prompt or default_system_prompt
     user_payload: dict[str, Any] = {
         "candidate": {
             "mode": clean_mode,

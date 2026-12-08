@@ -13,7 +13,7 @@ import re
 import shutil
 import tempfile
 import threading
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
 from .model_config import CHAT_COMPATIBLE_PROTOCOLS, ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
@@ -756,6 +756,9 @@ def build_tier2_index(
     return doc_files, len(nodes)
 
 
+_CITATION_PLACEHOLDER_RE = re.compile(r"\{source_url\}|\{section_title\}")
+
+
 def format_grounded_answer(
     *,
     answer: str,
@@ -763,6 +766,9 @@ def format_grounded_answer(
     source_url: str,
     section_title: str,
     long_threshold: int = DEFAULT_LONG_ANSWER_CHARS,
+    site_branding: Any = None,
+    long_citation_with_section: str = "",
+    long_citation_url_only: str = "",
 ) -> tuple[str, bool]:
     """Apply short/long length rule with exact citation footer from metadata."""
     clean_answer = strip_model_urls(answer)
@@ -770,12 +776,35 @@ def format_grounded_answer(
     if len(clean_answer) <= long_threshold:
         return clean_answer, False
 
-    if source_url and section_title:
-        footer = f"具体请参考 {source_url} 下的「{section_title}」节。"
+    clean_url = str(source_url or "").strip()
+    clean_section = str(section_title or "").strip()
+    if not clean_url:
+        return clean_short, True
+
+    if site_branding is not None and callable(getattr(site_branding, "format_long_citation", None)):
+        footer = str(site_branding.format_long_citation(clean_url, clean_section) or "").strip()
+        if footer:
+            return f"{clean_short}\n\n{footer}", True
+        return clean_short, True
+
+    if clean_section:
+        if isinstance(long_citation_with_section, str) and long_citation_with_section.strip():
+            replacements = {
+                "{source_url}": clean_url,
+                "{section_title}": clean_section,
+            }
+            footer = _CITATION_PLACEHOLDER_RE.sub(
+                lambda m: replacements[m.group(0)],
+                long_citation_with_section.strip(),
+            )
+            return f"{clean_short}\n\n{footer}", True
+        footer = f"具体请参考 {clean_url} 下的「{clean_section}」节。"
         return f"{clean_short}\n\n{footer}", True
-    if source_url:
-        return f"{clean_short}\n\n具体请参考 {source_url} 。", True
-    return clean_short, True
+
+    if isinstance(long_citation_url_only, str) and long_citation_url_only.strip():
+        footer = long_citation_url_only.strip().replace("{source_url}", clean_url)
+        return f"{clean_short}\n\n{footer}", True
+    return f"{clean_short}\n\n具体请参考 {clean_url} 。", True
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -816,11 +845,15 @@ class Tier2KnowledgeResponder:
         long_threshold: int = DEFAULT_LONG_ANSWER_CHARS,
         timeout_seconds: float = DEFAULT_RAG_TIMEOUT_SECONDS,
         model_router: UnifiedModelRouter | None = None,
+        prompt_catalog_getter: Callable[[], Any] | None = None,
+        policy_catalog_getter: Callable[[], Any] | None = None,
     ) -> None:
         env_map = os.environ if env is None else env
         self._env: dict[str, str] | None = dict(env) if env is not None else None
         self._timeout_seconds = float(timeout_seconds)
         self._model_router = model_router
+        self._prompt_catalog_getter = prompt_catalog_getter
+        self._policy_catalog_getter = policy_catalog_getter
         config = _resolve_knowledge_config(
             env_map,
             model_router=model_router,
@@ -891,6 +924,19 @@ class Tier2KnowledgeResponder:
         self._index: Any = index if _is_real_index(index) else None
         self._retriever = retriever
         self._llm = llm
+
+    def set_asset_getters(
+        self,
+        *,
+        prompt_catalog_getter: Callable[[], Any] | None = None,
+        policy_catalog_getter: Callable[[], Any] | None = None,
+    ) -> None:
+        """Attach or refresh dynamic PromptCatalog / PolicyCatalog getters."""
+        with self._lock:
+            if prompt_catalog_getter is not None:
+                self._prompt_catalog_getter = prompt_catalog_getter
+            if policy_catalog_getter is not None:
+                self._policy_catalog_getter = policy_catalog_getter
 
     def close(self) -> None:
         """Close any legacy httpx.Client instances created for non-router OpenAILike clients."""
@@ -1161,13 +1207,24 @@ class Tier2KnowledgeResponder:
             body = node.get_content().strip()
             context_blocks.append(f"Source [{idx}] ({doc_title} / {section}):\n{body}")
 
-        prompt = self._build_synthesis_prompt(
-            question=question.strip(),
-            clarification_context=clarification_context.strip(),
-            context_text="\n\n".join(context_blocks),
-            source_count=len(selected),
-            allow_clarify=allow_clarify,
-        )
+        prompt_getter = getattr(self, "_prompt_catalog_getter", None)
+        prompt_cat = prompt_getter() if callable(prompt_getter) else None
+        if prompt_cat is not None and callable(getattr(prompt_cat, "render_tier2_synthesis", None)):
+            prompt = prompt_cat.render_tier2_synthesis(
+                question=question.strip(),
+                clarification_context=clarification_context.strip(),
+                context_text="\n\n".join(context_blocks),
+                source_count=len(selected),
+                allow_clarify=allow_clarify,
+            )
+        else:
+            prompt = self._build_synthesis_prompt(
+                question=question.strip(),
+                clarification_context=clarification_context.strip(),
+                context_text="\n\n".join(context_blocks),
+                source_count=len(selected),
+                allow_clarify=allow_clarify,
+            )
         raw_content: Any = ""
         if router is None:
             try:
@@ -1306,12 +1363,16 @@ class Tier2KnowledgeResponder:
         if not answer_text and not short_conclusion:
             return _finish_synthesized(Tier2Result(outcome="unsupported"))
 
+        policy_getter = getattr(self, "_policy_catalog_getter", None)
+        policy_cat = policy_getter() if callable(policy_getter) else None
+        site_branding = getattr(policy_cat, "site_branding", None) if policy_cat is not None else None
         formatted, is_long = format_grounded_answer(
             answer=answer_text or short_conclusion,
             short_conclusion=short_conclusion or answer_text,
             source_url=source_url,
             section_title=section_title,
             long_threshold=self.long_threshold,
+            site_branding=site_branding,
         )
         if not formatted.strip():
             return _finish_synthesized(Tier2Result(outcome="unsupported"))

@@ -37,7 +37,9 @@ from .eval_schema import (
 from .filter_rules import FilterRuleCatalog
 from .filters import classify_message
 from .llm_client import UnifiedModelRouter
+from .policies import PolicyCatalog
 from .presets import PresetCatalog
+from .prompts import PromptCatalog
 from .responder import SupportResponder
 from .runtime_logs import override_log_store
 from .shared import atomic_write_text
@@ -122,6 +124,8 @@ class EvalWorkspace:
         dynamic_presets_dir: Path | None = None,
         templates_dir: Path | None = None,
         filters_dir: Path | None = None,
+        prompts_dir: Path | None = None,
+        policies_dir: Path | None = None,
         runtime_index_dir: Path | None = None,
         db_path: Path | None = None,
         env_map: Mapping[str, str] | None = None,
@@ -137,6 +141,8 @@ class EvalWorkspace:
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir else None
         self.templates_dir = Path(templates_dir) if templates_dir else None
         self.filters_dir = Path(filters_dir) if filters_dir else None
+        self.prompts_dir = Path(prompts_dir) if prompts_dir else None
+        self.policies_dir = Path(policies_dir) if policies_dir else None
         self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir else None
         self.db_path = Path(db_path) if db_path else None
         self._env_override = dict(env_map) if env_map is not None else None
@@ -175,6 +181,16 @@ class EvalWorkspace:
     def _load_active_filter_catalog(self) -> FilterRuleCatalog | None:
         if self.filters_dir is not None and self.filters_dir.is_dir():
             return FilterRuleCatalog.from_dir(self.filters_dir)
+        return None
+
+    def _load_active_prompt_catalog(self) -> PromptCatalog | None:
+        if self.prompts_dir is not None and self.prompts_dir.is_dir():
+            return PromptCatalog.from_dir(self.prompts_dir)
+        return None
+
+    def _load_active_policy_catalog(self) -> PolicyCatalog | None:
+        if self.policies_dir is not None and self.policies_dir.is_dir():
+            return PolicyCatalog.from_dir(self.policies_dir)
         return None
 
     def _ensure_dirs(self) -> None:
@@ -587,7 +603,11 @@ class EvalWorkspace:
                             dynamic_presets_dir=self.dynamic_presets_dir,
                             templates_dir=self.templates_dir,
                             filters_dir=self.filters_dir,
+                            prompts_dir=self.prompts_dir,
+                            policies_dir=self.policies_dir,
                             filter_rule_catalog=self._load_active_filter_catalog(),
+                            prompt_catalog=self._load_active_prompt_catalog(),
+                            policy_catalog=self._load_active_policy_catalog(),
                             concurrency=max(1, min(4, int(concurrency))),
                             retry_errors=max(0, min(2, int(retry_errors))),
                             request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
@@ -685,6 +705,8 @@ class EvalWorkspace:
                 preset_catalog = PresetCatalog.from_corpus_dirs(
                     active_static_presets, active_dynamic_presets
                 )
+                active_prompt_catalog = self._load_active_prompt_catalog()
+                active_policy_catalog = self._load_active_policy_catalog()
                 dc = decision_client
                 if dc is None and self.model_router is None:
                     dc = _maybe_build_decision_client(env_map)
@@ -695,6 +717,16 @@ class EvalWorkspace:
                         index_dir=active_idx,
                         env=env_map,
                         model_router=self.model_router,
+                        prompt_catalog_getter=(
+                            (lambda: active_prompt_catalog)
+                            if active_prompt_catalog is not None
+                            else None
+                        ),
+                        policy_catalog_getter=(
+                            (lambda: active_policy_catalog)
+                            if active_policy_catalog is not None
+                            else None
+                        ),
                     )
 
                 with tempfile.TemporaryDirectory(prefix="eval-sandbox-") as tmp:
@@ -729,7 +761,11 @@ class EvalWorkspace:
                             dynamic_presets_dir=self.dynamic_presets_dir,
                             templates_dir=self.templates_dir,
                             filters_dir=self.filters_dir,
+                            prompts_dir=self.prompts_dir,
+                            policies_dir=self.policies_dir,
                             filter_rule_catalog=active_filter_catalog,
+                            prompt_catalog=active_prompt_catalog,
+                            policy_catalog=active_policy_catalog,
                             runtime_index_dir=self.runtime_index_dir,
                         )
                         now = time.time()
@@ -795,6 +831,7 @@ class EvalWorkspace:
             days=max(1, min(90, int(days))),
             limit=max(1, min(300, int(limit))),
             min_confidence_threshold=max(0.0, min(1.0, float(min_confidence))),
+            policy_catalog=self._load_active_policy_catalog(),
         )
 
     def load_cached_candidates(self) -> list[dict[str, Any]]:

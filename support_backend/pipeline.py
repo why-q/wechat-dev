@@ -300,7 +300,9 @@ class SupportPipeline:
                 reload_names.append("reload_templates")
             else:
                 reload_names.append("reload_builtin_templates")
-            reload_names.extend(("reload_filter_rules", "reload_presets"))
+            reload_names.extend(
+                ("reload_filter_rules", "reload_prompts", "reload_policies", "reload_presets")
+            )
             for reload_name in reload_names:
                 reload_fn = getattr(self.responder, reload_name, None)
                 if callable(reload_fn):

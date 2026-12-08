@@ -1403,12 +1403,16 @@ _FORWARD_FALLBACK_MAX_RETRIES = 3
 _FORWARD_FAIL_TRACKER_MAX_SIZE = 500
 _FORWARD_FAIL_TRACKER_LOCK = threading.Lock()
 _FORWARD_FAIL_COUNTS: OrderedDict[str, int] = OrderedDict()
-_FORWARD_MAINTENANCE_FALLBACK_REPLY = (
+_DEFAULT_FORWARD_MAINTENANCE_FALLBACK_REPLY = (
     "抱歉，图书馆智能客服系统当前正在维护或网络波动，暂时无法处理您的消息。\n"
     "请稍后重试，或直接致电人工咨询：\n"
     "• 咨询台：0754-8650 3247（服务时间：8:15–11:45、14:30–17:00，节假日及寒暑假除外）\n"
     "• 桑浦山校区总服务台：0754-8650 2958\n"
     "• 东海岸校区服务台：0754-8650 2999"
+)
+_FORWARD_MAINTENANCE_FALLBACK_REPLY = (
+    os.environ.get("WECHAT_MAINTENANCE_FALLBACK_REPLY", "").strip()
+    or _DEFAULT_FORWARD_MAINTENANCE_FALLBACK_REPLY
 )
 
 
@@ -1434,9 +1438,13 @@ def _clear_forward_failure(message_id: str) -> None:
 
 
 async def _send_forward_maintenance_reply(to_user: str) -> None:
+    reply_text = (
+        os.environ.get("WECHAT_MAINTENANCE_FALLBACK_REPLY", "").strip()
+        or _FORWARD_MAINTENANCE_FALLBACK_REPLY
+    )
     try:
         sent = await asyncio.to_thread(
-            _send_customer_message, to_user, _FORWARD_MAINTENANCE_FALLBACK_REPLY
+            _send_customer_message, to_user, reply_text
         )
     except Exception as exc:
         _LOGGER.warning(

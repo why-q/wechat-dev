@@ -57,9 +57,34 @@ _BOLD_COLON_SPACE_RE = re.compile(r"\*\*\s+([：:])")
 _CJK_INTER_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 
 # Editorial credits footer & Clipper chrome
+_KNOWN_CREDIT_ROLES = frozenset(
+    {
+        "文案",
+        "排版",
+        "编辑",
+        "责编",
+        "美编",
+        "摄影",
+        "图源",
+        "图片",
+        "素材",
+        "来源",
+        "审校",
+        "校对",
+        "初审",
+        "复审",
+        "终审",
+        "审核",
+        "供稿",
+        "撰稿",
+        "统筹",
+        "监制",
+    }
+)
 _EDITORIAL_CREDIT_RE = re.compile(
     r"^(?P<role>文案|排版|编辑|责编|美编|摄影|图源|图片|素材|来源|审校|校对|初审|复审|终审|审核|供稿|撰稿|统筹|监制)\s*(?P<sep>[|｜:：])\s*(?P<value>.*)$"
 )
+_CUSTOM_CREDIT_SPLIT_RE = re.compile(r"^(?P<role>[^|｜:：\s]{1,16})\s*(?P<sep>[|｜:：])\s*(?P<value>.*)$")
 _UNAMBIGUOUS_CREDIT_ROLES = frozenset(
     {
         "文案",
@@ -183,10 +208,18 @@ def _split_obsidian_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
     return (parsed if isinstance(parsed, dict) else {}), body
 
 
-def _parse_editorial_credit(line: str) -> tuple[str, str, str] | None:
+def _parse_editorial_credit(
+    line: str,
+    *,
+    allowed_roles: frozenset[str] | None = None,
+) -> tuple[str, str, str] | None:
     """Parse a short WeChat editorial credit line (rejecting prose sentences)."""
     plain = line.strip().strip("*_~` ")
     match = _EDITORIAL_CREDIT_RE.match(plain)
+    if match is None and allowed_roles is not None:
+        custom_match = _CUSTOM_CREDIT_SPLIT_RE.match(plain)
+        if custom_match is not None and custom_match.group("role") in allowed_roles:
+            match = custom_match
     if match is None:
         return None
     role = match.group("role")
@@ -197,13 +230,15 @@ def _parse_editorial_credit(line: str) -> tuple[str, str, str] | None:
     return role, sep, value
 
 
-def _is_clipper_chrome(line: str) -> bool:
+def _is_clipper_chrome(line: str, *, cleaning_cfg: Any = None) -> bool:
     stripped = line.strip()
     if not stripped:
         return False
     if _is_wechat_chrome_text(stripped):
         return True
     plain = stripped.strip("*_~` ")
+    if cleaning_cfg is not None:
+        return bool(cleaning_cfg.is_chrome_line(plain))
     return any(pattern.match(plain) for pattern in _CLIPPER_CHROME_PATTERNS)
 
 
@@ -227,8 +262,26 @@ def clean_obsidian_clipper_markdown(
     raw_md: str,
     *,
     fallback_title: str = "",
+    policy_catalog: Any = None,
 ) -> CleanedObsidianArticle:
     """Clean an Obsidian Web Clipper Markdown file exported from WeChat."""
+    cleaning_cfg = policy_catalog.article_cleaning_rules if policy_catalog is not None else None
+    unambiguous_credit_roles = (
+        cleaning_cfg.unambiguous_credit_roles
+        if cleaning_cfg is not None
+        else _UNAMBIGUOUS_CREDIT_ROLES
+    )
+    plain_list_headings = (
+        cleaning_cfg.plain_list_headings
+        if cleaning_cfg is not None
+        else _PLAIN_LIST_HEADINGS
+    )
+    excluded_headings = (
+        cleaning_cfg.excluded_pseudo_headings
+        if cleaning_cfg is not None
+        else None
+    )
+
     fm, raw_body = _split_obsidian_frontmatter(raw_md)
 
     title = _stringify_yaml_scalar(fm.get("title")) or _stringify_yaml_scalar(fallback_title)
@@ -277,17 +330,20 @@ def clean_obsidian_clipper_markdown(
                 removed_chrome_lines += 1
                 continue
 
-        if _is_clipper_chrome(stripped):
+        if _is_clipper_chrome(stripped, cleaning_cfg=cleaning_cfg):
             removed_chrome_lines += 1
             continue
         if _EMPTY_EMPHASIS_LINE_RE.match(stripped) and stripped not in {"---", "***", "___"}:
             removed_chrome_lines += 1
             continue
         if seen_byline and not seen_body:
-            header_credit = _parse_editorial_credit(stripped)
+            header_credit = _parse_editorial_credit(
+                stripped,
+                allowed_roles=unambiguous_credit_roles,
+            )
             if header_credit is not None:
                 role, sep, _ = header_credit
-                if sep in {"|", "｜"} or role in _UNAMBIGUOUS_CREDIT_ROLES:
+                if sep in {"|", "｜"} or role in unambiguous_credit_roles:
                     removed_chrome_lines += 1
                     continue
         seen_body = True
@@ -300,13 +356,13 @@ def clean_obsidian_clipper_markdown(
         stripped = cleaned_lines[rev_idx].strip()
         if not stripped:
             continue
-        credit = _parse_editorial_credit(stripped)
+        credit = _parse_editorial_credit(stripped, allowed_roles=unambiguous_credit_roles)
         if credit is None:
             break
         role, sep, _ = credit
         trailing_credits.append((rev_idx, role, sep))
     if trailing_credits and any(
-        sep in {"|", "｜"} or role in _UNAMBIGUOUS_CREDIT_ROLES
+        sep in {"|", "｜"} or role in unambiguous_credit_roles
         for _, role, sep in trailing_credits
     ):
         for rev_idx, _, _ in trailing_credits:
@@ -385,9 +441,18 @@ def clean_obsidian_clipper_markdown(
         if paren_match and next_line:
             heading_text = _CJK_INTER_SPACE_RE.sub("", paren_match.group(1).strip())
             paren_text = paren_match.group(2).strip()
+            is_casual_filler = (
+                cleaning_cfg.is_casual_paren_filler(paren_text)
+                if cleaning_cfg is not None
+                else (_CASUAL_PAREN_FILLER_RE.match(paren_text) is not None)
+            )
             if (
-                _CASUAL_PAREN_FILLER_RE.match(paren_text)
-                and _is_promotable_pseudo_heading(heading_text, global_bold=global_bold)
+                is_casual_filler
+                and _is_promotable_pseudo_heading(
+                    heading_text,
+                    global_bold=global_bold,
+                    excluded_pseudo_headings=excluded_headings,
+                )
             ):
                 final_lines.append(f"## {heading_text}")
                 seen_h2 = True
@@ -397,7 +462,11 @@ def clean_obsidian_clipper_markdown(
         # Case C: standalone whole-line bold heading or long bold paragraph
         if inner_bold is not None:
             compact_inner = _CJK_INTER_SPACE_RE.sub("", inner_bold)
-            if next_line and _is_promotable_pseudo_heading(compact_inner, global_bold=global_bold):
+            if next_line and _is_promotable_pseudo_heading(
+                compact_inner,
+                global_bold=global_bold,
+                excluded_pseudo_headings=excluded_headings,
+            ):
                 final_lines.append(f"## {compact_inner}")
                 seen_h2 = True
                 idx += 1
@@ -408,7 +477,7 @@ def clean_obsidian_clipper_markdown(
                 continue
 
         # Case D: plain standalone section label right before a list (e.g. "温馨提示\n\n- ...")
-        if stripped in _PLAIN_LIST_HEADINGS and next_line and _LIST_LINE_RE.match(next_line):
+        if stripped in plain_list_headings and next_line and _LIST_LINE_RE.match(next_line):
             final_lines.append(f"## {stripped}")
             seen_h2 = True
             idx += 1
@@ -490,6 +559,7 @@ def clean_obsidian_path(
     *,
     keep_name: bool = False,
     dry_run: bool = False,
+    policy_catalog: Any = None,
 ) -> list[dict[str, Any]]:
     """Clean a single Obsidian Markdown file or all ``*.md`` files in a directory."""
     source_path = Path(input_path)
@@ -505,7 +575,11 @@ def clean_obsidian_path(
     results: list[dict[str, Any]] = []
     for md_file in files:
         raw_text = md_file.read_text(encoding="utf-8")
-        cleaned = clean_obsidian_clipper_markdown(raw_text, fallback_title=md_file.stem)
+        cleaned = clean_obsidian_clipper_markdown(
+            raw_text,
+            fallback_title=md_file.stem,
+            policy_catalog=policy_catalog,
+        )
         out_name = md_file.name if keep_name else safe_obsidian_output_filename(cleaned)
         out_path = Path(output_dir) / out_name
         if not dry_run:

@@ -7,7 +7,7 @@ frontmatter in an isolated directory for future RAG ingestion.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -432,13 +432,20 @@ def _strip_zero_font_size_content(root: Tag) -> None:
             node.attrs.pop("style", None)
 
 
-def _is_wechat_chrome_text(text: str) -> bool:
+_DEFAULT_EXCLUDED_PSEUDO_HEADINGS = frozenset({"图书馆", "汕头大学图书馆"})
+
+
+def _is_wechat_chrome_text(text: str, *, cleaning_cfg: Any = None) -> bool:
     normalized = text.strip().strip("*_~` ")
     if not normalized:
         return False
     if normalized in _WECHAT_CHROME_LINES:
         return True
-    return any(pattern.match(normalized) for pattern in _WECHAT_CHROME_PATTERNS)
+    if any(pattern.match(normalized) for pattern in _WECHAT_CHROME_PATTERNS):
+        return True
+    if cleaning_cfg is not None and cleaning_cfg.is_chrome_line(normalized):
+        return True
+    return False
 
 
 def _merge_adjacent_bold_tags(soup: BeautifulSoup) -> None:
@@ -462,7 +469,7 @@ def _merge_adjacent_bold_tags(soup: BeautifulSoup) -> None:
             nxt.decompose()
 
 
-def _preprocess_wechat_html(html: str) -> str:
+def _preprocess_wechat_html(html: str, *, cleaning_cfg: Any = None) -> str:
     if not html or not html.strip():
         return ""
     soup = BeautifulSoup(html, "html.parser")
@@ -499,7 +506,7 @@ def _preprocess_wechat_html(html: str) -> str:
         if name == "a" and not text:
             tag.decompose()
             continue
-        if _is_wechat_chrome_text(text) and not tag.find(["table", "ul", "ol"]):
+        if _is_wechat_chrome_text(text, cleaning_cfg=cleaning_cfg) and not tag.find(["table", "ul", "ol"]):
             tag.decompose()
 
     # Shift body headings down by 1 if <h1> appears, keeping H1 reserved for article title.
@@ -528,7 +535,12 @@ def _extract_whole_line_bold(line: str) -> str | None:
     return inner.strip()
 
 
-def _is_promotable_pseudo_heading(inner: str, *, global_bold: bool) -> bool:
+def _is_promotable_pseudo_heading(
+    inner: str,
+    *,
+    global_bold: bool,
+    excluded_pseudo_headings: frozenset[str] | None = None,
+) -> bool:
     if not inner or len(inner) > 24:
         return False
     if _NUMBERED_SECTION_RE.match(inner):
@@ -542,14 +554,26 @@ def _is_promotable_pseudo_heading(inner: str, *, global_bold: bool) -> bool:
     lowered = inner.lower()
     if lowered.startswith(("http://", "https://", "isbn")):
         return False
-    if inner in {"图书馆", "汕头大学图书馆"}:
+    excluded = (
+        excluded_pseudo_headings
+        if excluded_pseudo_headings is not None
+        else _DEFAULT_EXCLUDED_PSEUDO_HEADINGS
+    )
+    if inner in excluded:
         return False
     return True
 
 
-def clean_wechat_html_to_markdown(html: str, *, title: str = "") -> str:
+def clean_wechat_html_to_markdown(
+    html: str,
+    *,
+    title: str = "",
+    policy_catalog: Any = None,
+) -> str:
     """Clean WeChat article HTML and convert it to text-only Markdown."""
-    preprocessed = _preprocess_wechat_html(html)
+    cleaning_cfg = policy_catalog.article_cleaning_rules if policy_catalog is not None else None
+    excluded_headings = cleaning_cfg.excluded_pseudo_headings if cleaning_cfg is not None else None
+    preprocessed = _preprocess_wechat_html(html, cleaning_cfg=cleaning_cfg)
     if not preprocessed.strip():
         return ""
 
@@ -570,7 +594,7 @@ def clean_wechat_html_to_markdown(html: str, *, title: str = "") -> str:
         if not stripped:
             cleaned_lines.append("")
             continue
-        if _is_wechat_chrome_text(stripped):
+        if _is_wechat_chrome_text(stripped, cleaning_cfg=cleaning_cfg):
             continue
         if _EMPTY_EMPHASIS_LINE_RE.match(stripped) and stripped not in {"---", "***", "___"}:
             continue
@@ -603,7 +627,11 @@ def clean_wechat_html_to_markdown(html: str, *, title: str = "") -> str:
         inner = _extract_whole_line_bold(line)
         if inner is not None:
             has_following_content = any(l.strip() for l in cleaned_lines[idx + 1 :])
-            if has_following_content and _is_promotable_pseudo_heading(inner, global_bold=global_bold):
+            if has_following_content and _is_promotable_pseudo_heading(
+                inner,
+                global_bold=global_bold,
+                excluded_pseudo_headings=excluded_headings,
+            ):
                 final_lines.append(f"## {inner}")
                 continue
             if global_bold or len(inner) > 50:
@@ -620,9 +648,14 @@ def render_article_markdown(
     article: RawWeChatArticle,
     *,
     fetched_at: str | None = None,
+    policy_catalog: Any = None,
 ) -> CleanedArticle:
     """Clean an article and render its full Markdown document with YAML frontmatter."""
-    body_markdown = clean_wechat_html_to_markdown(article.content_html, title=article.title)
+    body_markdown = clean_wechat_html_to_markdown(
+        article.content_html,
+        title=article.title,
+        policy_catalog=policy_catalog,
+    )
     empty_content = not bool(body_markdown.strip())
     title = article.title or article.article_id or "未命名文章"
     update_time = _format_utc8_iso(article.update_timestamp)
@@ -726,12 +759,23 @@ def _active_manifest_count(entries: dict[str, dict[str, Any]]) -> int:
 class ArticleArchiveStore:
     """Persistent, idempotent Markdown archive for synced WeChat articles."""
 
-    def __init__(self, root_dir: Path) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        *,
+        policy_catalog_getter: Callable[[], Any] | None = None,
+    ) -> None:
         self.root_dir = Path(root_dir)
         self.manifest_path = self.root_dir / "manifest.json"
         self.runs_log_path = self.root_dir / "sync-runs.jsonl"
+        self._policy_catalog_getter = policy_catalog_getter
         self._lock = get_article_archive_lock(self.root_dir)
         self._ensure_dir()
+
+    def set_policy_catalog_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Attach or refresh the live PolicyCatalog getter for HTML article cleaning."""
+        with self._lock:
+            self._policy_catalog_getter = getter
 
     @contextmanager
     def locked(self) -> Iterator[None]:
@@ -1010,7 +1054,13 @@ class ArticleArchiveStore:
                         )
                         continue
 
-                cleaned = render_article_markdown(raw_article, fetched_at=fetched_at)
+                policy_getter = getattr(self, "_policy_catalog_getter", None)
+                active_policy_catalog = policy_getter() if callable(policy_getter) else None
+                cleaned = render_article_markdown(
+                    raw_article,
+                    fetched_at=fetched_at,
+                    policy_catalog=active_policy_catalog,
+                )
                 filename = safe_article_filename(cleaned)
                 target_path = self.root_dir / filename
 
