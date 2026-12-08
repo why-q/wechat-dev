@@ -56,4 +56,10 @@
 - 自动化测试：`rag-poc/.venv/bin/pytest -q`（全量原有 770+ 测试 + 新增迁移/模板/过滤/路由/集成测试全部通过）。
 - 确定性评测：`rag-poc/.venv/bin/python -m support_backend eval --layer deterministic`（零回归）。
 - 实盘上线：先 `--dry-run` 核对无覆盖冲突 → 正式执行 `migrate-assets` → 重载 `wechat-relay.service` → 校验 `/healthz`、7 页签资产数与全功能端到端测试。
-- 回滚路径：`/root/backups/wechat-relay-pre-migration-20261208-151016/restore.sh --apply --restore-git`。
+## 6. 二期扩展：LLM 提示词与业务策略规则迁移（2026-12-08 补充）
+
+在第一阶段 4 类资产（`corpus/`、`presets/`、`templates/`、`filters/`）上线后，进一步将剩余硬编码 LLM Prompt 与业务策略护栏迁移至统一可写根目录：
+
+1. **`prompts/`（`SUPPORT_PROMPTS_DIR`，8 份系统必需 + 自定义）**：`tier1_decision.md`、`tier1_decision_chat_wrapper.md`、`tier2_rag_synthesis.md`、`clarify_question.md`、`preset_draft_generate.md`、`preset_auto_scan.md`、`preset_dual_audit.md`、`eval_semantic_judge.md`。采用单趟占位符替换（保留 JSON 字面 `{}`），强制校验必需占位符与结构化决策键，必需槽位禁删并支持一键恢复默认。
+2. **`policies/`（`SUPPORT_POLICIES_DIR`，4 份系统必需 + 自定义）**：`learned_guardrails.md`、`preset_and_redaction_guardrails.md`、`article_cleaning_rules.md`、`site_branding.md`。正则字段复用 ReDoS 安全校验，站点品牌（名称/单位/页脚/登录标题/长文出处格式）热生效至页面与 RAG 引用。
+3. **后台统一**：`/dashboard/admin/rag` 扩展为 9 页签（新增「LLM 提示词」与「策略规则」），同步接入导入导出、`history/{backup,restore}` 与 `ServiceMonitor`。微信云托管 `app.py` 断网兜底文案支持 `WECHAT_MAINTENANCE_FALLBACK_REPLY` 环境变量覆盖。

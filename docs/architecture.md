@@ -38,7 +38,7 @@ flowchart TD
 
 ## 1. 前置过滤（`filters.py` + `filter_rules.py`）
 
-结构化协议检查（非文本、空文本、纯 URL、表情/标点剥离、环境变量灰度口令）保留于 `filters.py`，业务词集与正则规则由 `SUPPORT_FILTERS_DIR`（`/var/lib/private/wechat-relay/filters/*.md`）经 `FilterRuleCatalog` 编译为线程安全不可变快照并支持零停机热重载；所有系统固定回复文案由 `SUPPORT_TEMPLATES_DIR`（`/var/lib/private/wechat-relay/templates/*.md`）经 `TemplateCatalog` 提供（必需槽位损坏时自动回退内置默认文案并在健康监控告警）。按优先级判定 7 类消息：
+结构化协议检查（非文本、空文本、纯 URL、表情/标点剥离、环境变量灰度口令）保留于 `filters.py`，业务词集与正则规则由 `SUPPORT_FILTERS_DIR`（`/var/lib/private/wechat-relay/filters/*.md`）经 `FilterRuleCatalog` 编译为线程安全不可变快照并支持零停机热重载；所有系统固定回复文案由 `SUPPORT_TEMPLATES_DIR`（`/var/lib/private/wechat-relay/templates/*.md`）经 `TemplateCatalog` 提供；LLM 决策/RAG/模板审核/评测提示词由 `SUPPORT_PROMPTS_DIR`（`/var/lib/private/wechat-relay/prompts/*.md`）经 `PromptCatalog` 提供；自学习/脱敏/清洗/站点品牌策略由 `SUPPORT_POLICIES_DIR`（`/var/lib/private/wechat-relay/policies/*.md`）经 `PolicyCatalog` 提供（必需槽位损坏时均自动回退内置默认并在健康监控告警）。按优先级判定 7 类消息：
 
 | 分类 | 触发条件 | 动作 |
 |---|---|---|

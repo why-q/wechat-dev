@@ -132,6 +132,33 @@ class AssetsMigrationTests(unittest.TestCase):
             "救命\n",
             encoding="utf-8",
         )
+        p_dir = self.seed_assets / "prompts"
+        pol_dir = self.seed_assets / "policies"
+        p_dir.mkdir(parents=True, exist_ok=True)
+        pol_dir.mkdir(parents=True, exist_ok=True)
+        (p_dir / "clarify_question.md").write_text(
+            "---\n"
+            "id: \"clarify_question\"\n"
+            "title: \"澄清提问\"\n"
+            "slot: \"clarify_question\"\n"
+            "required: true\n"
+            "enabled: true\n"
+            "---\n"
+            "请简短追问读者细节。\n",
+            encoding="utf-8",
+        )
+        (pol_dir / "site_branding.md").write_text(
+            "---\n"
+            "id: \"site_branding\"\n"
+            "title: \"站点品牌\"\n"
+            "slot: \"site_branding\"\n"
+            "required: true\n"
+            "enabled: true\n"
+            "site_name: \"图书馆智能客服\"\n"
+            "---\n"
+            "站点品牌配置。\n",
+            encoding="utf-8",
+        )
 
     def test_seed_state_helpers_and_directory_resolvers(self) -> None:
         self.assertEqual(read_seed_state(self.runtime_root), {})
@@ -294,6 +321,8 @@ class AssetsMigrationTests(unittest.TestCase):
         (self.runtime_root / "presets" / "1. 图书预约.md").unlink()
         (self.runtime_root / "templates" / "fallback.md").unlink()
         (self.runtime_root / "filters" / "02-emergency.md").unlink()
+        (self.runtime_root / "prompts" / "clarify_question.md").unlink()
+        (self.runtime_root / "policies" / "site_branding.md").unlink()
 
         # Re-running migration MUST skip all already-seeded categories and never resurrect deleted files!
         second = migrate_runtime_assets(
@@ -311,6 +340,8 @@ class AssetsMigrationTests(unittest.TestCase):
         self.assertFalse((self.runtime_root / "presets" / "1. 图书预约.md").exists())
         self.assertFalse((self.runtime_root / "templates" / "fallback.md").exists())
         self.assertFalse((self.runtime_root / "filters" / "02-emergency.md").exists())
+        self.assertFalse((self.runtime_root / "prompts" / "clarify_question.md").exists())
+        self.assertFalse((self.runtime_root / "policies" / "site_branding.md").exists())
 
     def test_templates_seed_inherits_sqlite_overrides_preserving_frontmatter(self) -> None:
         self._create_seed_templates_and_filters()
@@ -657,6 +688,8 @@ class AssetsMigrationTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in exported["presets"]), ["1. 图书续借.md", "1. 图书预约.md", "1. 开馆时间.md"])
         self.assertEqual(sorted(p.name for p in exported["templates"]), ["fallback.md", "greeting.md"])
         self.assertEqual(sorted(p.name for p in exported["filters"]), ["01-greetings.md", "02-emergency.md"])
+        self.assertEqual(sorted(p.name for p in exported["prompts"]), ["clarify_question.md"])
+        self.assertEqual(sorted(p.name for p in exported["policies"]), ["site_branding.md"])
 
         for cat, paths in exported.items():
             cat_dir = export_dir / cat
