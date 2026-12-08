@@ -1,0 +1,1169 @@
+"""Comprehensive tests for Wave 2 Dashboard dynamic Markdown assets CRUD, live filter tester,
+ZIP import/export, TemplateCatalog sync, and history backup/restore asset integration."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import re
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlencode
+import zipfile
+
+from fastapi import FastAPI
+
+from support_backend.assets_migration import is_category_seeded, migrate_runtime_assets
+from support_backend.dashboard import create_dashboard_router
+from support_backend.db import SupportStore
+from support_backend.filter_rules import FilterRuleCatalog
+from support_backend.pipeline import SupportPipeline
+from support_backend.presets import PresetCatalog
+from support_backend.rag_pipeline import RagPromotionManager
+from support_backend.templates import TemplateCatalog, render_template_markdown
+
+try:
+    from tests.test_dashboard_rag import _HttpsASGIClient, _multipart_body
+except ImportError:
+    from test_dashboard_rag import _HttpsASGIClient, _multipart_body
+
+
+_PUBLIC_ORIGIN = "https://dashboard.example.test"
+_SCRIPT_BLOCK_RE = re.compile(r"<script(?:\s[^>]*)?>(.*?)</script>", re.IGNORECASE | re.DOTALL)
+_INLINE_HANDLER_RE = re.compile(r"<[^>]+\s+on(?:click|change|submit|input|error|load)\s*=", re.IGNORECASE)
+
+
+def _basic_header(username: str, password: str) -> str:
+    encoded = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    return f"Basic {encoded}"
+
+
+def _make_zip_bytes(entries: dict[str, bytes], *, symlink_entries: dict[str, bytes] | None = None) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+        for name, data in (symlink_entries or {}).items():
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, data)
+    return buf.getvalue()
+
+
+class _FakeResponder:
+    """Test double exposing Wave 2 responder runtime asset hooks and reload counters."""
+
+    def __init__(
+        self,
+        *,
+        corpus_dir: Path,
+        dynamic_corpus_dir: Path,
+        dynamic_presets_dir: Path,
+        templates_dir: Path,
+        filters_dir: Path,
+        seed_assets_dir: Path,
+        index_dir: Path,
+    ) -> None:
+        self.corpus_dir = corpus_dir
+        self.dynamic_corpus_dir = dynamic_corpus_dir
+        self.dynamic_presets_dir = dynamic_presets_dir
+        self.templates_dir = templates_dir
+        self.filters_dir = filters_dir
+        self.seed_assets_dir = seed_assets_dir
+        self.knowledge_responder = SimpleNamespace(index_dir=index_dir)
+        self.preset_catalog = PresetCatalog.from_dir(dynamic_presets_dir, is_dynamic=True)
+        self.template_catalog = TemplateCatalog.from_dir(templates_dir)
+        self.filter_rule_catalog = FilterRuleCatalog.from_dir(filters_dir)
+
+        self.preset_reloads = 0
+        self.template_reloads = 0
+        self.filter_reloads = 0
+        self.fail_next_preset_reload = False
+
+    def reload_presets(self) -> PresetCatalog:
+        if self.fail_next_preset_reload:
+            self.fail_next_preset_reload = False
+            raise ValueError("simulated reload failure")
+        self.preset_catalog = PresetCatalog.from_dir(self.dynamic_presets_dir, is_dynamic=True)
+        self.preset_reloads += 1
+        return self.preset_catalog
+
+    def reload_templates(self) -> TemplateCatalog:
+        self.template_catalog = TemplateCatalog.from_dir(self.templates_dir)
+        self.template_reloads += 1
+        return self.template_catalog
+
+    def get_template_catalog(self) -> TemplateCatalog:
+        return self.template_catalog
+
+    def reload_filter_rules(self) -> FilterRuleCatalog:
+        self.filter_rule_catalog = FilterRuleCatalog.from_dir(self.filters_dir)
+        self.filter_reloads += 1
+        return self.filter_rule_catalog
+
+    def get_filter_rule_catalog(self) -> FilterRuleCatalog:
+        return self.filter_rule_catalog
+
+
+class DashboardDynamicAssetsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+
+        self.static_corpus_dir = self.root / "static_corpus"
+        self.static_corpus_dir.mkdir()
+        (self.static_corpus_dir / "0. 常见问题.md").write_text(
+            '---\ntitle: "常见问题"\nsource: "https://www.lib.stu.edu.cn/faq"\n---\n\n'
+            "## 借阅规则\n\n本科生最多可借 20 册图书。\n",
+            encoding="utf-8",
+        )
+        (self.static_corpus_dir / "1. 开馆时间.md").write_text(
+            "---\n"
+            'id: "opening-hours"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            '  - "开放时间"\n'
+            'applicability: "仅适用于询问常规开闭馆时间说明"\n'
+            "---\n"
+            "每天 8:00-22:30 开放。\n",
+            encoding="utf-8",
+        )
+        (self.static_corpus_dir / "9. 本馆简介.md").write_text(
+            '---\ntitle: "本馆简介"\nsource: "https://www.lib.stu.edu.cn/about"\n---\n\n'
+            "汕头大学图书馆建于 1983 年。\n",
+            encoding="utf-8",
+        )
+
+        self.runtime_root = self.root / "runtime"
+        self.runtime_root.mkdir()
+        self.dynamic_corpus_dir = self.runtime_root / "corpus"
+        self.dynamic_presets_dir = self.runtime_root / "presets"
+        self.templates_dir = self.runtime_root / "templates"
+        self.filters_dir = self.runtime_root / "filters"
+        self.runtime_index_dir = self.runtime_root / "index_v2"
+        self.staged_dir = self.runtime_root / "articles"
+        self.runtime_index_dir.mkdir()
+        self.staged_dir.mkdir()
+
+        self.seed_assets_dir = Path(__file__).resolve().parents[1] / "data" / "seed-assets"
+        migrate_runtime_assets(
+            runtime_root=self.runtime_root,
+            static_corpus_dir=self.static_corpus_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+            dynamic_presets_dir=self.dynamic_presets_dir,
+            templates_dir=self.templates_dir,
+            filters_dir=self.filters_dir,
+            seed_assets_dir=self.seed_assets_dir,
+        )
+
+        self.store = SupportStore(self.runtime_root / "support.sqlite")
+        self.pipeline = SupportPipeline(self.store)
+        self.responder = _FakeResponder(
+            corpus_dir=self.static_corpus_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+            dynamic_presets_dir=self.dynamic_presets_dir,
+            templates_dir=self.templates_dir,
+            filters_dir=self.filters_dir,
+            seed_assets_dir=self.seed_assets_dir,
+            index_dir=self.runtime_index_dir,
+        )
+
+        self.rebuild_calls: list[dict[str, object]] = []
+
+        def fake_build_index(corpus_dir: Path, index_dir: Path, dynamic_corpus_dir: Path | None = None):
+            self.rebuild_calls.append(
+                {
+                    "corpus_dir": Path(corpus_dir),
+                    "index_dir": Path(index_dir),
+                    "dynamic_corpus_dir": Path(dynamic_corpus_dir) if dynamic_corpus_dir else None,
+                }
+            )
+            return 2, 4
+
+        self.manager = RagPromotionManager(
+            corpus_dir=self.static_corpus_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+            runtime_index_dir=self.runtime_index_dir,
+            staged_dir=self.staged_dir,
+            build_index_fn=fake_build_index,
+            reload_index_fn=lambda _: True,
+        )
+
+        self.app = FastAPI()
+        self.app.state.support_pipeline = self.pipeline
+        self.app.state.support_responder = self.responder
+        self.app.state.article_store = SimpleNamespace(root_dir=self.staged_dir)
+        self.app.state.rag_promotion_manager = self.manager
+        self.app.include_router(
+            create_dashboard_router(
+                admin_password="admin-long-password",
+                librarian_password="librarian-long-password",
+                public_origin=_PUBLIC_ORIGIN,
+            )
+        )
+        self.client = _HttpsASGIClient(self.app)
+        self.admin_auth = {"authorization": _basic_header("admin", "admin-long-password")}
+        self.librarian_auth = {"authorization": _basic_header("librarian", "librarian-long-password")}
+        self.admin_post_headers = {
+            **self.admin_auth,
+            "origin": _PUBLIC_ORIGIN,
+            "content-type": "application/x-www-form-urlencoded",
+        }
+
+    def tearDown(self) -> None:
+        self.manager.wait_for_idle(timeout=5.0)
+        self.store.close()
+        self.tmpdir.cleanup()
+
+    def _assert_csp_clean(self, html_text: str, headers: dict[str, str]) -> None:
+        csp = headers.get("content-security-policy", "")
+        self.assertIn("script-src 'sha256-", csp)
+        self.assertEqual(headers.get("cache-control"), "no-store")
+        for match in _SCRIPT_BLOCK_RE.finditer(html_text):
+            digest = base64.b64encode(hashlib.sha256(match.group(1).encode("utf-8")).digest()).decode("ascii")
+            self.assertIn(f"'sha256-{digest}'", csp, "Inline <script> block missing SHA-256 hash in CSP")
+        html_without_scripts = _SCRIPT_BLOCK_RE.sub("", html_text)
+        self.assertIsNone(
+            _INLINE_HANDLER_RE.search(html_without_scripts),
+            "Found inline HTML event handler attribute in SSR HTML",
+        )
+
+    def test_seven_tabs_rendering_search_csp_auth_csrf_and_load_error_banner(self) -> None:
+        # Librarian cannot access admin asset routes.
+        for method, path in (
+            ("GET", "/dashboard/admin/rag"),
+            ("GET", "/dashboard/admin/rag/export"),
+            ("GET", "/dashboard/admin/rag/corpus/edit"),
+            ("GET", "/dashboard/admin/rag/templates/edit"),
+            ("GET", "/dashboard/admin/rag/filters/edit"),
+        ):
+            r = self.client.https_request(method, path, headers=self.librarian_auth)
+            self.assertEqual(r.status_code, 403, f"expected 403 for librarian on {path}")
+
+        # Write one broken template file to trigger the subtle load-error warning banner.
+        (self.templates_dir / "broken_tpl.md").write_text("---\nid: [unclosed\n---\nbody\n", encoding="utf-8")
+
+        resp = self.client.https_request("GET", "/dashboard/admin/rag", headers=self.admin_auth)
+        self.assertEqual(resp.status_code, 200)
+        self._assert_csp_clean(resp.text, resp.headers)
+
+        # Sidebar label updated to 知识与规则, 7 tabs present, export & create links present.
+        self.assertIn("知识与规则", resp.text)
+        for label in ("全部资产", "0. 向量检索", "1. 标准卡片", "固定模板", "过滤规则", "9. 背景资料", "暂存文档"):
+            self.assertIn(label, resp.text)
+        self.assertIn('/dashboard/admin/rag/export?scope=all', resp.text)
+        self.assertIn("新建 0. 文档", resp.text)
+        self.assertIn("新建 1. 卡片", resp.text)
+        self.assertIn("新建自定义模板", resp.text)
+        self.assertIn("新建过滤规则", resp.text)
+        self.assertIn("新建 9. 背景", resp.text)
+        self.assertIn("broken_tpl.md", resp.text)
+
+        # Search filters across templates and filters cleanly.
+        t_search = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=templates&q=gray_enroll_added", headers=self.admin_auth
+        )
+        self.assertEqual(t_search.status_code, 200)
+        self.assertIn("gray_enroll_added", t_search.text)
+        self.assertNotIn("vague_complaint", t_search.text)
+
+        # CSRF enforced across all new POST endpoints.
+        for path in (
+            "/dashboard/admin/rag/corpus/edit",
+            "/dashboard/admin/rag/presets/delete",
+            "/dashboard/admin/rag/templates/edit",
+            "/dashboard/admin/rag/filters/edit",
+            "/dashboard/admin/rag/filters/test",
+        ):
+            no_origin = self.client.https_request(
+                "POST",
+                path,
+                body=b"action=validate",
+                headers={**self.admin_auth, "content-type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(no_origin.status_code, 403, f"expected CSRF 403 on {path}")
+
+    def test_corpus_0_and_9_create_edit_validate_delete_seeded_files_and_rebuild(self) -> None:
+        # Seeded formerly-static 0. and 9. files both expose Edit and Remove links!
+        page = self.client.https_request("GET", "/dashboard/admin/rag", query="tab=all", headers=self.admin_auth)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("/dashboard/admin/rag/corpus/edit?filename=0.", page.text)
+        self.assertIn("/dashboard/admin/rag/corpus/edit?filename=9.", page.text)
+
+        # GET create editor for 0.
+        get_create = self.client.https_request(
+            "GET", "/dashboard/admin/rag/corpus/edit", query="mode=create&prefix=0&tab=tier2", headers=self.admin_auth
+        )
+        self.assertEqual(get_create.status_code, 200)
+        self._assert_csp_clean(get_create.text, get_create.headers)
+
+        # Validation rejects dangerous <script> HTML.
+        bad_post = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/corpus/edit",
+            body=urlencode(
+                {
+                    "mode": "create",
+                    "prefix": "0",
+                    "tab": "tier2",
+                    "action": "create",
+                    "markdown_content": '---\ntitle: "危险文档"\n---\n\n<script>alert(1)</script>\n',
+                }
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(bad_post.status_code, 422)
+        self.assertIn("HTML", bad_post.text)
+        self.assertEqual(len(self.rebuild_calls), 0)
+
+        # Valid create of 0. doc writes to dynamic_corpus_dir and triggers vector rebuild!
+        ok_create_0 = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/corpus/edit",
+            body=urlencode(
+                {
+                    "mode": "create",
+                    "prefix": "0",
+                    "filename": "0. 馆际互借指南.md",
+                    "tab": "tier2",
+                    "action": "create",
+                    "markdown_content": (
+                        '---\ntitle: "馆际互借指南"\nsource: "https://www.lib.stu.edu.cn/ill"\n---\n\n'
+                        "## 办理流程\n\n通过文献传递系统提交馆际互借申请。\n"
+                    ),
+                }
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(ok_create_0.status_code, 303)
+        self.assertIn("result=corpus-created-rebuild", ok_create_0.headers["location"])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 1)
+        self.assertTrue((self.dynamic_corpus_dir / "0. 馆际互借指南.md").is_file())
+
+        # Valid create of 9. doc writes without triggering vector index rebuild!
+        ok_create_9 = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/corpus/edit",
+            body=urlencode(
+                {
+                    "mode": "create",
+                    "prefix": "9",
+                    "filename": "9. 历史大事记.md",
+                    "tab": "background",
+                    "action": "create",
+                    "markdown_content": '---\ntitle: "历史大事记"\n---\n\n## 2026年\n\n东海岸校区新馆启用。\n',
+                }
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(ok_create_9.status_code, 303)
+        self.assertIn("result=corpus-created", ok_create_9.headers["location"])
+        self.assertNotIn("rebuild", ok_create_9.headers["location"])
+        self.assertEqual(len(self.rebuild_calls), 1)
+        self.assertTrue((self.dynamic_corpus_dir / "9. 历史大事记.md").is_file())
+
+        # Edit seeded formerly-static `0. 常见问题.md` -> saves & triggers rebuild.
+        edit_0 = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/corpus/edit",
+            body=urlencode(
+                {
+                    "mode": "edit",
+                    "filename": "0. 常见问题.md",
+                    "tab": "tier2",
+                    "action": "save",
+                    "markdown_content": (
+                        '---\ntitle: "常见问题（新版）"\nsource: "https://www.lib.stu.edu.cn/faq"\n---\n\n'
+                        "## 借阅规则\n\n本科生最多可借 30 册图书。\n"
+                    ),
+                }
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(edit_0.status_code, 303)
+        self.assertIn("result=corpus-saved-rebuild", edit_0.headers["location"])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 2)
+        self.assertIn("30 册", (self.dynamic_corpus_dir / "0. 常见问题.md").read_text(encoding="utf-8"))
+
+        # Delete seeded `0. 常见问题.md` -> removed & does NOT reappear from static_corpus_dir!
+        del_0 = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/dynamic/delete",
+            body=urlencode({"filename": "0. 常见问题.md", "tab": "tier2"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(del_0.status_code, 303)
+        self.assertIn("result=dynamic-deleted", del_0.headers["location"])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 3)
+        self.assertFalse((self.dynamic_corpus_dir / "0. 常见问题.md").exists())
+        after_page = self.client.https_request("GET", "/dashboard/admin/rag", query="tab=tier2", headers=self.admin_auth)
+        self.assertNotIn("0. 常见问题.md", after_page.text)
+        self.assertIn("0. 馆际互借指南.md", after_page.text)
+
+    def test_presets_create_guardrails_direct_import_delete_and_rollback(self) -> None:
+        # GET create preset editor
+        r_get = self.client.https_request(
+            "GET", "/dashboard/admin/rag/presets/edit", query="mode=create&tab=presets", headers=self.admin_auth
+        )
+        self.assertEqual(r_get.status_code, 200)
+        self._assert_csp_clean(r_get.text, r_get.headers)
+
+        # Reject PII, alias conflict, single-char alias, and >1800 B body!
+        for label, bad_md in (
+            (
+                "pii_phone",
+                '---\nid: "preset_pii"\ntitle: "联系测试"\naliases:\n  - "联系测试"\n'
+                'applicability: "仅适用于联系测试说明场景"\n---\n请联系老师 13812345678 处理。\n',
+            ),
+            (
+                "alias_conflict",
+                '---\nid: "preset_conf"\ntitle: "重复开门"\naliases:\n  - "几点开门"\n'
+                'applicability: "仅适用于重复测试冲突说明"\n---\n每天早上八点开馆。\n',
+            ),
+            (
+                "single_char_alias",
+                '---\nid: "preset_short"\ntitle: "单字别名"\naliases:\n  - "借"\n'
+                'applicability: "仅适用于单字别名校验拦截测试"\n---\n请携带校园卡借阅图书。\n',
+            ),
+            (
+                "too_long_body",
+                '---\nid: "preset_long"\ntitle: "超长正文"\naliases:\n  - "超长测试"\n'
+                'applicability: "仅适用于正文长度超限校验拦截测试"\n---\n' + ("长正文内容测试" * 200) + "\n",
+            ),
+        ):
+            res = self.client.https_request(
+                "POST",
+                "/dashboard/admin/rag/presets/edit",
+                body=urlencode(
+                    {"mode": "create", "tab": "presets", "action": "create", "markdown_content": bad_md}
+                ).encode("utf-8"),
+                headers=self.admin_post_headers,
+            )
+            self.assertEqual(res.status_code, 422, f"expected 422 for {label}")
+
+        # Valid direct create succeeds & hot-reloads responder.
+        good_md = (
+            "---\n"
+            'id: "preset_wifi_guide"\n'
+            'title: "馆内 WiFi 连接"\n'
+            "aliases:\n"
+            '  - "图书馆wifi怎么连"\n'
+            '  - "无线网络密码"\n'
+            'applicability: "仅适用于读者询问图书馆无线网络名称与连接认证方式"\n'
+            "---\n"
+            "请连接校园无线网 STU-WiFi 并使用校园网账号完成网页认证。\n"
+        )
+        ok_create = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/presets/edit",
+            body=urlencode(
+                {"mode": "create", "tab": "presets", "action": "create", "markdown_content": good_md}
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(ok_create.status_code, 303)
+        self.assertIn("result=preset-created", ok_create.headers["location"])
+        self.assertEqual(self.responder.preset_reloads, 1)
+        self.assertIsNotNone(self.responder.preset_catalog.get_by_id("preset_wifi_guide"))
+
+        # Direct validated `.md` upload with target_layer=presets: accepts valid, skips PII!
+        good_upload_md = (
+            "---\n"
+            'id: "preset_print_copy"\n'
+            'title: "自助打印复印"\n'
+            "aliases:\n"
+            '  - "哪里可以打印"\n'
+            'applicability: "仅适用于读者询问图书馆自助文印设备位置与刷卡方式"\n'
+            "---\n"
+            "请前往一楼大厅文印区，使用校园一卡通刷卡自助打印复印。\n"
+        ).encode("utf-8")
+        bad_upload_md = (
+            "---\n"
+            'id: "preset_bad_email"\n'
+            'title: "违规邮箱"\n'
+            "aliases:\n"
+            '  - "违规测试"\n'
+            'applicability: "仅适用于邮箱拦截测试说明"\n'
+            "---\n"
+            "请发邮件给 private_person@gmail.com 处理。\n"
+        ).encode("utf-8")
+        mp_body, mp_ct = _multipart_body(
+            {"target_layer": "presets", "tab": "presets"},
+            [
+                ("files", "1. 自助打印复印.md", good_upload_md),
+                ("files", "1. 违规邮箱.md", bad_upload_md),
+            ],
+        )
+        r_imp = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/upload",
+            body=mp_body,
+            headers={**self.admin_auth, "origin": _PUBLIC_ORIGIN, "content-type": mp_ct},
+        )
+        self.assertEqual(r_imp.status_code, 303)
+        self.assertIn("result=imported", r_imp.headers["location"])
+        self.assertIn("saved=1", r_imp.headers["location"])
+        self.assertIn("skipped=1", r_imp.headers["location"])
+        self.assertIsNotNone(self.responder.preset_catalog.get_by_id("preset_print_copy"))
+        self.assertIsNone(self.responder.preset_catalog.get_by_id("preset_bad_email"))
+
+        # Delete rollback when reload_presets raises ValueError.
+        self.responder.fail_next_preset_reload = True
+        r_del_fail = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/presets/delete",
+            body=urlencode({"preset_id": "preset_wifi_guide", "tab": "presets"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_del_fail.status_code, 303)
+        self.assertIn("result=preset-delete-failed", r_del_fail.headers["location"])
+        # File must have been rolled back!
+        self.assertIsNotNone(PresetCatalog.from_dir(self.dynamic_presets_dir).get_by_id("preset_wifi_guide"))
+
+        # Normal delete removes card, reloads catalog, and logs `preset.deleted`!
+        r_del_ok = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/presets/delete",
+            body=urlencode({"preset_id": "preset_wifi_guide", "tab": "presets"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_del_ok.status_code, 303)
+        self.assertIn("result=preset-deleted", r_del_ok.headers["location"])
+        self.assertIsNone(self.responder.preset_catalog.get_by_id("preset_wifi_guide"))
+        logs = self.store.query_system_logs(q="preset.deleted")["items"]
+        self.assertTrue(any(getattr(item, "event", None) == "preset.deleted" for item in logs))
+
+    def test_fixed_templates_crud_protection_reset_and_presets_sync(self) -> None:
+        # Fixed templates tab renders all 10 system slots and NEVER shows delete button for system slots.
+        tab_resp = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=templates", headers=self.admin_auth
+        )
+        self.assertEqual(tab_resp.status_code, 200)
+        self._assert_csp_clean(tab_resp.text, tab_resp.headers)
+        self.assertIn("系统必选槽位", tab_resp.text)
+        self.assertNotIn('<input type="hidden" name="action" value="delete">', tab_resp.text)
+
+        # Reject >1800 bytes and <script> on template edit.
+        for bad_body in ("超长正文内容" * 200, "<script>alert(1)</script>"):
+            bad_md = render_template_markdown(
+                template_id="greeting",
+                title="读者问候",
+                slot="greeting",
+                required=True,
+                enabled=True,
+                body=bad_body,
+            )
+            r_bad = self.client.https_request(
+                "POST",
+                "/dashboard/admin/rag/templates/edit",
+                body=urlencode(
+                    {
+                        "mode": "edit",
+                        "template_id": "greeting",
+                        "tab": "templates",
+                        "action": "save",
+                        "markdown_content": bad_md,
+                    }
+                ).encode("utf-8"),
+                headers=self.admin_post_headers,
+            )
+            self.assertEqual(r_bad.status_code, 422)
+
+        # Valid edit of greeting system slot -> saves, reloads, displays 已修改 & 恢复默认.
+        custom_greeting = "您好！欢迎光临汕头大学图书馆，请直接发送问题。"
+        good_md = render_template_markdown(
+            template_id="greeting",
+            title="读者问候",
+            slot="greeting",
+            required=True,
+            enabled=True,
+            body=custom_greeting,
+        )
+        r_save = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/templates/edit",
+            body=urlencode(
+                {
+                    "mode": "edit",
+                    "template_id": "greeting",
+                    "tab": "templates",
+                    "action": "save",
+                    "markdown_content": good_md,
+                }
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_save.status_code, 303)
+        self.assertIn("result=template-saved", r_save.headers["location"])
+        self.assertEqual(self.responder.template_reloads, 1)
+        self.assertEqual(self.responder.template_catalog.get_reply("greeting"), custom_greeting)
+
+        tab_mod = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=templates", headers=self.admin_auth
+        )
+        self.assertIn("已修改", tab_mod.text)
+        self.assertIn("恢复默认", tab_mod.text)
+
+        # Deleting a required system slot MUST be refused!
+        r_del_sys = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/templates/edit",
+            body=urlencode({"template_id": "greeting", "tab": "templates", "action": "delete"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_del_sys.status_code, 303)
+        self.assertIn("result=template-protected", r_del_sys.headers["location"])
+        self.assertTrue((self.templates_dir / "greeting.md").is_file())
+
+        # Reset greeting back to default.
+        r_reset = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/templates/edit",
+            body=urlencode({"template_id": "greeting", "tab": "templates", "action": "reset"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_reset.status_code, 303)
+        self.assertIn("result=template-reset", r_reset.headers["location"])
+        self.assertFalse(self.responder.template_catalog.is_overridden("greeting"))
+
+        # Create, edit, and delete a custom template!
+        custom_md = render_template_markdown(
+            template_id="custom_holiday",
+            title="节假日值班提示",
+            slot="custom",
+            required=False,
+            enabled=True,
+            description="节假日人工值班通知",
+            body="节假日期间馆员值班时间为 9:00-17:00。",
+        )
+        r_create = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/templates/edit",
+            body=urlencode(
+                {"mode": "create", "tab": "templates", "action": "create", "markdown_content": custom_md}
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_create.status_code, 303)
+        self.assertIn("result=template-created", r_create.headers["location"])
+        self.assertIsNotNone(self.responder.template_catalog.get("custom_holiday"))
+
+        r_del_custom = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/templates/edit",
+            body=urlencode({"template_id": "custom_holiday", "tab": "templates", "action": "delete"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_del_custom.status_code, 303)
+        self.assertIn("result=template-deleted", r_del_custom.headers["location"])
+        self.assertIsNone(self.responder.template_catalog.get("custom_holiday"))
+
+        # Sync with /dashboard/presets: edit & reset builtin greeting writes templates/greeting.md & reloads!
+        r_presets_page = self.client.https_request(
+            "GET", "/dashboard/presets", query="tab=active", headers=self.admin_auth
+        )
+        self.assertEqual(r_presets_page.status_code, 200)
+        self.assertIn("Markdown 原文编辑", r_presets_page.text)
+        self.assertIn("/dashboard/admin/rag/presets/edit?preset_id=opening-hours", r_presets_page.text)
+        self.assertIn("/dashboard/admin/rag/templates/edit?template_id=greeting", r_presets_page.text)
+
+        reloads_before = self.responder.template_reloads
+        r_sync_edit = self.client.https_request(
+            "POST",
+            "/dashboard/admin/learned-rules/templates/edit",
+            body=urlencode(
+                {
+                    "target_key": "greeting:greeting",
+                    "body": "您好！这是通过模板与词库同步写入的问候语。",
+                }
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_sync_edit.status_code, 303)
+        self.assertIn("result=tpl-saved", r_sync_edit.headers["location"])
+        self.assertGreater(self.responder.template_reloads, reloads_before)
+        self.assertIn("同步写入的问候语", (self.templates_dir / "greeting.md").read_text(encoding="utf-8"))
+
+        r_sync_reset = self.client.https_request(
+            "POST",
+            "/dashboard/admin/learned-rules/templates/reset",
+            body=urlencode({"target_key": "greeting:greeting"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_sync_reset.status_code, 303)
+        self.assertIn("result=tpl-reset", r_sync_reset.headers["location"])
+        self.assertFalse(self.responder.template_catalog.is_overridden("greeting"))
+
+    def test_filter_rules_crud_redos_live_tester_and_regression_gate(self) -> None:
+        # Live tester JSON endpoint (both active catalog and unsaved draft) does not touch DB.
+        db_before = self.store.history_table_counts()
+        json_headers = {
+            **self.admin_post_headers,
+            "accept": "application/json",
+            "x-requested-with": "fetch",
+        }
+        r_q = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/test",
+            body=urlencode({"sample_text": "借一本消防急救的书"}).encode("utf-8"),
+            headers=json_headers,
+        )
+        self.assertEqual(r_q.status_code, 200)
+        d_q = json.loads(r_q.text)
+        self.assertTrue(d_q["ok"])
+        self.assertEqual(d_q["category"], "question")
+        self.assertFalse(d_q["is_closing_ack"])
+
+        r_em = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/test",
+            body=urlencode({"sample_text": "有人晕倒了"}).encode("utf-8"),
+            headers=json_headers,
+        )
+        d_em = json.loads(r_em.text)
+        self.assertEqual(d_em["category"], "emergency")
+
+        # Unsaved draft tester applies draft without modifying disk!
+        draft_md = (
+            "---\n"
+            'id: "custom_draft_test"\n'
+            'title: "草稿试测"\n'
+            'category: "invalid"\n'
+            'reason: "draft_test_reason"\n'
+            "priority: 15\n"
+            "enabled: true\n"
+            "patterns:\n"
+            '  - "^测试草稿暗号$"\n'
+            "---\n"
+        )
+        r_draft = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/test",
+            body=urlencode({"sample_text": "测试草稿暗号", "draft_markdown": draft_md}).encode("utf-8"),
+            headers=json_headers,
+        )
+        d_draft = json.loads(r_draft.text)
+        self.assertTrue(d_draft["ok"])
+        self.assertTrue(d_draft["draft_applied"])
+        self.assertEqual(d_draft["category"], "invalid")
+        self.assertEqual(d_draft["reason"], "draft_test_reason")
+        self.assertFalse((self.filters_dir / "custom_draft_test.md").exists())
+        self.assertEqual(self.store.history_table_counts(), db_before)
+
+        # Plain non-JS form fallback returns 200 HTML with result rendered inline.
+        r_plain = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/test",
+            body=urlencode({"sample_text": "有人晕倒了", "tab": "filters"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_plain.status_code, 200)
+        self._assert_csp_clean(r_plain.text, r_plain.headers)
+        self.assertIn("emergency", r_plain.text)
+
+        # ReDoS pattern rejected with 422!
+        redos_md = (
+            "---\n"
+            'id: "bad_redos"\n'
+            'title: "危险正则"\n'
+            'category: "invalid"\n'
+            'reason: "bad"\n'
+            "priority: 60\n"
+            "enabled: true\n"
+            "patterns:\n"
+            '  - "(a+)+$"\n'
+            "---\n"
+        )
+        r_redos = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode(
+                {"mode": "create", "tab": "filters", "action": "create", "markdown_content": redos_md}
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_redos.status_code, 422)
+        self.assertIn("nested_quantifier_forbidden", r_redos.text)
+
+        # Deterministic eval regression gate blocks disabling `emergency_safety`!
+        broken_emergency = (
+            "---\n"
+            'id: "emergency_safety"\n'
+            'title: "安全与医疗突发紧急事件"\n'
+            'category: "emergency"\n'
+            'reason: "safety_or_medical_keyword"\n'
+            "priority: 30\n"
+            "enabled: false\n"
+            "patterns:\n"
+            '  - "救命"\n'
+            "---\n"
+        )
+        r_blocked = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode(
+                {
+                    "mode": "edit",
+                    "rule_id": "emergency_safety",
+                    "tab": "filters",
+                    "action": "save",
+                    "markdown_content": broken_emergency,
+                }
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_blocked.status_code, 422)
+        self.assertIn("eval_054", r_blocked.text)
+        self.assertIn('name="skip_regression"', r_blocked.text)
+        # Rule remains enabled on disk!
+        self.assertTrue(FilterRuleCatalog.from_dir(self.filters_dir).get("emergency_safety").enabled)
+
+        # Toggling high-risk `emergency_trapped` off is also blocked by regression gate!
+        r_tog_block = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({"rule_id": "emergency_trapped", "tab": "filters", "action": "toggle"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_tog_block.status_code, 303)
+        self.assertIn("result=filter-regression-blocked", r_tog_block.headers["location"])
+
+        # Explicit skip_regression=1 allows admin override, then reset restores seed default!
+        r_override = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode(
+                {
+                    "mode": "edit",
+                    "rule_id": "emergency_safety",
+                    "tab": "filters",
+                    "action": "save",
+                    "skip_regression": "1",
+                    "markdown_content": broken_emergency,
+                }
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_override.status_code, 303)
+        self.assertIn("result=filter-saved", r_override.headers["location"])
+        self.assertFalse(self.responder.filter_rule_catalog.get("emergency_safety").enabled)
+
+        r_reset_flt = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({"rule_id": "emergency_safety", "tab": "filters", "action": "reset"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_reset_flt.status_code, 303)
+        self.assertIn("result=filter-reset", r_reset_flt.headers["location"])
+        self.assertTrue(self.responder.filter_rule_catalog.get("emergency_safety").enabled)
+
+        # Create, toggle, and delete a custom low-risk filter rule!
+        r_create_flt = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode(
+                {"mode": "create", "tab": "filters", "action": "create", "markdown_content": draft_md}
+            ).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_create_flt.status_code, 303)
+        self.assertIn("result=filter-created", r_create_flt.headers["location"])
+        self.assertIsNotNone(self.responder.filter_rule_catalog.get("custom_draft_test"))
+
+        r_tog_custom = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({"rule_id": "custom_draft_test", "tab": "filters", "action": "toggle"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_tog_custom.status_code, 303)
+        self.assertIn("result=filter-toggled-off", r_tog_custom.headers["location"])
+        self.assertFalse(self.responder.filter_rule_catalog.get("custom_draft_test").enabled)
+
+        r_del_custom = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({"rule_id": "custom_draft_test", "tab": "filters", "action": "delete"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(r_del_custom.status_code, 303)
+        self.assertIn("result=filter-deleted", r_del_custom.headers["location"])
+        self.assertIsNone(self.responder.filter_rule_catalog.get("custom_draft_test"))
+
+    def test_zip_auto_import_export_and_zip_slip_rejection(self) -> None:
+        # 1) Export all assets as ZIP
+        exp_resp = self.client.https_request(
+            "GET", "/dashboard/admin/rag/export", query="scope=all", headers=self.admin_auth
+        )
+        self.assertEqual(exp_resp.status_code, 200)
+        self.assertEqual(exp_resp.headers.get("cache-control"), "no-store")
+        self.assertIn("wechat-support-assets-", exp_resp.headers.get("content-disposition", ""))
+        with zipfile.ZipFile(io.BytesIO(exp_resp.body), "r") as zf:
+            names = set(zf.namelist())
+        self.assertIn("corpus/0. 常见问题.md", names)
+        self.assertIn("corpus/9. 本馆简介.md", names)
+        self.assertIn("presets/1. 开馆时间.md", names)
+        self.assertIn("templates/greeting.md", names)
+        self.assertIn("filters/emergency_safety.md", names)
+
+        # 2) Auto-import a valid multi-layer ZIP bundle!
+        bundle_zip = _make_zip_bytes(
+            {
+                "corpus/0. 电子资源指南.md": (
+                    '---\ntitle: "电子资源指南"\nsource: "https://www.lib.stu.edu.cn/eres"\n---\n\n'
+                    "## 访问方式\n\n校外可通过 WebVPN 访问知网等数据库。\n"
+                ).encode("utf-8"),
+                "corpus/9. 馆舍分布.md": (
+                    '---\ntitle: "馆舍分布"\n---\n\n桑浦山与东海岸两校区均设阅览馆。\n'
+                ).encode("utf-8"),
+                "presets/1. 座位预约说明.md": (
+                    "---\n"
+                    'id: "preset_seat_book"\n'
+                    'title: "座位预约说明"\n'
+                    "aliases:\n"
+                    '  - "怎么预约自习座位"\n'
+                    'applicability: "仅适用于读者询问自习座位在线预约方式"\n'
+                    "---\n"
+                    "请通过图书馆微信公众号「座位预约」菜单提前预约自习座位。\n"
+                ).encode("utf-8"),
+                "templates/custom_zip_tpl.md": render_template_markdown(
+                    template_id="custom_zip_tpl",
+                    title="压缩包导入模板",
+                    slot="custom",
+                    required=False,
+                    enabled=True,
+                    body="这是通过 ZIP 导入的固定模板文案。",
+                ).encode("utf-8"),
+                "filters/custom_zip_flt.md": (
+                    "---\n"
+                    'id: "custom_zip_flt"\n'
+                    'title: "压缩包过滤规则"\n'
+                    'category: "invalid"\n'
+                    'reason: "zip_imported_noise"\n'
+                    "priority: 70\n"
+                    "enabled: true\n"
+                    "patterns:\n"
+                    '  - "^测试导入词$"\n'
+                    "---\n"
+                ).encode("utf-8"),
+            }
+        )
+        mp_body, mp_ct = _multipart_body(
+            {"target_layer": "auto", "tab": "all"},
+            [("files", "assets-bundle.zip", bundle_zip)],
+        )
+        r_zip = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/upload",
+            body=mp_body,
+            headers={**self.admin_auth, "origin": _PUBLIC_ORIGIN, "content-type": mp_ct},
+        )
+        self.assertEqual(r_zip.status_code, 303)
+        self.assertIn("result=imported-rebuild", r_zip.headers["location"])
+        self.assertIn("saved=5", r_zip.headers["location"])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 1)
+        self.assertTrue((self.dynamic_corpus_dir / "0. 电子资源指南.md").is_file())
+        self.assertTrue((self.dynamic_corpus_dir / "9. 馆舍分布.md").is_file())
+        self.assertIsNotNone(self.responder.preset_catalog.get_by_id("preset_seat_book"))
+        self.assertIsNotNone(self.responder.template_catalog.get("custom_zip_tpl"))
+        self.assertIsNotNone(self.responder.filter_rule_catalog.get("custom_zip_flt"))
+
+        # 3) Zip Slip traversal & symlink ZIPs MUST be rejected with zero files written!
+        evil_slip_zip = _make_zip_bytes(
+            {"../escaped.md": b'---\ntitle: "evil"\n---\n\nbody\n'}
+        )
+        mp_evil, ct_evil = _multipart_body(
+            {"target_layer": "auto", "tab": "all"},
+            [("files", "evil.zip", evil_slip_zip)],
+        )
+        r_evil = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/upload",
+            body=mp_evil,
+            headers={**self.admin_auth, "origin": _PUBLIC_ORIGIN, "content-type": ct_evil},
+        )
+        self.assertEqual(r_evil.status_code, 303)
+        self.assertIn("result=upload-unsafe-zip", r_evil.headers["location"])
+        self.assertFalse((self.runtime_root / "escaped.md").exists())
+
+        evil_sym_zip = _make_zip_bytes({}, symlink_entries={"templates/link.md": b"/etc/passwd"})
+        mp_sym, ct_sym = _multipart_body(
+            {"target_layer": "auto", "tab": "all"},
+            [("files", "sym.zip", evil_sym_zip)],
+        )
+        r_sym = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/upload",
+            body=mp_sym,
+            headers={**self.admin_auth, "origin": _PUBLIC_ORIGIN, "content-type": ct_sym},
+        )
+        self.assertEqual(r_sym.status_code, 303)
+        self.assertIn("result=upload-unsafe-zip", r_sym.headers["location"])
+
+    def test_history_backup_and_restore_assets_round_trip(self) -> None:
+        # 1) Customize a template and verify admin panel exposes both asset checkboxes.
+        admin_page = self.client.https_request("GET", "/dashboard/admin", headers=self.admin_auth)
+        self.assertEqual(admin_page.status_code, 200)
+        self.assertIn('name="include_assets"', admin_page.text)
+        self.assertIn('name="restore_assets"', admin_page.text)
+
+        custom_greeting = "您好！这是备份前的专属问候文案。"
+        (self.templates_dir / "greeting.md").write_text(
+            render_template_markdown(
+                template_id="greeting",
+                title="读者问候",
+                slot="greeting",
+                required=True,
+                enabled=True,
+                body=custom_greeting,
+            ),
+            encoding="utf-8",
+        )
+        self.responder.reload_templates()
+
+        # 2) Backup with include_assets=yes
+        backup_resp = self.client.https_request(
+            "POST",
+            "/dashboard/admin/history/backup",
+            body=urlencode({"include_assets": "yes"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(backup_resp.status_code, 200)
+        self.assertEqual(backup_resp.headers.get("cache-control"), "no-store")
+        backup_zip_bytes = backup_resp.body
+        with zipfile.ZipFile(io.BytesIO(backup_zip_bytes), "r") as zf:
+            names = set(zf.namelist())
+            manifest = json.loads(zf.read("backup-manifest.json").decode("utf-8"))
+        self.assertTrue(manifest["includes_assets"])
+        self.assertGreater(manifest["asset_file_count"], 10)
+        self.assertIn("assets/corpus/0. 常见问题.md", names)
+        self.assertIn("assets/presets/1. 开馆时间.md", names)
+        self.assertIn("assets/templates/greeting.md", names)
+        self.assertIn("assets/filters/emergency_safety.md", names)
+        self.assertIn("assets/.seed-state.json", names)
+
+        # 3) Mutate/delete runtime assets on disk after backup!
+        (self.dynamic_corpus_dir / "0. 常见问题.md").unlink()
+        (self.templates_dir / "greeting.md").write_text(
+            render_template_markdown(
+                template_id="greeting",
+                title="读者问候",
+                slot="greeting",
+                required=True,
+                enabled=True,
+                body="被覆盖的临时问候文案",
+            ),
+            encoding="utf-8",
+        )
+        self.responder.reload_templates()
+        self.assertEqual(self.responder.template_catalog.get_reply("greeting"), "被覆盖的临时问候文案")
+
+        # 4) Restore with restore_assets=yes -> restores all assets, hot-reloads, and rebuilds index!
+        mp_restore, ct_restore = _multipart_body(
+            {"confirm": "yes", "restore_assets": "yes"},
+            [("backup_file", "backup.zip", backup_zip_bytes)],
+        )
+        reloads_p_before = self.responder.preset_reloads
+        reloads_t_before = self.responder.template_reloads
+        reloads_f_before = self.responder.filter_reloads
+        r_restore = self.client.https_request(
+            "POST",
+            "/dashboard/admin/history/restore",
+            body=mp_restore,
+            headers={**self.admin_auth, "origin": _PUBLIC_ORIGIN, "content-type": ct_restore},
+        )
+        self.assertEqual(r_restore.status_code, 303)
+        self.assertIn("result=history-restored", r_restore.headers["location"])
+        self.assertIn("assets=", r_restore.headers["location"])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertTrue((self.dynamic_corpus_dir / "0. 常见问题.md").is_file())
+        self.assertEqual(self.responder.template_catalog.get_reply("greeting"), custom_greeting)
+        self.assertGreater(self.responder.preset_reloads, reloads_p_before)
+        self.assertGreater(self.responder.template_reloads, reloads_t_before)
+        self.assertGreater(self.responder.filter_reloads, reloads_f_before)
+        self.assertEqual(len(self.rebuild_calls), 1)
+        self.assertTrue(is_category_seeded(self.runtime_root, "corpus"))
+
+        # 5) Malicious backup ZIP with invalid assets category path rejected as corrupt!
+        with zipfile.ZipFile(io.BytesIO(backup_zip_bytes), "r") as orig:
+            entries = {info.filename: orig.read(info.filename) for info in orig.infolist() if not info.is_dir()}
+        entries["assets/evil_cat/hack.md"] = b"---\ntitle: x\n---\nbody\n"
+        bad_zip = _make_zip_bytes(entries)
+        mp_bad, ct_bad = _multipart_body(
+            {"confirm": "yes", "restore_assets": "yes"},
+            [("backup_file", "bad.zip", bad_zip)],
+        )
+        r_bad_restore = self.client.https_request(
+            "POST",
+            "/dashboard/admin/history/restore",
+            body=mp_bad,
+            headers={**self.admin_auth, "origin": _PUBLIC_ORIGIN, "content-type": ct_bad},
+        )
+        self.assertEqual(r_bad_restore.status_code, 303)
+        self.assertIn("result=history-restore-corrupt", r_bad_restore.headers["location"])
+
+    def test_editor_csp_pending_dialogs_json_filter_test_and_scoped_export(self) -> None:
+        # Template & Filter create/edit pages are strict CSP clean and embed draft tester.
+        for path, query in (
+            ("/dashboard/admin/rag/templates/edit", "mode=create&tab=templates"),
+            ("/dashboard/admin/rag/templates/edit", "template_id=greeting&tab=templates"),
+            ("/dashboard/admin/rag/filters/edit", "mode=create&tab=filters"),
+            ("/dashboard/admin/rag/filters/edit", "rule_id=emergency_safety&tab=filters"),
+            ("/dashboard/admin/rag/corpus/edit", "filename=0.%20%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98.md&tab=tier2"),
+        ):
+            r = self.client.https_request("GET", path, query=query, headers=self.admin_auth)
+            self.assertEqual(r.status_code, 200, f"GET {path}?{query} failed")
+            self._assert_csp_clean(r.text, r.headers)
+
+        # Slow POST actions carry data-pending-immediate="1" for live progress dialog.
+        rag_all = self.client.https_request("GET", "/dashboard/admin/rag", query="tab=all", headers=self.admin_auth)
+        self.assertIn('action="/dashboard/admin/rag/upload"', rag_all.text)
+        self.assertIn('action="/dashboard/admin/rag/presets/delete" data-pending-immediate="1"', rag_all.text)
+        self.assertIn('action="/dashboard/admin/rag/dynamic/delete" data-pending-immediate="1"', rag_all.text)
+
+        # JSON payload to POST /dashboard/admin/rag/filters/test works cleanly.
+        r_json = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/test",
+            body=json.dumps({"sample_text": "好的，谢谢老师！"}).encode("utf-8"),
+            headers={
+                **self.admin_auth,
+                "origin": _PUBLIC_ORIGIN,
+                "content-type": "application/json",
+            },
+        )
+        self.assertEqual(r_json.status_code, 200)
+        parsed = json.loads(r_json.text)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["category"], "invalid")
+        self.assertTrue(parsed["is_closing_ack"])
+
+        # Scoped export & invalid scope handling.
+        r_tpl_exp = self.client.https_request(
+            "GET", "/dashboard/admin/rag/export", query="scope=templates", headers=self.admin_auth
+        )
+        self.assertEqual(r_tpl_exp.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(r_tpl_exp.body), "r") as zf:
+            names = set(zf.namelist())
+        self.assertIn("templates/greeting.md", names)
+        self.assertFalse(any(n.startswith("filters/") or n.startswith("corpus/") for n in names))
+
+        r_bad_scope = self.client.https_request(
+            "GET", "/dashboard/admin/rag/export", query="scope=unknown", headers=self.admin_auth
+        )
+        self.assertEqual(r_bad_scope.status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

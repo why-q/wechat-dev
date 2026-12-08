@@ -6494,6 +6494,12 @@ a.msg-link-card:focus-visible {
   flex-shrink: 0;
 }
 
+.history-backup-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 /* Evening Reading Room — explicit Dark Mode contrast refinements */
 :root[data-theme="dark"] .msg-link-card {
   background: var(--surface-tint);

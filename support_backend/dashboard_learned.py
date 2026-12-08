@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 import html
+from urllib.parse import quote
 
 from .learned_rules import LearnedRule, TargetTemplate
 from .shared import render_notice_html
@@ -151,6 +152,20 @@ LEARNED_EXTRA_CSS = """
   align-items: center;
   gap: 6px;
   margin-left: auto;
+}
+.learned-md-link {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--green);
+  text-decoration: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-small, 5px);
+  border: 1px solid var(--green-border);
+  background: var(--green-soft);
+  white-space: nowrap;
+}
+.learned-md-link:hover {
+  text-decoration: underline;
 }
 .learned-template-id {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -662,6 +677,7 @@ def _render_template_card(
     all_templates: Sequence[TargetTemplate],
     template_map: Mapping[str, TargetTemplate],
     return_query: str,
+    show_markdown_edit_links: bool = True,
 ) -> str:
     cand_n = sum(1 for r in rules if r.status == "candidate")
     active_n = sum(1 for r in rules if r.status == "active")
@@ -802,13 +818,22 @@ def _render_template_card(
         "</form>"
     )
 
+    md_edit_link = ""
+    if show_markdown_edit_links and tpl.editable:
+        if tpl.target_kind == "preset":
+            md_href = f'/dashboard/admin/rag/presets/edit?preset_id={quote(tpl.target_id, safe="")}&tab=presets'
+            md_edit_link = f'<a class="learned-md-link" href="{md_href}">Markdown 原文编辑</a>'
+        elif tpl.is_builtin:
+            md_href = f'/dashboard/admin/rag/templates/edit?template_id={quote(tpl.target_id, safe="")}&tab=templates'
+            md_edit_link = f'<a class="learned-md-link" href="{md_href}">Markdown 原文编辑</a>'
+
     return (
         '<section class="panel panel--span-12">'
         '<div class="learned-template-head">'
         '<div class="learned-template-title">'
         f"{kind_badge}<h2>{html.escape(tpl.title)}</h2>{id_span}{override_badge}"
         "</div>"
-        f'<div class="learned-template-stats">{"".join(count_badges)}</div>'
+        f'<div class="learned-template-stats">{"".join(count_badges)}{md_edit_link}</div>'
         "</div>"
         f"{reply_details}"
         f"{list_html}"
@@ -829,6 +854,7 @@ def render_learned_rules_page(
     base_url: str = "/dashboard/presets",
     embedded_tab: str = "",
     show_cli_tip: bool = True,
+    show_markdown_edit_links: bool = True,
 ) -> str:
     """Render the body HTML for templates + learned lexicon management (zero duplicate tab bars)."""
     safe_view = active_view if active_view in {"by_template", "list"} else "by_template"
@@ -1019,6 +1045,7 @@ def render_learned_rules_page(
                     all_templates=templates,
                     template_map=template_map,
                     return_query=return_query,
+                    show_markdown_edit_links=show_markdown_edit_links,
                 )
             )
         body_html = f'<div class="dashboard-grid">{"".join(cards)}</div>'

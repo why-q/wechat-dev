@@ -9,16 +9,20 @@ Inspects all knowledge layers without invoking embedding/LLM APIs:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import logging
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import re
+import stat
 from typing import Any
 from urllib.parse import quote, urlsplit
+import zipfile
 
 from .articles import (
     ArticleArchiveStore,
@@ -30,11 +34,28 @@ from .articles import (
     _TOMBSTONE_STATES,
     _normalize_article_url,
 )
+from .assets_migration import (
+    is_category_seeded,
+    resolve_active_corpus_dirs,
+    resolve_active_presets_dirs,
+)
+from .eval_schema import DEFAULT_EVAL_CASES_PATH, load_eval_cases
+from .filter_rules import (
+    FilterLoadError,
+    FilterRuleCatalog,
+    FilterRuleDocument,
+    FilterRuleValidation,
+    VALID_FILTER_CATEGORIES,
+    render_filter_rule_markdown,
+    validate_filter_rule_markdown,
+)
+from .filters import classify_message
 from .knowledge import _chunk_sections_pure_python
 from .obsidian_cleaner import (
     clean_obsidian_clipper_markdown,
     safe_obsidian_output_filename,
 )
+from .preset_workflow import deterministic_preset_guardrails
 from .presets import (
     PresetCatalog,
     PresetDocument,
@@ -48,6 +69,17 @@ from .presets import (
     write_dynamic_preset,
 )
 from .shared import atomic_write_text, escape_html, render_notice_html
+from .templates import (
+    MAX_TEMPLATE_BODY_BYTES,
+    REQUIRED_SYSTEM_TEMPLATE_IDS,
+    SYSTEM_TEMPLATE_MAP,
+    TemplateCatalog,
+    TemplateDocument,
+    TemplateLoadError,
+    TemplateMarkdownValidation,
+    render_template_markdown,
+    validate_template_markdown,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -86,9 +118,24 @@ _MAX_PRESET_WECHAT_BYTES = 1800
 
 UTC_PLUS_8 = timezone(timedelta(hours=8))
 
-VALID_RAG_TABS = frozenset({"all", "tier2", "presets", "background", "staged"})
+VALID_RAG_TABS = frozenset({"all", "tier2", "presets", "templates", "filters", "background", "staged"})
+VALID_UPLOAD_LAYERS = frozenset({"staged", "auto", "tier2", "presets", "templates", "filters", "background"})
+VALID_EXPORT_SCOPES = frozenset({"all", "corpus", "presets", "templates", "filters"})
+HIGH_RISK_FILTER_CATEGORIES = frozenset({"emergency", "feedback", "closing_ack", "wechat_placeholder"})
 MAX_UPLOAD_FILE_BYTES = 512 * 1024
 MAX_UPLOAD_BATCH_FILES = 20
+MAX_ZIP_IMPORT_FILES = 100
+MAX_ZIP_IMPORT_TOTAL_BYTES = 8 * 1024 * 1024
+
+_FILTER_CATEGORY_META: dict[str, tuple[str, str]] = {
+    "emergency": ("紧急事件", "urgent"),
+    "feedback": ("意见反馈", "teal"),
+    "greeting": ("纯问候语", "good"),
+    "invalid": ("噪音忽略", "muted"),
+    "closing_ack": ("结案致谢", "muted"),
+    "wechat_placeholder": ("微信占位符", "muted"),
+    "same_case_fallback": ("工单续接兜底", "ochre"),
+}
 
 _ORIGIN_LABELS: dict[str, str] = {
     "obsidian_clipper": "Obsidian 清洗上传",
@@ -149,6 +196,71 @@ RAG_DRAWER_SCRIPT: str = (
     "}"
     "if(typeof window!=='undefined'&&window.addEventListener)window.addEventListener('dashboard:content-swapped',initBatchScopes);"
     "initBatchScopes();"
+    "function renderTestBox(box,data){"
+    "while(box.firstChild)box.removeChild(box.firstChild);"
+    "box.hidden=false;"
+    "if(!data||!data.ok){"
+    "var errDiv=document.createElement('div');"
+    "errDiv.className='rag-tester-error';"
+    "var errs=(data&&data.validation_errors&&data.validation_errors.length)?data.validation_errors:['试测请求失败，请检查草稿语法或刷新重试'];"
+    "errDiv.textContent='草稿校验未通过：'+errs.join('；');"
+    "box.appendChild(errDiv);"
+    "return;"
+    "}"
+    "var grid=document.createElement('div');"
+    "grid.className='rag-tester-grid';"
+    "var pairs=["
+    "['分流分类',String(data.category||'-')],"
+    "['命中原因',String(data.reason||'-')],"
+    "['结案致谢 (is_closing_ack)',data.is_closing_ack?'是 (true)':'否 (false)'],"
+    "['规范化文本',String(data.normalized_text||'(空)')]"
+    "];"
+    "for(var i=0;i<pairs.length;i++){"
+    "var item=document.createElement('div');"
+    "item.className='rag-tester-kv';"
+    "var k=document.createElement('span');"
+    "k.className='rag-tester-k';"
+    "k.textContent=pairs[i][0];"
+    "var v=document.createElement('code');"
+    "v.className='rag-tester-v';"
+    "v.textContent=pairs[i][1];"
+    "item.appendChild(k);item.appendChild(v);grid.appendChild(item);"
+    "}"
+    "if(data.draft_applied){"
+    "var note=document.createElement('p');"
+    "note.className='rag-inline-meta';"
+    "note.textContent='已实时应用当前编辑区未保存草稿（不写入磁盘或数据库）。';"
+    "box.appendChild(note);"
+    "}"
+    "box.appendChild(grid);"
+    "}"
+    "document.addEventListener('submit',function(e){"
+    "var form=e.target&&e.target.closest?e.target.closest('[data-filter-tester-form]'):null;"
+    "if(!form||typeof fetch!=='function')return;"
+    "e.preventDefault();"
+    "var resultBox=form.parentElement?form.parentElement.querySelector('[data-filter-tester-result]'):null;"
+    "if(!resultBox)return;"
+    "var sampleInput=form.querySelector('[name=sample_text]');"
+    "var sampleText=sampleInput?sampleInput.value:'';"
+    "var msgTypeEl=form.querySelector('[name=msg_type]');"
+    "var msgType=msgTypeEl?msgTypeEl.value:'text';"
+    "var draftSrc=form.getAttribute('data-filter-draft-source');"
+    "var draftMd='';"
+    "if(draftSrc){var ta=document.getElementById(draftSrc);if(ta)draftMd=ta.value;}"
+    "var params=new URLSearchParams();"
+    "params.set('sample_text',sampleText);"
+    "params.set('msg_type',msgType);"
+    "if(draftMd)params.set('draft_markdown',draftMd);"
+    "fetch(form.getAttribute('action')||'/dashboard/admin/rag/filters/test',{"
+    "method:'POST',credentials:'same-origin',"
+    "headers:{'Accept':'application/json','X-Requested-With':'fetch','Content-Type':'application/x-www-form-urlencoded'},"
+    "body:params.toString()"
+    "}).then(function(r){return r.json();}).then(function(data){"
+    "renderTestBox(resultBox,data);"
+    "}).catch(function(){"
+    "renderTestBox(resultBox,{ok:false,validation_errors:['网络请求异常，请重试']});"
+    "});"
+    "});"
     "})();"
 )
 
@@ -159,8 +271,8 @@ RAG_DOCS_EXTRA_CSS: str = """
    ============================================================ */
 .rag-kpi-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px;
   margin-bottom: 16px;
 }
 
@@ -361,6 +473,188 @@ RAG_DOCS_EXTRA_CSS: str = """
   background: var(--ochre-soft);
   border-color: var(--ochre-border);
   color: var(--ochre);
+}
+
+.rag-tier-tag--template {
+  background: var(--green-soft);
+  border-color: var(--green-border);
+  color: var(--green-ink, var(--green));
+}
+
+.rag-tier-tag--filter {
+  background: var(--ochre-soft);
+  border-color: var(--ochre-border);
+  color: var(--ochre-ink, var(--ochre));
+}
+
+.rag-panel-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.rag-pipeline-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.rag-layer-select {
+  min-width: 240px;
+  max-width: 420px;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.rag-inline-form {
+  display: inline-flex;
+  margin: 0;
+}
+
+.rag-preview-text {
+  margin: 6px 0 2px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--body-ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.rag-load-warn {
+  margin: 0 0 14px;
+  padding: 11px 14px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--ochre-border);
+  background: var(--ochre-soft);
+  color: var(--ochre-ink, var(--ink));
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.rag-tester-box {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface-tint);
+}
+
+.rag-tester-title {
+  margin: 0 0 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.rag-tester-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.rag-tester-input {
+  flex: 1 1 280px;
+  min-width: 180px;
+  padding: 7px 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.rag-tester-result {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--rule);
+}
+
+.rag-tester-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 12px;
+  margin-top: 6px;
+}
+
+.rag-tester-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rule);
+  background: var(--surface);
+}
+
+.rag-tester-k {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.rag-tester-v {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.rag-tester-error {
+  padding: 8px 10px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--rust-border);
+  background: var(--rust-soft);
+  color: var(--rust);
+  font-size: 12.5px;
+}
+
+.rag-editor-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+  margin-bottom: 12px;
+}
+
+.rag-editor-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--body-ink);
+}
+
+.rag-editor-field input,
+.rag-editor-field select {
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.rag-regression-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--rust);
+  cursor: pointer;
 }
 
 .rag-source-link {
@@ -865,6 +1159,12 @@ RAG_DOCS_EXTRA_CSS: str = """
   font-size: 13.5px;
 }
 
+@media (max-width: 1120px) {
+  .rag-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 960px) {
   .rag-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -962,7 +1262,7 @@ class RagStagedDoc:
 
 @dataclass(frozen=True)
 class RagDocumentInventory:
-    """Snapshot of all RAG document layers visible in the admin dashboard."""
+    """Snapshot of all RAG knowledge, template, and filter rule layers visible in the admin dashboard."""
 
     tier2_docs: tuple[RagTier2Doc, ...]
     preset_cards: tuple[RagPresetCard, ...]
@@ -973,6 +1273,15 @@ class RagDocumentInventory:
     corpus_dir: str
     index_dir: str
     staged_dir: str
+    template_cards: tuple[TemplateDocument, ...] = ()
+    template_load_errors: tuple[TemplateLoadError, ...] = ()
+    filter_cards: tuple[FilterRuleDocument, ...] = ()
+    filter_load_errors: tuple[FilterLoadError, ...] = ()
+    corpus_seeded: bool = False
+    presets_seeded: bool = False
+    templates_dir: str = ""
+    filters_dir: str = ""
+    seed_filter_ids: frozenset[str] = frozenset()
 
 
 _esc = escape_html
@@ -1184,7 +1493,7 @@ def _preset_doc_to_card(preset: PresetDocument) -> RagPresetCard:
 
 
 def _load_presets_safely(
-    corpus_path: Path,
+    corpus_path: Path | None,
     dynamic_presets_dir: Path | None,
 ) -> tuple[PresetCatalog, list[RagPresetCard]]:
     """Load `1.*.md` presets without letting one malformed or non-UTF-8 file crash the page."""
@@ -1303,21 +1612,33 @@ def load_rag_document_inventory(
     dynamic_presets_dir: Path | None = None,
     index_dir: Path | None = None,
     staged_dir: Path | None = None,
+    templates_dir: Path | None = None,
+    filters_dir: Path | None = None,
+    seed_assets_dir: Path | None = None,
 ) -> RagDocumentInventory:
-    """Load read-only snapshots of all 4 RAG knowledge layers (static + runtime overlay)."""
+    """Load read-only snapshots of all knowledge, template, and filter asset layers."""
     corpus_path = Path(corpus_dir)
     live_chunks_by_file, index_ready = _read_live_index_chunks(index_dir)
 
+    corpus_seeded = bool(
+        dynamic_corpus_dir is not None
+        and is_category_seeded(Path(dynamic_corpus_dir).parent, "corpus")
+    )
+    eff_corpus_dir, eff_dynamic_corpus_dir = resolve_active_corpus_dirs(
+        corpus_path,
+        dynamic_corpus_dir,
+    )
+
     merged_corpus_files: dict[str, tuple[Path, bool]] = {}
-    if corpus_path.is_dir():
-        for path in sorted(corpus_path.iterdir()):
-            if path.is_file() and path.suffix.lower() in {".md", ".txt"}:
-                merged_corpus_files[path.name] = (path, False)
-    if dynamic_corpus_dir is not None:
-        dyn_corpus_path = Path(dynamic_corpus_dir)
+    if eff_corpus_dir.is_dir():
+        for path in sorted(eff_corpus_dir.iterdir()):
+            if not path.is_symlink() and path.is_file() and path.suffix.lower() in {".md", ".txt"}:
+                merged_corpus_files[path.name] = (path, corpus_seeded)
+    if eff_dynamic_corpus_dir is not None:
+        dyn_corpus_path = Path(eff_dynamic_corpus_dir)
         if dyn_corpus_path.is_dir():
             for path in sorted(dyn_corpus_path.iterdir()):
-                if path.is_file() and path.suffix.lower() in {".md", ".txt"}:
+                if not path.is_symlink() and path.is_file() and path.suffix.lower() in {".md", ".txt"}:
                     merged_corpus_files[path.name] = (path, True)
 
     tier2_docs: list[RagTier2Doc] = []
@@ -1391,7 +1712,25 @@ def load_rag_document_inventory(
                 )
             )
 
-    _, preset_cards = _load_presets_safely(corpus_path, dynamic_presets_dir)
+    presets_seeded = bool(
+        dynamic_presets_dir is not None
+        and is_category_seeded(Path(dynamic_presets_dir).parent, "presets")
+    )
+    eff_static_presets_dir, eff_dynamic_presets_dir = resolve_active_presets_dirs(
+        corpus_path,
+        dynamic_presets_dir,
+    )
+    _, preset_cards = _load_presets_safely(eff_static_presets_dir, eff_dynamic_presets_dir)
+
+    template_catalog = TemplateCatalog.from_dir(templates_dir)
+    filter_catalog = FilterRuleCatalog.from_dir(filters_dir)
+
+    seed_filter_ids: frozenset[str]
+    if seed_assets_dir is not None and (Path(seed_assets_dir) / "filters").is_dir():
+        seed_cat = FilterRuleCatalog.from_dir(Path(seed_assets_dir) / "filters")
+        seed_filter_ids = frozenset(doc.rule_id for doc in seed_cat.rules)
+    else:
+        seed_filter_ids = frozenset(doc.rule_id for doc in FilterRuleCatalog.default().rules)
 
     staged_docs: list[RagStagedDoc] = []
     if staged_dir is not None and Path(staged_dir).is_dir():
@@ -1500,9 +1839,18 @@ def load_rag_document_inventory(
         staged_docs=tuple(staged_docs),
         index_chunk_count=index_chunk_count,
         index_ready=index_ready,
-        corpus_dir=str(corpus_path),
+        corpus_dir=str(eff_corpus_dir if corpus_seeded else corpus_path),
         index_dir=str(index_dir) if index_dir is not None else "",
         staged_dir=str(staged_dir) if staged_dir is not None else "",
+        template_cards=template_catalog.templates,
+        template_load_errors=template_catalog.load_errors,
+        filter_cards=filter_catalog.rules,
+        filter_load_errors=filter_catalog.load_errors,
+        corpus_seeded=corpus_seeded,
+        presets_seeded=presets_seeded,
+        templates_dir=str(templates_dir) if templates_dir is not None else "",
+        filters_dir=str(filters_dir) if filters_dir is not None else "",
+        seed_filter_ids=seed_filter_ids,
     )
 
 
@@ -2033,7 +2381,7 @@ def _is_table_separator_row(cells: Sequence[str]) -> bool:
 
 
 def read_preset_markdown_by_id(
-    corpus_dir: Path,
+    corpus_dir: Path | None,
     dynamic_presets_dir: Path | None,
     preset_id: str,
 ) -> tuple[PresetDocument, str, PresetCatalog] | None:
@@ -2041,7 +2389,8 @@ def read_preset_markdown_by_id(
     clean_id = str(preset_id or "").strip()
     if not clean_id or not _PRESET_ID_RE.match(clean_id):
         return None
-    catalog, _ = _load_presets_safely(Path(corpus_dir), dynamic_presets_dir)
+    eff_static, eff_dynamic = resolve_active_presets_dirs(corpus_dir, dynamic_presets_dir)
+    catalog, _ = _load_presets_safely(eff_static, eff_dynamic)
     preset = catalog.get_by_id(clean_id)
     if preset is None:
         return None
@@ -2401,7 +2750,8 @@ def save_edited_preset_markdown(
             applicability=validation.applicability,
             body=validation.body,
         )
-        PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_presets_dir)
+        eff_static, eff_dynamic = resolve_active_presets_dirs(corpus_dir, dynamic_presets_dir)
+        PresetCatalog.from_corpus_dirs(eff_static, eff_dynamic)
     except ValueError:
         try:
             restore_dynamic_preset_files(
@@ -2434,6 +2784,541 @@ def save_edited_preset_markdown(
             errors=validation.errors + ("写入或校验动态预设目录时发生磁盘异常，已自动回滚，请稍后重试。",),
         )
     return True, validation
+
+
+def _is_safe_corpus_filename(filename: str) -> bool:
+    clean = str(filename or "").strip()
+    if (
+        not clean
+        or "/" in clean
+        or "\\" in clean
+        or ".." in clean
+        or clean.startswith(".")
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean)
+        or not clean.lower().endswith(".md")
+    ):
+        return False
+    stem = clean[:-3]
+    return stem.startswith(("0.", "9.")) and bool(stem[2:].strip())
+
+
+def read_corpus_markdown_file(
+    corpus_dir: Path,
+    dynamic_corpus_dir: Path | None,
+    filename: str,
+) -> tuple[str, str, bool] | None:
+    """Safely read a `0.*.md` or `9.*.md` corpus document from active corpus directories."""
+    clean_name = str(filename or "").strip()
+    if not _is_safe_corpus_filename(clean_name):
+        return None
+    corpus_seeded = bool(
+        dynamic_corpus_dir is not None
+        and is_category_seeded(Path(dynamic_corpus_dir).parent, "corpus")
+    )
+    eff_corpus_dir, eff_dynamic_corpus_dir = resolve_active_corpus_dirs(
+        Path(corpus_dir),
+        dynamic_corpus_dir,
+    )
+
+    candidates: list[tuple[Path, bool]] = []
+    if eff_dynamic_corpus_dir is not None:
+        candidates.append((Path(eff_dynamic_corpus_dir), True))
+    candidates.append((Path(eff_corpus_dir), corpus_seeded))
+
+    for directory, is_dyn in candidates:
+        if not directory.is_dir():
+            continue
+        root = directory.resolve()
+        raw_target = root / clean_name
+        if raw_target.is_symlink():
+            continue
+        try:
+            resolved = raw_target.resolve()
+        except OSError:
+            continue
+        if resolved.parent != root or not resolved.is_file():
+            continue
+        try:
+            content = resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        return resolved.name, content, is_dyn
+    return None
+
+
+def validate_corpus_markdown(
+    raw_markdown: str,
+    *,
+    filename: str = "",
+    prefix: str = "",
+) -> StagedMarkdownValidation:
+    """Validate `0.` / `9.` corpus Markdown (frontmatter, body, dangerous HTML, safe filename)."""
+    base = validate_staged_markdown(raw_markdown, filename=filename)
+    errors = list(base.errors)
+    warnings = list(base.warnings)
+
+    clean_name = str(filename or "").strip()
+    clean_prefix = str(prefix or "").strip()
+    if clean_prefix in {"0", "0."}:
+        norm_prefix = "0."
+    elif clean_prefix in {"9", "9."}:
+        norm_prefix = "9."
+    else:
+        norm_prefix = ""
+
+    if clean_name:
+        if not _is_safe_corpus_filename(clean_name):
+            errors.append("文件名不合法，须以 0. 或 9. 开头、以 .md 结尾且不含路径分隔符。")
+        elif norm_prefix and not clean_name.startswith(norm_prefix):
+            errors.append(f"文件名（{clean_name}）须以所选前缀 {norm_prefix} 开头。")
+
+    normalized = base.normalized_markdown
+    if _DANGEROUS_HTML_RE.search(normalized):
+        errors.append("文档包含禁止的原始 HTML 标签（script / iframe / style / object / embed）。")
+    if _UNSAFE_AUTOLINK_RE.search(normalized):
+        errors.append("文档包含不安全的链接协议（禁止 javascript: / data: / vbscript:）。")
+    for link_match in _MD_LINK_RE.finditer(normalized):
+        target = link_match.group(3).strip().strip("<>").strip()
+        lower_target = "".join(ch for ch in target.lower() if ord(ch) > 0x20)
+        if lower_target.startswith(("javascript:", "data:", "vbscript:")):
+            errors.append("文档包含不安全的 Markdown 链接协议（禁止 javascript: / data: / vbscript:）。")
+            break
+
+    return dataclass_replace(
+        base,
+        ok=len(errors) == 0,
+        errors=tuple(errors),
+        warnings=tuple(warnings),
+    )
+
+
+def default_corpus_starter_markdown(prefix: str) -> str:
+    clean = "9." if str(prefix or "").strip().startswith("9") else "0."
+    if clean == "9.":
+        return (
+            "---\n"
+            'title: "新背景参考资料"\n'
+            'source: ""\n'
+            "---\n\n"
+            "## 背景概述\n\n"
+            "请在此填写供馆员查阅的背景参考资料（9.* 文档不会进入向量检索）。\n"
+        )
+    return (
+        "---\n"
+        'title: "新向量检索文档"\n'
+        'source: "https://www.lib.stu.edu.cn/"\n'
+        "---\n\n"
+        "## 业务说明\n\n"
+        "请在此编写规范的图书馆业务说明，保存后将自动触发后台向量索引重建与热重载。\n"
+    )
+
+
+def validate_preset_for_create_or_import(
+    raw_markdown: str,
+    *,
+    catalog: PresetCatalog | None = None,
+    allow_existing_id: bool = False,
+) -> PresetMarkdownValidation:
+    """Validate a new or directly imported `1.` preset card with deterministic guardrails and 1800 B cap."""
+    base = validate_preset_markdown(
+        raw_markdown,
+        expected_preset_id="",
+        catalog=None,
+    )
+    errors = list(base.errors)
+    warnings = list(base.warnings)
+
+    if base.body and base.body_bytes > _MAX_PRESET_WECHAT_BYTES:
+        errors.append(
+            f"回复正文超出微信客服单条消息上限（当前 {base.body_bytes:,} 字节，上限 {_MAX_PRESET_WECHAT_BYTES} UTF-8 字节）。"
+        )
+
+    effective_catalog = catalog if catalog is not None else PresetCatalog([])
+    if base.preset_id:
+        existing = effective_catalog.get_by_id(base.preset_id)
+        if existing is not None and not allow_existing_id:
+            mode = "create"
+            target_id = ""
+        elif existing is not None and allow_existing_id:
+            mode = "merge"
+            target_id = base.preset_id
+        else:
+            mode = "create"
+            target_id = ""
+        guardrail_reasons = deterministic_preset_guardrails(
+            mode=mode,
+            target_preset_id=target_id,
+            preset_id=base.preset_id,
+            title=base.title,
+            aliases=base.aliases,
+            applicability=base.applicability,
+            body=base.body,
+            catalog=effective_catalog,
+        )
+        for reason in guardrail_reasons:
+            if reason not in errors:
+                errors.append(reason)
+
+    return dataclass_replace(
+        base,
+        ok=len(errors) == 0,
+        errors=tuple(errors),
+        warnings=tuple(warnings),
+    )
+
+
+def default_preset_starter_markdown() -> str:
+    return (
+        "---\n"
+        'id: "preset_custom_topic"\n'
+        'title: "示例业务咨询"\n'
+        "aliases:\n"
+        '  - "示例问题"\n'
+        'applicability: "仅适用于读者询问该项业务的常规公开规则说明，不适用于个人账号异常排障"\n'
+        "---\n"
+        "请在此编写标准回复正文（控制在 1800 UTF-8 字节以内，不含个人隐私信息）。\n"
+    )
+
+
+def default_template_starter_markdown() -> str:
+    return render_template_markdown(
+        template_id="custom_notice",
+        title="自定义固定模板",
+        slot="custom",
+        required=False,
+        enabled=True,
+        description="用于特定场景的自定义固定回复文案",
+        body="您好！请在此填写自定义固定回复正文（控制在 1800 UTF-8 字节以内）。",
+    )
+
+
+def default_filter_rule_starter_markdown() -> str:
+    return render_filter_rule_markdown(
+        rule_id="custom_filter_rule",
+        title="自定义过滤规则",
+        category="invalid",
+        reason="custom_filter_rule",
+        priority=60,
+        enabled=True,
+        exact_tokens=(),
+        patterns=(r"^示例测试词[！!]?$",),
+        exclude_patterns=(),
+        notes="请在此补充规则用途与维护说明（禁止使用 .* / .+ 或嵌套量词）。",
+    )
+
+
+def ensure_filters_dir_initialized(
+    filters_dir: Path,
+    *,
+    seed_assets_dir: Path | None = None,
+) -> None:
+    """Materialize default filter rules on first write if `filters_dir` has never been created."""
+    dir_path = Path(filters_dir)
+    if dir_path.exists():
+        return
+    dir_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(dir_path, 0o700)
+    except OSError:
+        pass
+
+    seed_filters = (Path(seed_assets_dir) / "filters") if seed_assets_dir is not None else None
+    copied_any = False
+    if seed_filters is not None and seed_filters.is_dir():
+        for src in sorted(seed_filters.glob("*.md")):
+            if src.is_symlink() or not src.is_file():
+                continue
+            try:
+                content = src.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            atomic_write_text(dir_path / src.name, content, mode=0o600, dir_mode=0o700)
+            copied_any = True
+
+    if not copied_any:
+        for doc in FilterRuleCatalog.default().rules:
+            atomic_write_text(
+                dir_path / f"{doc.rule_id}.md",
+                doc.raw_markdown or render_filter_rule_markdown(doc),
+                mode=0o600,
+                dir_mode=0o700,
+            )
+
+
+def run_filter_eval_regression(
+    preview_catalog: FilterRuleCatalog,
+    *,
+    eval_cases_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Run deterministic regression checks against `eval_cases.v1.jsonl` using `preview_catalog`."""
+    path = Path(eval_cases_path) if eval_cases_path is not None else DEFAULT_EVAL_CASES_PATH
+    if not path.is_file():
+        return []
+    try:
+        cases = load_eval_cases(path, split="all")
+    except (OSError, ValueError) as exc:
+        _LOGGER.warning("Skipping filter eval regression due to unreadable cases file %s: %s", path, exc)
+        return []
+
+    failures: list[dict[str, Any]] = []
+    for case in cases:
+        decision = classify_message(
+            msg_type=case.msg_type,
+            content=case.question,
+            event=case.event,
+            rule_catalog=preview_catalog,
+        )
+        if case.expected_filter_category:
+            if decision.category != case.expected_filter_category:
+                failures.append(
+                    {
+                        "case_id": case.case_id,
+                        "question": case.question or f"[{case.msg_type}:{case.event}]",
+                        "expected": case.expected_filter_category,
+                        "actual": decision.category,
+                        "reason": f"预期分类 {case.expected_filter_category}，实际 {decision.category}（{decision.reason}）",
+                    }
+                )
+        elif case.category in {"answer", "clarify", "staff", "abstain"} and case.msg_type == "text":
+            if decision.category != "question":
+                failures.append(
+                    {
+                        "case_id": case.case_id,
+                        "question": case.question,
+                        "expected": "question",
+                        "actual": decision.category,
+                        "reason": f"正常读者提问被误拦截为 {decision.category}（{decision.reason}）",
+                    }
+                )
+    return failures
+
+
+def _read_bounded_zip_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, max_bytes: int) -> bytes:
+    if info.file_size > max_bytes:
+        raise ValueError("zip_entry_too_large")
+    out = bytearray()
+    with zf.open(info, "r") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            if len(out) + len(chunk) > max_bytes:
+                raise ValueError("zip_entry_too_large")
+            out.extend(chunk)
+    return bytes(out)
+
+
+def unpack_asset_upload_entries(
+    uploads: Sequence[tuple[str, bytes]],
+) -> tuple[list[tuple[str, str, bytes]], list[str], bool]:
+    """Safely expand uploaded `.md`/`.markdown` and `.zip` bundles with Zip Slip & Zip Bomb guards.
+
+    Returns ``(entries, skip_errors, unsafe_zip_detected)``, where each entry is
+    ``(hint_dir, base_filename, raw_bytes)``.
+    """
+    entries: list[tuple[str, str, bytes]] = []
+    errors: list[str] = []
+    total_extracted_bytes = 0
+
+    for raw_name, raw_bytes in uploads:
+        safe_base = Path(str(raw_name or "")).name
+        suffix = Path(safe_base).suffix.lower()
+        if suffix == ".zip":
+            if not raw_bytes:
+                errors.append(f"已跳过空压缩包：{safe_base}")
+                continue
+            try:
+                zf = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
+            except zipfile.BadZipFile:
+                return [], [f"压缩包损坏或格式非法：{safe_base}"], True
+            with zf:
+                all_infos = zf.infolist()
+                for info in all_infos:
+                    entry_name = info.filename
+                    if (
+                        entry_name.startswith("/")
+                        or entry_name.startswith("\\")
+                        or "\\" in entry_name
+                        or ".." in PurePosixPath(entry_name).parts
+                    ):
+                        return [], [f"压缩包包含非法路径穿越条目：{entry_name}"], True
+                    if stat.S_ISLNK(info.external_attr >> 16):
+                        return [], [f"压缩包包含禁止的符号链接条目：{entry_name}"], True
+
+                for info in all_infos:
+                    if info.is_dir():
+                        continue
+                    parts = PurePosixPath(info.filename).parts
+                    if not parts or any(p == "__MACOSX" for p in parts):
+                        continue
+                    leaf = parts[-1]
+                    if leaf.startswith("."):
+                        continue
+                    if Path(leaf).suffix.lower() not in {".md", ".markdown"}:
+                        errors.append(f"压缩包内跳过非 Markdown 文件：{leaf}")
+                        continue
+                    if len(entries) >= MAX_ZIP_IMPORT_FILES:
+                        return [], [f"压缩包内 Markdown 文件数量超过上限（{MAX_ZIP_IMPORT_FILES}）"], True
+                    remaining = MAX_ZIP_IMPORT_TOTAL_BYTES - total_extracted_bytes
+                    if remaining <= 0:
+                        return [], ["压缩包解压总大小超出安全上限（8 MiB）"], True
+                    cap = min(MAX_UPLOAD_FILE_BYTES, remaining)
+                    try:
+                        data = _read_bounded_zip_entry(zf, info, max_bytes=cap)
+                    except ValueError:
+                        return [], [f"压缩包条目超出大小限制（单文件 ≤ 512 KiB，总量 ≤ 8 MiB）：{leaf}"], True
+                    total_extracted_bytes += len(data)
+                    hint_dir = ""
+                    for seg in reversed(parts[:-1]):
+                        seg_low = seg.strip().lower()
+                        if seg_low in {"corpus", "presets", "templates", "filters", "staged"}:
+                            hint_dir = seg_low
+                            break
+                    entries.append((hint_dir, leaf, data))
+        elif suffix in {".md", ".markdown"}:
+            if not raw_bytes or not raw_bytes.strip():
+                errors.append(f"已跳过空文件：{safe_base}")
+                continue
+            if len(raw_bytes) > MAX_UPLOAD_FILE_BYTES:
+                errors.append(f"文件超过 512 KiB 上限：{safe_base}")
+                continue
+            entries.append(("", safe_base, raw_bytes))
+        else:
+            errors.append(f"已跳过不支持的文件类型：{safe_base or '(未命名)'}")
+
+    return entries, errors, False
+
+
+def classify_markdown_asset_layer(hint_dir: str, filename: str, raw_text: str) -> str:
+    """Deterministically classify a Markdown file into `tier2|presets|templates|filters|background|staged`."""
+    clean_hint = str(hint_dir or "").strip().lower()
+    clean_name = Path(str(filename or "")).name
+
+    if clean_hint == "presets":
+        return "presets"
+    if clean_hint == "templates":
+        return "templates"
+    if clean_hint == "filters":
+        return "filters"
+    if clean_hint == "corpus":
+        if clean_name.startswith("0."):
+            return "tier2"
+        if clean_name.startswith("9."):
+            return "background"
+
+    if clean_name.startswith("0."):
+        return "tier2"
+    if clean_name.startswith("1."):
+        return "presets"
+    if clean_name.startswith("9."):
+        return "background"
+
+    try:
+        meta, _ = split_frontmatter(raw_text)
+    except Exception:
+        meta = {}
+
+    if isinstance(meta, dict) and meta:
+        cat = str(meta.get("category") or "").strip()
+        if cat in VALID_FILTER_CATEGORIES:
+            return "filters"
+        raw_id = str(meta.get("id") or "").strip()
+        if "aliases" in meta and raw_id:
+            return "presets"
+        if (
+            "slot" in meta
+            or "required" in meta
+            or raw_id in REQUIRED_SYSTEM_TEMPLATE_IDS
+        ):
+            return "templates"
+
+    return "staged"
+
+
+def build_assets_export_zip(
+    *,
+    scope: str,
+    corpus_dir: Path,
+    dynamic_corpus_dir: Path | None,
+    dynamic_presets_dir: Path | None,
+    templates_dir: Path | None,
+    filters_dir: Path | None,
+) -> tuple[bytes, dict[str, int]]:
+    """Build a downloadable ZIP archive of active Markdown assets for `scope`."""
+    clean_scope = str(scope or "all").strip().lower()
+    if clean_scope not in VALID_EXPORT_SCOPES:
+        raise ValueError(f"Unsupported export scope: {scope!r}")
+
+    categories = (
+        ("corpus", "presets", "templates", "filters")
+        if clean_scope == "all"
+        else (clean_scope,)
+    )
+    counts: dict[str, int] = {cat: 0 for cat in categories}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if "corpus" in categories:
+            eff_corpus, eff_dyn_corpus = resolve_active_corpus_dirs(Path(corpus_dir), dynamic_corpus_dir)
+            merged_corpus: dict[str, Path] = {}
+            for directory in (eff_corpus, eff_dyn_corpus):
+                if directory is None or not Path(directory).is_dir():
+                    continue
+                for path in sorted(Path(directory).iterdir()):
+                    if (
+                        not path.is_symlink()
+                        and path.is_file()
+                        and path.suffix.lower() == ".md"
+                        and (path.name.startswith("0.") or path.name.startswith("9."))
+                    ):
+                        merged_corpus[path.name] = path
+            for name in sorted(merged_corpus):
+                try:
+                    raw = merged_corpus[name].read_bytes()
+                except OSError:
+                    continue
+                zf.writestr(f"corpus/{name}", raw)
+                counts["corpus"] += 1
+
+        if "presets" in categories:
+            eff_static_presets, eff_dyn_presets = resolve_active_presets_dirs(
+                Path(corpus_dir),
+                dynamic_presets_dir,
+            )
+            _, preset_cards = _load_presets_safely(eff_static_presets, eff_dyn_presets)
+            seen_names: set[str] = set()
+            for card in preset_cards:
+                if not card.raw_markdown:
+                    continue
+                arc_leaf = Path(card.file_name).name or f"1. {card.preset_id}.md"
+                if arc_leaf in seen_names:
+                    arc_leaf = f"1. {card.preset_id}.md"
+                seen_names.add(arc_leaf)
+                zf.writestr(f"presets/{arc_leaf}", card.raw_markdown.encode("utf-8"))
+                counts["presets"] += 1
+
+        if "templates" in categories:
+            tpl_catalog = TemplateCatalog.from_dir(templates_dir)
+            for doc in tpl_catalog.templates:
+                raw_text = doc.raw_markdown or render_template_markdown(
+                    template_id=doc.template_id,
+                    title=doc.title,
+                    body=doc.body,
+                    slot=doc.slot,
+                    required=doc.required,
+                    enabled=doc.enabled,
+                    description=doc.description,
+                )
+                zf.writestr(f"templates/{doc.template_id}.md", raw_text.encode("utf-8"))
+                counts["templates"] += 1
+
+        if "filters" in categories:
+            filter_catalog = FilterRuleCatalog.from_dir(filters_dir)
+            for doc in filter_catalog.rules:
+                raw_text = doc.raw_markdown or render_filter_rule_markdown(doc)
+                zf.writestr(f"filters/{doc.rule_id}.md", raw_text.encode("utf-8"))
+                counts["filters"] += 1
+
+    return buf.getvalue(), counts
 
 
 _LINK_ICON_SVG = (
@@ -2562,6 +3447,63 @@ def _matches_query(query_lower: str, *fields: str) -> bool:
     return any(query_lower in (field or "").lower() for field in fields)
 
 
+def _render_filter_test_result_inner(test_result: Mapping[str, Any] | None) -> str:
+    if not test_result:
+        return ""
+    if not test_result.get("ok"):
+        errs = test_result.get("validation_errors") or ["试测失败"]
+        err_text = "；".join(str(item) for item in errs)
+        return f'<div class="rag-tester-error">草稿校验未通过：{_esc(err_text)}</div>'
+    draft_note = (
+        '<p class="rag-inline-meta">已实时应用当前编辑区未保存草稿（不写入磁盘或数据库）。</p>'
+        if test_result.get("draft_applied")
+        else ""
+    )
+    closing_label = "是 (true)" if test_result.get("is_closing_ack") else "否 (false)"
+    pairs = (
+        ("分流分类", str(test_result.get("category") or "-")),
+        ("命中原因", str(test_result.get("reason") or "-")),
+        ("结案致谢 (is_closing_ack)", closing_label),
+        ("规范化文本", str(test_result.get("normalized_text") or "(空)")),
+    )
+    cards = "".join(
+        f'<div class="rag-tester-kv"><span class="rag-tester-k">{_esc(k)}</span>'
+        f'<code class="rag-tester-v">{_esc(v)}</code></div>'
+        for k, v in pairs
+    )
+    return f'{draft_note}<div class="rag-tester-grid">{cards}</div>'
+
+
+def _render_filter_tester_panel(
+    *,
+    title: str = "实时消息分流试测面板",
+    sample_text: str = "",
+    test_result: Mapping[str, Any] | None = None,
+    draft_source_id: str = "",
+    return_tab: str = "filters",
+) -> str:
+    draft_attr = f' data-filter-draft-source="{_esc(draft_source_id)}"' if draft_source_id else ""
+    result_inner = _render_filter_test_result_inner(test_result)
+    result_hidden = "" if result_inner else " hidden"
+    btn_label = "使用当前草稿试测" if draft_source_id else "试测分流"
+    return (
+        '<div class="rag-tester-box">'
+        f'<p class="rag-tester-title">{_esc(title)}</p>'
+        f'<form class="rag-tester-form" method="post" action="/dashboard/admin/rag/filters/test" '
+        f'data-filter-tester-form="1"{draft_attr}>'
+        f'<input type="hidden" name="tab" value="{_esc(return_tab)}">'
+        '<input type="hidden" name="msg_type" value="text">'
+        f'<input class="rag-tester-input" type="text" name="sample_text" value="{_esc(sample_text)}" '
+        'placeholder="输入读者消息试测，如：借一本消防急救的书 / 有人晕倒了 / 好的谢谢" required>'
+        f'<button class="button button--secondary button--xs" type="submit">{_esc(btn_label)}</button>'
+        "</form>"
+        f'<div class="rag-tester-result" data-filter-tester-result="1" aria-live="polite"{result_hidden}>'
+        f"{result_inner}"
+        "</div>"
+        "</div>"
+    )
+
+
 def render_admin_rag_page(
     inventory: RagDocumentInventory,
     *,
@@ -2570,8 +3512,10 @@ def render_admin_rag_page(
     notice: str = "",
     notice_kind: str = "info",
     rebuild_status: Any = None,
+    filter_test_result: Mapping[str, Any] | None = None,
+    filter_test_sample: str = "",
 ) -> str:
-    """Render Reading Room HTML fragment for the admin RAG document library & upload page."""
+    """Render Reading Room HTML fragment for the unified 7-tab Knowledge & Rules Asset Library."""
     tab = active_tab if active_tab in VALID_RAG_TABS else "all"
     clean_query = str(query or "").strip()
     q_lower = clean_query.lower()
@@ -2591,6 +3535,32 @@ def render_admin_rag_page(
             " ".join(card.aliases),
             card.applicability,
             card.body_text,
+        )
+    ]
+    templates_filtered = [
+        doc
+        for doc in inventory.template_cards
+        if _matches_query(
+            q_lower,
+            doc.title,
+            doc.template_id,
+            doc.slot,
+            doc.description,
+            doc.body,
+        )
+    ]
+    filters_filtered = [
+        doc
+        for doc in inventory.filter_cards
+        if _matches_query(
+            q_lower,
+            doc.title,
+            doc.rule_id,
+            doc.category,
+            doc.reason,
+            doc.notes,
+            " ".join(doc.exact_tokens),
+            " ".join(doc.patterns),
         )
     ]
     bg_filtered = [
@@ -2614,6 +3584,8 @@ def render_admin_rag_page(
     total_docs = (
         len(inventory.tier2_docs)
         + len(inventory.preset_cards)
+        + len(inventory.template_cards)
+        + len(inventory.filter_cards)
         + len(inventory.background_docs)
         + len(inventory.staged_docs)
     )
@@ -2623,22 +3595,37 @@ def render_admin_rag_page(
         else "未检测到 docstore.json · 显示模拟切块"
     )
     dynamic_preset_count = sum(1 for c in inventory.preset_cards if c.source_kind == "dynamic")
+    custom_tpl_count = sum(1 for t in inventory.template_cards if t.is_custom)
+    modified_sys_tpl_count = sum(
+        1 for t in inventory.template_cards if not t.is_custom and t.is_modified_from_default
+    )
+    enabled_filter_count = sum(1 for r in inventory.filter_cards if r.enabled)
     non_empty_staged = sum(1 for d in inventory.staged_docs if not d.empty_content)
 
     kpi_strip = (
-        '<section class="rag-kpi-strip" aria-label="知识库规模概览">'
+        '<section class="rag-kpi-strip" aria-label="知识与规则资产规模概览">'
         '<div class="rag-kpi">'
-        '<span class="rag-kpi-label">向量检索文档</span>'
+        '<span class="rag-kpi-label">0. 向量检索文档</span>'
         f'<span class="rag-kpi-value">{len(inventory.tier2_docs):,}</span>'
         f'<span class="rag-kpi-sub">{_esc(index_status_text)}</span>'
         "</div>"
         '<div class="rag-kpi">'
-        '<span class="rag-kpi-label">标准答案卡片</span>'
+        '<span class="rag-kpi-label">1. 标准答案卡片</span>'
         f'<span class="rag-kpi-value">{len(inventory.preset_cards):,}</span>'
         f'<span class="rag-kpi-sub">内置 {len(inventory.preset_cards) - dynamic_preset_count} · 动态 {dynamic_preset_count}</span>'
         "</div>"
         '<div class="rag-kpi">'
-        '<span class="rag-kpi-label">背景参考资料</span>'
+        '<span class="rag-kpi-label">固定回复模板</span>'
+        f'<span class="rag-kpi-value">{len(inventory.template_cards):,}</span>'
+        f'<span class="rag-kpi-sub">已改系统槽 {modified_sys_tpl_count} · 自定义 {custom_tpl_count}</span>'
+        "</div>"
+        '<div class="rag-kpi">'
+        '<span class="rag-kpi-label">消息过滤规则</span>'
+        f'<span class="rag-kpi-value">{len(inventory.filter_cards):,}</span>'
+        f'<span class="rag-kpi-sub">启用 {enabled_filter_count} / {len(inventory.filter_cards)}</span>'
+        "</div>"
+        '<div class="rag-kpi">'
+        '<span class="rag-kpi-label">9. 背景参考资料</span>'
         f'<span class="rag-kpi-value">{len(inventory.background_docs):,}</span>'
         '<span class="rag-kpi-sub">人工查阅参考</span>'
         "</div>"
@@ -2648,6 +3635,20 @@ def render_admin_rag_page(
         f'<span class="rag-kpi-sub">有效正文 {non_empty_staged} 篇</span>'
         "</div>"
         "</section>"
+    )
+
+    load_error_items: list[str] = []
+    for err in inventory.template_load_errors:
+        load_error_items.append(f"<li>固定模板 <code>{_esc(err.filename)}</code>：{_esc(err.error)}</li>")
+    for err in inventory.filter_load_errors:
+        load_error_items.append(f"<li>过滤规则 <code>{_esc(err.filename)}</code>：{_esc(err.error)}</li>")
+    load_warn_banner = (
+        '<div class="rag-load-warn" role="status">'
+        "<strong>检测到部分资产文件解析异常（已自动隔离或回退默认配置，不影响线上服务）：</strong>"
+        f'<ul class="rag-val-list">{"".join(load_error_items)}</ul>'
+        "</div>"
+        if load_error_items
+        else ""
     )
 
     rebuild_state = str(getattr(rebuild_status, "state", "idle") or "idle")
@@ -2667,12 +3668,25 @@ def render_admin_rag_page(
         rebuild_bar_class += " rag-pipeline-bar--failed"
         rebuild_text = f"最近一次向量索引重建失败：{getattr(rebuild_status, 'error_message', '') or '未知错误'}（线上检索仍保持旧索引可用）"
     else:
-        rebuild_text = f"自动化分流管线就绪：分流至 0. 向量库后自动后台重建并热重载；当前已索引 {inventory.index_chunk_count:,} 个向量块。"
+        rebuild_text = f"自动化分流管线就绪：分流或编辑 0. 向量库后自动后台重建并热重载；当前已索引 {inventory.index_chunk_count:,} 个向量块。"
+
+    export_scope_by_tab = {
+        "all": "all",
+        "tier2": "corpus",
+        "background": "corpus",
+        "presets": "presets",
+        "templates": "templates",
+        "filters": "filters",
+        "staged": "all",
+    }
+    export_scope = export_scope_by_tab.get(tab, "all")
 
     pipeline_bar = (
         f'<div class="{rebuild_bar_class}" role="status">'
         f"<span>{_esc(rebuild_text)}</span>"
-        '<form method="post" action="/dashboard/admin/rag/index/rebuild" '
+        '<div class="rag-pipeline-actions">'
+        f'<a class="button button--quiet" href="/dashboard/admin/rag/export?scope={_esc(export_scope)}" download>导出资产 (.zip)</a>'
+        '<form method="post" action="/dashboard/admin/rag/index/rebuild" class="rag-inline-form" '
         'data-pending-immediate="1" data-pending-title="正在重建向量索引" '
         'data-pending-desc="正在切分 0.* 语料并调用向量模型构建索引，完成后将自动热重载，请耐心等待…">'
         f'<input type="hidden" name="tab" value="{_esc(tab)}">'
@@ -2681,27 +3695,37 @@ def render_admin_rag_page(
         + ">立即重建向量索引</button>"
         "</form>"
         "</div>"
+        "</div>"
     )
 
     upload_panel = (
         '<section class="panel panel--span-12" aria-labelledby="rag-upload-title">'
         '<div class="panel-head">'
         "<div>"
-        '<h2 id="rag-upload-title">上传 Markdown 文档</h2>'
+        '<h2 id="rag-upload-title">上传或批量导入 Markdown 资产</h2>'
         "</div>"
         "</div>"
         '<form class="rag-upload-form" method="post" action="/dashboard/admin/rag/upload" enctype="multipart/form-data" '
-        'data-pending-immediate="1" data-pending-title="正在上传并清洗 Markdown 文档" '
-        'data-pending-desc="正在解析与清洗上传的 Markdown 文档并保存至暂存区，请稍候…">'
+        'data-pending-immediate="1" data-pending-title="正在上传并校验 Markdown 资产" '
+        'data-pending-desc="正在解析、校验上传的 Markdown 或 ZIP 资产包并写入目标目录，请稍候…">'
         f'<input type="hidden" name="tab" value="{_esc(tab)}">'
         '<div class="rag-upload-row">'
-        '<input class="rag-file-input" type="file" name="files" accept=".md,.markdown,text/markdown" multiple required aria-label="选择 Markdown 文件">'
+        '<input class="rag-file-input" type="file" name="files" accept=".md,.markdown,.zip,text/markdown,application/zip" multiple required aria-label="选择 Markdown 或 ZIP 文件">'
+        '<select class="rag-layer-select" name="target_layer" aria-label="导入目标分类">'
+        '<option value="staged" selected>上传至暂存区（默认，支持自动清洗与分流）</option>'
+        '<option value="auto">智能识别导入（按 frontmatter / 前缀自动入 0./1./9./模板/过滤，支持 .md 与 .zip）</option>'
+        '<option value="tier2">直接导入 0. 向量检索文档（自动重建索引）</option>'
+        '<option value="presets">直接导入 1. 固定答案卡片（确定性校验后热生效）</option>'
+        '<option value="templates">直接导入固定回复模板（热生效）</option>'
+        '<option value="filters">直接导入过滤规则（校验后热生效）</option>'
+        '<option value="background">直接导入 9. 背景参考资料</option>'
+        "</select>"
         '<button class="button" type="submit">上传并处理</button>'
         "</div>"
         '<div class="rag-upload-options">'
         '<label class="rag-check-label">'
         '<input type="checkbox" name="clean_obsidian" value="1" checked>'
-        "<span>自动清洗 Markdown 格式</span>"
+        "<span>暂存区自动清洗 Markdown 格式</span>"
         "</label>"
         "</div>"
         "</form>"
@@ -2715,10 +3739,12 @@ def render_admin_rag_page(
         return f"/dashboard/admin/rag?{qs}"
 
     tab_defs = (
-        ("all", "全部文档", total_docs),
-        ("tier2", "向量检索", len(inventory.tier2_docs)),
-        ("presets", "标准卡片", len(inventory.preset_cards)),
-        ("background", "背景资料", len(inventory.background_docs)),
+        ("all", "全部资产", total_docs),
+        ("tier2", "0. 向量检索", len(inventory.tier2_docs)),
+        ("presets", "1. 标准卡片", len(inventory.preset_cards)),
+        ("templates", "固定模板", len(inventory.template_cards)),
+        ("filters", "过滤规则", len(inventory.filter_cards)),
+        ("background", "9. 背景资料", len(inventory.background_docs)),
         ("staged", "暂存文档", len(inventory.staged_docs)),
     )
     tabs_html = "".join(
@@ -2730,10 +3756,10 @@ def render_admin_rag_page(
 
     toolbar = (
         '<div class="rag-toolbar">'
-        f'<nav class="view-tabs rag-tabs" aria-label="文档分类筛选">{tabs_html}</nav>'
+        f'<nav class="view-tabs rag-tabs" aria-label="知识与规则资产分类筛选">{tabs_html}</nav>'
         '<form class="rag-search-form" method="get" action="/dashboard/admin/rag">'
         f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-        f'<input class="rag-search-input" type="search" name="q" value="{_esc(clean_query)}" placeholder="搜索标题、文件名或正文…">'
+        f'<input class="rag-search-input" type="search" name="q" value="{_esc(clean_query)}" placeholder="搜索标题、文件名、ID 或正文…">'
         '<button class="button button--ghost" type="submit">筛选</button>'
         + (f'<a class="button button--ghost" href="/dashboard/admin/rag?tab={_esc(tab)}">清空</a>' if clean_query else "")
         + "</form>"
@@ -2751,12 +3777,15 @@ def render_admin_rag_page(
             idx_badge = "已建索引" if doc.indexed else "待建索引"
             dyn_pill = '<span class="rag-dynamic-pill">动态入库</span>' if doc.is_dynamic else ""
             err_badge = f'<span class="badge urgent">{_esc(doc.parse_error)}</span>' if doc.parse_error else ""
+            writable = doc.is_dynamic or inventory.corpus_seeded
             dyn_check = (
                 f'<input class="rag-batch-check" type="checkbox" form="rag-tier2-batch-form" '
                 f'name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
                 if doc.is_dynamic
                 else ""
             )
+            edit_href = f'/dashboard/admin/rag/corpus/edit?filename={quote(doc.file_name, safe="")}&tab={_esc(tab)}'
+            edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>' if writable else ""
             dyn_delete = (
                 '<details class="rag-delete-confirm">'
                 "<summary>移除</summary>"
@@ -2768,7 +3797,7 @@ def render_admin_rag_page(
                 '<button class="button button--danger button--xs" type="submit">确认移除并重建索引</button>'
                 "</form>"
                 "</details>"
-                if doc.is_dynamic
+                if writable
                 else ""
             )
             rows.append(
@@ -2787,6 +3816,7 @@ def render_admin_rag_page(
                 + "</div>"
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(idx_badge)} · {len(doc.chunks)} 块 · {doc.char_count:,} 字</span>'
+                f"{edit_btn}"
                 f"{dyn_delete}"
                 "</div>"
                 "</div>"
@@ -2799,6 +3829,7 @@ def render_admin_rag_page(
                             _render_raw_markdown_pane(
                                 doc.raw_markdown,
                                 has_chunks_drawer=bool(doc.chunks),
+                                action_html=(f'<a class="button button--xs" href="{edit_href}">编辑此文档</a>' if writable else ""),
                                 truncation_hint="完整正文请查看分块卡片",
                             ),
                         ),
@@ -2836,7 +3867,10 @@ def render_admin_rag_page(
             '<section class="panel panel--span-12" aria-labelledby="rag-tier2-title" data-rag-batch-scope="tier2">'
             '<div class="panel-head">'
             "<div>"
-            '<h2 id="rag-tier2-title">向量检索文档</h2>'
+            '<h2 id="rag-tier2-title">0. 向量检索文档</h2>'
+            "</div>"
+            '<div class="rag-panel-actions">'
+            f'<a class="button button--xs" href="/dashboard/admin/rag/corpus/edit?mode=create&prefix=0&tab={_esc(tab)}">+ 新建 0. 文档</a>'
             "</div>"
             "</div>"
             f"{body_html}"
@@ -2853,6 +3887,21 @@ def render_admin_rag_page(
             )
             edit_btn = "" if card.parse_error else f'<a class="button button--xs" href="{edit_href}">编辑</a>'
             edit_pane_btn = "" if card.parse_error else f'<a class="button button--xs" href="{edit_href}">编辑此卡片</a>'
+            deletable = (card.source_kind == "dynamic" or inventory.presets_seeded) and not card.parse_error
+            preset_delete = (
+                '<details class="rag-delete-confirm">'
+                "<summary>移除</summary>"
+                '<form method="post" action="/dashboard/admin/rag/presets/delete" '
+                'data-pending-immediate="1" data-pending-title="正在移除固定答案卡片" '
+                'data-pending-desc="正在删除所选 1.* 卡片并热重载预设目录，请稍候…">'
+                f'<input type="hidden" name="preset_id" value="{_esc(card.preset_id)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<button class="button button--danger button--xs" type="submit">确认移除并热重载</button>'
+                "</form>"
+                "</details>"
+                if deletable
+                else ""
+            )
             alias_chips = "".join(
                 f'<span class="rag-alias-chip">{_esc(alias)}</span>' for alias in card.aliases
             )
@@ -2869,6 +3918,7 @@ def render_admin_rag_page(
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(source_label)} · {len(card.aliases)} 个别名 · {card.char_count:,} 字</span>'
                 f"{edit_btn}"
+                f"{preset_delete}"
                 "</div>"
                 "</div>"
                 + (f'<div class="rag-alias-row" aria-label="触发别名">{alias_chips}</div>' if alias_chips else "")
@@ -2894,10 +3944,230 @@ def render_admin_rag_page(
             '<section class="panel panel--span-12" aria-labelledby="rag-presets-title">'
             '<div class="panel-head">'
             "<div>"
-            '<h2 id="rag-presets-title">标准答案卡片</h2>'
+            '<h2 id="rag-presets-title">1. 标准答案卡片</h2>'
+            "</div>"
+            '<div class="rag-panel-actions">'
+            f'<a class="button button--xs" href="/dashboard/admin/rag/presets/edit?mode=create&tab={_esc(tab)}">+ 新建 1. 卡片</a>'
             "</div>"
             "</div>"
             f"{body_html}"
+            "</section>"
+        )
+
+    if tab in {"all", "templates"}:
+        rows = []
+        for doc in templates_filtered:
+            kind_tag = (
+                '<span class="rag-tier-tag rag-tier-tag--preset">自定义模板</span>'
+                if doc.is_custom
+                else '<span class="rag-tier-tag rag-tier-tag--template">系统必选槽位</span>'
+            )
+            mod_badge = (
+                '<span class="badge ochre">已修改</span>'
+                if (not doc.is_custom and doc.is_modified_from_default)
+                else ""
+            )
+            disabled_badge = '<span class="badge muted">已停用</span>' if not doc.enabled else ""
+            body_bytes = len(doc.body.encode("utf-8"))
+            edit_href = (
+                f'/dashboard/admin/rag/templates/edit?template_id={quote(doc.template_id, safe="")}&tab={_esc(tab)}'
+            )
+            edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>'
+            reset_form = (
+                '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/templates/edit">'
+                f'<input type="hidden" name="template_id" value="{_esc(doc.template_id)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<input type="hidden" name="action" value="reset">'
+                '<button class="button button--quiet button--xs" type="submit">恢复默认</button>'
+                "</form>"
+                if (not doc.is_custom and doc.is_modified_from_default)
+                else ""
+            )
+            delete_form = (
+                '<details class="rag-delete-confirm">'
+                "<summary>移除</summary>"
+                '<form method="post" action="/dashboard/admin/rag/templates/edit">'
+                f'<input type="hidden" name="template_id" value="{_esc(doc.template_id)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<input type="hidden" name="action" value="delete">'
+                '<button class="button button--danger button--xs" type="submit">确认移除</button>'
+                "</form>"
+                "</details>"
+                if doc.is_custom
+                else ""
+            )
+            preview_flat = " ".join((doc.body or "").split())
+            desc_span = (
+                f'<span class="rag-inline-meta">{_esc(doc.description)}</span>'
+                if doc.description
+                else ""
+            )
+            rows.append(
+                '<article class="rag-doc-row">'
+                '<div class="rag-doc-head">'
+                '<div class="rag-doc-title-group">'
+                f"{kind_tag}{mod_badge}{disabled_badge}"
+                f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
+                f'<code class="rag-file-code" title="{_esc(doc.template_id)}">{_esc(doc.template_id)}</code>'
+                f"{desc_span}"
+                "</div>"
+                '<div class="rag-row-actions">'
+                f'<span class="rag-tab-count">{body_bytes:,} / {MAX_TEMPLATE_BODY_BYTES} B</span>'
+                f"{edit_btn}{reset_form}{delete_form}"
+                "</div>"
+                "</div>"
+                f'<p class="rag-preview-text">{_esc(preview_flat)}</p>'
+                + _render_exclusive_drawers(
+                    (
+                        (
+                            "md",
+                            "查看原始 Markdown",
+                            _render_raw_markdown_pane(
+                                doc.raw_markdown,
+                                has_chunks_drawer=False,
+                                meta_prefix=f"槽位：{doc.slot} · {body_bytes:,} B",
+                                action_html=f'<a class="button button--xs" href="{edit_href}">编辑此模板</a>',
+                                truncation_hint="点击「编辑此模板」查看全文",
+                            ),
+                        ),
+                    )
+                )
+                + "</article>"
+            )
+        body_html = (
+            f'<div class="rag-doc-list">{"".join(rows)}</div>'
+            if rows
+            else '<p class="rag-empty">没有匹配的固定回复模板。</p>'
+        )
+        sections.append(
+            '<section class="panel panel--span-12" aria-labelledby="rag-templates-title">'
+            '<div class="panel-head">'
+            "<div>"
+            '<h2 id="rag-templates-title">固定回复模板</h2>'
+            "</div>"
+            '<div class="rag-panel-actions">'
+            f'<a class="button button--xs" href="/dashboard/admin/rag/templates/edit?mode=create&tab={_esc(tab)}">+ 新建自定义模板</a>'
+            "</div>"
+            "</div>"
+            f"{body_html}"
+            "</section>"
+        )
+
+    if tab in {"all", "filters"}:
+        rows = []
+        for doc in filters_filtered:
+            cat_label, cat_cls = _FILTER_CATEGORY_META.get(doc.category, (doc.category, "muted"))
+            state_badge = (
+                '<span class="badge good">已启用</span>'
+                if doc.enabled
+                else '<span class="badge muted">已停用</span>'
+            )
+            edit_href = (
+                f'/dashboard/admin/rag/filters/edit?rule_id={quote(doc.rule_id, safe="")}&tab={_esc(tab)}'
+            )
+            edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>'
+            toggle_label = "停用" if doc.enabled else "启用"
+            toggle_form = (
+                '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/filters/edit">'
+                f'<input type="hidden" name="rule_id" value="{_esc(doc.rule_id)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<input type="hidden" name="action" value="toggle">'
+                f'<button class="button button--quiet button--xs" type="submit">{toggle_label}</button>'
+                "</form>"
+            )
+            reset_form = (
+                '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/filters/edit">'
+                f'<input type="hidden" name="rule_id" value="{_esc(doc.rule_id)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<input type="hidden" name="action" value="reset">'
+                '<button class="button button--quiet button--xs" type="submit">恢复默认</button>'
+                "</form>"
+                if doc.rule_id in inventory.seed_filter_ids
+                else ""
+            )
+            delete_form = (
+                '<details class="rag-delete-confirm">'
+                "<summary>移除</summary>"
+                '<form method="post" action="/dashboard/admin/rag/filters/edit">'
+                f'<input type="hidden" name="rule_id" value="{_esc(doc.rule_id)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<input type="hidden" name="action" value="delete">'
+                '<button class="button button--danger button--xs" type="submit">确认移除</button>'
+                "</form>"
+                "</details>"
+            )
+            if doc.category == "same_case_fallback":
+                clause_summary = (
+                    f"强续接 {len(doc.strong_markers)} · 通用开头 {len(doc.generic_openers)} · "
+                    f"新话题 {len(doc.new_topic_patterns)} · 停用词 {len(doc.bigram_stopwords)}"
+                )
+            else:
+                clause_bits = []
+                if doc.exact_tokens:
+                    clause_bits.append(f"精确词 {len(doc.exact_tokens)}")
+                if doc.patterns:
+                    clause_bits.append(f"正则 {len(doc.patterns)}")
+                if doc.exclude_patterns:
+                    clause_bits.append(f"排除 {len(doc.exclude_patterns)}")
+                if doc.override_patterns:
+                    clause_bits.append(f"强覆盖 {len(doc.override_patterns)}")
+                clause_summary = " · ".join(clause_bits) or "无匹配项"
+            notes_html = f'<p class="rag-preview-text">{_esc(doc.notes)}</p>' if doc.notes else ""
+            rows.append(
+                '<article class="rag-doc-row">'
+                '<div class="rag-doc-head">'
+                '<div class="rag-doc-title-group">'
+                f'<span class="rag-tier-tag rag-tier-tag--filter">P{doc.priority}</span>'
+                f'<span class="badge {cat_cls}">{_esc(cat_label)}</span>'
+                f"{state_badge}"
+                f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
+                f'<code class="rag-file-code" title="{_esc(doc.rule_id)}">{_esc(doc.rule_id)}</code>'
+                f'<code class="rag-file-code" title="reason: {_esc(doc.reason)}">{_esc(doc.reason)}</code>'
+                "</div>"
+                '<div class="rag-row-actions">'
+                f'<span class="rag-tab-count">{_esc(clause_summary)}</span>'
+                f"{edit_btn}{toggle_form}{reset_form}{delete_form}"
+                "</div>"
+                "</div>"
+                f"{notes_html}"
+                + _render_exclusive_drawers(
+                    (
+                        (
+                            "md",
+                            "查看原始 Markdown",
+                            _render_raw_markdown_pane(
+                                doc.raw_markdown or render_filter_rule_markdown(doc),
+                                has_chunks_drawer=False,
+                                meta_prefix=f"分类：{doc.category} · 优先级 P{doc.priority}",
+                                action_html=f'<a class="button button--xs" href="{edit_href}">编辑此规则</a>',
+                                truncation_hint="点击「编辑此规则」查看全文",
+                            ),
+                        ),
+                    )
+                )
+                + "</article>"
+            )
+        tester_html = _render_filter_tester_panel(
+            sample_text=filter_test_sample,
+            test_result=filter_test_result,
+            return_tab=tab,
+        )
+        list_html = (
+            f'<div class="rag-doc-list">{"".join(rows)}</div>'
+            if rows
+            else '<p class="rag-empty">没有匹配的过滤规则。</p>'
+        )
+        sections.append(
+            '<section class="panel panel--span-12" aria-labelledby="rag-filters-title">'
+            '<div class="panel-head">'
+            "<div>"
+            '<h2 id="rag-filters-title">消息过滤与安全分流规则</h2>'
+            "</div>"
+            '<div class="rag-panel-actions">'
+            f'<a class="button button--xs" href="/dashboard/admin/rag/filters/edit?mode=create&tab={_esc(tab)}">+ 新建过滤规则</a>'
+            "</div>"
+            "</div>"
+            f"{tester_html}{list_html}"
             "</section>"
         )
 
@@ -2908,12 +4178,15 @@ def render_admin_rag_page(
             link_icon = _render_source_link_icon(doc.source_url)
             dyn_pill = '<span class="rag-dynamic-pill">动态入库</span>' if doc.is_dynamic else ""
             err_badge = f'<span class="badge urgent">{_esc(doc.parse_error)}</span>' if doc.parse_error else ""
+            writable = doc.is_dynamic or inventory.corpus_seeded
             dyn_check = (
                 f'<input class="rag-batch-check" type="checkbox" form="rag-background-batch-form" '
                 f'name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
                 if doc.is_dynamic
                 else ""
             )
+            edit_href = f'/dashboard/admin/rag/corpus/edit?filename={quote(doc.file_name, safe="")}&tab={_esc(tab)}'
+            edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>' if writable else ""
             dyn_delete = (
                 '<details class="rag-delete-confirm">'
                 "<summary>移除</summary>"
@@ -2923,7 +4196,7 @@ def render_admin_rag_page(
                 '<button class="button button--danger button--xs" type="submit">确认移除</button>'
                 "</form>"
                 "</details>"
-                if doc.is_dynamic
+                if writable
                 else ""
             )
             rows.append(
@@ -2940,6 +4213,7 @@ def render_admin_rag_page(
                 "</div>"
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">不入向量库 · {doc.char_count:,} 字</span>'
+                f"{edit_btn}"
                 f"{dyn_delete}"
                 "</div>"
                 "</div>"
@@ -2951,6 +4225,7 @@ def render_admin_rag_page(
                             _render_raw_markdown_pane(
                                 doc.raw_markdown,
                                 has_chunks_drawer=False,
+                                action_html=(f'<a class="button button--xs" href="{edit_href}">编辑此文档</a>' if writable else ""),
                                 truncation_hint="已截断长文预览",
                             ),
                         ),
@@ -2986,7 +4261,10 @@ def render_admin_rag_page(
             '<section class="panel panel--span-12" aria-labelledby="rag-bg-title" data-rag-batch-scope="background">'
             '<div class="panel-head">'
             "<div>"
-            '<h2 id="rag-bg-title">背景参考资料</h2>'
+            '<h2 id="rag-bg-title">9. 背景参考资料</h2>'
+            "</div>"
+            '<div class="rag-panel-actions">'
+            f'<a class="button button--xs" href="/dashboard/admin/rag/corpus/edit?mode=create&prefix=9&tab={_esc(tab)}">+ 新建 9. 背景</a>'
             "</div>"
             "</div>"
             f"{body_html}"
@@ -3134,6 +4412,7 @@ def render_admin_rag_page(
     notice_html = _render_notice(notice, notice_kind)
     return (
         notice_html
+        + load_warn_banner
         + kpi_strip
         + pipeline_bar
         + upload_panel
@@ -3267,17 +4546,28 @@ def render_staged_markdown_editor_page(
 
 def render_preset_markdown_editor_page(
     *,
-    preset: PresetDocument,
+    preset: PresetDocument | None = None,
     markdown_content: str,
     return_tab: str = "presets",
     validation: PresetMarkdownValidation | None = None,
     attempted_save: bool = False,
+    create_mode: bool = False,
 ) -> str:
-    """Render admin editor for a `1.` fixed-answer preset card with strict Markdown validation."""
+    """Render admin editor for creating or editing a `1.` fixed-answer preset card."""
+    is_create = bool(create_mode or preset is None)
     safe_tab = return_tab if return_tab in VALID_RAG_TABS else "presets"
     back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
-    file_name = preset.source_path.name if preset.source_path is not None else f"1. {preset.title}.md"
-    source_label = "动态热更" if preset.is_dynamic else "内置静态（保存后将以动态覆盖热重载）"
+    if is_create:
+        file_name = "新建 1.*.md"
+        source_label = "确定性校验通过后直接写入动态预设并热重载"
+        heading_title = "新建标准答案卡片（1.*）"
+        preset_id_val = ""
+    else:
+        assert preset is not None
+        file_name = preset.source_path.name if preset.source_path is not None else f"1. {preset.title}.md"
+        source_label = "动态热更" if preset.is_dynamic else "内置静态（保存后将以动态覆盖热重载）"
+        heading_title = f"编辑固定答案卡片：{preset.title}"
+        preset_id_val = preset.preset_id
 
     validation_html = ""
     if validation is not None:
@@ -3292,6 +4582,7 @@ def render_preset_markdown_editor_page(
             )
         if validation.ok:
             meta_bits = [
+                f"ID：{validation.preset_id}",
                 f"标题：{validation.title}",
                 f"触发别名：{len(validation.aliases)} 个",
                 f"正文：{validation.char_count:,} 字（{validation.body_bytes:,} B）",
@@ -3342,38 +4633,448 @@ def render_preset_markdown_editor_page(
                 "</div>"
             )
 
+    submit_action = "create" if is_create else "save"
+    submit_primary_label = "确认新建并热重载" if is_create else "确认保存并热重载"
+    submit_secondary_label = "校验并新建" if is_create else "校验并保存"
     if validation is not None and validation.ok:
         action_buttons = (
-            '<button class="button button--primary" type="submit" name="action" value="save">确认保存并热重载</button>'
+            f'<button class="button button--primary" type="submit" name="action" value="{submit_action}">{submit_primary_label}</button>'
             '<button class="button button--secondary" type="submit" name="action" value="validate">重新校验格式</button>'
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
     else:
         action_buttons = (
             '<button class="button button--primary" type="submit" name="action" value="validate">校验格式</button>'
-            '<button class="button button--secondary" type="submit" name="action" value="save">校验并保存</button>'
+            f'<button class="button button--secondary" type="submit" name="action" value="{submit_action}">{submit_secondary_label}</button>'
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
+    id_badge = (
+        f'<code class="rag-file-code" title="{_esc(preset_id_val)}">{_esc(preset_id_val)}</code>'
+        if preset_id_val
+        else ""
+    )
     editor_panel = (
         '<section class="panel panel--span-12" aria-labelledby="rag-preset-editor-title">'
         '<div class="rag-editor-head">'
         f'<a class="rag-editor-back" href="{back_href}">← 返回固定答案卡片</a>'
-        f'<code class="rag-file-code" title="{_esc(preset.preset_id)}">{_esc(preset.preset_id)}</code>'
+        f"{id_badge}"
         f'<code class="rag-file-code" title="{_esc(file_name)}">{_esc(file_name)}</code>'
         f'<span class="rag-tab-count">{_esc(source_label)}</span>'
         "</div>"
         '<div class="panel-head">'
         "<div>"
-        f'<h2 id="rag-preset-editor-title">编辑固定答案卡片：{_esc(preset.title)}</h2>'
-        '<p class="panel-note">保存前强制校验：首行须为 YAML Frontmatter（<code>--- ... ---</code>），包含与当前一致的 <code>id</code>、单行 <code>title</code> 与不冲突的 <code>aliases</code> 列表；正文须满足标准 Markdown 语法（标题空格、代码块/行内代码/加粗闭合、合法链接、表格列数一致且无危险 HTML）。</p>'
+        f'<h2 id="rag-preset-editor-title">{_esc(heading_title)}</h2>'
+        '<p class="panel-note">保存前强制校验：首行须为 YAML Frontmatter（<code>--- ... ---</code>），包含合法 <code>id</code>、单行 <code>title</code>、无冲突且非单字的 <code>aliases</code> 列表与清晰 <code>applicability</code>；新建时同步执行隐私脱敏与 1800 UTF-8 字节上限检查。</p>'
         "</div>"
         "</div>"
         f"{validation_html}"
         '<form method="post" action="/dashboard/admin/rag/presets/edit">'
-        f'<input type="hidden" name="preset_id" value="{_esc(preset.preset_id)}">'
+        f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
+        f'<input type="hidden" name="preset_id" value="{_esc(preset_id_val)}">'
         f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
         f'<textarea id="rag-preset-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="固定答案卡片 Markdown 内容">{_esc(markdown_content)}</textarea>'
+        f'<div class="rag-editor-actions">{action_buttons}</div>'
+        "</form>"
+        "</section>"
+    )
+    return f'<div class="dashboard-grid">{editor_panel}</div>'
+
+
+def render_corpus_markdown_editor_page(
+    *,
+    filename: str = "",
+    prefix: str = "0",
+    markdown_content: str,
+    return_tab: str = "tier2",
+    validation: StagedMarkdownValidation | None = None,
+    attempted_save: bool = False,
+    create_mode: bool = False,
+) -> str:
+    """Render admin editor for creating or editing a `0.` (Tier 2) or `9.` (Background) corpus doc."""
+    is_create = bool(create_mode or not filename)
+    norm_prefix = "9" if str(prefix or "").strip().startswith("9") or filename.startswith("9.") else "0"
+    default_tab = "background" if norm_prefix == "9" else "tier2"
+    safe_tab = return_tab if return_tab in VALID_RAG_TABS else default_tab
+    back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
+    is_tier2 = norm_prefix == "0"
+
+    validation_html = ""
+    if validation is not None:
+        warnings_html = ""
+        if validation.warnings:
+            warn_items = "".join(f"<li>{_esc(w)}</li>" for w in validation.warnings)
+            warnings_html = (
+                '<div class="rag-val-warn-block">'
+                "<strong>格式建议（不阻塞保存）：</strong>"
+                f'<ul class="rag-val-list">{warn_items}</ul>'
+                "</div>"
+            )
+        if validation.ok:
+            meta_bits = [
+                f"标题：{validation.title}",
+                f"正文：{validation.char_count:,} 字",
+                f"大小：{validation.byte_size:,} 字节",
+            ]
+            if is_tier2:
+                meta_bits.insert(1, f"模拟切块：{len(validation.preview_chunks)} 块")
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--ok" role="status">'
+                '<p class="rag-val-title">格式校验通过，确认无误后可点击保存</p>'
+                f'<p class="panel-note">{_esc(" · ".join(meta_bits))}</p>'
+                f"{warnings_html}"
+                "</div>"
+            )
+        else:
+            err_items = "".join(f"<li>{_esc(err)}</li>" for err in validation.errors)
+            heading = "格式校验未通过，未保存更改" if attempted_save else "格式校验未通过"
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--error" role="alert">'
+                f'<p class="rag-val-title">{_esc(heading)}</p>'
+                f'<ul class="rag-val-list">{err_items}</ul>'
+                f"{warnings_html}"
+                "</div>"
+            )
+
+    submit_action = "create" if is_create else "save"
+    pending_attrs = (
+        ' data-pending-immediate="1" data-pending-title="正在保存文档并重建向量索引" '
+        'data-pending-desc="正在写入 0.* 语料并触发后台向量索引重建与热重载，请稍候…"'
+        if is_tier2
+        else ""
+    )
+    save_label = (
+        ("确认新建并重建索引" if is_tier2 else "确认新建背景资料")
+        if is_create
+        else ("确认保存并重建索引" if is_tier2 else "确认保存背景资料")
+    )
+    if validation is not None and validation.ok:
+        action_buttons = (
+            f'<button class="button button--primary" type="submit" name="action" value="{submit_action}"{pending_attrs}>{save_label}</button>'
+            '<button class="button button--secondary" type="submit" name="action" value="validate">重新校验格式</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+    else:
+        action_buttons = (
+            '<button class="button button--primary" type="submit" name="action" value="validate">校验格式</button>'
+            f'<button class="button button--secondary" type="submit" name="action" value="{submit_action}"{pending_attrs}>{save_label}</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+
+    create_fields_html = ""
+    if is_create:
+        sel0 = " selected" if norm_prefix == "0" else ""
+        sel9 = " selected" if norm_prefix == "9" else ""
+        create_fields_html = (
+            '<div class="rag-editor-meta-row">'
+            '<label class="rag-editor-field">文档类型前缀'
+            '<select name="prefix" aria-label="语料前缀">'
+            f'<option value="0"{sel0}>0. 向量检索语料（保存后自动重建索引）</option>'
+            f'<option value="9"{sel9}>9. 背景参考资料（不入向量库）</option>'
+            "</select>"
+            "</label>"
+            '<label class="rag-editor-field">自定义文件名（选填，留空则由前缀 + 标题自动生成）'
+            f'<input type="text" name="filename" value="{_esc(filename)}" placeholder="例如：0. 馆际互借指南.md">'
+            "</label>"
+            "</div>"
+        )
+    else:
+        create_fields_html = (
+            f'<input type="hidden" name="prefix" value="{_esc(norm_prefix)}">'
+            f'<input type="hidden" name="filename" value="{_esc(filename)}">'
+        )
+
+    preview_section = ""
+    if is_tier2 and validation is not None and validation.preview_chunks:
+        preview_section = (
+            '<section class="panel panel--span-12" aria-labelledby="rag-corpus-preview-title">'
+            '<div class="panel-head">'
+            "<div>"
+            f'<h2 id="rag-corpus-preview-title">模拟切块预览（{len(validation.preview_chunks)} 张）</h2>'
+            '<p class="panel-note">基于当前编辑内容实时模拟分块，保存后将触发后台向量索引重建。</p>'
+            "</div>"
+            "</div>"
+            f"{_render_chunk_cards(validation.preview_chunks)}"
+            "</section>"
+        )
+
+    heading = (
+        ("新建 0. 向量检索文档" if is_tier2 else "新建 9. 背景参考资料")
+        if is_create
+        else f"编辑语料文档：{filename}"
+    )
+    editor_panel = (
+        '<section class="panel panel--span-12" aria-labelledby="rag-corpus-editor-title">'
+        '<div class="rag-editor-head">'
+        f'<a class="rag-editor-back" href="{back_href}">← 返回知识与规则库</a>'
+        + (f'<code class="rag-file-code" title="{_esc(filename)}">{_esc(filename)}</code>' if filename else "")
+        + "</div>"
+        '<div class="panel-head">'
+        "<div>"
+        f'<h2 id="rag-corpus-editor-title">{_esc(heading)}</h2>'
+        '<p class="panel-note">首行须为 YAML Frontmatter（<code>--- ... ---</code>）且含非空 <code>title</code>；正文非空、禁止危险 HTML 标签；保存 <code>0.*</code> 文档后自动重建并热重载线上向量索引。</p>'
+        "</div>"
+        "</div>"
+        f"{validation_html}"
+        '<form method="post" action="/dashboard/admin/rag/corpus/edit">'
+        f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
+        f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f"{create_fields_html}"
+        f'<textarea id="rag-corpus-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="语料 Markdown 内容">{_esc(markdown_content)}</textarea>'
+        f'<div class="rag-editor-actions">{action_buttons}</div>'
+        "</form>"
+        "</section>"
+    )
+    return f'<div class="dashboard-grid">{editor_panel}{preview_section}</div>'
+
+
+def render_template_markdown_editor_page(
+    *,
+    template: TemplateDocument | None = None,
+    markdown_content: str,
+    return_tab: str = "templates",
+    validation: TemplateMarkdownValidation | None = None,
+    attempted_save: bool = False,
+    create_mode: bool = False,
+) -> str:
+    """Render admin editor for a system or custom fixed-reply template (`templates/*.md`)."""
+    is_create = bool(create_mode or template is None)
+    safe_tab = return_tab if return_tab in VALID_RAG_TABS else "templates"
+    back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
+    tpl_id = "" if is_create else template.template_id
+    is_system = (not is_create) and (not template.is_custom)
+
+    validation_html = ""
+    if validation is not None:
+        warnings_html = ""
+        if validation.warnings:
+            warn_items = "".join(f"<li>{_esc(w)}</li>" for w in validation.warnings)
+            warnings_html = (
+                '<div class="rag-val-warn-block">'
+                "<strong>提示（不阻塞保存）：</strong>"
+                f'<ul class="rag-val-list">{warn_items}</ul>'
+                "</div>"
+            )
+        if validation.ok:
+            meta_bits = [
+                f"ID：{validation.template_id}",
+                f"标题：{validation.title}",
+                f"槽位：{validation.slot}",
+                f"正文大小：{validation.body_utf8_bytes:,} / {MAX_TEMPLATE_BODY_BYTES} UTF-8 B",
+            ]
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--ok" role="status">'
+                '<p class="rag-val-title">固定模板校验通过，确认无误后可点击保存</p>'
+                f'<p class="panel-note">{_esc(" · ".join(meta_bits))}</p>'
+                f"{warnings_html}"
+                "</div>"
+            )
+        else:
+            err_items = "".join(f"<li>{_esc(err)}</li>" for err in validation.errors)
+            heading = "固定模板校验未通过，未保存更改" if attempted_save else "固定模板校验未通过"
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--error" role="alert">'
+                f'<p class="rag-val-title">{_esc(heading)}</p>'
+                f'<ul class="rag-val-list">{err_items}</ul>'
+                f"{warnings_html}"
+                "</div>"
+            )
+
+    submit_action = "create" if is_create else "save"
+    save_label = "确认新建并热重载" if is_create else "确认保存并热重载"
+    if validation is not None and validation.ok:
+        action_buttons = (
+            f'<button class="button button--primary" type="submit" name="action" value="{submit_action}">{save_label}</button>'
+            '<button class="button button--secondary" type="submit" name="action" value="validate">重新校验</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+    else:
+        action_buttons = (
+            '<button class="button button--primary" type="submit" name="action" value="validate">校验模板</button>'
+            f'<button class="button button--secondary" type="submit" name="action" value="{submit_action}">校验并保存</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+
+    reset_block = ""
+    if is_system and template is not None and template.is_modified_from_default:
+        reset_block = (
+            '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/templates/edit">'
+            f'<input type="hidden" name="template_id" value="{_esc(tpl_id)}">'
+            f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+            '<input type="hidden" name="action" value="reset">'
+            '<button class="button button--quiet button--xs" type="submit">恢复系统默认文案</button>'
+            "</form>"
+        )
+
+    role_badge = (
+        '<span class="rag-tier-tag rag-tier-tag--template">系统必选槽位（受保护，不可删除）</span>'
+        if is_system
+        else '<span class="rag-tier-tag rag-tier-tag--preset">自定义固定模板</span>'
+    )
+    heading = "新建自定义固定模板" if is_create else f"编辑固定模板：{template.title}"
+    editor_panel = (
+        '<section class="panel panel--span-12" aria-labelledby="rag-template-editor-title">'
+        '<div class="rag-editor-head">'
+        f'<a class="rag-editor-back" href="{back_href}">← 返回固定回复模板</a>'
+        f"{role_badge}"
+        + (f'<code class="rag-file-code" title="{_esc(tpl_id)}">{_esc(tpl_id)}</code>' if tpl_id else "")
+        + f"{reset_block}"
+        + "</div>"
+        '<div class="panel-head">'
+        "<div>"
+        f'<h2 id="rag-template-editor-title">{_esc(heading)}</h2>'
+        f'<p class="panel-note">首行须为 YAML Frontmatter（包含 <code>id</code>、<code>title</code>、<code>slot</code>、<code>enabled</code>）；正文须非空、禁止危险 HTML 标签且不超过 {MAX_TEMPLATE_BODY_BYTES} UTF-8 字节。</p>'
+        "</div>"
+        "</div>"
+        f"{validation_html}"
+        '<form method="post" action="/dashboard/admin/rag/templates/edit">'
+        f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
+        f'<input type="hidden" name="template_id" value="{_esc(tpl_id)}">'
+        f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<textarea id="rag-template-md-editor" class="rag-editor-textarea" name="markdown_content" rows="20" spellcheck="false" required aria-label="固定模板 Markdown 内容">{_esc(markdown_content)}</textarea>'
+        f'<div class="rag-editor-actions">{action_buttons}</div>'
+        "</form>"
+        "</section>"
+    )
+    return f'<div class="dashboard-grid">{editor_panel}</div>'
+
+
+def render_filter_rule_editor_page(
+    *,
+    rule: FilterRuleDocument | None = None,
+    markdown_content: str,
+    return_tab: str = "filters",
+    validation: FilterRuleValidation | None = None,
+    attempted_save: bool = False,
+    create_mode: bool = False,
+    is_seed_rule: bool = False,
+    test_sample: str = "",
+    test_result: Mapping[str, Any] | None = None,
+) -> str:
+    """Render admin editor for a filter rule (`filters/*.md`) with draft live tester and regression gate."""
+    is_create = bool(create_mode or rule is None)
+    safe_tab = return_tab if return_tab in VALID_RAG_TABS else "filters"
+    back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
+    rule_id_val = "" if is_create else rule.rule_id
+
+    has_regression_failures = bool(validation is not None and validation.regression_failures)
+    validation_html = ""
+    if validation is not None:
+        warnings_html = ""
+        if validation.warnings:
+            warn_items = "".join(f"<li>{_esc(w)}</li>" for w in validation.warnings)
+            warnings_html = (
+                '<div class="rag-val-warn-block">'
+                "<strong>提示（不阻塞保存）：</strong>"
+                f'<ul class="rag-val-list">{warn_items}</ul>'
+                "</div>"
+            )
+        if validation.ok:
+            meta_bits = [
+                f"ID：{validation.rule_id}",
+                f"分类：{validation.category}",
+                f"原因码：{validation.reason}",
+                f"优先级：P{validation.priority}",
+                f"状态：{'启用' if validation.enabled else '停用'}",
+            ]
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--ok" role="status">'
+                '<p class="rag-val-title">过滤规则语法、ReDoS 安全与回归校验通过</p>'
+                f'<p class="panel-note">{_esc(" · ".join(meta_bits))}</p>'
+                f"{warnings_html}"
+                "</div>"
+            )
+        else:
+            err_items_list: list[str] = []
+            if validation.regression_failures:
+                for item in validation.regression_failures:
+                    cid = str(item.get("case_id") or "-")
+                    q = str(item.get("question") or "")
+                    reason = str(item.get("reason") or "与基线评测用例冲突")
+                    err_items_list.append(
+                        f"<li><code>{_esc(cid)}</code>「{_esc(q)}」：{_esc(reason)}</li>"
+                    )
+            else:
+                for err in validation.errors:
+                    err_items_list.append(f"<li>{_esc(err)}</li>")
+            heading = (
+                "评测集回归校验拦截：修改影响了现有评测基线用例，未保存更改"
+                if validation.regression_failures
+                else ("过滤规则校验未通过，未保存更改" if attempted_save else "过滤规则校验未通过")
+            )
+            validation_html = (
+                '<div class="rag-val-box rag-val-box--error" role="alert">'
+                f'<p class="rag-val-title">{_esc(heading)}</p>'
+                f'<ul class="rag-val-list">{"".join(err_items_list)}</ul>'
+                f"{warnings_html}"
+                "</div>"
+            )
+
+    submit_action = "create" if is_create else "save"
+    save_label = "确认新建并热重载" if is_create else "确认保存并热重载"
+    if validation is not None and validation.ok:
+        action_buttons = (
+            f'<button class="button button--primary" type="submit" name="action" value="{submit_action}">{save_label}</button>'
+            '<button class="button button--secondary" type="submit" name="action" value="validate">重新校验</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+    else:
+        action_buttons = (
+            '<button class="button button--primary" type="submit" name="action" value="validate">校验规则与 ReDoS</button>'
+            f'<button class="button button--secondary" type="submit" name="action" value="{submit_action}">校验并保存</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+
+    skip_reg_html = (
+        '<label class="rag-regression-check">'
+        '<input type="checkbox" name="skip_regression" value="1">'
+        "<span>我已核实上述评测集变化确属预期调整，忽略回归拦截并强制保存</span>"
+        "</label>"
+        if has_regression_failures
+        else ""
+    )
+
+    reset_block = (
+        '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/filters/edit">'
+        f'<input type="hidden" name="rule_id" value="{_esc(rule_id_val)}">'
+        f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        '<input type="hidden" name="action" value="reset">'
+        '<button class="button button--quiet button--xs" type="submit">恢复默认规则</button>'
+        "</form>"
+        if (not is_create and is_seed_rule)
+        else ""
+    )
+
+    heading = "新建消息过滤规则" if is_create else f"编辑过滤规则：{rule.title}"
+    draft_tester = _render_filter_tester_panel(
+        title="使用当前编辑草稿实时试测（不保存、不写入数据库）",
+        sample_text=test_sample,
+        test_result=test_result,
+        draft_source_id="rag-filter-md-editor",
+        return_tab=safe_tab,
+    )
+
+    editor_panel = (
+        '<section class="panel panel--span-12" aria-labelledby="rag-filter-editor-title">'
+        '<div class="rag-editor-head">'
+        f'<a class="rag-editor-back" href="{back_href}">← 返回消息过滤规则</a>'
+        + (f'<code class="rag-file-code" title="{_esc(rule_id_val)}">{_esc(rule_id_val)}</code>' if rule_id_val else "")
+        + f"{reset_block}"
+        + "</div>"
+        '<div class="panel-head">'
+        "<div>"
+        f'<h2 id="rag-filter-editor-title">{_esc(heading)}</h2>'
+        '<p class="panel-note">支持分类：<code>emergency</code> / <code>feedback</code> / <code>greeting</code> / <code>invalid</code> / <code>closing_ack</code> / <code>wechat_placeholder</code> / <code>same_case_fallback</code>。严格禁用未限定通配符（<code>.*</code> / <code>.+</code>）与嵌套量词以防 ReDoS；高风险规则保存前自动执行 <code>eval_cases.v1.jsonl</code> 回归校验。</p>'
+        "</div>"
+        "</div>"
+        f"{validation_html}"
+        f"{draft_tester}"
+        '<form method="post" action="/dashboard/admin/rag/filters/edit">'
+        f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
+        f'<input type="hidden" name="rule_id" value="{_esc(rule_id_val)}">'
+        f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<textarea id="rag-filter-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="过滤规则 Markdown 内容">{_esc(markdown_content)}</textarea>'
+        f"{skip_reg_html}"
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
         "</section>"
