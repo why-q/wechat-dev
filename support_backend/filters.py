@@ -207,10 +207,14 @@ _READER_ACK_CLOSE_RE = re.compile(
 )
 
 
-def is_reader_closing_ack(text: str) -> bool:
+def is_reader_closing_ack(text: str, *, rule_catalog: Any = None) -> bool:
     """Return True when a short message is a pure gratitude/acknowledgment with no follow-up question."""
     normalized = _normalize_for_match(_WECHAT_EMOJI_RE.sub("", text or ""))
-    if not normalized or len(normalized) > 24:
+    if not normalized:
+        return False
+    if rule_catalog is not None:
+        return bool(rule_catalog.match_closing_ack(normalized))
+    if len(normalized) > 24:
         return False
     if "?" in normalized or "？" in normalized:
         return False
@@ -230,11 +234,14 @@ def _normalize_for_match(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).split()).strip()
 
 
-def is_wechat_unsupported_placeholder(text: str) -> bool:
+def is_wechat_unsupported_placeholder(text: str, *, rule_catalog: Any = None) -> bool:
     """Return True when text is WeChat's server-generated placeholder for stickers/unsupported rich media."""
     normalized = _normalize_for_match(text or "")
     if not normalized:
         return False
+    if rule_catalog is not None:
+        matched, _ = rule_catalog.match_wechat_placeholder(normalized)
+        return bool(matched)
     return _WECHAT_UNSUPPORTED_PLACEHOLDER_RE.match(normalized) is not None
 
 
@@ -262,8 +269,12 @@ def _normalize_keyword(text: str) -> str:
     return " ".join(normalized[start:end].split()).casefold()
 
 
-def _extract_cjk_bigrams(text: str) -> set[str]:
-    cleaned = _BIGRAM_STOPWORD_RE.sub(" ", text.lower())
+def _extract_cjk_bigrams(
+    text: str,
+    *,
+    stopword_re: re.Pattern[str] | None = _BIGRAM_STOPWORD_RE,
+) -> set[str]:
+    cleaned = stopword_re.sub(" ", text.lower()) if stopword_re is not None else text.lower()
     bigrams: set[str] = set()
     for segment in re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", cleaned):
         if len(segment) >= 2:
@@ -300,6 +311,7 @@ def classify_message(
     gray_enroll_keyword: str = DEFAULT_GRAY_ENROLL_KEYWORD,
     extra_greeting_tokens: frozenset[str] = frozenset(),
     extra_invalid_tokens: frozenset[str] = frozenset(),
+    rule_catalog: Any = None,
 ) -> FilterDecision:
     """Classify an inbound callback payload into Filter branches."""
     normalized_type = msg_type.strip().lower()
@@ -316,7 +328,15 @@ def classify_message(
     if _URL_ONLY_RE.match(normalized_text):
         return FilterDecision(category="unsupported", reason="text_only_url", normalized_text=trimmed_text)
 
-    if _WECHAT_UNSUPPORTED_PLACEHOLDER_RE.match(normalized_text):
+    if rule_catalog is not None:
+        matched_placeholder, placeholder_reason = rule_catalog.match_wechat_placeholder(normalized_text)
+        if matched_placeholder:
+            return FilterDecision(
+                category="invalid",
+                reason=placeholder_reason or "wechat_unsupported_placeholder",
+                normalized_text=trimmed_text,
+            )
+    elif _WECHAT_UNSUPPORTED_PLACEHOLDER_RE.match(normalized_text):
         return FilterDecision(
             category="invalid",
             reason="wechat_unsupported_placeholder",
@@ -336,7 +356,19 @@ def classify_message(
     if enroll_target and normalized_phrase == enroll_target:
         return FilterDecision(category="gray_enroll", reason="gray_allowlist_keyword", normalized_text=trimmed_text)
 
-    if core_token in _GREETING_EXACT_TOKENS:
+    if rule_catalog is not None:
+        matched_greeting, greeting_reason = rule_catalog.match_greeting(
+            core_token,
+            normalized_phrase,
+            normalized_text,
+        )
+        if matched_greeting:
+            return FilterDecision(
+                category="greeting",
+                reason=greeting_reason or "reader_greeting",
+                normalized_text=trimmed_text,
+            )
+    elif core_token in _GREETING_EXACT_TOKENS:
         return FilterDecision(category="greeting", reason="reader_greeting", normalized_text=trimmed_text)
 
     if extra_greeting_tokens and (
@@ -344,7 +376,25 @@ def classify_message(
     ):
         return FilterDecision(category="greeting", reason="learned_greeting", normalized_text=trimmed_text)
 
-    if core_token in _INVALID_EXACT_TOKENS or is_reader_closing_ack(without_emoji):
+    if rule_catalog is not None:
+        matched_invalid, invalid_reason = rule_catalog.match_invalid(
+            core_token,
+            normalized_phrase,
+            normalized_text,
+        )
+        if matched_invalid:
+            return FilterDecision(
+                category="invalid",
+                reason=invalid_reason or "noise_or_greeting",
+                normalized_text=trimmed_text,
+            )
+        if rule_catalog.match_closing_ack(without_emoji):
+            return FilterDecision(
+                category="invalid",
+                reason="noise_or_greeting",
+                normalized_text=trimmed_text,
+            )
+    elif core_token in _INVALID_EXACT_TOKENS or is_reader_closing_ack(without_emoji):
         return FilterDecision(category="invalid", reason="noise_or_greeting", normalized_text=trimmed_text)
 
     if extra_invalid_tokens and (
@@ -352,18 +402,35 @@ def classify_message(
     ):
         return FilterDecision(category="invalid", reason="learned_invalid", normalized_text=trimmed_text)
 
-    if _is_hard_safety_or_medical_emergency(normalized_text):
-        return FilterDecision(category="emergency", reason="safety_or_medical_keyword", normalized_text=trimmed_text)
+    if rule_catalog is not None:
+        matched_emergency, emergency_reason = rule_catalog.match_emergency(normalized_text)
+        if matched_emergency:
+            return FilterDecision(
+                category="emergency",
+                reason=emergency_reason or "emergency_rule",
+                normalized_text=trimmed_text,
+            )
 
-    if _is_hard_physical_trapped_emergency(normalized_text):
-        return FilterDecision(category="emergency", reason="physical_trapped", normalized_text=trimmed_text)
+        matched_feedback, feedback_reason = rule_catalog.match_feedback(normalized_text)
+        if matched_feedback:
+            return FilterDecision(
+                category="feedback",
+                reason=feedback_reason or "reader_suggestion",
+                normalized_text=trimmed_text,
+            )
+    else:
+        if _is_hard_safety_or_medical_emergency(normalized_text):
+            return FilterDecision(category="emergency", reason="safety_or_medical_keyword", normalized_text=trimmed_text)
 
-    if (
-        _FEEDBACK_POSITIVE_OR_SUGGESTION_RE.search(normalized_text)
-        and not _PURCHASE_RECOMMENDATION_RE.search(normalized_text)
-        and not _ACTIVE_INCIDENT_OR_QUESTION_RE.search(normalized_text)
-    ):
-        return FilterDecision(category="feedback", reason="reader_suggestion", normalized_text=trimmed_text)
+        if _is_hard_physical_trapped_emergency(normalized_text):
+            return FilterDecision(category="emergency", reason="physical_trapped", normalized_text=trimmed_text)
+
+        if (
+            _FEEDBACK_POSITIVE_OR_SUGGESTION_RE.search(normalized_text)
+            and not _PURCHASE_RECOMMENDATION_RE.search(normalized_text)
+            and not _ACTIVE_INCIDENT_OR_QUESTION_RE.search(normalized_text)
+        ):
+            return FilterDecision(category="feedback", reason="reader_suggestion", normalized_text=trimmed_text)
 
     return FilterDecision(category="question", reason="normal_text_question", normalized_text=trimmed_text)
 
@@ -374,6 +441,7 @@ def default_same_case_matcher(
     *,
     now_epoch: float,
     continuation_window_seconds: float = 1800.0,
+    rule_catalog: Any = None,
 ) -> tuple[bool, str]:
     """Conservative rule fallback: only explicit follow-up markers or clear keyword overlap."""
     normalized = _normalize_for_match(merged_text)
@@ -393,14 +461,26 @@ def default_same_case_matcher(
     ):
         return False, "continuation_window_expired"
 
-    for marker in _STRONG_FOLLOW_UP_MARKERS:
+    if rule_catalog is not None:
+        cfg = rule_catalog.same_case_config()
+        strong_markers = cfg.strong_markers
+        generic_openers = cfg.generic_openers
+        new_topic_regexes = cfg.new_topic_regexes
+        stopword_re = cfg.bigram_stopword_re
+    else:
+        strong_markers = _STRONG_FOLLOW_UP_MARKERS
+        generic_openers = _GENERIC_FOLLOW_UP_OPENERS
+        new_topic_regexes = (_DISTINCT_NEW_TOPIC_RE,)
+        stopword_re = _BIGRAM_STOPWORD_RE
+
+    for marker in strong_markers:
         if marker in normalized:
             return True, "follow_up_marker"
 
-    if _DISTINCT_NEW_TOPIC_RE.search(normalized):
+    if any(rx.search(normalized) for rx in new_topic_regexes):
         return False, "distinct_new_topic"
 
-    for opener in _GENERIC_FOLLOW_UP_OPENERS:
+    for opener in generic_openers:
         if opener in normalized:
             return True, "follow_up_marker"
 
@@ -413,8 +493,8 @@ def default_same_case_matcher(
         )
         if part
     )
-    msg_grams = _extract_cjk_bigrams(normalized)
-    case_grams = _extract_cjk_bigrams(case_context)
+    msg_grams = _extract_cjk_bigrams(normalized, stopword_re=stopword_re)
+    case_grams = _extract_cjk_bigrams(case_context, stopword_re=stopword_re)
     overlap = len(msg_grams & case_grams)
     if overlap >= 2:
         return True, "topic_overlap"
