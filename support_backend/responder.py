@@ -10,8 +10,10 @@ from pathlib import Path
 import threading
 from typing import Any, Awaitable, Callable
 
+from .assets_migration import resolve_active_presets_dirs
 from .db import DEFAULT_AUTO_CLOSE_REPLIED_SECONDS, FlushOutcome, SupportStore
 from .decision_client import DecisionClientError, SystemOneClient
+from .filter_rules import FilterRuleCatalog
 from .filters import EMERGENCY_CONTACT_REPLY, GREETING_REPLY, default_same_case_matcher
 from .knowledge import (
     DEFAULT_LONG_ANSWER_CHARS,
@@ -43,6 +45,7 @@ from .runtime_logs import (
     log_warning,
     mask_reader_id,
 )
+from .templates import TemplateCatalog
 
 FALLBACK_TEMPLATE_REPLY = (
     "抱歉，当前自动客服暂无法准确确认您的具体情况。我们已为您登记至馆员待办队列，"
@@ -148,6 +151,11 @@ class SupportResponder:
         corpus_dir: Path | None = None,
         dynamic_corpus_dir: Path | None = None,
         dynamic_presets_dir: Path | None = None,
+        templates_dir: Path | None = None,
+        filters_dir: Path | None = None,
+        seed_assets_dir: Path | None = None,
+        template_catalog: TemplateCatalog | None = None,
+        filter_rule_catalog: FilterRuleCatalog | None = None,
         runtime_index_dir: Path | None = None,
         baseline_index_dir: Path | None = None,
         tier2_enabled: bool = True,
@@ -187,6 +195,9 @@ class SupportResponder:
         self.corpus_dir = Path(corpus_dir) if corpus_dir is not None else None
         self.dynamic_corpus_dir = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
+        self.templates_dir = Path(templates_dir) if templates_dir is not None else None
+        self.filters_dir = Path(filters_dir) if filters_dir is not None else None
+        self.seed_assets_dir = Path(seed_assets_dir) if seed_assets_dir is not None else None
         self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir is not None else None
         self.baseline_index_dir = Path(baseline_index_dir) if baseline_index_dir is not None else None
         self.tier2_enabled = bool(tier2_enabled)
@@ -201,6 +212,7 @@ class SupportResponder:
         self._preset_scan_sem_loop: asyncio.AbstractEventLoop | None = None
         self._preset_lock = threading.RLock()
         self._learned_lock = threading.RLock()
+        self._assets_lock = threading.RLock()
         self._knowledge_lock = threading.Lock()
         try:
             initial_learned = store.list_active_learned_rules()
@@ -211,6 +223,24 @@ class SupportResponder:
             self._builtin_templates: dict[str, str] = store.get_builtin_template_overrides()
         except Exception:
             self._builtin_templates = {}
+        if template_catalog is not None:
+            self.template_catalog: TemplateCatalog = template_catalog
+        elif self.templates_dir is not None:
+            self.template_catalog = TemplateCatalog.from_dir(
+                self.templates_dir,
+                fallback_overrides=self._builtin_templates,
+            )
+        else:
+            self.template_catalog = TemplateCatalog.from_dir(
+                None,
+                fallback_overrides=self._builtin_templates,
+            )
+        if filter_rule_catalog is not None:
+            self.filter_rule_catalog: FilterRuleCatalog = filter_rule_catalog
+        elif self.filters_dir is not None:
+            self.filter_rule_catalog = FilterRuleCatalog.from_dir(self.filters_dir)
+        else:
+            self.filter_rule_catalog = FilterRuleCatalog.default()
 
     @property
     def has_decision_router(self) -> bool:
@@ -289,11 +319,15 @@ class SupportResponder:
             return True
 
     def reload_presets(self) -> int:
-        """Thread-safely reload the runtime PresetCatalog from static + dynamic corpus directories."""
+        """Thread-safely reload the runtime PresetCatalog from active corpus/presets directories."""
         with self._preset_lock:
             if self.corpus_dir is None and self.dynamic_presets_dir is None:
                 return len(self.preset_catalog.presets)
-            new_catalog = PresetCatalog.from_corpus_dirs(self.corpus_dir, self.dynamic_presets_dir)
+            active_static, active_dynamic = resolve_active_presets_dirs(
+                self.corpus_dir,
+                self.dynamic_presets_dir,
+            )
+            new_catalog = PresetCatalog.from_corpus_dirs(active_static, active_dynamic)
             self.preset_catalog = new_catalog
             return len(new_catalog.presets)
 
@@ -305,27 +339,71 @@ class SupportResponder:
             self.learned_rule_matcher = new_matcher
             return new_matcher.active_count
 
+    def reload_templates(self) -> int:
+        """Thread-safely reload TemplateCatalog from `templates_dir` (or SQLite overrides fallback)."""
+        try:
+            overrides = self.store.get_builtin_template_overrides()
+        except Exception:
+            overrides = {}
+        new_catalog = TemplateCatalog.from_dir(
+            self.templates_dir,
+            fallback_overrides=overrides,
+        )
+        synced_overrides = {
+            doc.template_id: doc.body
+            for doc in new_catalog.system_templates
+            if doc.is_modified_from_default
+        }
+        with self._assets_lock:
+            self.template_catalog = new_catalog
+        with self._learned_lock:
+            self._builtin_templates = synced_overrides
+        return len(new_catalog.templates)
+
     def reload_builtin_templates(self) -> int:
-        """Thread-safely reload built-in template overrides from SQLite into memory."""
+        """Thread-safely reload fixed reply templates (disk Markdown when `templates_dir` exists, else SQLite overrides)."""
+        if self.templates_dir is not None and self.templates_dir.is_dir():
+            return self.reload_templates()
         overrides = self.store.get_builtin_template_overrides()
+        new_catalog = TemplateCatalog.from_dir(None, fallback_overrides=overrides)
+        with self._assets_lock:
+            self.template_catalog = new_catalog
         with self._learned_lock:
             self._builtin_templates = dict(overrides)
             return len(self._builtin_templates)
 
+    def reload_filter_rules(self) -> int:
+        """Thread-safely reload FilterRuleCatalog from `filters_dir` (or defaults if unset)."""
+        new_catalog = FilterRuleCatalog.from_dir(self.filters_dir)
+        with self._assets_lock:
+            self.filter_rule_catalog = new_catalog
+        return len(new_catalog.rules)
+
+    def get_template_catalog(self) -> TemplateCatalog:
+        """Return the active immutable TemplateCatalog snapshot."""
+        with self._assets_lock:
+            return self.template_catalog
+
+    def get_filter_rule_catalog(self) -> FilterRuleCatalog:
+        """Return the active immutable FilterRuleCatalog snapshot."""
+        with self._assets_lock:
+            return self.filter_rule_catalog
+
+    def get_asset_load_errors(self) -> list[dict[str, str]]:
+        """Combine isolated load/validation errors from dynamic templates and filter rules."""
+        with self._assets_lock:
+            template_errors = self.template_catalog.load_errors
+            filter_errors = self.filter_rule_catalog.load_errors
+        out: list[dict[str, str]] = []
+        for err in template_errors:
+            out.append({"category": "templates", "filename": err.filename, "error": err.error})
+        for err in filter_errors:
+            out.append({"category": "filters", "filename": err.filename, "error": err.error})
+        return out
+
     def get_builtin_reply(self, template_id: str) -> str:
-        """Return effective built-in reply text (dynamic override if set, else code default)."""
-        clean_id = str(template_id or "").strip().lower()
-        with self._learned_lock:
-            override = self._builtin_templates.get(clean_id)
-        if override:
-            return override
-        if clean_id == "greeting":
-            return GREETING_REPLY
-        if clean_id == "vague_complaint":
-            return VAGUE_COMPLAINT_REPLY
-        if clean_id == "unknown":
-            return UNKNOWN_SCOPE_TEMPLATE_REPLY
-        return ""
+        """Return active reply text for any system slot or enabled custom template."""
+        return self.get_template_catalog().get_reply(template_id)
 
     def get_learned_filter_tokens(self) -> tuple[frozenset[str], frozenset[str]]:
         """Return (greeting_tokens, invalid_tokens) snapshot for zero-latency Filter matching."""
@@ -345,8 +423,8 @@ class SupportResponder:
             return rule.rule_id if rule is not None else None
         return None
 
-    @staticmethod
     def _fallback_plan(
+        self,
         *,
         stage_path: str,
         trigger_kind: str,
@@ -369,7 +447,11 @@ class SupportResponder:
         effective_reply = (
             reply_text
             if reply_text is not None
-            else (FALLBACK_TEMPLATE_REPLY if create_staff_todo else UNKNOWN_SCOPE_TEMPLATE_REPLY)
+            else (
+                (self.get_builtin_reply("fallback") or FALLBACK_TEMPLATE_REPLY)
+                if create_staff_todo
+                else (self.get_builtin_reply("unknown") or UNKNOWN_SCOPE_TEMPLATE_REPLY)
+            )
         )
         return TriagePlan(
             stage_path=stage_path,
@@ -703,7 +785,7 @@ class SupportResponder:
                 stage_path="decision_emergency",
                 clarified_already=clarified_already,
                 combined_question=combined_question,
-                reply_text=EMERGENCY_CONTACT_REPLY,
+                reply_text=self.get_builtin_reply("emergency") or EMERGENCY_CONTACT_REPLY,
                 trigger_kind="emergency",
                 decision_route=decision_route,
                 decision_preset_id=decision_preset_id,
@@ -778,7 +860,9 @@ class SupportResponder:
                     clarified_already=clarified_already,
                     combined_question=combined_question,
                     reply_text=(
-                        REOPENED_CASE_FOLLOWUP_REPLY if active_status in ("replied", "closed") else ""
+                        (self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY)
+                        if active_status in ("replied", "closed")
+                        else ""
                     ),
                     trigger_kind="staff_case_reopened",
                     decision_route=decision_route,
@@ -807,6 +891,7 @@ class SupportResponder:
                 active_case,
                 now_epoch=self.store.now(),
                 continuation_window_seconds=continuation_window,
+                rule_catalog=self.get_filter_rule_catalog(),
             )
             if is_same:
                 active_case_id = int(active_case["case_id"])
@@ -826,7 +911,9 @@ class SupportResponder:
                     clarified_already=clarified_already,
                     combined_question=combined_question,
                     reply_text=(
-                        REOPENED_CASE_FOLLOWUP_REPLY if active_status in ("replied", "closed") else ""
+                        (self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY)
+                        if active_status in ("replied", "closed")
+                        else ""
                     ),
                     trigger_kind="staff_case_reopened",
                     decision_route=decision_route,
@@ -888,7 +975,7 @@ class SupportResponder:
                 ),
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=False,
-                reply_text=self.get_builtin_reply("greeting"),
+                reply_text=self.get_builtin_reply("greeting") or GREETING_REPLY,
                 route_confidence=route_confidence,
                 decision_has_active_case=(active_case is not None),
             )
@@ -916,7 +1003,7 @@ class SupportResponder:
                 ),
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=False,
-                reply_text=self.get_builtin_reply("vague_complaint"),
+                reply_text=self.get_builtin_reply("vague_complaint") or VAGUE_COMPLAINT_REPLY,
                 route_confidence=route_confidence,
                 decision_has_active_case=(active_case is not None),
             )
@@ -944,7 +1031,7 @@ class SupportResponder:
                 ),
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=False,
-                reply_text=self.get_builtin_reply("unknown"),
+                reply_text=self.get_builtin_reply("unknown") or UNKNOWN_SCOPE_TEMPLATE_REPLY,
                 route_confidence=route_confidence,
                 decision_has_active_case=(active_case is not None),
             )
@@ -1173,8 +1260,9 @@ class SupportResponder:
         return self.model_router.evaluate_decision(state=state, questions=questions)
 
     async def _generate_clarify_question(self, combined_question: str) -> str:
+        default_clarify = self.get_builtin_reply("default_clarify") or DEFAULT_CLARIFY_QUESTION
         if self.clarify_generator is None:
-            return DEFAULT_CLARIFY_QUESTION
+            return default_clarify
         prompt = "读者提出了模糊的图书馆咨询，请用一句简短、礼貌的中文提问引导读者补充关键细节（如校区、业务类型或报错提示），不超过45字，禁止输出链接。"
         try:
             if inspect.iscoroutinefunction(self.clarify_generator):
@@ -1184,7 +1272,7 @@ class SupportResponder:
                 if inspect.isawaitable(raw):
                     raw = await raw
             cleaned = strip_model_urls(str(raw or ""))
-            return cleaned[:120] if cleaned else DEFAULT_CLARIFY_QUESTION
+            return cleaned[:120] if cleaned else default_clarify
         except Exception as exc:
             log_warning(
                 "responder",
@@ -1200,7 +1288,7 @@ class SupportResponder:
                 type(exc).__name__,
                 extra={"_runtime_log_recorded": True},
             )
-            return DEFAULT_CLARIFY_QUESTION
+            return default_clarify
 
     async def _run_tier2(
         self,
@@ -1330,7 +1418,7 @@ class SupportResponder:
                 stage_path="tier2_emergency",
                 clarified_already=clarified_already,
                 combined_question=combined_question,
-                reply_text=EMERGENCY_CONTACT_REPLY,
+                reply_text=self.get_builtin_reply("emergency") or EMERGENCY_CONTACT_REPLY,
                 trigger_kind="emergency",
                 decision_route=decision_route,
                 decision_error_code=decision_error_code,
@@ -1640,9 +1728,11 @@ class SupportResponder:
         elif plan.target_staff_case_id is not None:
             created_case_id = plan.target_staff_case_id
 
+        fallback_reply = self.get_builtin_reply("fallback") or FALLBACK_TEMPLATE_REPLY
+        reopened_reply = self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY
         reply_to_send = (
-            REOPENED_CASE_FOLLOWUP_REPLY
-            if reopened_existing and plan.reply_text == FALLBACK_TEMPLATE_REPLY
+            reopened_reply
+            if reopened_existing and plan.reply_text in (FALLBACK_TEMPLATE_REPLY, fallback_reply)
             else plan.reply_text
         )
         stage_to_record = (
@@ -1853,13 +1943,13 @@ class SupportResponder:
             preset_id = chosen.preset_id
             trigger_kind = "preset_learned"
         elif kind == "greeting":
-            reply_text = self.get_builtin_reply("greeting")
+            reply_text = self.get_builtin_reply("greeting") or GREETING_REPLY
             trigger_kind = "greeting"
         elif kind == "vague_complaint":
-            reply_text = self.get_builtin_reply("vague_complaint")
+            reply_text = self.get_builtin_reply("vague_complaint") or VAGUE_COMPLAINT_REPLY
             trigger_kind = "vague_complaint"
         elif kind == "unknown":
-            reply_text = self.get_builtin_reply("unknown")
+            reply_text = self.get_builtin_reply("unknown") or UNKNOWN_SCOPE_TEMPLATE_REPLY
             trigger_kind = "fallback_unknown"
         elif kind == "invalid":
             reply_text = ""
@@ -1953,6 +2043,7 @@ class SupportResponder:
             target_id=target_id,
             existing_preset_aliases=alias_owners,
             gray_enroll_keyword=self.gray_enroll_keyword,
+            filter_rule_catalog=self.get_filter_rule_catalog(),
         )
         if not ok:
             return

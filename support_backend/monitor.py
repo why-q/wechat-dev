@@ -2407,11 +2407,48 @@ class ServiceMonitor:
 
         tier2_ready: bool | None = None
         preset_count: int | None = None
+        asset_load_errors: list[dict[str, str]] = []
+        template_count: int | None = None
+        filter_rule_count: int | None = None
         if self.responder is not None:
             tier2_ready = getattr(self.responder, "knowledge_responder", None) is not None
             catalog = getattr(self.responder, "preset_catalog", None)
             presets = getattr(catalog, "presets", None) if catalog is not None else None
             preset_count = len(presets) if presets is not None else 0
+            get_errors = getattr(self.responder, "get_asset_load_errors", None)
+            if callable(get_errors):
+                try:
+                    raw_errors = get_errors()
+                    if isinstance(raw_errors, Sequence):
+                        asset_load_errors = [
+                            {
+                                "category": str(item.get("category") or ""),
+                                "filename": str(item.get("filename") or ""),
+                                "error": str(item.get("error") or ""),
+                            }
+                            for item in raw_errors
+                            if isinstance(item, Mapping)
+                        ]
+                except Exception:
+                    asset_load_errors = []
+            get_tpl_catalog = getattr(self.responder, "get_template_catalog", None)
+            if callable(get_tpl_catalog):
+                try:
+                    tpl_catalog = get_tpl_catalog()
+                    tpls = getattr(tpl_catalog, "templates", None)
+                    if tpls is not None:
+                        template_count = len(tpls)
+                except Exception:
+                    pass
+            get_flt_catalog = getattr(self.responder, "get_filter_rule_catalog", None)
+            if callable(get_flt_catalog):
+                try:
+                    flt_catalog = get_flt_catalog()
+                    rules = getattr(flt_catalog, "rules", None)
+                    if rules is not None:
+                        filter_rule_count = len(rules)
+                except Exception:
+                    pass
 
         if resolved_dir is None or not resolved_dir.is_dir():
             return self._make_result(
@@ -2525,6 +2562,10 @@ class ServiceMonitor:
             "chunk_count": chunk_count,
             "tier2_ready": tier2_ready,
             "preset_count": preset_count,
+            "template_count": template_count,
+            "filter_rule_count": filter_rule_count,
+            "asset_load_error_count": len(asset_load_errors),
+            "asset_load_errors": asset_load_errors[:10],
         }
 
         if chunk_count == 0:
@@ -2561,6 +2602,31 @@ class ServiceMonitor:
                 latency_ms=latency_ms,
                 error_code="tier2_not_loaded",
                 summary=f"磁盘索引存在（{chunk_count} 块），但 Tier 2 响应器未就绪",
+                detail=detail,
+            )
+
+        if asset_load_errors:
+            bad_files = "、".join(
+                (
+                    f"{item['category']}/{item['filename']}"
+                    if item.get("category")
+                    else item.get("filename", "")
+                )
+                for item in asset_load_errors[:5]
+                if item.get("filename")
+            )
+            extra_suffix = (
+                f" 等 {len(asset_load_errors)} 个文件"
+                if len(asset_load_errors) > 5
+                else f"（共 {len(asset_load_errors)} 个）"
+            )
+            return self._make_result(
+                service_key="rag_index",
+                probe_mode="light",
+                status="degraded",
+                latency_ms=latency_ms,
+                error_code="asset_load_errors",
+                summary=f"索引就绪，但存在损坏的动态模板/过滤规则文件：{bad_files}{extra_suffix}",
                 detail=detail,
             )
 

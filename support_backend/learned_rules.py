@@ -11,6 +11,7 @@ import re
 import unicodedata
 from typing import Any
 
+from .assets_migration import resolve_active_presets_dirs
 from .filters import (
     GREETING_REPLY,
     _GREETING_EXACT_TOKENS,
@@ -134,6 +135,7 @@ def validate_exact_candidate(
     gray_enroll_keyword: str = "",
     min_len: int = DEFAULT_LEARN_MIN_PATTERN_LEN,
     max_len: int = DEFAULT_LEARN_MAX_PATTERN_LEN,
+    filter_rule_catalog: Any = None,
 ) -> tuple[bool, str, str]:
     """Run deterministic admission guardrails on a candidate exact phrase.
 
@@ -175,10 +177,20 @@ def validate_exact_candidate(
     if enroll_norm and normalized == enroll_norm:
         return False, "conflicts_gray_enroll", normalized
 
-    # Check static greeting / invalid sets.
-    if normalized in _GREETING_EXACT_TOKENS:
+    # Check static/dynamic greeting and invalid exact token sets.
+    greeting_tokens = (
+        filter_rule_catalog.greeting_exact_tokens
+        if filter_rule_catalog is not None
+        else _GREETING_EXACT_TOKENS
+    )
+    invalid_tokens = (
+        filter_rule_catalog.invalid_exact_tokens
+        if filter_rule_catalog is not None
+        else _INVALID_EXACT_TOKENS
+    )
+    if normalized in greeting_tokens:
         return False, "already_in_static_greetings", normalized
-    if normalized in _INVALID_EXACT_TOKENS:
+    if normalized in invalid_tokens:
         return False, "already_in_static_invalids", normalized
 
     # Check existing `1.*` preset aliases.
@@ -367,6 +379,8 @@ def build_target_template_registry(
     preset_catalog: PresetCatalog | None,
     *,
     builtin_overrides: Mapping[str, str] | None = None,
+    template_catalog: Any = None,
+    filter_rule_catalog: Any = None,
 ) -> list[TargetTemplate]:
     """Build ordered list of all addressable templates (`1.*` presets + built-in fixed routes)."""
     overrides = dict(builtin_overrides or {})
@@ -387,6 +401,36 @@ def build_target_template_registry(
                     is_overridden=preset.is_dynamic,
                 )
             )
+    if template_catalog is not None:
+        greeting_preview = template_catalog.get_reply("greeting") or GREETING_REPLY
+        greeting_overridden = bool(template_catalog.is_overridden("greeting"))
+        vague_preview = template_catalog.get_reply("vague_complaint") or _DEFAULT_VAGUE_COMPLAINT_BODY
+        vague_overridden = bool(template_catalog.is_overridden("vague_complaint"))
+        unknown_preview = template_catalog.get_reply("unknown") or _DEFAULT_UNKNOWN_BODY
+        unknown_overridden = bool(template_catalog.is_overridden("unknown"))
+    else:
+        greeting_preview = overrides.get("greeting") or GREETING_REPLY
+        greeting_overridden = "greeting" in overrides
+        vague_preview = overrides.get("vague_complaint") or _DEFAULT_VAGUE_COMPLAINT_BODY
+        vague_overridden = "vague_complaint" in overrides
+        unknown_preview = overrides.get("unknown") or _DEFAULT_UNKNOWN_BODY
+        unknown_overridden = "unknown" in overrides
+
+    greeting_static_tokens = tuple(
+        sorted(
+            filter_rule_catalog.greeting_exact_tokens
+            if filter_rule_catalog is not None
+            else _GREETING_EXACT_TOKENS
+        )
+    )
+    invalid_static_tokens = tuple(
+        sorted(
+            filter_rule_catalog.invalid_exact_tokens
+            if filter_rule_catalog is not None
+            else _INVALID_EXACT_TOKENS
+        )
+    )
+
     templates.extend(
         [
             TargetTemplate(
@@ -394,33 +438,33 @@ def build_target_template_registry(
                 target_id="greeting",
                 title="读者问候",
                 group_label="内置固定模板",
-                reply_preview=overrides.get("greeting") or GREETING_REPLY,
-                static_tokens=tuple(sorted(_GREETING_EXACT_TOKENS)),
+                reply_preview=greeting_preview,
+                static_tokens=greeting_static_tokens,
                 is_builtin=True,
                 editable=True,
-                is_overridden=("greeting" in overrides),
+                is_overridden=greeting_overridden,
             ),
             TargetTemplate(
                 target_kind="vague_complaint",
                 target_id="vague_complaint",
                 title="模糊抱怨引导",
                 group_label="内置固定模板",
-                reply_preview=overrides.get("vague_complaint") or _DEFAULT_VAGUE_COMPLAINT_BODY,
+                reply_preview=vague_preview,
                 static_tokens=(),
                 is_builtin=True,
                 editable=True,
-                is_overridden=("vague_complaint" in overrides),
+                is_overridden=vague_overridden,
             ),
             TargetTemplate(
                 target_kind="unknown",
                 target_id="unknown",
                 title="超出服务范围",
                 group_label="内置固定模板",
-                reply_preview=overrides.get("unknown") or _DEFAULT_UNKNOWN_BODY,
+                reply_preview=unknown_preview,
                 static_tokens=(),
                 is_builtin=True,
                 editable=True,
-                is_overridden=("unknown" in overrides),
+                is_overridden=unknown_overridden,
             ),
             TargetTemplate(
                 target_kind="invalid",
@@ -428,7 +472,7 @@ def build_target_template_registry(
                 title="纯噪音 / 致谢忽略",
                 group_label="内置过滤规则",
                 reply_preview=_BUILTIN_INVALID_PREVIEW,
-                static_tokens=tuple(sorted(_INVALID_EXACT_TOKENS)),
+                static_tokens=invalid_static_tokens,
                 is_builtin=True,
                 editable=False,
                 is_overridden=False,
@@ -463,7 +507,11 @@ def export_learned_rules(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Write back active learned rules: merge exact preset aliases into `1.*.md` and export others to JSON."""
-    catalog = PresetCatalog.from_corpus_dirs(static_corpus_dir, dynamic_presets_dir)
+    active_static, active_dynamic = resolve_active_presets_dirs(
+        static_corpus_dir,
+        dynamic_presets_dir,
+    )
+    catalog = PresetCatalog.from_corpus_dirs(active_static, active_dynamic)
     filtered = [
         r for r in active_rules
         if r.status == "active" and int(r.hit_count) >= int(min_hits)

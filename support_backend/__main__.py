@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 
+from .assets_migration import export_runtime_assets, migrate_runtime_assets
 from .db import SupportStore
 from .eval_export import main as export_eval_candidates_main
 from .eval_runner import (
@@ -25,6 +26,7 @@ from .eval_schema import (
     load_compiled_eval_cases,
     run_deterministic_eval,
 )
+from .filter_rules import FilterRuleCatalog
 from .knowledge import main as knowledge_main
 from .learned_rules import export_learned_rules
 from .llm_client import UnifiedModelRouter
@@ -32,6 +34,156 @@ from .model_config import ModelRegistry
 from .obsidian_cleaner import main as obsidian_cleaner_main
 from .presets import export_dynamic_presets
 from .rag_pipeline import export_dynamic_corpus
+
+
+def _parse_categories_arg(raw_values: list[str] | None) -> list[str] | None:
+    if not raw_values:
+        return None
+    categories: list[str] = []
+    for raw in raw_values:
+        for part in str(raw).split(","):
+            clean = part.strip().lower()
+            if clean:
+                categories.append(clean)
+    return categories or None
+
+
+def _migrate_assets_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m support_backend migrate-assets",
+        description="Idempotently seed runtime Markdown assets (corpus, presets, templates, filters).",
+    )
+    parser.add_argument(
+        "--runtime-root",
+        type=Path,
+        default=Path("/var/lib/private/wechat-relay"),
+        help="Shared writable runtime root directory",
+    )
+    parser.add_argument(
+        "--static-corpus",
+        type=Path,
+        default=Path("rag-poc/corpus"),
+        help="Static baseline corpus directory containing 0.* and 1.* files",
+    )
+    parser.add_argument(
+        "--seed-assets",
+        type=Path,
+        default=Path("data/seed-assets"),
+        help="Seed assets root directory containing templates/ and filters/ subdirs",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="Optional SQLite DB path for inheriting builtin_template_overrides (default: <runtime-root>/library-support.db)",
+    )
+    parser.add_argument(
+        "--categories",
+        nargs="+",
+        default=None,
+        help="Optional asset categories subset (corpus, presets, templates, filters; comma or space separated)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview migration actions without writing files or updating .seed-state.json",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print machine-readable JSON report",
+    )
+    args = parser.parse_args(argv)
+    cats = _parse_categories_arg(args.categories)
+    db_path = args.db if args.db is not None else (args.runtime_root / "library-support.db")
+    try:
+        report = migrate_runtime_assets(
+            runtime_root=args.runtime_root,
+            static_corpus_dir=args.static_corpus,
+            seed_assets_dir=args.seed_assets,
+            db_path=db_path,
+            categories=cats,
+            dry_run=args.dry_run,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    has_errors = any(
+        bool(info.get("errors"))
+        for info in (report.get("categories") or {}).values()
+        if isinstance(info, dict)
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        mode_tag = "[DRY-RUN] " if args.dry_run else ""
+        print(f"{mode_tag}Runtime asset migration root: {report['runtime_root']}")
+        for cat, info in (report.get("categories") or {}).items():
+            status = "already_seeded" if info.get("already_seeded") else (
+                "seeded" if info.get("seeded_now") else "pending"
+            )
+            print(
+                f"  - {cat}: {status}, copied={len(info.get('copied') or [])}, "
+                f"skipped={len(info.get('skipped_existing') or [])}, "
+                f"inherited_overrides={len(info.get('inherited_overrides') or [])}, "
+                f"final_count={info.get('final_count', 0)}, errors={len(info.get('errors') or [])}"
+            )
+    return 1 if has_errors else 0
+
+
+def _export_assets_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m support_backend export-assets",
+        description="Export runtime Markdown assets cleanly into <to>/{corpus,presets,templates,filters}.",
+    )
+    parser.add_argument(
+        "--runtime-root",
+        type=Path,
+        default=Path("/var/lib/private/wechat-relay"),
+        help="Shared writable runtime root directory",
+    )
+    parser.add_argument(
+        "--to",
+        dest="target_dir",
+        type=Path,
+        default=Path("data/exported-assets"),
+        help="Target export root directory",
+    )
+    parser.add_argument(
+        "--categories",
+        nargs="+",
+        default=None,
+        help="Optional asset categories subset (corpus, presets, templates, filters; comma or space separated)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print machine-readable JSON report",
+    )
+    args = parser.parse_args(argv)
+    cats = _parse_categories_arg(args.categories)
+    try:
+        exported = export_runtime_assets(
+            runtime_root=args.runtime_root,
+            target_dir=args.target_dir,
+            categories=cats,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    report = {
+        "runtime_root": str(args.runtime_root),
+        "target_dir": str(args.target_dir),
+        "categories": {cat: [str(p) for p in paths] for cat, paths in exported.items()},
+        "total_files": sum(len(paths) for paths in exported.values()),
+    }
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"Exported {report['total_files']} asset file(s) to {args.target_dir}")
+        for cat, paths in exported.items():
+            print(f"  - {cat}: {len(paths)} file(s)")
+    return 0
 
 
 def _export_corpus_cli(argv: list[str]) -> int:
@@ -218,6 +370,12 @@ def _eval_cli(argv: list[str]) -> int:
         help="Runtime dynamic presets directory (default: SUPPORT_DYNAMIC_PRESETS_DIR)",
     )
     parser.add_argument(
+        "--filters-dir",
+        type=Path,
+        default=None,
+        help="Optional runtime dynamic filters directory (default: SUPPORT_FILTERS_DIR)",
+    )
+    parser.add_argument(
         "--index-dir",
         type=Path,
         default=None,
@@ -302,6 +460,7 @@ def _eval_cli(argv: list[str]) -> int:
             "SUPPORT_CORPUS_DIR",
             "SUPPORT_DYNAMIC_CORPUS_DIR",
             "SUPPORT_DYNAMIC_PRESETS_DIR",
+            "SUPPORT_FILTERS_DIR",
             "SUPPORT_RUNTIME_INDEX_DIR",
             "SUPPORT_INDEX_DIR",
         )
@@ -337,6 +496,13 @@ def _eval_cli(argv: list[str]) -> int:
     dynamic_presets_raw = env_map.get("SUPPORT_DYNAMIC_PRESETS_DIR", "").strip()
     dynamic_presets_dir = args.dynamic_presets or (
         Path(dynamic_presets_raw) if dynamic_presets_raw else None
+    )
+    filters_dir_raw = env_map.get("SUPPORT_FILTERS_DIR", "").strip()
+    filters_dir = args.filters_dir or (Path(filters_dir_raw) if filters_dir_raw else None)
+    filter_rule_catalog = (
+        FilterRuleCatalog.from_dir(filters_dir)
+        if filters_dir is not None and filters_dir.is_dir()
+        else None
     )
     runtime_index_raw = env_map.get("SUPPORT_RUNTIME_INDEX_DIR", "").strip()
     runtime_index_dir = Path(runtime_index_raw) if runtime_index_raw else None
@@ -379,6 +545,7 @@ def _eval_cli(argv: list[str]) -> int:
             corpus_dir=corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,
             dynamic_presets_dir=dynamic_presets_dir,
+            filter_rule_catalog=filter_rule_catalog,
         )
         report = summary.to_dict()
         report["split"] = args.split
@@ -413,6 +580,8 @@ def _eval_cli(argv: list[str]) -> int:
             env=env_map,
             dynamic_corpus_dir=dynamic_corpus_dir,
             dynamic_presets_dir=dynamic_presets_dir,
+            filters_dir=filters_dir,
+            filter_rule_catalog=filter_rule_catalog,
             concurrency=args.concurrency,
             retry_errors=args.retry_errors,
             request_delay_seconds=args.delay,
@@ -449,6 +618,8 @@ commands:
   eval                   Run Step 6 layered evaluation (deterministic / retrieval / e2e)
   export-corpus          Export runtime dynamic corpus overlay files to Git corpus directory
   export-presets         Export runtime dynamic presets to Git corpus directory
+  migrate-assets         Idempotently seed runtime Markdown assets (corpus/presets/templates/filters)
+  export-assets          Export runtime Markdown assets cleanly to a target directory
   export-learned-rules   Write back active learned routing rules to 1.*.md aliases & lexicon JSON
   clean-obsidian         Clean Obsidian clipper markdown files into corpus format
   export-eval-candidates Export evaluation candidate cases from the support database
@@ -471,6 +642,10 @@ def main(argv: list[str] | None = None) -> int:
         return _export_learned_rules_cli(args[1:])
     if args[0] == "export-corpus":
         return _export_corpus_cli(args[1:])
+    if args[0] == "migrate-assets":
+        return _migrate_assets_cli(args[1:])
+    if args[0] == "export-assets":
+        return _export_assets_cli(args[1:])
     if args[0] == "clean-obsidian":
         return obsidian_cleaner_main(args[1:])
     if args[0] == "eval":
