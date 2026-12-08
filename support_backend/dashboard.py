@@ -15,6 +15,7 @@ from email.policy import default as email_default_policy
 from functools import lru_cache
 import hashlib
 import hmac
+import inspect
 import io
 import json
 import logging
@@ -146,9 +147,13 @@ from .dashboard_rag import (
     render_admin_rag_page,
     render_corpus_markdown_editor_page,
     render_filter_rule_editor_page,
+    render_policy_markdown_editor_page,
     render_preset_markdown_editor_page,
+    render_prompt_markdown_editor_page,
     render_staged_markdown_editor_page,
     render_template_markdown_editor_page,
+    default_policy_starter_markdown,
+    default_prompt_starter_markdown,
     run_filter_eval_regression,
     save_edited_preset_markdown,
     save_edited_staged_markdown_file,
@@ -210,6 +215,15 @@ from .notifications import (
     render_notification_sidebar_control,
     render_notification_toast_region,
 )
+from .policies import (
+    REQUIRED_SYSTEM_POLICY_IDS,
+    PolicyCatalog,
+    SiteBrandingConfig,
+    delete_policy_file,
+    reset_system_policy_to_default,
+    save_policy_markdown,
+    validate_policy_markdown,
+)
 from .preset_workflow import (
     DETERMINISTIC_AUDIT_SUGGESTION,
     MAX_REVISION_NOTE_CHARS,
@@ -226,6 +240,14 @@ from .presets import (
     snapshot_dynamic_preset_files,
     split_frontmatter,
     write_dynamic_preset,
+)
+from .prompts import (
+    REQUIRED_SYSTEM_PROMPT_IDS,
+    PromptCatalog,
+    delete_prompt_file,
+    reset_system_prompt_to_default,
+    save_prompt_markdown,
+    validate_prompt_markdown,
 )
 from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
 from .runtime_logs import VALID_LOG_LEVELS, log_info, log_warning, normalize_component
@@ -2972,6 +2994,7 @@ def _page_frame(
     open_case_counts: Mapping[str, int] | None = None,
     announcement_status: Mapping[str, int] | None = None,
     auto_open_announcements: bool = False,
+    site_branding: SiteBrandingConfig | None = None,
 ) -> str:
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -3063,6 +3086,10 @@ def _page_frame(
     brand_logo_mobile = _render_brand_logo(26)
     theme_switcher = _render_theme_switcher(theme=safe_theme, next_path=current_path)
     account_current = ' aria-current="page"' if active == "account" else ""
+    branding = site_branding if site_branding is not None else PolicyCatalog.default().site_branding
+    site_name = str(getattr(branding, "site_name", "") or "").strip() or "图书馆智能客服"
+    org_name = str(getattr(branding, "organization_name", "") or "").strip() or "汕头大学图书馆"
+    footer_brand = str(getattr(branding, "footer_brand", "") or "").strip() or "汕头大学图书馆智能客服"
     return f"""<!doctype html>
 <html lang="zh-CN" data-theme="{safe_theme}">
 <head>
@@ -3070,7 +3097,7 @@ def _page_frame(
   <meta name="viewport" content="width=device-width, initial-scale=1">
 {theme_meta}
   <meta name="referrer" content="strict-origin">{font_preload_line}
-  <title>图书馆智能客服 · {escape_html(footer)}</title>
+  <title>{escape_html(site_name)} · {escape_html(footer)}</title>
   <link rel="icon" type="image/png" href="{_FAVICON_DATA_URI}">
   {style_tag}
 </head>
@@ -3082,11 +3109,11 @@ def _page_frame(
     <aside class="sidebar masthead" aria-label="主导航">
       <div class="sidebar-top">
         <div class="sidebar-brand-row">
-          <a class="brand" href="{home_href}" aria-label="图书馆智能客服，工作台">
+          <a class="brand" href="{home_href}" aria-label="{escape_html(site_name)}，工作台">
             {brand_logo_sidebar}
             <span class="brand-copy">
-              <span class="brand-name">图书馆智能客服</span>
-              <span class="brand-sub">汕头大学图书馆</span>
+              <span class="brand-name">{escape_html(site_name)}</span>
+              <span class="brand-sub">{escape_html(org_name)}</span>
             </span>
           </a>
           <label for="sidebar-toggle" class="sidebar-collapse-btn" title="收起侧边栏" aria-label="收起侧边栏">
@@ -3124,16 +3151,16 @@ def _page_frame(
             <span class="sidebar-icon-mobile" aria-hidden="true">{_SIDEBAR_MENU_ICON_SVG}</span>
             <span class="sidebar-open-label">展开侧边栏</span>
           </label>
-          <a class="mobile-brand" href="{home_href}" aria-label="图书馆智能客服，工作台">
+          <a class="mobile-brand" href="{home_href}" aria-label="{escape_html(site_name)}，工作台">
             {brand_logo_mobile}
-            <span class="brand-name">图书馆智能客服</span>
+            <span class="brand-name">{escape_html(site_name)}</span>
           </a>
           <span class="mobile-page-label">{escape_html(active_label)}</span>
           {ann_trigger_html}
         </div>
       </header>
       <main id="main-content">{main}</main>
-      <footer class="footer"><span>{escape_html(footer)}</span><span>汕头大学图书馆智能客服</span></footer>
+      <footer class="footer"><span>{escape_html(footer)}</span><span>{escape_html(footer_brand)}</span></footer>
     </div>
   </div>
   {notif_toasts_html}
@@ -3300,7 +3327,7 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         'data-pending-desc="正在在线热备份 SQLite 数据库与所选附件为 ZIP 压缩包，完成后将自动开始下载，请稍候…">'
         '<div class="history-backup-checks">'
         '<label class="confirm-label"><input type="checkbox" name="include_media" value="yes"> 同时打包本地图片附件（受 64 MB 恢复上限约束，超出部分将自动略过；默认仅备份数据库与中继日志）</label>'
-        '<label class="confirm-label"><input type="checkbox" name="include_assets" value="yes"> 同时打包 Markdown 知识与规则资产（0./1./9./模板/过滤）</label>'
+        '<label class="confirm-label"><input type="checkbox" name="include_assets" value="yes"> 同时打包 Markdown 知识与规则资产（0./1./9./模板/过滤/提示词/策略）</label>'
         "</div>"
         '<button class="button" type="submit">一键备份全部数据</button>'
         "</form>"
@@ -3511,7 +3538,7 @@ def _collect_backup_asset_entries(
                 seen_arcs.add(arc)
                 entries.append((arc, raw))
 
-    for cat in ("templates", "filters"):
+    for cat in ("templates", "filters", "prompts", "policies"):
         cat_dir = asset_dirs.get(cat)
         if cat_dir is None or not Path(cat_dir).is_dir():
             continue
@@ -3729,6 +3756,21 @@ def _validate_relay_jsonl_bytes(raw_bytes: bytes) -> None:
             raise ValueError("invalid_relay_log_json")
 
 
+_BACKUP_ASSET_CATEGORIES = frozenset(ASSET_CATEGORIES) | {"prompts", "policies"}
+
+
+def _filter_supported_kwargs(fn: Any, candidates: Mapping[str, Any]) -> dict[str, Any]:
+    """Return subset of `candidates` accepted by `fn` for cross-wave compatibility."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return {}
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return {k: v for k, v in candidates.items() if v is not None}
+    return {k: v for k, v in candidates.items() if k in params and v is not None}
+
+
 def _extract_backup_upload(
     filename: str,
     payload: bytes,
@@ -3786,7 +3828,7 @@ def _extract_backup_upload(
                     elif (
                         len(parts) == 3
                         and parts[0] == "assets"
-                        and parts[1] in ASSET_CATEGORIES
+                        and parts[1] in _BACKUP_ASSET_CATEGORIES
                         and parts[2]
                         and not parts[2].startswith(".")
                         and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in parts[2])
@@ -3881,6 +3923,8 @@ def _validate_and_restore_backup_assets(
     dynamic_presets_dir: Path | None,
     templates_dir: Path,
     filters_dir: Path,
+    prompts_dir: Path | None = None,
+    policies_dir: Path | None = None,
     runtime_root: Path | None,
 ) -> tuple[int, set[str], bool]:
     """Validate every extracted backup asset before atomically writing them to runtime directories."""
@@ -3901,7 +3945,7 @@ def _validate_and_restore_backup_assets(
         if "/" not in rel_key:
             raise ValueError("unsafe_assets_zip_path")
         cat, leaf = rel_key.split("/", 1)
-        if cat not in ASSET_CATEGORIES or not leaf.lower().endswith(".md"):
+        if cat not in _BACKUP_ASSET_CATEGORIES or not leaf.lower().endswith(".md"):
             raise ValueError("unsafe_assets_zip_path")
         if cat == "corpus":
             if not (leaf.startswith("0.") or leaf.startswith("9.")):
@@ -3929,6 +3973,14 @@ def _validate_and_restore_backup_assets(
             val_flt = validate_filter_rule_markdown(text, allow_overwrite=True)
             if not val_flt.ok:
                 raise ValueError("invalid_backup_assets")
+        elif cat == "prompts":
+            val_prm = validate_prompt_markdown(text, allow_overwrite=True)
+            if not val_prm.ok:
+                raise ValueError("invalid_backup_assets")
+        elif cat == "policies":
+            val_pol = validate_policy_markdown(text, allow_overwrite=True)
+            if not val_pol.ok:
+                raise ValueError("invalid_backup_assets")
         by_category.setdefault(cat, {})[leaf] = text if text.endswith("\n") else (text + "\n")
 
     target_dirs: dict[str, Path | None] = {
@@ -3936,6 +3988,8 @@ def _validate_and_restore_backup_assets(
         "presets": dynamic_presets_dir,
         "templates": templates_dir,
         "filters": filters_dir,
+        "prompts": prompts_dir,
+        "policies": policies_dir,
     }
     restored_count = 0
     restored_categories: set[str] = set()
@@ -4122,6 +4176,7 @@ def _admin_dashboard(
     query_params: Mapping[str, str] | None = None,
     theme: str = "system",
     current_path: str = "/dashboard/admin",
+    site_branding: SiteBrandingConfig | None = None,
 ) -> str:
     metrics = store.overview_metrics()
     analytics = store.dashboard_admin_analytics(include_triage_content=True)
@@ -4153,6 +4208,7 @@ def _admin_dashboard(
         theme=theme,
         current_path=current_path,
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_cases"), store),
+        site_branding=site_branding,
     )
 
 
@@ -4176,6 +4232,7 @@ def _librarian_dashboard(
     current_path: str = "/dashboard/librarian",
     announcement_status: Mapping[str, int] | None = None,
     auto_open_announcements: bool = False,
+    site_branding: SiteBrandingConfig | None = None,
 ) -> str:
     view = active_view if active_view in _VALID_LIBRARIAN_VIEWS else "all"
     safe_page_size = normalize_page_size(page_size)
@@ -4253,6 +4310,7 @@ def _librarian_dashboard(
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_counts"), store),
         announcement_status=announcement_status,
         auto_open_announcements=auto_open_announcements,
+        site_branding=site_branding,
     )
 
 
@@ -4610,6 +4668,84 @@ def _eval_cases_path_from_request(request: Request) -> Path:
     return DEFAULT_EVAL_CASES_PATH
 
 
+def _prompt_policy_dirs_from_request(
+    request: Request, store: SupportStore | None
+) -> tuple[Path, Path]:
+    """Return `(prompts_dir, policies_dir)` using defensive responder/env/store resolution."""
+    responder = _responder_from_request(request)
+
+    prompts_dir = getattr(responder, "prompts_dir", None)
+    if not isinstance(prompts_dir, Path):
+        prm_raw = os.environ.get("SUPPORT_PROMPTS_DIR", "").strip()
+        if prm_raw:
+            prompts_dir = Path(prm_raw)
+        elif store is not None:
+            prompts_dir = store.db_path.parent / "prompts"
+        else:
+            prompts_dir = Path("data/prompts")
+
+    policies_dir = getattr(responder, "policies_dir", None)
+    if not isinstance(policies_dir, Path):
+        pol_raw = os.environ.get("SUPPORT_POLICIES_DIR", "").strip()
+        if pol_raw:
+            policies_dir = Path(pol_raw)
+        elif store is not None:
+            policies_dir = store.db_path.parent / "policies"
+        else:
+            policies_dir = Path("data/policies")
+
+    return prompts_dir, policies_dir
+
+
+def _active_prompt_catalog(request: Request, store: SupportStore | None = None) -> PromptCatalog:
+    responder = _responder_from_request(request)
+    get_fn = getattr(responder, "get_prompt_catalog", None) if responder is not None else None
+    if callable(get_fn):
+        cat = get_fn()
+        if isinstance(cat, PromptCatalog):
+            return cat
+    direct = getattr(responder, "prompt_catalog", None) if responder is not None else None
+    if isinstance(direct, PromptCatalog):
+        return direct
+    prompts_dir, _ = _prompt_policy_dirs_from_request(request, store)
+    if prompts_dir.is_dir():
+        return PromptCatalog.from_dir(prompts_dir)
+    return PromptCatalog.from_dir(None)
+
+
+def _active_policy_catalog(request: Request, store: SupportStore | None = None) -> PolicyCatalog:
+    responder = _responder_from_request(request)
+    get_fn = getattr(responder, "get_policy_catalog", None) if responder is not None else None
+    if callable(get_fn):
+        cat = get_fn()
+        if isinstance(cat, PolicyCatalog):
+            return cat
+    direct = getattr(responder, "policy_catalog", None) if responder is not None else None
+    if isinstance(direct, PolicyCatalog):
+        return direct
+    _, policies_dir = _prompt_policy_dirs_from_request(request, store)
+    if policies_dir.is_dir():
+        return PolicyCatalog.from_dir(policies_dir)
+    return PolicyCatalog.default()
+
+
+def _site_branding_from_request(
+    request: Request, store: SupportStore | None = None
+) -> SiteBrandingConfig:
+    responder = _responder_from_request(request)
+    get_fn = getattr(responder, "get_policy_catalog", None) if responder is not None else None
+    if callable(get_fn):
+        cat = get_fn()
+        branding = getattr(cat, "site_branding", None)
+        if isinstance(branding, SiteBrandingConfig):
+            return branding
+    catalog = _active_policy_catalog(request, store)
+    branding = getattr(catalog, "site_branding", None)
+    if isinstance(branding, SiteBrandingConfig):
+        return branding
+    return PolicyCatalog.default().site_branding
+
+
 def _rag_promotion_manager_from_request(
     request: Request, store: SupportStore | None
 ) -> RagPromotionManager:
@@ -4619,14 +4755,20 @@ def _rag_promotion_manager_from_request(
     corpus_dir, dynamic_corpus_dir, _, _, runtime_index_dir, staged_dir = _rag_paths_from_request(
         request, store
     )
+    prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
     responder = _responder_from_request(request)
     reload_fn = getattr(responder, "reload_knowledge_index", None) if responder is not None else None
+    extra_mgr_kwargs = _filter_supported_kwargs(
+        RagPromotionManager.__init__,
+        {"prompts_dir": prompts_dir, "policies_dir": policies_dir},
+    )
     manager = RagPromotionManager(
         corpus_dir=corpus_dir,
         dynamic_corpus_dir=dynamic_corpus_dir,
         runtime_index_dir=runtime_index_dir,
         staged_dir=staged_dir,
         reload_index_fn=reload_fn,
+        **extra_mgr_kwargs,
     )
     request.app.state.rag_promotion_manager = manager
     return manager
@@ -4964,6 +5106,26 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "已移除该过滤规则并热重载生效。", "success"
     if result == "filter-regression-blocked":
         return "该高风险过滤规则变更触发了 eval_cases.v1.jsonl 评测回归拦截，操作已中止；请进入规则编辑页查看具体冲突用例。", "error"
+    if result == "prompt-saved":
+        return "LLM 提示词已通过校验并保存，已立即热重载生效。", "success"
+    if result == "prompt-created":
+        return "自定义 LLM 提示词已创建并热重载生效。", "success"
+    if result == "prompt-reset":
+        return "系统必需提示词已恢复为默认配置并立即生效。", "success"
+    if result == "prompt-deleted":
+        return "已移除该自定义 LLM 提示词并热重载生效。", "success"
+    if result == "prompt-protected":
+        return "系统必需提示词受保护，禁止删除；如需还原请点击「恢复默认」。", "error"
+    if result == "policy-saved":
+        return "策略规则已通过校验并保存，已立即热重载生效。", "success"
+    if result == "policy-created":
+        return "自定义策略规则已创建并热重载生效。", "success"
+    if result == "policy-reset":
+        return "系统必需策略规则已恢复为默认配置并立即生效。", "success"
+    if result == "policy-deleted":
+        return "已移除该自定义策略规则并热重载生效。", "success"
+    if result == "policy-protected":
+        return "系统必需策略规则受保护，禁止删除；如需还原请点击「恢复默认」。", "error"
     if result == "imported":
         if skipped > 0:
             return f"已成功导入 {saved} 个 Markdown 资产并热重载生效，跳过 {skipped} 个无效或未通过校验的文件。", "warn"
@@ -5243,8 +5405,14 @@ def _auto_scan_preset_draft_sync(
     source_case_id: int | None = None,
     source_event_seq: int | None = None,
     llm_fn: PresetLlmFn | None = None,
+    prompt_catalog: PromptCatalog | None = None,
+    policy_catalog: PolicyCatalog | None = None,
 ) -> None:
     """Background scan evaluating whether a librarian reply should become a 1. preset draft."""
+    extra_kwargs = _filter_supported_kwargs(
+        maybe_scan_preset_draft,
+        {"prompt_catalog": prompt_catalog, "policy_catalog": policy_catalog},
+    )
     maybe_scan_preset_draft(
         store=store,
         catalog=catalog,
@@ -5254,6 +5422,7 @@ def _auto_scan_preset_draft_sync(
         source_case_id=source_case_id,
         source_event_seq=source_event_seq,
         llm_fn=llm_fn,
+        **extra_kwargs,
     )
 
 
@@ -5309,6 +5478,8 @@ def create_dashboard_router(
     preset_publish_lock = asyncio.Lock()
     templates_lock = asyncio.Lock()
     filters_lock = asyncio.Lock()
+    prompts_lock = asyncio.Lock()
+    policies_lock = asyncio.Lock()
     reader_reply_locks = _ReaderReplyLockPool()
     router = APIRouter()
 
@@ -5430,6 +5601,7 @@ def create_dashboard_router(
         }
         theme = _theme_from_request(request)
         current_path = _current_path_from_request(request, default="/dashboard/login")
+        branding = _site_branding_from_request(request, store)
         return _response(
             render_login_page(
                 next_path=next_path,
@@ -5442,6 +5614,9 @@ def create_dashboard_router(
                 brand_logo_html=_render_brand_logo(40),
                 theme_switcher_html=_render_theme_switcher(theme=theme, next_path=current_path),
                 script=_THEME_SWITCH_SCRIPT,
+                site_name=branding.site_name,
+                organization_name=branding.organization_name,
+                login_title=branding.login_title,
             ),
             headers=_THEME_SECURITY_HEADERS,
         )
@@ -5474,6 +5649,7 @@ def create_dashboard_router(
             )
             theme = _theme_from_request(request)
             retry_after = str(max(1, int(login_rate_limiter.window_seconds)))
+            branding = _site_branding_from_request(request, store)
             return _response(
                 render_login_page(
                     next_path=next_path or "/dashboard/librarian",
@@ -5485,6 +5661,9 @@ def create_dashboard_router(
                     brand_logo_html=_render_brand_logo(40),
                     theme_switcher_html=_render_theme_switcher(theme=theme, next_path="/dashboard/login"),
                     script=_THEME_SWITCH_SCRIPT,
+                    site_name=branding.site_name,
+                    organization_name=branding.organization_name,
+                    login_title=branding.login_title,
                 ),
                 status_code=429,
                 headers={**_THEME_SECURITY_HEADERS, "Retry-After": retry_after},
@@ -5507,6 +5686,7 @@ def create_dashboard_router(
                 store=store,
             )
             theme = _theme_from_request(request)
+            branding = _site_branding_from_request(request, store)
             return _response(
                 render_login_page(
                     next_path=next_path or "/dashboard/librarian",
@@ -5518,6 +5698,9 @@ def create_dashboard_router(
                     brand_logo_html=_render_brand_logo(40),
                     theme_switcher_html=_render_theme_switcher(theme=theme, next_path="/dashboard/login"),
                     script=_THEME_SWITCH_SCRIPT,
+                    site_name=branding.site_name,
+                    organization_name=branding.organization_name,
+                    login_title=branding.login_title,
                 ),
                 status_code=401,
                 headers=_THEME_SECURITY_HEADERS,
@@ -5629,6 +5812,7 @@ def create_dashboard_router(
                 open_case_counts=open_counts,
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -5905,6 +6089,7 @@ def create_dashboard_router(
                 current_path=_current_path_from_request(request, default="/dashboard/librarian"),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_LIBRARIAN_SECURITY_HEADERS,
         )
@@ -6374,12 +6559,20 @@ def create_dashboard_router(
 
         catalog = _active_preset_catalog(request)
         question = target["latest_message"] or target["summary"]
+        proposal_extra = _filter_supported_kwargs(
+            generate_preset_proposal,
+            {
+                "prompt_catalog": _active_prompt_catalog(request, store),
+                "policy_catalog": _active_policy_catalog(request, store),
+            },
+        )
         proposal = await asyncio.to_thread(
             generate_preset_proposal,
             question=question,
             staff_reply=staff_reply,
             catalog=catalog,
             llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+            **proposal_extra,
         )
         store.create_preset_draft(
             source_case_id=case_id,
@@ -6452,12 +6645,20 @@ def create_dashboard_router(
             return _redirect_admin("invalid")
         staff_reply = str(run.get("reply_preview") or "").strip() or "（请管理员补充标准回复正文）"
         catalog = _active_preset_catalog(request)
+        proposal_extra = _filter_supported_kwargs(
+            generate_preset_proposal,
+            {
+                "prompt_catalog": _active_prompt_catalog(request, store),
+                "policy_catalog": _active_policy_catalog(request, store),
+            },
+        )
         proposal = await asyncio.to_thread(
             generate_preset_proposal,
             question=question,
             staff_reply=staff_reply,
             catalog=catalog,
             llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+            **proposal_extra,
         )
         store.create_preset_draft(
             source_case_id=run.get("staff_case_id"),
@@ -6651,6 +6852,8 @@ def create_dashboard_router(
                 source_case_id=linked_case_id,
                 source_event_seq=event_seq,
                 llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+                prompt_catalog=_active_prompt_catalog(request, store),
+                policy_catalog=_active_policy_catalog(request, store),
             )
         ok_msg = ""
         if wants_json:
@@ -6975,6 +7178,7 @@ def create_dashboard_router(
                 query_params=request.query_params,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin"),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_ADMIN_SECURITY_HEADERS,
         )
@@ -7003,6 +7207,7 @@ def create_dashboard_router(
                 request, store
             )
             templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+            prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
             asset_dirs = {
                 "static_corpus": corpus_dir,
                 "corpus": dynamic_corpus_dir,
@@ -7010,6 +7215,8 @@ def create_dashboard_router(
                 "presets": dynamic_presets_dir,
                 "templates": templates_dir,
                 "filters": filters_dir,
+                "prompts": prompts_dir,
+                "policies": policies_dir,
                 "runtime_root": resolve_runtime_root(
                     dynamic_corpus_dir=dynamic_corpus_dir,
                     dynamic_presets_dir=dynamic_presets_dir,
@@ -7141,6 +7348,7 @@ def create_dashboard_router(
                         request, store
                     )
                     templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+                    prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
                     runtime_root = resolve_runtime_root(
                         dynamic_corpus_dir=dynamic_corpus_dir,
                         dynamic_presets_dir=dynamic_presets_dir,
@@ -7151,28 +7359,36 @@ def create_dashboard_router(
                     async with preset_publish_lock:
                         async with templates_lock:
                             async with filters_lock:
-                                assets_restored, restored_cats, has_tier2 = await asyncio.to_thread(
-                                    _validate_and_restore_backup_assets,
-                                    extracted_assets,
-                                    dynamic_corpus_dir=dynamic_corpus_dir,
-                                    dynamic_presets_dir=dynamic_presets_dir,
-                                    templates_dir=templates_dir,
-                                    filters_dir=filters_dir,
-                                    runtime_root=runtime_root,
-                                )
-                                responder = _responder_from_request(request)
-                                if responder is not None:
-                                    if "presets" in restored_cats and hasattr(responder, "reload_presets"):
-                                        await asyncio.to_thread(responder.reload_presets)
-                                    if "templates" in restored_cats and hasattr(responder, "reload_templates"):
-                                        await asyncio.to_thread(responder.reload_templates)
-                                    if "filters" in restored_cats and hasattr(responder, "reload_filter_rules"):
-                                        await asyncio.to_thread(responder.reload_filter_rules)
-                                if has_tier2:
-                                    manager = _rag_promotion_manager_from_request(request, store)
-                                    manager.trigger_index_rebuild(
-                                        reason=f"history_restore:{principal.username}"
-                                    )
+                                async with prompts_lock:
+                                    async with policies_lock:
+                                        assets_restored, restored_cats, has_tier2 = await asyncio.to_thread(
+                                            _validate_and_restore_backup_assets,
+                                            extracted_assets,
+                                            dynamic_corpus_dir=dynamic_corpus_dir,
+                                            dynamic_presets_dir=dynamic_presets_dir,
+                                            templates_dir=templates_dir,
+                                            filters_dir=filters_dir,
+                                            prompts_dir=prompts_dir,
+                                            policies_dir=policies_dir,
+                                            runtime_root=runtime_root,
+                                        )
+                                        responder = _responder_from_request(request)
+                                        if responder is not None:
+                                            if "presets" in restored_cats and hasattr(responder, "reload_presets"):
+                                                await asyncio.to_thread(responder.reload_presets)
+                                            if "templates" in restored_cats and hasattr(responder, "reload_templates"):
+                                                await asyncio.to_thread(responder.reload_templates)
+                                            if "filters" in restored_cats and hasattr(responder, "reload_filter_rules"):
+                                                await asyncio.to_thread(responder.reload_filter_rules)
+                                            if "prompts" in restored_cats and hasattr(responder, "reload_prompts"):
+                                                await asyncio.to_thread(responder.reload_prompts)
+                                            if "policies" in restored_cats and hasattr(responder, "reload_policies"):
+                                                await asyncio.to_thread(responder.reload_policies)
+                                        if has_tier2:
+                                            manager = _rag_promotion_manager_from_request(request, store)
+                                            manager.trigger_index_rebuild(
+                                                reason=f"history_restore:{principal.username}"
+                                            )
             total_restored = sum(int(v) for v in restored_counts.values())
             media_summary = f"，本地图片 {media_restored} 张" if media_restored > 0 else ""
             assets_summary = f"，Markdown 资产 {assets_restored} 个" if assets_restored > 0 else ""
@@ -7372,6 +7588,7 @@ def create_dashboard_router(
                 open_case_counts=_open_case_counts(store),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_FLOW_SECURITY_HEADERS,
         )
@@ -7413,6 +7630,7 @@ def create_dashboard_router(
             _rag_paths_from_request(request, store)
         )
         templates_dir, filters_dir, seed_assets_dir = _extra_asset_paths_from_request(request, store)
+        prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
         manager = _rag_promotion_manager_from_request(request, store)
         inventory = await asyncio.to_thread(
             load_rag_document_inventory,
@@ -7423,6 +7641,8 @@ def create_dashboard_router(
             staged_dir=staged_dir,
             templates_dir=templates_dir,
             filters_dir=filters_dir,
+            prompts_dir=prompts_dir,
+            policies_dir=policies_dir,
             seed_assets_dir=seed_assets_dir,
         )
         tab = request.query_params.get("tab", "all").strip().lower()
@@ -7454,6 +7674,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_RAG_SECURITY_HEADERS,
         )
@@ -7476,6 +7697,8 @@ def create_dashboard_router(
             request, store
         )
         templates_dir, filters_dir, seed_assets_dir = _extra_asset_paths_from_request(request, store)
+        prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
+        live_policy_catalog = _active_policy_catalog(request, store)
         clean_obsidian = fields.get("clean_obsidian", "").lower() in {"1", "true", "on", "yes"}
         raw_layer = (fields.get("target_layer") or "staged").strip().lower() or "staged"
         target_layer = raw_layer if raw_layer in VALID_UPLOAD_LAYERS else "staged"
@@ -7489,6 +7712,7 @@ def create_dashboard_router(
                     staged_dir,
                     uploads,
                     clean_obsidian=clean_obsidian,
+                    policy_catalog=live_policy_catalog,
                 )
             except ArticleArchiveError:
                 return _redirect_rag("manifest-corrupt", tab="staged")
@@ -7517,6 +7741,8 @@ def create_dashboard_router(
         touched_presets = False
         touched_templates = False
         touched_filters = False
+        touched_prompts = False
+        touched_policies = False
         staged_fallback_uploads: list[tuple[str, bytes]] = []
         manager = _rag_promotion_manager_from_request(request, store)
 
@@ -7598,6 +7824,7 @@ def create_dashboard_router(
                         decoded,
                         catalog=cur_catalog,
                         allow_existing_id=True,
+                        policy_catalog=live_policy_catalog,
                     )
                     if not val_p.ok:
                         skipped_count += 1
@@ -7665,6 +7892,32 @@ def create_dashboard_router(
                     continue
                 saved_count += 1
                 touched_filters = True
+            elif eff_layer == "prompts":
+                async with prompts_lock:
+                    ok_pr, _, _ = await asyncio.to_thread(
+                        save_prompt_markdown,
+                        prompts_dir,
+                        decoded,
+                        allow_overwrite=True,
+                    )
+                if not ok_pr:
+                    skipped_count += 1
+                    continue
+                saved_count += 1
+                touched_prompts = True
+            elif eff_layer == "policies":
+                async with policies_lock:
+                    ok_po, _, _ = await asyncio.to_thread(
+                        save_policy_markdown,
+                        policies_dir,
+                        decoded,
+                        allow_overwrite=True,
+                    )
+                if not ok_po:
+                    skipped_count += 1
+                    continue
+                saved_count += 1
+                touched_policies = True
             else:
                 staged_fallback_uploads.append((leaf_name, raw_bytes))
 
@@ -7675,6 +7928,7 @@ def create_dashboard_router(
                     staged_dir,
                     staged_fallback_uploads,
                     clean_obsidian=clean_obsidian,
+                    policy_catalog=live_policy_catalog,
                 )
                 saved_count += int(staged_res.get("saved", 0))
                 skipped_count += int(staged_res.get("skipped", 0))
@@ -7689,6 +7943,10 @@ def create_dashboard_router(
                 await asyncio.to_thread(responder.reload_templates)
             if touched_filters and hasattr(responder, "reload_filter_rules"):
                 await asyncio.to_thread(responder.reload_filter_rules)
+            if touched_prompts and hasattr(responder, "reload_prompts"):
+                await asyncio.to_thread(responder.reload_prompts)
+            if touched_policies and hasattr(responder, "reload_policies"):
+                await asyncio.to_thread(responder.reload_policies)
         if touched_tier2:
             manager.trigger_index_rebuild(reason=f"import:{principal.username}")
 
@@ -7709,6 +7967,8 @@ def create_dashboard_router(
                 "touched_presets": touched_presets,
                 "touched_templates": touched_templates,
                 "touched_filters": touched_filters,
+                "touched_prompts": touched_prompts,
+                "touched_policies": touched_policies,
             },
             store=store,
         )
@@ -7734,6 +7994,7 @@ def create_dashboard_router(
             request, store
         )
         templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+        prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
         zip_bytes, counts = await asyncio.to_thread(
             build_assets_export_zip,
             scope=scope,
@@ -7742,6 +8003,8 @@ def create_dashboard_router(
             dynamic_presets_dir=dynamic_presets_dir,
             templates_dir=templates_dir,
             filters_dir=filters_dir,
+            prompts_dir=prompts_dir,
+            policies_dir=policies_dir,
         )
         stamp = datetime.now(_UTC8).strftime("%Y%m%d-%H%M%S")
         filename = f"wechat-support-assets-{stamp}.zip"
@@ -7824,6 +8087,13 @@ def create_dashboard_router(
         store = _store_from_request(request)
         manager = _rag_promotion_manager_from_request(request, store)
         catalog = _active_preset_catalog(request)
+        promote_extra = _filter_supported_kwargs(
+            manager.promote_staged_files,
+            {
+                "prompt_catalog": _active_prompt_catalog(request, store),
+                "policy_catalog": _active_policy_catalog(request, store),
+            },
+        )
         try:
             outcome = await asyncio.to_thread(
                 manager.promote_staged_files,
@@ -7833,6 +8103,7 @@ def create_dashboard_router(
                 store=store,
                 preset_catalog=catalog,
                 preset_llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+                **promote_extra,
             )
         except ArticleArchiveError:
             return _redirect_rag("manifest-corrupt", tab=safe_tab)
@@ -7862,6 +8133,13 @@ def create_dashboard_router(
         store = _store_from_request(request)
         manager = _rag_promotion_manager_from_request(request, store)
         catalog = _active_preset_catalog(request)
+        promote_extra = _filter_supported_kwargs(
+            manager.promote_staged_files,
+            {
+                "prompt_catalog": _active_prompt_catalog(request, store),
+                "policy_catalog": _active_policy_catalog(request, store),
+            },
+        )
         try:
             outcome = await asyncio.to_thread(
                 manager.promote_staged_files,
@@ -7871,6 +8149,7 @@ def create_dashboard_router(
                 store=store,
                 preset_catalog=catalog,
                 preset_llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+                **promote_extra,
             )
         except ArticleArchiveError:
             return _redirect_rag("manifest-corrupt", tab=safe_tab)
@@ -7978,6 +8257,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=f"/dashboard/admin/rag/staged/edit?filename={quote(clean_name, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -8050,6 +8330,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=f"/dashboard/admin/rag/staged/edit?filename={quote(clean_name, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -8067,9 +8348,13 @@ def create_dashboard_router(
         safe_tab = tab if tab in VALID_RAG_TABS else default_tab
         store = _store_from_request(request)
         corpus_dir, dynamic_corpus_dir, _, _, _, _ = _rag_paths_from_request(request, store)
+        branding = _site_branding_from_request(request, store)
 
         if mode == "create":
-            content = default_corpus_starter_markdown(prefix)
+            content = default_corpus_starter_markdown(
+                prefix,
+                default_source_url=branding.default_source_url,
+            )
             page_title = "新建 9. 背景参考资料" if prefix == "9" else "新建 0. 向量检索文档"
             main = _compact_page_head(title=page_title) + render_corpus_markdown_editor_page(
                 filename="",
@@ -8077,6 +8362,7 @@ def create_dashboard_router(
                 markdown_content=content,
                 return_tab=safe_tab,
                 create_mode=True,
+                default_source_url=branding.default_source_url,
             )
             return _response(
                 _page_frame(
@@ -8088,6 +8374,7 @@ def create_dashboard_router(
                     theme=_theme_from_request(request),
                     current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                     open_case_counts=_open_case_counts(store),
+                    site_branding=branding,
                 ),
                 headers=_PAGE_SECURITY_HEADERS,
             )
@@ -8119,6 +8406,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=f"/dashboard/admin/rag/corpus/edit?filename={quote(clean_name, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
+                site_branding=branding,
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -8249,6 +8537,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             status_code=status_code,
             headers=_PAGE_SECURITY_HEADERS,
@@ -8281,6 +8570,7 @@ def create_dashboard_router(
                     theme=_theme_from_request(request),
                     current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                     open_case_counts=_open_case_counts(store),
+                    site_branding=_site_branding_from_request(request, store),
                 ),
                 headers=_PAGE_SECURITY_HEADERS,
             )
@@ -8314,6 +8604,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -8361,6 +8652,7 @@ def create_dashboard_router(
                         markdown_content,
                         catalog=cur_catalog,
                         allow_existing_id=False,
+                        policy_catalog=_active_policy_catalog(request, store),
                     )
                     if validation.ok:
                         snapshot = await asyncio.to_thread(
@@ -8425,6 +8717,7 @@ def create_dashboard_router(
                     markdown_content,
                     catalog=cur_catalog,
                     allow_existing_id=False,
+                    policy_catalog=_active_policy_catalog(request, store),
                 )
                 status_code = 200 if validation.ok else 422
 
@@ -8446,6 +8739,7 @@ def create_dashboard_router(
                     theme=_theme_from_request(request),
                     current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                     open_case_counts=_open_case_counts(store),
+                    site_branding=_site_branding_from_request(request, store),
                 ),
                 status_code=status_code,
                 headers=_PAGE_SECURITY_HEADERS,
@@ -8541,6 +8835,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=f"/dashboard/admin/rag/presets/edit?preset_id={quote(preset.preset_id, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             status_code=status_code,
             headers=_PAGE_SECURITY_HEADERS,
@@ -8637,6 +8932,7 @@ def create_dashboard_router(
                     theme=_theme_from_request(request),
                     current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                     open_case_counts=_open_case_counts(store),
+                    site_branding=_site_branding_from_request(request, store),
                 ),
                 headers=_PAGE_SECURITY_HEADERS,
             )
@@ -8661,6 +8957,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=f"/dashboard/admin/rag/templates/edit?template_id={quote(doc.template_id, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -8810,6 +9107,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             status_code=status_code,
             headers=_PAGE_SECURITY_HEADERS,
@@ -8845,6 +9143,7 @@ def create_dashboard_router(
                     theme=_theme_from_request(request),
                     current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                     open_case_counts=_open_case_counts(store),
+                    site_branding=_site_branding_from_request(request, store),
                 ),
                 headers=_RAG_SECURITY_HEADERS,
             )
@@ -8878,6 +9177,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=f"/dashboard/admin/rag/filters/edit?rule_id={quote(rule_doc.rule_id, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_RAG_SECURITY_HEADERS,
         )
@@ -9125,6 +9425,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             status_code=status_code,
             headers=_RAG_SECURITY_HEADERS,
@@ -9199,6 +9500,7 @@ def create_dashboard_router(
             _rag_paths_from_request(request, store)
         )
         templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
+        prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
         manager = _rag_promotion_manager_from_request(request, store)
         inventory = await asyncio.to_thread(
             load_rag_document_inventory,
@@ -9209,6 +9511,8 @@ def create_dashboard_router(
             staged_dir=staged_dir,
             templates_dir=templates_dir,
             filters_dir=filters_dir,
+            prompts_dir=prompts_dir,
+            policies_dir=policies_dir,
             seed_assets_dir=seed_assets_dir,
         )
         main = _compact_page_head(title="RAG 文档与知识卡片") + render_admin_rag_page(
@@ -9229,8 +9533,395 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=f"/dashboard/admin/rag?tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_RAG_SECURITY_HEADERS,
+        )
+
+    @router.get("/dashboard/admin/rag/prompts/edit")
+    async def admin_rag_edit_prompt_page(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        mode = request.query_params.get("mode", "edit").strip().lower()
+        prompt_id = request.query_params.get("prompt_id", "").strip()
+        tab = request.query_params.get("tab", "prompts").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "prompts"
+        store = _store_from_request(request)
+        prompts_dir, _ = _prompt_policy_dirs_from_request(request, store)
+        branding = _site_branding_from_request(request, store)
+
+        if mode == "create":
+            main = _compact_page_head(title="新建自定义 LLM 提示词") + render_prompt_markdown_editor_page(
+                prompt=None,
+                markdown_content=default_prompt_starter_markdown(),
+                return_tab=safe_tab,
+                create_mode=True,
+            )
+            return _response(
+                _page_frame(
+                    principal=principal,
+                    active="rag",
+                    main=main,
+                    footer="新建 LLM 提示词",
+                    extra_css=RAG_DOCS_EXTRA_CSS,
+                    theme=_theme_from_request(request),
+                    current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                    open_case_counts=_open_case_counts(store),
+                    site_branding=branding,
+                ),
+                headers=_PAGE_SECURITY_HEADERS,
+            )
+
+        catalog = await asyncio.to_thread(PromptCatalog.from_dir, prompts_dir)
+        doc = catalog.get(prompt_id)
+        if doc is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+        main = _compact_page_head(title="编辑 LLM 提示词") + render_prompt_markdown_editor_page(
+            prompt=doc,
+            markdown_content=doc.raw_markdown,
+            return_tab=safe_tab,
+            create_mode=False,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="编辑 LLM 提示词",
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=f"/dashboard/admin/rag/prompts/edit?prompt_id={quote(doc.prompt_id, safe='')}&tab={safe_tab}",
+                open_case_counts=_open_case_counts(store),
+                site_branding=branding,
+            ),
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/rag/prompts/edit")
+    async def admin_rag_edit_prompt_submit(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=256 * 1024, max_fields=12)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        action = form.get("action", "validate").strip().lower()
+        mode = form.get("mode", "edit").strip().lower()
+        prompt_id = form.get("prompt_id", "").strip()
+        tab = form.get("tab", "prompts").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "prompts"
+        markdown_content = form.get("markdown_content", "")
+
+        store = _store_from_request(request)
+        prompts_dir, _ = _prompt_policy_dirs_from_request(request, store)
+        responder = _responder_from_request(request)
+
+        if action == "reset":
+            clean_id = prompt_id.lower()
+            if clean_id not in REQUIRED_SYSTEM_PROMPT_IDS:
+                return _redirect_rag("not-found", tab=safe_tab)
+            async with prompts_lock:
+                await asyncio.to_thread(reset_system_prompt_to_default, prompts_dir, clean_id)
+                if responder is not None and hasattr(responder, "reload_prompts"):
+                    await asyncio.to_thread(responder.reload_prompts)
+            log_info(
+                "rag",
+                "prompt.reset",
+                f"管理员恢复系统必需提示词为默认配置：{clean_id}",
+                flow_stage="知识与规则 → 恢复提示词默认",
+                detail={"operator": principal.username, "prompt_id": clean_id},
+                store=store,
+            )
+            return _redirect_rag("prompt-reset", tab=safe_tab)
+
+        if action == "delete":
+            async with prompts_lock:
+                ok_del, reason = await asyncio.to_thread(
+                    delete_prompt_file, prompts_dir, prompt_id
+                )
+                if not ok_del:
+                    if reason == "system_prompt_protected":
+                        return _redirect_rag("prompt-protected", tab=safe_tab)
+                    return _redirect_rag("not-found", tab=safe_tab)
+                if responder is not None and hasattr(responder, "reload_prompts"):
+                    await asyncio.to_thread(responder.reload_prompts)
+            log_info(
+                "rag",
+                "prompt.deleted",
+                f"管理员移除自定义 LLM 提示词：{prompt_id}",
+                flow_stage="知识与规则 → 移除自定义提示词",
+                detail={"operator": principal.username, "prompt_id": prompt_id},
+                store=store,
+            )
+            return _redirect_rag("prompt-deleted", tab=safe_tab)
+
+        is_create = mode == "create" or action == "create"
+        catalog = await asyncio.to_thread(PromptCatalog.from_dir, prompts_dir)
+        existing_doc = None if is_create else catalog.get(prompt_id)
+        if not is_create and existing_doc is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+
+        attempted_save = action in {"save", "create"}
+        if attempted_save:
+            async with prompts_lock:
+                ok_save, validation, _ = await asyncio.to_thread(
+                    save_prompt_markdown,
+                    prompts_dir,
+                    markdown_content,
+                    expected_prompt_id=(None if is_create else existing_doc.prompt_id),  # type: ignore[union-attr]
+                    allow_overwrite=(not is_create),
+                )
+                if ok_save:
+                    if responder is not None and hasattr(responder, "reload_prompts"):
+                        await asyncio.to_thread(responder.reload_prompts)
+                    event_name = "prompt.created" if is_create else "prompt.updated"
+                    log_info(
+                        "rag",
+                        event_name,
+                        f"管理员{'新建' if is_create else '更新'} LLM 提示词：{validation.prompt_id}（{validation.title}）",
+                        flow_stage="知识与规则 → 保存 LLM 提示词",
+                        detail={
+                            "operator": principal.username,
+                            "prompt_id": validation.prompt_id,
+                            "is_create": is_create,
+                        },
+                        store=store,
+                    )
+                    return _redirect_rag(
+                        "prompt-created" if is_create else "prompt-saved",
+                        tab=safe_tab,
+                    )
+            status_code = 422
+        else:
+            existing_ids = {d.prompt_id for d in catalog.prompts} if is_create else set()
+            validation = await asyncio.to_thread(
+                validate_prompt_markdown,
+                markdown_content,
+                expected_prompt_id=(None if is_create else existing_doc.prompt_id),  # type: ignore[union-attr]
+                existing_ids=existing_ids,
+                allow_overwrite=(not is_create),
+            )
+            status_code = 200 if validation.ok else 422
+
+        page_title = "新建自定义 LLM 提示词" if is_create else "编辑 LLM 提示词"
+        main = _compact_page_head(title=page_title) + render_prompt_markdown_editor_page(
+            prompt=existing_doc,
+            markdown_content=markdown_content,
+            return_tab=safe_tab,
+            validation=validation,
+            attempted_save=attempted_save,
+            create_mode=is_create,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer=page_title,
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
+            ),
+            status_code=status_code,
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.get("/dashboard/admin/rag/policies/edit")
+    async def admin_rag_edit_policy_page(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        mode = request.query_params.get("mode", "edit").strip().lower()
+        policy_id = request.query_params.get("policy_id", "").strip()
+        tab = request.query_params.get("tab", "policies").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "policies"
+        store = _store_from_request(request)
+        _, policies_dir = _prompt_policy_dirs_from_request(request, store)
+        branding = _site_branding_from_request(request, store)
+
+        if mode == "create":
+            main = _compact_page_head(title="新建自定义策略规则") + render_policy_markdown_editor_page(
+                policy=None,
+                markdown_content=default_policy_starter_markdown(),
+                return_tab=safe_tab,
+                create_mode=True,
+            )
+            return _response(
+                _page_frame(
+                    principal=principal,
+                    active="rag",
+                    main=main,
+                    footer="新建策略规则",
+                    extra_css=RAG_DOCS_EXTRA_CSS,
+                    theme=_theme_from_request(request),
+                    current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                    open_case_counts=_open_case_counts(store),
+                    site_branding=branding,
+                ),
+                headers=_PAGE_SECURITY_HEADERS,
+            )
+
+        catalog = await asyncio.to_thread(PolicyCatalog.from_dir, policies_dir)
+        doc = catalog.get(policy_id)
+        if doc is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+        main = _compact_page_head(title="编辑策略规则") + render_policy_markdown_editor_page(
+            policy=doc,
+            markdown_content=doc.raw_markdown,
+            return_tab=safe_tab,
+            create_mode=False,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="编辑策略规则",
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=f"/dashboard/admin/rag/policies/edit?policy_id={quote(doc.policy_id, safe='')}&tab={safe_tab}",
+                open_case_counts=_open_case_counts(store),
+                site_branding=branding,
+            ),
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/rag/policies/edit")
+    async def admin_rag_edit_policy_submit(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=256 * 1024, max_fields=12)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        action = form.get("action", "validate").strip().lower()
+        mode = form.get("mode", "edit").strip().lower()
+        policy_id = form.get("policy_id", "").strip()
+        tab = form.get("tab", "policies").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "policies"
+        markdown_content = form.get("markdown_content", "")
+
+        store = _store_from_request(request)
+        _, policies_dir = _prompt_policy_dirs_from_request(request, store)
+        responder = _responder_from_request(request)
+
+        if action == "reset":
+            clean_id = policy_id.lower()
+            if clean_id not in REQUIRED_SYSTEM_POLICY_IDS:
+                return _redirect_rag("not-found", tab=safe_tab)
+            async with policies_lock:
+                await asyncio.to_thread(reset_system_policy_to_default, policies_dir, clean_id)
+                if responder is not None and hasattr(responder, "reload_policies"):
+                    await asyncio.to_thread(responder.reload_policies)
+            log_info(
+                "rag",
+                "policy.reset",
+                f"管理员恢复系统必需策略规则为默认配置：{clean_id}",
+                flow_stage="知识与规则 → 恢复策略规则默认",
+                detail={"operator": principal.username, "policy_id": clean_id},
+                store=store,
+            )
+            return _redirect_rag("policy-reset", tab=safe_tab)
+
+        if action == "delete":
+            async with policies_lock:
+                ok_del, reason = await asyncio.to_thread(
+                    delete_policy_file, policies_dir, policy_id
+                )
+                if not ok_del:
+                    if reason == "system_policy_protected":
+                        return _redirect_rag("policy-protected", tab=safe_tab)
+                    return _redirect_rag("not-found", tab=safe_tab)
+                if responder is not None and hasattr(responder, "reload_policies"):
+                    await asyncio.to_thread(responder.reload_policies)
+            log_info(
+                "rag",
+                "policy.deleted",
+                f"管理员移除自定义策略规则：{policy_id}",
+                flow_stage="知识与规则 → 移除自定义策略",
+                detail={"operator": principal.username, "policy_id": policy_id},
+                store=store,
+            )
+            return _redirect_rag("policy-deleted", tab=safe_tab)
+
+        is_create = mode == "create" or action == "create"
+        catalog = await asyncio.to_thread(PolicyCatalog.from_dir, policies_dir)
+        existing_doc = None if is_create else catalog.get(policy_id)
+        if not is_create and existing_doc is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+
+        attempted_save = action in {"save", "create"}
+        if attempted_save:
+            async with policies_lock:
+                ok_save, validation, _ = await asyncio.to_thread(
+                    save_policy_markdown,
+                    policies_dir,
+                    markdown_content,
+                    expected_policy_id=(None if is_create else existing_doc.policy_id),  # type: ignore[union-attr]
+                    allow_overwrite=(not is_create),
+                )
+                if ok_save:
+                    if responder is not None and hasattr(responder, "reload_policies"):
+                        await asyncio.to_thread(responder.reload_policies)
+                    event_name = "policy.created" if is_create else "policy.updated"
+                    log_info(
+                        "rag",
+                        event_name,
+                        f"管理员{'新建' if is_create else '更新'}策略规则：{validation.policy_id}（{validation.title}）",
+                        flow_stage="知识与规则 → 保存策略规则",
+                        detail={
+                            "operator": principal.username,
+                            "policy_id": validation.policy_id,
+                            "is_create": is_create,
+                        },
+                        store=store,
+                    )
+                    return _redirect_rag(
+                        "policy-created" if is_create else "policy-saved",
+                        tab=safe_tab,
+                    )
+            status_code = 422
+        else:
+            existing_ids = {d.policy_id for d in catalog.policies} if is_create else set()
+            validation = await asyncio.to_thread(
+                validate_policy_markdown,
+                markdown_content,
+                expected_policy_id=(None if is_create else existing_doc.policy_id),  # type: ignore[union-attr]
+                existing_ids=existing_ids,
+                allow_overwrite=(not is_create),
+            )
+            status_code = 200 if validation.ok else 422
+
+        page_title = "新建自定义策略规则" if is_create else "编辑策略规则"
+        main = _compact_page_head(title=page_title) + render_policy_markdown_editor_page(
+            policy=existing_doc,
+            markdown_content=markdown_content,
+            return_tab=safe_tab,
+            validation=validation,
+            attempted_save=attempted_save,
+            create_mode=is_create,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer=page_title,
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
+            ),
+            status_code=status_code,
+            headers=_PAGE_SECURITY_HEADERS,
         )
 
     @router.get("/dashboard/admin/monitor")
@@ -9277,6 +9968,7 @@ def create_dashboard_router(
                 open_case_counts=_open_case_counts(store_for_monitor),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
+                site_branding=_site_branding_from_request(request, store_for_monitor),
             ),
             headers=_MONITOR_SECURITY_HEADERS,
         )
@@ -9800,6 +10492,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/logs"),
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_LOGS_SECURITY_HEADERS,
         )
@@ -10032,6 +10725,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/announcements"),
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -10325,6 +11019,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/users"),
                 open_case_counts=_open_case_counts(store),
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -10631,6 +11326,7 @@ def create_dashboard_router(
                 open_case_counts=_open_case_counts(store),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
+                site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -10724,6 +11420,12 @@ def create_dashboard_router(
 
         catalog = _active_preset_catalog(request)
         effective_auditor_fn = _resolve_preset_llm_fn(request, preset_auditor_llm_fn)
+        live_prompt_catalog = _active_prompt_catalog(request, store)
+        live_policy_catalog = _active_policy_catalog(request, store)
+        audit_extra = _filter_supported_kwargs(
+            audit_preset_for_publish,
+            {"prompt_catalog": live_prompt_catalog, "policy_catalog": live_policy_catalog},
+        )
         audit = await asyncio.to_thread(
             audit_preset_for_publish,
             mode=mode,
@@ -10736,6 +11438,7 @@ def create_dashboard_router(
             catalog=catalog,
             revision_note=revision_note,
             llm_fn=effective_auditor_fn,
+            **audit_extra,
         )
         async with preset_publish_lock:
             current = store.get_preset_draft(draft_id)
@@ -10781,6 +11484,10 @@ def create_dashboard_router(
             except (ValueError, OSError):
                 return _redirect_presets("write-error", tab="draft")
 
+            guardrail_extra = _filter_supported_kwargs(
+                deterministic_preset_guardrails,
+                {"policy_catalog": live_policy_catalog},
+            )
             live_reasons = deterministic_preset_guardrails(
                 mode=mode,
                 target_preset_id=target_preset_id if mode == "merge" else "",
@@ -10790,6 +11497,7 @@ def create_dashboard_router(
                 applicability=applicability,
                 body=body,
                 catalog=live_catalog,
+                **guardrail_extra,
             )
             if live_reasons:
                 reviewed = store.set_preset_draft_review(
@@ -11060,6 +11768,7 @@ def create_dashboard_router(
                 resolved_index_dir = candidate_idx
 
         templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+        prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
         existing = getattr(request.app.state, "eval_workspace", None)
         if isinstance(existing, EvalWorkspace):
             if getattr(request.app.state, "_eval_workspace_managed", False):
@@ -11069,6 +11778,10 @@ def create_dashboard_router(
                         existing.dynamic_corpus_dir = dynamic_corpus_dir
                         existing.templates_dir = templates_dir
                         existing.filters_dir = filters_dir
+                        if hasattr(existing, "prompts_dir"):
+                            existing.prompts_dir = prompts_dir
+                        if hasattr(existing, "policies_dir"):
+                            existing.policies_dir = policies_dir
             return existing
 
         static_index_dir = resolved_index_dir
@@ -11105,6 +11818,10 @@ def create_dashboard_router(
             if candidate_corpus.exists():
                 resolved_corpus_dir = candidate_corpus
         db_path = Path(store.db_path) if store is not None and getattr(store, "db_path", None) else None
+        eval_extra = _filter_supported_kwargs(
+            EvalWorkspace.__init__,
+            {"prompts_dir": prompts_dir, "policies_dir": policies_dir},
+        )
         ws = EvalWorkspace(
             static_cases_path=static_cases_path,
             runtime_dir=runtime_dir,
@@ -11118,6 +11835,7 @@ def create_dashboard_router(
             filters_dir=filters_dir,
             db_path=db_path,
             model_router=model_router,
+            **eval_extra,
         )
         request.app.state.eval_workspace = ws
         request.app.state._eval_workspace_managed = True
@@ -11331,6 +12049,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/eval"),
                 open_case_counts=_open_case_counts(_store_from_request(request)),
+                site_branding=_site_branding_from_request(request, _store_from_request(request)),
             ),
             headers=_EVAL_SECURITY_HEADERS,
         )
@@ -11540,6 +12259,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path="/dashboard/eval?tab=sandbox",
                 open_case_counts=_open_case_counts(_store_from_request(request)),
+                site_branding=_site_branding_from_request(request, _store_from_request(request)),
             ),
             headers=_EVAL_SECURITY_HEADERS,
         )
@@ -11637,6 +12357,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/models"),
                 open_case_counts=_open_case_counts(_store_from_request(request)),
+                site_branding=_site_branding_from_request(request, _store_from_request(request)),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -11952,6 +12673,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path="/dashboard/admin/models",
                 open_case_counts=_open_case_counts(_store_from_request(request)),
+                site_branding=_site_branding_from_request(request, _store_from_request(request)),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )

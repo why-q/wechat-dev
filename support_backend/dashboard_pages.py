@@ -73,9 +73,15 @@ def render_login_page(
     brand_logo_html: str = "",
     theme_switcher_html: str = "",
     script: str = "",
+    site_name: str = "图书馆智能客服",
+    organization_name: str = "汕头大学图书馆",
+    login_title: str = "图书馆智能客服 · 登录工作台",
 ) -> str:
     """Render a standalone, zero-JS responsive HTML login page for dashboard operators."""
     safe_next = str(next_path or "/dashboard/librarian")
+    safe_site_name = str(site_name or "").strip() or "图书馆智能客服"
+    safe_org_name = str(organization_name or "").strip() or "汕头大学图书馆"
+    safe_login_title = str(login_title or "").strip() or "图书馆智能客服 · 登录工作台"
     error_html = render_notice_html(error, "error") if error else render_notice_html(notice, "info")
     favicon_html = f'<link rel="icon" href="{escape_html(favicon_uri)}">\n  ' if favicon_uri else ""
     style_html = f"{style_tag}\n" if style_tag else ""
@@ -114,7 +120,7 @@ def render_login_page(
         f"{theme_meta}"
         '  <meta name="referrer" content="strict-origin">\n'
         f"{preload_html}"
-        "  <title>图书馆智能客服 · 登录工作台</title>\n"
+        f"  <title>{escape_html(safe_login_title)}</title>\n"
         f"  {favicon_html}{style_html}"
         "</head>\n"
         "<body>\n"
@@ -124,8 +130,8 @@ def render_login_page(
         '        <span class="brand">\n'
         f"          {logo_block}\n"
         '          <span class="brand-copy">\n'
-        '            <span class="brand-name">图书馆智能客服</span>\n'
-        '            <span class="brand-sub">汕头大学图书馆</span>\n'
+        f'            <span class="brand-name">{escape_html(safe_site_name)}</span>\n'
+        f'            <span class="brand-sub">{escape_html(safe_org_name)}</span>\n'
         "          </span>\n"
         "        </span>\n"
         '        <h1 id="login-title">登录工作台</h1>\n'
