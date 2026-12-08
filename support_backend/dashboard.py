@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 import csv
 from dataclasses import dataclass, replace as dataclass_replace
@@ -3917,20 +3917,22 @@ def _extract_backup_upload(
     return sqlite_dest, None, {}
 
 
-def _validate_and_restore_backup_assets(
+def _is_backup_asset_file(cat: str, filename: str) -> bool:
+    if not filename.lower().endswith(".md"):
+        return False
+    if cat == "corpus":
+        return filename.startswith("0.") or filename.startswith("9.")
+    if cat == "presets":
+        return filename.startswith("1.")
+    return True
+
+
+def _validate_backup_assets(
     extracted_assets: Mapping[str, bytes],
-    *,
-    dynamic_corpus_dir: Path,
-    dynamic_presets_dir: Path | None,
-    templates_dir: Path,
-    filters_dir: Path,
-    prompts_dir: Path | None = None,
-    policies_dir: Path | None = None,
-    runtime_root: Path | None,
-) -> tuple[int, set[str], bool]:
-    """Validate every extracted backup asset before atomically writing them to runtime directories."""
+) -> tuple[dict[str, dict[str, str]], str | None]:
+    """Validate and normalize extracted backup assets before any live state is mutated."""
     if not extracted_assets:
-        return 0, set(), False
+        return {}, None
 
     by_category: dict[str, dict[str, str]] = {}
     seed_state_text: str | None = None
@@ -3948,18 +3950,9 @@ def _validate_and_restore_backup_assets(
         cat, leaf = rel_key.split("/", 1)
         if cat not in _BACKUP_ASSET_CATEGORIES or not leaf.lower().endswith(".md"):
             raise ValueError("unsafe_assets_zip_path")
-        if cat == "corpus":
-            if not (leaf.startswith("0.") or leaf.startswith("9.")):
-                raise ValueError("invalid_backup_assets")
-            try:
-                _, body = split_frontmatter(text)
-            except Exception as exc:
-                raise ValueError("invalid_backup_assets") from exc
-            if not body.strip():
-                raise ValueError("invalid_backup_assets")
-        elif cat == "presets":
-            if not leaf.startswith("1."):
-                raise ValueError("invalid_backup_assets")
+        if not _is_backup_asset_file(cat, leaf):
+            raise ValueError("invalid_backup_assets")
+        if cat in ("corpus", "presets"):
             try:
                 _, body = split_frontmatter(text)
             except Exception as exc:
@@ -3984,6 +3977,95 @@ def _validate_and_restore_backup_assets(
                 raise ValueError("invalid_backup_assets")
         by_category.setdefault(cat, {})[leaf] = text if text.endswith("\n") else (text + "\n")
 
+    return by_category, seed_state_text
+
+
+def _snapshot_backup_asset_targets(
+    categories: Iterable[str],
+    target_dirs: Mapping[str, Path | None],
+    eff_root: Path | None,
+) -> tuple[dict[str, tuple[Path, bool, dict[str, bytes]]], Path | None, bool, bytes | None]:
+    """Capture existing runtime Markdown files and `.seed-state.json` for rollback."""
+    dir_snapshots: dict[str, tuple[Path, bool, dict[str, bytes]]] = {}
+    for cat in categories:
+        dst_dir = target_dirs.get(cat)
+        if dst_dir is None:
+            continue
+        existed = dst_dir.exists()
+        prev_files: dict[str, bytes] = {}
+        if dst_dir.is_dir():
+            for existing in sorted(dst_dir.iterdir()):
+                if existing.is_symlink() or not existing.is_file():
+                    continue
+                if not _is_backup_asset_file(cat, existing.name):
+                    continue
+                prev_files[existing.name] = existing.read_bytes()
+        dir_snapshots[cat] = (dst_dir, existed, prev_files)
+
+    seed_path: Path | None = None
+    seed_existed = False
+    seed_bytes: bytes | None = None
+    if eff_root is not None:
+        seed_path = eff_root / SEED_STATE_FILENAME
+        if not seed_path.is_symlink() and seed_path.is_file():
+            seed_existed = True
+            seed_bytes = seed_path.read_bytes()
+    return dir_snapshots, seed_path, seed_existed, seed_bytes
+
+
+def _restore_backup_asset_targets(
+    snapshot: tuple[dict[str, tuple[Path, bool, dict[str, bytes]]], Path | None, bool, bytes | None],
+) -> None:
+    """Restore runtime Markdown files and `.seed-state.json` captured before backup write."""
+    dir_snapshots, seed_path, seed_existed, seed_bytes = snapshot
+    for cat, (dst_dir, existed, prev_files) in dir_snapshots.items():
+        if dst_dir.is_dir():
+            for existing in sorted(dst_dir.iterdir()):
+                if existing.is_symlink() or not existing.is_file():
+                    continue
+                if not _is_backup_asset_file(cat, existing.name):
+                    continue
+                if existing.name not in prev_files:
+                    existing.unlink(missing_ok=True)
+        for leaf, raw_bytes in prev_files.items():
+            target = dst_dir / leaf
+            try:
+                atomic_write_text(target, raw_bytes.decode("utf-8"), mode=0o600, dir_mode=0o700)
+            except UnicodeDecodeError:
+                target.write_bytes(raw_bytes)
+                os.chmod(target, 0o600)
+        if not existed and dst_dir.is_dir():
+            try:
+                dst_dir.rmdir()
+            except OSError:
+                pass
+    if seed_path is not None and not seed_path.is_symlink():
+        if seed_existed and seed_bytes is not None:
+            try:
+                atomic_write_text(seed_path, seed_bytes.decode("utf-8"), mode=0o600, dir_mode=0o700)
+            except UnicodeDecodeError:
+                seed_path.write_bytes(seed_bytes)
+                os.chmod(seed_path, 0o600)
+        elif not seed_existed:
+            seed_path.unlink(missing_ok=True)
+
+
+def _write_validated_backup_assets(
+    by_category: Mapping[str, Mapping[str, str]],
+    seed_state_text: str | None,
+    *,
+    dynamic_corpus_dir: Path,
+    dynamic_presets_dir: Path | None,
+    templates_dir: Path,
+    filters_dir: Path,
+    prompts_dir: Path | None = None,
+    policies_dir: Path | None = None,
+    runtime_root: Path | None,
+) -> tuple[int, set[str], bool]:
+    """Atomically write previously validated backup assets to runtime directories."""
+    if not by_category and seed_state_text is None:
+        return 0, set(), False
+
     target_dirs: dict[str, Path | None] = {
         "corpus": dynamic_corpus_dir,
         "presets": dynamic_presets_dir,
@@ -4007,11 +4089,9 @@ def _validate_and_restore_backup_assets(
             pass
         keep_names = set(files_map.keys())
         for existing in sorted(dst_dir.iterdir()):
-            if existing.is_symlink() or not existing.is_file() or existing.suffix.lower() != ".md":
+            if existing.is_symlink() or not existing.is_file():
                 continue
-            if cat == "corpus" and not (existing.name.startswith("0.") or existing.name.startswith("9.")):
-                continue
-            if cat == "presets" and not existing.name.startswith("1."):
+            if not _is_backup_asset_file(cat, existing.name):
                 continue
             if existing.name not in keep_names:
                 existing.unlink(missing_ok=True)
@@ -4043,6 +4123,34 @@ def _validate_and_restore_backup_assets(
                 )
 
     return restored_count, restored_categories, has_tier2_corpus
+
+
+def _validate_and_restore_backup_assets(
+    extracted_assets: Mapping[str, bytes],
+    *,
+    dynamic_corpus_dir: Path,
+    dynamic_presets_dir: Path | None,
+    templates_dir: Path,
+    filters_dir: Path,
+    prompts_dir: Path | None = None,
+    policies_dir: Path | None = None,
+    runtime_root: Path | None,
+) -> tuple[int, set[str], bool]:
+    """Validate every extracted backup asset before atomically writing them to runtime directories."""
+    if not extracted_assets:
+        return 0, set(), False
+    by_category, seed_state_text = _validate_backup_assets(extracted_assets)
+    return _write_validated_backup_assets(
+        by_category,
+        seed_state_text,
+        dynamic_corpus_dir=dynamic_corpus_dir,
+        dynamic_presets_dir=dynamic_presets_dir,
+        templates_dir=templates_dir,
+        filters_dir=filters_dir,
+        prompts_dir=prompts_dir,
+        policies_dir=policies_dir,
+        runtime_root=runtime_root,
+    )
 
 
 _ADMIN_RESULT_NOTICES = {
@@ -7310,86 +7418,222 @@ def create_dashboard_router(
         try:
             extracted_assets: dict[str, bytes] = {}
             with tempfile.TemporaryDirectory(prefix="wechat-support-restore-") as tmpdir:
+                tmp_root = Path(tmpdir)
                 sqlite_path, relay_bytes, media_files = await asyncio.to_thread(
                     _extract_backup_upload,
                     filename,
                     payload,
-                    Path(tmpdir),
+                    tmp_root,
                     extracted_assets=extracted_assets,
                 )
-                media_stats: dict[str, int] = {}
-                restore_pipeline_fn = getattr(pipeline, "restore_from_sqlite", None)
-                if callable(restore_pipeline_fn):
-                    restored_counts = await restore_pipeline_fn(
-                        sqlite_path,
-                        include_config=include_config,
-                        media_files=media_files,
-                        sync_media=True,
-                        media_stats=media_stats,
-                    )
-                else:
-                    restored_counts = await asyncio.to_thread(
-                        store.restore_from_sqlite,
-                        sqlite_path,
-                        include_config=include_config,
-                        media_files=media_files,
-                        sync_media=True,
-                        media_stats=media_stats,
-                    )
-                media_restored = int(media_stats.get("media_restored", 0))
-                media_expired = int(media_stats.get("media_expired", 0))
-                relay_restored = 0
-                restore_relay_fn = getattr(relay_store, "restore_bytes", None)
-                if relay_bytes is not None and callable(restore_relay_fn):
-                    relay_restored = int(await asyncio.to_thread(restore_relay_fn, relay_bytes) or 0)
-
-                assets_restored = 0
+                validated_assets: tuple[dict[str, dict[str, str]], str | None] | None = None
                 if restore_assets and extracted_assets:
-                    _, dynamic_corpus_dir, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(
-                        request, store
+                    validated_assets = await asyncio.to_thread(_validate_backup_assets, extracted_assets)
+
+                restore_pipeline_fn = getattr(pipeline, "restore_from_sqlite", None)
+                restore_relay_fn = getattr(relay_store, "restore_bytes", None)
+                media_store = getattr(store, "media_store", None)
+
+                prev_sqlite_path: Path | None = None
+                if callable(getattr(store, "export_sqlite_backup", None)):
+                    prev_sqlite_path = tmp_root / "pre-restore.sqlite"
+                    await asyncio.to_thread(store.export_sqlite_backup, prev_sqlite_path)
+
+                prev_media_dir: Path | None = None
+                prev_media_names: list[str] | None = None
+                if (
+                    media_store is not None
+                    and callable(getattr(media_store, "list_existing_files", None))
+                    and callable(getattr(media_store, "read_bytes", None))
+                ):
+                    def _snapshot_media() -> tuple[Path, list[str]]:
+                        snap_dir = tmp_root / "pre-media"
+                        snap_dir.mkdir(parents=True, exist_ok=True)
+                        names: list[str] = []
+                        for name in media_store.list_existing_files():
+                            raw = media_store.read_bytes(name)
+                            if raw is not None:
+                                (snap_dir / name).write_bytes(raw)
+                                names.append(name)
+                        return snap_dir, sorted(names)
+
+                    prev_media_dir, prev_media_names = await asyncio.to_thread(_snapshot_media)
+
+                prev_relay_bytes: bytes | None = None
+                has_relay_snapshot = False
+                if relay_bytes is not None and callable(restore_relay_fn):
+                    snap_relay_fn = getattr(relay_store, "snapshot_bytes", None)
+                    if callable(snap_relay_fn):
+                        prev_relay_bytes = await asyncio.to_thread(snap_relay_fn)
+                        has_relay_snapshot = True
+
+                async def _reload_responder_cats(
+                    responder_obj: Any, cats: set[str], *, ignore_errors: bool = False
+                ) -> None:
+                    if responder_obj is None:
+                        return
+                    reload_map = (
+                        ("presets", "reload_presets"),
+                        ("templates", "reload_templates"),
+                        ("filters", "reload_filter_rules"),
+                        ("prompts", "reload_prompts"),
+                        ("policies", "reload_policies"),
                     )
-                    templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
-                    prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
-                    runtime_root = resolve_runtime_root(
-                        dynamic_corpus_dir=dynamic_corpus_dir,
-                        dynamic_presets_dir=dynamic_presets_dir,
-                        templates_dir=templates_dir,
-                        filters_dir=filters_dir,
-                        db_path=store.db_path,
-                    )
-                    async with preset_publish_lock:
-                        async with templates_lock:
-                            async with filters_lock:
-                                async with prompts_lock:
-                                    async with policies_lock:
-                                        assets_restored, restored_cats, has_tier2 = await asyncio.to_thread(
-                                            _validate_and_restore_backup_assets,
-                                            extracted_assets,
-                                            dynamic_corpus_dir=dynamic_corpus_dir,
-                                            dynamic_presets_dir=dynamic_presets_dir,
-                                            templates_dir=templates_dir,
-                                            filters_dir=filters_dir,
-                                            prompts_dir=prompts_dir,
-                                            policies_dir=policies_dir,
-                                            runtime_root=runtime_root,
-                                        )
-                                        responder = _responder_from_request(request)
-                                        if responder is not None:
-                                            if "presets" in restored_cats and hasattr(responder, "reload_presets"):
-                                                await asyncio.to_thread(responder.reload_presets)
-                                            if "templates" in restored_cats and hasattr(responder, "reload_templates"):
-                                                await asyncio.to_thread(responder.reload_templates)
-                                            if "filters" in restored_cats and hasattr(responder, "reload_filter_rules"):
-                                                await asyncio.to_thread(responder.reload_filter_rules)
-                                            if "prompts" in restored_cats and hasattr(responder, "reload_prompts"):
-                                                await asyncio.to_thread(responder.reload_prompts)
-                                            if "policies" in restored_cats and hasattr(responder, "reload_policies"):
-                                                await asyncio.to_thread(responder.reload_policies)
-                                        if has_tier2:
-                                            manager = _rag_promotion_manager_from_request(request, store)
-                                            manager.trigger_index_rebuild(
-                                                reason=f"history_restore:{principal.username}"
+                    for cat, method_name in reload_map:
+                        if cat in cats and hasattr(responder_obj, method_name):
+                            try:
+                                await asyncio.to_thread(getattr(responder_obj, method_name))
+                            except Exception:
+                                if not ignore_errors:
+                                    raise
+
+                def _load_prev_media_files() -> dict[str, bytes]:
+                    if prev_media_dir is None or not prev_media_dir.is_dir():
+                        return {}
+                    return {
+                        p.name: p.read_bytes()
+                        for p in sorted(prev_media_dir.iterdir())
+                        if p.is_file()
+                    }
+
+                db_committed = False
+                relay_committed = False
+                try:
+                    media_stats: dict[str, int] = {}
+                    if callable(restore_pipeline_fn):
+                        restored_counts = await restore_pipeline_fn(
+                            sqlite_path,
+                            include_config=include_config,
+                            media_files=media_files,
+                            sync_media=True,
+                            media_stats=media_stats,
+                        )
+                    else:
+                        restored_counts = await asyncio.to_thread(
+                            store.restore_from_sqlite,
+                            sqlite_path,
+                            include_config=include_config,
+                            media_files=media_files,
+                            sync_media=True,
+                            media_stats=media_stats,
+                        )
+                    db_committed = True
+                    media_restored = int(media_stats.get("media_restored", 0))
+                    media_expired = int(media_stats.get("media_expired", 0))
+                    relay_restored = 0
+                    if relay_bytes is not None and callable(restore_relay_fn):
+                        relay_restored = int(await asyncio.to_thread(restore_relay_fn, relay_bytes) or 0)
+                        relay_committed = True
+
+                    assets_restored = 0
+                    if validated_assets is not None:
+                        by_category, seed_state_text = validated_assets
+                        _, dynamic_corpus_dir, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(
+                            request, store
+                        )
+                        templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+                        prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
+                        runtime_root = resolve_runtime_root(
+                            dynamic_corpus_dir=dynamic_corpus_dir,
+                            dynamic_presets_dir=dynamic_presets_dir,
+                            templates_dir=templates_dir,
+                            filters_dir=filters_dir,
+                            db_path=store.db_path,
+                        )
+                        target_dirs: dict[str, Path | None] = {
+                            "corpus": dynamic_corpus_dir,
+                            "presets": dynamic_presets_dir,
+                            "templates": templates_dir,
+                            "filters": filters_dir,
+                            "prompts": prompts_dir,
+                            "policies": policies_dir,
+                        }
+                        eff_root = runtime_root or resolve_runtime_root(
+                            dynamic_corpus_dir=dynamic_corpus_dir,
+                            dynamic_presets_dir=dynamic_presets_dir,
+                            templates_dir=templates_dir,
+                            filters_dir=filters_dir,
+                        )
+                        async with preset_publish_lock:
+                            async with templates_lock:
+                                async with filters_lock:
+                                    async with prompts_lock:
+                                        async with policies_lock:
+                                            asset_snapshot = await asyncio.to_thread(
+                                                _snapshot_backup_asset_targets,
+                                                by_category.keys(),
+                                                target_dirs,
+                                                eff_root,
                                             )
+                                            responder = _responder_from_request(request)
+                                            try:
+                                                assets_restored, restored_cats, has_tier2 = (
+                                                    await asyncio.to_thread(
+                                                        _write_validated_backup_assets,
+                                                        by_category,
+                                                        seed_state_text,
+                                                        dynamic_corpus_dir=dynamic_corpus_dir,
+                                                        dynamic_presets_dir=dynamic_presets_dir,
+                                                        templates_dir=templates_dir,
+                                                        filters_dir=filters_dir,
+                                                        prompts_dir=prompts_dir,
+                                                        policies_dir=policies_dir,
+                                                        runtime_root=runtime_root,
+                                                    )
+                                                )
+                                                await _reload_responder_cats(responder, restored_cats)
+                                            except Exception:
+                                                await asyncio.to_thread(
+                                                    _restore_backup_asset_targets, asset_snapshot
+                                                )
+                                                await _reload_responder_cats(
+                                                    responder,
+                                                    set(by_category.keys()),
+                                                    ignore_errors=True,
+                                                )
+                                                raise
+                                            if has_tier2:
+                                                manager = _rag_promotion_manager_from_request(request, store)
+                                                manager.trigger_index_rebuild(
+                                                    reason=f"history_restore:{principal.username}"
+                                                )
+                except Exception:
+                    if relay_committed and has_relay_snapshot:
+                        if prev_relay_bytes is not None:
+                            await asyncio.to_thread(restore_relay_fn, prev_relay_bytes)
+                        else:
+                            clear_relay_fn = getattr(relay_store, "clear_all", None)
+                            if callable(clear_relay_fn):
+                                await asyncio.to_thread(clear_relay_fn)
+                    if db_committed and prev_sqlite_path is not None and prev_sqlite_path.is_file():
+                        prev_media_files = await asyncio.to_thread(_load_prev_media_files)
+                        if callable(restore_pipeline_fn):
+                            await restore_pipeline_fn(
+                                prev_sqlite_path,
+                                include_config=include_config,
+                                media_files=prev_media_files,
+                                sync_media=True,
+                            )
+                        else:
+                            await asyncio.to_thread(
+                                store.restore_from_sqlite,
+                                prev_sqlite_path,
+                                include_config=include_config,
+                                media_files=prev_media_files,
+                                sync_media=True,
+                            )
+                    elif (
+                        not db_committed
+                        and prev_media_names is not None
+                        and media_store is not None
+                        and callable(getattr(media_store, "restore_files", None))
+                        and media_store.list_existing_files() != prev_media_names
+                    ):
+                        prev_media_files = await asyncio.to_thread(_load_prev_media_files)
+                        await asyncio.to_thread(
+                            media_store.restore_files, prev_media_files, clear_existing=True
+                        )
+                    raise
             total_restored = sum(int(v) for v in restored_counts.values())
             media_summary = f"，本地图片 {media_restored} 张" if media_restored > 0 else ""
             assets_summary = f"，Markdown 资产 {assets_restored} 个" if assets_restored > 0 else ""
@@ -11488,11 +11732,12 @@ def create_dashboard_router(
                 return _redirect_presets("no-dir", tab="draft")
 
             corpus_dir, _, _, _, _, _ = _rag_paths_from_request(request, store)
+            eff_static, eff_dynamic = resolve_active_presets_dirs(corpus_dir, dynamic_dir)
             try:
                 live_catalog = await asyncio.to_thread(
                     PresetCatalog.from_corpus_dirs,
-                    corpus_dir,
-                    dynamic_dir,
+                    eff_static,
+                    eff_dynamic,
                 )
             except (ValueError, OSError):
                 return _redirect_presets("write-error", tab="draft")
@@ -11569,7 +11814,7 @@ def create_dashboard_router(
 
             responder = _responder_from_request(request)
             try:
-                await asyncio.to_thread(PresetCatalog.from_corpus_dirs, corpus_dir, dynamic_dir)
+                await asyncio.to_thread(PresetCatalog.from_corpus_dirs, eff_static, eff_dynamic)
                 if responder is not None and hasattr(responder, "reload_presets"):
                     await asyncio.to_thread(responder.reload_presets)
             except (ValueError, OSError) as exc:
