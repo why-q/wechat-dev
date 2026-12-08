@@ -1,0 +1,729 @@
+"""Idempotent runtime asset seeding, seed-state tracking, and export helpers.
+
+Migrates static/seed Markdown assets into a single writable runtime directory
+(e.g. ``/var/lib/private/wechat-relay/``) with per-category state tracked in
+``.seed-state.json`` so user-deleted files are never resurrected across restarts.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any
+
+from .presets import _FRONTMATTER_RE, _extract_preset_id, split_frontmatter
+from .shared import atomic_write_text
+
+SEED_STATE_FILENAME = ".seed-state.json"
+ASSET_CATEGORIES: tuple[str, ...] = ("corpus", "presets", "templates", "filters")
+
+_UTC_PLUS_8 = timezone(timedelta(hours=8))
+_SEED_STATE_LOCK = threading.Lock()
+
+
+def _now_iso() -> str:
+    return datetime.now(_UTC_PLUS_8).isoformat(timespec="seconds")
+
+
+def _ensure_dir(path: Path, mode: int) -> None:
+    existed = path.exists()
+    path.mkdir(parents=True, exist_ok=True)
+    if not existed:
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+def _normalize_categories(categories: Sequence[str] | None) -> tuple[str, ...]:
+    if categories is None:
+        return ASSET_CATEGORIES
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in categories:
+        cat = str(raw or "").strip().lower()
+        if cat not in ASSET_CATEGORIES:
+            raise ValueError(f"Unknown asset category: {raw!r}")
+        if cat not in seen:
+            seen.add(cat)
+            normalized.append(cat)
+    return tuple(normalized)
+
+
+def _is_corpus_markdown(path: Path) -> bool:
+    return (
+        not path.is_symlink()
+        and path.is_file()
+        and path.suffix.lower() == ".md"
+        and (path.name.startswith("0.") or path.name.startswith("9."))
+    )
+
+
+def _is_preset_markdown(path: Path) -> bool:
+    return (
+        not path.is_symlink()
+        and path.is_file()
+        and path.suffix.lower() == ".md"
+        and path.name.startswith("1.")
+    )
+
+
+def _is_plain_markdown(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file() and path.suffix.lower() == ".md"
+
+
+def _list_matching_files(directory: Path, category: str) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    predicate = {
+        "corpus": _is_corpus_markdown,
+        "presets": _is_preset_markdown,
+        "templates": _is_plain_markdown,
+        "filters": _is_plain_markdown,
+    }[category]
+    return [path for path in sorted(directory.iterdir()) if predicate(path)]
+
+
+def _replace_markdown_body_preserving_frontmatter(raw_markdown: str, new_body: str) -> str:
+    """Replace the Markdown body of a document while keeping YAML frontmatter bytes intact."""
+    normalized = raw_markdown.lstrip("\ufeff")
+    clean_body = str(new_body).strip()
+    match = _FRONTMATTER_RE.match(normalized)
+    if match is None:
+        return f"{clean_body}\n" if clean_body else ""
+    header = normalized[: match.end()]
+    if not header.endswith("\n"):
+        header += "\n"
+    remainder = normalized[match.end() :]
+    separator = "\n" if remainder.startswith(("\n", "\r\n")) else ""
+    if clean_body:
+        return f"{header}{separator}{clean_body}\n"
+    return header
+
+
+def read_seed_state(runtime_root: Path) -> dict[str, Any]:
+    """Safely parse ``<runtime_root>/.seed-state.json``; return ``{}`` if missing or unreadable."""
+    state_path = Path(runtime_root) / SEED_STATE_FILENAME
+    if state_path.is_symlink() or not state_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def is_category_seeded(runtime_root: Path | None, category: str) -> bool:
+    """Return True iff ``seeded_categories[category]["seeded"]`` is explicitly ``True``."""
+    if runtime_root is None:
+        return False
+    clean_cat = str(category or "").strip()
+    if not clean_cat:
+        return False
+    state = read_seed_state(Path(runtime_root))
+    seeded_categories = state.get("seeded_categories")
+    if not isinstance(seeded_categories, dict):
+        return False
+    entry = seeded_categories.get(clean_cat)
+    return isinstance(entry, dict) and entry.get("seeded") is True
+
+
+def mark_category_seeded(
+    runtime_root: Path,
+    category: str,
+    *,
+    details: Mapping[str, Any] | None = None,
+    file_mode: int = 0o600,
+    dir_mode: int = 0o700,
+) -> dict[str, Any]:
+    """Atomically record ``category`` as seeded in ``<runtime_root>/.seed-state.json``."""
+    root = Path(runtime_root)
+    clean_cat = str(category or "").strip()
+    if not clean_cat:
+        raise ValueError("category must not be empty")
+    state_path = root / SEED_STATE_FILENAME
+    if state_path.is_symlink():
+        raise ValueError(f"Refusing to write seed state through symlink: {state_path}")
+
+    with _SEED_STATE_LOCK:
+        state = read_seed_state(root)
+        raw_categories = state.get("seeded_categories")
+        seeded_categories: dict[str, Any] = (
+            dict(raw_categories) if isinstance(raw_categories, dict) else {}
+        )
+        now_iso = _now_iso()
+        entry: dict[str, Any] = {}
+        if details:
+            for key, value in details.items():
+                entry[str(key)] = value
+        entry["seeded"] = True
+        entry["seeded_at"] = now_iso
+        seeded_categories[clean_cat] = entry
+
+        new_state: dict[str, Any] = {
+            **state,
+            "schema_version": int(state.get("schema_version") or 1),
+            "updated_at": now_iso,
+            "seeded_categories": seeded_categories,
+        }
+        rendered = json.dumps(new_state, ensure_ascii=False, indent=2) + "\n"
+        atomic_write_text(
+            state_path,
+            rendered,
+            mode=file_mode,
+            dir_mode=dir_mode,
+        )
+        return new_state
+
+
+def resolve_runtime_root(
+    *,
+    dynamic_corpus_dir: Path | None = None,
+    dynamic_presets_dir: Path | None = None,
+    templates_dir: Path | None = None,
+    filters_dir: Path | None = None,
+    db_path: Path | None = None,
+) -> Path | None:
+    """Resolve the shared writable runtime root from DB path or any runtime asset subdir."""
+    if db_path is not None:
+        return Path(db_path).parent
+    for candidate in (dynamic_corpus_dir, dynamic_presets_dir, templates_dir, filters_dir):
+        if candidate is not None:
+            return Path(candidate).parent
+    return None
+
+
+def resolve_active_corpus_dirs(
+    static_corpus_dir: Path,
+    dynamic_corpus_dir: Path | None,
+    *,
+    runtime_root: Path | None = None,
+) -> tuple[Path, Path | None]:
+    """Return ``(dynamic_corpus_dir, None)`` once seeded, else ``(static_corpus_dir, dynamic_corpus_dir)``."""
+    static_path = Path(static_corpus_dir)
+    if dynamic_corpus_dir is not None:
+        dyn_path = Path(dynamic_corpus_dir)
+        root = Path(runtime_root) if runtime_root is not None else dyn_path.parent
+        if is_category_seeded(root, "corpus"):
+            return (dyn_path, None)
+        return (static_path, dyn_path)
+    return (static_path, None)
+
+
+def resolve_active_presets_dirs(
+    static_corpus_dir: Path | None,
+    dynamic_presets_dir: Path | None,
+    *,
+    runtime_root: Path | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Return ``(None, dynamic_presets_dir)`` once seeded, else ``(static_corpus_dir, dynamic_presets_dir)``."""
+    static_path = Path(static_corpus_dir) if static_corpus_dir is not None else None
+    dyn_path = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
+    if dyn_path is not None:
+        root = Path(runtime_root) if runtime_root is not None else dyn_path.parent
+        if is_category_seeded(root, "presets"):
+            return (None, dyn_path)
+    return (static_path, dyn_path)
+
+
+def _read_sqlite_builtin_overrides(db_path: Path | None) -> dict[str, str]:
+    """Read non-empty ``builtin_template_overrides`` rows from SQLite in read-only mode."""
+    if db_path is None:
+        return {}
+    path = Path(db_path)
+    if path.is_symlink() or not path.is_file():
+        return {}
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        table_row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'builtin_template_overrides'"
+        ).fetchone()
+        if table_row is None:
+            return {}
+        rows = conn.execute(
+            "SELECT template_id, body FROM builtin_template_overrides"
+        ).fetchall()
+        overrides: dict[str, str] = {}
+        for template_id, body in rows:
+            if isinstance(template_id, str) and template_id.strip() and isinstance(body, str) and body.strip():
+                overrides[template_id.strip()] = body.strip()
+        return overrides
+    except (sqlite3.Error, OSError):
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _migrate_corpus_category(
+    *,
+    root: Path,
+    src_dir: Path | None,
+    dst_dir: Path,
+    dry_run: bool,
+    file_mode: int,
+    dir_mode: int,
+) -> dict[str, Any]:
+    copied: list[str] = []
+    skipped_existing: list[str] = []
+    errors: list[str] = []
+    existing_count = len(_list_matching_files(dst_dir, "corpus"))
+
+    if src_dir is None or not src_dir.is_dir():
+        return {
+            "already_seeded": False,
+            "copied": copied,
+            "skipped_existing": skipped_existing,
+            "inherited_overrides": [],
+            "final_count": existing_count,
+            "seeded_now": False,
+            "errors": errors,
+        }
+
+    for src_file in _list_matching_files(src_dir, "corpus"):
+        dst_file = dst_dir / src_file.name
+        if dst_file.exists() or dst_file.is_symlink():
+            skipped_existing.append(src_file.name)
+            continue
+        try:
+            content = src_file.read_text(encoding="utf-8")
+            if not dry_run:
+                atomic_write_text(dst_file, content, mode=file_mode, dir_mode=dir_mode)
+            copied.append(src_file.name)
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
+
+    if not dry_run:
+        _ensure_dir(dst_dir, dir_mode)
+
+    final_count = (
+        existing_count + len(copied)
+        if dry_run
+        else len(_list_matching_files(dst_dir, "corpus"))
+    )
+    seeded_now = False
+    if not dry_run and not errors:
+        mark_category_seeded(
+            root,
+            "corpus",
+            details={
+                "copied_count": len(copied),
+                "skipped_count": len(skipped_existing),
+                "final_count": final_count,
+            },
+            file_mode=file_mode,
+            dir_mode=dir_mode,
+        )
+        seeded_now = True
+
+    return {
+        "already_seeded": False,
+        "copied": copied,
+        "skipped_existing": skipped_existing,
+        "inherited_overrides": [],
+        "final_count": final_count,
+        "seeded_now": seeded_now,
+        "errors": errors,
+    }
+
+
+def _migrate_presets_category(
+    *,
+    root: Path,
+    src_dir: Path | None,
+    dst_dir: Path,
+    dry_run: bool,
+    file_mode: int,
+    dir_mode: int,
+) -> dict[str, Any]:
+    copied: list[str] = []
+    skipped_existing: list[str] = []
+    errors: list[str] = []
+    existing_files = _list_matching_files(dst_dir, "presets")
+    existing_count = len(existing_files)
+
+    if src_dir is None or not src_dir.is_dir():
+        return {
+            "already_seeded": False,
+            "copied": copied,
+            "skipped_existing": skipped_existing,
+            "inherited_overrides": [],
+            "final_count": existing_count,
+            "seeded_now": False,
+            "errors": errors,
+        }
+
+    existing_filenames: set[str] = set()
+    existing_preset_ids: set[str] = set()
+    for existing in existing_files:
+        existing_filenames.add(existing.name)
+        try:
+            raw = existing.read_text(encoding="utf-8")
+            meta, _ = split_frontmatter(raw)
+        except Exception:
+            meta = {}
+        existing_preset_ids.add(_extract_preset_id(meta, existing))
+
+    for src_file in _list_matching_files(src_dir, "presets"):
+        dst_file = dst_dir / src_file.name
+        try:
+            raw = src_file.read_text(encoding="utf-8")
+            meta, _ = split_frontmatter(raw)
+            preset_id = _extract_preset_id(meta, src_file)
+        except Exception as exc:
+            errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
+            continue
+
+        if (
+            preset_id in existing_preset_ids
+            or src_file.name in existing_filenames
+            or dst_file.exists()
+            or dst_file.is_symlink()
+        ):
+            skipped_existing.append(src_file.name)
+            continue
+
+        try:
+            if not dry_run:
+                atomic_write_text(dst_file, raw, mode=file_mode, dir_mode=dir_mode)
+            copied.append(src_file.name)
+            existing_preset_ids.add(preset_id)
+            existing_filenames.add(src_file.name)
+        except OSError as exc:
+            errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
+
+    if not dry_run:
+        _ensure_dir(dst_dir, dir_mode)
+
+    final_count = (
+        existing_count + len(copied)
+        if dry_run
+        else len(_list_matching_files(dst_dir, "presets"))
+    )
+    seeded_now = False
+    if not dry_run and not errors:
+        mark_category_seeded(
+            root,
+            "presets",
+            details={
+                "copied_count": len(copied),
+                "skipped_count": len(skipped_existing),
+                "final_count": final_count,
+            },
+            file_mode=file_mode,
+            dir_mode=dir_mode,
+        )
+        seeded_now = True
+
+    return {
+        "already_seeded": False,
+        "copied": copied,
+        "skipped_existing": skipped_existing,
+        "inherited_overrides": [],
+        "final_count": final_count,
+        "seeded_now": seeded_now,
+        "errors": errors,
+    }
+
+
+def _migrate_templates_category(
+    *,
+    root: Path,
+    src_dir: Path | None,
+    dst_dir: Path,
+    db_path: Path | None,
+    dry_run: bool,
+    file_mode: int,
+    dir_mode: int,
+) -> dict[str, Any]:
+    copied: list[str] = []
+    skipped_existing: list[str] = []
+    inherited_overrides: list[str] = []
+    errors: list[str] = []
+    existing_count = len(_list_matching_files(dst_dir, "templates"))
+
+    if src_dir is None or not src_dir.is_dir():
+        return {
+            "already_seeded": False,
+            "copied": copied,
+            "skipped_existing": skipped_existing,
+            "inherited_overrides": inherited_overrides,
+            "final_count": existing_count,
+            "seeded_now": False,
+            "errors": errors,
+        }
+
+    overrides = _read_sqlite_builtin_overrides(db_path)
+
+    for src_file in _list_matching_files(src_dir, "templates"):
+        dst_file = dst_dir / src_file.name
+        if dst_file.exists() or dst_file.is_symlink():
+            skipped_existing.append(src_file.name)
+            continue
+        try:
+            raw = src_file.read_text(encoding="utf-8")
+            meta, _ = split_frontmatter(raw)
+            template_id = str(meta.get("id") or "").strip()
+            override_body = overrides.get(template_id, "") if template_id else ""
+            if override_body:
+                content = _replace_markdown_body_preserving_frontmatter(raw, override_body)
+                inherited_overrides.append(template_id)
+            else:
+                content = raw
+            if not dry_run:
+                atomic_write_text(dst_file, content, mode=file_mode, dir_mode=dir_mode)
+            copied.append(src_file.name)
+        except Exception as exc:
+            errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
+
+    if not dry_run:
+        _ensure_dir(dst_dir, dir_mode)
+
+    final_count = (
+        existing_count + len(copied)
+        if dry_run
+        else len(_list_matching_files(dst_dir, "templates"))
+    )
+    seeded_now = False
+    if not dry_run and not errors:
+        mark_category_seeded(
+            root,
+            "templates",
+            details={
+                "copied_count": len(copied),
+                "skipped_count": len(skipped_existing),
+                "inherited_overrides": list(inherited_overrides),
+                "final_count": final_count,
+            },
+            file_mode=file_mode,
+            dir_mode=dir_mode,
+        )
+        seeded_now = True
+
+    return {
+        "already_seeded": False,
+        "copied": copied,
+        "skipped_existing": skipped_existing,
+        "inherited_overrides": inherited_overrides,
+        "final_count": final_count,
+        "seeded_now": seeded_now,
+        "errors": errors,
+    }
+
+
+def _migrate_filters_category(
+    *,
+    root: Path,
+    src_dir: Path | None,
+    dst_dir: Path,
+    dry_run: bool,
+    file_mode: int,
+    dir_mode: int,
+) -> dict[str, Any]:
+    copied: list[str] = []
+    skipped_existing: list[str] = []
+    errors: list[str] = []
+    existing_count = len(_list_matching_files(dst_dir, "filters"))
+
+    if src_dir is None or not src_dir.is_dir():
+        return {
+            "already_seeded": False,
+            "copied": copied,
+            "skipped_existing": skipped_existing,
+            "inherited_overrides": [],
+            "final_count": existing_count,
+            "seeded_now": False,
+            "errors": errors,
+        }
+
+    for src_file in _list_matching_files(src_dir, "filters"):
+        dst_file = dst_dir / src_file.name
+        if dst_file.exists() or dst_file.is_symlink():
+            skipped_existing.append(src_file.name)
+            continue
+        try:
+            content = src_file.read_text(encoding="utf-8")
+            if not dry_run:
+                atomic_write_text(dst_file, content, mode=file_mode, dir_mode=dir_mode)
+            copied.append(src_file.name)
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
+
+    if not dry_run:
+        _ensure_dir(dst_dir, dir_mode)
+
+    final_count = (
+        existing_count + len(copied)
+        if dry_run
+        else len(_list_matching_files(dst_dir, "filters"))
+    )
+    seeded_now = False
+    if not dry_run and not errors:
+        mark_category_seeded(
+            root,
+            "filters",
+            details={
+                "copied_count": len(copied),
+                "skipped_count": len(skipped_existing),
+                "final_count": final_count,
+            },
+            file_mode=file_mode,
+            dir_mode=dir_mode,
+        )
+        seeded_now = True
+
+    return {
+        "already_seeded": False,
+        "copied": copied,
+        "skipped_existing": skipped_existing,
+        "inherited_overrides": [],
+        "final_count": final_count,
+        "seeded_now": seeded_now,
+        "errors": errors,
+    }
+
+
+def migrate_runtime_assets(
+    *,
+    runtime_root: Path,
+    static_corpus_dir: Path | None = None,
+    dynamic_corpus_dir: Path | None = None,
+    dynamic_presets_dir: Path | None = None,
+    templates_dir: Path | None = None,
+    filters_dir: Path | None = None,
+    seed_assets_dir: Path | None = None,
+    db_path: Path | None = None,
+    categories: Sequence[str] | None = None,
+    dry_run: bool = False,
+    file_mode: int = 0o600,
+    dir_mode: int = 0o700,
+) -> dict[str, Any]:
+    """Idempotently seed runtime asset directories and record state in ``.seed-state.json``."""
+    root = Path(runtime_root)
+    requested = _normalize_categories(categories)
+
+    corpus_dst = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else root / "corpus"
+    presets_dst = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else root / "presets"
+    templates_dst = Path(templates_dir) if templates_dir is not None else root / "templates"
+    filters_dst = Path(filters_dir) if filters_dir is not None else root / "filters"
+
+    static_src = Path(static_corpus_dir) if static_corpus_dir is not None else None
+    templates_src = (Path(seed_assets_dir) / "templates") if seed_assets_dir is not None else None
+    filters_src = (Path(seed_assets_dir) / "filters") if seed_assets_dir is not None else None
+
+    target_by_cat = {
+        "corpus": corpus_dst,
+        "presets": presets_dst,
+        "templates": templates_dst,
+        "filters": filters_dst,
+    }
+
+    category_results: dict[str, dict[str, Any]] = {}
+    for cat in requested:
+        dst_dir = target_by_cat[cat]
+        if is_category_seeded(root, cat):
+            category_results[cat] = {
+                "already_seeded": True,
+                "copied": [],
+                "skipped_existing": [],
+                "inherited_overrides": [],
+                "final_count": len(_list_matching_files(dst_dir, cat)),
+                "seeded_now": False,
+                "errors": [],
+            }
+            continue
+
+        if cat == "corpus":
+            category_results[cat] = _migrate_corpus_category(
+                root=root,
+                src_dir=static_src,
+                dst_dir=dst_dir,
+                dry_run=dry_run,
+                file_mode=file_mode,
+                dir_mode=dir_mode,
+            )
+        elif cat == "presets":
+            category_results[cat] = _migrate_presets_category(
+                root=root,
+                src_dir=static_src,
+                dst_dir=dst_dir,
+                dry_run=dry_run,
+                file_mode=file_mode,
+                dir_mode=dir_mode,
+            )
+        elif cat == "templates":
+            category_results[cat] = _migrate_templates_category(
+                root=root,
+                src_dir=templates_src,
+                dst_dir=dst_dir,
+                db_path=db_path,
+                dry_run=dry_run,
+                file_mode=file_mode,
+                dir_mode=dir_mode,
+            )
+        elif cat == "filters":
+            category_results[cat] = _migrate_filters_category(
+                root=root,
+                src_dir=filters_src,
+                dst_dir=dst_dir,
+                dry_run=dry_run,
+                file_mode=file_mode,
+                dir_mode=dir_mode,
+            )
+
+    return {
+        "runtime_root": str(root),
+        "dry_run": bool(dry_run),
+        "seed_state_path": str(root / SEED_STATE_FILENAME),
+        "categories": category_results,
+    }
+
+
+def export_runtime_assets(
+    *,
+    runtime_root: Path,
+    target_dir: Path,
+    dynamic_corpus_dir: Path | None = None,
+    dynamic_presets_dir: Path | None = None,
+    templates_dir: Path | None = None,
+    filters_dir: Path | None = None,
+    categories: Sequence[str] | None = None,
+) -> dict[str, list[Path]]:
+    """Export runtime Markdown assets cleanly into ``target_dir/{corpus,presets,templates,filters}``."""
+    root = Path(runtime_root)
+    dst_root = Path(target_dir)
+    requested = _normalize_categories(categories)
+
+    src_by_cat = {
+        "corpus": Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else root / "corpus",
+        "presets": Path(dynamic_presets_dir) if dynamic_presets_dir is not None else root / "presets",
+        "templates": Path(templates_dir) if templates_dir is not None else root / "templates",
+        "filters": Path(filters_dir) if filters_dir is not None else root / "filters",
+    }
+
+    _ensure_dir(dst_root, 0o755)
+    exported: dict[str, list[Path]] = {}
+    for cat in requested:
+        src_dir = src_by_cat[cat]
+        dst_dir = dst_root / cat
+        written: list[Path] = []
+        files = _list_matching_files(src_dir, cat)
+        if files:
+            _ensure_dir(dst_dir, 0o755)
+        for src_file in files:
+            content = src_file.read_text(encoding="utf-8")
+            dst_file = dst_dir / src_file.name
+            atomic_write_text(dst_file, content, mode=0o644, dir_mode=0o755)
+            written.append(dst_file)
+        exported[cat] = written
+    return exported

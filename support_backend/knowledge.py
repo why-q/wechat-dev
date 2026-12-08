@@ -111,19 +111,25 @@ def list_tier2_source_files(
 ) -> list[Path]:
     """Return strictly `0.`-prefixed Markdown/text files across static + optional dynamic corpus dirs."""
     corpus_path = Path(corpus_dir)
+    dyn_path = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
+    same_dir = (
+        dyn_path is not None
+        and corpus_path.is_dir()
+        and dyn_path.is_dir()
+        and corpus_path.resolve() == dyn_path.resolve()
+    )
     by_name: dict[str, Path] = {}
     if corpus_path.is_dir():
         for path in sorted(corpus_path.iterdir()):
             if path.is_file() and path.name.startswith("0.") and path.suffix.lower() in {".md", ".txt"}:
                 by_name[path.name] = path
-    if dynamic_corpus_dir is not None:
-        dyn_path = Path(dynamic_corpus_dir)
-        if dyn_path.is_dir():
-            for path in sorted(dyn_path.iterdir()):
-                if path.is_file() and path.name.startswith("0.") and path.suffix.lower() in {".md", ".txt"}:
-                    by_name[path.name] = path
+    if dyn_path is not None and not same_dir and dyn_path.is_dir():
+        for path in sorted(dyn_path.iterdir()):
+            if path.is_file() and path.name.startswith("0.") and path.suffix.lower() in {".md", ".txt"}:
+                by_name[path.name] = path
     if not by_name:
-        if not corpus_path.is_dir():
+        has_any_dir = corpus_path.is_dir() or (dyn_path is not None and dyn_path.is_dir())
+        if not has_any_dir:
             raise KnowledgeError("corpus_missing", f"语料目录不存在：{corpus_path}")
         raise KnowledgeError("corpus_empty", f"语料目录中没有 `0.` 开头的公开资料：{corpus_path}")
     return [by_name[name] for name in sorted(by_name)]

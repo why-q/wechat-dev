@@ -348,6 +348,37 @@ def write_dynamic_preset(
     return target_path
 
 
+def delete_dynamic_preset(dynamic_dir: Path, preset_id: str) -> list[Path]:
+    """Safely remove all `1.*.md` files in `dynamic_dir` owned by `preset_id`."""
+    dynamic_path = Path(dynamic_dir)
+    clean_id = str(preset_id or "").strip()
+    if not clean_id or dynamic_path.is_symlink() or not dynamic_path.is_dir():
+        return []
+    root = dynamic_path.resolve()
+    deleted: list[Path] = []
+    for existing in sorted(dynamic_path.glob("1.*.md")):
+        if existing.is_symlink():
+            continue
+        try:
+            resolved = existing.resolve()
+        except OSError:
+            continue
+        if resolved.parent != root or not resolved.is_file():
+            continue
+        try:
+            raw = existing.read_text(encoding="utf-8")
+            meta, _ = split_frontmatter(raw)
+        except Exception:
+            continue
+        if _extract_preset_id(meta, existing) == clean_id:
+            try:
+                existing.unlink()
+                deleted.append(existing)
+            except FileNotFoundError:
+                continue
+    return deleted
+
+
 def export_dynamic_presets(dynamic_dir: Path, target_corpus_dir: Path) -> list[Path]:
     """Copy/sync dynamic `1.*.md` presets into a target corpus directory."""
     src_dir = Path(dynamic_dir)
@@ -408,11 +439,23 @@ class PresetCatalog:
                 self._alias_map[key] = preset
 
     @classmethod
+    def from_dir(cls, presets_dir: Path, *, is_dynamic: bool = True) -> "PresetCatalog":
+        """Load all `1.*.md` presets from a single unified directory."""
+        presets = _load_presets_from_dir(Path(presets_dir), is_dynamic=is_dynamic)
+        return cls(presets)
+
+    @classmethod
     def from_corpus_dirs(
         cls,
         static_dir: Path | None,
         dynamic_dir: Path | None = None,
     ) -> "PresetCatalog":
+        if (
+            static_dir is not None
+            and dynamic_dir is not None
+            and Path(static_dir).resolve() == Path(dynamic_dir).resolve()
+        ):
+            return cls.from_dir(Path(dynamic_dir), is_dynamic=True)
         static_presets = (
             _load_presets_from_dir(Path(static_dir), is_dynamic=False)
             if static_dir is not None

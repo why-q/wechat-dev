@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from typing import Any
@@ -35,6 +36,7 @@ from .articles import (
     _SAFE_SLUG_STRIP_RE,
     _normalize_article_url,
 )
+from .assets_migration import resolve_active_corpus_dirs
 from .dashboard_rag import _has_real_staged_body, mark_staged_files_promoted
 from .db import SupportStore
 from .knowledge import KnowledgeError, build_tier2_index
@@ -49,6 +51,7 @@ _LOGGER = logging.getLogger("uvicorn.error")
 
 VALID_PROMOTE_TARGETS = frozenset({"tier2", "preset", "background"})
 _PRESET_BODY_MAX_CHARS = 3000
+_UNSAFE_CORPUS_TITLE_RE = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]+')
 
 BuildIndexFn = Callable[..., tuple[int, int]]
 ReloadIndexFn = Callable[[Path], bool]
@@ -78,6 +81,125 @@ def safe_promoted_filename(prefix: str, title: str, *, seed: str = "") -> str:
     slug = _COLLAPSE_DASH_RE.sub("-", slug)[:44].rstrip("-_") or "doc"
     short_hash = hashlib.sha256(f"{clean_prefix}:{clean_title}:{seed}".encode("utf-8")).hexdigest()[:6]
     return f"{clean_prefix} {slug}-{short_hash}.md"
+
+
+def _normalize_corpus_prefix(prefix: str) -> str:
+    clean = str(prefix or "").strip()
+    if clean in {"0", "0."}:
+        return "0."
+    if clean in {"9", "9."}:
+        return "9."
+    raise ValueError(f"仅支持 0. 或 9. 前缀：{prefix!r}")
+
+
+def _validate_corpus_filename(filename: str) -> str:
+    clean_name = str(filename or "").strip()
+    if (
+        not clean_name
+        or "/" in clean_name
+        or "\\" in clean_name
+        or ".." in clean_name
+        or clean_name.startswith(".")
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean_name)
+        or not clean_name.lower().endswith(".md")
+    ):
+        raise ValueError(f"非法语料文件名：{filename!r}")
+    stem = clean_name[:-3]
+    if not stem.startswith(("0.", "9.")) or not stem[2:].strip():
+        raise ValueError(f"语料文件名必须以 `0.` 或 `9.` 开头并包含标题：{filename!r}")
+    return clean_name
+
+
+def _build_created_corpus_filename(prefix: str, title: str) -> str:
+    clean_prefix = _normalize_corpus_prefix(prefix)
+    stripped = re.sub(r"^(?:0|1|9)\.\s*", "", str(title or "").strip())
+    sanitized = stripped.replace("..", "")
+    sanitized = _UNSAFE_CORPUS_TITLE_RE.sub(" ", sanitized)
+    sanitized = " ".join(sanitized.split()).strip(" .")
+    if len(sanitized) > 60:
+        sanitized = sanitized[:60].rstrip(" .")
+    if sanitized:
+        return _validate_corpus_filename(f"{clean_prefix} {sanitized}.md")
+    return _validate_corpus_filename(safe_promoted_filename(clean_prefix, str(title or "")))
+
+
+def _validate_corpus_markdown(raw_markdown: str) -> str:
+    if not isinstance(raw_markdown, str):
+        raise ValueError("Markdown 内容必须为字符串")
+    normalized = raw_markdown.lstrip("\ufeff")
+    if not normalized.strip():
+        raise ValueError("Markdown 内容不能为空")
+    try:
+        _, body = split_frontmatter(normalized)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Frontmatter YAML 解析失败：{exc}") from None
+    if not body.strip():
+        raise ValueError("Markdown 正文不能为空")
+    return normalized if normalized.endswith("\n") else (normalized + "\n")
+
+
+def _atomic_create_new_text(
+    target: Path,
+    content: str,
+    *,
+    mode: int = 0o600,
+    dir_mode: int = 0o700,
+) -> Path:
+    """Atomically create a new UTF-8 file without overwriting an existing path."""
+    parent = target.parent
+    parent_existed = parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    if not parent_existed:
+        try:
+            os.chmod(parent, dir_mode)
+        except OSError:
+            pass
+    if target.is_symlink() or target.exists():
+        raise FileExistsError(f"目标文件已存在：{target.name}")
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    file_obj = None
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        file_obj = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        file_obj.write(content)
+        file_obj.flush()
+        os.fsync(file_obj.fileno())
+        file_obj.close()
+        file_obj = None
+        try:
+            os.link(tmp_path, target)
+        except FileExistsError:
+            raise FileExistsError(f"目标文件已存在：{target.name}") from None
+        except OSError:
+            if target.is_symlink() or target.exists():
+                raise FileExistsError(f"目标文件已存在：{target.name}") from None
+            os.replace(tmp_path, target)
+        else:
+            tmp_path.unlink(missing_ok=True)
+    except BaseException:
+        if file_obj is not None:
+            try:
+                file_obj.close()
+            except OSError:
+                pass
+        elif fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
 
 
 def _render_promoted_markdown(
@@ -217,10 +339,14 @@ class RagPromotionManager:
                     detail={"reason": reason},
                 )
                 try:
+                    eff_corpus_dir, eff_dynamic_dir = resolve_active_corpus_dirs(
+                        self.corpus_dir,
+                        self.dynamic_corpus_dir,
+                    )
                     build_kwargs: dict[str, Any] = {
-                        "corpus_dir": self.corpus_dir,
+                        "corpus_dir": eff_corpus_dir,
                         "index_dir": self.runtime_index_dir,
-                        "dynamic_corpus_dir": self.dynamic_corpus_dir,
+                        "dynamic_corpus_dir": eff_dynamic_dir,
                     }
                     router = self._resolve_model_router()
                     if router is not None:
@@ -647,6 +773,128 @@ class RagPromotionManager:
             errors=tuple(errors),
         )
 
+    def write_corpus_document(
+        self,
+        filename: str,
+        raw_markdown: str,
+        *,
+        actor: str,
+        synchronous_rebuild: bool = False,
+    ) -> tuple[Path, bool]:
+        """Atomically write/update a `0.*.md` or `9.*.md` document in `dynamic_corpus_dir`."""
+        clean_name = _validate_corpus_filename(filename)
+        content = _validate_corpus_markdown(raw_markdown)
+
+        existed = self.dynamic_corpus_dir.exists()
+        self.dynamic_corpus_dir.mkdir(parents=True, exist_ok=True)
+        if not existed:
+            try:
+                os.chmod(self.dynamic_corpus_dir, 0o700)
+            except OSError:
+                pass
+
+        root = self.dynamic_corpus_dir.resolve()
+        target = root / clean_name
+        if target.is_symlink():
+            raise ValueError(f"禁止写入符号链接文件：{clean_name}")
+        if target.resolve().parent != root:
+            raise ValueError(f"非法语料文件路径：{clean_name}")
+
+        atomic_write_text(target, content, mode=0o600, dir_mode=0o700)
+        try:
+            _append_audit_jsonl(
+                self.dynamic_corpus_dir / "promotion-log.jsonl",
+                {
+                    "ts": _now_utc8_iso(),
+                    "action": "write_corpus_doc",
+                    "actor": actor,
+                    "file": clean_name,
+                },
+            )
+        except OSError as exc:
+            _LOGGER.warning(
+                "Corpus write audit append failed: file=%s reason=%s",
+                clean_name,
+                type(exc).__name__,
+            )
+
+        rebuild_triggered = False
+        if clean_name.startswith("0."):
+            self.trigger_index_rebuild(
+                reason=f"write:{clean_name}",
+                synchronous=synchronous_rebuild,
+            )
+            rebuild_triggered = True
+        return target, rebuild_triggered
+
+    def create_corpus_document(
+        self,
+        *,
+        prefix: str,
+        title: str,
+        raw_markdown: str,
+        actor: str,
+        filename: str | None = None,
+        synchronous_rebuild: bool = False,
+    ) -> tuple[Path, bool]:
+        """Create a brand-new `0.*.md` or `9.*.md` file in `dynamic_corpus_dir` without overwriting."""
+        clean_prefix = _normalize_corpus_prefix(prefix)
+        clean_title = str(title or "").strip()
+        if filename is not None and str(filename).strip():
+            clean_name = _validate_corpus_filename(filename)
+            if not clean_name.startswith(clean_prefix):
+                raise ValueError(f"文件名 {clean_name!r} 与前缀 {clean_prefix!r} 不一致")
+        else:
+            if not clean_title:
+                raise ValueError("创建语料文档时 title 或 filename 不能为空")
+            clean_name = _build_created_corpus_filename(clean_prefix, clean_title)
+
+        content = _validate_corpus_markdown(raw_markdown)
+
+        existed = self.dynamic_corpus_dir.exists()
+        self.dynamic_corpus_dir.mkdir(parents=True, exist_ok=True)
+        if not existed:
+            try:
+                os.chmod(self.dynamic_corpus_dir, 0o700)
+            except OSError:
+                pass
+
+        root = self.dynamic_corpus_dir.resolve()
+        target = root / clean_name
+        if target.is_symlink() or target.exists():
+            raise FileExistsError(f"语料文档已存在：{clean_name}")
+        if target.resolve().parent != root:
+            raise ValueError(f"非法语料文件路径：{clean_name}")
+
+        _atomic_create_new_text(target, content, mode=0o600, dir_mode=0o700)
+        try:
+            _append_audit_jsonl(
+                self.dynamic_corpus_dir / "promotion-log.jsonl",
+                {
+                    "ts": _now_utc8_iso(),
+                    "action": "create_corpus_doc",
+                    "actor": actor,
+                    "file": clean_name,
+                    "prefix": clean_prefix,
+                    "title": clean_title,
+                },
+            )
+        except OSError as exc:
+            _LOGGER.warning(
+                "Corpus create audit append failed: file=%s reason=%s",
+                clean_name,
+                type(exc).__name__,
+            )
+
+        rebuild_triggered = False
+        if clean_name.startswith("0."):
+            self.trigger_index_rebuild(
+                reason=f"create:{clean_name}",
+                synchronous=synchronous_rebuild,
+            )
+            rebuild_triggered = True
+        return target, rebuild_triggered
+
     def delete_dynamic_corpus_file(
         self,
         filename: str,
@@ -691,7 +939,10 @@ class RagPromotionManager:
             ):
                 continue
             seen.add(clean_name)
-            target = (root / clean_name).resolve()
+            raw_target = root / clean_name
+            if raw_target.is_symlink():
+                continue
+            target = raw_target.resolve()
             if target.parent != root or not target.is_file():
                 continue
             try:
