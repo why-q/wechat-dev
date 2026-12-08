@@ -66,6 +66,8 @@ from support_backend.media import (
     validate_image_bytes,
 )
 from support_backend.model_config import ModelRegistry
+from support_backend.policies import PolicyCatalog
+from support_backend.prompts import PromptCatalog
 from support_backend.rag_pipeline import RagPromotionManager
 from support_backend.templates import TemplateCatalog
 from support_backend.runtime_logs import (
@@ -981,7 +983,12 @@ def _get_article_store(application: FastAPI) -> ArticleArchiveStore:
     store = getattr(application.state, "article_store", None)
     if isinstance(store, ArticleArchiveStore):
         return store
-    store = ArticleArchiveStore(_resolve_articles_dir())
+    responder = getattr(application.state, "support_responder", None)
+    policy_getter = getattr(responder, "get_policy_catalog", None) if responder is not None else None
+    store = ArticleArchiveStore(
+        _resolve_articles_dir(),
+        policy_catalog_getter=policy_getter if callable(policy_getter) else None,
+    )
     application.state.article_store = store
     return store
 
@@ -1104,6 +1111,18 @@ async def _lifespan(application: FastAPI):
             if filters_dir_raw
             else (db_path.parent / "filters")
         )
+        prompts_dir_raw = os.environ.get("SUPPORT_PROMPTS_DIR", "").strip()
+        prompts_dir = (
+            Path(prompts_dir_raw)
+            if prompts_dir_raw
+            else (db_path.parent / "prompts")
+        )
+        policies_dir_raw = os.environ.get("SUPPORT_POLICIES_DIR", "").strip()
+        policies_dir = (
+            Path(policies_dir_raw)
+            if policies_dir_raw
+            else (db_path.parent / "policies")
+        )
         seed_assets_raw = os.environ.get("SUPPORT_SEED_ASSETS_DIR", "").strip()
         seed_assets_dir = (
             Path(seed_assets_raw)
@@ -1119,6 +1138,8 @@ async def _lifespan(application: FastAPI):
                 dynamic_presets_dir=dynamic_presets_dir,
                 templates_dir=templates_dir,
                 filters_dir=filters_dir,
+                prompts_dir=prompts_dir,
+                policies_dir=policies_dir,
                 seed_assets_dir=seed_assets_dir if seed_assets_dir.is_dir() else None,
                 db_path=db_path,
             )
@@ -1168,6 +1189,8 @@ async def _lifespan(application: FastAPI):
             fallback_overrides=fallback_template_overrides,
         )
         filter_rule_catalog = FilterRuleCatalog.from_dir(filters_dir)
+        prompt_catalog = PromptCatalog.from_dir(prompts_dir)
+        policy_catalog = PolicyCatalog.from_dir(policies_dir)
 
         models_config_raw = os.environ.get("SUPPORT_MODELS_CONFIG_PATH", "").strip()
         models_config_path = (
@@ -1195,6 +1218,8 @@ async def _lifespan(application: FastAPI):
                     min_score=_SUPPORT_TIER2_MIN_SCORE,
                     long_threshold=_SUPPORT_LONG_ANSWER_CHARS,
                     model_router=model_router,
+                    prompt_catalog_getter=lambda: prompt_catalog,
+                    policy_catalog_getter=lambda: policy_catalog,
                 )
             except Exception as exc:
                 frames = traceback.extract_tb(exc.__traceback__)
@@ -1235,9 +1260,13 @@ async def _lifespan(application: FastAPI):
             dynamic_presets_dir=dynamic_presets_dir,
             templates_dir=templates_dir,
             filters_dir=filters_dir,
+            prompts_dir=prompts_dir,
+            policies_dir=policies_dir,
             seed_assets_dir=seed_assets_dir,
             template_catalog=template_catalog,
             filter_rule_catalog=filter_rule_catalog,
+            prompt_catalog=prompt_catalog,
+            policy_catalog=policy_catalog,
             runtime_index_dir=runtime_index_dir,
             baseline_index_dir=baseline_index_dir if _SUPPORT_INDEX_DIR_RAW else None,
             tier2_enabled=_SUPPORT_TIER2_ENABLED,
@@ -1251,6 +1280,8 @@ async def _lifespan(application: FastAPI):
         support_store.set_filter_rules_getter(responder.get_filter_rule_catalog)
         application.state.templates_dir = templates_dir
         application.state.filters_dir = filters_dir
+        application.state.prompts_dir = prompts_dir
+        application.state.policies_dir = policies_dir
         application.state.seed_assets_dir = seed_assets_dir
 
         async def _compact_relay_log() -> None:
@@ -1278,7 +1309,10 @@ async def _lifespan(application: FastAPI):
         application.state.support_responder = responder
         application.state.support_pipeline = pipeline
         articles_dir = _resolve_articles_dir(db_path)
-        application.state.article_store = ArticleArchiveStore(articles_dir)
+        application.state.article_store = ArticleArchiveStore(
+            articles_dir,
+            policy_catalog_getter=responder.get_policy_catalog,
+        )
         application.state.rag_promotion_manager = RagPromotionManager(
             corpus_dir=corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,
@@ -1383,6 +1417,8 @@ async def _lifespan(application: FastAPI):
         application.state.eval_workspace = None
         application.state.templates_dir = None
         application.state.filters_dir = None
+        application.state.prompts_dir = None
+        application.state.policies_dir = None
         application.state.seed_assets_dir = None
 
 

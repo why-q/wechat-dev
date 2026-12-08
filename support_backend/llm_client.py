@@ -25,6 +25,7 @@ from .model_config import (
     ResolvedModel,
     normalize_openai_base_url,
 )
+from .prompts import render_prompt_placeholders
 from .runtime_logs import log_debug, log_error, log_info, log_warning
 from .shared import build_ssrf_safe_httpx_client, extract_json_object, normalized_url_origin
 
@@ -538,6 +539,7 @@ def _build_chat_decision_prompts(
     *,
     state: Any,
     questions: dict[str, dict[str, Any]],
+    chat_wrapper_template: str | None = None,
 ) -> tuple[str, str]:
     """Convert a `/v1/systemone` multi-question choice spec into strict JSON Chat prompts."""
     schema_lines: list[str] = []
@@ -547,13 +549,20 @@ def _build_chat_decision_prompts(
         schema_lines.append(
             f'  "{qid}": {{"choice": one of {json.dumps(allowed, ensure_ascii=False)}, "confidence": float 0.0..1.0}}'
         )
-    system_prompt = (
-        "You are a precise routing classifier for the Shantou University Library WeChat assistant. "
-        "Read the JSON state and answer EVERY question in `questions` by picking strictly one valid key "
-        "from that question's `criteria` object. Return ONLY one valid JSON object matching:\n{\n"
-        + ",\n".join(schema_lines)
-        + "\n}\nDo not include markdown fences or extra prose."
-    )
+    joined_schema = ",\n".join(schema_lines)
+    if isinstance(chat_wrapper_template, str) and chat_wrapper_template.strip():
+        system_prompt = render_prompt_placeholders(
+            chat_wrapper_template,
+            {"schema_lines": joined_schema},
+        )
+    else:
+        system_prompt = (
+            "You are a precise routing classifier for the Shantou University Library WeChat assistant. "
+            "Read the JSON state and answer EVERY question in `questions` by picking strictly one valid key "
+            "from that question's `criteria` object. Return ONLY one valid JSON object matching:\n{\n"
+            + joined_schema
+            + "\n}\nDo not include markdown fences or extra prose."
+        )
     user_payload = {
         "state": state,
         "questions": questions,
@@ -1187,6 +1196,8 @@ class UnifiedModelRouter:
         state: Any,
         questions: dict[str, dict[str, Any]],
         slot_name: str = SLOT_TIER1_DECISION,
+        chat_wrapper_template: str | None = None,
+        prompt_catalog: Any = None,
     ) -> tuple[dict[str, DecisionAnswer], int]:
         """Evaluate Tier 1b decision across ordered chain, seamlessly failing over SystemOne -> OpenAI Chat JSON."""
         candidates = self.registry.resolve_slot(slot_name)
@@ -1250,9 +1261,18 @@ class UnifiedModelRouter:
                         return answers, dur_ms
 
                     # Fallback or primary ordinary OpenAI Chat model doing strict JSON routing!
+                    effective_wrapper = chat_wrapper_template
+                    if (
+                        not (isinstance(effective_wrapper, str) and effective_wrapper.strip())
+                        and prompt_catalog is not None
+                    ):
+                        getter = getattr(prompt_catalog, "get_prompt_text", None)
+                        if callable(getter):
+                            effective_wrapper = getter("tier1_decision_chat_wrapper")
                     sys_prompt, usr_prompt = _build_chat_decision_prompts(
                         state=state,
                         questions=questions,
+                        chat_wrapper_template=effective_wrapper,
                     )
                     with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
                         raw = self._chat_caller(

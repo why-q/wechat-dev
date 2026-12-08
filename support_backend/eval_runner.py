@@ -42,8 +42,10 @@ from .knowledge import (
 )
 from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
 from .model_config import SLOT_EVAL_JUDGE, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
+from .policies import PolicyCatalog
 from .preset_workflow import OpenAICompatiblePresetLLM
 from .presets import PresetCatalog
+from .prompts import PromptCatalog
 from .responder import SupportResponder
 from .runtime_logs import override_log_store
 from .shared import atomic_write_text, load_env_map
@@ -452,6 +454,8 @@ def _maybe_build_knowledge_responder(
     index_dir: Path,
     env: Mapping[str, str],
     model_router: UnifiedModelRouter | None = None,
+    prompt_catalog_getter: Callable[[], Any] | None = None,
+    policy_catalog_getter: Callable[[], Any] | None = None,
 ) -> Tier2KnowledgeResponder | None:
     index_path = Path(index_dir)
     if not index_path.is_dir() or not any(index_path.iterdir()):
@@ -462,14 +466,25 @@ def _maybe_build_knowledge_responder(
         if _is_explicit_file_config_active(model_router) and not model_router.is_slot_ready(SLOT_RAG_EMBEDDING):
             return None
         try:
-            return Tier2KnowledgeResponder(index_dir=index_path, env=env, model_router=model_router)
+            return Tier2KnowledgeResponder(
+                index_dir=index_path,
+                env=env,
+                model_router=model_router,
+                prompt_catalog_getter=prompt_catalog_getter,
+                policy_catalog_getter=policy_catalog_getter,
+            )
         except KnowledgeError as exc:
             if exc.code == "rag_config_missing":
                 return None
             raise
     if not all(env.get(key, "").strip() for key in _REQUIRED_TIER2_ENV_KEYS):
         return None
-    return Tier2KnowledgeResponder(index_dir=index_path, env=env)
+    return Tier2KnowledgeResponder(
+        index_dir=index_path,
+        env=env,
+        prompt_catalog_getter=prompt_catalog_getter,
+        policy_catalog_getter=policy_catalog_getter,
+    )
 
 
 async def _evaluate_with_judge(
@@ -477,8 +492,14 @@ async def _evaluate_with_judge(
     case: EvalCase,
     reply_text: str,
     judge_client: Any,
+    prompt_catalog: Any = None,
 ) -> tuple[str, str]:
-    system_prompt = (
+    custom_judge_prompt = (
+        prompt_catalog.get_prompt_text("eval_semantic_judge")
+        if prompt_catalog is not None
+        else ""
+    )
+    system_prompt = custom_judge_prompt or (
         "你是汕头大学图书馆客服评测语义复核裁判。请严格对比读者问题、预期参考要点与实际回复，"
         "判断实际回复是否在语义上准确回答问题、覆盖关键规则且没有编造或自相矛盾。\n"
         '仅输出严格 JSON：{"verdict": "pass" | "fail", "reason": "简短中文判定说明"}'
@@ -536,7 +557,11 @@ def run_e2e_eval(
     dynamic_presets_dir: Path | None = None,
     templates_dir: Path | None = None,
     filters_dir: Path | None = None,
+    prompts_dir: Path | None = None,
+    policies_dir: Path | None = None,
     filter_rule_catalog: Any = None,
+    prompt_catalog: Any = None,
+    policy_catalog: Any = None,
     concurrency: int = 1,
     retry_errors: int = 0,
     retry_backoff_seconds: float = 2.5,
@@ -556,9 +581,17 @@ def run_e2e_eval(
     dynamic_path = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
     templates_path = Path(templates_dir) if templates_dir is not None else None
     filters_path = Path(filters_dir) if filters_dir is not None else None
+    prompts_path = Path(prompts_dir) if prompts_dir is not None else None
+    policies_path = Path(policies_dir) if policies_dir is not None else None
     active_filter_catalog = filter_rule_catalog
     if active_filter_catalog is None and filters_path is not None and filters_path.is_dir():
         active_filter_catalog = FilterRuleCatalog.from_dir(filters_path)
+    active_prompt_catalog = prompt_catalog
+    if active_prompt_catalog is None and prompts_path is not None and prompts_path.is_dir():
+        active_prompt_catalog = PromptCatalog.from_dir(prompts_path)
+    active_policy_catalog = policy_catalog
+    if active_policy_catalog is None and policies_path is not None and policies_path.is_dir():
+        active_policy_catalog = PolicyCatalog.from_dir(policies_path)
     with override_log_store(None):
         active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
             corpus_path, dynamic_path
@@ -581,6 +614,16 @@ def run_e2e_eval(
                 index_dir=Path(index_dir),
                 env=env_map,
                 model_router=model_router,
+                prompt_catalog_getter=(
+                    (lambda: active_prompt_catalog)
+                    if active_prompt_catalog is not None
+                    else None
+                ),
+                policy_catalog_getter=(
+                    (lambda: active_policy_catalog)
+                    if active_policy_catalog is not None
+                    else None
+                ),
             )
         )
         if judge_llm is not None:
@@ -740,7 +783,11 @@ def run_e2e_eval(
                                 dynamic_presets_dir=dynamic_path,
                                 templates_dir=templates_path,
                                 filters_dir=filters_path,
+                                prompts_dir=prompts_path,
+                                policies_dir=policies_path,
                                 filter_rule_catalog=active_filter_catalog,
+                                prompt_catalog=active_prompt_catalog,
+                                policy_catalog=active_policy_catalog,
                             )
                             now_epoch = time.time()
                             batch = BatchSnapshot(
@@ -854,6 +901,7 @@ def run_e2e_eval(
                         case=case,
                         reply_text=final_reply_text,
                         judge_client=active_judge_llm,
+                        prompt_catalog=active_prompt_catalog,
                     )
                     final_record["judge_verdict"] = verdict
                     final_record["judge_reason"] = reason

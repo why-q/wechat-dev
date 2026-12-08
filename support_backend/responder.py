@@ -35,8 +35,10 @@ from .learned_rules import (
 )
 from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_PRESET_WORKFLOW, SLOT_TIER1_DECISION
+from .policies import PolicyCatalog
 from .preset_workflow import make_preset_llm_fn, maybe_scan_preset_draft
 from .presets import PresetCatalog, normalize_alias_text
+from .prompts import PromptCatalog
 from .runtime_logs import (
     format_exception_detail,
     log_debug,
@@ -81,6 +83,9 @@ REOPENED_CASE_FOLLOWUP_REPLY = (
 
 DEFAULT_CLARIFY_QUESTION = (
     "为了更准确地解答您的问题，方便补充一下具体情况吗（例如涉及哪个校区、具体业务名称或系统报错提示）？"
+)
+_DEFAULT_CLARIFY_PROMPT = (
+    "读者提出了模糊的图书馆咨询，请用一句简短、礼貌的中文提问引导读者补充关键细节（如校区、业务类型或报错提示），不超过45字，禁止输出链接。"
 )
 
 DEFAULT_PRESET_MIN_CONFIDENCE = 0.65
@@ -153,9 +158,13 @@ class SupportResponder:
         dynamic_presets_dir: Path | None = None,
         templates_dir: Path | None = None,
         filters_dir: Path | None = None,
+        prompts_dir: Path | None = None,
+        policies_dir: Path | None = None,
         seed_assets_dir: Path | None = None,
         template_catalog: TemplateCatalog | None = None,
         filter_rule_catalog: FilterRuleCatalog | None = None,
+        prompt_catalog: PromptCatalog | None = None,
+        policy_catalog: PolicyCatalog | None = None,
         runtime_index_dir: Path | None = None,
         baseline_index_dir: Path | None = None,
         tier2_enabled: bool = True,
@@ -197,6 +206,8 @@ class SupportResponder:
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
         self.templates_dir = Path(templates_dir) if templates_dir is not None else None
         self.filters_dir = Path(filters_dir) if filters_dir is not None else None
+        self.prompts_dir = Path(prompts_dir) if prompts_dir is not None else None
+        self.policies_dir = Path(policies_dir) if policies_dir is not None else None
         self.seed_assets_dir = Path(seed_assets_dir) if seed_assets_dir is not None else None
         self.runtime_index_dir = Path(runtime_index_dir) if runtime_index_dir is not None else None
         self.baseline_index_dir = Path(baseline_index_dir) if baseline_index_dir is not None else None
@@ -241,6 +252,29 @@ class SupportResponder:
             self.filter_rule_catalog = FilterRuleCatalog.from_dir(self.filters_dir)
         else:
             self.filter_rule_catalog = FilterRuleCatalog.default()
+        if prompt_catalog is not None:
+            self.prompt_catalog: PromptCatalog = prompt_catalog
+        elif self.prompts_dir is not None:
+            self.prompt_catalog = PromptCatalog.from_dir(self.prompts_dir)
+        else:
+            self.prompt_catalog = PromptCatalog.from_dir(None)
+        if policy_catalog is not None:
+            self.policy_catalog: PolicyCatalog = policy_catalog
+        elif self.policies_dir is not None:
+            self.policy_catalog = PolicyCatalog.from_dir(self.policies_dir)
+        else:
+            self.policy_catalog = PolicyCatalog.default()
+        self._wire_knowledge_responder_assets(self.knowledge_responder)
+
+    def _wire_knowledge_responder_assets(self, kr: Any) -> None:
+        if kr is None:
+            return
+        set_getters = getattr(kr, "set_asset_getters", None)
+        if callable(set_getters):
+            set_getters(
+                prompt_catalog_getter=self.get_prompt_catalog,
+                policy_catalog_getter=self.get_policy_catalog,
+            )
 
     @property
     def has_decision_router(self) -> bool:
@@ -283,6 +317,7 @@ class SupportResponder:
                         extra={"_runtime_log_recorded": True},
                     )
                     return False
+                self._wire_knowledge_responder_assets(self.knowledge_responder)
                 if not preserve_runtime_dir:
                     self.runtime_index_dir = target
                 return True
@@ -293,6 +328,8 @@ class SupportResponder:
                     min_score=self.tier2_min_score,
                     long_threshold=self.tier2_long_threshold,
                     model_router=self.model_router,
+                    prompt_catalog_getter=self.get_prompt_catalog,
+                    policy_catalog_getter=self.get_policy_catalog,
                 )
             except Exception as exc:
                 reason = getattr(exc, "code", type(exc).__name__)
@@ -379,6 +416,20 @@ class SupportResponder:
             self.filter_rule_catalog = new_catalog
         return len(new_catalog.rules)
 
+    def reload_prompts(self) -> int:
+        """Thread-safely reload PromptCatalog from `prompts_dir` (or defaults if unset)."""
+        new_catalog = PromptCatalog.from_dir(self.prompts_dir)
+        with self._assets_lock:
+            self.prompt_catalog = new_catalog
+        return len(new_catalog.prompts)
+
+    def reload_policies(self) -> int:
+        """Thread-safely reload PolicyCatalog from `policies_dir` (or defaults if unset)."""
+        new_catalog = PolicyCatalog.from_dir(self.policies_dir)
+        with self._assets_lock:
+            self.policy_catalog = new_catalog
+        return len(new_catalog.policies)
+
     def get_template_catalog(self) -> TemplateCatalog:
         """Return the active immutable TemplateCatalog snapshot."""
         with self._assets_lock:
@@ -389,16 +440,32 @@ class SupportResponder:
         with self._assets_lock:
             return self.filter_rule_catalog
 
+    def get_prompt_catalog(self) -> PromptCatalog:
+        """Return the active immutable PromptCatalog snapshot."""
+        with self._assets_lock:
+            return self.prompt_catalog
+
+    def get_policy_catalog(self) -> PolicyCatalog:
+        """Return the active immutable PolicyCatalog snapshot."""
+        with self._assets_lock:
+            return self.policy_catalog
+
     def get_asset_load_errors(self) -> list[dict[str, str]]:
-        """Combine isolated load/validation errors from dynamic templates and filter rules."""
+        """Combine isolated load/validation errors from dynamic templates, filter rules, prompts, and policies."""
         with self._assets_lock:
             template_errors = self.template_catalog.load_errors
             filter_errors = self.filter_rule_catalog.load_errors
+            prompt_errors = self.prompt_catalog.load_errors
+            policy_errors = self.policy_catalog.load_errors
         out: list[dict[str, str]] = []
         for err in template_errors:
             out.append({"category": "templates", "filename": err.filename, "error": err.error})
         for err in filter_errors:
             out.append({"category": "filters", "filename": err.filename, "error": err.error})
+        for err in prompt_errors:
+            out.append({"category": "prompts", "filename": err.filename, "error": err.error})
+        for err in policy_errors:
+            out.append({"category": "policies", "filename": err.filename, "error": err.error})
         return out
 
     def get_builtin_reply(self, template_id: str) -> str:
@@ -1215,55 +1282,26 @@ class SupportResponder:
                 "summary": str(active_case.get("summary") or ""),
                 "recent_messages": list(active_case.get("recent_messages") or []),
             }
-        route_criteria = {
-            "emergency": "读者正在经历或目击馆内真实突发安全、消防、医疗、治安或人身受困事件（如起火、漏电、爆管漏水、有人晕倒受伤、人身被反锁在馆内/电梯出不去）；查找消防/急救/安全类图书或论文、询问急救箱位置、储物柜/书包被锁或门禁卡/账号锁定一律不算 emergency。",
-            "public_qa": "公开信息咨询、借还续借预约/开闭馆规则查询或通用功能排障；只要业务意图明确（未说明校区或图书类别时默认按常规普通规则理解），直接匹配预设或进 Tier 2 检索，不要轻易反问澄清。",
-            "clarify": "仅当留言过于简略或存在根本歧义（例如只发「预约」「办证」「那个用不了」），不追问就无法判断对应哪种馆内业务时才选。"
-            if not clarified_already
-            else "已澄清过一次仍缺少核心业务意图（调用方将按单次澄清上限转 Fallback 待办）。",
-            "staff_action": "明确需要馆员后台核查个人账号/借阅/扣费记录、退费免罚、处置现场占座噪音投诉或人工干预。",
-            "greeting": "读者仅打招呼、问候或试探客服是否在线（如「早上好」「老师好」「图书馆你好」「请问有人在吗」），不含具体业务咨询、反馈或投诉。",
-            "vague_complaint": "读者在抱怨、吐槽或表达不满情绪，但内容过于笼统缺少具体地点、业务对象或报错细节（如「SB网络」「系统真垃圾」「空调太热」「太差了」），暂无法定位具体问题；若已说明具体占座/噪音/扣费/故障并要求处理则选 staff_action。",
-            "unknown": "无明确语义、纯闲聊、或完全超出图书馆服务与资源范围（非问候、非馆内体验抱怨）。",
-        }
-        preset_criteria = {
-            p.preset_id: f"当读者询问的问题（含续借天数/次数/步骤、开闭馆时间或预约流程）被固定答案「{p.title}」正文与适用条件({p.applicability})覆盖且无报错/异常诉求时选此项。"
-            for p in active_catalog.presets
-        }
-        preset_criteria["none"] = "无适用固定答案（含报错排障、规则细节、适用条件外问题或无需固定答案）。"
-
-        questions: dict[str, dict[str, Any]] = {
-            "route": {
-                "type": "choice",
-                "instructions": "判断读者留言的下一步客服路由。",
-                "criteria": route_criteria,
-            },
-            "preset_id": {
-                "type": "choice",
-                "instructions": "判断是否有一条 `1.` 固定答案可直接完整回答读者诉求；若不完全适用务必选 none。",
-                "criteria": preset_criteria,
-            },
-        }
-        if active_case is not None:
-            questions["case_relation"] = {
-                "type": "choice",
-                "instructions": "结合 state.active_staff_case（读者当前或近期关联人工工单，状态可能为 open、replied 或近期 closed，含馆员最近回复）与最新留言 state.question，判断最新留言与该工单的关系。",
-                "criteria": {
-                    "same_case_followup": "最新留言是对该工单（open、replied 或近期 closed）同一事项的追问、补充说明、确认细节、反馈操作结果或继续求助（例如问馆员刚提到的流程/小程序/时间细节、表示试了还是不行等）。",
-                    "same_case_ack": "最新留言表示该工单问题已解决、向馆员致谢或确认收到，无需继续人工跟进（例如「约上了」「找到了」「明白了谢谢」「已解决」）。",
-                    "new_topic": "最新留言是一个全新的、与该工单无关的独立咨询或问题（例如原工单问静音舱，最新留言问打印/借书/开馆时间/WiFi 等）。",
-                },
-            }
+        prompt_cat = self.get_prompt_catalog()
+        questions = prompt_cat.render_tier1_decision_questions(
+            presets=active_catalog.presets,
+            clarified_already=clarified_already,
+            has_active_case=(active_case is not None),
+        )
         if self.decision_client is not None:
             return self.decision_client.evaluate(state=state, questions=questions)
         assert self.model_router is not None
-        return self.model_router.evaluate_decision(state=state, questions=questions)
+        return self.model_router.evaluate_decision(
+            state=state,
+            questions=questions,
+            chat_wrapper_template=prompt_cat.get_prompt_text("tier1_decision_chat_wrapper"),
+        )
 
     async def _generate_clarify_question(self, combined_question: str) -> str:
         default_clarify = self.get_builtin_reply("default_clarify") or DEFAULT_CLARIFY_QUESTION
         if self.clarify_generator is None:
             return default_clarify
-        prompt = "读者提出了模糊的图书馆咨询，请用一句简短、礼貌的中文提问引导读者补充关键细节（如校区、业务类型或报错提示），不超过45字，禁止输出链接。"
+        prompt = self.get_prompt_catalog().get_prompt_text("clarify_question") or _DEFAULT_CLARIFY_PROMPT
         try:
             if inspect.iscoroutinefunction(self.clarify_generator):
                 raw = await self.clarify_generator(combined_question, prompt)
@@ -1874,6 +1912,8 @@ class SupportResponder:
                         note_suffix="｜来源：RAG 自动命中",
                         llm_fn=preset_llm_fn,
                         cancel_event=cancel_event,
+                        prompt_catalog=self.get_prompt_catalog(),
+                        policy_catalog=self.get_policy_catalog(),
                     )
             except asyncio.CancelledError:
                 cancel_event.set()
@@ -2044,6 +2084,7 @@ class SupportResponder:
             existing_preset_aliases=alias_owners,
             gray_enroll_keyword=self.gray_enroll_keyword,
             filter_rule_catalog=self.get_filter_rule_catalog(),
+            policy_catalog=self.get_policy_catalog(),
         )
         if not ok:
             return

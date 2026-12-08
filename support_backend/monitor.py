@@ -2410,6 +2410,8 @@ class ServiceMonitor:
         asset_load_errors: list[dict[str, str]] = []
         template_count: int | None = None
         filter_rule_count: int | None = None
+        prompt_count: int | None = None
+        policy_count: int | None = None
         if self.responder is not None:
             tier2_ready = getattr(self.responder, "knowledge_responder", None) is not None
             catalog = getattr(self.responder, "preset_catalog", None)
@@ -2447,6 +2449,24 @@ class ServiceMonitor:
                     rules = getattr(flt_catalog, "rules", None)
                     if rules is not None:
                         filter_rule_count = len(rules)
+                except Exception:
+                    pass
+            get_prompt_catalog = getattr(self.responder, "get_prompt_catalog", None)
+            if callable(get_prompt_catalog):
+                try:
+                    prompt_catalog = get_prompt_catalog()
+                    prompts = getattr(prompt_catalog, "prompts", None)
+                    if prompts is not None:
+                        prompt_count = len(prompts)
+                except Exception:
+                    pass
+            get_policy_catalog = getattr(self.responder, "get_policy_catalog", None)
+            if callable(get_policy_catalog):
+                try:
+                    policy_catalog = get_policy_catalog()
+                    policies = getattr(policy_catalog, "policies", None)
+                    if policies is not None:
+                        policy_count = len(policies)
                 except Exception:
                     pass
 
@@ -2564,6 +2584,8 @@ class ServiceMonitor:
             "preset_count": preset_count,
             "template_count": template_count,
             "filter_rule_count": filter_rule_count,
+            "prompt_count": prompt_count,
+            "policy_count": policy_count,
             "asset_load_error_count": len(asset_load_errors),
             "asset_load_errors": asset_load_errors[:10],
         }
@@ -2626,7 +2648,7 @@ class ServiceMonitor:
                 status="degraded",
                 latency_ms=latency_ms,
                 error_code="asset_load_errors",
-                summary=f"索引就绪，但存在损坏的动态模板/过滤规则文件：{bad_files}{extra_suffix}",
+                summary=f"索引就绪，但存在损坏的动态资产文件：{bad_files}{extra_suffix}",
                 detail=detail,
             )
 

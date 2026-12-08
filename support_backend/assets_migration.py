@@ -20,7 +20,14 @@ from .presets import _FRONTMATTER_RE, _extract_preset_id, split_frontmatter
 from .shared import atomic_write_text
 
 SEED_STATE_FILENAME = ".seed-state.json"
-ASSET_CATEGORIES: tuple[str, ...] = ("corpus", "presets", "templates", "filters")
+ASSET_CATEGORIES: tuple[str, ...] = (
+    "corpus",
+    "presets",
+    "templates",
+    "filters",
+    "prompts",
+    "policies",
+)
 
 _UTC_PLUS_8 = timezone(timedelta(hours=8))
 _SEED_STATE_LOCK = threading.Lock()
@@ -85,6 +92,8 @@ def _list_matching_files(directory: Path, category: str) -> list[Path]:
         "presets": _is_preset_markdown,
         "templates": _is_plain_markdown,
         "filters": _is_plain_markdown,
+        "prompts": _is_plain_markdown,
+        "policies": _is_plain_markdown,
     }[category]
     return [path for path in sorted(directory.iterdir()) if predicate(path)]
 
@@ -187,12 +196,21 @@ def resolve_runtime_root(
     dynamic_presets_dir: Path | None = None,
     templates_dir: Path | None = None,
     filters_dir: Path | None = None,
+    prompts_dir: Path | None = None,
+    policies_dir: Path | None = None,
     db_path: Path | None = None,
 ) -> Path | None:
     """Resolve the shared writable runtime root from DB path or any runtime asset subdir."""
     if db_path is not None:
         return Path(db_path).parent
-    for candidate in (dynamic_corpus_dir, dynamic_presets_dir, templates_dir, filters_dir):
+    for candidate in (
+        dynamic_corpus_dir,
+        dynamic_presets_dir,
+        templates_dir,
+        filters_dir,
+        prompts_dir,
+        policies_dir,
+    ):
         if candidate is not None:
             return Path(candidate).parent
     return None
@@ -521,9 +539,10 @@ def _migrate_templates_category(
     }
 
 
-def _migrate_filters_category(
+def _migrate_plain_markdown_category(
     *,
     root: Path,
+    category: str,
     src_dir: Path | None,
     dst_dir: Path,
     dry_run: bool,
@@ -533,7 +552,7 @@ def _migrate_filters_category(
     copied: list[str] = []
     skipped_existing: list[str] = []
     errors: list[str] = []
-    existing_count = len(_list_matching_files(dst_dir, "filters"))
+    existing_count = len(_list_matching_files(dst_dir, category))
 
     if src_dir is None or not src_dir.is_dir():
         return {
@@ -546,7 +565,7 @@ def _migrate_filters_category(
             "errors": errors,
         }
 
-    for src_file in _list_matching_files(src_dir, "filters"):
+    for src_file in _list_matching_files(src_dir, category):
         dst_file = dst_dir / src_file.name
         if dst_file.exists() or dst_file.is_symlink():
             skipped_existing.append(src_file.name)
@@ -565,13 +584,13 @@ def _migrate_filters_category(
     final_count = (
         existing_count + len(copied)
         if dry_run
-        else len(_list_matching_files(dst_dir, "filters"))
+        else len(_list_matching_files(dst_dir, category))
     )
     seeded_now = False
     if not dry_run and not errors:
         mark_category_seeded(
             root,
-            "filters",
+            category,
             details={
                 "copied_count": len(copied),
                 "skipped_count": len(skipped_existing),
@@ -601,6 +620,8 @@ def migrate_runtime_assets(
     dynamic_presets_dir: Path | None = None,
     templates_dir: Path | None = None,
     filters_dir: Path | None = None,
+    prompts_dir: Path | None = None,
+    policies_dir: Path | None = None,
     seed_assets_dir: Path | None = None,
     db_path: Path | None = None,
     categories: Sequence[str] | None = None,
@@ -616,16 +637,27 @@ def migrate_runtime_assets(
     presets_dst = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else root / "presets"
     templates_dst = Path(templates_dir) if templates_dir is not None else root / "templates"
     filters_dst = Path(filters_dir) if filters_dir is not None else root / "filters"
+    prompts_dst = Path(prompts_dir) if prompts_dir is not None else root / "prompts"
+    policies_dst = Path(policies_dir) if policies_dir is not None else root / "policies"
 
     static_src = Path(static_corpus_dir) if static_corpus_dir is not None else None
     templates_src = (Path(seed_assets_dir) / "templates") if seed_assets_dir is not None else None
     filters_src = (Path(seed_assets_dir) / "filters") if seed_assets_dir is not None else None
+    prompts_src = (Path(seed_assets_dir) / "prompts") if seed_assets_dir is not None else None
+    policies_src = (Path(seed_assets_dir) / "policies") if seed_assets_dir is not None else None
 
     target_by_cat = {
         "corpus": corpus_dst,
         "presets": presets_dst,
         "templates": templates_dst,
         "filters": filters_dst,
+        "prompts": prompts_dst,
+        "policies": policies_dst,
+    }
+    plain_src_by_cat = {
+        "filters": filters_src,
+        "prompts": prompts_src,
+        "policies": policies_src,
     }
 
     category_results: dict[str, dict[str, Any]] = {}
@@ -671,10 +703,11 @@ def migrate_runtime_assets(
                 file_mode=file_mode,
                 dir_mode=dir_mode,
             )
-        elif cat == "filters":
-            category_results[cat] = _migrate_filters_category(
+        elif cat in plain_src_by_cat:
+            category_results[cat] = _migrate_plain_markdown_category(
                 root=root,
-                src_dir=filters_src,
+                category=cat,
+                src_dir=plain_src_by_cat[cat],
                 dst_dir=dst_dir,
                 dry_run=dry_run,
                 file_mode=file_mode,
@@ -697,9 +730,11 @@ def export_runtime_assets(
     dynamic_presets_dir: Path | None = None,
     templates_dir: Path | None = None,
     filters_dir: Path | None = None,
+    prompts_dir: Path | None = None,
+    policies_dir: Path | None = None,
     categories: Sequence[str] | None = None,
 ) -> dict[str, list[Path]]:
-    """Export runtime Markdown assets cleanly into ``target_dir/{corpus,presets,templates,filters}``."""
+    """Export runtime Markdown assets cleanly into ``target_dir/{corpus,presets,templates,filters,prompts,policies}``."""
     root = Path(runtime_root)
     dst_root = Path(target_dir)
     requested = _normalize_categories(categories)
@@ -709,6 +744,8 @@ def export_runtime_assets(
         "presets": Path(dynamic_presets_dir) if dynamic_presets_dir is not None else root / "presets",
         "templates": Path(templates_dir) if templates_dir is not None else root / "templates",
         "filters": Path(filters_dir) if filters_dir is not None else root / "filters",
+        "prompts": Path(prompts_dir) if prompts_dir is not None else root / "prompts",
+        "policies": Path(policies_dir) if policies_dir is not None else root / "policies",
     }
 
     _ensure_dir(dst_root, 0o755)
