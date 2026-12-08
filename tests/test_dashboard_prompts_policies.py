@@ -17,11 +17,13 @@ import zipfile
 
 from fastapi import FastAPI
 
+from relay_receiver import RelayEventStore
 from support_backend.assets_migration import migrate_runtime_assets
 from support_backend.dashboard import create_dashboard_router
 from support_backend.dashboard_rag import VALID_RAG_TABS
 from support_backend.db import SupportStore
 from support_backend.filter_rules import FilterRuleCatalog
+from support_backend.filters import FilterDecision
 from support_backend.pipeline import SupportPipeline
 from support_backend.policies import (
     REQUIRED_SYSTEM_POLICY_IDS,
@@ -1012,7 +1014,51 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
         self.assertGreater(self.responder.prompt_reloads, reloads_prm_before)
         self.assertGreater(self.responder.policy_reloads, reloads_pol_before)
 
-        # Reject corrupt prompt/policy asset in backup ZIP!
+        # Seed distinct post-restore live DB, media, relay, and prompt/policy state before rejecting corrupt asset ZIP!
+        relay_store = RelayEventStore(self.runtime_root / "relay-events.jsonl")
+        relay_store.record_event({"msg_id": "live-relay-after-restore", "content": "live"}, client_ip="127.0.0.1")
+        self.app.state.relay_store = relay_store
+        self.store.ingest_event(
+            {
+                "to_user": "official-acct",
+                "from_user": "reader-live-policy",
+                "msg_type": "text",
+                "msg_id": "live-msg-after-restore",
+                "content": "恢复后的新增读者咨询",
+            },
+            FilterDecision(category="question", reason="normal", normalized_text="恢复后的新增读者咨询"),
+        )
+        assert self.store.media_store is not None
+        live_png = b"\x89PNG\r\n\x1a\n" + b"P" * 48
+        live_stored = self.store.media_store.save_bytes(live_png)
+        self.store.create_outbound_image_attachment(
+            account_id="official-acct",
+            reader_id="reader-live-policy",
+            mime_type=live_stored.mime_type,
+            byte_size=live_stored.byte_size,
+            storage_name=live_stored.storage_name,
+            sha256=live_stored.sha256,
+            fetch_status="ready",
+        )
+        live_brand_cfg = dict(SYSTEM_POLICY_MAP["site_branding"].default_config)
+        live_brand_cfg["site_name"] = "当前线上品牌名"
+        (self.policies_dir / "site_branding.md").write_text(
+            render_policy_markdown(
+                policy_id="site_branding",
+                title="站点品牌与引用模板",
+                slot="site_branding",
+                required=True,
+                enabled=True,
+                config=live_brand_cfg,
+            ),
+            encoding="utf-8",
+        )
+        self.responder.reload_policies()
+        expected_counts = self.store.history_table_counts()
+        expected_relay_snap = relay_store.snapshot_bytes()
+        expected_media_files = self.store.media_store.list_existing_files()
+
+        # Reject corrupt prompt/policy asset in backup ZIP without touching live DB/media/relay/assets!
         with zipfile.ZipFile(io.BytesIO(backup_zip_bytes), "r") as orig:
             entries = {info.filename: orig.read(info.filename) for info in orig.infolist() if not info.is_dir()}
         entries["assets/policies/evil_redos.md"] = render_policy_markdown(
@@ -1036,6 +1082,17 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
         )
         self.assertEqual(r_bad_restore.status_code, 303)
         self.assertIn("result=history-restore-corrupt", r_bad_restore.headers["location"])
+        self.assertEqual(self.store.history_table_counts(), expected_counts)
+        with self.store._lock:
+            live_row = self.store._conn.execute(
+                "SELECT content FROM inbound_events WHERE msg_id = ?", ("live-msg-after-restore",)
+            ).fetchone()
+        self.assertIsNotNone(live_row)
+        self.assertEqual(live_row["content"], "恢复后的新增读者咨询")
+        self.assertEqual(self.store.media_store.list_existing_files(), expected_media_files)
+        self.assertEqual(self.store.media_store.read_bytes(live_stored.storage_name), live_png)
+        self.assertEqual(relay_store.snapshot_bytes(), expected_relay_snap)
+        self.assertEqual(self.responder.policy_catalog.site_branding.site_name, "当前线上品牌名")
 
 
 if __name__ == "__main__":
