@@ -35,6 +35,15 @@ from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from .articles import ArticleArchiveError
+from .assets_migration import (
+    ASSET_CATEGORIES,
+    SEED_STATE_FILENAME,
+    is_category_seeded,
+    mark_category_seeded,
+    resolve_active_corpus_dirs,
+    resolve_active_presets_dirs,
+    resolve_runtime_root,
+)
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEFAULT_LIBRARIAN_PERMISSIONS,
@@ -114,20 +123,39 @@ from .dashboard_pages import (
     render_presets_review_page,
 )
 from .dashboard_rag import (
+    HIGH_RISK_FILTER_CATEGORIES,
+    MAX_UPLOAD_FILE_BYTES,
     RAG_DOCS_EXTRA_CSS,
     RAG_DRAWER_SCRIPT,
+    VALID_EXPORT_SCOPES,
     VALID_RAG_TABS,
+    VALID_UPLOAD_LAYERS,
+    build_assets_export_zip,
+    classify_markdown_asset_layer,
+    default_corpus_starter_markdown,
+    default_filter_rule_starter_markdown,
+    default_preset_starter_markdown,
+    default_template_starter_markdown,
     delete_staged_markdown_file,
     delete_staged_markdown_files,
+    ensure_filters_dir_initialized,
     load_rag_document_inventory,
+    read_corpus_markdown_file,
     read_preset_markdown_by_id,
     read_staged_markdown_file,
     render_admin_rag_page,
+    render_corpus_markdown_editor_page,
+    render_filter_rule_editor_page,
     render_preset_markdown_editor_page,
     render_staged_markdown_editor_page,
+    render_template_markdown_editor_page,
+    run_filter_eval_regression,
     save_edited_preset_markdown,
     save_edited_staged_markdown_file,
     save_uploaded_markdown_files,
+    unpack_asset_upload_entries,
+    validate_corpus_markdown,
+    validate_preset_for_create_or_import,
     validate_preset_markdown,
     validate_staged_markdown,
 )
@@ -141,12 +169,22 @@ from .db import (
 from .schema import SCHEMA_VERSION
 from .eval_schema import (
     DEFAULT_DYNAMIC_EVAL_CASES_PATH,
+    DEFAULT_EVAL_CASES_PATH,
     EvalCase,
     EvalFixture,
     EvidenceRef,
     validate_eval_cases,
 )
 from .eval_workspace import EvalWorkspace
+from .filter_rules import (
+    FilterRuleCatalog,
+    delete_filter_rule_file,
+    reset_filter_rule_to_default,
+    save_filter_rule_markdown,
+    test_filter_message,
+    toggle_filter_rule_enabled,
+    validate_filter_rule_markdown,
+)
 from .knowledge import _is_explicit_file_config_active
 from .llm_client import UnifiedModelRouter
 from .media import (
@@ -183,13 +221,25 @@ from .preset_workflow import (
 )
 from .presets import (
     PresetCatalog,
+    delete_dynamic_preset,
     restore_dynamic_preset_files,
     snapshot_dynamic_preset_files,
+    split_frontmatter,
     write_dynamic_preset,
 )
 from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
 from .runtime_logs import VALID_LOG_LEVELS, log_info, log_warning, normalize_component
-from .shared import escape_html, render_notice_html
+from .shared import atomic_write_text, escape_html, render_notice_html
+from .templates import (
+    REQUIRED_SYSTEM_TEMPLATE_IDS,
+    SYSTEM_TEMPLATE_MAP,
+    TemplateCatalog,
+    delete_template_file,
+    reset_system_template_to_default,
+    save_template_markdown,
+    validate_template_markdown,
+    write_template_file,
+)
 
 _SESSION_COOKIE_NAME = "library_dashboard_session"
 _SESSION_TTL_SECONDS = 12 * 3600
@@ -204,6 +254,7 @@ _MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024
 _MAX_BACKUP_SQLITE_BYTES = 256 * 1024 * 1024
 _MAX_BACKUP_RELAY_BYTES = 64 * 1024 * 1024
 _MAX_BACKUP_MEDIA_TOTAL_BYTES = _MAX_BACKUP_UPLOAD_BYTES
+_MAX_BACKUP_ASSETS_TOTAL_BYTES = 16 * 1024 * 1024
 _BACKUP_MULTIPART_HEADROOM_BYTES = 16 * 1024
 _BACKUP_ZIP_MANIFEST_RESERVE_BYTES = 4 * 1024
 _MAX_REPLY_IMAGES = 5
@@ -2938,7 +2989,7 @@ def _page_frame(
     if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
         nav_items.append(("presets", "/dashboard/presets", "模板与词库"))
     if principal.is_admin:
-        nav_items.append(("rag", "/dashboard/admin/rag", "RAG 文档"))
+        nav_items.append(("rag", "/dashboard/admin/rag", "知识与规则"))
     if principal.is_admin:
         nav_items.append(("eval", "/dashboard/eval", "评测工作台"))
     if principal.is_admin:
@@ -3247,7 +3298,10 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         'data-download-submit="1" data-pending-immediate="1" '
         'data-pending-title="正在打包历史数据备份" '
         'data-pending-desc="正在在线热备份 SQLite 数据库与所选附件为 ZIP 压缩包，完成后将自动开始下载，请稍候…">'
+        '<div class="history-backup-checks">'
         '<label class="confirm-label"><input type="checkbox" name="include_media" value="yes"> 同时打包本地图片附件（受 64 MB 恢复上限约束，超出部分将自动略过；默认仅备份数据库与中继日志）</label>'
+        '<label class="confirm-label"><input type="checkbox" name="include_assets" value="yes"> 同时打包 Markdown 知识与规则资产（0./1./9./模板/过滤）</label>'
+        "</div>"
         '<button class="button" type="submit">一键备份全部数据</button>'
         "</form>"
         '<a class="button button--quiet" href="/dashboard/feedback/export?format=md" download>导出意见反馈 (.md)</a>'
@@ -3270,6 +3324,10 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         '<label class="confirm-label">'
         '<input type="checkbox" name="include_config" value="yes">'
         " 同时恢复备份中的自动回复白名单、模板草稿与自学习词库（不覆盖账号与当前登录会话）"
+        "</label>"
+        '<label class="confirm-label">'
+        '<input type="checkbox" name="restore_assets" value="yes">'
+        " 若备份含 Markdown 资产，同步还原并热重载"
         "</label>"
         '<label class="confirm-label">'
         '<input type="checkbox" id="history-restore-check" name="confirm" value="yes" required>'
@@ -3385,6 +3443,106 @@ def _format_feedback_export(
     return "\n".join(lines).encode("utf-8"), "text/markdown; charset=utf-8"
 
 
+def _collect_backup_asset_entries(
+    asset_dirs: Mapping[str, Path | None] | None,
+) -> list[tuple[str, bytes]]:
+    """Collect active Markdown asset entries (`assets/<cat>/<name>`) and `.seed-state.json`."""
+    if not asset_dirs:
+        return []
+    entries: list[tuple[str, bytes]] = []
+    seen_arcs: set[str] = set()
+
+    static_corpus = asset_dirs.get("static_corpus")
+    dyn_corpus = asset_dirs.get("corpus")
+    if static_corpus is not None or dyn_corpus is not None:
+        eff_corpus, eff_dyn_corpus = (
+            resolve_active_corpus_dirs(Path(static_corpus), Path(dyn_corpus) if dyn_corpus is not None else None)
+            if static_corpus is not None
+            else (Path(dyn_corpus), None)  # type: ignore[arg-type]
+        )
+        merged_corpus: dict[str, Path] = {}
+        for directory in (eff_corpus, eff_dyn_corpus):
+            if directory is None or not Path(directory).is_dir():
+                continue
+            for path in sorted(Path(directory).iterdir()):
+                if (
+                    not path.is_symlink()
+                    and path.is_file()
+                    and path.suffix.lower() == ".md"
+                    and (path.name.startswith("0.") or path.name.startswith("9."))
+                ):
+                    merged_corpus[path.name] = path
+        for name in sorted(merged_corpus):
+            try:
+                raw = merged_corpus[name].read_bytes()
+            except OSError:
+                continue
+            arc = f"assets/corpus/{name}"
+            if arc not in seen_arcs and len(raw) <= MAX_UPLOAD_FILE_BYTES:
+                seen_arcs.add(arc)
+                entries.append((arc, raw))
+
+    static_presets = asset_dirs.get("static_presets") or static_corpus
+    dyn_presets = asset_dirs.get("presets")
+    if static_presets is not None or dyn_presets is not None:
+        eff_sp, eff_dp = resolve_active_presets_dirs(
+            Path(static_presets) if static_presets is not None else None,
+            Path(dyn_presets) if dyn_presets is not None else None,
+        )
+        merged_presets: dict[str, Path] = {}
+        for directory in (eff_sp, eff_dp):
+            if directory is None or not Path(directory).is_dir():
+                continue
+            for path in sorted(Path(directory).iterdir()):
+                if (
+                    not path.is_symlink()
+                    and path.is_file()
+                    and path.suffix.lower() == ".md"
+                    and path.name.startswith("1.")
+                ):
+                    merged_presets[path.name] = path
+        for name in sorted(merged_presets):
+            try:
+                raw = merged_presets[name].read_bytes()
+            except OSError:
+                continue
+            arc = f"assets/presets/{name}"
+            if arc not in seen_arcs and len(raw) <= MAX_UPLOAD_FILE_BYTES:
+                seen_arcs.add(arc)
+                entries.append((arc, raw))
+
+    for cat in ("templates", "filters"):
+        cat_dir = asset_dirs.get(cat)
+        if cat_dir is None or not Path(cat_dir).is_dir():
+            continue
+        for path in sorted(Path(cat_dir).iterdir()):
+            if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".md":
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            arc = f"assets/{cat}/{path.name}"
+            if arc not in seen_arcs and len(raw) <= MAX_UPLOAD_FILE_BYTES:
+                seen_arcs.add(arc)
+                entries.append((arc, raw))
+
+    runtime_root = asset_dirs.get("runtime_root")
+    if runtime_root is not None:
+        seed_state_path = Path(runtime_root) / SEED_STATE_FILENAME
+        if not seed_state_path.is_symlink() and seed_state_path.is_file():
+            try:
+                raw_state = seed_state_path.read_bytes()
+            except OSError:
+                raw_state = b""
+            if raw_state and len(raw_state) <= 64 * 1024:
+                arc = f"assets/{SEED_STATE_FILENAME}"
+                seen_arcs.add(arc)
+                entries.append((arc, raw_state))
+
+    return entries
+
+
 def _build_history_backup_zip(
     store: SupportStore,
     *,
@@ -3392,6 +3550,9 @@ def _build_history_backup_zip(
     operator: str,
     now_epoch: float,
     include_media: bool = False,
+    include_assets: bool = False,
+    asset_dirs: Mapping[str, Path | None] | None = None,
+    asset_stats: dict[str, int] | None = None,
 ) -> tuple[bytes, dict[str, int], bool, int, int]:
     dt_utc8 = datetime.fromtimestamp(float(now_epoch), tz=_UTC8)
     dt_utc = datetime.fromtimestamp(float(now_epoch), tz=timezone.utc)
@@ -3409,6 +3570,9 @@ def _build_history_backup_zip(
     media_count = 0
     media_bytes_total = 0
     media_omitted_count = 0
+    asset_count = 0
+    asset_bytes_total = 0
+    asset_omitted_count = 0
 
     with tempfile.TemporaryDirectory(prefix="wechat-support-backup-") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -3424,6 +3588,37 @@ def _build_history_backup_zip(
             if relay_bytes is not None:
                 zf.writestr("relay-events.jsonl", relay_bytes)
                 relay_bytes = None
+
+            if include_assets and asset_dirs:
+                asset_entries = _collect_backup_asset_entries(asset_dirs)
+                central_dir_bytes = 22 + sum(
+                    46 + len(info.filename.encode("utf-8")) + len(info.extra) + len(info.comment)
+                    for info in zf.infolist()
+                )
+                for arcname, raw_asset in asset_entries:
+                    arcname_len = len(arcname.encode("utf-8"))
+                    current_written = zf.fp.tell() if zf.fp is not None else 0
+                    base_zip_bytes = (
+                        current_written
+                        + central_dir_bytes
+                        + _BACKUP_ZIP_MANIFEST_RESERVE_BYTES
+                        + 76
+                        + 2 * arcname_len
+                    )
+                    remaining_zip_budget = max_zip_bytes - base_zip_bytes
+                    remaining_asset_budget = _MAX_BACKUP_ASSETS_TOTAL_BYTES - asset_bytes_total
+                    if (
+                        remaining_zip_budget <= 0
+                        or remaining_asset_budget <= 0
+                        or len(raw_asset) > remaining_zip_budget
+                        or len(raw_asset) > remaining_asset_budget
+                    ):
+                        asset_omitted_count += 1
+                        continue
+                    zf.writestr(arcname, raw_asset)
+                    central_dir_bytes += 46 + arcname_len
+                    asset_count += 1
+                    asset_bytes_total += len(raw_asset)
 
             if include_media:
                 media_store = getattr(store, "media_store", None)
@@ -3484,12 +3679,21 @@ def _build_history_backup_zip(
                 "media_total_bytes": media_bytes_total,
                 "media_truncated": bool(media_omitted_count > 0),
                 "media_omitted_count": media_omitted_count,
+                "includes_assets": bool(include_assets and asset_count > 0),
+                "asset_file_count": asset_count,
+                "asset_total_bytes": asset_bytes_total,
+                "asset_truncated": bool(asset_omitted_count > 0),
+                "asset_omitted_count": asset_omitted_count,
             }
             zf.writestr(
                 "backup-manifest.json",
                 json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
             )
         zip_bytes = zip_path.read_bytes()
+    if asset_stats is not None:
+        asset_stats["asset_file_count"] = asset_count
+        asset_stats["asset_total_bytes"] = asset_bytes_total
+        asset_stats["asset_omitted_count"] = asset_omitted_count
     return zip_bytes, counts, includes_relay, media_count, media_omitted_count
 
 
@@ -3529,6 +3733,8 @@ def _extract_backup_upload(
     filename: str,
     payload: bytes,
     tmpdir: Path,
+    *,
+    extracted_assets: dict[str, bytes] | None = None,
 ) -> tuple[Path, bytes | None, dict[str, bytes]]:
     """Validate and unpack an uploaded backup ZIP or standalone SQLite file into `tmpdir`."""
     if not payload:
@@ -3559,6 +3765,7 @@ def _extract_backup_upload(
             relay_info: zipfile.ZipInfo | None = None
             flat_sqlites: list[zipfile.ZipInfo] = []
             media_infos: dict[str, zipfile.ZipInfo] = {}
+            asset_infos: dict[str, zipfile.ZipInfo] = {}
             for info in infos:
                 name = info.filename
                 if name == "support.sqlite":
@@ -3572,6 +3779,30 @@ def _extract_backup_upload(
                     if parts[1] in media_infos:
                         raise ValueError("duplicate_media_zip_entry")
                     media_infos[parts[1]] = info
+                elif name.startswith("assets/"):
+                    parts = PurePosixPath(name).parts
+                    if len(parts) == 2 and parts[0] == "assets" and parts[1] == SEED_STATE_FILENAME:
+                        rel_key = SEED_STATE_FILENAME
+                    elif (
+                        len(parts) == 3
+                        and parts[0] == "assets"
+                        and parts[1] in ASSET_CATEGORIES
+                        and parts[2]
+                        and not parts[2].startswith(".")
+                        and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in parts[2])
+                        and parts[2].lower().endswith(".md")
+                    ):
+                        cat, leaf = parts[1], parts[2]
+                        if cat == "corpus" and not (leaf.startswith("0.") or leaf.startswith("9.")):
+                            raise ValueError("unsafe_assets_zip_path")
+                        if cat == "presets" and not leaf.startswith("1."):
+                            raise ValueError("unsafe_assets_zip_path")
+                        rel_key = f"{cat}/{leaf}"
+                    else:
+                        raise ValueError("unsafe_assets_zip_path")
+                    if rel_key in asset_infos:
+                        raise ValueError("duplicate_assets_zip_entry")
+                    asset_infos[rel_key] = info
                 elif "/" not in name and "\\" not in name and name.lower().endswith((".sqlite", ".db")):
                     flat_sqlites.append(info)
             if sqlite_info is None:
@@ -3604,6 +3835,32 @@ def _extract_backup_upload(
                     raise ValueError("invalid_backup_media_ext")
                 media_files[storage_name] = raw
                 media_total_bytes += len(raw)
+
+            assets_total_bytes = 0
+            for rel_key, ainfo in asset_infos.items():
+                remaining_asset_budget = _MAX_BACKUP_ASSETS_TOTAL_BYTES - assets_total_bytes
+                if remaining_asset_budget <= 0:
+                    raise ValueError("backup_too_large")
+                max_entry = 64 * 1024 if rel_key == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
+                per_file_cap = min(max_entry, remaining_asset_budget)
+                raw_asset = _read_zip_member_bounded(zf, ainfo, max_bytes=per_file_cap)
+                if b"\x00" in raw_asset:
+                    raise ValueError("invalid_backup_assets")
+                try:
+                    decoded_asset = raw_asset.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ValueError("invalid_backup_assets") from exc
+                if rel_key == SEED_STATE_FILENAME:
+                    try:
+                        parsed_seed = json.loads(decoded_asset)
+                    except ValueError as exc:
+                        raise ValueError("invalid_backup_assets") from exc
+                    if not isinstance(parsed_seed, dict):
+                        raise ValueError("invalid_backup_assets")
+                if extracted_assets is not None:
+                    extracted_assets[rel_key] = raw_asset
+                assets_total_bytes += len(raw_asset)
+
             sqlite_dest.write_bytes(sqlite_bytes)
             os.chmod(sqlite_dest, 0o600)
             return sqlite_dest, relay_bytes, media_files
@@ -3615,6 +3872,122 @@ def _extract_backup_upload(
     sqlite_dest.write_bytes(payload)
     os.chmod(sqlite_dest, 0o600)
     return sqlite_dest, None, {}
+
+
+def _validate_and_restore_backup_assets(
+    extracted_assets: Mapping[str, bytes],
+    *,
+    dynamic_corpus_dir: Path,
+    dynamic_presets_dir: Path | None,
+    templates_dir: Path,
+    filters_dir: Path,
+    runtime_root: Path | None,
+) -> tuple[int, set[str], bool]:
+    """Validate every extracted backup asset before atomically writing them to runtime directories."""
+    if not extracted_assets:
+        return 0, set(), False
+
+    by_category: dict[str, dict[str, str]] = {}
+    seed_state_text: str | None = None
+
+    for rel_key, raw_bytes in extracted_assets.items():
+        text = raw_bytes.decode("utf-8")
+        if rel_key == SEED_STATE_FILENAME:
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError("invalid_backup_assets")
+            seed_state_text = json.dumps(parsed, ensure_ascii=False, indent=2) + "\n"
+            continue
+        if "/" not in rel_key:
+            raise ValueError("unsafe_assets_zip_path")
+        cat, leaf = rel_key.split("/", 1)
+        if cat not in ASSET_CATEGORIES or not leaf.lower().endswith(".md"):
+            raise ValueError("unsafe_assets_zip_path")
+        if cat == "corpus":
+            if not (leaf.startswith("0.") or leaf.startswith("9.")):
+                raise ValueError("invalid_backup_assets")
+            try:
+                _, body = split_frontmatter(text)
+            except Exception as exc:
+                raise ValueError("invalid_backup_assets") from exc
+            if not body.strip():
+                raise ValueError("invalid_backup_assets")
+        elif cat == "presets":
+            if not leaf.startswith("1."):
+                raise ValueError("invalid_backup_assets")
+            try:
+                _, body = split_frontmatter(text)
+            except Exception as exc:
+                raise ValueError("invalid_backup_assets") from exc
+            if not body.strip():
+                raise ValueError("invalid_backup_assets")
+        elif cat == "templates":
+            val_tpl = validate_template_markdown(text, allow_overwrite=True)
+            if not val_tpl.ok:
+                raise ValueError("invalid_backup_assets")
+        elif cat == "filters":
+            val_flt = validate_filter_rule_markdown(text, allow_overwrite=True)
+            if not val_flt.ok:
+                raise ValueError("invalid_backup_assets")
+        by_category.setdefault(cat, {})[leaf] = text if text.endswith("\n") else (text + "\n")
+
+    target_dirs: dict[str, Path | None] = {
+        "corpus": dynamic_corpus_dir,
+        "presets": dynamic_presets_dir,
+        "templates": templates_dir,
+        "filters": filters_dir,
+    }
+    restored_count = 0
+    restored_categories: set[str] = set()
+    has_tier2_corpus = False
+
+    for cat, files_map in by_category.items():
+        dst_dir = target_dirs.get(cat)
+        if dst_dir is None:
+            continue
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(dst_dir, 0o700)
+        except OSError:
+            pass
+        keep_names = set(files_map.keys())
+        for existing in sorted(dst_dir.iterdir()):
+            if existing.is_symlink() or not existing.is_file() or existing.suffix.lower() != ".md":
+                continue
+            if cat == "corpus" and not (existing.name.startswith("0.") or existing.name.startswith("9.")):
+                continue
+            if cat == "presets" and not existing.name.startswith("1."):
+                continue
+            if existing.name not in keep_names:
+                existing.unlink(missing_ok=True)
+        for leaf, content in sorted(files_map.items()):
+            atomic_write_text(dst_dir / leaf, content, mode=0o600, dir_mode=0o700)
+            restored_count += 1
+            if cat == "corpus" and leaf.startswith("0."):
+                has_tier2_corpus = True
+        restored_categories.add(cat)
+
+    eff_root = runtime_root or resolve_runtime_root(
+        dynamic_corpus_dir=dynamic_corpus_dir,
+        dynamic_presets_dir=dynamic_presets_dir,
+        templates_dir=templates_dir,
+        filters_dir=filters_dir,
+    )
+    if eff_root is not None:
+        if seed_state_text is not None:
+            seed_path = eff_root / SEED_STATE_FILENAME
+            if not seed_path.is_symlink():
+                atomic_write_text(seed_path, seed_state_text, mode=0o600, dir_mode=0o700)
+                restored_count += 1
+        for cat in sorted(restored_categories):
+            if not is_category_seeded(eff_root, cat):
+                mark_category_seeded(
+                    eff_root,
+                    cat,
+                    details={"restored_from_backup": True, "file_count": len(by_category.get(cat, {}))},
+                )
+
+    return restored_count, restored_categories, has_tier2_corpus
 
 
 _ADMIN_RESULT_NOTICES = {
@@ -3660,10 +4033,12 @@ def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | Non
         restored = _parse_non_negative_notice_int(query_params.get("restored") if query_params else None, default=0)
         relay_n = _parse_non_negative_notice_int(query_params.get("relay") if query_params else None, default=0)
         media_n = _parse_non_negative_notice_int(query_params.get("media") if query_params else None, default=0)
+        assets_n = _parse_non_negative_notice_int(query_params.get("assets") if query_params else None, default=0)
         relay_part = f"、中继日志 {relay_n:,} 条" if relay_n > 0 else ""
         media_part = f"、本地图片 {media_n:,} 张" if media_n > 0 else ""
+        assets_part = f"、Markdown 资产 {assets_n:,} 个" if assets_n > 0 else ""
         return (
-            f"已从备份成功导入历史数据（恢复数据库记录 {restored:,} 条{relay_part}{media_part}），账号与当前登录会话保持不变。",
+            f"已从备份成功导入历史数据（恢复数据库记录 {restored:,} 条{relay_part}{media_part}{assets_part}），账号与当前登录会话保持不变。",
             "info",
         )
     text = _ADMIN_RESULT_NOTICES.get(clean, "")
@@ -3960,6 +4335,7 @@ def _redirect_admin(
     restored: int | None = None,
     relay: int | None = None,
     media: int | None = None,
+    assets: int | None = None,
 ) -> RedirectResponse:
     params = [f"result={quote(result, safe='-_')}"]
     if deleted is not None:
@@ -3970,6 +4346,8 @@ def _redirect_admin(
         params.append(f"relay={int(relay)}")
     if media is not None and int(media) > 0:
         params.append(f"media={int(media)}")
+    if assets is not None and int(assets) > 0:
+        params.append(f"assets={int(assets)}")
     return RedirectResponse(
         f"/dashboard/admin?{'&'.join(params)}",
         status_code=303,
@@ -4167,6 +4545,69 @@ def _rag_paths_from_request(
         else:
             staged_dir = Path("data/articles")
     return corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, active_index_dir, runtime_index_dir, staged_dir
+
+
+def _extra_asset_paths_from_request(
+    request: Request, store: SupportStore | None
+) -> tuple[Path, Path, Path | None]:
+    """Return `(templates_dir, filters_dir, seed_assets_dir)` using defensive responder/env/store resolution."""
+    responder = _responder_from_request(request)
+
+    templates_dir = getattr(responder, "templates_dir", None)
+    if not isinstance(templates_dir, Path):
+        tpl_raw = os.environ.get("SUPPORT_TEMPLATES_DIR", "").strip()
+        if tpl_raw:
+            templates_dir = Path(tpl_raw)
+        elif store is not None:
+            templates_dir = store.db_path.parent / "templates"
+        else:
+            templates_dir = Path("data/templates")
+
+    filters_dir = getattr(responder, "filters_dir", None)
+    if not isinstance(filters_dir, Path):
+        flt_raw = os.environ.get("SUPPORT_FILTERS_DIR", "").strip()
+        if flt_raw:
+            filters_dir = Path(flt_raw)
+        elif store is not None:
+            filters_dir = store.db_path.parent / "filters"
+        else:
+            filters_dir = Path("data/filters")
+
+    seed_assets_dir = getattr(responder, "seed_assets_dir", None)
+    if not isinstance(seed_assets_dir, Path):
+        seed_raw = os.environ.get("SUPPORT_SEED_ASSETS_DIR", "").strip()
+        if seed_raw:
+            seed_assets_dir = Path(seed_raw)
+        else:
+            default_seed = Path(__file__).resolve().parents[1] / "data" / "seed-assets"
+            seed_assets_dir = default_seed if default_seed.is_dir() else None
+
+    return templates_dir, filters_dir, seed_assets_dir
+
+
+def _templates_dir_active_for_presets(
+    request: Request,
+    templates_dir: Path | None,
+) -> bool:
+    if templates_dir is None:
+        return False
+    responder = _responder_from_request(request)
+    return bool(
+        templates_dir.is_dir()
+        or isinstance(getattr(responder, "templates_dir", None), Path)
+        or hasattr(responder, "reload_templates")
+        or bool(os.environ.get("SUPPORT_TEMPLATES_DIR", "").strip())
+    )
+
+
+def _eval_cases_path_from_request(request: Request) -> Path:
+    explicit = getattr(request.app.state, "eval_cases_path", None)
+    if isinstance(explicit, Path):
+        return explicit
+    env_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
+    if env_raw:
+        return Path(env_raw)
+    return DEFAULT_EVAL_CASES_PATH
 
 
 def _rag_promotion_manager_from_request(
@@ -4483,8 +4924,56 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "格式校验通过，已保存暂存 Markdown 文档。", "success"
     if result == "preset-saved":
         return "固定答案卡片已通过 Markdown 校验并保存，已热重载生效。", "success"
+    if result == "preset-created":
+        return "新 1. 标准答案卡片已通过确定性校验并发布，已热重载生效。", "success"
+    if result == "preset-deleted":
+        return "已移除该 1. 标准答案卡片并热重载生效。", "success"
+    if result == "preset-delete-failed":
+        return "移除标准答案卡片后重载失败，已自动回滚原文件，请检查日志后重试。", "error"
     if result == "preset-no-dir":
         return "未配置动态预设目录，无法保存固定答案卡片。", "error"
+    if result == "corpus-saved":
+        return "文档已通过格式校验并保存至语料目录。", "success"
+    if result == "corpus-saved-rebuild":
+        return "0. 向量检索文档已保存，正在后台自动重建向量索引并热重载。", "success"
+    if result == "corpus-created":
+        return "新语料文档已创建并保存。", "success"
+    if result == "corpus-created-rebuild":
+        return "新 0. 向量检索文档已创建，正在后台自动重建向量索引并热重载。", "success"
+    if result == "template-saved":
+        return "固定回复模板已通过校验并保存，已立即热重载生效。", "success"
+    if result == "template-created":
+        return "自定义固定回复模板已创建并热重载生效。", "success"
+    if result == "template-reset":
+        return "系统必选固定模板已恢复为默认文案并立即生效。", "success"
+    if result == "template-deleted":
+        return "已移除该自定义固定模板并热重载生效。", "success"
+    if result == "template-protected":
+        return "系统必选固定模板受保护，禁止删除；如需还原请点击「恢复默认」。", "error"
+    if result == "filter-saved":
+        return "过滤规则已通过安全与回归校验并保存，已立即热重载生效。", "success"
+    if result == "filter-created":
+        return "新过滤规则已通过校验并创建，已立即热重载生效。", "success"
+    if result == "filter-toggled-on":
+        return "过滤规则已启用并立即热重载生效。", "success"
+    if result == "filter-toggled-off":
+        return "过滤规则已停用并立即热重载生效。", "success"
+    if result == "filter-reset":
+        return "过滤规则已恢复为默认配置并热重载生效。", "success"
+    if result == "filter-deleted":
+        return "已移除该过滤规则并热重载生效。", "success"
+    if result == "filter-regression-blocked":
+        return "该高风险过滤规则变更触发了 eval_cases.v1.jsonl 评测回归拦截，操作已中止；请进入规则编辑页查看具体冲突用例。", "error"
+    if result == "imported":
+        if skipped > 0:
+            return f"已成功导入 {saved} 个 Markdown 资产并热重载生效，跳过 {skipped} 个无效或未通过校验的文件。", "warn"
+        return f"已成功导入 {saved} 个 Markdown 资产并热重载生效。", "success"
+    if result == "imported-rebuild":
+        if skipped > 0:
+            return f"已导入 {saved} 个 Markdown 资产并触发后台向量索引重建，跳过 {skipped} 个无效或未通过校验的文件。", "warn"
+        return f"已导入 {saved} 个 Markdown 资产，相关规则已热重载，正在后台重建向量索引。", "success"
+    if result == "upload-unsafe-zip":
+        return "导入中止：压缩包格式损坏、包含路径穿越/符号链接条目或超出安全解压上限。", "error"
     if result == "batch-deleted":
         deleted_count = _parse_non_negative_notice_int(params.get("deleted"), default=0)
         return f"已从暂存区批量移除 {deleted_count} 篇文档。", "success"
@@ -4682,8 +5171,9 @@ def _active_preset_catalog(request: Request) -> PresetCatalog:
     corpus_dir = Path(os.environ.get("SUPPORT_CORPUS_DIR", "rag-poc/corpus"))
     dyn_raw = os.environ.get("SUPPORT_DYNAMIC_PRESETS_DIR", "").strip()
     dynamic_dir = Path(dyn_raw) if dyn_raw else None
+    eff_static, eff_dynamic = resolve_active_presets_dirs(corpus_dir, dynamic_dir)
     try:
-        return PresetCatalog.from_corpus_dirs(corpus_dir, dynamic_dir)
+        return PresetCatalog.from_corpus_dirs(eff_static, eff_dynamic)
     except Exception:
         return PresetCatalog([])
 
@@ -4817,6 +5307,8 @@ def create_dashboard_router(
     login_rate_limiter = _LoginRateLimiter()
     password_change_rate_limiter = _LoginRateLimiter(max_failures=5)
     preset_publish_lock = asyncio.Lock()
+    templates_lock = asyncio.Lock()
+    filters_lock = asyncio.Lock()
     reader_reply_locks = _ReaderReplyLockPool()
     router = APIRouter()
 
@@ -6501,6 +6993,31 @@ def create_dashboard_router(
         include_media = bool(
             form and form.get("include_media", "").strip().lower() in {"1", "true", "on", "yes"}
         )
+        include_assets = bool(
+            form and form.get("include_assets", "").strip().lower() in {"1", "true", "on", "yes"}
+        )
+        asset_dirs: dict[str, Path | None] | None = None
+        asset_stats: dict[str, int] = {}
+        if include_assets:
+            corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(
+                request, store
+            )
+            templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+            asset_dirs = {
+                "static_corpus": corpus_dir,
+                "corpus": dynamic_corpus_dir,
+                "static_presets": corpus_dir,
+                "presets": dynamic_presets_dir,
+                "templates": templates_dir,
+                "filters": filters_dir,
+                "runtime_root": resolve_runtime_root(
+                    dynamic_corpus_dir=dynamic_corpus_dir,
+                    dynamic_presets_dir=dynamic_presets_dir,
+                    templates_dir=templates_dir,
+                    filters_dir=filters_dir,
+                    db_path=store.db_path,
+                ),
+            }
         relay_store = getattr(request.app.state, "relay_store", None)
         now_epoch = store.now()
         zip_bytes, counts, includes_relay, media_count, media_omitted_count = await asyncio.to_thread(
@@ -6510,20 +7027,27 @@ def create_dashboard_router(
             operator=principal.username,
             now_epoch=now_epoch,
             include_media=include_media,
+            include_assets=include_assets,
+            asset_dirs=asset_dirs,
+            asset_stats=asset_stats,
         )
         total_rows = sum(counts.values())
+        asset_count = int(asset_stats.get("asset_file_count", 0))
+        asset_omitted_count = int(asset_stats.get("asset_omitted_count", 0))
         stamp = datetime.fromtimestamp(float(now_epoch), tz=_UTC8).strftime("%Y%m%d-%H%M%S")
         filename = f"wechat-support-backup-{stamp}.zip"
-        media_parts: list[str] = []
+        extra_parts: list[str] = []
         if media_count > 0:
-            media_parts.append(f"图片 {media_count} 张")
+            extra_parts.append(f"图片 {media_count} 张")
         if media_omitted_count > 0:
-            media_parts.append(f"略过 {media_omitted_count} 张")
-        media_summary = f"，{'，'.join(media_parts)}" if media_parts else ""
+            extra_parts.append(f"略过图片 {media_omitted_count} 张")
+        if asset_count > 0:
+            extra_parts.append(f"资产 {asset_count} 个")
+        extra_summary = f"，{'，'.join(extra_parts)}" if extra_parts else ""
         log_info(
             "dashboard",
             "history.backed_up",
-            f"管理员一键备份历史数据（业务表 {total_rows} 行{media_summary}，ZIP {len(zip_bytes)} 字节）",
+            f"管理员一键备份历史数据（业务表 {total_rows} 行{extra_summary}，ZIP {len(zip_bytes)} 字节）",
             flow_stage="服务总览 → 一键备份数据",
             detail={
                 "history_total_rows": total_rows,
@@ -6533,6 +7057,9 @@ def create_dashboard_router(
                 "media_file_count": media_count,
                 "media_truncated": media_omitted_count > 0,
                 "media_omitted_count": media_omitted_count,
+                "includes_assets": bool(include_assets and asset_count > 0),
+                "asset_file_count": asset_count,
+                "asset_omitted_count": asset_omitted_count,
                 "zip_bytes": len(zip_bytes),
                 "operator": principal.username,
             },
@@ -6543,6 +7070,7 @@ def create_dashboard_router(
             "Content-Disposition": f'attachment; filename="{filename}"',
             "X-Backup-Rows": str(total_rows),
             "X-Backup-Media-Truncated": str(media_omitted_count),
+            "X-Backup-Assets": str(asset_count),
         }
         return Response(content=zip_bytes, media_type="application/zip", headers=headers)
 
@@ -6568,15 +7096,18 @@ def create_dashboard_router(
 
         filename, payload = uploads[0]
         include_config = fields.get("include_config", "").strip().lower() in {"1", "true", "on", "yes"}
+        restore_assets = fields.get("restore_assets", "").strip().lower() in {"1", "true", "on", "yes"}
         pipeline = getattr(request.app.state, "support_pipeline", None)
         relay_store = getattr(request.app.state, "relay_store", None)
         try:
+            extracted_assets: dict[str, bytes] = {}
             with tempfile.TemporaryDirectory(prefix="wechat-support-restore-") as tmpdir:
                 sqlite_path, relay_bytes, media_files = await asyncio.to_thread(
                     _extract_backup_upload,
                     filename,
                     payload,
                     Path(tmpdir),
+                    extracted_assets=extracted_assets,
                 )
                 media_stats: dict[str, int] = {}
                 restore_pipeline_fn = getattr(pipeline, "restore_from_sqlite", None)
@@ -6603,12 +7134,52 @@ def create_dashboard_router(
                 restore_relay_fn = getattr(relay_store, "restore_bytes", None)
                 if relay_bytes is not None and callable(restore_relay_fn):
                     relay_restored = int(await asyncio.to_thread(restore_relay_fn, relay_bytes) or 0)
+
+                assets_restored = 0
+                if restore_assets and extracted_assets:
+                    _, dynamic_corpus_dir, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(
+                        request, store
+                    )
+                    templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+                    runtime_root = resolve_runtime_root(
+                        dynamic_corpus_dir=dynamic_corpus_dir,
+                        dynamic_presets_dir=dynamic_presets_dir,
+                        templates_dir=templates_dir,
+                        filters_dir=filters_dir,
+                        db_path=store.db_path,
+                    )
+                    async with preset_publish_lock:
+                        async with templates_lock:
+                            async with filters_lock:
+                                assets_restored, restored_cats, has_tier2 = await asyncio.to_thread(
+                                    _validate_and_restore_backup_assets,
+                                    extracted_assets,
+                                    dynamic_corpus_dir=dynamic_corpus_dir,
+                                    dynamic_presets_dir=dynamic_presets_dir,
+                                    templates_dir=templates_dir,
+                                    filters_dir=filters_dir,
+                                    runtime_root=runtime_root,
+                                )
+                                responder = _responder_from_request(request)
+                                if responder is not None:
+                                    if "presets" in restored_cats and hasattr(responder, "reload_presets"):
+                                        await asyncio.to_thread(responder.reload_presets)
+                                    if "templates" in restored_cats and hasattr(responder, "reload_templates"):
+                                        await asyncio.to_thread(responder.reload_templates)
+                                    if "filters" in restored_cats and hasattr(responder, "reload_filter_rules"):
+                                        await asyncio.to_thread(responder.reload_filter_rules)
+                                if has_tier2:
+                                    manager = _rag_promotion_manager_from_request(request, store)
+                                    manager.trigger_index_rebuild(
+                                        reason=f"history_restore:{principal.username}"
+                                    )
             total_restored = sum(int(v) for v in restored_counts.values())
             media_summary = f"，本地图片 {media_restored} 张" if media_restored > 0 else ""
+            assets_summary = f"，Markdown 资产 {assets_restored} 个" if assets_restored > 0 else ""
             log_info(
                 "dashboard",
                 "history.restored",
-                f"管理员导入备份恢复历史数据（数据库 {total_restored} 行，中继日志 {relay_restored} 条{media_summary}）",
+                f"管理员导入备份恢复历史数据（数据库 {total_restored} 行，中继日志 {relay_restored} 条{media_summary}{assets_summary}）",
                 flow_stage="服务总览 → 导入备份恢复",
                 detail={
                     "restored_total": total_restored,
@@ -6616,6 +7187,8 @@ def create_dashboard_router(
                     "relay_restored": relay_restored,
                     "media_restored": media_restored,
                     "media_expired": media_expired,
+                    "assets_restored": assets_restored,
+                    "restore_assets": restore_assets,
                     "include_config": include_config,
                     "operator": principal.username,
                 },
@@ -6626,6 +7199,7 @@ def create_dashboard_router(
                 restored=total_restored,
                 relay=relay_restored,
                 media=media_restored,
+                assets=assets_restored,
             )
         except ValueError as exc:
             reason = str(exc)
@@ -6838,6 +7412,7 @@ def create_dashboard_router(
         corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, active_index_dir, _, staged_dir = (
             _rag_paths_from_request(request, store)
         )
+        templates_dir, filters_dir, seed_assets_dir = _extra_asset_paths_from_request(request, store)
         manager = _rag_promotion_manager_from_request(request, store)
         inventory = await asyncio.to_thread(
             load_rag_document_inventory,
@@ -6846,6 +7421,9 @@ def create_dashboard_router(
             dynamic_presets_dir=dynamic_presets_dir,
             index_dir=active_index_dir,
             staged_dir=staged_dir,
+            templates_dir=templates_dir,
+            filters_dir=filters_dir,
+            seed_assets_dir=seed_assets_dir,
         )
         tab = request.query_params.get("tab", "all").strip().lower()
         if tab not in VALID_RAG_TABS:
@@ -6882,9 +7460,9 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/rag/upload")
     async def admin_rag_upload_markdown(request: Request) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         fields, uploads, status = await _read_multipart_uploads(request)
@@ -6894,25 +7472,292 @@ def create_dashboard_router(
             return _plain_error(400, "invalid multipart form")
 
         store = _store_from_request(request)
-        _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
-        clean_obsidian = fields.get("clean_obsidian", "").lower() in {"1", "true", "on", "yes"}
-        try:
-            outcome = await asyncio.to_thread(
-                save_uploaded_markdown_files,
-                staged_dir,
-                uploads,
-                clean_obsidian=clean_obsidian,
-            )
-        except ArticleArchiveError:
-            return _redirect_rag("manifest-corrupt", tab="staged")
-        if outcome["saved"] <= 0:
-            return _redirect_rag("upload-empty", tab="staged")
-        return _redirect_rag(
-            "uploaded",
-            tab="staged",
-            saved=outcome["saved"],
-            skipped=outcome["skipped"],
+        corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, _, _, staged_dir = _rag_paths_from_request(
+            request, store
         )
+        templates_dir, filters_dir, seed_assets_dir = _extra_asset_paths_from_request(request, store)
+        clean_obsidian = fields.get("clean_obsidian", "").lower() in {"1", "true", "on", "yes"}
+        raw_layer = (fields.get("target_layer") or "staged").strip().lower() or "staged"
+        target_layer = raw_layer if raw_layer in VALID_UPLOAD_LAYERS else "staged"
+        req_tab = (fields.get("tab") or "staged").strip().lower()
+        safe_req_tab = req_tab if req_tab in VALID_RAG_TABS else "all"
+
+        if target_layer == "staged":
+            try:
+                outcome = await asyncio.to_thread(
+                    save_uploaded_markdown_files,
+                    staged_dir,
+                    uploads,
+                    clean_obsidian=clean_obsidian,
+                )
+            except ArticleArchiveError:
+                return _redirect_rag("manifest-corrupt", tab="staged")
+            if outcome["saved"] <= 0:
+                return _redirect_rag("upload-empty", tab="staged")
+            return _redirect_rag(
+                "uploaded",
+                tab="staged",
+                saved=outcome["saved"],
+                skipped=outcome["skipped"],
+            )
+
+        dest_tab = target_layer if target_layer in VALID_RAG_TABS else safe_req_tab
+        entries, unpack_errors, unsafe_zip = await asyncio.to_thread(
+            unpack_asset_upload_entries,
+            uploads,
+        )
+        if unsafe_zip:
+            return _redirect_rag("upload-unsafe-zip", tab=dest_tab)
+        if not entries:
+            return _redirect_rag("upload-empty", tab=dest_tab)
+
+        saved_count = 0
+        skipped_count = len(unpack_errors)
+        touched_tier2 = False
+        touched_presets = False
+        touched_templates = False
+        touched_filters = False
+        staged_fallback_uploads: list[tuple[str, bytes]] = []
+        manager = _rag_promotion_manager_from_request(request, store)
+
+        for hint_dir, leaf_name, raw_bytes in entries:
+            if not raw_bytes or b"\x00" in raw_bytes:
+                skipped_count += 1
+                continue
+            try:
+                decoded = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                skipped_count += 1
+                continue
+            if not decoded.strip():
+                skipped_count += 1
+                continue
+
+            eff_layer = (
+                classify_markdown_asset_layer(hint_dir, leaf_name, decoded)
+                if target_layer == "auto"
+                else target_layer
+            )
+            if eff_layer in {"tier2", "background"}:
+                prefix = "0." if eff_layer == "tier2" else "9."
+                candidate_name = (
+                    leaf_name
+                    if leaf_name.startswith(prefix) and leaf_name.lower().endswith(".md")
+                    else ""
+                )
+                val_c = await asyncio.to_thread(
+                    validate_corpus_markdown,
+                    decoded,
+                    filename=candidate_name,
+                    prefix=prefix,
+                )
+                if not val_c.ok:
+                    skipped_count += 1
+                    continue
+                if candidate_name:
+                    target_name = candidate_name
+                else:
+                    clean_title = re.sub(r'[/\\:*?"<>|\x00-\x1f\x7f]+', " ", val_c.title).strip(" .")[:60]
+                    target_name = f"{prefix} {clean_title or 'doc'}.md"
+                try:
+                    dynamic_corpus_dir.mkdir(parents=True, exist_ok=True)
+                    root = dynamic_corpus_dir.resolve()
+                    dest_path = root / target_name
+                    if dest_path.is_symlink() or dest_path.resolve().parent != root:
+                        skipped_count += 1
+                        continue
+                    await asyncio.to_thread(
+                        atomic_write_text,
+                        dest_path,
+                        val_c.normalized_markdown,
+                        mode=0o600,
+                        dir_mode=0o700,
+                    )
+                except OSError:
+                    skipped_count += 1
+                    continue
+                saved_count += 1
+                if eff_layer == "tier2":
+                    touched_tier2 = True
+            elif eff_layer == "presets":
+                if dynamic_presets_dir is None:
+                    skipped_count += 1
+                    continue
+                async with preset_publish_lock:
+                    eff_sp, eff_dp = resolve_active_presets_dirs(corpus_dir, dynamic_presets_dir)
+                    try:
+                        cur_catalog = await asyncio.to_thread(
+                            PresetCatalog.from_corpus_dirs,
+                            eff_sp,
+                            eff_dp,
+                        )
+                    except Exception:
+                        cur_catalog = PresetCatalog([])
+                    val_p = await asyncio.to_thread(
+                        validate_preset_for_create_or_import,
+                        decoded,
+                        catalog=cur_catalog,
+                        allow_existing_id=True,
+                    )
+                    if not val_p.ok:
+                        skipped_count += 1
+                        continue
+                    snap = await asyncio.to_thread(
+                        snapshot_dynamic_preset_files,
+                        dynamic_presets_dir,
+                        val_p.preset_id,
+                    )
+                    written_p: Path | None = None
+                    try:
+                        written_p = await asyncio.to_thread(
+                            write_dynamic_preset,
+                            dynamic_presets_dir,
+                            preset_id=val_p.preset_id,
+                            title=val_p.title,
+                            aliases=val_p.aliases,
+                            applicability=val_p.applicability,
+                            body=val_p.body,
+                        )
+                        await asyncio.to_thread(PresetCatalog.from_corpus_dirs, eff_sp, eff_dp)
+                    except (ValueError, OSError):
+                        try:
+                            await asyncio.to_thread(
+                                restore_dynamic_preset_files,
+                                dynamic_presets_dir,
+                                val_p.preset_id,
+                                snap,
+                                written_p,
+                            )
+                        except OSError:
+                            pass
+                        skipped_count += 1
+                        continue
+                    saved_count += 1
+                    touched_presets = True
+            elif eff_layer == "templates":
+                async with templates_lock:
+                    ok_t, _, _ = await asyncio.to_thread(
+                        save_template_markdown,
+                        templates_dir,
+                        decoded,
+                        allow_overwrite=True,
+                    )
+                if not ok_t:
+                    skipped_count += 1
+                    continue
+                saved_count += 1
+                touched_templates = True
+            elif eff_layer == "filters":
+                async with filters_lock:
+                    await asyncio.to_thread(
+                        ensure_filters_dir_initialized,
+                        filters_dir,
+                        seed_assets_dir=seed_assets_dir,
+                    )
+                    ok_f, _, _ = await asyncio.to_thread(
+                        save_filter_rule_markdown,
+                        filters_dir,
+                        decoded,
+                        allow_overwrite=True,
+                    )
+                if not ok_f:
+                    skipped_count += 1
+                    continue
+                saved_count += 1
+                touched_filters = True
+            else:
+                staged_fallback_uploads.append((leaf_name, raw_bytes))
+
+        if staged_fallback_uploads:
+            try:
+                staged_res = await asyncio.to_thread(
+                    save_uploaded_markdown_files,
+                    staged_dir,
+                    staged_fallback_uploads,
+                    clean_obsidian=clean_obsidian,
+                )
+                saved_count += int(staged_res.get("saved", 0))
+                skipped_count += int(staged_res.get("skipped", 0))
+            except ArticleArchiveError:
+                return _redirect_rag("manifest-corrupt", tab=dest_tab)
+
+        responder = _responder_from_request(request)
+        if responder is not None:
+            if touched_presets and hasattr(responder, "reload_presets"):
+                await asyncio.to_thread(responder.reload_presets)
+            if touched_templates and hasattr(responder, "reload_templates"):
+                await asyncio.to_thread(responder.reload_templates)
+            if touched_filters and hasattr(responder, "reload_filter_rules"):
+                await asyncio.to_thread(responder.reload_filter_rules)
+        if touched_tier2:
+            manager.trigger_index_rebuild(reason=f"import:{principal.username}")
+
+        if saved_count <= 0:
+            return _redirect_rag("upload-empty", tab=dest_tab)
+
+        log_info(
+            "rag",
+            "assets.imported",
+            f"管理员批量导入 {saved_count} 个 Markdown 资产（target_layer={target_layer}，跳过 {skipped_count}）",
+            flow_stage="知识与规则 → 批量导入资产",
+            detail={
+                "operator": principal.username,
+                "target_layer": target_layer,
+                "saved": saved_count,
+                "skipped": skipped_count,
+                "touched_tier2": touched_tier2,
+                "touched_presets": touched_presets,
+                "touched_templates": touched_templates,
+                "touched_filters": touched_filters,
+            },
+            store=store,
+        )
+        return _redirect_rag(
+            "imported-rebuild" if touched_tier2 else "imported",
+            tab=dest_tab,
+            saved=saved_count,
+            skipped=skipped_count,
+        )
+
+    @router.get("/dashboard/admin/rag/export")
+    async def admin_rag_export_assets(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+            return _plain_error(403, "same-origin request required")
+        scope = (request.query_params.get("scope") or "all").strip().lower() or "all"
+        if scope not in VALID_EXPORT_SCOPES:
+            return _plain_error(400, "invalid export scope")
+        store = _store_from_request(request)
+        corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(
+            request, store
+        )
+        templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+        zip_bytes, counts = await asyncio.to_thread(
+            build_assets_export_zip,
+            scope=scope,
+            corpus_dir=corpus_dir,
+            dynamic_corpus_dir=dynamic_corpus_dir,
+            dynamic_presets_dir=dynamic_presets_dir,
+            templates_dir=templates_dir,
+            filters_dir=filters_dir,
+        )
+        stamp = datetime.now(_UTC8).strftime("%Y%m%d-%H%M%S")
+        filename = f"wechat-support-assets-{stamp}.zip"
+        log_info(
+            "rag",
+            "assets.exported",
+            f"管理员导出 Markdown 知识与规则资产包（scope={scope}，文件数 {sum(counts.values())}）",
+            flow_stage="知识与规则 → 导出资产包",
+            detail={"operator": principal.username, "scope": scope, "counts": counts},
+            store=store,
+        )
+        headers = {
+            **_SECURITY_HEADERS,
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        }
+        return Response(content=zip_bytes, media_type="application/zip", headers=headers)
 
     @router.post("/dashboard/admin/rag/staged/delete")
     async def admin_rag_delete_staged(request: Request) -> Response:
@@ -7209,15 +8054,236 @@ def create_dashboard_router(
             headers=_PAGE_SECURITY_HEADERS,
         )
 
+    @router.get("/dashboard/admin/rag/corpus/edit")
+    async def admin_rag_edit_corpus_page(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        mode = request.query_params.get("mode", "edit").strip().lower()
+        prefix = "9" if request.query_params.get("prefix", "0").strip().startswith("9") else "0"
+        filename = request.query_params.get("filename", "").strip()
+        default_tab = "background" if (prefix == "9" or filename.startswith("9.")) else "tier2"
+        tab = request.query_params.get("tab", default_tab).strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else default_tab
+        store = _store_from_request(request)
+        corpus_dir, dynamic_corpus_dir, _, _, _, _ = _rag_paths_from_request(request, store)
+
+        if mode == "create":
+            content = default_corpus_starter_markdown(prefix)
+            page_title = "新建 9. 背景参考资料" if prefix == "9" else "新建 0. 向量检索文档"
+            main = _compact_page_head(title=page_title) + render_corpus_markdown_editor_page(
+                filename="",
+                prefix=prefix,
+                markdown_content=content,
+                return_tab=safe_tab,
+                create_mode=True,
+            )
+            return _response(
+                _page_frame(
+                    principal=principal,
+                    active="rag",
+                    main=main,
+                    footer=page_title,
+                    extra_css=RAG_DOCS_EXTRA_CSS,
+                    theme=_theme_from_request(request),
+                    current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                    open_case_counts=_open_case_counts(store),
+                ),
+                headers=_PAGE_SECURITY_HEADERS,
+            )
+
+        loaded = await asyncio.to_thread(
+            read_corpus_markdown_file,
+            corpus_dir,
+            dynamic_corpus_dir,
+            filename,
+        )
+        if loaded is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+        clean_name, content, _ = loaded
+        doc_prefix = "9" if clean_name.startswith("9.") else "0"
+        main = _compact_page_head(title="编辑语料文档") + render_corpus_markdown_editor_page(
+            filename=clean_name,
+            prefix=doc_prefix,
+            markdown_content=content,
+            return_tab=safe_tab,
+            create_mode=False,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="编辑语料文档",
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=f"/dashboard/admin/rag/corpus/edit?filename={quote(clean_name, safe='')}&tab={safe_tab}",
+                open_case_counts=_open_case_counts(store),
+            ),
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/rag/corpus/edit")
+    async def admin_rag_edit_corpus_submit(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=2 * 1024 * 1024, max_fields=12)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        mode = form.get("mode", "edit").strip().lower()
+        action = form.get("action", "validate").strip().lower()
+        is_create = mode == "create" or action == "create"
+        filename = form.get("filename", "").strip()
+        prefix = "9" if (form.get("prefix", "0").strip().startswith("9") or filename.startswith("9.")) else "0"
+        default_tab = "background" if prefix == "9" else "tier2"
+        tab = form.get("tab", default_tab).strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else default_tab
+        markdown_content = form.get("markdown_content", "")
+
+        store = _store_from_request(request)
+        corpus_dir, dynamic_corpus_dir, _, _, _, _ = _rag_paths_from_request(request, store)
+        manager = _rag_promotion_manager_from_request(request, store)
+
+        if not is_create:
+            loaded = await asyncio.to_thread(
+                read_corpus_markdown_file,
+                corpus_dir,
+                dynamic_corpus_dir,
+                filename,
+            )
+            if loaded is None:
+                return _redirect_rag("not-found", tab=safe_tab)
+            filename = loaded[0]
+            prefix = "9" if filename.startswith("9.") else "0"
+
+        validation = await asyncio.to_thread(
+            validate_corpus_markdown,
+            markdown_content,
+            filename=filename,
+            prefix=prefix,
+        )
+        attempted_save = action in {"save", "create"}
+        status_code = 200 if validation.ok else 422
+
+        if attempted_save and validation.ok:
+            try:
+                if is_create:
+                    written_path, rebuild_triggered = await asyncio.to_thread(
+                        manager.create_corpus_document,
+                        prefix=prefix,
+                        title=validation.title,
+                        raw_markdown=validation.normalized_markdown,
+                        actor=principal.username,
+                        filename=filename or None,
+                    )
+                    log_info(
+                        "rag",
+                        "corpus.created",
+                        f"管理员新建语料文档：{written_path.name}",
+                        flow_stage="知识与规则 → 新建语料文档",
+                        detail={
+                            "operator": principal.username,
+                            "filename": written_path.name,
+                            "rebuild_triggered": rebuild_triggered,
+                        },
+                        store=store,
+                    )
+                    return _redirect_rag(
+                        "corpus-created-rebuild" if rebuild_triggered else "corpus-created",
+                        tab=safe_tab,
+                    )
+                written_path, rebuild_triggered = await asyncio.to_thread(
+                    manager.write_corpus_document,
+                    filename,
+                    validation.normalized_markdown,
+                    actor=principal.username,
+                )
+                log_info(
+                    "rag",
+                    "corpus.updated",
+                    f"管理员编辑保存语料文档：{written_path.name}",
+                    flow_stage="知识与规则 → 更新语料文档",
+                    detail={
+                        "operator": principal.username,
+                        "filename": written_path.name,
+                        "rebuild_triggered": rebuild_triggered,
+                    },
+                    store=store,
+                )
+                return _redirect_rag(
+                    "corpus-saved-rebuild" if rebuild_triggered else "corpus-saved",
+                    tab=safe_tab,
+                )
+            except (FileExistsError, ValueError, OSError) as exc:
+                validation = dataclass_replace(
+                    validation,
+                    ok=False,
+                    errors=validation.errors + (str(exc),),
+                )
+                status_code = 422
+
+        page_title = (
+            ("新建 9. 背景参考资料" if prefix == "9" else "新建 0. 向量检索文档")
+            if is_create
+            else "编辑语料文档"
+        )
+        main = _compact_page_head(title=page_title) + render_corpus_markdown_editor_page(
+            filename=filename,
+            prefix=prefix,
+            markdown_content=markdown_content,
+            return_tab=safe_tab,
+            validation=validation,
+            attempted_save=attempted_save,
+            create_mode=is_create,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer=page_title,
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                open_case_counts=_open_case_counts(store),
+            ),
+            status_code=status_code,
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
     @router.get("/dashboard/admin/rag/presets/edit")
     async def admin_rag_edit_preset_page(request: Request) -> Response:
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "administrator access required")
+        mode = request.query_params.get("mode", "edit").strip().lower()
         preset_id = request.query_params.get("preset_id", "").strip()
         tab = request.query_params.get("tab", "presets").strip().lower()
         safe_tab = tab if tab in VALID_RAG_TABS else "presets"
         store = _store_from_request(request)
+        if mode == "create":
+            main = _compact_page_head(title="新建标准答案卡片") + render_preset_markdown_editor_page(
+                preset=None,
+                markdown_content=default_preset_starter_markdown(),
+                return_tab=safe_tab,
+                create_mode=True,
+            )
+            return _response(
+                _page_frame(
+                    principal=principal,
+                    active="rag",
+                    main=main,
+                    footer="新建固定答案卡片",
+                    extra_css=RAG_DOCS_EXTRA_CSS,
+                    theme=_theme_from_request(request),
+                    current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                    open_case_counts=_open_case_counts(store),
+                ),
+                headers=_PAGE_SECURITY_HEADERS,
+            )
         corpus_dir, _, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(request, store)
         loaded = await asyncio.to_thread(
             read_preset_markdown_by_id,
@@ -7259,17 +8325,132 @@ def create_dashboard_router(
             return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=256 * 1024, max_fields=8)
+        form = await _read_form(request, max_bytes=256 * 1024, max_fields=12)
         if form is None:
             return _plain_error(400, "invalid form")
+        mode = form.get("mode", "edit").strip().lower()
         preset_id = form.get("preset_id", "").strip()
         tab = form.get("tab", "presets").strip().lower()
         safe_tab = tab if tab in VALID_RAG_TABS else "presets"
         action = form.get("action", "validate").strip().lower()
+        is_create = mode == "create" or action == "create"
         markdown_content = form.get("markdown_content", "")
 
         store = _store_from_request(request)
         corpus_dir, _, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(request, store)
+
+        if is_create:
+            eff_sp, eff_dp = resolve_active_presets_dirs(corpus_dir, dynamic_presets_dir)
+            try:
+                cur_catalog = await asyncio.to_thread(PresetCatalog.from_corpus_dirs, eff_sp, eff_dp)
+            except Exception:
+                cur_catalog = PresetCatalog([])
+            attempted_save = action in {"create", "save"}
+            if attempted_save:
+                if dynamic_presets_dir is None:
+                    return _redirect_rag("preset-no-dir", tab=safe_tab)
+                async with preset_publish_lock:
+                    try:
+                        cur_catalog = await asyncio.to_thread(
+                            PresetCatalog.from_corpus_dirs, eff_sp, eff_dp
+                        )
+                    except Exception:
+                        cur_catalog = PresetCatalog([])
+                    validation = await asyncio.to_thread(
+                        validate_preset_for_create_or_import,
+                        markdown_content,
+                        catalog=cur_catalog,
+                        allow_existing_id=False,
+                    )
+                    if validation.ok:
+                        snapshot = await asyncio.to_thread(
+                            snapshot_dynamic_preset_files,
+                            dynamic_presets_dir,
+                            validation.preset_id,
+                        )
+                        written_path: Path | None = None
+                        try:
+                            written_path = await asyncio.to_thread(
+                                write_dynamic_preset,
+                                dynamic_presets_dir,
+                                preset_id=validation.preset_id,
+                                title=validation.title,
+                                aliases=validation.aliases,
+                                applicability=validation.applicability,
+                                body=validation.body,
+                            )
+                            await asyncio.to_thread(PresetCatalog.from_corpus_dirs, eff_sp, eff_dp)
+                            responder = _responder_from_request(request)
+                            if responder is not None and hasattr(responder, "reload_presets"):
+                                await asyncio.to_thread(responder.reload_presets)
+                        except (ValueError, OSError) as exc:
+                            try:
+                                await asyncio.to_thread(
+                                    restore_dynamic_preset_files,
+                                    dynamic_presets_dir,
+                                    validation.preset_id,
+                                    snapshot,
+                                    written_path,
+                                )
+                            except OSError:
+                                pass
+                            err_msg = (
+                                "新建后检测到预设卡片 ID 或触发别名冲突，已自动回滚，请修改后重试。"
+                                if isinstance(exc, ValueError)
+                                else "写入或重载动态预设目录时发生磁盘异常，已自动回滚。"
+                            )
+                            validation = dataclass_replace(
+                                validation,
+                                ok=False,
+                                errors=validation.errors + (err_msg,),
+                            )
+                        else:
+                            log_info(
+                                "rag",
+                                "preset.created",
+                                f"管理员直接新建标准答案卡片：{validation.preset_id}（{validation.title}）",
+                                flow_stage="知识与规则 → 新建标准卡片",
+                                detail={
+                                    "operator": principal.username,
+                                    "preset_id": validation.preset_id,
+                                    "title": validation.title,
+                                },
+                                store=store,
+                            )
+                            return _redirect_rag("preset-created", tab=safe_tab)
+                status_code = 422
+            else:
+                validation = await asyncio.to_thread(
+                    validate_preset_for_create_or_import,
+                    markdown_content,
+                    catalog=cur_catalog,
+                    allow_existing_id=False,
+                )
+                status_code = 200 if validation.ok else 422
+
+            main = _compact_page_head(title="新建标准答案卡片") + render_preset_markdown_editor_page(
+                preset=None,
+                markdown_content=markdown_content,
+                return_tab=safe_tab,
+                validation=validation,
+                attempted_save=attempted_save,
+                create_mode=True,
+            )
+            return _response(
+                _page_frame(
+                    principal=principal,
+                    active="rag",
+                    main=main,
+                    footer="新建固定答案卡片",
+                    extra_css=RAG_DOCS_EXTRA_CSS,
+                    theme=_theme_from_request(request),
+                    current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                    open_case_counts=_open_case_counts(store),
+                ),
+                status_code=status_code,
+                headers=_PAGE_SECURITY_HEADERS,
+            )
+
         loaded = await asyncio.to_thread(
             read_preset_markdown_by_id,
             corpus_dir,
@@ -7363,6 +8544,693 @@ def create_dashboard_router(
             ),
             status_code=status_code,
             headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/rag/presets/delete")
+    async def admin_rag_delete_preset(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        preset_id = form.get("preset_id", "").strip()
+        tab = form.get("tab", "presets").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "presets"
+        store = _store_from_request(request)
+        _, _, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(request, store)
+        if dynamic_presets_dir is None:
+            return _redirect_rag("preset-no-dir", tab=safe_tab)
+        if not preset_id:
+            return _redirect_rag("not-found", tab=safe_tab)
+
+        async with preset_publish_lock:
+            snapshot = await asyncio.to_thread(
+                snapshot_dynamic_preset_files,
+                dynamic_presets_dir,
+                preset_id,
+            )
+            deleted_paths = await asyncio.to_thread(
+                delete_dynamic_preset,
+                dynamic_presets_dir,
+                preset_id,
+            )
+            if not deleted_paths:
+                return _redirect_rag("not-found", tab=safe_tab)
+            try:
+                responder = _responder_from_request(request)
+                if responder is not None and hasattr(responder, "reload_presets"):
+                    await asyncio.to_thread(responder.reload_presets)
+            except (ValueError, OSError):
+                try:
+                    await asyncio.to_thread(
+                        restore_dynamic_preset_files,
+                        dynamic_presets_dir,
+                        preset_id,
+                        snapshot,
+                    )
+                except OSError:
+                    pass
+                return _redirect_rag("preset-delete-failed", tab=safe_tab)
+            log_info(
+                "rag",
+                "preset.deleted",
+                f"管理员移除标准答案卡片：{preset_id}",
+                flow_stage="知识与规则 → 移除标准卡片",
+                detail={
+                    "operator": principal.username,
+                    "preset_id": preset_id,
+                    "deleted_files": [p.name for p in deleted_paths],
+                },
+                store=store,
+            )
+        return _redirect_rag("preset-deleted", tab=safe_tab)
+
+    @router.get("/dashboard/admin/rag/templates/edit")
+    async def admin_rag_edit_template_page(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        mode = request.query_params.get("mode", "edit").strip().lower()
+        template_id = request.query_params.get("template_id", "").strip()
+        tab = request.query_params.get("tab", "templates").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "templates"
+        store = _store_from_request(request)
+        templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
+
+        if mode == "create":
+            main = _compact_page_head(title="新建自定义固定模板") + render_template_markdown_editor_page(
+                template=None,
+                markdown_content=default_template_starter_markdown(),
+                return_tab=safe_tab,
+                create_mode=True,
+            )
+            return _response(
+                _page_frame(
+                    principal=principal,
+                    active="rag",
+                    main=main,
+                    footer="新建固定回复模板",
+                    extra_css=RAG_DOCS_EXTRA_CSS,
+                    theme=_theme_from_request(request),
+                    current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                    open_case_counts=_open_case_counts(store),
+                ),
+                headers=_PAGE_SECURITY_HEADERS,
+            )
+
+        catalog = await asyncio.to_thread(TemplateCatalog.from_dir, templates_dir)
+        doc = catalog.get(template_id)
+        if doc is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+        main = _compact_page_head(title="编辑固定回复模板") + render_template_markdown_editor_page(
+            template=doc,
+            markdown_content=doc.raw_markdown,
+            return_tab=safe_tab,
+            create_mode=False,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="编辑固定回复模板",
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=f"/dashboard/admin/rag/templates/edit?template_id={quote(doc.template_id, safe='')}&tab={safe_tab}",
+                open_case_counts=_open_case_counts(store),
+            ),
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/rag/templates/edit")
+    async def admin_rag_edit_template_submit(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=256 * 1024, max_fields=12)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        action = form.get("action", "validate").strip().lower()
+        mode = form.get("mode", "edit").strip().lower()
+        template_id = form.get("template_id", "").strip()
+        tab = form.get("tab", "templates").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "templates"
+        markdown_content = form.get("markdown_content", "")
+
+        store = _store_from_request(request)
+        templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
+        responder = _responder_from_request(request)
+
+        if action == "reset":
+            clean_id = template_id.lower()
+            if clean_id not in REQUIRED_SYSTEM_TEMPLATE_IDS:
+                return _redirect_rag("not-found", tab=safe_tab)
+            async with templates_lock:
+                await asyncio.to_thread(reset_system_template_to_default, templates_dir, clean_id)
+                if responder is not None and hasattr(responder, "reload_templates"):
+                    await asyncio.to_thread(responder.reload_templates)
+                if clean_id in EDITABLE_BUILTIN_TEMPLATE_IDS and store is not None:
+                    await asyncio.to_thread(store.reset_builtin_template_override, clean_id)
+                    if responder is not None and hasattr(responder, "reload_builtin_templates"):
+                        await asyncio.to_thread(responder.reload_builtin_templates)
+            log_info(
+                "rag",
+                "template.reset",
+                f"管理员恢复系统固定模板为默认文案：{clean_id}",
+                flow_stage="知识与规则 → 恢复固定模板默认",
+                detail={"operator": principal.username, "template_id": clean_id},
+                store=store,
+            )
+            return _redirect_rag("template-reset", tab=safe_tab)
+
+        if action == "delete":
+            async with templates_lock:
+                ok_del, reason = await asyncio.to_thread(
+                    delete_template_file, templates_dir, template_id
+                )
+                if not ok_del:
+                    if reason == "system_template_protected":
+                        return _redirect_rag("template-protected", tab=safe_tab)
+                    return _redirect_rag("not-found", tab=safe_tab)
+                if responder is not None and hasattr(responder, "reload_templates"):
+                    await asyncio.to_thread(responder.reload_templates)
+            log_info(
+                "rag",
+                "template.deleted",
+                f"管理员移除自定义固定模板：{template_id}",
+                flow_stage="知识与规则 → 移除自定义模板",
+                detail={"operator": principal.username, "template_id": template_id},
+                store=store,
+            )
+            return _redirect_rag("template-deleted", tab=safe_tab)
+
+        is_create = mode == "create" or action == "create"
+        catalog = await asyncio.to_thread(TemplateCatalog.from_dir, templates_dir)
+        existing_doc = None if is_create else catalog.get(template_id)
+        if not is_create and existing_doc is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+
+        attempted_save = action in {"save", "create"}
+        if attempted_save:
+            async with templates_lock:
+                ok_save, validation, _ = await asyncio.to_thread(
+                    save_template_markdown,
+                    templates_dir,
+                    markdown_content,
+                    expected_template_id=(None if is_create else existing_doc.template_id),  # type: ignore[union-attr]
+                    allow_overwrite=(not is_create),
+                )
+                if ok_save:
+                    if responder is not None and hasattr(responder, "reload_templates"):
+                        await asyncio.to_thread(responder.reload_templates)
+                    if validation.template_id in EDITABLE_BUILTIN_TEMPLATE_IDS and store is not None:
+                        spec = SYSTEM_TEMPLATE_MAP.get(validation.template_id)
+                        if spec is not None and validation.body == spec.default_body:
+                            await asyncio.to_thread(
+                                store.reset_builtin_template_override, validation.template_id
+                            )
+                        else:
+                            await asyncio.to_thread(
+                                store.set_builtin_template_override,
+                                validation.template_id,
+                                validation.body,
+                                operator_username=principal.username,
+                            )
+                        if responder is not None and hasattr(responder, "reload_builtin_templates"):
+                            await asyncio.to_thread(responder.reload_builtin_templates)
+                    log_info(
+                        "rag",
+                        "template.updated",
+                        f"管理员{'新建' if is_create else '更新'}固定回复模板：{validation.template_id}（{validation.title}）",
+                        flow_stage="知识与规则 → 保存固定模板",
+                        detail={
+                            "operator": principal.username,
+                            "template_id": validation.template_id,
+                            "is_create": is_create,
+                        },
+                        store=store,
+                    )
+                    return _redirect_rag(
+                        "template-created" if is_create else "template-saved",
+                        tab=safe_tab,
+                    )
+            status_code = 422
+        else:
+            existing_ids = {d.template_id for d in catalog.templates} if is_create else set()
+            validation = await asyncio.to_thread(
+                validate_template_markdown,
+                markdown_content,
+                expected_template_id=(None if is_create else existing_doc.template_id),  # type: ignore[union-attr]
+                existing_ids=existing_ids,
+                allow_overwrite=(not is_create),
+            )
+            status_code = 200 if validation.ok else 422
+
+        page_title = "新建自定义固定模板" if is_create else "编辑固定回复模板"
+        main = _compact_page_head(title=page_title) + render_template_markdown_editor_page(
+            template=existing_doc,
+            markdown_content=markdown_content,
+            return_tab=safe_tab,
+            validation=validation,
+            attempted_save=attempted_save,
+            create_mode=is_create,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer=page_title,
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                open_case_counts=_open_case_counts(store),
+            ),
+            status_code=status_code,
+            headers=_PAGE_SECURITY_HEADERS,
+        )
+
+    @router.get("/dashboard/admin/rag/filters/edit")
+    async def admin_rag_edit_filter_page(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        mode = request.query_params.get("mode", "edit").strip().lower()
+        rule_id = request.query_params.get("rule_id", "").strip()
+        tab = request.query_params.get("tab", "filters").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "filters"
+        store = _store_from_request(request)
+        _, filters_dir, seed_assets_dir = _extra_asset_paths_from_request(request, store)
+
+        if mode == "create":
+            main = _compact_page_head(title="新建消息过滤规则") + render_filter_rule_editor_page(
+                rule=None,
+                markdown_content=default_filter_rule_starter_markdown(),
+                return_tab=safe_tab,
+                create_mode=True,
+            )
+            return _response(
+                _page_frame(
+                    principal=principal,
+                    active="rag",
+                    main=main,
+                    footer="新建过滤规则",
+                    script=RAG_DRAWER_SCRIPT,
+                    extra_css=RAG_DOCS_EXTRA_CSS,
+                    theme=_theme_from_request(request),
+                    current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                    open_case_counts=_open_case_counts(store),
+                ),
+                headers=_RAG_SECURITY_HEADERS,
+            )
+
+        catalog = await asyncio.to_thread(FilterRuleCatalog.from_dir, filters_dir)
+        rule_doc = catalog.get(rule_id)
+        if rule_doc is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+        seed_ids = (
+            frozenset(
+                d.rule_id for d in FilterRuleCatalog.from_dir(seed_assets_dir / "filters").rules
+            )
+            if seed_assets_dir is not None and (seed_assets_dir / "filters").is_dir()
+            else frozenset(d.rule_id for d in FilterRuleCatalog.default().rules)
+        )
+        main = _compact_page_head(title="编辑消息过滤规则") + render_filter_rule_editor_page(
+            rule=rule_doc,
+            markdown_content=rule_doc.raw_markdown,
+            return_tab=safe_tab,
+            create_mode=False,
+            is_seed_rule=(rule_doc.rule_id in seed_ids),
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="编辑过滤规则",
+                script=RAG_DRAWER_SCRIPT,
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=f"/dashboard/admin/rag/filters/edit?rule_id={quote(rule_doc.rule_id, safe='')}&tab={safe_tab}",
+                open_case_counts=_open_case_counts(store),
+            ),
+            headers=_RAG_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/rag/filters/edit")
+    async def admin_rag_edit_filter_submit(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=256 * 1024, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        action = form.get("action", "validate").strip().lower()
+        mode = form.get("mode", "edit").strip().lower()
+        rule_id = form.get("rule_id", "").strip()
+        tab = form.get("tab", "filters").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "filters"
+        markdown_content = form.get("markdown_content", "")
+        skip_regression = form.get("skip_regression", "").strip().lower() in {"1", "true", "on", "yes"}
+
+        store = _store_from_request(request)
+        _, filters_dir, seed_assets_dir = _extra_asset_paths_from_request(request, store)
+        eval_cases_path = _eval_cases_path_from_request(request)
+        responder = _responder_from_request(request)
+
+        def _regression_fn(preview_catalog: FilterRuleCatalog) -> list[dict[str, Any]]:
+            return run_filter_eval_regression(preview_catalog, eval_cases_path=eval_cases_path)
+
+        if action == "toggle":
+            async with filters_lock:
+                await asyncio.to_thread(
+                    ensure_filters_dir_initialized,
+                    filters_dir,
+                    seed_assets_dir=seed_assets_dir,
+                )
+                cur_cat = await asyncio.to_thread(FilterRuleCatalog.from_dir, filters_dir)
+                target_doc = cur_cat.get(rule_id)
+                if target_doc is None:
+                    return _redirect_rag("not-found", tab=safe_tab)
+                use_reg = (not skip_regression) and (target_doc.category in HIGH_RISK_FILTER_CATEGORIES)
+                ok_tog, new_enabled, err_msg = await asyncio.to_thread(
+                    toggle_filter_rule_enabled,
+                    filters_dir,
+                    rule_id,
+                    regression_check_fn=(_regression_fn if use_reg else None),
+                )
+                if not ok_tog:
+                    if "regression_failed" in err_msg:
+                        return _redirect_rag("filter-regression-blocked", tab=safe_tab)
+                    return _redirect_rag("not-found", tab=safe_tab)
+                if responder is not None and hasattr(responder, "reload_filter_rules"):
+                    await asyncio.to_thread(responder.reload_filter_rules)
+            log_info(
+                "rag",
+                "filter_rule.toggled",
+                f"管理员{'启用' if new_enabled else '停用'}过滤规则：{rule_id}",
+                flow_stage="知识与规则 → 切换过滤规则状态",
+                detail={"operator": principal.username, "rule_id": rule_id, "enabled": new_enabled},
+                store=store,
+            )
+            return _redirect_rag(
+                "filter-toggled-on" if new_enabled else "filter-toggled-off",
+                tab=safe_tab,
+            )
+
+        if action == "reset":
+            async with filters_lock:
+                await asyncio.to_thread(
+                    ensure_filters_dir_initialized,
+                    filters_dir,
+                    seed_assets_dir=seed_assets_dir,
+                )
+                written: Path | None = None
+                if seed_assets_dir is not None and (seed_assets_dir / "filters").is_dir():
+                    written = await asyncio.to_thread(
+                        reset_filter_rule_to_default,
+                        filters_dir,
+                        seed_assets_dir / "filters",
+                        rule_id,
+                    )
+                if written is None:
+                    default_doc = FilterRuleCatalog.default().get(rule_id)
+                    if default_doc is not None:
+                        ok_r, _, written = await asyncio.to_thread(
+                            save_filter_rule_markdown,
+                            filters_dir,
+                            default_doc.raw_markdown,
+                            expected_rule_id=default_doc.rule_id,
+                            allow_overwrite=True,
+                        )
+                        if not ok_r:
+                            written = None
+                if written is None:
+                    return _redirect_rag("not-found", tab=safe_tab)
+                if responder is not None and hasattr(responder, "reload_filter_rules"):
+                    await asyncio.to_thread(responder.reload_filter_rules)
+            log_info(
+                "rag",
+                "filter_rule.reset",
+                f"管理员恢复过滤规则为默认配置：{rule_id}",
+                flow_stage="知识与规则 → 恢复过滤规则默认",
+                detail={"operator": principal.username, "rule_id": rule_id},
+                store=store,
+            )
+            return _redirect_rag("filter-reset", tab=safe_tab)
+
+        if action == "delete":
+            async with filters_lock:
+                await asyncio.to_thread(
+                    ensure_filters_dir_initialized,
+                    filters_dir,
+                    seed_assets_dir=seed_assets_dir,
+                )
+                deleted_ok = await asyncio.to_thread(delete_filter_rule_file, filters_dir, rule_id)
+                if not deleted_ok:
+                    return _redirect_rag("not-found", tab=safe_tab)
+                if responder is not None and hasattr(responder, "reload_filter_rules"):
+                    await asyncio.to_thread(responder.reload_filter_rules)
+            log_info(
+                "rag",
+                "filter_rule.deleted",
+                f"管理员移除过滤规则：{rule_id}",
+                flow_stage="知识与规则 → 移除过滤规则",
+                detail={"operator": principal.username, "rule_id": rule_id},
+                store=store,
+            )
+            return _redirect_rag("filter-deleted", tab=safe_tab)
+
+        is_create = mode == "create" or action == "create"
+        cur_catalog = await asyncio.to_thread(FilterRuleCatalog.from_dir, filters_dir)
+        existing_rule = None if is_create else cur_catalog.get(rule_id)
+        if not is_create and existing_rule is None:
+            return _redirect_rag("not-found", tab=safe_tab)
+
+        seed_ids = (
+            frozenset(
+                d.rule_id for d in FilterRuleCatalog.from_dir(seed_assets_dir / "filters").rules
+            )
+            if seed_assets_dir is not None and (seed_assets_dir / "filters").is_dir()
+            else frozenset(d.rule_id for d in FilterRuleCatalog.default().rules)
+        )
+        attempted_save = action in {"save", "create"}
+
+        if attempted_save:
+            async with filters_lock:
+                await asyncio.to_thread(
+                    ensure_filters_dir_initialized,
+                    filters_dir,
+                    seed_assets_dir=seed_assets_dir,
+                )
+                pre_val = await asyncio.to_thread(
+                    validate_filter_rule_markdown,
+                    markdown_content,
+                    expected_rule_id=(None if is_create else existing_rule.rule_id),  # type: ignore[union-attr]
+                    allow_overwrite=(not is_create),
+                )
+                eff_category = pre_val.category or (existing_rule.category if existing_rule else "")
+                should_gate = (not skip_regression) and (
+                    eff_category in HIGH_RISK_FILTER_CATEGORIES
+                    or (existing_rule is not None and existing_rule.category in HIGH_RISK_FILTER_CATEGORIES)
+                )
+                ok_save, validation, _ = await asyncio.to_thread(
+                    save_filter_rule_markdown,
+                    filters_dir,
+                    markdown_content,
+                    expected_rule_id=(None if is_create else existing_rule.rule_id),  # type: ignore[union-attr]
+                    allow_overwrite=(not is_create),
+                    regression_check_fn=(_regression_fn if should_gate else None),
+                )
+                if ok_save:
+                    if responder is not None and hasattr(responder, "reload_filter_rules"):
+                        await asyncio.to_thread(responder.reload_filter_rules)
+                    log_info(
+                        "rag",
+                        "filter_rule.updated",
+                        f"管理员{'新建' if is_create else '更新'}过滤规则：{validation.rule_id}（{validation.title}）",
+                        flow_stage="知识与规则 → 保存过滤规则",
+                        detail={
+                            "operator": principal.username,
+                            "rule_id": validation.rule_id,
+                            "category": validation.category,
+                            "is_create": is_create,
+                            "skip_regression": skip_regression,
+                        },
+                        store=store,
+                    )
+                    return _redirect_rag(
+                        "filter-created" if is_create else "filter-saved",
+                        tab=safe_tab,
+                    )
+            status_code = 422
+        else:
+            existing_ids = {d.rule_id for d in cur_catalog.rules} if is_create else set()
+            validation = await asyncio.to_thread(
+                validate_filter_rule_markdown,
+                markdown_content,
+                expected_rule_id=(None if is_create else existing_rule.rule_id),  # type: ignore[union-attr]
+                existing_ids=existing_ids,
+                allow_overwrite=(not is_create),
+            )
+            if (
+                validation.ok
+                and validation.document is not None
+                and (not skip_regression)
+                and (
+                    validation.category in HIGH_RISK_FILTER_CATEGORIES
+                    or (existing_rule is not None and existing_rule.category in HIGH_RISK_FILTER_CATEGORIES)
+                )
+            ):
+                preview_cat = cur_catalog.with_draft_override(validation.document)
+                reg_fails = await asyncio.to_thread(_regression_fn, preview_cat)
+                if reg_fails:
+                    validation = dataclass_replace(
+                        validation,
+                        ok=False,
+                        errors=validation.errors
+                        + tuple(
+                            f"regression_failed:{f.get('case_id')}:{f.get('reason')}"
+                            for f in reg_fails
+                        ),
+                        regression_failures=tuple(reg_fails),
+                    )
+            status_code = 200 if validation.ok else 422
+
+        page_title = "新建消息过滤规则" if is_create else "编辑消息过滤规则"
+        main = _compact_page_head(title=page_title) + render_filter_rule_editor_page(
+            rule=existing_rule,
+            markdown_content=markdown_content,
+            return_tab=safe_tab,
+            validation=validation,
+            attempted_save=attempted_save,
+            create_mode=is_create,
+            is_seed_rule=(existing_rule is not None and existing_rule.rule_id in seed_ids),
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer=page_title,
+                script=RAG_DRAWER_SCRIPT,
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
+                open_case_counts=_open_case_counts(store),
+            ),
+            status_code=status_code,
+            headers=_RAG_SECURITY_HEADERS,
+        )
+
+    @router.post("/dashboard/admin/rag/filters/test")
+    async def admin_rag_test_filter_message(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+
+        content_type = (request.headers.get("content-type") or "").strip().lower()
+        sample_text = ""
+        draft_markdown = ""
+        msg_type = "text"
+        event = ""
+        tab = "filters"
+        if content_type.startswith("application/json"):
+            raw_chunks = bytearray()
+            async for chunk in request.stream():
+                if len(raw_chunks) + len(chunk) > 256 * 1024:
+                    return _plain_error(413, "payload too large")
+                raw_chunks.extend(chunk)
+            try:
+                parsed_json = json.loads(raw_chunks.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return _plain_error(400, "invalid json payload")
+            if not isinstance(parsed_json, dict):
+                return _plain_error(400, "invalid json payload")
+            sample_text = str(parsed_json.get("sample_text") or parsed_json.get("text") or "")
+            draft_markdown = str(parsed_json.get("draft_markdown") or "")
+            msg_type = str(parsed_json.get("msg_type") or "text").strip() or "text"
+            event = str(parsed_json.get("event") or "").strip()
+            tab = str(parsed_json.get("tab") or "filters").strip().lower()
+        else:
+            form = await _read_form(request, max_bytes=256 * 1024, max_fields=12)
+            if form is None:
+                return _plain_error(400, "invalid form")
+            sample_text = form.get("sample_text") or form.get("text") or ""
+            draft_markdown = form.get("draft_markdown") or ""
+            msg_type = form.get("msg_type", "text").strip() or "text"
+            event = form.get("event", "").strip()
+            tab = form.get("tab", "filters").strip().lower()
+
+        safe_tab = tab if tab in VALID_RAG_TABS else "filters"
+        store = _store_from_request(request)
+        _, filters_dir, seed_assets_dir = _extra_asset_paths_from_request(request, store)
+        responder = _responder_from_request(request)
+        get_cat_fn = getattr(responder, "get_filter_rule_catalog", None) if responder is not None else None
+        if callable(get_cat_fn):
+            active_catalog = await asyncio.to_thread(get_cat_fn)
+        else:
+            active_catalog = await asyncio.to_thread(FilterRuleCatalog.from_dir, filters_dir)
+
+        test_result = await asyncio.to_thread(
+            test_filter_message,
+            sample_text,
+            catalog=active_catalog,
+            draft_markdown=draft_markdown,
+            msg_type=msg_type,
+            event=event,
+        )
+
+        accept_hdr = (request.headers.get("accept") or "").lower()
+        xrw_hdr = (request.headers.get("x-requested-with") or "").lower()
+        if "application/json" in accept_hdr or xrw_hdr == "fetch" or content_type.startswith("application/json"):
+            return JSONResponse(test_result, headers=_SECURITY_HEADERS)
+
+        corpus_dir, dynamic_corpus_dir, dynamic_presets_dir, active_index_dir, _, staged_dir = (
+            _rag_paths_from_request(request, store)
+        )
+        templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
+        manager = _rag_promotion_manager_from_request(request, store)
+        inventory = await asyncio.to_thread(
+            load_rag_document_inventory,
+            corpus_dir=corpus_dir,
+            dynamic_corpus_dir=dynamic_corpus_dir,
+            dynamic_presets_dir=dynamic_presets_dir,
+            index_dir=active_index_dir,
+            staged_dir=staged_dir,
+            templates_dir=templates_dir,
+            filters_dir=filters_dir,
+            seed_assets_dir=seed_assets_dir,
+        )
+        main = _compact_page_head(title="RAG 文档与知识卡片") + render_admin_rag_page(
+            inventory,
+            active_tab=safe_tab,
+            rebuild_status=manager.get_rebuild_status(),
+            filter_test_result=test_result,
+            filter_test_sample=sample_text,
+        )
+        return _response(
+            _page_frame(
+                principal=principal,
+                active="rag",
+                main=main,
+                footer="RAG 文档库",
+                script=RAG_DRAWER_SCRIPT,
+                extra_css=RAG_DOCS_EXTRA_CSS,
+                theme=_theme_from_request(request),
+                current_path=f"/dashboard/admin/rag?tab={safe_tab}",
+                open_case_counts=_open_case_counts(store),
+            ),
+            headers=_RAG_SECURITY_HEADERS,
         )
 
     @router.get("/dashboard/admin/monitor")
@@ -7571,6 +9439,38 @@ def create_dashboard_router(
 
         responder = _responder_from_request(request)
         if target_kind in EDITABLE_BUILTIN_TEMPLATE_IDS:
+            templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
+            if _templates_dir_active_for_presets(request, templates_dir):
+                async with templates_lock:
+                    cur_tpl_cat = await asyncio.to_thread(TemplateCatalog.from_dir, templates_dir)
+                    existing_tpl = cur_tpl_cat.get(target_kind)
+                    spec = SYSTEM_TEMPLATE_MAP.get(target_kind)
+                    title = (
+                        existing_tpl.title
+                        if existing_tpl is not None
+                        else (spec.title if spec is not None else target_kind)
+                    )
+                    description = (
+                        existing_tpl.description
+                        if existing_tpl is not None
+                        else (spec.description if spec is not None else "")
+                    )
+                    try:
+                        await asyncio.to_thread(
+                            write_template_file,
+                            templates_dir,
+                            template_id=target_kind,
+                            title=title,
+                            body=body,
+                            slot=target_kind,
+                            required=True,
+                            enabled=True,
+                            description=description,
+                        )
+                    except ValueError:
+                        return _redirect_learned(ret_query, "invalid")
+                    if responder is not None and hasattr(responder, "reload_templates"):
+                        await asyncio.to_thread(responder.reload_templates)
             try:
                 await asyncio.to_thread(
                     store.set_builtin_template_override,
@@ -7620,7 +9520,8 @@ def create_dashboard_router(
                         applicability=applicability,
                         body=body,
                     )
-                    await asyncio.to_thread(PresetCatalog.from_corpus_dirs, corpus_dir, dynamic_dir)
+                    eff_sp, eff_dp = resolve_active_presets_dirs(corpus_dir, dynamic_dir)
+                    await asyncio.to_thread(PresetCatalog.from_corpus_dirs, eff_sp, eff_dp)
                     if responder is not None and hasattr(responder, "reload_presets"):
                         await asyncio.to_thread(responder.reload_presets)
                 except (ValueError, OSError) as exc:
@@ -7662,8 +9563,18 @@ def create_dashboard_router(
             return _redirect_learned(ret_query, "invalid")
         if target_kind not in EDITABLE_BUILTIN_TEMPLATE_IDS:
             return _redirect_learned(ret_query, "invalid")
-        await asyncio.to_thread(store.reset_builtin_template_override, target_kind)
         responder = _responder_from_request(request)
+        templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
+        if _templates_dir_active_for_presets(request, templates_dir):
+            async with templates_lock:
+                await asyncio.to_thread(
+                    reset_system_template_to_default,
+                    templates_dir,
+                    target_kind,
+                )
+                if responder is not None and hasattr(responder, "reload_templates"):
+                    await asyncio.to_thread(responder.reload_templates)
+        await asyncio.to_thread(store.reset_builtin_template_override, target_kind)
         if responder is not None and hasattr(responder, "reload_builtin_templates"):
             await asyncio.to_thread(responder.reload_builtin_templates)
         return _redirect_learned(ret_query, "tpl-reset")
@@ -8605,7 +10516,25 @@ def create_dashboard_router(
             extra_css = _LEARNED_EXTRA_CSS
             summary = await asyncio.to_thread(store.learned_rules_summary)
             learned_candidate_count = int(summary.get("candidate", 0))
-            builtin_overrides = await asyncio.to_thread(store.get_builtin_template_overrides)
+            builtin_overrides = dict(await asyncio.to_thread(store.get_builtin_template_overrides))
+            templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
+            responder = _responder_from_request(request)
+            get_tpl_cat_fn = getattr(responder, "get_template_catalog", None) if responder is not None else None
+            if callable(get_tpl_cat_fn) or _templates_dir_active_for_presets(request, templates_dir):
+                tpl_cat = (
+                    await asyncio.to_thread(get_tpl_cat_fn)
+                    if callable(get_tpl_cat_fn)
+                    else await asyncio.to_thread(TemplateCatalog.from_dir, templates_dir)
+                )
+                if tpl_cat is not None:
+                    for tid in EDITABLE_BUILTIN_TEMPLATE_IDS:
+                        tdoc = tpl_cat.get(tid)
+                        if tdoc is None:
+                            continue
+                        if tdoc.is_modified_from_default:
+                            builtin_overrides[tid] = tdoc.body
+                        elif templates_dir.is_dir():
+                            builtin_overrides.pop(tid, None)
             templates = build_target_template_registry(
                 catalog,
                 builtin_overrides=builtin_overrides,
@@ -8651,6 +10580,7 @@ def create_dashboard_router(
                     base_url="/dashboard/presets",
                     embedded_tab=tab,
                     show_cli_tip=principal.is_admin,
+                    show_markdown_edit_links=principal.is_admin,
                 )
                 if tab == "active":
                     active_override_html = rendered_lexicon
