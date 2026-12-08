@@ -22,11 +22,12 @@ flowchart TD
     T1A -->|未命中| T1B{"Tier 1b：决策模型路由<br/>含活跃工单续接判定"}
     T1B -->|same_case_followup| APP([追加工单或重开 72h 内已结工单])
     T1B -->|same_case_ack| ACK([自动结案 / 静默确认])
-    T1B -->|greeting / vague_complaint / unknown| DIRECT[直返对应引导语，不建单]
-    T1B -->|emergency| EMG
-    T1B -->|preset 命中且置信度达标| M
-    T1B -->|staff_action| FBK[先建 staff_todo + 兜底模板]
-    T1B -->|public_qa 无预设 / 超时降级| T2{"Tier 2：0.* 向量检索 RAG"}
+    T1B -->|feedback 且置信度达标| FB
+    T1B -->|greeting / vague_complaint / unknown 且置信度达标| DIRECT[直返对应引导语，不建单]
+    T1B -->|emergency 且置信度达标| EMG
+    T1B -->|preset 命中且双置信度达标| M
+    T1B -->|staff_action / emergency 或 clarify 低置信降级| FBK[先建 staff_todo + 兜底模板]
+    T1B -->|public_qa 无预设 / 低置信直返 / 超时降级| T2{"Tier 2：0.* 向量检索 RAG"}
 
     T2 -->|充分依据| LEN{"字数 > 220?"}
     LEN -->|否| M
@@ -66,10 +67,13 @@ flowchart TD
 
 ### Tier 1 与 Tier 2 分流
 - **Tier 1a（`1.*` 精确别名）**：合并加载静态 `rag-poc/corpus/` 与动态 `/var/lib/private/wechat-relay/presets/`（同 `preset_id` 动态优先）。对问题与 `aliases` 执行对称归一化（`NFKC`、空白折叠、去句末标点、大小写折叠），命中即直返正文。
-- **Tier 1b（决策路由）**：主选 `/v1/systemone`，故障时按 `models.json` 自动回退 `openai_chat` / `openai_responses` 结构化 JSON（见 [model-config.md](model-config.md)）。单次判定 `route`（`public_qa` / `clarify` / `staff_action` / `emergency` / `greeting` / `vague_complaint` / `unknown`）、`preset_id` 与 `case_relation`：
-  - `preset_id` 置信度 `>= SUPPORT_PRESET_MIN_CONFIDENCE`（默认 `0.65`）直返 `1.*` 正文；
-  - `greeting` / `vague_complaint` / `unknown` 直返对应模板，**不建工单**；
-  - `emergency` 下发热线并建 `emergency` 工单；`staff_action` 先建 `staff_todo` 再发兜底模板。
+- **Tier 1b（决策路由）**：主选 `/v1/systemone`，故障时按 `models.json` 自动回退 `openai_chat` / `openai_responses` 结构化 JSON（见 [model-config.md](model-config.md)）。单次判定 `route`（`public_qa` / `clarify` / `staff_action` / `emergency` / `feedback` / `greeting` / `vague_complaint` / `unknown`）、`preset_id` 与 `case_relation`，并对各 AI 路由实施分级 `route_confidence` 门控（备用无置信度模型 `confidence=None` 透传放行）：
+  - `public_qa` 命中 `preset_id` 须同时满足 `route >= SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE`（默认 `0.60`）且 `preset >= SUPPORT_PRESET_MIN_CONFIDENCE`（默认 `0.65`）方直返 `1.*` 正文，否则降级 Tier 2；
+  - `feedback` 须 `>= SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE`（默认 `0.60`），识别非显式关键词的口语改进建议或表扬并直写 `feedback_records` 与回执，不达标降级 Tier 2；
+  - `greeting` / `vague_complaint` / `unknown` 须 `>= SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE`（默认 `0.65`）方直返对应模板且**不建工单**，低置信度降级 Tier 2；
+  - `clarify` 须 `>= SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE`（默认 `0.40`），低置信度降级 `staff_action`；
+  - `emergency` 须 `>= SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE`（默认 `0.35`）下发热线并建 `emergency` 工单，低置信度降级普通 `staff_todo`（绝不吞掉消息）；`staff_action` 无高阈值拦截，先建 `staff_todo` 再发兜底模板。
+  - `triage_runs.decision_confidence` 对非预设路由统一记录 `route_confidence`（修复原记录 `preset_ans.confidence` 的偏差）。
 - **Tier 2（仅 `0.*` 公开语料 RAG）**：仅收录 `0.` 前缀文档（含静态语料与动态叠加层），提取 `source` 并剥离 YAML，按 `MarkdownNodeParser` + `SentenceSplitter(512, 80)` 分块，默认 `top_k=4`、`min_score=0.2`。
   - 剔除模型生成的裸链，严格依据命中节点元数据核对出处；超过 `220` 字时返回简短结论 + `具体请参考 {source} 下的「{section_title}」节。`
   - 支持 `emergency` 出口（`tier2_emergency`）；每个问题最多澄清 `1` 次（状态有效 30 分钟），超限转人工兜底。

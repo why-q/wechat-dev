@@ -796,13 +796,16 @@ def _render_staff_replies(row: Mapping[str, object]) -> str:
             )
         else:
             parts.append(f'<p class="inbox-reply-log">{prefix}（{escape_html(who)}）：{escape_html(content)}</p>')
-    return "".join(parts)
+    if not parts:
+        return ""
+    return f'<div class="inbox-remediation-actions">{"".join(parts)}</div>'
 
 
 def _render_inbox_reply_control(
     row: Mapping[str, object],
     *,
     can_draft_preset: bool,
+    quick_templates: Sequence[tuple[str, str]] = (),
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
@@ -841,6 +844,19 @@ def _render_inbox_reply_control(
             if can_draft_preset
             else ""
         )
+        tpl_bar_html = ""
+        if quick_templates:
+            tpl_opts = ['<option value="">选择常用模板填入…</option>']
+            for tpl_label, tpl_body in quick_templates:
+                tpl_opts.append(
+                    f'<option value="{escape_html(tpl_body)}">{escape_html(tpl_label)}</option>'
+                )
+            tpl_bar_html = (
+                '<div class="inbox-template-bar">'
+                f'<select class="form-control" data-template-select="1" aria-label="快捷模板">{"".join(tpl_opts)}</select>'
+                '<button class="button button--quiet button--xs" type="button" data-fill-template="1">填入回复框</button>'
+                "</div>"
+            )
         return (
             '<details class="inbox-reply-details">'
             f"<summary>{escape_html(summary_text)}</summary>"
@@ -849,6 +865,7 @@ def _render_inbox_reply_control(
             'data-pending-immediate="1" data-pending-title="正在发送微信回复" '
             'data-pending-desc="正在向微信服务器发送回复内容（含图片上传），请稍候…">'
             f"{state_inputs}"
+            f"{tpl_bar_html}"
             f"{render_reply_composer_html(placeholder='输入要直接发送给读者的微信回复（最多 600 字），也可直接粘贴截图', submit_label='发送微信回复', draft_hint_html=hint_html)}"
             "</form>"
             "</details>"
@@ -902,6 +919,73 @@ def _render_inbox_ignore_control(
     )
 
 
+def _render_inbox_remediation_controls(
+    row: Mapping[str, object],
+    *,
+    can_manage: bool,
+    can_reply: bool,
+    is_text_eligible: bool,
+    active_view: str,
+    show_closed: bool,
+    hide_auto_replied: bool = False,
+    page_size: int = PAGE_SIZE,
+    inbox_page: int = 1,
+    cases_page: int = 1,
+    closed_page: int = 1,
+) -> str:
+    seq = _safe_int(row.get("seq"), 0)
+    if seq <= 0 or not is_text_eligible:
+        return ""
+    raw_fb_id = row.get("feedback_id")
+    fb_id = _safe_int(raw_fb_id, 0) if raw_fb_id is not None else 0
+    raw_case_id = row.get("staff_case_id")
+    case_id = _safe_int(raw_case_id, 0) if raw_case_id is not None else 0
+    parts: list[str] = []
+    if fb_id > 0:
+        parts.append(f'<span class="badge good">已入反馈 #{fb_id}</span>')
+    if can_manage:
+        state_inputs = _inbox_form_state_inputs(
+            active_view=active_view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            page_size=page_size,
+            inbox_page=inbox_page,
+            cases_page=cases_page,
+            closed_page=closed_page,
+        )
+        if fb_id <= 0:
+            raw_quota = row.get("reply_quota")
+            quota = raw_quota if isinstance(raw_quota, Mapping) else {}
+            quota_can_reply = bool(quota.get("can_reply", False))
+            receipt_html = (
+                '<label class="inbox-receipt-check">'
+                '<input type="checkbox" name="send_receipt" value="yes"> 同时补发反馈回执'
+                "</label>"
+                if (can_reply and quota_can_reply)
+                else ""
+            )
+            parts.append(
+                '<details class="inbox-action-details">'
+                '<summary class="button button--quiet button--xs">转入反馈</summary>'
+                f'<form class="inbox-feedback-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-feedback">'
+                f"{state_inputs}"
+                f"{receipt_html}"
+                '<button class="button button--xs" type="submit">确认转入</button>'
+                "</form>"
+                "</details>"
+            )
+        if case_id <= 0:
+            parts.append(
+                f'<form class="inbox-ignore-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-staff">'
+                f"{state_inputs}"
+                '<button class="button button--quiet button--xs" type="submit">转人工工单</button>'
+                "</form>"
+            )
+    if not parts:
+        return ""
+    return f'<div class="inbox-remediation-actions">{"".join(parts)}</div>'
+
+
 def render_inbox(
     store: SupportStore,
     *,
@@ -913,6 +997,7 @@ def render_inbox(
     can_reply: bool = False,
     can_ignore: bool = False,
     can_draft_preset: bool = False,
+    quick_templates: Sequence[tuple[str, str]] = (),
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
@@ -1071,6 +1156,7 @@ def render_inbox(
             _render_inbox_reply_control(
                 row,
                 can_draft_preset=can_draft_preset,
+                quick_templates=quick_templates,
                 active_view=view,
                 show_closed=show_closed,
                 hide_auto_replied=hide_auto_replied,
@@ -1081,6 +1167,25 @@ def render_inbox(
             )
             if can_reply
             else ""
+        )
+        is_text_eligible = (
+            (not msg_type or msg_type == "text")
+            and category != "gray_enroll"
+            and bool(raw_content)
+            and not is_sticker_placeholder
+        )
+        remediation_html = _render_inbox_remediation_controls(
+            row,
+            can_manage=can_ignore,
+            can_reply=can_reply,
+            is_text_eligible=is_text_eligible,
+            active_view=view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            page_size=safe_size,
+            inbox_page=current_page,
+            cases_page=cases_page,
+            closed_page=closed_page,
         )
 
         seq = _safe_int(row.get("seq"), 0)
@@ -1160,6 +1265,7 @@ def render_inbox(
             f"{ignore_control_html}"
             f"{reply_control_html}"
             f"{auto_replies_html}"
+            f"{remediation_html}"
             "</li>"
         )
 

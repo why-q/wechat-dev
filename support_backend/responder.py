@@ -14,7 +14,12 @@ from .assets_migration import resolve_active_presets_dirs
 from .db import DEFAULT_AUTO_CLOSE_REPLIED_SECONDS, FlushOutcome, SupportStore
 from .decision_client import DecisionClientError, SystemOneClient
 from .filter_rules import FilterRuleCatalog
-from .filters import EMERGENCY_CONTACT_REPLY, GREETING_REPLY, default_same_case_matcher
+from .filters import (
+    EMERGENCY_CONTACT_REPLY,
+    FEEDBACK_RECEIVED_REPLY,
+    GREETING_REPLY,
+    default_same_case_matcher,
+)
 from .knowledge import (
     DEFAULT_LONG_ANSWER_CHARS,
     DEFAULT_MIN_SCORE,
@@ -74,7 +79,16 @@ VAGUE_COMPLAINT_REPLY = (
 )
 
 _VALID_DECISION_ROUTES = frozenset(
-    {"emergency", "public_qa", "clarify", "staff_action", "greeting", "vague_complaint", "unknown"}
+    {
+        "emergency",
+        "public_qa",
+        "clarify",
+        "staff_action",
+        "feedback",
+        "greeting",
+        "vague_complaint",
+        "unknown",
+    }
 )
 
 REOPENED_CASE_FOLLOWUP_REPLY = (
@@ -90,6 +104,11 @@ _DEFAULT_CLARIFY_PROMPT = (
 
 DEFAULT_PRESET_MIN_CONFIDENCE = 0.65
 DEFAULT_CASE_RELATION_MIN_CONFIDENCE = 0.65
+DEFAULT_ROUTE_DIRECT_MIN_CONFIDENCE = 0.65
+DEFAULT_ROUTE_FEEDBACK_MIN_CONFIDENCE = 0.60
+DEFAULT_ROUTE_PRESET_MIN_CONFIDENCE = 0.60
+DEFAULT_ROUTE_CLARIFY_MIN_CONFIDENCE = 0.40
+DEFAULT_ROUTE_EMERGENCY_MIN_CONFIDENCE = 0.35
 DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS = DEFAULT_AUTO_CLOSE_REPLIED_SECONDS
 DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS = 72 * 3600.0
 
@@ -125,6 +144,7 @@ class TriagePlan:
     target_staff_case_id: int | None = None
     append_to_staff_case: bool = False
     close_case_on_ack: bool = False
+    record_feedback: bool = False
     allow_closed_case_reopen: bool = True
     decision_error_code: str = ""
     tier2_error_code: str = ""
@@ -147,6 +167,11 @@ class SupportResponder:
         clarify_generator: ClarifyGeneratorFn | None = None,
         preset_min_confidence: float = DEFAULT_PRESET_MIN_CONFIDENCE,
         case_relation_min_confidence: float = DEFAULT_CASE_RELATION_MIN_CONFIDENCE,
+        route_direct_min_confidence: float = DEFAULT_ROUTE_DIRECT_MIN_CONFIDENCE,
+        route_feedback_min_confidence: float = DEFAULT_ROUTE_FEEDBACK_MIN_CONFIDENCE,
+        route_preset_min_confidence: float = DEFAULT_ROUTE_PRESET_MIN_CONFIDENCE,
+        route_clarify_min_confidence: float = DEFAULT_ROUTE_CLARIFY_MIN_CONFIDENCE,
+        route_emergency_min_confidence: float = DEFAULT_ROUTE_EMERGENCY_MIN_CONFIDENCE,
         replied_continuity_window_seconds: float = DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS,
         closed_reopen_window_seconds: float = DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
         clarify_ttl_seconds: float = 1800.0,
@@ -183,6 +208,11 @@ class SupportResponder:
         self.clarify_generator = clarify_generator
         self.preset_min_confidence = float(preset_min_confidence)
         self.case_relation_min_confidence = float(case_relation_min_confidence)
+        self.route_direct_min_confidence = float(route_direct_min_confidence)
+        self.route_feedback_min_confidence = float(route_feedback_min_confidence)
+        self.route_preset_min_confidence = float(route_preset_min_confidence)
+        self.route_clarify_min_confidence = float(route_clarify_min_confidence)
+        self.route_emergency_min_confidence = float(route_emergency_min_confidence)
         self.replied_continuity_window_seconds = float(replied_continuity_window_seconds)
         self.closed_reopen_window_seconds = float(closed_reopen_window_seconds)
         self.clarify_ttl_seconds = float(clarify_ttl_seconds)
@@ -490,6 +520,10 @@ class SupportResponder:
             return rule.rule_id if rule is not None else None
         return None
 
+    @staticmethod
+    def _route_conf_ok(conf: float | None, threshold: float) -> bool:
+        return conf is None or float(conf) >= float(threshold)
+
     def _fallback_plan(
         self,
         *,
@@ -744,6 +778,12 @@ class SupportResponder:
                     dest = "工单追问跟进"
                 elif decision_route == "staff_action":
                     dest = "人工待办"
+                elif decision_route == "feedback":
+                    dest = "意见反馈"
+                elif decision_route == "greeting":
+                    dest = "读者问候"
+                elif decision_route == "vague_complaint":
+                    dest = "模糊抱怨"
                 elif decision_route == "clarify":
                     dest = "单轮澄清"
                 elif decision_route == "unknown":
@@ -837,7 +877,39 @@ class SupportResponder:
                     extra={"_runtime_log_recorded": True},
                 )
 
+        effective_route_conf = route_confidence if route_confidence is not None else decision_confidence
+
         if decision_route == "emergency":
+            if not self._route_conf_ok(route_confidence, self.route_emergency_min_confidence):
+                log_warning(
+                    "responder",
+                    "tier1b.low_confidence_degraded",
+                    f"Tier 1b 紧急路由置信度过低（{route_confidence:.3f} < {self.route_emergency_min_confidence:.2f}），降级普通人工待办（batch #{batch_id}）",
+                    flow_stage="Tier 1b 低置信度 → 降级人工待办",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail={
+                        "decision_route": decision_route,
+                        "route_confidence": route_confidence,
+                        "threshold": self.route_emergency_min_confidence,
+                        "fallback_stage": "decision_staff",
+                    },
+                    store=self.store,
+                )
+                return self._fallback_plan(
+                    stage_path="decision_staff",
+                    trigger_kind="fallback_staff",
+                    clarified_already=clarified_already,
+                    combined_question=combined_question,
+                    decision_route=decision_route,
+                    decision_preset_id=decision_preset_id,
+                    decision_confidence=effective_route_conf,
+                    decision_duration_ms=decision_duration_ms,
+                    create_staff_todo=True,
+                    allow_closed_case_reopen=False,
+                    route_confidence=route_confidence,
+                    decision_has_active_case=(active_case is not None),
+                )
             log_info(
                 "responder",
                 "triage.routed",
@@ -856,14 +928,14 @@ class SupportResponder:
                 trigger_kind="emergency",
                 decision_route=decision_route,
                 decision_preset_id=decision_preset_id,
-                decision_confidence=(
-                    route_confidence if route_confidence is not None else decision_confidence
-                ),
+                decision_confidence=effective_route_conf,
                 decision_duration_ms=decision_duration_ms,
                 consume_clarification=clarified_already,
                 create_staff_todo=True,
                 staff_summary=combined_question[:120],
                 staff_case_kind="emergency",
+                route_confidence=route_confidence,
+                decision_has_active_case=(active_case is not None),
             )
 
         rel_conf_ok = (
@@ -1013,97 +1085,214 @@ class SupportResponder:
                 combined_question=combined_question,
                 decision_route=decision_route,
                 decision_preset_id=decision_preset_id,
-                decision_confidence=decision_confidence,
+                decision_confidence=effective_route_conf,
                 decision_duration_ms=decision_duration_ms,
                 create_staff_todo=True,
                 allow_closed_case_reopen=allow_closed_case_reopen,
+                route_confidence=route_confidence,
+                decision_has_active_case=(active_case is not None),
+            )
+
+        if decision_route == "feedback":
+            if self._route_conf_ok(route_confidence, self.route_feedback_min_confidence):
+                log_info(
+                    "responder",
+                    "triage.routed",
+                    f"智能分诊判定为读者意见反馈，准备登记并下发回执（batch #{batch_id}）",
+                    flow_stage="智能分诊 → 意见反馈登记",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail={"stage_path": "decision_feedback", "decision_route": decision_route},
+                    store=self.store,
+                )
+                return TriagePlan(
+                    stage_path="decision_feedback",
+                    clarified_already=clarified_already,
+                    combined_question=combined_question,
+                    reply_text=self.get_builtin_reply("feedback") or FEEDBACK_RECEIVED_REPLY,
+                    trigger_kind="feedback",
+                    decision_route=decision_route,
+                    decision_preset_id=decision_preset_id,
+                    decision_confidence=effective_route_conf,
+                    decision_duration_ms=decision_duration_ms,
+                    consume_clarification=clarified_already,
+                    record_feedback=True,
+                    route_confidence=route_confidence,
+                    decision_has_active_case=(active_case is not None),
+                )
+            log_warning(
+                "responder",
+                "tier1b.low_confidence_degraded",
+                f"Tier 1b 意见反馈置信度不足（{route_confidence:.3f} < {self.route_feedback_min_confidence:.2f}），降级 Tier 2（batch #{batch_id}）",
+                flow_stage="Tier 1b 低置信度 → 降级 Tier 2",
+                seq=source_seq,
+                batch_id=batch_id,
+                detail={
+                    "decision_route": decision_route,
+                    "route_confidence": route_confidence,
+                    "threshold": self.route_feedback_min_confidence,
+                    "fallback_stage": "tier2",
+                },
+                store=self.store,
             )
 
         if decision_route == "greeting":
-            log_info(
+            if self._route_conf_ok(route_confidence, self.route_direct_min_confidence):
+                log_info(
+                    "responder",
+                    "triage.routed",
+                    f"智能分诊判定为读者问候，下发欢迎引导（batch #{batch_id}）",
+                    flow_stage="智能分诊 → 问候回复",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail={"stage_path": "decision_greeting", "decision_route": decision_route},
+                    store=self.store,
+                )
+                return self._fallback_plan(
+                    stage_path="decision_greeting",
+                    trigger_kind="greeting",
+                    clarified_already=clarified_already,
+                    combined_question=combined_question,
+                    decision_route=decision_route,
+                    decision_preset_id=decision_preset_id,
+                    decision_confidence=effective_route_conf,
+                    decision_duration_ms=decision_duration_ms,
+                    create_staff_todo=False,
+                    reply_text=self.get_builtin_reply("greeting") or GREETING_REPLY,
+                    route_confidence=route_confidence,
+                    decision_has_active_case=(active_case is not None),
+                )
+            log_warning(
                 "responder",
-                "triage.routed",
-                f"智能分诊判定为读者问候，下发欢迎引导（batch #{batch_id}）",
-                flow_stage="智能分诊 → 问候回复",
+                "tier1b.low_confidence_degraded",
+                f"Tier 1b 问候路由置信度不足（{route_confidence:.3f} < {self.route_direct_min_confidence:.2f}），降级 Tier 2（batch #{batch_id}）",
+                flow_stage="Tier 1b 低置信度 → 降级 Tier 2",
                 seq=source_seq,
                 batch_id=batch_id,
-                detail={"stage_path": "decision_greeting", "decision_route": decision_route},
+                detail={
+                    "decision_route": decision_route,
+                    "route_confidence": route_confidence,
+                    "threshold": self.route_direct_min_confidence,
+                    "fallback_stage": "tier2",
+                },
                 store=self.store,
-            )
-            return self._fallback_plan(
-                stage_path="decision_greeting",
-                trigger_kind="greeting",
-                clarified_already=clarified_already,
-                combined_question=combined_question,
-                decision_route=decision_route,
-                decision_preset_id=decision_preset_id,
-                decision_confidence=(
-                    route_confidence if route_confidence is not None else decision_confidence
-                ),
-                decision_duration_ms=decision_duration_ms,
-                create_staff_todo=False,
-                reply_text=self.get_builtin_reply("greeting") or GREETING_REPLY,
-                route_confidence=route_confidence,
-                decision_has_active_case=(active_case is not None),
             )
 
         if decision_route == "vague_complaint":
-            log_info(
+            if self._route_conf_ok(route_confidence, self.route_direct_min_confidence):
+                log_info(
+                    "responder",
+                    "triage.routed",
+                    f"智能分诊判定为模糊抱怨，下发反馈引导模板（batch #{batch_id}）",
+                    flow_stage="智能分诊 → 模糊抱怨引导回复",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail={"stage_path": "decision_vague_complaint", "decision_route": decision_route},
+                    store=self.store,
+                )
+                return self._fallback_plan(
+                    stage_path="decision_vague_complaint",
+                    trigger_kind="vague_complaint",
+                    clarified_already=clarified_already,
+                    combined_question=combined_question,
+                    decision_route=decision_route,
+                    decision_preset_id=decision_preset_id,
+                    decision_confidence=effective_route_conf,
+                    decision_duration_ms=decision_duration_ms,
+                    create_staff_todo=False,
+                    reply_text=self.get_builtin_reply("vague_complaint") or VAGUE_COMPLAINT_REPLY,
+                    route_confidence=route_confidence,
+                    decision_has_active_case=(active_case is not None),
+                )
+            log_warning(
                 "responder",
-                "triage.routed",
-                f"智能分诊判定为模糊抱怨，下发反馈引导模板（batch #{batch_id}）",
-                flow_stage="智能分诊 → 模糊抱怨引导回复",
+                "tier1b.low_confidence_degraded",
+                f"Tier 1b 模糊抱怨置信度不足（{route_confidence:.3f} < {self.route_direct_min_confidence:.2f}），降级 Tier 2（batch #{batch_id}）",
+                flow_stage="Tier 1b 低置信度 → 降级 Tier 2",
                 seq=source_seq,
                 batch_id=batch_id,
-                detail={"stage_path": "decision_vague_complaint", "decision_route": decision_route},
+                detail={
+                    "decision_route": decision_route,
+                    "route_confidence": route_confidence,
+                    "threshold": self.route_direct_min_confidence,
+                    "fallback_stage": "tier2",
+                },
                 store=self.store,
-            )
-            return self._fallback_plan(
-                stage_path="decision_vague_complaint",
-                trigger_kind="vague_complaint",
-                clarified_already=clarified_already,
-                combined_question=combined_question,
-                decision_route=decision_route,
-                decision_preset_id=decision_preset_id,
-                decision_confidence=(
-                    route_confidence if route_confidence is not None else decision_confidence
-                ),
-                decision_duration_ms=decision_duration_ms,
-                create_staff_todo=False,
-                reply_text=self.get_builtin_reply("vague_complaint") or VAGUE_COMPLAINT_REPLY,
-                route_confidence=route_confidence,
-                decision_has_active_case=(active_case is not None),
             )
 
         if decision_route == "unknown":
-            log_info(
+            if self._route_conf_ok(route_confidence, self.route_direct_min_confidence):
+                log_info(
+                    "responder",
+                    "triage.routed",
+                    f"智能分诊判定超出馆内咨询范围，下发引导模板（batch #{batch_id}）",
+                    flow_stage="智能分诊 → 超出服务范围回复",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail={"stage_path": "decision_unknown_fallback", "decision_route": decision_route},
+                    store=self.store,
+                )
+                return self._fallback_plan(
+                    stage_path="decision_unknown_fallback",
+                    trigger_kind="fallback_unknown",
+                    clarified_already=clarified_already,
+                    combined_question=combined_question,
+                    decision_route=decision_route,
+                    decision_preset_id=decision_preset_id,
+                    decision_confidence=effective_route_conf,
+                    decision_duration_ms=decision_duration_ms,
+                    create_staff_todo=False,
+                    reply_text=self.get_builtin_reply("unknown") or UNKNOWN_SCOPE_TEMPLATE_REPLY,
+                    route_confidence=route_confidence,
+                    decision_has_active_case=(active_case is not None),
+                )
+            log_warning(
                 "responder",
-                "triage.routed",
-                f"智能分诊判定超出馆内咨询范围，下发引导模板（batch #{batch_id}）",
-                flow_stage="智能分诊 → 超出服务范围回复",
+                "tier1b.low_confidence_degraded",
+                f"Tier 1b 超范围置信度不足（{route_confidence:.3f} < {self.route_direct_min_confidence:.2f}），降级 Tier 2（batch #{batch_id}）",
+                flow_stage="Tier 1b 低置信度 → 降级 Tier 2",
                 seq=source_seq,
                 batch_id=batch_id,
-                detail={"stage_path": "decision_unknown_fallback", "decision_route": decision_route},
+                detail={
+                    "decision_route": decision_route,
+                    "route_confidence": route_confidence,
+                    "threshold": self.route_direct_min_confidence,
+                    "fallback_stage": "tier2",
+                },
                 store=self.store,
-            )
-            return self._fallback_plan(
-                stage_path="decision_unknown_fallback",
-                trigger_kind="fallback_unknown",
-                clarified_already=clarified_already,
-                combined_question=combined_question,
-                decision_route=decision_route,
-                decision_preset_id=decision_preset_id,
-                decision_confidence=(
-                    route_confidence if route_confidence is not None else decision_confidence
-                ),
-                decision_duration_ms=decision_duration_ms,
-                create_staff_todo=False,
-                reply_text=self.get_builtin_reply("unknown") or UNKNOWN_SCOPE_TEMPLATE_REPLY,
-                route_confidence=route_confidence,
-                decision_has_active_case=(active_case is not None),
             )
 
         if decision_route == "clarify":
+            if not self._route_conf_ok(route_confidence, self.route_clarify_min_confidence):
+                log_warning(
+                    "responder",
+                    "tier1b.low_confidence_degraded",
+                    f"Tier 1b 澄清路由置信度不足（{route_confidence:.3f} < {self.route_clarify_min_confidence:.2f}），降级人工待办（batch #{batch_id}）",
+                    flow_stage="Tier 1b 低置信度 → 降级人工待办",
+                    seq=source_seq,
+                    batch_id=batch_id,
+                    detail={
+                        "decision_route": decision_route,
+                        "route_confidence": route_confidence,
+                        "threshold": self.route_clarify_min_confidence,
+                        "fallback_stage": "decision_staff",
+                    },
+                    store=self.store,
+                )
+                return self._fallback_plan(
+                    stage_path="decision_staff",
+                    trigger_kind="fallback_staff",
+                    clarified_already=clarified_already,
+                    combined_question=combined_question,
+                    decision_route=decision_route,
+                    decision_preset_id=decision_preset_id,
+                    decision_confidence=effective_route_conf,
+                    decision_duration_ms=decision_duration_ms,
+                    create_staff_todo=True,
+                    allow_closed_case_reopen=allow_closed_case_reopen,
+                    route_confidence=route_confidence,
+                    decision_has_active_case=(active_case is not None),
+                )
             if clarified_already:
                 log_info(
                     "responder",
@@ -1122,10 +1311,12 @@ class SupportResponder:
                     combined_question=combined_question,
                     decision_route=decision_route,
                     decision_preset_id=decision_preset_id,
-                    decision_confidence=decision_confidence,
+                    decision_confidence=effective_route_conf,
                     decision_duration_ms=decision_duration_ms,
                     create_staff_todo=True,
                     allow_closed_case_reopen=allow_closed_case_reopen,
+                    route_confidence=route_confidence,
+                    decision_has_active_case=(active_case is not None),
                 )
             if reader_id and allow_closed_case_reopen:
                 recent_match = await asyncio.to_thread(
@@ -1154,9 +1345,11 @@ class SupportResponder:
                         combined_question=combined_question,
                         decision_route=decision_route,
                         decision_preset_id=decision_preset_id,
-                        decision_confidence=decision_confidence,
+                        decision_confidence=effective_route_conf,
                         decision_duration_ms=decision_duration_ms,
                         create_staff_todo=True,
+                        route_confidence=route_confidence,
+                        decision_has_active_case=(active_case is not None),
                     )
             clarify_q = await self._generate_clarify_question(combined_question)
             log_info(
@@ -1177,18 +1370,21 @@ class SupportResponder:
                 trigger_kind="clarify",
                 decision_route=decision_route,
                 decision_preset_id=decision_preset_id,
-                decision_confidence=decision_confidence,
+                decision_confidence=effective_route_conf,
                 decision_duration_ms=decision_duration_ms,
                 set_clarification_prompt=clarify_q,
                 allow_closed_case_reopen=allow_closed_case_reopen,
+                route_confidence=route_confidence,
+                decision_has_active_case=(active_case is not None),
             )
 
         if decision_route == "public_qa" and decision_preset_id and decision_preset_id != "none":
             chosen_preset = preset_catalog.get_by_id(decision_preset_id)
+            route_ok = self._route_conf_ok(route_confidence, self.route_preset_min_confidence)
             confidence_ok = (
                 decision_confidence is None or decision_confidence >= self.preset_min_confidence
             )
-            if chosen_preset is not None and confidence_ok:
+            if chosen_preset is not None and route_ok and confidence_ok:
                 log_info(
                     "responder",
                     "triage.routed",
@@ -1200,6 +1396,7 @@ class SupportResponder:
                         "stage_path": "decision_preset",
                         "preset_id": chosen_preset.preset_id,
                         "confidence": decision_confidence,
+                        "route_confidence": route_confidence,
                     },
                     store=self.store,
                 )
@@ -1233,7 +1430,7 @@ class SupportResponder:
             decision_route=decision_route,
             decision_error_code=decision_error_code,
             decision_preset_id=decision_preset_id,
-            decision_confidence=decision_confidence,
+            decision_confidence=effective_route_conf,
             decision_duration_ms=decision_duration_ms,
             allow_closed_case_reopen=allow_closed_case_reopen,
         )
@@ -1636,6 +1833,7 @@ class SupportResponder:
             )
 
         created_case_id: int | None = outcome.staff_case_id
+        created_feedback_id: int | None = None
         reopened_existing = False
 
         if plan.close_case_on_ack and plan.target_staff_case_id is not None and reader_id:
@@ -1766,6 +1964,26 @@ class SupportResponder:
         elif plan.target_staff_case_id is not None:
             created_case_id = plan.target_staff_case_id
 
+        if plan.record_feedback and reader_id:
+            created_feedback_id = await asyncio.to_thread(
+                self.store.create_feedback_record,
+                account_id=account_id,
+                reader_id=reader_id,
+                content=plan.combined_question,
+                event_seq=source_event_seq,
+                event_seqs=outcome.event_seqs,
+            )
+            log_info(
+                "responder",
+                "feedback.recorded",
+                f"智能分诊识别为意见反馈并登记（feedback #{created_feedback_id}）",
+                flow_stage="智能分诊 → 意见反馈登记",
+                seq=source_event_seq,
+                batch_id=batch_id,
+                detail={"feedback_id": created_feedback_id, "stage_path": plan.stage_path},
+                store=self.store,
+            )
+
         fallback_reply = self.get_builtin_reply("fallback") or FALLBACK_TEMPLATE_REPLY
         reopened_reply = self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY
         reply_to_send = (
@@ -1830,11 +2048,16 @@ class SupportResponder:
         )
 
         if reply_to_send and reader_id:
+            trigger_ref_id = (
+                created_feedback_id
+                if created_feedback_id is not None
+                else (created_case_id if created_case_id is not None else batch_id)
+            )
             deliver_kwargs: dict[str, Any] = {
                 "account_id": account_id,
                 "reader_id": reader_id,
                 "trigger_kind": "staff_case_reopened" if reopened_existing else plan.trigger_kind,
-                "trigger_ref_id": created_case_id if created_case_id is not None else batch_id,
+                "trigger_ref_id": trigger_ref_id,
                 "content": reply_to_send,
             }
             try:

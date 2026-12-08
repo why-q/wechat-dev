@@ -161,6 +161,7 @@ _AUTO_REPLY_BATCH_TRIGGER_KINDS: tuple[str, ...] = (
     "tier2_short",
     "tier2_long",
     "clarify",
+    "feedback",
     "vague_complaint",
     "fallback_unknown",
     "triage_reply",
@@ -194,6 +195,7 @@ _FLOW_STAGE_PREFERRED_TRIGGER_KINDS: dict[str, tuple[str, ...]] = {
     "learned_exact": ("preset_learned", "vague_complaint", "fallback_unknown", "greeting"),
     "learned_regex": ("preset_learned", "vague_complaint", "fallback_unknown", "greeting"),
     "decision_preset": ("preset_decision",),
+    "decision_feedback": ("feedback",),
     "decision_greeting": ("greeting",),
     "decision_vague_complaint": ("vague_complaint",),
     "decision_unknown_fallback": ("fallback_unknown",),
@@ -2527,6 +2529,70 @@ class SupportStore:
                 return None
             return float(row["next_flush"])
 
+    def _create_staff_case_locked(
+        self,
+        *,
+        account_id: str,
+        reader_id: str,
+        summary: str,
+        latest_message: str = "",
+        source_batch_id: int | None = None,
+        source_event_seq: int | None = None,
+        case_kind: str = "staff_todo",
+        now_val: float,
+        now_utc: str,
+    ) -> int:
+        body = latest_message or summary
+        cursor = self._conn.execute(
+            """
+            INSERT INTO staff_cases(
+                account_id, reader_id, source_batch_id, source_event_seq,
+                case_kind, status, summary, latest_message,
+                created_at_epoch, created_at_utc, updated_at_epoch, updated_at_utc
+            ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                account_id or "default",
+                reader_id,
+                source_batch_id,
+                source_event_seq,
+                case_kind,
+                summary,
+                body,
+                now_val,
+                now_utc,
+                now_val,
+                now_utc,
+            ),
+        )
+        case_id = int(cursor.lastrowid)
+        self._conn.execute(
+            """
+            INSERT INTO staff_case_messages(
+                case_id, batch_id, event_seq, sender_role, content, created_at_epoch, created_at_utc
+            ) VALUES (?, ?, ?, 'reader', ?, ?, ?)
+            """,
+            (case_id, source_batch_id, source_event_seq, body, now_val, now_utc),
+        )
+        if source_batch_id is not None:
+            self._conn.execute(
+                "UPDATE merge_batches SET staff_case_id = ? WHERE batch_id = ?",
+                (case_id, source_batch_id),
+            )
+            self._conn.execute(
+                "UPDATE inbound_events SET staff_case_id = ? WHERE batch_id = ?",
+                (case_id, source_batch_id),
+            )
+            self._attach_batch_context_to_case_locked(
+                case_id, source_batch_id, now_val, now_utc
+            )
+        if source_event_seq is not None:
+            self._conn.execute(
+                "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ?",
+                (case_id, source_event_seq),
+            )
+        return case_id
+
     def create_staff_case(
         self,
         *,
@@ -2543,56 +2609,18 @@ class SupportStore:
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
-            body = latest_message or summary
             with self._conn:
-                cursor = self._conn.execute(
-                    """
-                    INSERT INTO staff_cases(
-                        account_id, reader_id, source_batch_id, source_event_seq,
-                        case_kind, status, summary, latest_message,
-                        created_at_epoch, created_at_utc, updated_at_epoch, updated_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        account_id or "default",
-                        reader_id,
-                        source_batch_id,
-                        source_event_seq,
-                        case_kind,
-                        summary,
-                        body,
-                        now_val,
-                        now_utc,
-                        now_val,
-                        now_utc,
-                    ),
+                case_id = self._create_staff_case_locked(
+                    account_id=account_id,
+                    reader_id=reader_id,
+                    summary=summary,
+                    latest_message=latest_message,
+                    source_batch_id=source_batch_id,
+                    source_event_seq=source_event_seq,
+                    case_kind=case_kind,
+                    now_val=now_val,
+                    now_utc=now_utc,
                 )
-                case_id = int(cursor.lastrowid)
-                self._conn.execute(
-                    """
-                    INSERT INTO staff_case_messages(
-                        case_id, batch_id, event_seq, sender_role, content, created_at_epoch, created_at_utc
-                    ) VALUES (?, ?, ?, 'reader', ?, ?, ?)
-                    """,
-                    (case_id, source_batch_id, source_event_seq, body, now_val, now_utc),
-                )
-                if source_batch_id is not None:
-                    self._conn.execute(
-                        "UPDATE merge_batches SET staff_case_id = ? WHERE batch_id = ?",
-                        (case_id, source_batch_id),
-                    )
-                    self._conn.execute(
-                        "UPDATE inbound_events SET staff_case_id = ? WHERE batch_id = ?",
-                        (case_id, source_batch_id),
-                    )
-                    self._attach_batch_context_to_case_locked(
-                        case_id, source_batch_id, now_val, now_utc
-                    )
-                if source_event_seq is not None:
-                    self._conn.execute(
-                        "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ?",
-                        (case_id, source_event_seq),
-                    )
             row = self._conn.execute("SELECT * FROM staff_cases WHERE case_id = ?", (case_id,)).fetchone()
             assert row is not None
             return self._row_to_case(row)
@@ -3849,7 +3877,7 @@ class SupportStore:
                 SELECT ie.seq, ie.received_at_utc, ie.msg_type, ie.content,
                        ie.filter_category, ie.filter_reason, ie.link_meta_json,
                        ie.ignored_at_epoch, ie.ignored_by,
-                       ie.batch_id, ie.staff_case_id,
+                       ie.batch_id, ie.staff_case_id, ie.feedback_id,
                        ie.account_id, ie.reader_id
                 FROM inbound_events AS ie
                 WHERE {' AND '.join(clauses)}
@@ -4045,6 +4073,8 @@ class SupportStore:
                         "auto_replied": any(rep["status"] == "sent" for rep in auto_list),
                         "ignored": row["ignored_at_epoch"] is not None,
                         "ignored_by": str(row["ignored_by"] or ""),
+                        "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
+                        "feedback_id": int(row["feedback_id"]) if row["feedback_id"] is not None else None,
                     }
                 )
             return results
@@ -5905,6 +5935,7 @@ class SupportStore:
                 "fallback_case_followup": ("降级续接原工单", "ochre"),
                 "reopened_closed_case_followup": ("追问重开原工单", "ochre"),
                 "clarify_limit_fallback": ("澄清上限兜底", "ochre"),
+                "decision_feedback": ("决策意见反馈", "good"),
                 "decision_greeting": ("智能问候", "good"),
                 "decision_vague_complaint": ("模糊抱怨引导", "ochre"),
                 "decision_unknown_fallback": ("超范围兜底", "ochre"),
@@ -5925,6 +5956,43 @@ class SupportStore:
             ).fetchall()
 
             triage_batch_ids = list({int(r["batch_id"]) for r in triage_rows if r["batch_id"] is not None})
+            source_seq_by_batch: dict[int, int] = {}
+            feedback_id_by_batch: dict[int, int] = {}
+            if triage_batch_ids:
+                b_placeholders = ",".join("?" for _ in triage_batch_ids)
+                for brow in self._conn.execute(
+                    f"""
+                    SELECT bm.batch_id,
+                           MIN(bm.event_seq) AS min_seq,
+                           MAX(ie.feedback_id) AS max_fb_id
+                    FROM batch_messages AS bm
+                    LEFT JOIN inbound_events AS ie ON ie.seq = bm.event_seq
+                    WHERE bm.batch_id IN ({b_placeholders})
+                    GROUP BY bm.batch_id
+                    """,
+                    triage_batch_ids,
+                ).fetchall():
+                    bid_val = int(brow["batch_id"])
+                    if brow["min_seq"] is not None:
+                        source_seq_by_batch[bid_val] = int(brow["min_seq"])
+                    if brow["max_fb_id"] is not None:
+                        feedback_id_by_batch[bid_val] = int(brow["max_fb_id"])
+                for ierow in self._conn.execute(
+                    f"""
+                    SELECT batch_id,
+                           MIN(seq) AS min_seq,
+                           MAX(feedback_id) AS max_fb_id
+                    FROM inbound_events
+                    WHERE batch_id IN ({b_placeholders})
+                    GROUP BY batch_id
+                    """,
+                    triage_batch_ids,
+                ).fetchall():
+                    bid_val = int(ierow["batch_id"])
+                    if bid_val not in source_seq_by_batch and ierow["min_seq"] is not None:
+                        source_seq_by_batch[bid_val] = int(ierow["min_seq"])
+                    if bid_val not in feedback_id_by_batch and ierow["max_fb_id"] is not None:
+                        feedback_id_by_batch[bid_val] = int(ierow["max_fb_id"])
             reader_text_by_batch: dict[int, str] = {}
             if include_triage_content and triage_batch_ids:
                 placeholders = ",".join("?" for _ in triage_batch_ids)
@@ -6004,6 +6072,8 @@ class SupportStore:
                     "section_title": str(row["section_title"] or ""),
                     "clarified_already": bool(row["clarified_already"]),
                     "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
+                    "source_seq": source_seq_by_batch.get(bid),
+                    "feedback_id": feedback_id_by_batch.get(bid),
                     "audit_feedback": feedback_by_run.get(rid),
                 }
                 if include_triage_content:
@@ -6066,6 +6136,41 @@ class SupportStore:
                 ).fetchone()
                 if mb_row is not None and mb_row["merged_text"]:
                     reader_text = str(mb_row["merged_text"]).strip()
+            fb_link_row = self._conn.execute(
+                """
+                SELECT MIN(bm.event_seq) AS min_seq,
+                       MAX(ie.feedback_id) AS max_fb_id
+                FROM batch_messages AS bm
+                LEFT JOIN inbound_events AS ie ON ie.seq = bm.event_seq
+                WHERE bm.batch_id = ?
+                """,
+                (bid,),
+            ).fetchone()
+            source_seq = (
+                int(fb_link_row["min_seq"])
+                if fb_link_row is not None and fb_link_row["min_seq"] is not None
+                else None
+            )
+            linked_fb_id = (
+                int(fb_link_row["max_fb_id"])
+                if fb_link_row is not None and fb_link_row["max_fb_id"] is not None
+                else None
+            )
+            if source_seq is None or linked_fb_id is None:
+                ie_link_row = self._conn.execute(
+                    """
+                    SELECT MIN(seq) AS min_seq,
+                           MAX(feedback_id) AS max_fb_id
+                    FROM inbound_events
+                    WHERE batch_id = ?
+                    """,
+                    (bid,),
+                ).fetchone()
+                if ie_link_row is not None:
+                    if source_seq is None and ie_link_row["min_seq"] is not None:
+                        source_seq = int(ie_link_row["min_seq"])
+                    if linked_fb_id is None and ie_link_row["max_fb_id"] is not None:
+                        linked_fb_id = int(ie_link_row["max_fb_id"])
             fb_row = self._conn.execute(
                 """
                 SELECT expected_route, note, operator_username, updated_at_utc
@@ -6099,6 +6204,8 @@ class SupportStore:
                 "reader_text": reader_text,
                 "clarified_already": bool(row["clarified_already"]),
                 "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
+                "source_seq": source_seq,
+                "feedback_id": linked_fb_id,
                 "created_at_utc": str(row["created_at_utc"] or ""),
                 "audit_feedback": fb,
             }
@@ -6600,6 +6707,91 @@ class SupportStore:
                 "items": items,
             }
 
+    def _upsert_triage_feedback_locked(
+        self,
+        *,
+        run_id: int,
+        expected_route: str,
+        note: str = "",
+        operator_username: str = "",
+        now_val: float,
+        now_utc: str,
+        preserve_existing_note: bool = False,
+    ) -> dict[str, Any] | None:
+        clean_route = str(expected_route or "").strip()
+        if not clean_route:
+            raise ValueError("expected_route is required")
+        clean_note = str(note or "").strip()[:500]
+        clean_op = str(operator_username or "").strip()[:64]
+        run_row = self._conn.execute(
+            "SELECT learned_rule_id FROM triage_runs WHERE run_id = ?",
+            (int(run_id),),
+        ).fetchone()
+        if run_row is None:
+            return None
+        if preserve_existing_note and not clean_note:
+            existing_fb = self._conn.execute(
+                "SELECT note FROM triage_feedback WHERE run_id = ?",
+                (int(run_id),),
+            ).fetchone()
+            if existing_fb is not None and existing_fb["note"]:
+                clean_note = str(existing_fb["note"]).strip()[:500]
+        revoked_rule_id: int | None = None
+        raw_rule_id = run_row["learned_rule_id"]
+        self._conn.execute(
+            """
+            INSERT INTO triage_feedback(
+                run_id, expected_route, note, operator_username,
+                created_at_epoch, created_at_utc, updated_at_epoch, updated_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                expected_route = excluded.expected_route,
+                note = excluded.note,
+                operator_username = excluded.operator_username,
+                updated_at_epoch = excluded.updated_at_epoch,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (
+                int(run_id),
+                clean_route,
+                clean_note,
+                clean_op,
+                now_val,
+                now_utc,
+                now_val,
+                now_utc,
+            ),
+        )
+        if clean_route != "ok" and raw_rule_id is not None:
+            cur = self._conn.execute(
+                """
+                UPDATE learned_routing_rules
+                SET status = 'revoked',
+                    updated_at_epoch = ?,
+                    updated_at_utc = ?,
+                    updated_by = ?,
+                    revoke_reason = ?
+                WHERE rule_id = ? AND status IN ('active', 'candidate')
+                """,
+                (
+                    now_val,
+                    now_utc,
+                    clean_op or "system:triage_feedback",
+                    f"triage_feedback:{clean_route}",
+                    int(raw_rule_id),
+                ),
+            )
+            if int(cur.rowcount or 0) > 0:
+                revoked_rule_id = int(raw_rule_id)
+        return {
+            "run_id": int(run_id),
+            "expected_route": clean_route,
+            "note": clean_note,
+            "operator_username": clean_op,
+            "updated_at_utc": now_utc,
+            "revoked_rule_id": revoked_rule_id,
+        }
+
     def upsert_triage_feedback(
         self,
         *,
@@ -6613,72 +6805,433 @@ class SupportStore:
         clean_route = str(expected_route or "").strip()
         if not clean_route:
             raise ValueError("expected_route is required")
-        clean_note = str(note or "").strip()[:500]
-        clean_op = str(operator_username or "").strip()[:64]
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            with self._conn:
+                return self._upsert_triage_feedback_locked(
+                    run_id=run_id,
+                    expected_route=clean_route,
+                    note=note,
+                    operator_username=operator_username,
+                    now_val=now_val,
+                    now_utc=now_utc,
+                )
+
+    def create_feedback_record(
+        self,
+        *,
+        account_id: str,
+        reader_id: str,
+        content: str,
+        event_seq: int | None = None,
+        event_seqs: Sequence[int] | None = None,
+        now_epoch: float | None = None,
+    ) -> int:
+        """Persist a feedback record and idempotently bind `inbound_events.feedback_id`."""
+        clean_content = str(content or "").strip()
+        if not clean_content:
+            raise ValueError("feedback content is required")
+        target_seqs: list[int] = []
+        if event_seq is not None:
+            target_seqs.append(int(event_seq))
+        if event_seqs:
+            for seq_item in event_seqs:
+                val = int(seq_item)
+                if val not in target_seqs:
+                    target_seqs.append(val)
+        primary_seq = target_seqs[0] if target_seqs else None
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            with self._conn:
+                existing_fb_id: int | None = None
+                if target_seqs:
+                    ph = ",".join("?" for _ in target_seqs)
+                    row = self._conn.execute(
+                        f"""
+                        SELECT feedback_id
+                        FROM inbound_events
+                        WHERE seq IN ({ph}) AND feedback_id IS NOT NULL
+                        ORDER BY seq ASC
+                        LIMIT 1
+                        """,
+                        target_seqs,
+                    ).fetchone()
+                    if row is not None and row["feedback_id"] is not None:
+                        existing_fb_id = int(row["feedback_id"])
+                if existing_fb_id is None:
+                    fb_cursor = self._conn.execute(
+                        """
+                        INSERT INTO feedback_records(
+                            account_id, reader_id, event_seq, created_at_epoch, created_at_utc, content
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            account_id or "default",
+                            reader_id,
+                            primary_seq,
+                            now_val,
+                            now_utc,
+                            clean_content,
+                        ),
+                    )
+                    feedback_id = int(fb_cursor.lastrowid)
+                else:
+                    feedback_id = existing_fb_id
+                if target_seqs:
+                    ph = ",".join("?" for _ in target_seqs)
+                    self._conn.execute(
+                        f"UPDATE inbound_events SET feedback_id = ? WHERE seq IN ({ph})",
+                        (feedback_id, *target_seqs),
+                    )
+                return feedback_id
+
+    def convert_inbound_event_to_feedback(
+        self,
+        seq: int,
+        *,
+        operator_username: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Convert an inbound text event into a `feedback_records` row idempotently (no PII returned)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT seq, account_id, reader_id, msg_type, content, filter_category, feedback_id, batch_id
+                FROM inbound_events
+                WHERE seq = ?
+                  AND reader_id <> ''
+                  AND LOWER(msg_type) = 'text'
+                  AND event = ''
+                """,
+                (int(seq),),
+            ).fetchone()
+            if row is None:
+                return None
+            filter_category = str(row["filter_category"] or "").strip().lower()
+            content = str(row["content"] or "").strip()
+            if filter_category == "gray_enroll" or not content:
+                return None
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            existing_fb = row["feedback_id"]
+            with self._conn:
+                if existing_fb is not None:
+                    feedback_id = int(existing_fb)
+                    self._conn.execute(
+                        "UPDATE inbound_events SET ignored_at_epoch = NULL, ignored_by = '' WHERE seq = ?",
+                        (int(seq),),
+                    )
+                    return {
+                        "seq": int(seq),
+                        "feedback_id": feedback_id,
+                        "already_existed": True,
+                    }
+                fb_cursor = self._conn.execute(
+                    """
+                    INSERT INTO feedback_records(
+                        account_id, reader_id, event_seq, created_at_epoch, created_at_utc, content
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(row["account_id"] or "default"),
+                        str(row["reader_id"]),
+                        int(seq),
+                        now_val,
+                        now_utc,
+                        content,
+                    ),
+                )
+                feedback_id = int(fb_cursor.lastrowid)
+                self._conn.execute(
+                    """
+                    UPDATE inbound_events
+                    SET feedback_id = ?, ignored_at_epoch = NULL, ignored_by = ''
+                    WHERE seq = ?
+                    """,
+                    (feedback_id, int(seq)),
+                )
+            return {
+                "seq": int(seq),
+                "feedback_id": feedback_id,
+                "already_existed": False,
+            }
+
+    def convert_triage_run_to_feedback(
+        self,
+        run_id: int,
+        *,
+        operator_username: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Convert a triage run into a `feedback_records` entry and record `triage_feedback`."""
         with self._lock:
             run_row = self._conn.execute(
-                "SELECT learned_rule_id FROM triage_runs WHERE run_id = ?",
+                "SELECT run_id, batch_id FROM triage_runs WHERE run_id = ?",
                 (int(run_id),),
             ).fetchone()
             if run_row is None:
                 return None
+            bid = int(run_row["batch_id"])
+            batch_row = self._conn.execute(
+                "SELECT account_id, reader_id, merged_text FROM merge_batches WHERE batch_id = ?",
+                (bid,),
+            ).fetchone()
+            if batch_row is None:
+                return None
+            account_id = str(batch_row["account_id"] or "default")
+            reader_id = str(batch_row["reader_id"] or "").strip()
+            merged_text = str(batch_row["merged_text"] or "").strip()
+            if not reader_id or not merged_text:
+                return None
+
+            seq_rows = self._conn.execute(
+                """
+                SELECT seq, feedback_id FROM inbound_events WHERE batch_id = ?
+                UNION
+                SELECT bm.event_seq AS seq, ie.feedback_id
+                FROM batch_messages AS bm
+                LEFT JOIN inbound_events AS ie ON ie.seq = bm.event_seq
+                WHERE bm.batch_id = ?
+                ORDER BY seq ASC
+                """,
+                (bid, bid),
+            ).fetchall()
+            target_seqs = [int(r["seq"]) for r in seq_rows if r["seq"] is not None]
+            source_seq = target_seqs[0] if target_seqs else None
+            existing_fb = next(
+                (int(r["feedback_id"]) for r in seq_rows if r["feedback_id"] is not None),
+                None,
+            )
+
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
-            revoked_rule_id: int | None = None
-            raw_rule_id = run_row["learned_rule_id"]
             with self._conn:
-                self._conn.execute(
-                    """
-                    INSERT INTO triage_feedback(
-                        run_id, expected_route, note, operator_username,
-                        created_at_epoch, created_at_utc, updated_at_epoch, updated_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(run_id) DO UPDATE SET
-                        expected_route = excluded.expected_route,
-                        note = excluded.note,
-                        operator_username = excluded.operator_username,
-                        updated_at_epoch = excluded.updated_at_epoch,
-                        updated_at_utc = excluded.updated_at_utc
-                    """,
-                    (
-                        int(run_id),
-                        clean_route,
-                        clean_note,
-                        clean_op,
-                        now_val,
-                        now_utc,
-                        now_val,
-                        now_utc,
-                    ),
-                )
-                if clean_route != "ok" and raw_rule_id is not None:
-                    cur = self._conn.execute(
+                already_existed = existing_fb is not None
+                if existing_fb is not None:
+                    feedback_id = existing_fb
+                else:
+                    fb_cursor = self._conn.execute(
                         """
-                        UPDATE learned_routing_rules
-                        SET status = 'revoked',
-                            updated_at_epoch = ?,
-                            updated_at_utc = ?,
-                            updated_by = ?,
-                            revoke_reason = ?
-                        WHERE rule_id = ? AND status IN ('active', 'candidate')
+                        INSERT INTO feedback_records(
+                            account_id, reader_id, event_seq, created_at_epoch, created_at_utc, content
+                        ) VALUES (?, ?, ?, ?, ?, ?)
                         """,
-                        (
-                            now_val,
-                            now_utc,
-                            clean_op or "system:triage_feedback",
-                            f"triage_feedback:{clean_route}",
-                            int(raw_rule_id),
-                        ),
+                        (account_id, reader_id, source_seq, now_val, now_utc, merged_text),
                     )
-                    if int(cur.rowcount or 0) > 0:
-                        revoked_rule_id = int(raw_rule_id)
+                    feedback_id = int(fb_cursor.lastrowid)
+                if target_seqs:
+                    ph = ",".join("?" for _ in target_seqs)
+                    self._conn.execute(
+                        f"""
+                        UPDATE inbound_events
+                        SET feedback_id = ?, ignored_at_epoch = NULL, ignored_by = ''
+                        WHERE seq IN ({ph})
+                        """,
+                        (feedback_id, *target_seqs),
+                    )
+                fb_res = self._upsert_triage_feedback_locked(
+                    run_id=int(run_id),
+                    expected_route="feedback",
+                    note="",
+                    operator_username=operator_username,
+                    now_val=now_val,
+                    now_utc=now_utc,
+                    preserve_existing_note=True,
+                )
             return {
                 "run_id": int(run_id),
-                "expected_route": clean_route,
-                "note": clean_note,
-                "operator_username": clean_op,
-                "updated_at_utc": now_utc,
-                "revoked_rule_id": revoked_rule_id,
+                "batch_id": bid,
+                "source_seq": source_seq,
+                "feedback_id": feedback_id,
+                "already_existed": already_existed,
+                "revoked_rule_id": fb_res.get("revoked_rule_id") if fb_res else None,
+            }
+
+    def escalate_inbound_event_to_staff_case(
+        self,
+        seq: int,
+        *,
+        operator_username: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Create (or restore) an open `staff_todo` case for an inbound text event."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT seq, account_id, reader_id, msg_type, content, filter_category, batch_id, staff_case_id
+                FROM inbound_events
+                WHERE seq = ?
+                  AND reader_id <> ''
+                  AND LOWER(msg_type) = 'text'
+                  AND event = ''
+                """,
+                (int(seq),),
+            ).fetchone()
+            if row is None:
+                return None
+            filter_category = str(row["filter_category"] or "").strip().lower()
+            content = str(row["content"] or "").strip()
+            if filter_category == "gray_enroll" or not content:
+                return None
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            existing_case_id = int(row["staff_case_id"]) if row["staff_case_id"] is not None else None
+            with self._conn:
+                if existing_case_id is not None:
+                    self._conn.execute(
+                        """
+                        UPDATE staff_cases
+                        SET status = 'open',
+                            closed_at_utc = NULL,
+                            closed_by = '',
+                            resolution_note = '',
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?
+                        WHERE case_id = ? AND status = 'ignored'
+                        """,
+                        (now_val, now_utc, existing_case_id),
+                    )
+                    self._conn.execute(
+                        "UPDATE inbound_events SET ignored_at_epoch = NULL, ignored_by = '' WHERE seq = ?",
+                        (int(seq),),
+                    )
+                    return {
+                        "seq": int(seq),
+                        "case_id": existing_case_id,
+                        "already_existed": True,
+                    }
+                batch_id = int(row["batch_id"]) if row["batch_id"] is not None else None
+                case_id = self._create_staff_case_locked(
+                    account_id=str(row["account_id"] or "default"),
+                    reader_id=str(row["reader_id"]),
+                    summary=content[:120],
+                    latest_message=content,
+                    source_batch_id=batch_id,
+                    source_event_seq=int(seq),
+                    case_kind="staff_todo",
+                    now_val=now_val,
+                    now_utc=now_utc,
+                )
+                self._conn.execute(
+                    "UPDATE inbound_events SET ignored_at_epoch = NULL, ignored_by = '' WHERE seq = ?",
+                    (int(seq),),
+                )
+            return {
+                "seq": int(seq),
+                "case_id": case_id,
+                "already_existed": False,
+            }
+
+    def escalate_triage_run_to_staff_case(
+        self,
+        run_id: int,
+        *,
+        operator_username: str = "",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Create an open `staff_todo` case from a triage run and record `triage_feedback`."""
+        with self._lock:
+            run_row = self._conn.execute(
+                "SELECT run_id, batch_id, staff_case_id FROM triage_runs WHERE run_id = ?",
+                (int(run_id),),
+            ).fetchone()
+            if run_row is None:
+                return None
+            bid = int(run_row["batch_id"])
+            batch_row = self._conn.execute(
+                "SELECT account_id, reader_id, merged_text, staff_case_id FROM merge_batches WHERE batch_id = ?",
+                (bid,),
+            ).fetchone()
+            if batch_row is None:
+                return None
+            account_id = str(batch_row["account_id"] or "default")
+            reader_id = str(batch_row["reader_id"] or "").strip()
+            merged_text = str(batch_row["merged_text"] or "").strip()
+            if not reader_id or not merged_text:
+                return None
+            seq_rows = self._conn.execute(
+                """
+                SELECT seq FROM inbound_events WHERE batch_id = ?
+                UNION
+                SELECT event_seq AS seq FROM batch_messages WHERE batch_id = ?
+                ORDER BY seq ASC
+                """,
+                (bid, bid),
+            ).fetchall()
+            target_seqs = [int(r["seq"]) for r in seq_rows if r["seq"] is not None]
+            source_seq = target_seqs[-1] if target_seqs else None
+
+            existing_case_id = (
+                int(run_row["staff_case_id"])
+                if run_row["staff_case_id"] is not None
+                else (int(batch_row["staff_case_id"]) if batch_row["staff_case_id"] is not None else None)
+            )
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
+            with self._conn:
+                already_existed = existing_case_id is not None
+                if existing_case_id is not None:
+                    case_id = existing_case_id
+                    self._conn.execute(
+                        """
+                        UPDATE staff_cases
+                        SET status = 'open',
+                            closed_at_utc = NULL,
+                            closed_by = '',
+                            resolution_note = '',
+                            updated_at_epoch = ?,
+                            updated_at_utc = ?
+                        WHERE case_id = ? AND status = 'ignored'
+                        """,
+                        (now_val, now_utc, case_id),
+                    )
+                else:
+                    case_id = self._create_staff_case_locked(
+                        account_id=account_id,
+                        reader_id=reader_id,
+                        summary=merged_text[:120],
+                        latest_message=merged_text,
+                        source_batch_id=bid,
+                        source_event_seq=source_seq,
+                        case_kind="staff_todo",
+                        now_val=now_val,
+                        now_utc=now_utc,
+                    )
+                self._conn.execute(
+                    "UPDATE triage_runs SET staff_case_id = ? WHERE run_id = ?",
+                    (case_id, int(run_id)),
+                )
+                self._conn.execute(
+                    "UPDATE merge_batches SET staff_case_id = ? WHERE batch_id = ?",
+                    (case_id, bid),
+                )
+                if target_seqs:
+                    ph = ",".join("?" for _ in target_seqs)
+                    self._conn.execute(
+                        f"""
+                        UPDATE inbound_events
+                        SET staff_case_id = ?, ignored_at_epoch = NULL, ignored_by = ''
+                        WHERE seq IN ({ph})
+                        """,
+                        (case_id, *target_seqs),
+                    )
+                fb_res = self._upsert_triage_feedback_locked(
+                    run_id=int(run_id),
+                    expected_route="staff_action",
+                    note="",
+                    operator_username=operator_username,
+                    now_val=now_val,
+                    now_utc=now_utc,
+                    preserve_existing_note=True,
+                )
+            return {
+                "run_id": int(run_id),
+                "batch_id": bid,
+                "case_id": case_id,
+                "already_existed": already_existed,
+                "revoked_rule_id": fb_res.get("revoked_rule_id") if fb_res else None,
             }
 
     def dashboard_librarian_analytics(

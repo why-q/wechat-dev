@@ -354,7 +354,7 @@ class ExportEvalCandidatesTests(unittest.TestCase):
         self.assertEqual(summary["deduped_skipped"], 1)
         self.assertEqual(
             summary["source_breakdown"],
-            {"triage_runs": 3, "staff_cases": 2, "preset_drafts": 1},
+            {"triage_runs": 3, "triage_feedback": 0, "staff_cases": 2, "preset_drafts": 1},
         )
 
         # Enforce 0600 permissions

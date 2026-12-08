@@ -49,6 +49,18 @@ _ANSWER_STAGE_PATHS = frozenset(
 )
 _ABSTAIN_STAGE_PATHS = frozenset({"tier2_fallback", "decision_unknown_fallback"})
 
+_TRIAGE_FEEDBACK_TO_ACTION: dict[str, str] = {
+    "tier1_preset": "answer",
+    "tier2_rag": "answer",
+    "staff_action": "staff",
+    "feedback": "feedback",
+    "vague_complaint": "vague_complaint",
+    "greeting": "greeting",
+    "unknown": "abstain",
+    "corpus_gap": "abstain",
+    "false_alarm": "staff",
+}
+
 # Preserve legitimate STU library phone numbers (0754-8650xxxx / 8650xxxx).
 _LIB_PHONE_RE = re.compile(r"(?<!\d)(?:0754[-—―\s]*)?8650[-—―\s]?\d{4}(?!\d)")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -134,7 +146,14 @@ def _epoch_to_utc8_date_bucket(epoch_seconds: float) -> str:
     return datetime.fromtimestamp(float(epoch_seconds), tz=_UTC8).strftime("%Y-%m-%d")
 
 
-def _suggest_action(*, sources: set[str], stage_paths: set[str]) -> str:
+def _suggest_action(
+    *,
+    sources: set[str],
+    stage_paths: set[str],
+    preferred_action: str = "",
+) -> str:
+    if preferred_action:
+        return preferred_action
     if "preset_drafts" in sources:
         return "answer"
     if stage_paths & _ABSTAIN_STAGE_PATHS:
@@ -160,6 +179,7 @@ class _CandidateAccumulator:
     redaction_tags: set[str] = field(default_factory=set)
     min_confidence: float | None = None
     occurrence_count: int = 0
+    preferred_action: str = ""
 
     def observe(
         self,
@@ -170,10 +190,13 @@ class _CandidateAccumulator:
         stage_path: str = "",
         confidence: float | None = None,
         tags: tuple[str, ...] = (),
+        preferred_action: str = "",
     ) -> None:
         self.occurrence_count += 1
         self.sources.add(source)
         self.candidate_reasons.update(r for r in reasons if r)
+        if preferred_action:
+            self.preferred_action = preferred_action
         if stage_path:
             self.stage_paths.add(stage_path)
         if tags:
@@ -192,7 +215,9 @@ class _CandidateAccumulator:
             "question": self.question,
             "date_bucket": self.date_bucket,
             "suggested_action": _suggest_action(
-                sources=self.sources, stage_paths=self.stage_paths
+                sources=self.sources,
+                stage_paths=self.stage_paths,
+                preferred_action=self.preferred_action,
             ),
             "review_status": "draft",
             "sources": sorted(self.sources),
@@ -298,6 +323,7 @@ def export_eval_candidates(
         reasons: list[str],
         stage_path: str = "",
         confidence: float | None = None,
+        preferred_action: str = "",
     ) -> None:
         nonlocal deduped_skipped
         cleaned = (raw_text or "").strip()
@@ -329,6 +355,7 @@ def export_eval_candidates(
             stage_path=stage_path,
             confidence=confidence,
             tags=tags,
+            preferred_action=preferred_action,
         )
 
     with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
@@ -434,6 +461,43 @@ def export_eval_candidates(
                     confidence=conf_val,
                 )
 
+            if "triage_feedback" in tables:
+                fb_rows = conn.execute(
+                    f"""
+                    SELECT
+                        tf.expected_route,
+                        tf.updated_at_epoch,
+                        tr.stage_path,
+                        tr.decision_confidence,
+                        mb.merged_text
+                    FROM triage_feedback AS tf
+                    JOIN triage_runs AS tr ON tr.run_id = tf.run_id
+                    LEFT JOIN merge_batches AS mb ON tr.batch_id = mb.batch_id
+                    WHERE tf.updated_at_epoch >= ?
+                      AND tf.expected_route <> 'ok'{extra_where}
+                    ORDER BY tf.updated_at_epoch DESC, tf.run_id DESC
+                    """,
+                    (cutoff_epoch,),
+                ).fetchall()
+                for row in fb_rows:
+                    merged_text = row["merged_text"]
+                    if not isinstance(merged_text, str) or not merged_text.strip():
+                        continue
+                    exp_route = str(row["expected_route"] or "").strip()
+                    mapped_action = _TRIAGE_FEEDBACK_TO_ACTION.get(exp_route, "")
+                    stage_path = str(row["stage_path"] or "").strip()
+                    conf_raw = row["decision_confidence"]
+                    conf_val = float(conf_raw) if conf_raw is not None else None
+                    _record_observation(
+                        raw_text=merged_text,
+                        epoch_ts=float(row["updated_at_epoch"]),
+                        source="triage_feedback",
+                        reasons=[f"triage_feedback:{exp_route}"] if exp_route else ["triage_feedback"],
+                        stage_path=stage_path,
+                        confidence=conf_val,
+                        preferred_action=mapped_action,
+                    )
+
         if "staff_cases" in tables:
             rows = conn.execute(
                 """
@@ -514,6 +578,7 @@ def export_eval_candidates(
 
     source_breakdown: dict[str, int] = {
         "triage_runs": 0,
+        "triage_feedback": 0,
         "staff_cases": 0,
         "preset_drafts": 0,
     }

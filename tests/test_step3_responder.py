@@ -1029,14 +1029,15 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         store = SupportStore(self.db_path, merge_enabled=False)
         try:
             class MalformedRouteClient:
-                def __init__(self, choice):
+                def __init__(self, choice, confidence: float = 0.85):
                     self.choice = choice
+                    self.confidence = confidence
 
                 def evaluate(self, *, state, questions):
                     return (
                         {
-                            "route": DecisionAnswer(choice=self.choice, confidence=0.5),
-                            "preset_id": DecisionAnswer(choice="none", confidence=0.5),
+                            "route": DecisionAnswer(choice=self.choice, confidence=self.confidence),
+                            "preset_id": DecisionAnswer(choice="none", confidence=self.confidence),
                         },
                         10,
                     )

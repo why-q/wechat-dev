@@ -31,6 +31,8 @@ VALID_ACTIONS = frozenset(
         "abstain",
         "emergency",
         "feedback",
+        "greeting",
+        "vague_complaint",
         "ignore",
         "case_followup",
         "case_ack_close",
@@ -702,6 +704,8 @@ def map_pipeline_outcome_to_action(
 
     if stage_path in {"decision_emergency", "tier2_emergency"}:
         return "emergency", False
+    if stage_path == "decision_feedback":
+        return "feedback", False
     if stage_path == "decision_greeting":
         return "greeting", False
     if stage_path == "decision_vague_complaint":
@@ -980,7 +984,7 @@ def run_deterministic_eval(
         if not expected_filter:
             if case.expected_action == "emergency":
                 expected_filter = "emergency"
-            elif case.expected_action == "feedback":
+            elif case.expected_action == "feedback" and case.category == "filter_guard":
                 expected_filter = "feedback"
             elif case.expected_action == "ignore":
                 expected_filter = "unsupported" if case.msg_type != "text" else "invalid"
@@ -992,7 +996,16 @@ def run_deterministic_eval(
                 expected_filter = "question"
 
         filter_checked += 1
-        if decision.category == expected_filter:
+        filter_ok = (
+            decision.category in {"feedback", "question"}
+            if (
+                case.expected_action == "feedback"
+                and not case.expected_filter_category
+                and case.category != "filter_guard"
+            )
+            else decision.category == expected_filter
+        )
+        if filter_ok:
             filter_passed += 1
         else:
             failures.append(
@@ -1068,7 +1081,7 @@ def run_filter_regression_check(
         if not expected_filter:
             if case.expected_action == "emergency":
                 expected_filter = "emergency"
-            elif case.expected_action == "feedback":
+            elif case.expected_action == "feedback" and case.category == "filter_guard":
                 expected_filter = "feedback"
             elif case.expected_action == "ignore":
                 expected_filter = "unsupported" if case.msg_type != "text" else "invalid"
@@ -1097,6 +1110,14 @@ def run_filter_regression_check(
             )
             if not matched_scope:
                 continue
+
+        if (
+            case.expected_action == "feedback"
+            and not case.expected_filter_category
+            and case.category != "filter_guard"
+            and decision.category in {"feedback", "question"}
+        ):
+            continue
 
         if decision.category != expected_filter:
             failures.append(

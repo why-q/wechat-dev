@@ -91,8 +91,11 @@ from .dashboard_learned import (
 )
 from .learned_rules import (
     EDITABLE_BUILTIN_TEMPLATE_IDS,
+    VALID_LEARNED_TARGET_KINDS,
+    build_preset_alias_owner_map,
     build_target_template_registry,
     parse_target_key,
+    validate_exact_candidate,
 )
 from .dashboard_librarian import (
     render_librarian_emergency_banners,
@@ -181,6 +184,7 @@ from .eval_schema import (
     validate_eval_cases,
 )
 from .eval_workspace import EvalWorkspace
+from .filters import FEEDBACK_RECEIVED_REPLY
 from .filter_rules import (
     FilterRuleCatalog,
     delete_filter_rule_file,
@@ -251,6 +255,7 @@ from .prompts import (
     validate_prompt_markdown,
 )
 from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
+from .responder import UNKNOWN_SCOPE_TEMPLATE_REPLY, VAGUE_COMPLAINT_REPLY
 from .runtime_logs import VALID_LOG_LEVELS, log_info, log_warning, normalize_component
 from .shared import atomic_write_text, escape_html, render_notice_html
 from .templates import (
@@ -1512,6 +1517,15 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(det&&ta&&body){det.open=true;ta.value=body.textContent||'';var sfm=ta.closest&&ta.closest('form.reply-form');if(sfm)syncInlineReplyForm(sfm);ta.focus();}"
     "return;"
     "}"
+    "var tplBtn=e.target&&e.target.closest?e.target.closest('button[data-fill-template]'):null;"
+    "if(tplBtn&&ib.contains(tplBtn)){"
+    "var bar=tplBtn.closest('.inbox-template-bar');"
+    "var sel=bar&&bar.querySelector('select[data-template-select]');"
+    "var fm=tplBtn.closest('form.reply-form');"
+    "var ta2=fm&&fm.querySelector('textarea[name=\"reply_text\"]');"
+    "if(sel&&ta2&&sel.value){ta2.value=sel.value;syncInlineReplyForm(fm);ta2.focus();}"
+    "return;"
+    "}"
     "var a=e.target&&e.target.closest?e.target.closest('a[data-inbox-filter],.inbox-paging a[href]'):null;"
     "if(!a||!ib.contains(a)){"
     "var hBtn=e.target&&e.target.closest?e.target.closest('button[data-inbox-history-seq]'):null;"
@@ -1524,7 +1538,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var hRow=e.target&&e.target.closest?e.target.closest('li.case-row--compact[data-inbox-seq]'):null;"
     "if(hRow&&ib.contains(hRow)){"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
-    "if(e.target.closest('a,button,summary,details,form,input,textarea,select,label,[data-media-full],.inbox-reply-details,.shadow-send-details,.inbox-auto-reply-actions'))return;"
+    "if(e.target.closest('a,button,summary,details,form,input,textarea,select,label,[data-media-full],.inbox-reply-details,.shadow-send-details,.inbox-auto-reply-actions,.inbox-action-details,.inbox-template-bar,.inbox-remediation-actions'))return;"
     "var selText=window.getSelection?String(window.getSelection()):'';"
     "if(selText&&selText.trim())return;"
     "openInboxHistory(hRow.getAttribute('data-inbox-seq'),hRow.querySelector('button[data-inbox-history-seq]')||hRow);"
@@ -2996,6 +3010,7 @@ def _page_frame(
     announcement_status: Mapping[str, int] | None = None,
     auto_open_announcements: bool = False,
     site_branding: SiteBrandingConfig | None = None,
+    quick_templates: Sequence[tuple[str, str]] = (),
 ) -> str:
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -4159,6 +4174,13 @@ _ADMIN_RESULT_NOTICES = {
     "removed": "已移出动态名单。",
     "batch-removed": "已批量移出选中的动态名单条目。",
     "triage-saved": "分诊纠偏标注已保存（可用于后续离线评测与路由调优）。",
+    "triage-to-feedback": "已转入「意见反馈看板」并同步保存纠偏标注。",
+    "triage-already-feedback": "该记录已关联反馈看板，已同步更新纠偏标注。",
+    "triage-to-staff": "已补建人工待办工单并同步保存纠偏标注。",
+    "triage-already-staff": "该记录已关联人工工单，已同步更新纠偏标注。",
+    "triage-rule-learned": "已通过安全护栏并激活为快捷触发词（立即热生效），同时已保存纠偏标注。",
+    "triage-rule-conflict": "沉淀失败：该触发词已指向其他模板或路由。",
+    "triage-learn-blocked": "未通过安全护栏，无法沉淀为快捷触发词。",
     "not-found": "没有找到该记录。",
     "invalid": "操作未执行，请先勾选条目或检查输入。",
     "history-clear-invalid": "清空未执行：请勾选二次确认并完整输入指定的确认语句。",
@@ -4172,6 +4194,8 @@ _ADMIN_ERROR_RESULTS = frozenset(
     {
         "invalid",
         "not-found",
+        "triage-rule-conflict",
+        "triage-learn-blocked",
         "history-clear-invalid",
         "history-clear-failed",
         "history-restore-invalid",
@@ -4180,6 +4204,23 @@ _ADMIN_ERROR_RESULTS = frozenset(
         "history-restore-failed",
     }
 )
+_LEARN_BLOCK_REASON_MESSAGES = {
+    "too_long": "超过 18 字长句不适合沉淀为精确触发词，请先保存纠偏标注并在「评测工作台」转为评测用例。",
+    "too_short": "触发词过短（至少 2 个字符），容易误杀正常消息。",
+    "multiline_text": "触发词不支持多行文本。",
+    "contains_url": "含链接文本不允许沉淀为快捷触发词。",
+    "contains_book_title": "含书名号《》的个案提问不允许沉淀为快捷触发词。",
+    "contains_email": "含邮箱的隐私文本不允许沉淀为快捷触发词。",
+    "contains_long_digits": "含连续数字（疑似学号/手机号）的文本不允许沉淀为快捷触发词。",
+    "personal_or_case_specific": "含个人/个案措辞的文本不允许沉淀为快捷触发词。",
+    "safety_keyword_blocked": "含安全/急救关键词，受安全护栏拦截。",
+    "incident_or_error_blocked": "含报错或投诉词，不允许沉淀为非抱怨类的快捷触发词。",
+    "conflicts_gray_enroll": "与灰度入组口令冲突。",
+    "already_in_static_greetings": "该短语已在内置问候词表中，无需重复沉淀。",
+    "already_in_static_invalids": "该短语已在内置噪音/致谢词表中，无需重复沉淀。",
+    "already_in_preset_aliases": "该短语已在目标 1.* 模板别名中，无需重复沉淀。",
+    "conflicts_existing_preset_alias": "该短语已被其他 1.* 模板别名占用。",
+}
 
 
 def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -4204,12 +4245,28 @@ def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | Non
             f"已从备份成功导入历史数据（恢复数据库记录 {restored:,} 条{relay_part}{media_part}{assets_part}），账号与当前登录会话保持不变。",
             "info",
         )
+    if clean == "triage-learn-blocked":
+        reason_code = str(query_params.get("reason") if query_params else "").strip()
+        detail = _LEARN_BLOCK_REASON_MESSAGES.get(reason_code, "")
+        if detail:
+            return f"未通过安全护栏：{detail}", "error"
     text = _ADMIN_RESULT_NOTICES.get(clean, "")
     if not text:
         return "", "info"
     return text, ("error" if clean in _ADMIN_ERROR_RESULTS else "info")
 _VALID_TRIAGE_FEEDBACK_ROUTES = frozenset(
-    {"tier1_preset", "tier2_rag", "staff_action", "corpus_gap", "false_alarm", "ok"}
+    {
+        "tier1_preset",
+        "tier2_rag",
+        "staff_action",
+        "feedback",
+        "vague_complaint",
+        "greeting",
+        "unknown",
+        "corpus_gap",
+        "false_alarm",
+        "ok",
+    }
 )
 _USER_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "created": ("馆员账号已创建。", "info"),
@@ -4237,6 +4294,12 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "restored": ("工单已恢复为待跟进状态。", "info"),
     "inbox-ignored": ("私信已标记忽略（无需回复）。", "info"),
     "inbox-restored": ("已撤销该条私信的忽略标记。", "info"),
+    "inbox-to-feedback": ("已转入「意见反馈看板」。", "info"),
+    "inbox-to-feedback-sent": ("已转入「意见反馈看板」并向读者补发反馈回执。", "info"),
+    "inbox-already-feedback": ("该条私信已登记在「意见反馈看板」中。", "info"),
+    "inbox-feedback-receipt-failed": ("已转入「意见反馈看板」，但补发回执失败（可能已超 48 小时或 5 条回复上限）。", "error"),
+    "inbox-to-staff": ("已为该条私信创建人工待办工单。", "info"),
+    "inbox-already-staff": ("该条私信已关联人工工单（若原工单已忽略则已恢复）。", "info"),
     "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或 24 小时无追问将自动结案）；系统将自动检查是否可整理为常用模板。", "info"),
     "shadow-sent": ("已将智能客服的参考回复通过微信发送给读者。", "info"),
     "shadow-already-sent": ("该条参考回复已发送给读者，无需重复发送。", "info"),
@@ -4286,6 +4349,7 @@ def _admin_dashboard(
     theme: str = "system",
     current_path: str = "/dashboard/admin",
     site_branding: SiteBrandingConfig | None = None,
+    learned_targets: Sequence[tuple[str, str]] = (),
 ) -> str:
     metrics = store.overview_metrics()
     analytics = store.dashboard_admin_analytics(include_triage_content=True)
@@ -4304,6 +4368,7 @@ def _admin_dashboard(
         + render_admin_overview(
             analytics,
             reply_mode_text=_reply_mode(pipeline),
+            learned_targets=learned_targets,
         )
         + _admin_allowlist_panel(store, pipeline, metrics)
         + _admin_history_maintenance_panel(store)
@@ -4342,6 +4407,7 @@ def _librarian_dashboard(
     announcement_status: Mapping[str, int] | None = None,
     auto_open_announcements: bool = False,
     site_branding: SiteBrandingConfig | None = None,
+    quick_templates: Sequence[tuple[str, str]] = (),
 ) -> str:
     view = active_view if active_view in _VALID_LIBRARIAN_VIEWS else "all"
     safe_page_size = normalize_page_size(page_size)
@@ -4373,6 +4439,7 @@ def _librarian_dashboard(
             can_reply=can_reply,
             can_ignore=can_close,
             can_draft_preset=can_draft,
+            quick_templates=quick_templates,
             active_view=view,
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
@@ -4503,6 +4570,7 @@ def _redirect_admin(
     relay: int | None = None,
     media: int | None = None,
     assets: int | None = None,
+    reason: str = "",
 ) -> RedirectResponse:
     params = [f"result={quote(result, safe='-_')}"]
     if deleted is not None:
@@ -4515,6 +4583,8 @@ def _redirect_admin(
         params.append(f"media={int(media)}")
     if assets is not None and int(assets) > 0:
         params.append(f"assets={int(assets)}")
+    if reason:
+        params.append(f"reason={quote(reason.strip(), safe='-_')}")
     return RedirectResponse(
         f"/dashboard/admin?{'&'.join(params)}",
         status_code=303,
@@ -4804,6 +4874,70 @@ def _prompt_policy_dirs_from_request(
             policies_dir = Path("data/policies")
 
     return prompts_dir, policies_dir
+
+
+def _active_template_catalog(request: Request, store: SupportStore | None) -> TemplateCatalog | None:
+    responder = _responder_from_request(request)
+    get_fn = getattr(responder, "get_template_catalog", None) if responder is not None else None
+    if callable(get_fn):
+        cat = get_fn()
+        if isinstance(cat, TemplateCatalog):
+            return cat
+    templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
+    if templates_dir.is_dir():
+        return TemplateCatalog.from_dir(templates_dir)
+    return None
+
+
+def _active_filter_rule_catalog(request: Request, store: SupportStore | None) -> FilterRuleCatalog | None:
+    responder = _responder_from_request(request)
+    get_fn = getattr(responder, "get_filter_rule_catalog", None) if responder is not None else None
+    if callable(get_fn):
+        cat = get_fn()
+        if isinstance(cat, FilterRuleCatalog):
+            return cat
+    _, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+    if filters_dir.is_dir():
+        return FilterRuleCatalog.from_dir(filters_dir)
+    return None
+
+
+def _learned_target_options(request: Request, store: SupportStore) -> list[tuple[str, str]]:
+    catalog = _active_preset_catalog(request)
+    tpl_cat = _active_template_catalog(request, store)
+    filter_cat = _active_filter_rule_catalog(request, store)
+    builtin_overrides = dict(store.get_builtin_template_overrides())
+    templates = build_target_template_registry(
+        catalog,
+        builtin_overrides=builtin_overrides,
+        template_catalog=tpl_cat,
+        filter_rule_catalog=filter_cat,
+    )
+    return [(t.target_key, f"{t.group_label} · {t.title}") for t in templates]
+
+
+def _inbox_quick_templates(request: Request, store: SupportStore) -> list[tuple[str, str]]:
+    catalog = _active_preset_catalog(request)
+    tpl_cat = _active_template_catalog(request, store)
+    overrides = store.get_builtin_template_overrides()
+    items: list[tuple[str, str]] = []
+    for preset in sorted(catalog.presets, key=lambda p: (p.title, p.preset_id)):
+        body = str(preset.body or "").strip()
+        if body:
+            items.append((f"1. {preset.title}", body))
+    builtin_specs = (
+        ("feedback", "意见反馈回执", FEEDBACK_RECEIVED_REPLY),
+        ("vague_complaint", "模糊抱怨引导", VAGUE_COMPLAINT_REPLY),
+        ("unknown", "超出服务范围引导", UNKNOWN_SCOPE_TEMPLATE_REPLY),
+    )
+    for tid, title, default_body in builtin_specs:
+        body = ""
+        if tpl_cat is not None:
+            body = str(tpl_cat.get_reply(tid) or "").strip()
+        if not body:
+            body = str(overrides.get(tid) or "").strip() or default_body
+        items.append((f"内置 · {title}", body))
+    return items
 
 
 def _active_prompt_catalog(request: Request, store: SupportStore | None = None) -> PromptCatalog:
@@ -5922,6 +6056,7 @@ def create_dashboard_router(
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
+                quick_templates=_inbox_quick_templates(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -6199,6 +6334,7 @@ def create_dashboard_router(
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
+                quick_templates=_inbox_quick_templates(request, store),
             ),
             headers=_LIBRARIAN_SECURITY_HEADERS,
         )
@@ -6289,6 +6425,7 @@ def create_dashboard_router(
         cases_page = _parse_positive_page(request.query_params.get("cases_page"))
         closed_page = _parse_positive_page(request.query_params.get("closed_page"))
         inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
+        quick_templates = _inbox_quick_templates(request, store)
         fragment = await asyncio.to_thread(
             render_inbox,
             store,
@@ -6300,6 +6437,7 @@ def create_dashboard_router(
             can_reply=principal.has_permission(PERM_REPLY_READER),
             can_ignore=principal.has_permission(PERM_CLOSE_CASE),
             can_draft_preset=principal.has_permission(PERM_DRAFT_PRESET),
+            quick_templates=quick_templates,
             active_view=active_view,
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
@@ -6344,6 +6482,7 @@ def create_dashboard_router(
         can_reply = principal.has_permission(PERM_REPLY_READER)
         can_close = principal.has_permission(PERM_CLOSE_CASE)
         can_draft = principal.has_permission(PERM_DRAFT_PRESET)
+        quick_templates = _inbox_quick_templates(request, store) if only != "queue" else ()
 
         def _build_payload() -> dict[str, Any]:
             queue_html = ""
@@ -6394,6 +6533,7 @@ def create_dashboard_router(
                     can_reply=can_reply,
                     can_ignore=can_close,
                     can_draft_preset=can_draft,
+                    quick_templates=quick_templates,
                     active_view=active_view,
                     show_closed=show_closed,
                     hide_auto_replied=hide_auto_replied,
@@ -6784,6 +6924,153 @@ def create_dashboard_router(
             created_by=principal.username,
         )
         return _redirect_presets("saved", tab="draft")
+
+    @router.post("/dashboard/admin/triage/{run_id}/to-feedback")
+    async def convert_triage_to_feedback(request: Request, run_id: int) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "admin access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        if run_id < 1 or run_id > _MAX_SQLITE_INTEGER:
+            return _redirect_admin("invalid")
+        converted = await asyncio.to_thread(
+            store.convert_triage_run_to_feedback,
+            run_id,
+            operator_username=principal.username,
+        )
+        if converted is None:
+            return _redirect_admin("not-found")
+        if converted.get("revoked_rule_id") is not None:
+            responder = _responder_from_request(request)
+            if responder is not None and hasattr(responder, "reload_learned_rules"):
+                await asyncio.to_thread(responder.reload_learned_rules)
+        return _redirect_admin(
+            "triage-already-feedback" if converted.get("already_existed") else "triage-to-feedback"
+        )
+
+    @router.post("/dashboard/admin/triage/{run_id}/to-staff")
+    async def escalate_triage_to_staff(request: Request, run_id: int) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "admin access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        if run_id < 1 or run_id > _MAX_SQLITE_INTEGER:
+            return _redirect_admin("invalid")
+        escalated = await asyncio.to_thread(
+            store.escalate_triage_run_to_staff_case,
+            run_id,
+            operator_username=principal.username,
+        )
+        if escalated is None:
+            return _redirect_admin("not-found")
+        if escalated.get("revoked_rule_id") is not None:
+            responder = _responder_from_request(request)
+            if responder is not None and hasattr(responder, "reload_learned_rules"):
+                await asyncio.to_thread(responder.reload_learned_rules)
+        return _redirect_admin(
+            "triage-already-staff" if escalated.get("already_existed") else "triage-to-staff"
+        )
+
+    @router.post("/dashboard/admin/triage/{run_id}/learn-rule")
+    async def learn_rule_from_triage(request: Request, run_id: int) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "admin access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        if run_id < 1 or run_id > _MAX_SQLITE_INTEGER:
+            return _redirect_admin("invalid")
+        run = await asyncio.to_thread(store.get_triage_run, run_id)
+        if run is None:
+            return _redirect_admin("not-found")
+
+        raw_target = form.get("target", "").strip()
+        pattern = form.get("pattern", "").strip()
+        if not raw_target or not pattern:
+            return _redirect_admin("invalid")
+        try:
+            target_kind, target_id = parse_target_key(raw_target)
+        except ValueError:
+            return _redirect_admin("invalid")
+        if target_kind not in VALID_LEARNED_TARGET_KINDS:
+            return _redirect_admin("invalid")
+
+        catalog = _active_preset_catalog(request)
+        if target_kind == "preset" and catalog.get_by_id(target_id) is None:
+            return _redirect_admin("invalid")
+
+        responder = _responder_from_request(request)
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        gray_kw = str(
+            getattr(responder, "gray_enroll_keyword", "")
+            or getattr(pipeline, "gray_enroll_keyword", "")
+            or ""
+        ).strip()
+        alias_owners = build_preset_alias_owner_map(catalog)
+        extra_guard_kwargs = _filter_supported_kwargs(
+            validate_exact_candidate,
+            {"policy_catalog": _active_policy_catalog(request, store)},
+        )
+        ok, block_reason, _ = validate_exact_candidate(
+            pattern,
+            target_kind=target_kind,
+            target_id=target_id,
+            existing_preset_aliases=alias_owners,
+            gray_enroll_keyword=gray_kw,
+            filter_rule_catalog=_active_filter_rule_catalog(request, store),
+            **extra_guard_kwargs,
+        )
+        if not ok:
+            return _redirect_admin("triage-learn-blocked", reason=block_reason)
+
+        try:
+            await asyncio.to_thread(
+                store.create_manual_learned_rule,
+                target_kind=target_kind,
+                target_id=target_id,
+                match_type="exact",
+                pattern=pattern,
+                operator_username=principal.username,
+            )
+        except ValueError as exc:
+            if "duplicate_pattern" in str(exc):
+                return _redirect_admin("triage-rule-conflict")
+            return _redirect_admin("invalid")
+
+        route_map = {
+            "preset": "tier1_preset",
+            "greeting": "greeting",
+            "vague_complaint": "vague_complaint",
+            "unknown": "unknown",
+            "invalid": "false_alarm",
+        }
+        mapped_route = route_map.get(target_kind, "ok")
+        existing_fb = run.get("audit_feedback") if isinstance(run.get("audit_feedback"), Mapping) else None
+        existing_note = str(existing_fb.get("note") or "").strip() if existing_fb else ""
+        await asyncio.to_thread(
+            store.upsert_triage_feedback,
+            run_id=run_id,
+            expected_route=mapped_route,
+            note=existing_note,
+            operator_username=principal.username,
+        )
+        if responder is not None and hasattr(responder, "reload_learned_rules"):
+            await asyncio.to_thread(responder.reload_learned_rules)
+        return _redirect_admin("triage-rule-learned")
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/reply")
     async def reply_inbox_from_dashboard(
@@ -7269,6 +7556,105 @@ def create_dashboard_router(
         )
         return _redirect_librarian("inbox-restored", **redir_kw)
 
+    @router.post("/dashboard/librarian/inbox/{event_seq}/to-feedback")
+    async def convert_inbox_to_feedback(request: Request, event_seq: int) -> Response:
+        principal, error = await _auth(
+            request,
+            required_permission=PERM_CLOSE_CASE,
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
+            return _redirect_librarian("invalid", **redir_kw)
+
+        send_receipt = form.get("send_receipt", "").strip().lower() == "yes"
+        if send_receipt and not principal.has_permission(PERM_REPLY_READER):
+            return _plain_error(403, "reply permission required")
+
+        converted = await asyncio.to_thread(
+            store.convert_inbound_event_to_feedback,
+            event_seq,
+            operator_username=principal.username,
+        )
+        if converted is None:
+            return _redirect_librarian("not-found", **redir_kw)
+
+        if not send_receipt:
+            return _redirect_librarian(
+                "inbox-already-feedback" if converted.get("already_existed") else "inbox-to-feedback",
+                **redir_kw,
+            )
+
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        target = store.get_inbox_event_target(event_seq)
+        if pipeline is None or target is None:
+            return _redirect_librarian("inbox-feedback-receipt-failed", **redir_kw)
+
+        tpl_cat = _active_template_catalog(request, store)
+        receipt_text = (
+            (tpl_cat.get_reply("feedback") if tpl_cat is not None else "")
+            or store.get_builtin_template_overrides().get("feedback")
+            or FEEDBACK_RECEIVED_REPLY
+        )
+        async with reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+            quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
+            if not quota.get("can_reply"):
+                return _redirect_librarian("inbox-feedback-receipt-failed", **redir_kw)
+            delivery = await pipeline.deliver_staff_reply(
+                account_id=target["account_id"],
+                reader_id=target["reader_id"],
+                trigger_ref_id=event_seq,
+                content=receipt_text,
+                operator_username=principal.username,
+                seq=event_seq,
+            )
+            if not delivery.get("ok"):
+                return _redirect_librarian("inbox-feedback-receipt-failed", **redir_kw)
+        return _redirect_librarian("inbox-to-feedback-sent", **redir_kw)
+
+    @router.post("/dashboard/librarian/inbox/{event_seq}/to-staff")
+    async def escalate_inbox_to_staff(request: Request, event_seq: int) -> Response:
+        principal, error = await _auth(
+            request,
+            required_permission=PERM_CLOSE_CASE,
+        )
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=8192, max_fields=16)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
+            return _redirect_librarian("invalid", **redir_kw)
+
+        escalated = await asyncio.to_thread(
+            store.escalate_inbound_event_to_staff_case,
+            event_seq,
+            operator_username=principal.username,
+        )
+        if escalated is None:
+            return _redirect_librarian("not-found", **redir_kw)
+        return _redirect_librarian(
+            "inbox-already-staff" if escalated.get("already_existed") else "inbox-to-staff",
+            **redir_kw,
+        )
+
     @router.get("/dashboard/admin")
     async def admin_dashboard(request: Request) -> Response:
         principal, error = await _auth(request, require_admin=True)
@@ -7288,6 +7674,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin"),
                 site_branding=_site_branding_from_request(request, store),
+                learned_targets=_learned_target_options(request, store),
             ),
             headers=_ADMIN_SECURITY_HEADERS,
         )
@@ -7834,6 +8221,7 @@ def create_dashboard_router(
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
+                quick_templates=_inbox_quick_templates(request, store),
             ),
             headers=_FLOW_SECURITY_HEADERS,
         )
@@ -11584,6 +11972,7 @@ def create_dashboard_router(
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
+                quick_templates=_inbox_quick_templates(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )

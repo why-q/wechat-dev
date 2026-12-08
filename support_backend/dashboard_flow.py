@@ -369,6 +369,14 @@ _STAGE_SPECS: Final[dict[str, tuple[str, str, str, tuple[str, ...], tuple[str, .
         ("e_in_flt", "e_flt_sch", "e_sch_t1b", "e_t1b_preset"),
         "green",
     ),
+    "decision_feedback": (
+        "决策意见反馈",
+        "good",
+        "gate_preset",
+        ("inbound", "filter", "scheduler", "tier1b", "gate_preset"),
+        ("e_in_flt", "e_flt_sch", "e_sch_t1b", "e_t1b_preset"),
+        "green",
+    ),
     "decision_vague_complaint": (
         "模糊抱怨引导",
         "ochre",
@@ -588,6 +596,7 @@ _DECISION_ROUTE_ZH: Final[dict[str, str]] = {
     "staff_action": "人工跟进",
     "staff": "人工跟进",
     "emergency": "紧急事项",
+    "feedback": "意见反馈",
     "greeting": "读者问候",
     "vague_complaint": "模糊抱怨",
     "unknown": "超范围",
