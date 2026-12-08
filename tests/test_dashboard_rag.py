@@ -24,6 +24,7 @@ from support_backend.dashboard_rag import (
 )
 from support_backend.db import SupportStore
 from support_backend.pipeline import SupportPipeline
+from support_backend.policies import PolicyCatalog, render_policy_markdown
 from support_backend.presets import PresetCatalog
 try:
     from tests.test_app import _ASGIClient
@@ -706,7 +707,7 @@ class DashboardRagTests(unittest.TestCase):
         self.assertFalse(yaml_res.ok)
         self.assertTrue(any("YAML" in err for err in yaml_res.errors))
 
-        # Non-blocking warnings: image + WeChat > 1800 bytes + duplicate alias.
+        # Non-blocking warnings: image + duplicate alias + empty applicability (<= 1800 B).
         warn_md = (
             "---\n"
             'id: "opening-hours"\n'
@@ -717,8 +718,7 @@ class DashboardRagTests(unittest.TestCase):
             'applicability: ""\n'
             "---\n"
             "![示意图](https://www.lib.stu.edu.cn/pic.png)\n\n"
-            + ("馆藏开放时间说明" * 120)
-            + "\n"
+            "每天 8:00-22:30 开放，欢迎到馆自习。\n"
         )
         warn_res = validate_preset_markdown(
             warn_md,
@@ -729,7 +729,82 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual(warn_res.aliases, ("几点开门",))
         warn_joined = "\n".join(warn_res.warnings)
         self.assertIn("图片", warn_joined)
-        self.assertIn("1800", warn_joined)
+        self.assertIn("applicability", warn_joined)
+
+        # Exceeding 1800 UTF-8 bytes, PII (phone/email/long digits), and one-off phrasing must block.
+        oversized_md = (
+            "---\n"
+            'id: "opening-hours"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            'applicability: "常规开闭馆时间咨询"\n'
+            "---\n"
+            + ("馆藏开放时间说明" * 120)
+            + "\n"
+        )
+        oversized_res = validate_preset_markdown(
+            oversized_md,
+            expected_preset_id="opening-hours",
+            catalog=catalog,
+        )
+        self.assertFalse(oversized_res.ok)
+        self.assertIn("1800", "\n".join(oversized_res.errors))
+
+        policy_cat = PolicyCatalog.default()
+        for label, bad_guard_md, expected_substr in (
+            (
+                "mobile",
+                '---\nid: "opening-hours"\ntitle: "开馆时间"\naliases:\n  - "几点开门"\n'
+                'applicability: "常规开闭馆时间咨询"\n---\n请联系管理员 13812345678。\n',
+                "手机号",
+            ),
+            (
+                "email",
+                '---\nid: "opening-hours"\ntitle: "开馆时间"\naliases:\n  - "几点开门"\n'
+                'applicability: "常规开闭馆时间咨询"\n---\n请发邮件至 reader@example.com 咨询。\n',
+                "邮箱",
+            ),
+            (
+                "long_digits",
+                '---\nid: "opening-hours"\ntitle: "开馆时间"\naliases:\n  - "几点开门"\n'
+                'applicability: "常规开闭馆时间咨询"\n---\n请核对学号 2024123456 信息。\n',
+                "学号",
+            ),
+            (
+                "one_off",
+                '---\nid: "opening-hours"\ntitle: "开馆时间"\naliases:\n  - "几点开门"\n'
+                'applicability: "常规开闭馆时间咨询"\n---\n已为您办理开放预约登记。\n',
+                "一次性",
+            ),
+        ):
+            guard_res = validate_preset_markdown(
+                bad_guard_md,
+                expected_preset_id="opening-hours",
+                catalog=catalog,
+                policy_catalog=policy_cat,
+            )
+            self.assertFalse(guard_res.ok, f"expected {label} to fail")
+            self.assertIn(expected_substr, "\n".join(guard_res.errors), f"missing {label} msg")
+
+        # Allowlisted official STU library email & phone pass PII guardrails cleanly.
+        official_ok_md = (
+            "---\n"
+            'id: "opening-hours"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            'applicability: "常规开闭馆时间咨询"\n'
+            "---\n"
+            "如有疑问请致电 0754-86503212 或发邮件至 library@stu.edu.cn 咨询。\n"
+        )
+        official_res = validate_preset_markdown(
+            official_ok_md,
+            expected_preset_id="opening-hours",
+            catalog=catalog,
+            policy_catalog=policy_cat,
+        )
+        self.assertTrue(official_res.ok, official_res.errors)
 
     def test_preset_manual_edit_readonly_validate_save_and_hot_reload(self):
         from urllib.parse import urlencode
@@ -915,6 +990,125 @@ class DashboardRagTests(unittest.TestCase):
         self.assertIn("固定答案卡片已通过 Markdown 校验并保存，已热重载生效。", after_list.text)
         self.assertIn("动态热更", after_list.text)
         self.assertIn("周日几点开馆", after_list.text)
+
+    def test_preset_manual_edit_blocks_1800_bytes_pii_and_oneoff_with_policy_allowlist(self):
+        from urllib.parse import urlencode
+
+        reload_calls: list[int] = []
+        self.app.state.support_responder.reload_presets = lambda: reload_calls.append(1)
+
+        # Configure dynamic PolicyCatalog with a custom official email domain & phone regex.
+        policies_dir = Path(self.tmpdir.name) / "policies"
+        policies_dir.mkdir(exist_ok=True)
+        (policies_dir / "preset_and_redaction_guardrails.md").write_text(
+            render_policy_markdown(
+                policy_id="preset_and_redaction_guardrails",
+                title="预设防泄漏与官方白名单",
+                slot="preset_and_redaction_guardrails",
+                required=True,
+                enabled=True,
+                config={
+                    "official_phone_patterns": [r"0754-8650\d{4}"],
+                    "eval_preserve_phone_patterns": [r"0754-8650\d{4}"],
+                    "official_emails": ["libdesk@example.edu.cn"],
+                    "official_email_domains": [],
+                    "official_email_domain_prefixes": [],
+                    "one_off_phrases": ["已为您办理"],
+                },
+            ),
+            encoding="utf-8",
+        )
+        self.app.state.support_responder.policy_catalog = PolicyCatalog.from_dir(policies_dir)
+
+        blocked_cases = (
+            (
+                "over_1800b",
+                '---\nid: "opening-hours"\ntitle: "开馆时间"\naliases:\n  - "几点开门"\n'
+                'applicability: "常规开闭馆时间咨询"\n---\n' + ("开馆说明" * 300) + "\n",
+                "1800",
+            ),
+            (
+                "mobile",
+                '---\nid: "opening-hours"\ntitle: "开馆时间"\naliases:\n  - "几点开门"\n'
+                'applicability: "常规开闭馆时间咨询"\n---\n请联系 13900139000。\n',
+                "手机号",
+            ),
+            (
+                "email",
+                '---\nid: "opening-hours"\ntitle: "开馆时间"\naliases:\n  - "几点开门"\n'
+                'applicability: "常规开闭馆时间咨询"\n---\n请发邮件到 reader@gmail.com。\n',
+                "邮箱",
+            ),
+            (
+                "long_digits",
+                '---\nid: "opening-hours"\ntitle: "开馆时间"\naliases:\n  - "几点开门"\n'
+                'applicability: "常规开闭馆时间咨询"\n---\n工号 2024998877。\n',
+                "学号",
+            ),
+            (
+                "one_off",
+                '---\nid: "opening-hours"\ntitle: "开馆时间"\naliases:\n  - "几点开门"\n'
+                'applicability: "常规开闭馆时间咨询"\n---\n已为您办理加急登记。\n',
+                "一次性",
+            ),
+        )
+        for label, bad_md, expected_msg in blocked_cases:
+            for action in ("validate", "save"):
+                resp = self.client.https_request(
+                    "POST",
+                    "/dashboard/admin/rag/presets/edit",
+                    body=urlencode(
+                        {
+                            "mode": "edit",
+                            "preset_id": "opening-hours",
+                            "tab": "presets",
+                            "action": action,
+                            "markdown_content": bad_md,
+                        }
+                    ).encode("utf-8"),
+                    headers={
+                        **self.admin_auth,
+                        "origin": _PUBLIC_ORIGIN,
+                        "content-type": "application/x-www-form-urlencoded",
+                    },
+                )
+                self.assertEqual(resp.status_code, 422, f"{label}/{action} expected 422")
+                self.assertIn(expected_msg, resp.text, f"{label}/{action} missing hint")
+        self.assertEqual(list(self.dynamic_presets_dir.glob("1.*.md")), [])
+        self.assertEqual(reload_calls, [])
+
+        # Dynamic PolicyCatalog allowlisted email & phone must be accepted when saving edit.
+        allowlisted_md = (
+            "---\n"
+            'id: "opening-hours"\n'
+            'title: "开馆时间"\n'
+            "aliases:\n"
+            '  - "几点开门"\n'
+            'applicability: "常规开闭馆时间咨询"\n'
+            "---\n"
+            "总服务台电话 0754-86503212，咨询邮箱 libdesk@example.edu.cn。\n"
+        )
+        save_resp = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/presets/edit",
+            body=urlencode(
+                {
+                    "mode": "edit",
+                    "preset_id": "opening-hours",
+                    "tab": "presets",
+                    "action": "save",
+                    "markdown_content": allowlisted_md,
+                }
+            ).encode("utf-8"),
+            headers={
+                **self.admin_auth,
+                "origin": _PUBLIC_ORIGIN,
+                "content-type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(save_resp.status_code, 303)
+        self.assertIn("result=preset-saved", save_resp.headers["location"])
+        self.assertEqual(len(reload_calls), 1)
 
     def test_malformed_yaml_and_non_utf8_md_do_not_crash_rag_listing(self):
         # Write broken YAML and invalid UTF-8 files across Tier 2, Preset, Background, and Staged.

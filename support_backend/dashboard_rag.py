@@ -67,7 +67,7 @@ from .policies import (
     render_policy_markdown,
     validate_policy_markdown,
 )
-from .preset_workflow import deterministic_preset_guardrails
+from .preset_workflow import deterministic_preset_guardrails, preset_pii_and_oneoff_guardrails
 from .presets import (
     PresetCatalog,
     PresetDocument,
@@ -2540,6 +2540,7 @@ def validate_preset_markdown(
     *,
     expected_preset_id: str,
     catalog: PresetCatalog | None = None,
+    policy_catalog: PolicyCatalog | None = None,
 ) -> PresetMarkdownValidation:
     """Strictly validate YAML frontmatter, preset schema, alias uniqueness, and Markdown syntax."""
     normalized = str(raw_markdown or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -2823,9 +2824,21 @@ def validate_preset_markdown(
 
     body_bytes = len(body.encode("utf-8"))
     if body and body_bytes > _MAX_PRESET_WECHAT_BYTES:
-        warnings.append(
-            f"正文 UTF-8 字节数（{body_bytes:,} B）超过微信客服单条文本回复 {_MAX_PRESET_WECHAT_BYTES} B 建议上限，推送时可能被截断。"
+        errors.append(
+            f"回复正文超出微信客服单条消息上限（当前 {body_bytes:,} 字节，上限 {_MAX_PRESET_WECHAT_BYTES} UTF-8 字节）。"
         )
+
+    if normalized.strip():
+        guardrail_reasons = preset_pii_and_oneoff_guardrails(
+            title=title,
+            aliases=aliases,
+            applicability=applicability,
+            body=body,
+            policy_catalog=policy_catalog,
+        )
+        for reason in guardrail_reasons:
+            if reason not in errors:
+                errors.append(reason)
 
     final_markdown = normalized if normalized.endswith("\n") else (normalized + "\n")
     return PresetMarkdownValidation(
@@ -2849,6 +2862,7 @@ def save_edited_preset_markdown(
     dynamic_presets_dir: Path,
     preset_id: str,
     raw_markdown: str,
+    policy_catalog: PolicyCatalog | None = None,
 ) -> tuple[bool, PresetMarkdownValidation | None]:
     """Validate preset Markdown strictly first, then atomically save dynamic preset overlay."""
     loaded = read_preset_markdown_by_id(corpus_dir, dynamic_presets_dir, preset_id)
@@ -2859,6 +2873,7 @@ def save_edited_preset_markdown(
         raw_markdown,
         expected_preset_id=preset.preset_id,
         catalog=catalog,
+        policy_catalog=policy_catalog,
     )
     if not validation.ok:
         return False, validation
@@ -3054,14 +3069,10 @@ def validate_preset_for_create_or_import(
         raw_markdown,
         expected_preset_id="",
         catalog=None,
+        policy_catalog=policy_catalog,
     )
     errors = list(base.errors)
     warnings = list(base.warnings)
-
-    if base.body and base.body_bytes > _MAX_PRESET_WECHAT_BYTES:
-        errors.append(
-            f"回复正文超出微信客服单条消息上限（当前 {base.body_bytes:,} 字节，上限 {_MAX_PRESET_WECHAT_BYTES} UTF-8 字节）。"
-        )
 
     effective_catalog = catalog if catalog is not None else PresetCatalog([])
     if base.preset_id:
@@ -5172,7 +5183,7 @@ def render_preset_markdown_editor_page(
         '<div class="panel-head">'
         "<div>"
         f'<h2 id="rag-preset-editor-title">{_esc(heading_title)}</h2>'
-        '<p class="panel-note">保存前强制校验：首行须为 YAML Frontmatter（<code>--- ... ---</code>），包含合法 <code>id</code>、单行 <code>title</code>、无冲突且非单字的 <code>aliases</code> 列表与清晰 <code>applicability</code>；新建时同步执行隐私脱敏与 1800 UTF-8 字节上限检查。</p>'
+        '<p class="panel-note">保存前强制校验：首行须为 YAML Frontmatter（<code>--- ... ---</code>），包含合法 <code>id</code>、单行 <code>title</code>、无冲突且非单字的 <code>aliases</code> 列表与清晰 <code>applicability</code>；保存时同步执行隐私脱敏（含一次性个案措辞）与 1800 UTF-8 字节上限检查。</p>'
         "</div>"
         "</div>"
         f"{validation_html}"

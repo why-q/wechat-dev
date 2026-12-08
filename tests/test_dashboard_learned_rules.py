@@ -596,6 +596,50 @@ class LearnedTemplatePresetEditRollbackTests(unittest.TestCase):
                 release_learned.set()
                 store.close()
 
+    def test_preset_inline_edit_blocks_pii_and_one_off_phrases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, store, responder, headers_get, headers_post = self._make_two_preset_app(Path(td))
+            dynamic_dir = responder.dynamic_presets_dir
+            assert dynamic_dir is not None
+
+            async def scenario() -> None:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="https://dashboard.example.test",
+                    follow_redirects=False,
+                ) as client:
+                    for label, bad_body in (
+                        ("mobile", "请联系老师 13812345678 处理。"),
+                        ("email", "请发邮件至 student@example.com 咨询。"),
+                        ("long_digits", "请核对学号 2024123456 信息。"),
+                        ("one_off", "已为您办理续借手续。"),
+                    ):
+                        resp = await client.post(
+                            "/dashboard/admin/learned-rules/templates/edit",
+                            headers=headers_post,
+                            content=urlencode(
+                                {
+                                    "target_key": "preset:preset_book_renew",
+                                    "title": "图书续借",
+                                    "applicability": "普通图书续借说明",
+                                    "aliases": "图书续借",
+                                    "body": bad_body,
+                                }
+                            ),
+                        )
+                        self.assertEqual(resp.status_code, 303, f"expected 303 for {label}")
+                        self.assertIn("result=tpl-guardrail", resp.headers["location"], f"missing notice for {label}")
+                        notice_page = await client.get(resp.headers["location"], headers=headers_get)
+                        self.assertEqual(notice_page.status_code, 200)
+                        self.assertIn("个人隐私信息", notice_page.text)
+                    self.assertEqual(list(dynamic_dir.glob("1.*.md")) if dynamic_dir.is_dir() else [], [])
+
+            try:
+                asyncio.run(scenario())
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

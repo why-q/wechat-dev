@@ -232,6 +232,7 @@ from .preset_workflow import (
     generate_preset_proposal,
     make_preset_llm_fn,
     maybe_scan_preset_draft,
+    preset_pii_and_oneoff_guardrails,
 )
 from .presets import (
     PresetCatalog,
@@ -8770,6 +8771,7 @@ def create_dashboard_router(
                     dynamic_presets_dir=dynamic_presets_dir,
                     preset_id=preset.preset_id,
                     raw_markdown=markdown_content,
+                    policy_catalog=_active_policy_catalog(request, store),
                 )
                 if validation is None:
                     return _redirect_rag("not-found", tab=safe_tab)
@@ -8809,6 +8811,7 @@ def create_dashboard_router(
                 markdown_content,
                 expected_preset_id=preset.preset_id,
                 catalog=catalog,
+                policy_catalog=_active_policy_catalog(request, store),
             )
             attempted_save = False
             status_code = 200 if validation.ok else 422
@@ -10193,6 +10196,16 @@ def create_dashboard_router(
                     for line in raw_aliases.replace("\r\n", "\n").split("\n")
                     if line.strip()
                 ]
+                guardrail_reasons = await asyncio.to_thread(
+                    preset_pii_and_oneoff_guardrails,
+                    title=title,
+                    aliases=aliases,
+                    applicability=applicability,
+                    body=body,
+                    policy_catalog=_active_policy_catalog(request, store),
+                )
+                if guardrail_reasons:
+                    return _redirect_learned(ret_query, "tpl-guardrail")
                 try:
                     snapshot = await asyncio.to_thread(
                         snapshot_dynamic_preset_files,

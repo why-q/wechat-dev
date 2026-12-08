@@ -279,6 +279,48 @@ def _clean_aliases(aliases: Sequence[str]) -> list[str]:
     return result
 
 
+def preset_pii_and_oneoff_guardrails(
+    *,
+    title: str,
+    aliases: Sequence[str],
+    applicability: str,
+    body: str,
+    policy_catalog: Any = None,
+) -> list[str]:
+    """Check preset text fields for unredacted PII and one-off reply phrasing."""
+    reasons: list[str] = []
+    clean_title = str(title).strip()
+    cleaned_aliases = _clean_aliases(aliases)
+    clean_applicability = str(applicability).strip()
+    clean_body = str(body).strip()
+
+    all_text = "\n".join([clean_title, *cleaned_aliases, clean_applicability, clean_body])
+    stripped_for_pii = _strip_allowed_public_tokens(all_text, policy_catalog=policy_catalog)
+
+    if _MOBILE_PHONE_RE.search(stripped_for_pii):
+        reasons.append("检测到疑似个人手机号，请脱敏删除后再提交。")
+
+    if _EMAIL_RE.search(stripped_for_pii):
+        reasons.append("检测到疑似电子邮箱地址，请脱敏删除后再提交。")
+
+    without_mobile = _MOBILE_PHONE_RE.sub(" ", stripped_for_pii)
+    if _LONG_DIGITS_RE.search(without_mobile):
+        reasons.append("检测到疑似学号、借阅证号、图书条码或证件号（8-18 位连续数字），请脱敏删除。")
+
+    one_off_phrases = (
+        policy_catalog.preset_and_redaction_guardrails.one_off_phrases
+        if policy_catalog is not None
+        else _ONE_OFF_PHRASES
+    )
+    matched_phrases = [phrase for phrase in one_off_phrases if phrase in all_text]
+    if matched_phrases:
+        reasons.append(
+            "检测到一次性人工个案处理措辞（" + "、".join(matched_phrases) + "），请改写为通用规则说明。"
+        )
+
+    return reasons
+
+
 def deterministic_preset_guardrails(
     *,
     mode: str,
@@ -351,29 +393,15 @@ def deterministic_preset_guardrails(
     if valid_alias_count == 0:
         reasons.append("至少需要 1 个有效触发别名（aliases）。")
 
-    all_text = "\n".join([clean_title, *cleaned_aliases, clean_applicability, clean_body])
-    stripped_for_pii = _strip_allowed_public_tokens(all_text, policy_catalog=policy_catalog)
-
-    if _MOBILE_PHONE_RE.search(stripped_for_pii):
-        reasons.append("检测到疑似个人手机号，请脱敏删除后再提交。")
-
-    if _EMAIL_RE.search(stripped_for_pii):
-        reasons.append("检测到疑似电子邮箱地址，请脱敏删除后再提交。")
-
-    without_mobile = _MOBILE_PHONE_RE.sub(" ", stripped_for_pii)
-    if _LONG_DIGITS_RE.search(without_mobile):
-        reasons.append("检测到疑似学号、借阅证号、图书条码或证件号（8-18 位连续数字），请脱敏删除。")
-
-    one_off_phrases = (
-        policy_catalog.preset_and_redaction_guardrails.one_off_phrases
-        if policy_catalog is not None
-        else _ONE_OFF_PHRASES
-    )
-    matched_phrases = [phrase for phrase in one_off_phrases if phrase in all_text]
-    if matched_phrases:
-        reasons.append(
-            "检测到一次性人工个案处理措辞（" + "、".join(matched_phrases) + "），请改写为通用规则说明。"
+    reasons.extend(
+        preset_pii_and_oneoff_guardrails(
+            title=clean_title,
+            aliases=cleaned_aliases,
+            applicability=clean_applicability,
+            body=clean_body,
+            policy_catalog=policy_catalog,
         )
+    )
 
     return reasons
 
