@@ -1702,8 +1702,10 @@ textarea.form-control {
    ============================================================ */
 .case-filter-toggle {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
   padding: 3px;
   border-radius: var(--radius-small);
   border: 1px solid var(--rule);

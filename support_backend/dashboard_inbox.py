@@ -6,7 +6,13 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .db import SupportStore
+from .db import (
+    INBOX_FILTER_ALL,
+    INBOX_FILTER_HIDE_AUTO,
+    INBOX_FILTER_HIDE_REPLIED,
+    SupportStore,
+    normalize_inbox_filter,
+)
 from .filters import is_wechat_unsupported_placeholder
 from .media import sanitize_http_url
 from .shared import escape_html
@@ -517,11 +523,13 @@ def _inbox_paging_href(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     inbox_page: int = 1,
     cases_page: int = 1,
     closed_page: int = 1,
     page_size: int = PAGE_SIZE,
 ) -> str:
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     params: list[str] = []
     if before is not None:
         params.append(f"before={int(before)}")
@@ -529,8 +537,8 @@ def _inbox_paging_href(
         params.append(f"view={active_view}")
     if show_closed:
         params.append("show=all")
-    if hide_auto_replied:
-        params.append("inbox_filter=unreplied")
+    if resolved_filter != INBOX_FILTER_ALL:
+        params.append(f"inbox_filter={resolved_filter}")
     if page_size != PAGE_SIZE:
         params.append(f"page_size={int(page_size)}")
     if cases_page > 1:
@@ -550,16 +558,18 @@ def _render_inbox_filter_toggle(
     *,
     active_view: str,
     show_closed: bool,
-    hide_auto_replied: bool,
+    hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     cases_page: int = 1,
     closed_page: int = 1,
     page_size: int = PAGE_SIZE,
 ) -> str:
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     all_href = _inbox_paging_href(
         before=None,
         active_view=active_view,
         show_closed=show_closed,
-        hide_auto_replied=False,
+        inbox_filter=INBOX_FILTER_ALL,
         cases_page=cases_page,
         closed_page=closed_page,
         page_size=page_size,
@@ -568,17 +578,28 @@ def _render_inbox_filter_toggle(
         before=None,
         active_view=active_view,
         show_closed=show_closed,
-        hide_auto_replied=True,
+        inbox_filter=INBOX_FILTER_HIDE_AUTO,
         cases_page=cases_page,
         closed_page=closed_page,
         page_size=page_size,
     )
-    all_curr = ' aria-current="true"' if not hide_auto_replied else ""
-    unreplied_curr = ' aria-current="true"' if hide_auto_replied else ""
+    hide_replied_href = _inbox_paging_href(
+        before=None,
+        active_view=active_view,
+        show_closed=show_closed,
+        inbox_filter=INBOX_FILTER_HIDE_REPLIED,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        page_size=page_size,
+    )
+    all_curr = ' aria-current="true"' if resolved_filter == INBOX_FILTER_ALL else ""
+    unreplied_curr = ' aria-current="true"' if resolved_filter == INBOX_FILTER_HIDE_AUTO else ""
+    hide_replied_curr = ' aria-current="true"' if resolved_filter == INBOX_FILTER_HIDE_REPLIED else ""
     return (
-        '<div class="case-filter-toggle" role="group" aria-label="私信智能回复筛选" data-inbox-filter-toggle="1">'
-        f'<a href="{all_href}" data-inbox-filter="all"{all_curr}>全部私信</a>'
-        f'<a href="{unreplied_href}" data-inbox-filter="unreplied"{unreplied_curr}>隐藏智能客服已回复</a>'
+        '<div class="case-filter-toggle" role="group" aria-label="私信回复状态筛选" data-inbox-filter-toggle="1">'
+        f'<a href="{all_href}" data-inbox-filter="{INBOX_FILTER_ALL}"{all_curr}>全部私信</a>'
+        f'<a href="{unreplied_href}" data-inbox-filter="{INBOX_FILTER_HIDE_AUTO}"{unreplied_curr}>隐藏智能客服已回复</a>'
+        f'<a href="{hide_replied_href}" data-inbox-filter="{INBOX_FILTER_HIDE_REPLIED}"{hide_replied_curr}>隐藏已回复</a>'
         "</div>"
     )
 
@@ -615,13 +636,14 @@ def _inbox_form_state_inputs(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     inbox_page: int = 1,
     cases_page: int = 1,
     closed_page: int = 1,
 ) -> str:
     show_val = "all" if show_closed else "open"
-    filter_val = "unreplied" if hide_auto_replied else "all"
+    filter_val = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     extra_hidden = ""
     if page_size != PAGE_SIZE:
         extra_hidden += f'<input type="hidden" name="page_size" value="{int(page_size)}">'
@@ -659,6 +681,7 @@ def _render_auto_replies(
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     inbox_page: int = 1,
     cases_page: int = 1,
@@ -676,6 +699,7 @@ def _render_auto_replies(
             active_view=active_view,
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
             page_size=page_size,
             inbox_page=inbox_page,
             cases_page=cases_page,
@@ -809,6 +833,7 @@ def _render_inbox_reply_control(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     inbox_page: int = 1,
     cases_page: int = 1,
@@ -834,6 +859,7 @@ def _render_inbox_reply_control(
             active_view=active_view,
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
             page_size=page_size,
             inbox_page=inbox_page,
             cases_page=cases_page,
@@ -886,6 +912,7 @@ def _render_inbox_ignore_control(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     inbox_page: int = 1,
     cases_page: int = 1,
@@ -898,6 +925,7 @@ def _render_inbox_ignore_control(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=page_size,
         inbox_page=inbox_page,
         cases_page=cases_page,
@@ -928,6 +956,7 @@ def _render_inbox_remediation_controls(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     inbox_page: int = 1,
     cases_page: int = 1,
@@ -948,6 +977,7 @@ def _render_inbox_remediation_controls(
             active_view=active_view,
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
             page_size=page_size,
             inbox_page=inbox_page,
             cases_page=cases_page,
@@ -1001,15 +1031,17 @@ def render_inbox(
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     total_count: int | None = None,
 ) -> str:
     """Render retained reader DMs compactly on one line, with pagination and optional 48h direct reply controls."""
     view = active_view if active_view in _VALID_VIEWS else "all"
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_size = normalize_page_size(page_size)
     resolved_total = (
         max(0, int(total_count))
         if total_count is not None
-        else store.count_librarian_inbox(hide_auto_replied=hide_auto_replied)
+        else store.count_librarian_inbox(inbox_filter=resolved_filter)
     )
     total_pages = max(1, (resolved_total + safe_size - 1) // safe_size)
 
@@ -1017,7 +1049,7 @@ def render_inbox(
         rows = store.list_librarian_inbox(
             before=before,
             limit=safe_size + 1,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=resolved_filter,
         )
         has_older = len(rows) > safe_size
         page_rows = rows[:safe_size]
@@ -1027,7 +1059,7 @@ def render_inbox(
         page_rows = store.list_librarian_inbox(
             limit=safe_size,
             offset=(current_page - 1) * safe_size,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=resolved_filter,
         )
         has_older = current_page < total_pages
 
@@ -1035,7 +1067,7 @@ def render_inbox(
         before=None,
         active_view=view,
         show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
+        inbox_filter=resolved_filter,
         inbox_page=1,
         cases_page=cases_page,
         closed_page=closed_page,
@@ -1044,7 +1076,7 @@ def render_inbox(
     filter_toggle = _render_inbox_filter_toggle(
         active_view=view,
         show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
+        inbox_filter=resolved_filter,
         cases_page=cases_page,
         closed_page=closed_page,
         page_size=safe_size,
@@ -1056,11 +1088,12 @@ def render_inbox(
             else ""
         )
         chip = "0 条"
-        empty_note = (
-            "当前没有未由智能客服回复的读者私信。"
-            if hide_auto_replied
-            else "当前没有保留中的读者私信。"
-        )
+        if resolved_filter == INBOX_FILTER_HIDE_REPLIED:
+            empty_note = "当前没有未回复的读者私信。"
+        elif resolved_filter == INBOX_FILTER_HIDE_AUTO:
+            empty_note = "当前没有未由智能客服回复的读者私信。"
+        else:
+            empty_note = "当前没有保留中的读者私信。"
         return (
             '<section class="panel queue-panel" data-inbox-count="0" data-inbox-total="0">'
             '<div class="panel-head">'
@@ -1131,7 +1164,7 @@ def render_inbox(
             can_reply=can_reply,
             active_view=view,
             show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=resolved_filter,
             page_size=safe_size,
             inbox_page=current_page,
             cases_page=cases_page,
@@ -1143,7 +1176,7 @@ def render_inbox(
                 row,
                 active_view=view,
                 show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
+                inbox_filter=resolved_filter,
                 page_size=safe_size,
                 inbox_page=current_page,
                 cases_page=cases_page,
@@ -1159,7 +1192,7 @@ def render_inbox(
                 quick_templates=quick_templates,
                 active_view=view,
                 show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
+                inbox_filter=resolved_filter,
                 page_size=safe_size,
                 inbox_page=current_page,
                 cases_page=cases_page,
@@ -1181,7 +1214,7 @@ def render_inbox(
             is_text_eligible=is_text_eligible,
             active_view=view,
             show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=resolved_filter,
             page_size=safe_size,
             inbox_page=current_page,
             cases_page=cases_page,
@@ -1189,8 +1222,10 @@ def render_inbox(
         )
 
         seq = _safe_int(row.get("seq"), 0)
+        is_staff_replied = _row_has_staff_reply(row)
         is_ignored = bool(row.get("ignored"))
         auto_attr = "1" if is_auto_replied else "0"
+        staff_attr = "1" if is_staff_replied else "0"
         ignored_attr = "1" if is_ignored else "0"
         row_cls = "case-row case-row--compact case-row--ignored" if is_ignored else "case-row case-row--compact"
         id_attr = f' id="inbox-{seq}"' if seq > 0 else ""
@@ -1257,7 +1292,7 @@ def render_inbox(
         else:
             text_html = f'<p class="inbox-text" title="{escape_html(content)}">{badge_html}{escape_html(content)}</p>'
         items.append(
-            f'<li class="{row_cls}"{id_attr} data-auto-replied="{auto_attr}" data-ignored="{ignored_attr}"{seq_attr}>'
+            f'<li class="{row_cls}"{id_attr} data-auto-replied="{auto_attr}" data-staff-replied="{staff_attr}" data-ignored="{ignored_attr}"{seq_attr}>'
             f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">{escape_html(short_time)}</time>'
             f"{text_html}"
             f"{state_html}"
@@ -1276,7 +1311,7 @@ def render_inbox(
                 before=int(page_rows[-1]["seq"]),
                 active_view=view,
                 show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
+                inbox_filter=resolved_filter,
                 cases_page=cases_page,
                 closed_page=closed_page,
                 page_size=safe_size,
@@ -1296,7 +1331,7 @@ def render_inbox(
                 before=None,
                 active_view=view,
                 show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
+                inbox_filter=resolved_filter,
                 inbox_page=current_page - 1,
                 cases_page=cases_page,
                 closed_page=closed_page,
@@ -1309,7 +1344,7 @@ def render_inbox(
                 before=None,
                 active_view=view,
                 show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
+                inbox_filter=resolved_filter,
                 inbox_page=current_page + 1,
                 cases_page=cases_page,
                 closed_page=closed_page,

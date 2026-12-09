@@ -233,6 +233,30 @@ _FLOW_STAGE_STRICT_CASE_STAGES = frozenset(
 )
 _PRESET_DRAFT_DEDUPE_STATUSES: tuple[str, ...] = ("draft", "rejected", "published")
 _GRAY_ENROLL_REDACTED_TEXT = "灰度入组消息，内容不展示"
+INBOX_FILTER_ALL = "all"
+INBOX_FILTER_HIDE_AUTO = "unreplied"
+INBOX_FILTER_HIDE_REPLIED = "hide_replied"
+VALID_INBOX_FILTERS: frozenset[str] = frozenset(
+    {
+        INBOX_FILTER_ALL,
+        INBOX_FILTER_HIDE_AUTO,
+        INBOX_FILTER_HIDE_REPLIED,
+    }
+)
+
+
+def normalize_inbox_filter(
+    inbox_filter: object = None,
+    *,
+    hide_auto_replied: bool = False,
+) -> str:
+    """Normalize a librarian inbox filter string with backward-compatible bool fallback."""
+    raw = str(inbox_filter or "").strip().lower()
+    if raw in VALID_INBOX_FILTERS:
+        return raw
+    return INBOX_FILTER_HIDE_AUTO if hide_auto_replied else INBOX_FILTER_ALL
+
+
 _INBOX_AUTO_REPLY_MATCH_SQL = (
     "o.account_id = ie.account_id "
     "AND o.reader_id = ie.reader_id "
@@ -246,6 +270,64 @@ _INBOX_AUTO_REPLY_MATCH_SQL = (
     "OR (o.trigger_kind = 'greeting' AND ie.batch_id IS NULL AND o.trigger_ref_id = ie.seq)"
     ")"
 )
+_INBOX_STAFF_REPLY_MATCH_SQL = (
+    "o.account_id = ie.account_id "
+    "AND o.reader_id = ie.reader_id "
+    "AND ("
+    "(o.trigger_kind = 'staff_dashboard_reply' AND o.trigger_ref_id = ie.seq) "
+    "OR ("
+    "ie.batch_id IS NOT NULL "
+    "AND o.trigger_kind = 'staff_dashboard_reply' "
+    "AND EXISTS ("
+    "SELECT 1 FROM inbound_events AS ie_b "
+    "WHERE ie_b.seq = o.trigger_ref_id "
+    "AND ie_b.account_id = ie.account_id "
+    "AND ie_b.reader_id = ie.reader_id "
+    "AND ie_b.batch_id = ie.batch_id"
+    ")"
+    ") "
+    "OR ("
+    "ie.staff_case_id IS NOT NULL "
+    "AND o.created_at_epoch >= ie.received_at_epoch "
+    "AND ("
+    "(o.trigger_kind = 'staff_case_reply' AND o.trigger_ref_id = ie.staff_case_id) "
+    "OR ("
+    "o.trigger_kind = 'staff_dashboard_reply' "
+    "AND EXISTS ("
+    "SELECT 1 FROM inbound_events AS ie_c "
+    "WHERE ie_c.seq = o.trigger_ref_id "
+    "AND ie_c.account_id = ie.account_id "
+    "AND ie_c.reader_id = ie.reader_id "
+    "AND ie_c.staff_case_id = ie.staff_case_id"
+    ")"
+    ")"
+    ")"
+    ")"
+    ")"
+)
+
+
+def _append_inbox_filter_clauses(clauses: list[str], inbox_filter: str) -> None:
+    """Append SQL WHERE predicates for the resolved librarian inbox filter."""
+    if inbox_filter in (INBOX_FILTER_HIDE_AUTO, INBOX_FILTER_HIDE_REPLIED):
+        clauses.append("ie.ignored_at_epoch IS NULL")
+        clauses.append(
+            f"""NOT EXISTS (
+                SELECT 1
+                FROM outbound_replies AS o
+                WHERE o.status = 'sent'
+                  AND {_INBOX_AUTO_REPLY_MATCH_SQL}
+            )"""
+        )
+    if inbox_filter == INBOX_FILTER_HIDE_REPLIED:
+        clauses.append(
+            f"""NOT EXISTS (
+                SELECT 1
+                FROM outbound_replies AS o
+                WHERE o.status = 'sent'
+                  AND {_INBOX_STAFF_REPLY_MATCH_SQL}
+            )"""
+        )
 _BATCH_HAS_COMPLETION_RECORD_SQL = (
     "("
     "EXISTS (SELECT 1 FROM triage_runs AS tr WHERE tr.batch_id = mb.batch_id) "
@@ -3819,8 +3901,14 @@ class SupportStore:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def count_librarian_inbox(self, *, hide_auto_replied: bool = False) -> int:
+    def count_librarian_inbox(
+        self,
+        *,
+        hide_auto_replied: bool = False,
+        inbox_filter: str | None = None,
+    ) -> int:
         """Return total count of retained reader messages matching the librarian inbox filter."""
+        resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
         with self._lock:
             now = float(self._clock())
             clauses = [
@@ -3833,16 +3921,7 @@ class SupportStore:
             if self.retention_seconds > 0:
                 clauses.append("ie.received_at_epoch >= ?")
                 params.append(now - self.retention_seconds)
-            if hide_auto_replied:
-                clauses.append("ie.ignored_at_epoch IS NULL")
-                clauses.append(
-                    f"""NOT EXISTS (
-                        SELECT 1
-                        FROM outbound_replies AS o
-                        WHERE o.status = 'sent'
-                          AND {_INBOX_AUTO_REPLY_MATCH_SQL}
-                    )"""
-                )
+            _append_inbox_filter_clauses(clauses, resolved_filter)
             row = self._conn.execute(
                 f"""
                 SELECT COUNT(*)
@@ -3860,10 +3939,12 @@ class SupportStore:
         limit: int = 50,
         offset: int = 0,
         hide_auto_replied: bool = False,
+        inbox_filter: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return retained reader messages for librarian inbox pages without exposing reader_id."""
         bounded = max(1, min(limit, 200))
         safe_offset = max(0, int(offset))
+        resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
         with self._lock:
             now = float(self._clock())
             clauses = [
@@ -3879,16 +3960,7 @@ class SupportStore:
             if before is not None:
                 clauses.append("ie.seq < ?")
                 params.append(int(before))
-            if hide_auto_replied:
-                clauses.append("ie.ignored_at_epoch IS NULL")
-                clauses.append(
-                    f"""NOT EXISTS (
-                        SELECT 1
-                        FROM outbound_replies AS o
-                        WHERE o.status = 'sent'
-                          AND {_INBOX_AUTO_REPLY_MATCH_SQL}
-                    )"""
-                )
+            _append_inbox_filter_clauses(clauses, resolved_filter)
             params.extend((bounded, safe_offset))
             rows = self._conn.execute(
                 f"""
@@ -3989,41 +4061,8 @@ class SupportStore:
                       AND EXISTS (
                           SELECT 1
                           FROM outbound_replies AS o
-                          WHERE o.account_id = ie.account_id
-                            AND o.reader_id = ie.reader_id
-                            AND o.status = 'sent'
-                            AND (
-                                (
-                                    ie.batch_id IS NOT NULL
-                                    AND o.trigger_kind = 'staff_dashboard_reply'
-                                    AND EXISTS (
-                                        SELECT 1
-                                        FROM inbound_events AS ie_b
-                                        WHERE ie_b.seq = o.trigger_ref_id
-                                          AND ie_b.account_id = ie.account_id
-                                          AND ie_b.reader_id = ie.reader_id
-                                          AND ie_b.batch_id = ie.batch_id
-                                    )
-                                )
-                                OR (
-                                    ie.staff_case_id IS NOT NULL
-                                    AND o.created_at_epoch >= ie.received_at_epoch
-                                    AND (
-                                        (o.trigger_kind = 'staff_case_reply' AND o.trigger_ref_id = ie.staff_case_id)
-                                        OR (
-                                            o.trigger_kind = 'staff_dashboard_reply'
-                                            AND EXISTS (
-                                                SELECT 1
-                                                FROM inbound_events AS ie_c
-                                                WHERE ie_c.seq = o.trigger_ref_id
-                                                  AND ie_c.account_id = ie.account_id
-                                                  AND ie_c.reader_id = ie.reader_id
-                                                  AND ie_c.staff_case_id = ie.staff_case_id
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                          WHERE o.status = 'sent'
+                            AND {_INBOX_STAFF_REPLY_MATCH_SQL}
                       )
                     """,
                     related_reply_check_seqs,

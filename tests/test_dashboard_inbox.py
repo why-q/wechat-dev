@@ -478,6 +478,283 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_hide_replied_filter_hides_auto_staff_and_ignored_while_keeping_unreplied_and_followups(self):
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "hide_replied.db", merge_enabled=True, clock=lambda: now[0])
+            try:
+                def _ingest(msg_id: str, reader_id: str, content: str):
+                    now[0] += 1
+                    return store.ingest_event(
+                        {
+                            "transport": "cloud",
+                            "msg_type": "text",
+                            "event": "",
+                            "msg_id": msg_id,
+                            "from_user": reader_id,
+                            "to_user": "library",
+                            "content": content,
+                            "create_time": str(int(now[0])),
+                        },
+                        classify_message(msg_type="text", content=content),
+                        client_ip="",
+                    )
+
+                # 1) Sent auto-reply (hidden by both unreplied and hide_replied)
+                ev_auto = _ingest("hr-auto", "o_hr_auto", "自动回复消息")
+                assert ev_auto.batch is not None
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_hr_auto",
+                    trigger_kind="preset_exact",
+                    trigger_ref_id=ev_auto.batch.batch_id,
+                    content="已自动解答。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    now_epoch=now[0] + 1,
+                )
+
+                # 2) Direct staff_dashboard_reply (kept by unreplied, hidden by hide_replied)
+                ev_staff = _ingest("hr-staff", "o_hr_staff", "馆员直接回复的消息")
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_hr_staff",
+                    trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=ev_staff.seq,
+                    content="馆员已直接回复。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    operator_username="alice",
+                    now_epoch=now[0] + 1,
+                )
+
+                # 3) Merged batch sibling where only sibling received staff_dashboard_reply (both hidden)
+                ev_b1 = _ingest("hr-b1", "o_hr_batch", "合批第一句")
+                ev_b2 = _ingest("hr-b2", "o_hr_batch", "合批第二句")
+                assert ev_b1.batch is not None and ev_b2.batch is not None
+                self.assertEqual(ev_b1.batch.batch_id, ev_b2.batch.batch_id)
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_hr_batch",
+                    trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=ev_b2.seq,
+                    content="统一回复合批消息。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    operator_username="alice",
+                    now_epoch=now[0] + 1,
+                )
+
+                # 4) Multi-turn staff case: earlier turns hidden after staff_case_reply, newer follow-up stays visible
+                ev_c1 = _ingest("hr-c1", "o_hr_case", "工单首问")
+                assert ev_c1.batch is not None
+                store.flush_batch(ev_c1.batch.batch_id)
+                case = store.create_staff_case(
+                    account_id="library",
+                    reader_id="o_hr_case",
+                    summary="工单首问",
+                    latest_message="工单首问",
+                    source_batch_id=ev_c1.batch.batch_id,
+                    source_event_seq=ev_c1.seq,
+                    now_epoch=now[0] + 1,
+                )
+                now[0] += 5
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_hr_case",
+                    trigger_kind="staff_case_reply",
+                    trigger_ref_id=case.case_id,
+                    content="工单已人工回复。",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    operator_username="bob",
+                    now_epoch=now[0],
+                )
+                now[0] += 10
+                ev_c2 = _ingest("hr-c2", "o_hr_case", "工单回复后的新追问")
+                assert ev_c2.batch is not None
+                store.flush_batch(ev_c2.batch.batch_id)
+                store.append_followup_to_staff_case(
+                    case.case_id,
+                    merged_text="工单回复后的新追问",
+                    source_batch_id=ev_c2.batch.batch_id,
+                    source_event_seq=ev_c2.seq,
+                    now_epoch=now[0] + 1,
+                )
+
+                # 5) Ignored message (hidden by both unreplied and hide_replied)
+                ev_ign = _ingest("hr-ign", "o_hr_ign", "被忽略的消息")
+                self.assertIsNotNone(store.ignore_inbox_event(ev_ign.seq, ignored_by="alice"))
+
+                # 6) Shadow-only message (must stay visible)
+                ev_shadow = _ingest("hr-shadow", "o_hr_shadow", "仅影子草稿未发送")
+                assert ev_shadow.batch is not None
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_hr_shadow",
+                    trigger_kind="preset_exact",
+                    trigger_ref_id=ev_shadow.batch.batch_id,
+                    content="影子草稿",
+                    delivery_mode="shadow",
+                    status="shadow",
+                    now_epoch=now[0] + 1,
+                )
+
+                # 7) Failed-only staff reply (must stay visible)
+                ev_failed = _ingest("hr-failed", "o_hr_failed", "馆员回复失败的消息")
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_hr_failed",
+                    trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=ev_failed.seq,
+                    content="发送失败记录",
+                    delivery_mode="direct_https",
+                    status="failed",
+                    operator_username="alice",
+                    now_epoch=now[0] + 1,
+                )
+
+                # 8) Plain unreplied message (must stay visible)
+                ev_plain = _ingest("hr-plain", "o_hr_plain", "完全未回复的私信")
+
+                # Cross-reader collision guard: staff_dashboard_reply for another reader with trigger_ref_id=ev_plain.seq
+                store.record_outbound_reply(
+                    account_id="library",
+                    reader_id="o_hr_other_reader",
+                    trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=ev_plain.seq,
+                    content="其他读者的回复",
+                    delivery_mode="direct_https",
+                    status="sent",
+                    operator_username="alice",
+                    now_epoch=now[0] + 1,
+                )
+
+                # All view renders all 3 filter pills and staff-replied data attributes
+                html_all = render_inbox(store, can_reply=True, active_view="inbox")
+                self.assertIn("全部私信", html_all)
+                self.assertIn("隐藏智能客服已回复", html_all)
+                self.assertIn("隐藏已回复", html_all)
+                self.assertIn('data-inbox-filter="all" aria-current="true"', html_all)
+                self.assertIn('data-inbox-filter="unreplied"', html_all)
+                self.assertIn('data-inbox-filter="hide_replied"', html_all)
+                self.assertIn("inbox_filter=hide_replied", html_all)
+                self.assertIn('data-staff-replied="1"', html_all)
+                self.assertIn('data-staff-replied="0"', html_all)
+
+                # unreplied keeps manual staff replies
+                unreplied_seqs = {row["seq"] for row in store.list_librarian_inbox(limit=50, inbox_filter="unreplied")}
+                self.assertEqual(
+                    unreplied_seqs,
+                    {ev_staff.seq, ev_b1.seq, ev_b2.seq, ev_c1.seq, ev_c2.seq, ev_shadow.seq, ev_failed.seq, ev_plain.seq},
+                )
+
+                # hide_replied hides auto + staff + ignored, keeps follow-up + shadow + failed + plain
+                expected_visible = {ev_c2.seq, ev_shadow.seq, ev_failed.seq, ev_plain.seq}
+                hide_replied_rows = store.list_librarian_inbox(limit=50, inbox_filter="hide_replied")
+                self.assertEqual({row["seq"] for row in hide_replied_rows}, expected_visible)
+                self.assertEqual(store.count_librarian_inbox(inbox_filter="hide_replied"), len(expected_visible))
+
+                html_hide_replied = render_inbox(store, can_reply=True, active_view="inbox", inbox_filter="hide_replied")
+                self.assertIn('data-inbox-filter="hide_replied" aria-current="true"', html_hide_replied)
+                self.assertIn('data-inbox-count="4"', html_hide_replied)
+                self.assertIn('<input type="hidden" name="inbox_filter" value="hide_replied">', html_hide_replied)
+                self.assertNotIn("自动回复消息", html_hide_replied)
+                self.assertNotIn("馆员直接回复的消息", html_hide_replied)
+                self.assertNotIn("合批第一句", html_hide_replied)
+                self.assertNotIn("合批第二句", html_hide_replied)
+                self.assertNotIn("工单首问", html_hide_replied)
+                self.assertNotIn("被忽略的消息", html_hide_replied)
+                self.assertIn("工单回复后的新追问", html_hide_replied)
+                self.assertIn("仅影子草稿未发送", html_hide_replied)
+                self.assertIn("馆员回复失败的消息", html_hide_replied)
+                self.assertIn("完全未回复的私信", html_hide_replied)
+
+                # Empty state when everything is replied
+                for seq_id, rid in (
+                    (ev_c2.seq, "o_hr_case"),
+                    (ev_shadow.seq, "o_hr_shadow"),
+                    (ev_failed.seq, "o_hr_failed"),
+                    (ev_plain.seq, "o_hr_plain"),
+                ):
+                    store.record_outbound_reply(
+                        account_id="library",
+                        reader_id=rid,
+                        trigger_kind="staff_dashboard_reply",
+                        trigger_ref_id=seq_id,
+                        content="全部已回复",
+                        delivery_mode="direct_https",
+                        status="sent",
+                        operator_username="alice",
+                        now_epoch=now[0] + 20,
+                    )
+                html_empty = render_inbox(store, active_view="inbox", inbox_filter="hide_replied")
+                self.assertIn("当前没有未回复的读者私信。", html_empty)
+                self.assertIn('data-inbox-total="0"', html_empty)
+            finally:
+                store.close()
+
+    def test_hide_replied_filters_in_sql_before_page_limit(self):
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "sql_hide_replied.db", clock=lambda: now[0])
+            try:
+                for idx in range(7):
+                    now[0] += 1
+                    store.ingest_event(
+                        {
+                            "transport": "cloud",
+                            "msg_type": "text",
+                            "event": "",
+                            "msg_id": f"hr-old-{idx}",
+                            "from_user": f"reader-hr-old-{idx}",
+                            "to_user": "library",
+                            "content": f"旧未回复私信 #{idx}",
+                            "create_time": str(int(now[0])),
+                        },
+                        classify_message(msg_type="text", content=f"旧未回复私信 #{idx}"),
+                        client_ip="",
+                    )
+                for idx in range(52):
+                    now[0] += 1
+                    res = store.ingest_event(
+                        {
+                            "transport": "cloud",
+                            "msg_type": "text",
+                            "event": "",
+                            "msg_id": f"hr-new-{idx}",
+                            "from_user": f"reader-hr-new-{idx}",
+                            "to_user": "library",
+                            "content": f"新馆员已回复私信 #{idx}",
+                            "create_time": str(int(now[0])),
+                        },
+                        classify_message(msg_type="text", content=f"新馆员已回复私信 #{idx}"),
+                        client_ip="",
+                    )
+                    store.record_outbound_reply(
+                        account_id="library",
+                        reader_id=f"reader-hr-new-{idx}",
+                        trigger_kind="staff_dashboard_reply",
+                        trigger_ref_id=res.seq,
+                        content="已由馆员回复",
+                        delivery_mode="direct_https",
+                        status="sent",
+                        operator_username="alice",
+                        now_epoch=now[0] + 1,
+                    )
+
+                self.assertEqual(store.count_librarian_inbox(inbox_filter="hide_replied"), 7)
+                filtered = store.list_librarian_inbox(limit=50, inbox_filter="hide_replied")
+                self.assertEqual(
+                    [row["content"] for row in filtered],
+                    [f"旧未回复私信 #{idx}" for idx in range(6, -1, -1)],
+                )
+                paged_html = render_inbox(store, page=1, page_size=5, inbox_filter="hide_replied")
+                self.assertIn("inbox_filter=hide_replied", paged_html)
+                self.assertIn("inbox_page=2", paged_html)
+            finally:
+                store.close()
+
     def test_custom_page_size_and_page_navigation(self):
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:

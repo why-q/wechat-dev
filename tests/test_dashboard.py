@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import tempfile
 import unittest
 from unittest import mock
@@ -824,6 +825,86 @@ class DashboardRouteTests(unittest.TestCase):
         )
         self.assertEqual(bad_cursor.status_code, 400)
 
+        # Third filter option: hide_replied hides BOTH auto-replied and manual staff-replied messages
+        staff_msg = self.store.ingest_event(
+            {
+                "transport": "cloud",
+                "msg_type": "text",
+                "event": "",
+                "msg_id": "route-staff-replied",
+                "from_user": "o_route_staff_reader",
+                "to_user": "library",
+                "content": "馆员人工已回复的私信",
+                "create_time": "1800000102",
+            },
+            classify_message(msg_type="text", content="馆员人工已回复的私信"),
+            client_ip="",
+        )
+        self.store.record_outbound_reply(
+            account_id="library",
+            reader_id="o_route_staff_reader",
+            trigger_kind="staff_dashboard_reply",
+            trigger_ref_id=staff_msg.seq,
+            content="人工回复正文。",
+            delivery_mode="direct_https",
+            status="sent",
+            operator_username="alice",
+            now_epoch=1_800_000_120.0,
+        )
+
+        # unreplied keeps manual staff-replied message
+        frag_still_has_staff = self.client.request(
+            "GET",
+            "/dashboard/librarian/inbox-fragment?view=inbox&inbox_filter=unreplied",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(frag_still_has_staff.status_code, 200)
+        self.assertIn("馆员人工已回复的私信", frag_still_has_staff.text)
+
+        # hide_replied hides both auto-replied and manual staff-replied messages
+        page_hide_replied = self.client.request(
+            "GET",
+            "/dashboard/librarian?view=inbox&inbox_filter=hide_replied",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(page_hide_replied.status_code, 200)
+        self.assertNotIn("自习室几点开门？", page_hide_replied.text)
+        self.assertNotIn("馆员人工已回复的私信", page_hide_replied.text)
+        self.assertIn("需要人工查看的未自动回复私信", page_hide_replied.text)
+        self.assertIn('data-inbox-filter="hide_replied" aria-current="true"', page_hide_replied.text)
+        self.assertNotIn("o_route_", page_hide_replied.text)
+
+        frag_hide_replied = self.client.request(
+            "GET",
+            "/dashboard/librarian/inbox-fragment?view=inbox&inbox_filter=hide_replied",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(frag_hide_replied.status_code, 200)
+        self.assertNotIn("自习室几点开门？", frag_hide_replied.text)
+        self.assertNotIn("馆员人工已回复的私信", frag_hide_replied.text)
+        self.assertIn("需要人工查看的未自动回复私信", frag_hide_replied.text)
+        self.assertIn('data-inbox-filter="hide_replied" aria-current="true"', frag_hide_replied.text)
+
+        lists_hide_replied = self.client.request(
+            "GET",
+            "/dashboard/librarian/lists-fragment?view=inbox&only=inbox&inbox_filter=hide_replied",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(lists_hide_replied.status_code, 200)
+        lists_payload = json.loads(lists_hide_replied.text)
+        self.assertNotIn("馆员人工已回复的私信", lists_payload["inbox_html"])
+        self.assertIn("需要人工查看的未自动回复私信", lists_payload["inbox_html"])
+
+        # Invalid inbox_filter falls back safely to all
+        invalid_filter_res = self.client.request(
+            "GET",
+            "/dashboard/librarian/inbox-fragment?view=inbox&inbox_filter=bogus",
+            headers=self._request_headers("librarian", "librarian-test-password"),
+        )
+        self.assertEqual(invalid_filter_res.status_code, 200)
+        self.assertIn('data-inbox-filter="all" aria-current="true"', invalid_filter_res.text)
+        self.assertIn("馆员人工已回复的私信", invalid_filter_res.text)
+
     def test_librarian_workbench_custom_page_size_cookie_and_pagination(self) -> None:
         # Seed 15 open todo cases so page_size=10 splits across 2 pages in 全部视图
         for idx in range(15):
@@ -1167,6 +1248,24 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn("inbox_filter=unreplied", reply_loc)
         self.assertIn("cases_page=2", reply_loc)
         self.assertIn("closed_page=2", reply_loc)
+
+        # POST redirect also preserves inbox_filter=hide_replied
+        hide_replied_close_res = self.client.request(
+            "POST",
+            f"/dashboard/librarian/cases/{seeded_cases[2].case_id}/close",
+            body=urlencode(
+                {
+                    "confirm": "yes",
+                    "resolution_note": "已电话回复",
+                    "view": "inbox",
+                    "inbox_filter": "hide_replied",
+                    "page_size": "20",
+                }
+            ).encode(),
+            headers={**base_post, **lib_auth},
+        )
+        self.assertEqual(hide_replied_close_res.status_code, 303)
+        self.assertIn("inbox_filter=hide_replied", hide_replied_close_res.headers["location"])
 
         # 6) Batch promote staged form accepts >32 KiB payload (up to 128 KiB cap)
         staged_dir = Path(self.tempdir.name) / "articles"

@@ -26,6 +26,7 @@ from .dashboard_inbox import (
     render_reply_composer_html,
     render_reply_media_bar_html,
 )
+from .db import INBOX_FILTER_ALL, normalize_inbox_filter
 from .filters import is_wechat_unsupported_placeholder
 from .shared import escape_html, render_notice_html
 
@@ -196,19 +197,21 @@ def _librarian_url(
     view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     explicit_page_size: bool = False,
     cases_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
 ) -> str:
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     params: list[str] = []
     if view in _VALID_VIEWS and view != "all":
         params.append(f"view={view}")
     if show_closed:
         params.append("show=all")
-    if hide_auto_replied:
-        params.append("inbox_filter=unreplied")
+    if resolved_filter != INBOX_FILTER_ALL:
+        params.append(f"inbox_filter={resolved_filter}")
     if explicit_page_size or page_size != PAGE_SIZE:
         params.append(f"page_size={int(page_size)}")
     if cases_page > 1:
@@ -228,13 +231,15 @@ def _render_view_tabs(
     inbox_count: int | None,
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
 ) -> str:
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     tabs: list[tuple[str, str, str, int | None]] = [
-        ("all", _librarian_url(view="all", show_closed=show_closed, hide_auto_replied=hide_auto_replied, page_size=page_size), "全部视图", None),
-        ("cases", _librarian_url(view="cases", show_closed=show_closed, hide_auto_replied=hide_auto_replied, page_size=page_size), "待办工单", open_total),
-        ("inbox", _librarian_url(view="inbox", show_closed=show_closed, hide_auto_replied=hide_auto_replied, page_size=page_size), "读者私信", inbox_count),
-        ("feedback", _librarian_url(view="feedback", show_closed=show_closed, hide_auto_replied=hide_auto_replied, page_size=page_size), "意见反馈", feedback_count),
+        ("all", _librarian_url(view="all", show_closed=show_closed, inbox_filter=resolved_filter, page_size=page_size), "全部视图", None),
+        ("cases", _librarian_url(view="cases", show_closed=show_closed, inbox_filter=resolved_filter, page_size=page_size), "待办工单", open_total),
+        ("inbox", _librarian_url(view="inbox", show_closed=show_closed, inbox_filter=resolved_filter, page_size=page_size), "读者私信", inbox_count),
+        ("feedback", _librarian_url(view="feedback", show_closed=show_closed, inbox_filter=resolved_filter, page_size=page_size), "意见反馈", feedback_count),
     ]
     links: list[str] = []
     for key, href, label, count in tabs:
@@ -248,15 +253,17 @@ def _render_page_size_control(
     *,
     active_view: str,
     show_closed: bool,
-    hide_auto_replied: bool,
+    hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int,
 ) -> str:
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     preset_links: list[str] = []
     for preset in PAGE_SIZE_PRESETS:
         href = _librarian_url(
             view=active_view,
             show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=resolved_filter,
             page_size=preset,
             explicit_page_size=True,
         )
@@ -267,8 +274,8 @@ def _render_page_size_control(
         hidden_inputs.append(f'<input type="hidden" name="view" value="{escape_html(active_view)}">')
     if show_closed:
         hidden_inputs.append('<input type="hidden" name="show" value="all">')
-    if hide_auto_replied:
-        hidden_inputs.append('<input type="hidden" name="inbox_filter" value="unreplied">')
+    if resolved_filter != INBOX_FILTER_ALL:
+        hidden_inputs.append(f'<input type="hidden" name="inbox_filter" value="{escape_html(resolved_filter)}">')
     return (
         '<div class="page-size-control" role="region" aria-label="每页显示条数设置">'
         '<span class="page-size-label">每页条数</span>'
@@ -307,10 +314,12 @@ def _render_case_filter_toggle(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
 ) -> str:
-    open_href = _librarian_url(view=active_view, show_closed=False, hide_auto_replied=hide_auto_replied, page_size=page_size)
-    all_href = _librarian_url(view=active_view, show_closed=True, hide_auto_replied=hide_auto_replied, page_size=page_size)
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
+    open_href = _librarian_url(view=active_view, show_closed=False, inbox_filter=resolved_filter, page_size=page_size)
+    all_href = _librarian_url(view=active_view, show_closed=True, inbox_filter=resolved_filter, page_size=page_size)
     open_curr = ' aria-current="true"' if not show_closed else ""
     all_curr = ' aria-current="true"' if show_closed else ""
     return (
@@ -441,13 +450,14 @@ def _render_librarian_state_inputs(
     active_view: str,
     show_closed: bool,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
 ) -> str:
     show_val = "all" if show_closed else "open"
-    filter_val = "unreplied" if hide_auto_replied else "all"
+    filter_val = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     parts = [
         f'<input type="hidden" name="view" value="{escape_html(active_view)}">',
         f'<input type="hidden" name="show" value="{show_val}">',
@@ -472,6 +482,7 @@ def _render_reply_form(
     can_reply: bool,
     can_draft_preset: bool,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -506,6 +517,7 @@ def _render_reply_form(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=page_size,
         cases_page=cases_page,
         closed_page=closed_page,
@@ -534,6 +546,7 @@ def _render_close_form(
     active_view: str,
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -544,6 +557,7 @@ def _render_close_form(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=page_size,
         cases_page=cases_page,
         closed_page=closed_page,
@@ -571,6 +585,7 @@ def _render_ignore_form(
     active_view: str,
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -581,6 +596,7 @@ def _render_ignore_form(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=page_size,
         cases_page=cases_page,
         closed_page=closed_page,
@@ -612,6 +628,7 @@ def _render_restore_case_form(
     active_view: str,
     show_closed: bool = True,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -622,6 +639,7 @@ def _render_restore_case_form(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=page_size,
         cases_page=cases_page,
         closed_page=closed_page,
@@ -642,6 +660,7 @@ def _render_case_secondary_actions(
     active_view: str,
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -652,6 +671,7 @@ def _render_case_secondary_actions(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=page_size,
         cases_page=cases_page,
         closed_page=closed_page,
@@ -663,6 +683,7 @@ def _render_case_secondary_actions(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=page_size,
         cases_page=cases_page,
         closed_page=closed_page,
@@ -677,6 +698,7 @@ def _render_draft_preset_form(
     active_view: str,
     show_closed: bool = True,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -687,6 +709,7 @@ def _render_draft_preset_form(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=page_size,
         cases_page=cases_page,
         closed_page=closed_page,
@@ -837,6 +860,7 @@ def _render_emergency_banners(
     active_view: str,
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -864,6 +888,7 @@ def _render_emergency_banners(
             can_reply=can_reply,
             can_draft_preset=can_draft_preset,
             hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
             page_size=page_size,
             cases_page=cases_page,
             closed_page=closed_page,
@@ -876,6 +901,7 @@ def _render_emergency_banners(
                 active_view=active_view,
                 show_closed=show_closed,
                 hide_auto_replied=hide_auto_replied,
+                inbox_filter=inbox_filter,
                 page_size=page_size,
                 cases_page=cases_page,
                 closed_page=closed_page,
@@ -915,6 +941,7 @@ def _render_closed_cases_section(
     can_close: bool = True,
     can_draft_preset: bool,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -989,6 +1016,7 @@ def _render_closed_cases_section(
             can_reply=can_reply,
             can_draft_preset=can_draft_preset,
             hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
             page_size=safe_size,
             cases_page=cases_page,
             closed_page=current_page,
@@ -1000,6 +1028,7 @@ def _render_closed_cases_section(
                 active_view=active_view,
                 show_closed=True,
                 hide_auto_replied=hide_auto_replied,
+                inbox_filter=inbox_filter,
                 page_size=safe_size,
                 cases_page=cases_page,
                 closed_page=current_page,
@@ -1014,6 +1043,7 @@ def _render_closed_cases_section(
                 active_view=active_view,
                 show_closed=True,
                 hide_auto_replied=hide_auto_replied,
+                inbox_filter=inbox_filter,
                 page_size=safe_size,
                 cases_page=cases_page,
                 closed_page=current_page,
@@ -1048,6 +1078,7 @@ def _render_closed_cases_section(
             view=active_view,
             show_closed=True,
             hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
             page_size=safe_size,
             cases_page=cases_page,
             closed_page=p,
@@ -1071,6 +1102,7 @@ def _render_open_todo_panel(
     can_close: bool = True,
     can_draft_preset: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -1086,6 +1118,7 @@ def _render_open_todo_panel(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=safe_size,
     )
     chip_text = (
@@ -1110,6 +1143,7 @@ def _render_open_todo_panel(
             can_close=can_close,
             can_draft_preset=can_draft_preset,
             hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
             page_size=safe_size,
             cases_page=current_page,
             closed_page=closed_page,
@@ -1172,6 +1206,7 @@ def _render_open_todo_panel(
             can_reply=can_reply,
             can_draft_preset=can_draft_preset,
             hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
             page_size=safe_size,
             cases_page=current_page,
             closed_page=closed_page,
@@ -1184,6 +1219,7 @@ def _render_open_todo_panel(
                 active_view=active_view,
                 show_closed=show_closed,
                 hide_auto_replied=hide_auto_replied,
+                inbox_filter=inbox_filter,
                 page_size=safe_size,
                 cases_page=current_page,
                 closed_page=closed_page,
@@ -1227,6 +1263,7 @@ def _render_open_todo_panel(
             view=active_view,
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
             page_size=safe_size,
             cases_page=p,
             closed_page=closed_page,
@@ -1246,6 +1283,7 @@ def render_librarian_queue_panel(
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -1278,6 +1316,7 @@ def render_librarian_queue_panel(
         can_close=can_close,
         can_draft_preset=can_draft_preset,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=normalize_page_size(page_size),
         cases_page=cases_page,
         closed_page=closed_page,
@@ -1291,6 +1330,7 @@ def render_librarian_emergency_banners(
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -1315,6 +1355,7 @@ def render_librarian_emergency_banners(
         active_view=view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
         page_size=normalize_page_size(page_size),
         cases_page=cases_page,
         closed_page=closed_page,
@@ -1537,6 +1578,7 @@ def render_librarian_workbench(
     notice_kind: str = "info",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
@@ -1642,6 +1684,7 @@ def render_librarian_workbench(
     show_feedback = view in ("all", "feedback")
     show_inbox = view in ("all", "inbox")
 
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_page_size = normalize_page_size(page_size)
     parts: list[str] = []
 
@@ -1650,7 +1693,7 @@ def render_librarian_workbench(
             open_emergency,
             active_view=view,
             show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=resolved_filter,
             page_size=safe_page_size,
             cases_page=cases_page,
             closed_page=closed_page,
@@ -1710,13 +1753,13 @@ def render_librarian_workbench(
             feedback_count=feedback_total,
             inbox_count=inbox_count,
             show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=resolved_filter,
             page_size=safe_page_size,
         )
         + _render_page_size_control(
             active_view=view,
             show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=resolved_filter,
             page_size=safe_page_size,
         )
         + "</div>"
@@ -1734,7 +1777,7 @@ def render_librarian_workbench(
                 can_reply=can_reply,
                 can_close=can_close,
                 can_draft_preset=can_draft_preset,
-                hide_auto_replied=hide_auto_replied,
+                inbox_filter=resolved_filter,
                 page_size=safe_page_size,
                 cases_page=cases_page,
                 closed_page=closed_page,

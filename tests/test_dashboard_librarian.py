@@ -631,6 +631,23 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn('<input type="hidden" name="page_size" value="20">', html_out)
         self.assertIn('<input type="hidden" name="inbox_page" value="2">', html_out)
 
+        html_hide_replied = render_librarian_workbench(
+            analytics,
+            inbox_html="",
+            active_view="inbox",
+            show_closed=True,
+            inbox_filter="hide_replied",
+            page_size=20,
+            cases_page=1,
+            closed_page=1,
+            inbox_page=2,
+            can_reply=True,
+            can_close=True,
+            can_draft_preset=True,
+        )
+        self.assertIn('<input type="hidden" name="inbox_filter" value="hide_replied">', html_hide_replied)
+        self.assertIn("inbox_filter=hide_replied", html_hide_replied)
+
     def test_single_segment_micro_bar_preserves_true_percentage_width(self):
         from support_backend.dashboard_charts import render_micro_bar
         from support_backend.dashboard_librarian import _default_micro_bar

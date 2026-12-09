@@ -191,7 +191,9 @@ from .db import (
     DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
     DEFAULT_LOG_MAX_ROWS,
     DEFAULT_LOG_RETENTION_SECONDS,
+    INBOX_FILTER_ALL,
     SupportStore,
+    normalize_inbox_filter,
 )
 from .schema import SCHEMA_VERSION
 from .eval_schema import (
@@ -441,7 +443,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var cache=Object.create(null),listsCache=Object.create(null);"
     "var reqId=0,ctrl=null,enterTimer=0,listReqId=0,listCtrl=null,qEnterTimer=0;"
     "function curSp(){return new URLSearchParams(location.search);}"
-    "function curFilter(){return curSp().get('inbox_filter')==='unreplied'?'unreplied':'all';}"
+    "function normFilter(raw){var s=String(raw||'').trim().toLowerCase();return (s==='unreplied'||s==='hide_replied')?s:'all';}"
+    "function curFilter(){return normFilter(curSp().get('inbox_filter'));}"
     "function curBefore(){return curSp().get('before')||'';}"
     "function curPage(){return curSp().get('inbox_page')||'';}"
     "function curSize(){"
@@ -449,15 +452,15 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var inp=document.querySelector('.page-size-input');return inp&&inp.value?inp.value:'50';"
     "}"
     "function clampSize(raw){var n=parseInt(String(raw||''),10);if(!isFinite(n))return 50;return Math.max(5,Math.min(100,n));}"
-    "function cacheKey(f,b,pg,sz){return (f==='unreplied'?'unreplied':'all')+'|'+(b||'')+'|'+(pg||'')+'|'+(sz||'');}"
+    "function cacheKey(f,b,pg,sz){return normFilter(f)+'|'+(b||'')+'|'+(pg||'')+'|'+(sz||'');}"
     "function buildUrls(f,b,pg,sz){"
-    "var sp=curSp(),p=new URLSearchParams();"
+    "var nf=normFilter(f),sp=curSp(),p=new URLSearchParams();"
     "var v=sp.get('view')||'all',sh=sp.get('show')||'',cp=sp.get('cases_page')||'',clp=sp.get('closed_page')||'';"
     "var effSz=sz||sp.get('page_size')||'';"
     "if(b)p.set('before',b);"
     "if(v&&v!=='all')p.set('view',v);"
     "if(sh==='all')p.set('show','all');"
-    "if(f==='unreplied')p.set('inbox_filter','unreplied');"
+    "if(nf!=='all')p.set('inbox_filter',nf);"
     "if(effSz)p.set('page_size',effSz);"
     "if(cp&&cp!=='1')p.set('cases_page',cp);"
     "if(clp&&clp!=='1')p.set('closed_page',clp);"
@@ -466,15 +469,24 @@ _LIBRARIAN_TABS_SCRIPT = (
     "return {"
     "pageUrl:'/dashboard/librarian'+(qs?'?'+qs:''),"
     "fragUrl:'/dashboard/librarian/inbox-fragment'+(qs?'?'+qs:''),"
-    "key:cacheKey(f,b,pg,effSz)"
+    "key:cacheKey(nf,b,pg,effSz)"
     "};"
     "}"
     "function syncLinks(f){"
-    "document.querySelectorAll('input[name=\"inbox_filter\"]').forEach(function(inp){inp.value=f;});"
+    "var nf=normFilter(f);"
+    "document.querySelectorAll('input[name=\"inbox_filter\"]').forEach(function(inp){inp.value=nf;});"
+    "var psForm=document.querySelector('.page-size-form');"
+    "if(psForm){"
+    "var psInp=psForm.querySelector('input[name=\"inbox_filter\"]');"
+    "if(nf!=='all'){"
+    "if(!psInp){psInp=document.createElement('input');psInp.type='hidden';psInp.name='inbox_filter';psForm.appendChild(psInp);}"
+    "psInp.value=nf;"
+    "}else if(psInp&&psInp.parentNode){psInp.parentNode.removeChild(psInp);}"
+    "}"
     "document.querySelectorAll('.view-tabs a[href],.page-size-presets a[href],.panel--queue-main .case-filter-toggle a[href]').forEach(function(a){"
     "try{"
     "var u=new URL(a.href,location.href);"
-    "if(f==='unreplied')u.searchParams.set('inbox_filter','unreplied');else u.searchParams.delete('inbox_filter');"
+    "if(nf!=='all')u.searchParams.set('inbox_filter',nf);else u.searchParams.delete('inbox_filter');"
     "a.setAttribute('href',u.pathname+(u.search||'')+(u.hash||''));"
     "}catch(e){}"
     "});"
@@ -666,7 +678,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var onlyInbox=!onlyQueue&&v==='inbox';"
     "if(v&&v!=='all')p.set('view',v);"
     "if(sh==='all')p.set('show','all');"
-    "if(f==='unreplied')p.set('inbox_filter','unreplied');"
+    "if(f!=='all')p.set('inbox_filter',f);"
     "if(opts.explicitSize||sz!==50)p.set('page_size',String(sz));"
     "if(opts.casesPage&&opts.casesPage>1)p.set('cases_page',String(opts.casesPage));"
     "if(opts.closedPage&&opts.closedPage>1)p.set('closed_page',String(opts.closedPage));"
@@ -1133,6 +1145,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "histReplying=false;"
     "if(seqNum!==histSeq){if(window.__dashboardFeedback)window.__dashboardFeedback.close(true);return;}"
     "if(out&&out.ok){"
+    "cache=Object.create(null);"
     "if(ta)ta.value='';"
     "if(typeof resetFiles==='function')resetFiles();"
     "var okMsg=out.message||'微信回复已发送。';"
@@ -1143,6 +1156,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "return;"
     "}"
     "if(out&&out.result==='partial-sent'){"
+    "cache=Object.create(null);"
     "if(ta)ta.value='';"
     "if(typeof resetFiles==='function')resetFiles();"
     "var partMsg=out.message||'部分回复已发出，其余图片发送失败。';"
@@ -1584,12 +1598,12 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var prevFilter=curFilter(),prevBefore=curBefore(),prevPage=curPage();"
     "var targetFilter,targetBefore='',targetPage='',targetSize=curSize();"
     "if(isFilter){"
-    "targetFilter=a.getAttribute('data-inbox-filter')==='unreplied'?'unreplied':'all';"
+    "targetFilter=normFilter(a.getAttribute('data-inbox-filter'));"
     "if(targetFilter===prevFilter&&!prevBefore&&!prevPage&&!ib.classList.contains('is-loading'))return;"
     "}else{"
     "try{"
     "var u=new URL(a.href,location.href);"
-    "targetFilter=u.searchParams.get('inbox_filter')==='unreplied'?'unreplied':'all';"
+    "targetFilter=normFilter(u.searchParams.get('inbox_filter'));"
     "targetBefore=u.searchParams.get('before')||'';"
     "targetPage=u.searchParams.get('inbox_page')||'';"
     "targetSize=u.searchParams.get('page_size')||targetSize;"
@@ -1609,8 +1623,12 @@ _LIBRARIAN_TABS_SCRIPT = (
     "swapFragment(hit.html,targetFilter);"
     "if(Date.now()-hit.ts<15000)return;"
     "}else{"
-    "if(isFilter&&targetFilter==='unreplied'&&!prevBefore&&!prevPage){"
-    "ib.querySelectorAll('li[data-auto-replied=\"1\"]').forEach(function(li){li.hidden=true;});"
+    "if(isFilter&&!prevBefore&&!prevPage){"
+    "if(targetFilter==='unreplied'){"
+    "ib.querySelectorAll('li[data-auto-replied=\"1\"],li[data-ignored=\"1\"]').forEach(function(li){li.hidden=true;});"
+    "}else if(targetFilter==='hide_replied'){"
+    "ib.querySelectorAll('li[data-auto-replied=\"1\"],li[data-staff-replied=\"1\"],li[data-ignored=\"1\"]').forEach(function(li){li.hidden=true;});"
+    "}"
     "}"
     "ib.classList.add('is-loading');"
     "ib.setAttribute('aria-busy','true');"
@@ -1655,7 +1673,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var fp=new URLSearchParams();"
     "if(v&&v!=='all')fp.set('view',v);"
     "if(sh==='all')fp.set('show','all');"
-    "if(f==='unreplied')fp.set('inbox_filter','unreplied');"
+    "if(f!=='all')fp.set('inbox_filter',f);"
     "if(sz!==50)fp.set('page_size',String(sz));"
     "if(cp&&cp!=='1')fp.set('cases_page',cp);"
     "if(clp&&clp!=='1')fp.set('closed_page',clp);"
@@ -4526,6 +4544,7 @@ def _librarian_dashboard(
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     result: str = "",
     theme: str = "system",
     current_path: str = "/dashboard/librarian",
@@ -4535,6 +4554,7 @@ def _librarian_dashboard(
     quick_templates: Sequence[tuple[str, str]] = (),
 ) -> str:
     view = active_view if active_view in _VALID_LIBRARIAN_VIEWS else "all"
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_page_size = normalize_page_size(page_size)
     can_reply = principal.has_permission(PERM_REPLY_READER)
     can_close = principal.has_permission(PERM_CLOSE_CASE)
@@ -4551,7 +4571,7 @@ def _librarian_dashboard(
                             break
                     except (TypeError, ValueError, OverflowError):
                         continue
-    inbox_total = store.count_librarian_inbox(hide_auto_replied=hide_auto_replied)
+    inbox_total = store.count_librarian_inbox(inbox_filter=resolved_filter)
     analytics["inbox_count"] = inbox_total
     inbox_html = (
         render_inbox(
@@ -4567,7 +4587,7 @@ def _librarian_dashboard(
             quick_templates=quick_templates,
             active_view=view,
             show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=resolved_filter,
             total_count=inbox_total,
         )
         if view in ("all", "inbox")
@@ -4581,7 +4601,7 @@ def _librarian_dashboard(
         inbox_html=inbox_html,
         active_view=view,
         show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
+        inbox_filter=resolved_filter,
         page_size=safe_page_size,
         cases_page=cases_page,
         closed_page=closed_page,
@@ -4812,7 +4832,7 @@ def _librarian_redirect_kwargs(
     return {
         "view": view,
         "show_closed": _pick("show").lower() == "all",
-        "hide_auto_replied": _pick("inbox_filter").lower() == "unreplied",
+        "inbox_filter": normalize_inbox_filter(_pick("inbox_filter")),
         "page_size": normalize_page_size(_pick("page_size"), default=PAGE_SIZE),
         "cases_page": _parse_positive_page(_pick("cases_page")),
         "closed_page": _parse_positive_page(_pick("closed_page")),
@@ -4826,18 +4846,20 @@ def _redirect_librarian(
     view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
+    inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
 ) -> RedirectResponse:
+    resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     params: list[str] = []
     if view in ("cases", "inbox", "feedback"):
         params.append(f"view={view}")
     if show_closed:
         params.append("show=all")
-    if hide_auto_replied:
-        params.append("inbox_filter=unreplied")
+    if resolved_filter != INBOX_FILTER_ALL:
+        params.append(f"inbox_filter={resolved_filter}")
     if page_size != PAGE_SIZE:
         params.append(f"page_size={int(page_size)}")
     if cases_page > 1:
@@ -6515,7 +6537,7 @@ def create_dashboard_router(
         if before is not None and active_view not in ("all", "inbox"):
             active_view = "inbox"
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
-        hide_auto_replied = request.query_params.get("inbox_filter", "").strip().lower() == "unreplied"
+        inbox_filter = normalize_inbox_filter(request.query_params.get("inbox_filter"))
         page_size, explicit_page_size = _page_size_from_request(request)
         raw_cases_page = request.query_params.get("cases_page")
         explicit_cases_page = bool(raw_cases_page is not None and raw_cases_page.strip())
@@ -6549,7 +6571,7 @@ def create_dashboard_router(
                 inbox_page=inbox_page,
                 active_view=active_view,
                 show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
+                inbox_filter=inbox_filter,
                 result=result,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/librarian"),
@@ -6642,7 +6664,7 @@ def create_dashboard_router(
         if active_view not in _VALID_LIBRARIAN_VIEWS:
             active_view = "all"
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
-        hide_auto_replied = request.query_params.get("inbox_filter", "").strip().lower() == "unreplied"
+        inbox_filter = normalize_inbox_filter(request.query_params.get("inbox_filter"))
         page_size, _ = _page_size_from_request(request)
         cases_page = _parse_positive_page(request.query_params.get("cases_page"))
         closed_page = _parse_positive_page(request.query_params.get("closed_page"))
@@ -6662,7 +6684,7 @@ def create_dashboard_router(
             quick_templates=quick_templates,
             active_view=active_view,
             show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
         )
         return _response(fragment, headers=_SECURITY_HEADERS)
 
@@ -6694,7 +6716,7 @@ def create_dashboard_router(
         if active_view not in _VALID_LIBRARIAN_VIEWS:
             active_view = "all"
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
-        hide_auto_replied = request.query_params.get("inbox_filter", "").strip().lower() == "unreplied"
+        inbox_filter = normalize_inbox_filter(request.query_params.get("inbox_filter"))
         page_size, explicit_page_size = _page_size_from_request(request)
         cases_page = _parse_positive_page(request.query_params.get("cases_page"))
         closed_page = _parse_positive_page(request.query_params.get("closed_page"))
@@ -6722,7 +6744,7 @@ def create_dashboard_router(
                     analytics,
                     active_view=active_view,
                     show_closed=show_closed,
-                    hide_auto_replied=hide_auto_replied,
+                    inbox_filter=inbox_filter,
                     page_size=page_size,
                     cases_page=cases_page,
                     closed_page=closed_page,
@@ -6735,7 +6757,7 @@ def create_dashboard_router(
                     analytics,
                     active_view=active_view,
                     show_closed=show_closed,
-                    hide_auto_replied=hide_auto_replied,
+                    inbox_filter=inbox_filter,
                     page_size=page_size,
                     cases_page=cases_page,
                     closed_page=closed_page,
@@ -6758,7 +6780,7 @@ def create_dashboard_router(
                     quick_templates=quick_templates,
                     active_view=active_view,
                     show_closed=show_closed,
-                    hide_auto_replied=hide_auto_replied,
+                    inbox_filter=inbox_filter,
                 )
             return {
                 "page_size": page_size,
