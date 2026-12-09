@@ -340,6 +340,9 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
             self.assertEqual(len(self.sent_images), 0)
             self.assertEqual(self.store.get_reader_reply_quota("gh_lib", "o_case_text")["sent_in_window"], 1)
             self.assertEqual(scan_mock.call_count, 1)
+            self.assertIn("prompt_catalog", scan_mock.call_args.kwargs)
+            self.assertIn("policy_catalog", scan_mock.call_args.kwargs)
+            self.assertFalse(hasattr(dashboard_module, "_validate_and_restore_backup_assets"))
 
             # 2) Multipart text reply with empty reply_image file input -> treated as pure text
             mp_body, mp_ctype = _multipart_body(

@@ -4280,36 +4280,6 @@ def _write_validated_backup_assets(
     return restored_count, restored_categories, has_tier2_corpus
 
 
-def _validate_and_restore_backup_assets(
-    extracted_assets: Mapping[str, bytes],
-    *,
-    dynamic_corpus_dir: Path,
-    dynamic_presets_dir: Path | None,
-    templates_dir: Path,
-    filters_dir: Path,
-    prompts_dir: Path | None = None,
-    policies_dir: Path | None = None,
-    eval_dir: Path | None = None,
-    runtime_root: Path | None,
-) -> tuple[int, set[str], bool]:
-    """Validate every extracted backup asset before atomically writing them to runtime directories."""
-    if not extracted_assets:
-        return 0, set(), False
-    by_category, seed_state_text = _validate_backup_assets(extracted_assets)
-    return _write_validated_backup_assets(
-        by_category,
-        seed_state_text,
-        dynamic_corpus_dir=dynamic_corpus_dir,
-        dynamic_presets_dir=dynamic_presets_dir,
-        templates_dir=templates_dir,
-        filters_dir=filters_dir,
-        prompts_dir=prompts_dir,
-        policies_dir=policies_dir,
-        eval_dir=eval_dir,
-        runtime_root=runtime_root,
-    )
-
-
 _ADMIN_RESULT_NOTICES = {
     "added": "已加入动态名单。",
     "existing": "条目已存在，已更新来源。",
@@ -7027,6 +6997,8 @@ def create_dashboard_router(
                 created_by=principal.username,
                 source_case_id=case_id,
                 llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
+                prompt_catalog=_active_prompt_catalog(request, store),
+                policy_catalog=_active_policy_catalog(request, store),
             )
         ok_msg = ""
         if wants_json and has_images and not has_text:
