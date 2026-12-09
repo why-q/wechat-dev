@@ -33,6 +33,8 @@ htmlcov/
 .cache/
 .tmp/
 .gemini/
+.agents/
+skills-lock.json
 examples/
 data/*
 !data/Questions.md
