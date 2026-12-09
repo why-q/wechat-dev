@@ -33,7 +33,14 @@ from urllib.parse import parse_qsl, quote, urlsplit
 import zipfile
 
 from fastapi import APIRouter, BackgroundTasks, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 
 from .articles import ArticleArchiveError
 from .assets_migration import (
@@ -88,6 +95,16 @@ from .dashboard_learned import (
     LEARNED_EXTRA_CSS as _LEARNED_EXTRA_CSS,
     LEARNED_RESULT_NOTICES as _LEARNED_RESULT_NOTICES,
     render_learned_rules_page,
+)
+from .dashboard_staff_feedback import (
+    STAFF_FEEDBACK_RESULT_NOTICES,
+    STAFF_FEEDBACK_SCRIPT,
+    STAFF_FEEDBACK_SCRIPT_SHA256,
+    VALID_STAFF_FEEDBACK_CATEGORIES,
+    VALID_STAFF_FEEDBACK_CATEGORY_FILTERS,
+    VALID_STAFF_FEEDBACK_STATUSES,
+    VALID_STAFF_FEEDBACK_STATUS_FILTERS,
+    render_staff_feedback_page,
 )
 from .learned_rules import (
     EDITABLE_BUILTIN_TEMPLATE_IDS,
@@ -199,9 +216,16 @@ from .llm_client import UnifiedModelRouter
 from .media import (
     ALLOWED_INBOUND_IMAGE_MIMES,
     MAX_IMAGE_BYTES,
+    STAFF_FEEDBACK_MAX_ATTACHMENTS,
+    STAFF_FEEDBACK_MAX_TOTAL_BYTES,
+    STAFF_FEEDBACK_MAX_VIDEOS,
     MediaValidationError,
+    StaffFeedbackMediaStore,
     detect_image_mime,
+    detect_video_mime,
+    is_safe_staff_feedback_storage_name,
     is_safe_storage_name,
+    sanitize_attachment_display_name,
     validate_image_bytes,
 )
 from .model_config import CANONICAL_SLOTS, SLOT_PRESET_WORKFLOW, SLOT_RAG_EMBEDDING, ModelRegistry
@@ -287,6 +311,9 @@ _BACKUP_MULTIPART_HEADROOM_BYTES = 16 * 1024
 _BACKUP_ZIP_MANIFEST_RESERVE_BYTES = 4 * 1024
 _MAX_REPLY_IMAGES = 5
 _MAX_REPLY_MULTIPART_BYTES = 52 * 1024 * 1024
+_MAX_STAFF_FEEDBACK_MULTIPART_BYTES = 84 * 1024 * 1024
+_STAFF_FEEDBACK_RATE_LIMIT_MAX = 10
+_STAFF_FEEDBACK_RATE_LIMIT_WINDOW_SECONDS = 300.0
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _LOGGER = logging.getLogger("uvicorn.error")
 CLEAR_HISTORY_CONFIRM_PHRASE = "我明白此操作不可逆，确认清空全部历史记录"
@@ -2006,6 +2033,7 @@ _MONITOR_SCRIPT_SHA256 = base64.b64encode(
 _LOGS_SCRIPT_SHA256 = base64.b64encode(
     hashlib.sha256(LOGS_SCRIPT.encode("utf-8")).digest()
 ).decode("ascii")
+_STAFF_FEEDBACK_SCRIPT_SHA256 = STAFF_FEEDBACK_SCRIPT_SHA256
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -2020,13 +2048,18 @@ _SECURITY_HEADERS = {
 }
 
 
-def _csp_headers(*script_hashes: str) -> dict[str, str]:
+def _csp_headers(
+    *script_hashes: str,
+    img_src: str = "img-src 'self' data:",
+    media_src: str = "",
+) -> dict[str, str]:
     script_src = " ".join(f"'sha256-{h}'" for h in script_hashes) if script_hashes else "'none'"
+    media_part = f"; {media_src}" if media_src else ""
     return {
         **_SECURITY_HEADERS,
         "Content-Security-Policy": (
             "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-            f"img-src 'self' data:; script-src {script_src}; "
+            f"{img_src}{media_part}; script-src {script_src}; "
             "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         ),
     }
@@ -2041,6 +2074,16 @@ _EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA
 _RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
 _MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
 _LOGS_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _LOGS_SCRIPT_SHA256)
+_STAFF_FEEDBACK_SECURITY_HEADERS = _csp_headers(
+    _THEME_SCRIPT_SHA256,
+    _SOFT_NAV_SCRIPT_SHA256,
+    NOTICE_TOAST_SCRIPT_SHA256,
+    NOTIFICATION_SCRIPT_SHA256,
+    ANNOUNCEMENT_MODAL_SCRIPT_SHA256,
+    _STAFF_FEEDBACK_SCRIPT_SHA256,
+    img_src="img-src 'self' data: blob:",
+    media_src="media-src 'self' blob:",
+)
 _TRASH_ICON_SVG = (
     '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
     'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -2465,7 +2508,7 @@ def _default_home_for_principal(
         return "/dashboard/admin"
     if principal.has_permission(PERM_REVIEW_PRESET) or principal.has_permission(PERM_DRAFT_PRESET):
         return "/dashboard/presets"
-    return "/dashboard/librarian"
+    return "/dashboard/staff-feedback"
 
 
 def _is_path_allowed_for_principal(path: str, principal: DashboardPrincipal) -> bool:
@@ -2476,6 +2519,8 @@ def _is_path_allowed_for_principal(path: str, principal: DashboardPrincipal) -> 
         return principal.is_admin
     if clean_path == "/dashboard/announcements":
         return principal.is_admin
+    if clean_path == "/dashboard/staff-feedback" or clean_path.startswith("/dashboard/staff-feedback/"):
+        return True
     if clean_path == "/dashboard/eval" or clean_path.startswith("/dashboard/eval/"):
         return principal.is_admin
     if clean_path == "/dashboard/librarian" or clean_path.startswith("/dashboard/librarian/"):
@@ -2786,6 +2831,13 @@ _NAV_ICONS = {
         '<path d="M13 6.2a2.4 2.4 0 0 1 0 3.6"/>'
         "</svg>"
     ),
+    "staff_feedback": (
+        '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M2.5 3.2A1.2 1.2 0 0 1 3.7 2h8.6a1.2 1.2 0 0 1 1.2 1.2v6.6a1.2 1.2 0 0 1-1.2 1.2H6.4L3.2 13.8V11H3.7A1.2 1.2 0 0 1 2.5 9.8V3.2Z"/>'
+        '<path d="M5.4 5.5h5.2M5.4 8h3.4"/>'
+        "</svg>"
+    ),
     "presets": (
         '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
         'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -2950,6 +3002,22 @@ def _open_case_counts(store: SupportStore | None) -> dict[str, int]:
         return {"open_count": 0, "emergency_count": 0, "todo_count": 0}
 
 
+def _staff_feedback_badge_count(
+    principal: DashboardPrincipal,
+    store: SupportStore | None,
+) -> int:
+    if store is None:
+        return 0
+    try:
+        if principal.is_admin:
+            counts = store.count_staff_feedback()
+            return max(0, int(counts.get("open", 0) or 0))
+        counts = store.count_staff_feedback(submitter_username=principal.username)
+        return max(0, int(counts.get("unread_reply", 0) or 0))
+    except Exception:
+        return 0
+
+
 def _open_case_counts_from_analytics(
     raw_counts: object,
     store: SupportStore | None,
@@ -3007,6 +3075,7 @@ def _page_frame(
     theme: str = "system",
     current_path: str = "/dashboard/librarian",
     open_case_counts: Mapping[str, int] | None = None,
+    staff_feedback_badge_count: int = 0,
     announcement_status: Mapping[str, int] | None = None,
     auto_open_announcements: bool = False,
     site_branding: SiteBrandingConfig | None = None,
@@ -3017,6 +3086,7 @@ def _page_frame(
         nav_items.append(("librarian", "/dashboard/librarian", "馆员工作台"))
     if principal.is_admin:
         nav_items.append(("announcements", "/dashboard/announcements", "公告板"))
+        nav_items.append(("staff_feedback", "/dashboard/staff-feedback", "馆员反馈"))
     if principal.is_admin:
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
     if principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -3035,11 +3105,14 @@ def _page_frame(
         nav_items.append(("models", "/dashboard/admin/models", "模型配置"))
     if principal.is_admin:
         nav_items.append(("users", "/dashboard/admin/users", "账号权限"))
+    if not principal.is_admin:
+        nav_items.append(("staff_feedback", "/dashboard/staff-feedback", "问题反馈"))
 
     can_notify = principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH)
     counts = open_case_counts or {}
     open_count = max(0, int(counts.get("open_count", 0) or 0))
     emergency_count = max(0, int(counts.get("emergency_count", 0) or 0))
+    sfb_badge = max(0, int(staff_feedback_badge_count or 0))
 
     links = []
     active_label = footer
@@ -3054,6 +3127,10 @@ def _page_frame(
             hidden_attr = "" if open_count > 0 else " hidden"
             badge_text = "99+" if open_count > 99 else (str(open_count) if open_count > 0 else "")
             badge_html = f'<span class="{badge_cls}" data-notif-open-badge{hidden_attr}>{badge_text}</span>'
+        elif name == "staff_feedback":
+            hidden_attr = "" if sfb_badge > 0 else " hidden"
+            badge_text = "99+" if sfb_badge > 99 else (str(sfb_badge) if sfb_badge > 0 else "")
+            badge_html = f'<span class="nav-count" data-notif-staff-feedback-badge{hidden_attr}>{badge_text}</span>'
         links.append(f'<a href="{href}"{current}>{icon}<span>{label}</span>{badge_html}</a>')
     navigation = "".join(links)
     home_href = _default_home_for_principal(principal)
@@ -4382,6 +4459,7 @@ def _admin_dashboard(
         theme=theme,
         current_path=current_path,
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_cases"), store),
+        staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
         site_branding=site_branding,
     )
 
@@ -4484,6 +4562,7 @@ def _librarian_dashboard(
         theme=theme,
         current_path=current_path,
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_counts"), store),
+        staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
         announcement_status=announcement_status,
         auto_open_announcements=auto_open_announcements,
         site_branding=site_branding,
@@ -4618,6 +4697,52 @@ def _redirect_announcements(
         status_code=303,
         headers=_SECURITY_HEADERS,
     )
+
+
+def _staff_feedback_redirect_url(
+    result: str,
+    *,
+    status: str = "all",
+    category: str = "all",
+    anchor_id: int | None = None,
+) -> str:
+    params: list[str] = []
+    if status in VALID_STAFF_FEEDBACK_STATUS_FILTERS and status != "all":
+        params.append(f"status={quote(status, safe='')}")
+    if category in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS and category != "all":
+        params.append(f"category={quote(category, safe='')}")
+    if result:
+        params.append(f"result={quote(result, safe='-_')}")
+    query = f"?{'&'.join(params)}" if params else ""
+    anchor = f"#staff-feedback-{int(anchor_id)}" if anchor_id and anchor_id > 0 else ""
+    return f"/dashboard/staff-feedback{query}{anchor}"
+
+
+def _redirect_staff_feedback(
+    result: str,
+    *,
+    status: str = "all",
+    category: str = "all",
+    anchor_id: int | None = None,
+) -> RedirectResponse:
+    return RedirectResponse(
+        _staff_feedback_redirect_url(
+            result,
+            status=status,
+            category=category,
+            anchor_id=anchor_id,
+        ),
+        status_code=303,
+        headers=_SECURITY_HEADERS,
+    )
+
+
+def _safe_content_disposition(disposition: str, filename: str, fallback_ext: str) -> str:
+    clean_name = sanitize_attachment_display_name(filename, fallback_ext=fallback_ext)
+    ascii_ext = fallback_ext if fallback_ext.startswith(".") else (f".{fallback_ext}" if fallback_ext else "")
+    ascii_fallback = f"attachment{ascii_ext}"
+    encoded_utf8 = quote(clean_name, safe="")
+    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_utf8}'
 
 
 def _librarian_redirect_kwargs(
@@ -5718,6 +5843,10 @@ def create_dashboard_router(
     )
     login_rate_limiter = _LoginRateLimiter()
     password_change_rate_limiter = _LoginRateLimiter(max_failures=5)
+    staff_feedback_rate_limiter = _LoginRateLimiter(
+        max_failures=_STAFF_FEEDBACK_RATE_LIMIT_MAX,
+        window_seconds=_STAFF_FEEDBACK_RATE_LIMIT_WINDOW_SECONDS,
+    )
     preset_publish_lock = asyncio.Lock()
     templates_lock = asyncio.Lock()
     filters_lock = asyncio.Lock()
@@ -6053,6 +6182,7 @@ def create_dashboard_router(
                     request, default="/dashboard/account/password"
                 ),
                 open_case_counts=open_counts,
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
@@ -6228,6 +6358,18 @@ def create_dashboard_router(
             if after_announcement_seq < 0 or after_announcement_seq > _MAX_SQLITE_INTEGER:
                 return _plain_error(400, "invalid announcement cursor")
 
+        after_sfb_values = request.query_params.getlist("after_staff_feedback_id")
+        if len(after_sfb_values) > 1:
+            return _plain_error(400, "invalid staff feedback cursor")
+        after_staff_feedback_id: int | None = None
+        if after_sfb_values and after_sfb_values[0].strip() != "":
+            try:
+                after_staff_feedback_id = int(after_sfb_values[0].strip())
+            except ValueError:
+                return _plain_error(400, "invalid staff feedback cursor")
+            if after_staff_feedback_id < 0 or after_staff_feedback_id > _MAX_SQLITE_INTEGER:
+                return _plain_error(400, "invalid staff feedback cursor")
+
         payload = await asyncio.to_thread(
             store.poll_manual_reply_notifications,
             after_id=after_id,
@@ -6262,6 +6404,23 @@ def create_dashboard_router(
         payload["announcement_total_count"] = ann_payload["total_count"]
         payload["announcement_latest_id"] = ann_payload["latest_id"]
         payload["announcement_latest_title"] = ann_payload["latest_title"]
+        if principal.is_admin:
+            sfb_payload = await asyncio.to_thread(
+                store.poll_staff_feedback_notifications,
+                after_id=after_staff_feedback_id,
+                limit=limit,
+                exclude_submitter=principal.username,
+            )
+            payload["staff_feedback_latest_id"] = sfb_payload["latest_id"]
+            payload["staff_feedback_has_more"] = sfb_payload["has_more"]
+            payload["staff_feedback_items"] = sfb_payload["items"]
+            payload["staff_feedback_open_count"] = sfb_payload["open_count"]
+        else:
+            sfb_counts = await asyncio.to_thread(
+                store.count_staff_feedback,
+                submitter_username=principal.username,
+            )
+            payload["staff_feedback_unread_reply_count"] = sfb_counts["unread_reply"]
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian")
@@ -8218,6 +8377,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default=FLOW_PAGE_PATH),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
@@ -8307,6 +8467,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             headers=_RAG_SECURITY_HEADERS,
@@ -9170,6 +9331,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             status_code=status_code,
@@ -9237,6 +9399,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
@@ -9742,6 +9905,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             status_code=status_code,
@@ -10060,6 +10224,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             status_code=status_code,
@@ -10360,6 +10525,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             status_code=status_code,
@@ -10553,6 +10719,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/rag"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             status_code=status_code,
@@ -10601,6 +10768,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/monitor"),
                 open_case_counts=_open_case_counts(store_for_monitor),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store_for_monitor),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store_for_monitor),
@@ -11137,6 +11305,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/logs"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             headers=_LOGS_SECURITY_HEADERS,
@@ -11370,6 +11539,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/announcements"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
@@ -11631,6 +11801,514 @@ def create_dashboard_router(
         )
         return _redirect_announcements("deleted", active_filter=active_filter)
 
+    @router.get("/dashboard/staff-feedback")
+    async def staff_feedback_page(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_status = request.query_params.get("status", "all").strip().lower()
+        active_status = (
+            raw_status if raw_status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all"
+        )
+        raw_cat = request.query_params.get("category", "all").strip().lower()
+        active_category = (
+            raw_cat if raw_cat in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS else "all"
+        )
+
+        def _load_and_mark() -> tuple[list[dict[str, Any]], dict[str, int], frozenset[int]]:
+            submitter_filter = None if principal.is_admin else principal.username
+            rows = store.list_staff_feedback(
+                status=active_status,
+                category=active_category,
+                submitter_username=submitter_filter,
+                limit=200,
+            )
+            counts = store.count_staff_feedback(submitter_username=submitter_filter)
+            unread_ids: frozenset[int] = frozenset()
+            if not principal.is_admin:
+                unread_ids = frozenset(
+                    int(r["feedback_id"])
+                    for r in rows
+                    if r.get("submitter_unread_reply")
+                )
+                if counts.get("unread_reply", 0) > 0:
+                    store.mark_staff_feedback_replies_seen(principal.username)
+            return rows, counts, unread_ids
+
+        items, counts, unread_ids = await asyncio.to_thread(_load_and_mark)
+        notice, notice_kind = STAFF_FEEDBACK_RESULT_NOTICES.get(
+            request.query_params.get("result", "").strip().lower(),
+            ("", "info"),
+        )
+        ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
+            request, principal, store
+        )
+        open_counts = (
+            _open_case_counts(store)
+            if (principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH))
+            else None
+        )
+        page_title = "馆员反馈" if principal.is_admin else "问题反馈"
+        page_subtitle = (
+            "集中查看馆员提交的 BUG、权限申请与改进建议，支持录屏回放与状态答复"
+            if principal.is_admin
+            else "向管理员反馈 BUG（支持录屏演示流程）、申请工作权限或提出改进建议"
+        )
+        main = (
+            _compact_page_head(title=page_title, subtitle=page_subtitle)
+            + render_staff_feedback_page(
+                items,
+                counts=counts,
+                is_admin=principal.is_admin,
+                current_username=principal.username,
+                active_status=active_status,
+                active_category=active_category,
+                notice=notice,
+                notice_kind=notice_kind,
+                unread_reply_ids=unread_ids,
+            )
+        )
+        badge_cnt = (
+            max(0, int(counts.get("open", 0) or 0))
+            if principal.is_admin
+            else 0
+        )
+        resp = _response(
+            _page_frame(
+                principal=principal,
+                active="staff_feedback",
+                main=main,
+                footer=page_title,
+                script=STAFF_FEEDBACK_SCRIPT,
+                theme=_theme_from_request(request),
+                current_path=_current_path_from_request(
+                    request, default="/dashboard/staff-feedback"
+                ),
+                open_case_counts=open_counts,
+                staff_feedback_badge_count=badge_cnt,
+                announcement_status=ann_status,
+                auto_open_announcements=auto_open_ann,
+                site_branding=_site_branding_from_request(request, store),
+            ),
+            headers=_STAFF_FEEDBACK_SECURITY_HEADERS,
+        )
+        if clear_ann_cookie:
+            _clear_login_announce_cookie(resp)
+        return resp
+
+    @router.post("/dashboard/staff-feedback/submit")
+    async def staff_feedback_submit(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+
+        wants_json = "application/json" in (request.headers.get("accept") or "").lower()
+
+        def _submit_error(code: str, http_status: int) -> Response:
+            msg, _ = STAFF_FEEDBACK_RESULT_NOTICES.get(code, ("提交失败，请稍后重试。", "error"))
+            if wants_json:
+                return JSONResponse(
+                    {"ok": False, "result": code, "message": msg},
+                    status_code=http_status,
+                    headers=_SECURITY_HEADERS,
+                )
+            return _redirect_staff_feedback(code)
+
+        if staff_feedback_rate_limiter.is_limited(client_ip="", username=principal.username):
+            return _submit_error("rate-limited", 429)
+
+        content_type = (request.headers.get("content-type") or "").strip().lower()
+        uploads: list[tuple[str, bytes]] = []
+        if content_type.startswith("multipart/form-data"):
+            fields, raw_uploads, parse_status = await _read_multipart_uploads(
+                request,
+                max_bytes=_MAX_STAFF_FEEDBACK_MULTIPART_BYTES,
+                file_field="attachments",
+            )
+            if parse_status == 413:
+                return _submit_error("too-large", 413)
+            if parse_status != 200:
+                return _plain_error(400, "invalid multipart form")
+            for idx, (fname, payload_bytes) in enumerate(raw_uploads, start=1):
+                clean_fname = (fname or "").strip()
+                if not payload_bytes:
+                    if clean_fname:
+                        return _submit_error("unsupported-file", 400)
+                    continue
+                uploads.append((clean_fname or f"attachment-{idx}", payload_bytes))
+        else:
+            form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=16)
+            if form is None:
+                return _plain_error(400, "invalid form")
+            fields = form
+
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        category = fields.get("category", "other").strip().lower()
+        title = fields.get("title", "")
+        content = fields.get("content", "")
+        page_context = fields.get("page_context", "")
+
+        title_clean = " ".join(title.split()).strip()
+        content_clean = content.strip()
+        if (
+            category not in VALID_STAFF_FEEDBACK_CATEGORIES
+            or not title_clean
+            or len(title_clean) > 120
+            or not content_clean
+            or len(content_clean) > 4000
+        ):
+            return _submit_error("invalid", 400)
+
+        if len(uploads) > STAFF_FEEDBACK_MAX_ATTACHMENTS:
+            return _submit_error("too-many-files", 400)
+        if sum(len(data) for _, data in uploads) > STAFF_FEEDBACK_MAX_TOTAL_BYTES:
+            return _submit_error("too-large", 400)
+
+        fb_media_store = getattr(store, "staff_feedback_media_store", None)
+        if uploads and fb_media_store is None:
+            return _submit_error("storage-unavailable", 503)
+
+        def _persist_submission() -> dict[str, Any]:
+            saved_records: list[dict[str, Any]] = []
+            saved_storage_names: list[str] = []
+            video_count = 0
+            try:
+                for orig_name, data in uploads:
+                    assert fb_media_store is not None
+                    stored = fb_media_store.save_bytes(data, original_filename=orig_name)
+                    saved_storage_names.append(stored.storage_name)
+                    if stored.kind == "video":
+                        video_count += 1
+                        if video_count > STAFF_FEEDBACK_MAX_VIDEOS:
+                            raise MediaValidationError("too_many_videos")
+                    saved_records.append(
+                        {
+                            "kind": stored.kind,
+                            "original_filename": stored.original_filename,
+                            "mime_type": stored.mime_type,
+                            "byte_size": stored.byte_size,
+                            "storage_name": stored.storage_name,
+                            "sha256": stored.sha256,
+                        }
+                    )
+                return store.create_staff_feedback(
+                    category=category,
+                    title=title,
+                    content=content,
+                    page_context=page_context,
+                    submitter_username=principal.username,
+                    submitter_display_name=principal.display_name,
+                    attachments=saved_records,
+                )
+            except Exception:
+                if fb_media_store is not None and saved_storage_names:
+                    fb_media_store.delete_files(saved_storage_names)
+                raise
+
+        try:
+            created = await asyncio.to_thread(_persist_submission)
+        except MediaValidationError as exc:
+            err_code = str(exc)
+            if err_code == "attachment_too_large":
+                return _submit_error("too-large", 413)
+            if err_code == "too_many_videos":
+                return _submit_error("too-many-files", 400)
+            if err_code == "media_dir_symlink_not_allowed":
+                return _submit_error("storage-unavailable", 503)
+            return _submit_error("unsupported-file", 400)
+        except ValueError:
+            return _submit_error("invalid", 400)
+
+        staff_feedback_rate_limiter.record_failure(client_ip="", username=principal.username)
+        fid = int(created["feedback_id"])
+        att_cnt = len(created.get("attachments") or ())
+        log_info(
+            "dashboard",
+            "staff_feedback.created",
+            f"{principal.username} 提交馆员反馈 #{fid}（{category}，附件 {att_cnt} 个）：{created['title']}",
+            flow_stage="馆员反馈 → 提交反馈",
+            detail={
+                "feedback_id": fid,
+                "category": category,
+                "attachment_count": att_cnt,
+                "submitter": principal.username,
+            },
+            store=store,
+        )
+        redir_url = _staff_feedback_redirect_url("created", anchor_id=fid)
+        if wants_json:
+            ok_msg, _ = STAFF_FEEDBACK_RESULT_NOTICES["created"]
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "feedback_id": fid,
+                    "message": ok_msg,
+                    "redirect_url": redir_url,
+                },
+                headers=_SECURITY_HEADERS,
+            )
+        return RedirectResponse(redir_url, status_code=303, headers=_SECURITY_HEADERS)
+
+    @router.get("/dashboard/staff-feedback/attachments/{attachment_id}")
+    async def serve_staff_feedback_attachment(
+        request: Request, attachment_id: int
+    ) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        if attachment_id < 1 or attachment_id > _MAX_SQLITE_INTEGER:
+            return _plain_error(404, "not found")
+        att = await asyncio.to_thread(store.get_staff_feedback_attachment, attachment_id)
+        if att is None:
+            return _plain_error(404, "not found")
+        if not principal.is_admin and str(att.get("submitter_username") or "") != principal.username:
+            return _plain_error(404, "not found")
+        storage_name = str(att.get("storage_name") or "").strip()
+        if not is_safe_staff_feedback_storage_name(storage_name):
+            return _plain_error(404, "not found")
+        fb_media_store = getattr(store, "staff_feedback_media_store", None)
+        if fb_media_store is None or not hasattr(fb_media_store, "resolve_safe_path"):
+            return _plain_error(404, "not found")
+        file_path = await asyncio.to_thread(
+            fb_media_store.resolve_safe_path, storage_name, require_exists=True
+        )
+        if file_path is None:
+            return _plain_error(404, "not found")
+
+        kind = str(att.get("kind") or "file").strip().lower()
+        stored_mime = str(att.get("mime_type") or "").strip().lower()
+        head = await asyncio.to_thread(StaffFeedbackMediaStore.sniff_header, file_path, 128)
+        if not head:
+            return _plain_error(404, "not found")
+        verified_mime = stored_mime
+        if kind == "image":
+            det = detect_image_mime(head)
+            if det is None or det[0] != stored_mime:
+                return _plain_error(404, "not found")
+            verified_mime = det[0]
+        elif kind == "video":
+            det = detect_video_mime(head)
+            if det is None or det[0] != stored_mime:
+                return _plain_error(404, "not found")
+            verified_mime = det[0]
+        elif kind == "file":
+            if stored_mime not in {
+                "application/pdf",
+                "text/plain",
+                "text/csv",
+                "application/json",
+            }:
+                return _plain_error(404, "not found")
+            if stored_mime == "application/pdf" and not head.startswith(b"%PDF-"):
+                return _plain_error(404, "not found")
+
+        force_dl = request.query_params.get("download", "").strip() == "1"
+        disposition = "attachment" if (kind == "file" or force_dl) else "inline"
+        fallback_ext = Path(storage_name).suffix
+        disp_header = _safe_content_disposition(
+            disposition,
+            str(att.get("original_filename") or ""),
+            fallback_ext,
+        )
+        return FileResponse(
+            path=str(file_path),
+            media_type=verified_mime,
+            headers={
+                **_SECURITY_HEADERS,
+                "Cache-Control": "private, max-age=300",
+                "Content-Disposition": disp_header,
+            },
+        )
+
+    @router.post("/dashboard/staff-feedback/{feedback_id}/delete")
+    async def delete_or_withdraw_staff_feedback(
+        request: Request, feedback_id: int
+    ) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_status = form.get("filter_status", "all").strip().lower()
+        filter_status = (
+            raw_status if raw_status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all"
+        )
+        raw_cat = form.get("filter_category", "all").strip().lower()
+        filter_cat = (
+            raw_cat if raw_cat in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS else "all"
+        )
+        if feedback_id < 1 or feedback_id > _MAX_SQLITE_INTEGER:
+            return _redirect_staff_feedback(
+                "not-found", status=filter_status, category=filter_cat
+            )
+        if form.get("confirm", "").strip().lower() != "yes":
+            return _redirect_staff_feedback(
+                "invalid", status=filter_status, category=filter_cat
+            )
+
+        deleted, _ = await asyncio.to_thread(
+            store.delete_staff_feedback,
+            feedback_id,
+            only_if_submitter=(None if principal.is_admin else principal.username),
+            only_if_open=(not principal.is_admin),
+        )
+        if not deleted:
+            return _redirect_staff_feedback(
+                "not-found", status=filter_status, category=filter_cat
+            )
+        log_info(
+            "dashboard",
+            "staff_feedback.deleted" if principal.is_admin else "staff_feedback.withdrawn",
+            f"{'管理员删除' if principal.is_admin else '馆员撤回'}反馈 #{feedback_id}",
+            flow_stage="馆员反馈 → 删除反馈" if principal.is_admin else "馆员反馈 → 撤回反馈",
+            detail={"feedback_id": feedback_id, "operator": principal.username},
+            store=store,
+        )
+        return _redirect_staff_feedback(
+            "deleted" if principal.is_admin else "withdrawn",
+            status=filter_status,
+            category=filter_cat,
+        )
+
+    @router.post("/dashboard/admin/staff-feedback/{feedback_id}/update")
+    async def admin_update_staff_feedback(
+        request: Request, feedback_id: int
+    ) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=12)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_status = form.get("filter_status", "all").strip().lower()
+        filter_status = (
+            raw_status if raw_status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all"
+        )
+        raw_cat = form.get("filter_category", "all").strip().lower()
+        filter_cat = (
+            raw_cat if raw_cat in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS else "all"
+        )
+        if feedback_id < 1 or feedback_id > _MAX_SQLITE_INTEGER:
+            return _redirect_staff_feedback(
+                "not-found", status=filter_status, category=filter_cat
+            )
+        new_status = form.get("status", "").strip().lower()
+        if new_status not in VALID_STAFF_FEEDBACK_STATUSES:
+            return _redirect_staff_feedback(
+                "invalid", status=filter_status, category=filter_cat
+            )
+        try:
+            updated = await asyncio.to_thread(
+                store.update_staff_feedback_admin,
+                feedback_id,
+                status=new_status,
+                admin_reply=form.get("admin_reply", ""),
+                operator_username=principal.username,
+                operator_display_name=principal.display_name,
+            )
+        except ValueError:
+            return _redirect_staff_feedback(
+                "invalid", status=filter_status, category=filter_cat
+            )
+        if updated is None:
+            return _redirect_staff_feedback(
+                "not-found", status=filter_status, category=filter_cat
+            )
+        log_info(
+            "dashboard",
+            "staff_feedback.updated",
+            f"管理员更新馆员反馈 #{feedback_id} 状态为 {new_status}",
+            flow_stage="馆员反馈 → 处理与回复",
+            detail={
+                "feedback_id": feedback_id,
+                "status": new_status,
+                "has_reply": bool(updated.get("admin_reply")),
+                "operator": principal.username,
+            },
+            store=store,
+        )
+        dest_status = (
+            filter_status if (filter_status == "all" or filter_status == new_status) else "all"
+        )
+        return _redirect_staff_feedback(
+            "updated",
+            status=dest_status,
+            category=filter_cat,
+            anchor_id=feedback_id,
+        )
+
+    @router.post("/dashboard/admin/staff-feedback/{feedback_id}/delete")
+    async def admin_delete_staff_feedback(
+        request: Request, feedback_id: int
+    ) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        raw_status = form.get("filter_status", "all").strip().lower()
+        filter_status = (
+            raw_status if raw_status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all"
+        )
+        raw_cat = form.get("filter_category", "all").strip().lower()
+        filter_cat = (
+            raw_cat if raw_cat in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS else "all"
+        )
+        if feedback_id < 1 or feedback_id > _MAX_SQLITE_INTEGER:
+            return _redirect_staff_feedback(
+                "not-found", status=filter_status, category=filter_cat
+            )
+        if form.get("confirm", "").strip().lower() != "yes":
+            return _redirect_staff_feedback(
+                "invalid", status=filter_status, category=filter_cat
+            )
+        deleted, _ = await asyncio.to_thread(store.delete_staff_feedback, feedback_id)
+        if not deleted:
+            return _redirect_staff_feedback(
+                "not-found", status=filter_status, category=filter_cat
+            )
+        log_info(
+            "dashboard",
+            "staff_feedback.deleted",
+            f"管理员删除馆员反馈 #{feedback_id}",
+            flow_stage="馆员反馈 → 删除反馈",
+            detail={"feedback_id": feedback_id, "operator": principal.username},
+            store=store,
+        )
+        return _redirect_staff_feedback(
+            "deleted", status=filter_status, category=filter_cat
+        )
+
     @router.get("/dashboard/admin/users")
     async def admin_users_page(request: Request) -> Response:
         principal, error = await _auth(request, require_admin=True)
@@ -11664,6 +12342,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/users"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
@@ -11969,6 +12648,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/presets"),
                 open_case_counts=_open_case_counts(store),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
@@ -12696,6 +13376,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/eval"),
                 open_case_counts=_open_case_counts(_store_from_request(request)),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, _store_from_request(request)),
                 site_branding=_site_branding_from_request(request, _store_from_request(request)),
             ),
             headers=_EVAL_SECURITY_HEADERS,
@@ -12906,6 +13587,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path="/dashboard/eval?tab=sandbox",
                 open_case_counts=_open_case_counts(_store_from_request(request)),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, _store_from_request(request)),
                 site_branding=_site_branding_from_request(request, _store_from_request(request)),
             ),
             headers=_EVAL_SECURITY_HEADERS,
@@ -13004,6 +13686,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/models"),
                 open_case_counts=_open_case_counts(_store_from_request(request)),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, _store_from_request(request)),
                 site_branding=_site_branding_from_request(request, _store_from_request(request)),
             ),
             headers=_PAGE_SECURITY_HEADERS,
@@ -13320,6 +14003,7 @@ def create_dashboard_router(
                 theme=_theme_from_request(request),
                 current_path="/dashboard/admin/models",
                 open_case_counts=_open_case_counts(_store_from_request(request)),
+                staff_feedback_badge_count=_staff_feedback_badge_count(principal, _store_from_request(request)),
                 site_branding=_site_branding_from_request(request, _store_from_request(request)),
             ),
             headers=_PAGE_SECURITY_HEADERS,

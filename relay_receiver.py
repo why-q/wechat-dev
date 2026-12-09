@@ -67,6 +67,7 @@ from support_backend.media import (
     MAX_IMAGE_BYTES,
     MediaStore,
     MediaValidationError,
+    StaffFeedbackMediaStore,
     is_allowed_wechat_pic_url,
     validate_image_bytes,
 )
@@ -122,6 +123,9 @@ _SUPPORT_GRAY_ENROLL_KEYWORD = os.environ.get(
 _SUPPORT_CORPUS_DIR_RAW = os.environ.get("SUPPORT_CORPUS_DIR", "rag-poc/corpus").strip()
 _SUPPORT_ARTICLES_DIR_RAW = os.environ.get("SUPPORT_ARTICLES_DIR", "").strip()
 _SUPPORT_MEDIA_DIR_RAW = os.environ.get("SUPPORT_MEDIA_DIR", "").strip()
+_SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW = os.environ.get(
+    "SUPPORT_STAFF_FEEDBACK_MEDIA_DIR", ""
+).strip()
 _SUPPORT_INDEX_DIR_RAW = os.environ.get("SUPPORT_INDEX_DIR", "rag-poc/index_v2").strip()
 _SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS = max(
     0.0,
@@ -944,6 +948,16 @@ def _resolve_media_dir(db_path: Path | None = None) -> Path:
     return _LOG_PATH.parent / "media"
 
 
+def _resolve_staff_feedback_media_dir(db_path: Path | None = None) -> Path:
+    if _SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW:
+        return Path(_SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW)
+    if db_path is not None:
+        return db_path.parent / "staff-feedback-media"
+    if _SUPPORT_DB_PATH_RAW:
+        return Path(_SUPPORT_DB_PATH_RAW).parent / "staff-feedback-media"
+    return _LOG_PATH.parent / "staff-feedback-media"
+
+
 def _accepted_init_params(cls: type[Any]) -> tuple[frozenset[str], bool]:
     params = inspect.signature(cls.__init__).parameters
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -954,6 +968,7 @@ def _build_support_store_kwargs(
     *,
     max_wait_seconds: float,
     media_store: MediaStore,
+    staff_feedback_media_store: StaffFeedbackMediaStore | None = None,
     store_cls: type[Any] | None = None,
 ) -> dict[str, Any]:
     target_cls = SupportStore if store_cls is None else store_cls
@@ -969,6 +984,10 @@ def _build_support_store_kwargs(
         kwargs["context_media_window_seconds"] = _SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS
     if has_var_kw or "media_store" in accepted:
         kwargs["media_store"] = media_store
+    if staff_feedback_media_store is not None and (
+        has_var_kw or "staff_feedback_media_store" in accepted
+    ):
+        kwargs["staff_feedback_media_store"] = staff_feedback_media_store
     return kwargs
 
 
@@ -1090,12 +1109,17 @@ async def _lifespan(application: FastAPI):
         )
         media_store = MediaStore(_resolve_media_dir(db_path))
         application.state.media_store = media_store
+        staff_feedback_media_store = StaffFeedbackMediaStore(
+            _resolve_staff_feedback_media_dir(db_path)
+        )
+        application.state.staff_feedback_media_store = staff_feedback_media_store
         max_wait_seconds = max(_SUPPORT_MAX_WAIT_SECONDS, _SUPPORT_QUIET_SECONDS)
         support_store = SupportStore(
             db_path,
             **_build_support_store_kwargs(
                 max_wait_seconds=max_wait_seconds,
                 media_store=media_store,
+                staff_feedback_media_store=staff_feedback_media_store,
             ),
         )
         attach_log_store(support_store)

@@ -23,6 +23,14 @@ MAX_LINK_TITLE_CHARS = 240
 MAX_LINK_DESCRIPTION_CHARS = 500
 MAX_LINK_URL_CHARS = 2048
 
+STAFF_FEEDBACK_MAX_ATTACHMENTS = 6
+STAFF_FEEDBACK_MAX_VIDEOS = 2
+STAFF_FEEDBACK_MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+STAFF_FEEDBACK_MAX_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB
+STAFF_FEEDBACK_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+STAFF_FEEDBACK_MAX_TOTAL_BYTES = 80 * 1024 * 1024  # 80 MB
+STAFF_FEEDBACK_MAX_FILENAME_CHARS = 120
+
 ALLOWED_INBOUND_IMAGE_MIMES = frozenset(
     {
         "image/jpeg",
@@ -52,6 +60,59 @@ _EXT_TO_MIME: dict[str, str] = {
     ".webp": "image/webp",
 }
 _SAFE_STORAGE_NAME_RE = re.compile(r"^[a-f0-9]{32}\.(?:jpg|png|gif|webp)$")
+_SAFE_STAFF_FEEDBACK_STORAGE_NAME_RE = re.compile(
+    r"^[a-f0-9]{32}\.(?:jpg|png|gif|webp|mp4|webm|mov|mkv|pdf|txt|log|md|csv|json)$"
+)
+_STAFF_FEEDBACK_TEXT_EXT_TO_MIME: dict[str, str] = {
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".md": "text/plain",
+    ".csv": "text/csv",
+    ".json": "application/json",
+}
+_STAFF_FEEDBACK_HTML_SIGNATURES: tuple[bytes, ...] = (
+    b"<!doctype",
+    b"<html",
+    b"<script",
+    b"<svg",
+)
+_ALLOWED_MP4_BRANDS: frozenset[bytes] = frozenset(
+    {
+        b"isom",
+        b"iso2",
+        b"iso3",
+        b"iso4",
+        b"iso5",
+        b"iso6",
+        b"mp41",
+        b"mp42",
+        b"avc1",
+        b"M4V ",
+        b"M4VH",
+        b"M4VP",
+        b"f4v ",
+        b"dash",
+        b"msdh",
+        b"msix",
+        b"3gp4",
+        b"3gp5",
+        b"3gp6",
+        b"mp71",
+    }
+)
+_REJECTED_ISO_BRANDS: frozenset[bytes] = frozenset(
+    {
+        b"heic",
+        b"heix",
+        b"hevc",
+        b"hevx",
+        b"mif1",
+        b"msf1",
+        b"avif",
+        b"avis",
+        b"M4A ",
+    }
+)
 _WECHAT_PIC_HOST_SUFFIXES = (
     "qpic.cn",
     "qq.com",
@@ -96,6 +157,18 @@ class StoredMediaFile:
     byte_size: int
     sha256: str
     is_gif: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class StoredStaffFeedbackFile:
+    """Metadata returned after safely writing a validated staff-feedback attachment."""
+
+    storage_name: str
+    kind: str
+    mime_type: str
+    byte_size: int
+    sha256: str
+    original_filename: str
 
 
 def sanitize_http_url(raw: object, *, max_chars: int = MAX_LINK_URL_CHARS) -> str:
@@ -532,3 +605,236 @@ class MediaStore:
             self.save_bytes(payload, storage_name=name)
             restored += 1
         return restored
+
+
+def sanitize_attachment_display_name(raw: str, *, fallback_ext: str = "") -> str:
+    """Return a safe display filename stripped of path segments, leading dots, and control chars."""
+    text = str(raw or "").replace("\x00", "")
+    # Split on both POSIX and Windows separators regardless of host platform.
+    leaf = re.split(r"[\\/]+", text)[-1]
+    cleaned_chars = [ch for ch in leaf if ord(ch) >= 0x20 and ord(ch) != 0x7F]
+    collapsed = " ".join("".join(cleaned_chars).split()).strip().lstrip(".")
+    if not collapsed:
+        ext = str(fallback_ext or "").strip()
+        if ext and not ext.startswith("."):
+            ext = "." + ext
+        return f"attachment{ext}"
+    if len(collapsed) > STAFF_FEEDBACK_MAX_FILENAME_CHARS:
+        stem, _, suffix = collapsed.rpartition(".")
+        if stem and suffix and len(suffix) <= 12:
+            keep = max(1, STAFF_FEEDBACK_MAX_FILENAME_CHARS - len(suffix) - 1)
+            collapsed = f"{stem[:keep]}.{suffix}"
+        else:
+            collapsed = collapsed[:STAFF_FEEDBACK_MAX_FILENAME_CHARS]
+    return collapsed
+
+
+def is_safe_staff_feedback_storage_name(name: object) -> bool:
+    """Return True iff `name` matches our strict flat UUID+ext grammar for staff feedback."""
+    return isinstance(name, str) and _SAFE_STAFF_FEEDBACK_STORAGE_NAME_RE.match(name) is not None
+
+
+def detect_video_mime(data: bytes) -> tuple[str, str] | None:
+    """Detect MP4/MOV/WebM/MKV video MIME and canonical extension from magic header bytes."""
+    if not data:
+        return None
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        box_len = int.from_bytes(data[:4], "big")
+        if box_len != 0 and not (12 <= box_len <= 4096):
+            return None
+        major = data[8:12]
+        scan_end = min(len(data), box_len if box_len else 128, 128)
+        compat_brands: list[bytes] = []
+        pos = 16
+        while pos + 4 <= scan_end:
+            compat_brands.append(data[pos : pos + 4])
+            pos += 4
+        if major in _REJECTED_ISO_BRANDS:
+            return None
+        if major == b"qt  ":
+            return "video/quicktime", ".mov"
+        if major in _ALLOWED_MP4_BRANDS or any(b in _ALLOWED_MP4_BRANDS for b in compat_brands):
+            return "video/mp4", ".mp4"
+        if b"qt  " in compat_brands:
+            return "video/quicktime", ".mov"
+        return None
+    if len(data) >= 16 and data[:4] == b"\x1a\x45\xdf\xa3":
+        head = data[:96].lower()
+        if b"webm" in head:
+            return "video/webm", ".webm"
+        if b"matroska" in head:
+            return "video/x-matroska", ".mkv"
+        return None
+    return None
+
+
+def detect_staff_feedback_attachment(data: bytes, filename: str = "") -> tuple[str, str, str] | None:
+    """Detect `(kind, mime_type, canonical_ext)` for an allowed staff-feedback attachment."""
+    if not data:
+        return None
+    img = detect_image_mime(data)
+    if img is not None:
+        return "image", img[0], img[1]
+    vid = detect_video_mime(data)
+    if vid is not None:
+        return "video", vid[0], vid[1]
+    if data[:5] == b"%PDF-":
+        return "file", "application/pdf", ".pdf"
+
+    suffix = Path(sanitize_attachment_display_name(filename)).suffix.lower()
+    if suffix in _STAFF_FEEDBACK_TEXT_EXT_TO_MIME:
+        if b"\x00" in data:
+            return None
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        trimmed = data.lstrip().lower()
+        if any(trimmed.startswith(sig) for sig in _STAFF_FEEDBACK_HTML_SIGNATURES):
+            return None
+        return "file", _STAFF_FEEDBACK_TEXT_EXT_TO_MIME[suffix], suffix
+    return None
+
+
+def validate_staff_feedback_attachment(
+    data: bytes,
+    filename: str = "",
+    *,
+    max_image_bytes: int = STAFF_FEEDBACK_MAX_IMAGE_BYTES,
+    max_video_bytes: int = STAFF_FEEDBACK_MAX_VIDEO_BYTES,
+    max_file_bytes: int = STAFF_FEEDBACK_MAX_FILE_BYTES,
+) -> tuple[str, str, str]:
+    """Validate staff-feedback attachment magic bytes and kind-specific size limits."""
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise MediaValidationError("empty_attachment")
+    raw = bytes(data)
+    detected = detect_staff_feedback_attachment(raw, filename)
+    if detected is None:
+        raise MediaValidationError("unsupported_attachment_format")
+    kind, mime_type, ext = detected
+    limit = (
+        max_image_bytes
+        if kind == "image"
+        else (max_video_bytes if kind == "video" else max_file_bytes)
+    )
+    if len(raw) > limit:
+        raise MediaValidationError("attachment_too_large")
+    return kind, mime_type, ext
+
+
+class StaffFeedbackMediaStore:
+    """Local 0700/0600 store for staff-to-admin feedback images, screen videos, and safe documents."""
+
+    def __init__(
+        self,
+        root_dir: str | Path,
+        *,
+        max_image_bytes: int = STAFF_FEEDBACK_MAX_IMAGE_BYTES,
+        max_video_bytes: int = STAFF_FEEDBACK_MAX_VIDEO_BYTES,
+        max_file_bytes: int = STAFF_FEEDBACK_MAX_FILE_BYTES,
+    ) -> None:
+        self.root_dir = Path(root_dir)
+        self.max_image_bytes = max(1024, int(max_image_bytes))
+        self.max_video_bytes = max(1024, int(max_video_bytes))
+        self.max_file_bytes = max(1024, int(max_file_bytes))
+
+    def _ensure_dir(self) -> Path:
+        if self.root_dir.is_symlink():
+            raise MediaValidationError("media_dir_symlink_not_allowed")
+        if not self.root_dir.exists():
+            self.root_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.root_dir, 0o700)
+        except OSError:
+            pass
+        return self.root_dir.resolve()
+
+    def resolve_safe_path(self, storage_name: str, *, require_exists: bool = True) -> Path | None:
+        """Resolve `storage_name` safely inside `root_dir`, rejecting symlinks and path traversal."""
+        if not is_safe_staff_feedback_storage_name(storage_name):
+            return None
+        if require_exists and not self.root_dir.exists():
+            return None
+        if self.root_dir.is_symlink():
+            return None
+        root_resolved = self.root_dir.resolve()
+        candidate = root_resolved / storage_name
+        if candidate.parent != root_resolved:
+            return None
+        if candidate.is_symlink():
+            return None
+        if require_exists and not candidate.is_file():
+            return None
+        return candidate
+
+    def save_bytes(
+        self,
+        data: bytes,
+        *,
+        original_filename: str = "",
+    ) -> StoredStaffFeedbackFile:
+        """Validate attachment bytes and atomically persist them with mode 0600."""
+        kind, mime_type, ext = validate_staff_feedback_attachment(
+            data,
+            original_filename,
+            max_image_bytes=self.max_image_bytes,
+            max_video_bytes=self.max_video_bytes,
+            max_file_bytes=self.max_file_bytes,
+        )
+        raw = bytes(data)
+        safe_display = sanitize_attachment_display_name(original_filename, fallback_ext=ext)
+        final_name = f"{uuid.uuid4().hex}{ext}"
+
+        root_resolved = self._ensure_dir()
+        target = root_resolved / final_name
+        tmp_path = root_resolved / f".tmp-{uuid.uuid4().hex}"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        digest = hashlib.sha256(raw).hexdigest()
+        return StoredStaffFeedbackFile(
+            storage_name=final_name,
+            kind=kind,
+            mime_type=mime_type,
+            byte_size=len(raw),
+            sha256=digest,
+            original_filename=safe_display,
+        )
+
+    @staticmethod
+    def sniff_header(path: Path, nbytes: int = 128) -> bytes:
+        """Read leading header bytes from a stored attachment without loading entire videos."""
+        try:
+            with path.open("rb") as handle:
+                return handle.read(max(1, int(nbytes)))
+        except OSError:
+            return b""
+
+    def delete_files(self, storage_names: Iterable[str]) -> int:
+        """Delete valid non-symlink attachment files inside `root_dir`."""
+        removed = 0
+        for name in storage_names:
+            path = self.resolve_safe_path(name, require_exists=True)
+            if path is None:
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                continue
+        return removed

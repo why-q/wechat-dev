@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -807,4 +807,50 @@ CREATE TABLE IF NOT EXISTS announcement_reads (
     read_at_epoch REAL NOT NULL,
     read_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS staff_feedback_items (
+    feedback_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL DEFAULT 'other',
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    page_context TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    submitter_username TEXT NOT NULL,
+    submitter_display_name TEXT NOT NULL DEFAULT '',
+    created_at_epoch REAL NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    updated_at_epoch REAL NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    admin_reply TEXT NOT NULL DEFAULT '',
+    handled_by TEXT NOT NULL DEFAULT '',
+    handled_by_display_name TEXT NOT NULL DEFAULT '',
+    handled_at_epoch REAL,
+    handled_at_utc TEXT,
+    submitter_unread_reply INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_staff_feedback_status_created
+    ON staff_feedback_items(status, created_at_epoch DESC, feedback_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_staff_feedback_submitter
+    ON staff_feedback_items(submitter_username, created_at_epoch DESC, feedback_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_staff_feedback_category
+    ON staff_feedback_items(category, created_at_epoch DESC, feedback_id DESC);
+
+CREATE TABLE IF NOT EXISTS staff_feedback_attachments (
+    attachment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    feedback_id INTEGER NOT NULL REFERENCES staff_feedback_items(feedback_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    original_filename TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL,
+    byte_size INTEGER NOT NULL DEFAULT 0,
+    storage_name TEXT NOT NULL UNIQUE,
+    sha256 TEXT NOT NULL DEFAULT '',
+    created_at_epoch REAL NOT NULL,
+    created_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_staff_feedback_att_feedback
+    ON staff_feedback_attachments(feedback_id, attachment_id ASC);
 """

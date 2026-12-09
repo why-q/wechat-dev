@@ -89,3 +89,9 @@
   uv run python docs/dashboard-demo/render_snapshots.py .tmp/snapshots
   docs/dashboard-demo/shoot.sh .tmp/snapshots 1440 900
   ```
+
+## 10. 馆员问题反馈与管理员协同（`dashboard_staff_feedback.py`）
+
+- **全员可达与零权限落页**：新增 `/dashboard/staff-feedback` 页面及 `staff_feedback_items` / `staff_feedback_attachments` 两张表（`SCHEMA_VERSION = 13`，独立于读者业务历史保留）。所有已登录馆员（包含零细分权限账号）侧栏均可见「问题反馈」入口，零权限馆员登录后默认跳转该页以便直接申请权限；管理员侧栏显示「馆员反馈」与待处理数量角标。
+- **多模态反馈与浏览器内置录屏**：支持提交 `BUG 反馈` / `权限申请` / `功能建议` / `其他事项`，支持 `Ctrl+V` 粘贴截图、拖拽/选择图片（PNG/JPEG/GIF/WebP ≤ 10MB）、视频（MP4/WebM/MOV/MKV ≤ 50MB）与 PDF/UTF-8 日志文档（`.txt`/`.log`/`.md`/`.csv`/`.json` ≤ 10MB），单次最多 6 个附件（含最多 2 段视频，总计 ≤ 80MB），支持基于 `getDisplayMedia` + `MediaRecorder` 的网页一键录屏（最长 3 分钟 / 48MB）及 XHR 实时上传进度条。
+- **播放、处理、通知与安全护栏**：附件由 `StaffFeedbackMediaStore` 以 `0700`/`0600` 托管，通过 `GET /dashboard/staff-feedback/attachments/{id}` 进行登录与归属权（仅提交者或管理员）校验，使用 `FileResponse` 支持视频 HTTP `206` Range 拖拽播放与安全 `Content-Disposition` 下载；`/dashboard/staff-feedback` 专属 CSP 启用 `img-src 'self' data: blob:` 与 `media-src 'self' blob:` 并校验脚本 SHA-256，提交带同源 CSRF、5 分钟 10 次限流与失败自动回滚磁盘；`GET /dashboard/notifications/poll` 实时向管理员推送新反馈提醒，向馆员推送管理员回复未读角标，全部操作记录 `system_logs` 审计日志（详见 [staff-feedback-plan.md](staff-feedback-plan.md)）。
