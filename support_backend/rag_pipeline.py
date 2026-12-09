@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import inspect
 import json
@@ -36,7 +37,7 @@ from .articles import (
     _SAFE_SLUG_STRIP_RE,
     _normalize_article_url,
 )
-from .assets_migration import resolve_active_corpus_dirs
+from .assets_migration import is_category_seeded, resolve_active_corpus_dirs
 from .dashboard_rag import _has_real_staged_body, mark_staged_files_promoted
 from .db import SupportStore
 from .knowledge import KnowledgeError, build_tier2_index
@@ -50,6 +51,7 @@ UTC_PLUS_8 = timezone(timedelta(hours=8))
 _LOGGER = logging.getLogger("uvicorn.error")
 
 VALID_PROMOTE_TARGETS = frozenset({"tier2", "preset", "background"})
+VALID_CORPUS_MOVE_TARGETS = frozenset({"tier2", "background"})
 _PRESET_BODY_MAX_CHARS = 3000
 _UNSAFE_CORPUS_TITLE_RE = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]+')
 
@@ -246,6 +248,21 @@ class PromotionOutcome:
     skipped_count: int
     target_files: tuple[str, ...]
     draft_ids: tuple[int, ...]
+    rebuild_triggered: bool
+    errors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CorpusMoveOutcome:
+    """Result summary of moving one or more `0.` / `9.` corpus files between layers."""
+
+    ok: bool
+    target: str
+    moved_count: int
+    skipped_count: int
+    conflict_count: int
+    invalid_count: int
+    moved_files: tuple[tuple[str, str], ...]
     rebuild_triggered: bool
     errors: tuple[str, ...]
 
@@ -982,6 +999,226 @@ class RagPromotionManager:
             )
             rebuild_triggered = True
         return len(deleted_files), rebuild_triggered
+
+    def move_corpus_file(
+        self,
+        filename: str,
+        *,
+        target: str,
+        actor: str,
+        store: SupportStore | None = None,
+        synchronous_rebuild: bool = False,
+    ) -> CorpusMoveOutcome:
+        """Atomically move one `0.` or `9.` corpus file between `tier2` and `background`."""
+        return self.move_corpus_files(
+            (filename,),
+            target=target,
+            actor=actor,
+            store=store,
+            synchronous_rebuild=synchronous_rebuild,
+        )
+
+    def move_corpus_files(
+        self,
+        filenames: Sequence[str],
+        *,
+        target: str,
+        actor: str,
+        store: SupportStore | None = None,
+        synchronous_rebuild: bool = False,
+    ) -> CorpusMoveOutcome:
+        """Atomically move one or more `0.` / `9.` corpus files between `tier2` and `background`."""
+        clean_target = str(target or "").strip().lower()
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw_name in filenames:
+            clean_name = str(raw_name or "").strip()
+            if not clean_name or clean_name in seen:
+                continue
+            seen.add(clean_name)
+            deduped.append(clean_name)
+
+        if clean_target not in VALID_CORPUS_MOVE_TARGETS:
+            return CorpusMoveOutcome(
+                ok=False,
+                target=clean_target,
+                moved_count=0,
+                skipped_count=len(deduped),
+                conflict_count=0,
+                invalid_count=len(deduped),
+                moved_files=(),
+                rebuild_triggered=False,
+                errors=("无效的语料转移目标，仅支持 tier2 / background",),
+            )
+
+        if not self.dynamic_corpus_dir.is_dir():
+            return CorpusMoveOutcome(
+                ok=False,
+                target=clean_target,
+                moved_count=0,
+                skipped_count=len(deduped),
+                conflict_count=0,
+                invalid_count=0,
+                moved_files=(),
+                rebuild_triggered=False,
+                errors=("动态语料目录不存在，无法转移文档",),
+            )
+
+        dest_prefix = "0." if clean_target == "tier2" else "9."
+        src_prefix = "9." if clean_target == "tier2" else "0."
+        root = self.dynamic_corpus_dir.resolve()
+        corpus_seeded = is_category_seeded(self.dynamic_corpus_dir.parent, "corpus")
+        audit_path = self.dynamic_corpus_dir / "promotion-log.jsonl"
+
+        moved_files: list[tuple[str, str]] = []
+        errors: list[str] = []
+        conflict_count = 0
+        invalid_count = 0
+
+        for clean_name in deduped:
+            try:
+                _validate_corpus_filename(clean_name)
+            except ValueError as exc:
+                invalid_count += 1
+                errors.append(str(exc))
+                continue
+
+            if not clean_name.startswith(src_prefix):
+                invalid_count += 1
+                errors.append(f"文档前缀与目标方向不匹配：{clean_name}")
+                continue
+
+            raw_src = root / clean_name
+            if raw_src.is_symlink():
+                invalid_count += 1
+                errors.append(f"禁止转移符号链接文件：{clean_name}")
+                continue
+            src_path = raw_src.resolve()
+            if src_path.parent != root or not src_path.is_file():
+                errors.append(f"语料文件不存在或路径非法：{clean_name}")
+                continue
+
+            try:
+                dest_name = _validate_corpus_filename(f"{dest_prefix}{clean_name[2:]}")
+            except ValueError as exc:
+                invalid_count += 1
+                errors.append(str(exc))
+                continue
+
+            raw_dest = root / dest_name
+            if raw_dest.is_symlink() or raw_dest.exists():
+                conflict_count += 1
+                errors.append(f"目标文件已存在：{dest_name}")
+                continue
+            if raw_dest.resolve().parent != root:
+                invalid_count += 1
+                errors.append(f"非法目标路径：{dest_name}")
+                continue
+
+            if not corpus_seeded:
+                static_dest = self.corpus_dir / dest_name
+                if static_dest.is_symlink() or static_dest.exists():
+                    conflict_count += 1
+                    errors.append(f"静态基线目录已存在同名文件：{dest_name}")
+                    continue
+
+            if clean_target == "tier2":
+                try:
+                    raw_text = src_path.read_text(encoding="utf-8")
+                    _validate_corpus_markdown(raw_text)
+                except (OSError, UnicodeDecodeError, ValueError) as exc:
+                    invalid_count += 1
+                    errors.append(f"文档内容未通过校验，无法转入向量检索：{clean_name}（{exc}）")
+                    continue
+
+            try:
+                os.link(src_path, raw_dest)
+            except FileExistsError:
+                conflict_count += 1
+                errors.append(f"目标文件已存在：{dest_name}")
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+                    if raw_dest.is_symlink() or raw_dest.exists():
+                        conflict_count += 1
+                        errors.append(f"目标文件已存在：{dest_name}")
+                        continue
+                    try:
+                        os.replace(src_path, raw_dest)
+                    except OSError as rep_exc:
+                        errors.append(f"转移失败：{clean_name}（{type(rep_exc).__name__}）")
+                        continue
+                else:
+                    errors.append(f"转移失败：{clean_name}（{type(exc).__name__}）")
+                    continue
+            else:
+                try:
+                    src_path.unlink()
+                except OSError as exc:
+                    raw_dest.unlink(missing_ok=True)
+                    errors.append(f"移除源文件失败，已回滚：{clean_name}（{type(exc).__name__}）")
+                    continue
+
+            moved_files.append((clean_name, dest_name))
+            try:
+                _append_audit_jsonl(
+                    audit_path,
+                    {
+                        "ts": _now_utc8_iso(),
+                        "action": "move_corpus_layer",
+                        "target": clean_target,
+                        "actor": actor,
+                        "from_file": clean_name,
+                        "to_file": dest_name,
+                    },
+                )
+            except OSError as exc:
+                _LOGGER.warning(
+                    "Corpus move audit append failed: from=%s to=%s reason=%s",
+                    clean_name,
+                    dest_name,
+                    type(exc).__name__,
+                )
+
+        rebuild_triggered = False
+        if moved_files:
+            reason = (
+                f"move:{moved_files[0][0]}->{moved_files[0][1]}"
+                if len(moved_files) == 1
+                else f"move_batch:{clean_target}:{len(moved_files)}_docs"
+            )
+            self.trigger_index_rebuild(
+                reason=reason,
+                synchronous=synchronous_rebuild,
+            )
+            rebuild_triggered = True
+            log_info(
+                "rag",
+                "corpus.moved",
+                f"语料分层转移完成：target={clean_target}，成功 {len(moved_files)} 篇，跳过 {max(0, len(deduped) - len(moved_files))} 篇",
+                flow_stage="知识库 → 语料分层转移",
+                detail={
+                    "target": clean_target,
+                    "actor": actor,
+                    "moved_count": len(moved_files),
+                    "skipped_count": max(0, len(deduped) - len(moved_files)),
+                    "moved_files": [{"from": s, "to": d} for s, d in moved_files],
+                    "rebuild_triggered": rebuild_triggered,
+                },
+                store=store,
+            )
+
+        return CorpusMoveOutcome(
+            ok=len(moved_files) > 0,
+            target=clean_target,
+            moved_count=len(moved_files),
+            skipped_count=max(0, len(deduped) - len(moved_files)),
+            conflict_count=conflict_count,
+            invalid_count=invalid_count,
+            moved_files=tuple(moved_files),
+            rebuild_triggered=rebuild_triggered,
+            errors=tuple(errors),
+        )
 
 
 def export_dynamic_corpus(dynamic_corpus_dir: Path, target_corpus_dir: Path) -> list[Path]:

@@ -286,7 +286,7 @@ from .prompts import (
     save_prompt_markdown,
     validate_prompt_markdown,
 )
-from .rag_pipeline import RagPromotionManager, VALID_PROMOTE_TARGETS
+from .rag_pipeline import RagPromotionManager, VALID_CORPUS_MOVE_TARGETS, VALID_PROMOTE_TARGETS
 from .responder import UNKNOWN_SCOPE_TEMPLATE_REPLY, VAGUE_COMPLAINT_REPLY
 from .runtime_logs import VALID_LOG_LEVELS, log_info, log_warning, normalize_component
 from .shared import atomic_write_text, escape_html, render_notice_html
@@ -4901,6 +4901,7 @@ def _redirect_rag(
     skipped: int | None = None,
     deleted: int | None = None,
     promoted: int | None = None,
+    moved: int | None = None,
 ) -> RedirectResponse:
     safe_tab = tab if tab in VALID_RAG_TABS else "all"
     params = [f"tab={safe_tab}", f"result={quote(result, safe='-_')}"]
@@ -4912,6 +4913,8 @@ def _redirect_rag(
         params.append(f"deleted={max(0, int(deleted))}")
     if promoted is not None:
         params.append(f"promoted={max(0, int(promoted))}")
+    if moved is not None:
+        params.append(f"moved={max(0, int(moved))}")
     return RedirectResponse(
         f"/dashboard/admin/rag?{'&'.join(params)}",
         status_code=303,
@@ -5612,6 +5615,22 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return f"已批量移除 {deleted_count} 篇动态入库文档（若含 0. 向量库文档，已自动触发后台索引重建）。", "success"
     if result == "dynamic-batch-empty":
         return "未勾选任何可移除的动态入库文档。", "warn"
+    if result == "corpus-moved-tier2":
+        moved_count = _parse_non_negative_notice_int(params.get("moved"), default=1)
+        if skipped > 0:
+            return f"已转移 {moved_count} 篇文档至 0. 向量检索语料并启动后台索引重建，跳过 {skipped} 篇冲突或未通过校验的文件。", "warn"
+        return f"已转移 {moved_count} 篇文档至 0. 向量检索语料，正在后台自动重建向量索引并热重载。", "success"
+    if result == "corpus-moved-background":
+        moved_count = _parse_non_negative_notice_int(params.get("moved"), default=1)
+        if skipped > 0:
+            return f"已转移 {moved_count} 篇文档至 9. 背景参考资料并启动后台索引重建，跳过 {skipped} 篇冲突或异常文件。", "warn"
+        return f"已转移 {moved_count} 篇文档至 9. 背景参考资料，正在后台自动重建向量索引并热重载。", "success"
+    if result == "corpus-move-conflict":
+        return "转移失败：目标分类下已存在同名文档，请先重命名或移除目标文件后再试。", "error"
+    if result == "corpus-move-invalid":
+        return "转移失败：文档存在编码错误、Frontmatter 语法异常或正文为空，请先点击「编辑」修复后再转入向量检索。", "error"
+    if result == "corpus-move-empty":
+        return "未找到可转移的有效语料文档（请先勾选文档或确认文档位于可写目录）。", "warn"
     if result == "rebuild-started":
         return "已触发后台向量索引重建，完成后自动热重载线上检索器。", "info"
     if result == "manifest-corrupt":
@@ -9094,6 +9113,79 @@ def create_dashboard_router(
         if deleted_count <= 0:
             return _redirect_rag("dynamic-batch-empty", tab=safe_tab)
         return _redirect_rag("dynamic-batch-deleted", tab=safe_tab, deleted=deleted_count)
+
+    @router.post("/dashboard/admin/rag/corpus/move")
+    async def admin_rag_move_corpus(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        filename = form.get("filename", "").strip()
+        target = form.get("target", "").strip().lower()
+        tab = form.get("tab", "all").strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "all"
+        if not filename or target not in VALID_CORPUS_MOVE_TARGETS:
+            return _redirect_rag("corpus-move-empty", tab=safe_tab)
+        store = _store_from_request(request)
+        manager = _rag_promotion_manager_from_request(request, store)
+        outcome = await asyncio.to_thread(
+            manager.move_corpus_file,
+            filename,
+            target=target,
+            actor=principal.username,
+            store=store,
+        )
+        if not outcome.ok:
+            if outcome.conflict_count > 0:
+                return _redirect_rag("corpus-move-conflict", tab=safe_tab)
+            if outcome.invalid_count > 0:
+                return _redirect_rag("corpus-move-invalid", tab=safe_tab)
+            return _redirect_rag("not-found", tab=safe_tab)
+        dest_tab = safe_tab if safe_tab == "all" else ("tier2" if target == "tier2" else "background")
+        return _redirect_rag(f"corpus-moved-{target}", tab=dest_tab, moved=outcome.moved_count)
+
+    @router.post("/dashboard/admin/rag/corpus/move-batch")
+    async def admin_rag_move_corpus_batch(request: Request) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form_multidict(request, max_bytes=131072, max_fields=256)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        filenames = [name.strip() for name in (form.get("filename") or []) if name.strip()]
+        target = (form.get("target") or [""])[0].strip().lower()
+        tab = (form.get("tab") or ["all"])[0].strip().lower()
+        safe_tab = tab if tab in VALID_RAG_TABS else "all"
+        if not filenames or target not in VALID_CORPUS_MOVE_TARGETS:
+            return _redirect_rag("corpus-move-empty", tab=safe_tab)
+        store = _store_from_request(request)
+        manager = _rag_promotion_manager_from_request(request, store)
+        outcome = await asyncio.to_thread(
+            manager.move_corpus_files,
+            filenames,
+            target=target,
+            actor=principal.username,
+            store=store,
+        )
+        if not outcome.ok:
+            if outcome.conflict_count > 0:
+                return _redirect_rag("corpus-move-conflict", tab=safe_tab)
+            if outcome.invalid_count > 0:
+                return _redirect_rag("corpus-move-invalid", tab=safe_tab)
+            return _redirect_rag("corpus-move-empty", tab=safe_tab)
+        dest_tab = safe_tab if safe_tab == "all" else ("tier2" if target == "tier2" else "background")
+        return _redirect_rag(
+            f"corpus-moved-{target}",
+            tab=dest_tab,
+            moved=outcome.moved_count,
+            skipped=(outcome.skipped_count if outcome.skipped_count > 0 else None),
+        )
 
     @router.post("/dashboard/admin/rag/index/rebuild")
     async def admin_rag_rebuild_index(request: Request) -> Response:

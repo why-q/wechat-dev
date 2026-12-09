@@ -411,6 +411,43 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertNotIn("0. 常见问题.md", after_page.text)
         self.assertIn("0. 馆际互借指南.md", after_page.text)
 
+        # Seeded baseline 9. 本馆简介.md can transfer to 0. 本馆简介.md and back without ghosting!
+        bg_page = self.client.https_request("GET", "/dashboard/admin/rag", query="tab=background", headers=self.admin_auth)
+        self.assertEqual(bg_page.status_code, 200)
+        self.assertIn("转向量检索", bg_page.text)
+        self.assertIn("批量转向量检索", bg_page.text)
+
+        move_to_t2 = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/corpus/move",
+            body=urlencode({"filename": "9. 本馆简介.md", "target": "tier2", "tab": "background"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(move_to_t2.status_code, 303)
+        self.assertIn("result=corpus-moved-tier2", move_to_t2.headers["location"])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 4)
+        self.assertFalse((self.dynamic_corpus_dir / "9. 本馆简介.md").exists())
+        self.assertTrue((self.dynamic_corpus_dir / "0. 本馆简介.md").is_file())
+        t2_after_move = self.client.https_request("GET", "/dashboard/admin/rag", query="tab=tier2", headers=self.admin_auth)
+        self.assertIn("0. 本馆简介.md", t2_after_move.text)
+        self.assertIn("转背景资料", t2_after_move.text)
+        bg_after_move = self.client.https_request("GET", "/dashboard/admin/rag", query="tab=background", headers=self.admin_auth)
+        self.assertNotIn("9. 本馆简介.md", bg_after_move.text)
+
+        move_back_bg = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/corpus/move",
+            body=urlencode({"filename": "0. 本馆简介.md", "target": "background", "tab": "tier2"}).encode("utf-8"),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(move_back_bg.status_code, 303)
+        self.assertIn("result=corpus-moved-background", move_back_bg.headers["location"])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 5)
+        self.assertTrue((self.dynamic_corpus_dir / "9. 本馆简介.md").is_file())
+        self.assertFalse((self.dynamic_corpus_dir / "0. 本馆简介.md").exists())
+
     def test_presets_create_guardrails_direct_import_delete_and_rollback(self) -> None:
         # GET create preset editor
         r_get = self.client.https_request(

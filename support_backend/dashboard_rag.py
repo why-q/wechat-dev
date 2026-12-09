@@ -1022,9 +1022,10 @@ RAG_DOCS_EXTRA_CSS: str = """
 
 .rag-row-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 10px;
+  gap: 6px 10px;
   flex: 0 0 auto;
   margin-left: auto;
   white-space: nowrap;
@@ -4105,6 +4106,22 @@ def render_admin_rag_page(
                 else ""
             )
             edit_href = f'/dashboard/admin/rag/corpus/edit?filename={quote(doc.file_name, safe="")}&tab={_esc(tab)}'
+            move_btn = (
+                '<details class="rag-promote-menu">'
+                "<summary>转背景资料</summary>"
+                '<form class="rag-promote-popover" method="post" action="/dashboard/admin/rag/corpus/move">'
+                f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<button class="rag-promote-option" type="submit" name="target" value="background" '
+                'data-pending-immediate="1" data-pending-title="正在转移至背景资料并重建向量索引" '
+                'data-pending-desc="正在将所选 0.* 文档转移至 9. 背景参考资料并重建线上向量索引，请耐心等待…">'
+                "<span>→ 9. 背景参考资料</span><small>移出向量库并自动重建索引</small>"
+                "</button>"
+                "</form>"
+                "</details>"
+                if writable
+                else ""
+            )
             edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>' if writable else ""
             dyn_delete = (
                 '<details class="rag-delete-confirm">'
@@ -4136,6 +4153,7 @@ def render_admin_rag_page(
                 + "</div>"
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(idx_badge)} · {len(doc.chunks)} 块 · {doc.char_count:,} 字</span>'
+                f"{move_btn}"
                 f"{edit_btn}"
                 f"{dyn_delete}"
                 "</div>"
@@ -4161,9 +4179,21 @@ def render_admin_rag_page(
             '<div class="rag-batch-bar">'
             '<label class="rag-check-label">'
             '<input type="checkbox" class="rag-batch-select-all" id="rag-tier2-select-all">'
-            f"<span>全选可移除 {dynamic_tier2_count} 篇</span>"
+            f"<span>全选可操作 {dynamic_tier2_count} 篇</span>"
             "</label>"
             '<div class="rag-batch-actions">'
+            '<details id="rag-tier2-move-batch-details" class="rag-promote-menu rag-batch-details">'
+            '<summary>批量转背景资料<span class="rag-batch-selected-count"></span> ▾</summary>'
+            '<div class="rag-promote-popover">'
+            '<button id="rag-tier2-move-batch-submit" class="rag-promote-option rag-batch-action-btn" '
+            'type="submit" form="rag-tier2-batch-form" formaction="/dashboard/admin/rag/corpus/move-batch" '
+            'name="target" value="background" '
+            'data-pending-immediate="1" data-pending-title="正在批量转移至背景资料并重建索引" '
+            'data-pending-desc="正在将所选 0.* 文档转移至 9. 背景参考资料并合并重建线上向量索引，请耐心等待…">'
+            "<span>→ 9. 背景参考资料</span><small>批量移出向量库并合并重建索引</small>"
+            "</button>"
+            "</div>"
+            "</details>"
             '<details id="rag-tier2-batch-details" class="rag-delete-confirm rag-batch-details">'
             '<summary>批量移除<span class="rag-batch-selected-count"></span></summary>'
             '<form id="rag-tier2-batch-form" method="post" action="/dashboard/admin/rag/dynamic/delete-batch" '
@@ -4704,6 +4734,22 @@ def render_admin_rag_page(
                 else ""
             )
             edit_href = f'/dashboard/admin/rag/corpus/edit?filename={quote(doc.file_name, safe="")}&tab={_esc(tab)}'
+            move_btn = (
+                '<details class="rag-promote-menu">'
+                "<summary>转向量检索</summary>"
+                '<form class="rag-promote-popover" method="post" action="/dashboard/admin/rag/corpus/move">'
+                f'<input type="hidden" name="filename" value="{_esc(doc.file_name)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                '<button class="rag-promote-option" type="submit" name="target" value="tier2" '
+                'data-pending-immediate="1" data-pending-title="正在转移至向量检索并重建索引" '
+                'data-pending-desc="正在将所选 9.* 文档转移至 0. 向量检索语料并重建线上向量索引，请耐心等待…">'
+                "<span>→ 0. 向量检索文档</span><small>纳入向量库并自动重建索引</small>"
+                "</button>"
+                "</form>"
+                "</details>"
+                if (writable and not doc.parse_error)
+                else ""
+            )
             edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>' if writable else ""
             dyn_delete = (
                 '<details class="rag-delete-confirm">'
@@ -4731,6 +4777,7 @@ def render_admin_rag_page(
                 "</div>"
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">不入向量库 · {doc.char_count:,} 字</span>'
+                f"{move_btn}"
                 f"{edit_btn}"
                 f"{dyn_delete}"
                 "</div>"
@@ -4755,9 +4802,21 @@ def render_admin_rag_page(
             '<div class="rag-batch-bar">'
             '<label class="rag-check-label">'
             '<input type="checkbox" class="rag-batch-select-all" id="rag-background-select-all">'
-            f"<span>全选可移除 {dynamic_bg_count} 篇</span>"
+            f"<span>全选可操作 {dynamic_bg_count} 篇</span>"
             "</label>"
             '<div class="rag-batch-actions">'
+            '<details id="rag-background-move-batch-details" class="rag-promote-menu rag-batch-details">'
+            '<summary>批量转向量检索<span class="rag-batch-selected-count"></span> ▾</summary>'
+            '<div class="rag-promote-popover">'
+            '<button id="rag-background-move-batch-submit" class="rag-promote-option rag-batch-action-btn" '
+            'type="submit" form="rag-background-batch-form" formaction="/dashboard/admin/rag/corpus/move-batch" '
+            'name="target" value="tier2" '
+            'data-pending-immediate="1" data-pending-title="正在批量转移至向量检索并重建索引" '
+            'data-pending-desc="正在将所选 9.* 文档转移至 0. 向量检索语料并合并重建线上向量索引，请耐心等待…">'
+            "<span>→ 0. 向量检索文档</span><small>批量纳入向量库并合并重建索引</small>"
+            "</button>"
+            "</div>"
+            "</details>"
             '<details id="rag-background-batch-details" class="rag-delete-confirm rag-batch-details">'
             '<summary>批量移除<span class="rag-batch-selected-count"></span></summary>'
             '<form id="rag-background-batch-form" method="post" action="/dashboard/admin/rag/dynamic/delete-batch">'

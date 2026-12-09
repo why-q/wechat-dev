@@ -6,7 +6,7 @@
 
 | 类别 | 只读初始种子 | 运行时可写目录 | 用途与管理能力 |
 |---|---|---|---|
-| `0.*.md` / `9.*.md` | `rag-poc/corpus/` | `SUPPORT_DYNAMIC_CORPUS_DIR`（`/var/lib/private/wechat-relay/corpus`） | `0.` 进入 Tier 2 向量索引（`SUPPORT_RUNTIME_INDEX_DIR`），`9.` 作背景资料；支持在线新建/编辑/删除/直传，`0.` 变更自动触发原子重建索引与热重载 |
+| `0.*.md` / `9.*.md` | `rag-poc/corpus/` | `SUPPORT_DYNAMIC_CORPUS_DIR`（`/var/lib/private/wechat-relay/corpus`） | `0.` 进入 Tier 2 向量索引（`SUPPORT_RUNTIME_INDEX_DIR`），`9.` 作背景资料；支持在线新建/编辑/删除/直传，以及 `0.` 与 `9.` 之间单篇/批量双向转移，`0.` 增删改转均自动触发原子重建索引与热重载 |
 | `1.*.md` | `rag-poc/corpus/` | `SUPPORT_DYNAMIC_PRESETS_DIR`（`/var/lib/private/wechat-relay/presets`） | Tier 1 固定答案与 YAML 别名精确匹配（迁移按 `preset_id` 去重，动态优先）；支持在线新建/编辑/删除、规范 `.md` 校验直发及 AI 双审草稿发布 |
 | 固定模板 `*.md` | `data/seed-assets/templates/` | `SUPPORT_TEMPLATES_DIR`（`/var/lib/private/wechat-relay/templates`） | 10 个系统必选回复模板（迁移继承 SQLite `builtin_template_overrides` 线上覆写，禁删空、支持恢复默认与损坏回退告警）+ 自定义扩展模板 |
 | 过滤规则 `*.md` | `data/seed-assets/filters/` | `SUPPORT_FILTERS_DIR`（`/var/lib/private/wechat-relay/filters`） | 8 组前置过滤与工单续接兜底规则 + 自定义规则；支持 ReDoS 校验、启停切换、实时单句试测与高危规则保存前确定性评测回归门控 |
