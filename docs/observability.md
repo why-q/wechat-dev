@@ -7,7 +7,7 @@
 - **权限**：管理员全权限（可手动探活/深度验证）；拥有 `view_workbench` 权限的馆员可只读查看状态页与 `/dashboard/admin/monitor/status`。
 - **监控对象（仅 8 项内置依赖，不开放自定义 URL 以防 SSRF）**：
   - **外部 API**：`wechat_api`（微信 Token + `get_api_domain_ip`）、`decision_api`（Tier 1b 决策）、`rag_llm_api`（Tier 2 对话）、`rag_embedding_api`（Tier 2 向量）、`cloud_hosting`（云托管 `/healthz`，配置 `WECHAT_CLOUD_HOSTING_URL` 时启用）。
-  - **本地组件**：`sqlite_store`（连接/可写/`PRAGMA quick_check`）、`rag_index`（运行时 `index_v2` 与预设状态）、`relay_pipeline`（调度协程、积压批次与近 24h 发信失败）。
+  - **本地组件**：`sqlite_store`（连接/可写/`PRAGMA quick_check`）、`rag_index`（运行时 `index_v2`、预设就绪度与动态 Markdown 资产加载异常 `asset_load_errors`）、`relay_pipeline`（调度协程、积压批次与近 24h 发信失败）。
 - **四态与轮询**：状态分为 `ok` / `degraded` / `down` / `unconfigured`。后台默认每 `300s`（`SUPPORT_MONITOR_INTERVAL_SECONDS`）执行轻量探活，历史存入 `service_health_checks` 表并默认留存 `14` 天（`SUPPORT_MONITOR_RETENTION_DAYS`）。
 - **深度验证与通知联动**：管理员可触发单服务或全部 AI 的真实最小推理探测（兼容 `openai_chat`、`openai_responses` 与 `systemone`）。依赖首次转入 `down` 且对应模型槽位无备用候选兜底时，自动通过 `/dashboard/notifications/poll` 推送浏览器宕机告警。
 
@@ -19,10 +19,10 @@
 
 | 等级 | 定位 | 典型记录 |
 |---|---|---|
-| `info` | 重要信息流 | 带 `flow_stage` 标注的消息全链路（入站 → Filter → 合批/抢占 → Tier 1/2 → 工单流转 → 出站/影子）、模型主备接管、索引热重载、模板发布、登录审计 |
+| `info` | 重要信息流 | 带 `flow_stage` 标注的消息全链路、模型主备接管、索引与资产热重载、模板发布、公告与反馈操作（`announcements.*` / `staff_feedback.*`）、改密与历史维护（`auth.password_changed` / `history.*`） |
 | `debug` | 详细上下文 | 去重判定、合批参数、Tier 1b 各题置信度、Tier 2 召回块与相似度、槽位耗时、探活心跳 |
-| `warning` | 可恢复告警 | 单候选失败重试、超时降级、微信非 0 `errcode`、云托管头拒收、登录限流、依赖 `degraded`、预设审核拦截 |
-| `error` | 严重故障 | 槽位候选耗尽、Triage/Commit 崩溃、索引重建失败、`manifest.json` 损坏、依赖 `down`、未捕获 HTTP 500 |
+| `warning` | 可恢复告警 | 单候选失败重试、超时降级、微信非 0 `errcode`、云托管头拒收、登录/提交限流、依赖 `degraded`、预设审核拦截 |
+| `error` | 严重故障 | 槽位候选耗尽、Triage/Commit 崩溃、索引重建或资产加载失败、`manifest.json` 损坏、依赖 `down`、未捕获 HTTP 500 |
 
 ### 存储、脱敏与检索导出
 

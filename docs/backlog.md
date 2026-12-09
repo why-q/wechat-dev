@@ -5,8 +5,8 @@
 ## 1. 缺失业务语料补齐与评测题升级
 
 - **状态**：待推进
-- **现状**：现有 `0.*` 公开语料缺少静音舱预约、研讨室预约、座位预约、储物柜规则、馆内空调等新业务说明，相关提问当前按设计触发 `tier2_fallback` 转人工并在评测集中标记为 `corpus_gap`。
-- **目标**：整理公开规则并导入 `0.*` / `1.*` 语料后，按 `eval --layer deterministic` 提示将对应 `corpus_gap` 用例升级为 `answer` 并重跑 `holdout` 回归。
+- **现状**：静音舱预约（`dyn_001`）与 2026 秋季期末 24 小时阅览区（`dyn_003`）已随运行时 `0.*` 语料补齐并激活评测；静态基准中储物柜使用、饮水机位置、密集书库找书、知网移动端账号绑定，以及座位预约、馆内空调等常规业务规则仍缺失，相关提问当前按设计转人工并在评测集中标记为 `corpus_gap`。
+- **目标**：整理公开规则并导入 `0.*` / `1.*` 资产库后，按 `eval --layer deterministic` 提示将对应 `corpus_gap` 用例升级为 `answer` 并重跑 `holdout` 回归。
 
 ## 2. 紧急事件（Emergency）值班主动出站告警
 
@@ -28,5 +28,9 @@
 ## 5. 决策模型置信度与续接窗口校准
 
 - **状态**：待线上样本积累后调整
-- **现状**：`SUPPORT_CASE_RELATION_MIN_CONFIDENCE`（默认 `0.65`）、`SUPPORT_PRESET_MIN_CONFIDENCE`（默认 `0.65`）、`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS`（默认 `86400s`）与 `SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS`（默认 `259200s`）均支持环境变量调参。
+- **现状**：已将分层路由门控与窗口参数全量开放环境变量配置：
+  - `SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE`（`0.60`）、`SUPPORT_PRESET_MIN_CONFIDENCE`（`0.65`）
+  - `SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE`（`0.60`）、`SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE`（`0.65`）
+  - `SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE`（`0.40`）、`SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE`（`0.35`）
+  - `SUPPORT_CASE_RELATION_MIN_CONFIDENCE`（`0.65`）、`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS`（`86400s`）、`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS`（`259200s`）
 - **目标**：依据 `/dashboard/admin` 分诊审计与线上真实误判分布微调阈值。

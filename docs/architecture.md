@@ -2,7 +2,7 @@
 
 系统采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
 
-- **微信云托管（`app.py`）**：仅接收 `/wechat` 回调并在 5 秒窗口内同步转发至自建后端，不运行模型、不存读者数据。同 `MsgId` 转发失败第 1–2 次返回 `502` 触发微信重试，第 3 次对文本消息下发静态维护与人工电话提示并返回 `200`。
+- **微信云托管（`app.py`）**：仅接收 `/wechat` 回调并在 5 秒窗口内同步转发至自建后端，不运行模型、不存读者数据。同 `MsgId` 转发失败第 1–2 次返回 `502` 触发微信重试，第 3 次对文本消息下发静态维护与人工电话提示（可通过 `WECHAT_MAINTENANCE_FALLBACK_REPLY` 覆盖）并返回 `200`。
 - **自建服务器（`relay_receiver.py` + `support_backend/`）**：运行于 `wechat-relay.service`（Nginx HTTPS 域名 `wechat-dev.997881.xyz`），承载前置过滤、调度合批、分层问答、工单流转、直连 `custom/send` 回发与 Web 管理后台。
 
 ## 整体流程
@@ -17,7 +17,7 @@ flowchart TD
     B -->|feedback| FB[写 feedback_records + 回执]
     B -->|question| SCH[即时抢占 / 可选防抖合批]
 
-    SCH --> T1A{"Tier 1a：1.* 别名精确匹配"}
+    SCH --> T1A{"Tier 1a：1.* 别名 / 自学习词库"}
     T1A -->|命中| M[直返固定答案]
     T1A -->|未命中| T1B{"Tier 1b：决策模型路由<br/>含活跃工单续接判定"}
     T1B -->|same_case_followup| APP([追加工单或重开 72h 内已结工单])
@@ -37,15 +37,22 @@ flowchart TD
     T2 -->|无依据 / 异常 / 澄清超限| FBK
 ```
 
-## 1. 前置过滤（`filters.py` + `filter_rules.py`）
+## 1. 前置过滤与动态规则目录（`filters.py` + `filter_rules.py`）
 
-结构化协议检查（非文本、空文本、纯 URL、表情/标点剥离、环境变量灰度口令）保留于 `filters.py`，业务词集与正则规则由 `SUPPORT_FILTERS_DIR`（`/var/lib/private/wechat-relay/filters/*.md`）经 `FilterRuleCatalog` 编译为线程安全不可变快照并支持零停机热重载；所有系统固定回复文案由 `SUPPORT_TEMPLATES_DIR`（`/var/lib/private/wechat-relay/templates/*.md`）经 `TemplateCatalog` 提供；LLM 决策/RAG/模板审核/评测提示词由 `SUPPORT_PROMPTS_DIR`（`/var/lib/private/wechat-relay/prompts/*.md`）经 `PromptCatalog` 提供；自学习/脱敏/清洗/站点品牌策略由 `SUPPORT_POLICIES_DIR`（`/var/lib/private/wechat-relay/policies/*.md`）经 `PolicyCatalog` 提供（必需槽位损坏时均自动回退内置默认并在健康监控告警）。按优先级判定 7 类消息：
+结构化协议检查（非文本、空文本、纯 URL、表情/标点剥离、环境变量灰度口令）保留在 `filters.py`；业务词集、正则与文案统一托管于 `/var/lib/private/wechat-relay/` 下的可写 Markdown 根目录，支持零停机热重载（必需槽位损坏时自动回退内置默认并在健康监控告警）：
+
+- **过滤规则**（`SUPPORT_FILTERS_DIR` / `FilterRuleCatalog`）：8 组内置前置过滤与续接兜底规则 + 自定义规则。
+- **固定模板**（`SUPPORT_TEMPLATES_DIR` / `TemplateCatalog`）：10 个系统必需固定回复模板 + 自定义模板。
+- **LLM 提示词**（`SUPPORT_PROMPTS_DIR` / `PromptCatalog`）：8 个系统必需提示词（决策、RAG、澄清、模板生成/自审/双审、评测裁判）+ 自定义提示词。
+- **业务策略**（`SUPPORT_POLICIES_DIR` / `PolicyCatalog`）：4 类系统策略（自学习准入护栏、脱敏与公有联络保留、文章清洗、站点品牌与长文出处格式）+ 自定义策略。
+
+前置过滤按优先级判定 7 类消息：
 
 | 分类 | 触发条件 | 动作 |
 |---|---|---|
-| `unsupported` | 非文本（`event:VIEW`、图片、语音等）或孤立链接（纯 URL / `MsgType=link`）；图片按方案 A 静默入收件箱并待关联，孤立链接在 `SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内可与后续文字自动关联，已有活跃批次/澄清/工单时直接并入 | 仅入库审计 / 上下文关联 |
-| `invalid` | 空白、纯标点/Emoji（含变体选择符与 ZWJ）、微信表情包等不支持占位文本（`[收到不支持的消息类型，暂无法显示]` / `【…】`）、测试词 | 仅入库审计（不触发模板/AI/工单） |
-| `greeting` | 孤立问候（`你好`、`在吗`、`hi` 等） | 零延迟直返 `GREETING_REPLY`，不建单 |
+| `unsupported` | 非文本（`event:VIEW`、图片、语音等）或孤立链接（纯 URL / `MsgType=link`）；图片静默入收件箱并待关联，孤立链接在 `SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内自动并入后续文字分诊，已有活跃批次/澄清/工单时直接追加 | 仅入库审计 / 上下文关联 |
+| `invalid` | 空白、纯标点/Emoji（含变体选择符与 ZWJ）、微信表情包等不支持占位文本（`[收到不支持的消息类型，暂无法显示]` / `【…】` / 英文变体）、自学习无效短句与测试词 | 仅入库审计（不触发模板/AI/工单） |
+| `greeting` | 孤立问候（`你好`、`在吗`、`hi` 等，含自学习问候词） | 零延迟直返问候语，不建单 |
 | `gray_enroll` | 整句匹配服务端环境变量 `SUPPORT_GRAY_ENROLL_KEYWORD`（未设默认关闭） | 原子写入 `auto_reply_allowlist` 并回执 |
 | `emergency` | 无歧义硬正则（火情、爆管、急救、人身被困，排除找书/储物柜/校园卡等） | 建 `emergency` 工单并立即回复热线 |
 | `feedback` | 非紧急建议或表扬（不拦截荐购咨询与现场投诉） | 写 `feedback_records` 并回执 |
@@ -58,51 +65,62 @@ flowchart TD
 - **防抖合并模式（可选，`SUPPORT_MERGE_ENABLED=true`）**：`3s` 静默 / `10s` 上限统一到期冲刷。
 - **停机与重启恢复**：优雅停机等待在途任务最多 10 秒；重启后自动恢复 `processing`/`queued` 及已 `flushed` 但缺失 `triage_runs` 的批次。
 
-## 3. 三层工单续接与自动问答（`responder.py` / `presets.py` / `knowledge.py`）
+## 3. 工单续接、分层问答与自学习词库
 
-### 工单续接（0 额外延迟）
-- **第 0 层**：短致谢正则自动结案；Tier 1a `1.*` 精确别名直返，不被旧工单劫持。
-- **第 1 层（语义续接）**：读者存在 `open`、24h 内 `replied`（`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=86400`）或 72h 内 `closed`（`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=259200`）工单时，将工单摘要与最近 6 条对话并入同一次 Tier 1b 决策调用，由 `case_relation` 判定 `same_case_followup`（追加/重开）、`same_case_ack`（自动结案或忽略）或 `new_topic`（阈值 `SUPPORT_CASE_RELATION_MIN_CONFIDENCE=0.65`）。
+### 工单续接（`responder.py`）
+- **第 0 层**：短致谢正则自动结案；Tier 1a 精确别名直返，不被旧工单劫持。
+- **第 1 层（语义续接）**：读者存在 `open`、24h 内 `replied`（`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=86400`）或 72h 内 `closed`（`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=259200`）工单时，将工单摘要与最近 6 条对话并入同一次 Tier 1b 决策调用，由 `case_relation` 判定 `same_case_followup`（追加/重开）、`same_case_ack`（自动结案或忽略）或 `new_topic`（阈值 `SUPPORT_CASE_RELATION_MIN_CONFIDENCE=0.65`）。已忽略（`ignored`）工单与私信不参与 72h 续聊重开。
 - **第 2 层（降级兜底）**：仅决策模型不可用时退回保守关键词/追问词匹配。
 
-### Tier 1 与 Tier 2 分流
-- **Tier 1a（`1.*` 精确别名）**：合并加载静态 `rag-poc/corpus/` 与动态 `/var/lib/private/wechat-relay/presets/`（同 `preset_id` 动态优先）。对问题与 `aliases` 执行对称归一化（`NFKC`、空白折叠、去句末标点、大小写折叠），命中即直返正文。
-- **Tier 1b（决策路由）**：主选 `/v1/systemone`，故障时按 `models.json` 自动回退 `openai_chat` / `openai_responses` 结构化 JSON（见 [model-config.md](model-config.md)）。单次判定 `route`（`public_qa` / `clarify` / `staff_action` / `emergency` / `feedback` / `greeting` / `vague_complaint` / `unknown`）、`preset_id` 与 `case_relation`，并对各 AI 路由实施分级 `route_confidence` 门控（备用无置信度模型 `confidence=None` 透传放行）：
-  - `public_qa` 命中 `preset_id` 须同时满足 `route >= SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE`（默认 `0.60`）且 `preset >= SUPPORT_PRESET_MIN_CONFIDENCE`（默认 `0.65`）方直返 `1.*` 正文，否则降级 Tier 2；
-  - `feedback` 须 `>= SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE`（默认 `0.60`），识别非显式关键词的口语改进建议或表扬并直写 `feedback_records` 与回执，不达标降级 Tier 2；
-  - `greeting` / `vague_complaint` / `unknown` 须 `>= SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE`（默认 `0.65`）方直返对应模板且**不建工单**，低置信度降级 Tier 2；
-  - `clarify` 须 `>= SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE`（默认 `0.40`），低置信度降级 `staff_action`；
-  - `emergency` 须 `>= SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE`（默认 `0.35`）下发热线并建 `emergency` 工单，低置信度降级普通 `staff_todo`（绝不吞掉消息）；`staff_action` 无高阈值拦截，先建 `staff_todo` 再发兜底模板。
-  - `triage_runs.decision_confidence` 对非预设路由统一记录 `route_confidence`（修复原记录 `preset_ans.confidence` 的偏差）。
-- **Tier 2（仅 `0.*` 公开语料 RAG）**：仅收录 `0.` 前缀文档（含静态语料与动态叠加层），提取 `source` 并剥离 YAML，按 `MarkdownNodeParser` + `SentenceSplitter(512, 80)` 分块，默认 `top_k=4`、`min_score=0.2`。
-  - 剔除模型生成的裸链，严格依据命中节点元数据核对出处；超过 `220` 字时返回简短结论 + `具体请参考 {source} 下的「{section_title}」节。`
-  - 支持 `emergency` 出口（`tier2_emergency`）；每个问题最多澄清 `1` 次（状态有效 30 分钟），超限转人工兜底。
-  - 可选模板沉淀：开启 `SUPPORT_RAG_PRESET_SCAN_ENABLED=true` 时，Tier 2 命中回复（`tier2_short` / `tier2_long`）复用馆员回复的沉淀扫描（`maybe_scan_preset_draft`）生成 `1.*` 草稿，按归一化问题去重并标注 `｜来源：RAG 自动命中`；草稿仍走 AI 双审后人工发布。默认关闭。
+### Tier 1 与 Tier 2 分流（`presets.py` / `knowledge.py`）
+- **运行时单一可写根目录**：首次启动通过幂等 Seed 迁移（`.seed-state.json`）将只读种子 `rag-poc/corpus/` 迁入 `/var/lib/private/wechat-relay/`。迁移后 `1.*` 卡片读取 `SUPPORT_DYNAMIC_PRESETS_DIR`（`presets/`），`0.*`/`9.*` 语料读取 `SUPPORT_DYNAMIC_CORPUS_DIR`（`corpus/`）；未迁移环境回退读取 `rag-poc/corpus/`。
+- **Tier 1a（精确别名与自学习直返）**：对问题与 `aliases` 执行对称归一化（`NFKC`、空白折叠、去句末标点、大小写折叠），按优先级匹配手工 `1.*.md` `aliases`（`exact_alias`）→ 已生效自学习精确词（`learned_exact`）→ 已审核锚定正则（`learned_regex`）。
+- **Tier 1b（决策路由）**：主选 `/v1/systemone`，故障时按 `models.json` 自动回退 `openai_chat` / `openai_responses` 结构化 JSON（见 [model-config.md](model-config.md)）。单次判定 `route`、`preset_id` 与 `case_relation`，并执行分级 `route_confidence` 门控（无置信度备用模型 `confidence=None` 透传放行）：
+  - `public_qa` 命中 `preset_id` 须同时满足 `route >= SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE`（`0.60`）且 `preset >= SUPPORT_PRESET_MIN_CONFIDENCE`（`0.65`），否则降级 Tier 2；
+  - `feedback` 须 `>= SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE`（`0.60`），识别非显式关键词的口语改进建议或表扬并入 `feedback_records` 与回执，否则降级 Tier 2；
+  - `greeting` / `vague_complaint` / `unknown` 须 `>= SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE`（`0.65`）方直返模板且不建工单，否则降级 Tier 2；
+  - `clarify` 须 `>= SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE`（`0.40`），低置信度降级 `staff_action`；
+  - `emergency` 须 `>= SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE`（`0.35`）下发热线并建 `emergency` 工单，低置信度降级普通 `staff_todo`；`staff_action` 先建 `staff_todo` 再发兜底模板。
+  - `triage_runs.decision_confidence` 对非预设路由统一记录 `route_confidence`。
+- **Tier 2（仅 `0.*` 公开语料 RAG）**：仅收录 `0.` 前缀文档，提取 `source` 并剥离 YAML，按 `MarkdownNodeParser` + `SentenceSplitter(512, 80)` 分块，默认 `top_k=4`、`min_score=0.2`。剔除模型裸链，严格依据命中节点元数据核对出处；超 `220` 字时返回简短结论 + 按站点策略格式化的来源与小节标题。支持 `emergency` 出口（`tier2_emergency`）；每个问题最多澄清 `1` 次（状态有效 30 分钟），超限转人工兜底。开启 `SUPPORT_RAG_PRESET_SCAN_ENABLED=true`（默认关闭）时，Tier 2 命中回复可复用 `maybe_scan_preset_draft` 生成待双审 `1.*` 草稿。
 
-## 4. Fallback 加固与出站灰度
+### 自学习词库闭环（`learned_rules.py`）
+- **覆盖目标**：覆盖无工单固定分流目标 `preset`、`greeting`、`vague_complaint`、`unknown` 与 `invalid`（`emergency` 与 `staff_action` 不参与自动沉淀）。
+- **捕获与晋升**：仅单条消息、非澄清轮、无活跃工单且决策来自 `systemone` 时捕获（候选下限 `0.65`）。开启 `SUPPORT_AUTO_LEARN_ENABLED`（默认 `true`）后，精确词达高置信度（`SUPPORT_LEARN_AUTO_MIN_CONFIDENCE=0.92`，预设路由 `>=0.90`）且累计 `>= SUPPORT_LEARN_AUTO_MIN_READERS`（默认 `2`）位独立读者（按加盐哈希去重）自动晋升生效并热加载；低置信度或单次命中入后台候选池人工审批。
+- **安全护栏与熔断**：精确词要求归一化后 `2–18` 字，拦截换行、URL、`《》`、`>=5` 位数字、邮箱及策略定义的个人/安全/报错词，并检查别名与 `denylisted`/`revoked` 冲突；锚定正则（`^...$`、`<=120` 字、防 ReDoS/未受保护通配符）仅限人工批准且需通过确定性评测回归门控。在后台分诊审计对自学习命中标误判时，自动置为 `revoked` + `denylisted` 并立即热卸载。
 
-- **先建单再发信**：所有需人工介入的分支先写 `staff_cases` 再发信；`_escalate_failed_batch` 崩溃建单后会 best-effort 补发 `FALLBACK_TEMPLATE_REPLY`。
-- **微信直连重试与补单**：`_WeChatDirectClient.send_text` 与 `send_image`（先 `cgi-bin/media/upload?type=image` 后 `custom/send`）遇瞬态网络/超时重试 1 次（`0.5s`），遇 token 失效（`40001`/`40014`/`42001`）自动刷新重发；`download_media` 拉取入站图片临时素材（`cgi-bin/media/get`，受控白名单回退 `PicUrl`）并以 `0600` 落盘；自动问答出站失败且无关联工单时自动补建 `staff_todo`（不二次发信防循环）。
-- **多模态边界（[multimodal-messaging-plan.md](multimodal-messaging-plan.md)）**：不让 AI 理解图片；`SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内先发链接后打字自动将 `Title`/`Description`/`Url` 拼进分诊上下文，先发图后打字则仅在转人工建单/续单时自动把图片挂进工单时间线；已有 `open` 或 24h 内 `replied` 工单时发图/发链接直接追加进工单并将 `replied` 切回 `open`。
+## 4. Fallback 加固、多模态边界与出站灰度
+
+- **先建单再发信**：需人工介入的分支先写 `staff_cases` 再发信；`_escalate_failed_batch` 崩溃建单后 best-effort 补发兜底模板。
+- **微信直连重试与补单**：`_WeChatDirectClient.send_text` 与 `send_image`（先 `cgi-bin/media/upload?type=image` 后 `custom/send`）遇瞬态网络/超时重试 1 次（`0.5s`），遇 token 失效（`40001`/`40014`/`42001`）自动刷新重发；自动问答出站失败且无关联工单时自动补建 `staff_todo`（不二次发信防循环）。
+- **多模态边界（`media.py`，AI 不接触图片）**：
+  - 微信云托管无需改动：`raw_body` 完整转发，后端直接解析 XML/JSON 中的 `link`（`Title`/`Description`/`Url`，仅放行 `http(s)`，不抓取外网正文）与 `image`（`MediaId`/`PicUrl`）。
+  - 表情包以 `MsgType=text` 固定占位文本（`[收到不支持的消息类型，暂无法显示]` / `【…】` / 英文变体）送达，前置归为 `invalid` 静默入库。
+  - 真实 `image` 消息异步从 `cgi-bin/media/get` 拉取（失败时仅对微信官方图床白名单 `PicUrl` 回退），校验 JPEG/PNG/GIF/WebP 魔数（上限 10 MB），以扁平 UUID 存于 `SUPPORT_MEDIA_DIR`（默认同级 `media/`，目录 `0700`、文件 `0600`）。
+  - 在 `SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内先发链接后打字自动将链接摘要拼入分诊上下文；先发图后打字则仅在转人工建单/续单时自动挂入工单时间线；已有 `open` 或 24h 内 `replied` 工单时发图/发链接直接追加并将 `replied` 切回 `open`。
 - **灰度控制与额度**：`SUPPORT_AUTO_REPLY_ENABLED=true` 且 `SUPPORT_AUTO_REPLY_ALLOWLIST` 或 `SUPPORT_GRAY_ENROLL_KEYWORD` 任一非空时，仅白名单（静态 + 动态入组）实发 `custom/send`，其余读者记为 `outbound_replies(status='shadow')`。微信服务号 48h 内 `custom/send` 限 5 条，单条上限 1800 UTF-8 字节。
 
-## 5. SQLite 存储与留存（`SCHEMA_VERSION = 10`）
+## 5. SQLite 存储与留存（`SCHEMA_VERSION = 13`）
 
-默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；本地图片附件默认驻留同级 `media/` 目录（可由 `SUPPORT_MEDIA_DIR` 覆写，目录 `0700`、文件 `0600`）：
+默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；媒体附件分存同级 `media/`（`SUPPORT_MEDIA_DIR`）与 `staff-feedback-media/`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`），目录 `0700`、文件 `0600`：
 
-| 表名 | 职责 |
-|---|---|
-| `inbound_events` | 全量入站审计、去重、`link_meta_json` / 上下文消费标记与 7 天过期清理基准（`expires_at_epoch`） |
-| `media_attachments` | 入站/出站图片附件元数据（MIME、大小、本地文件名、拉取状态与 7 天同步删盘基准） |
-| `daily_inbound_stats` | 按日聚合统计，避免 7 天清理导致历史趋势失真 |
-| `merge_batches` / `batch_messages` | 活动/排队/已冲刷批次与构成文本 |
-| `staff_cases` / `staff_case_messages` | 紧急与待办工单（`open` / `replied` / `closed`）及对话时间线 |
-| `feedback_records` | 读者非紧急建议与表扬 |
-| `clarification_states` / `triage_runs` / `triage_feedback` | 单次澄清状态、全链路分诊审计与误判标注 |
-| `outbound_replies` | 实发（`sent`/`failed`）与影子（`shadow`）审计 |
-| `auto_reply_allowlist` | 动态灰度白名单 |
-| `dashboard_users` / `dashboard_sessions` | 馆员独立账号、权限位与会话 |
-| `preset_drafts` | `1.*` 标准模板草稿与双审记录（带乐观锁） |
-| `learned_routing_rules` | 决策分流反馈增强自学习词库（候选池、自动/人工晋升、命中统计与误判熔断） |
-| `service_health_checks` | 服务与外部 API 探活历史（默认留存 14 天） |
-| `system_logs` | 四级结构化脱敏运行日志（默认留存 7 天 / `debug` 3 天） |
+| 分组 / 留存策略 | 表名 | 职责 |
+|---|---|---|
+| **读者业务历史**（`OPERATIONAL_HISTORY_TABLES`，共 12 张；随 7 天过期与一键清空删除，支持备份还原） | `inbound_events` | 全量入站审计、去重、`link_meta_json`、上下文消费标记、忽略标记与 7 天过期基准 |
+| | `media_attachments` | 读者入站/出站图片附件元数据与 7 天同步删盘基准 |
+| | `daily_inbound_stats` | 按日聚合统计，避免 7 天清理导致历史趋势失真 |
+| | `merge_batches` / `batch_messages` | 活动/排队/已冲刷批次与构成文本 |
+| | `staff_cases` / `staff_case_messages` | 紧急与待办工单（`open`/`replied`/`closed`/`ignored`）及图文/链接时间线 |
+| | `feedback_records` | 读者非紧急建议与表扬 |
+| | `clarification_states` / `triage_runs` / `triage_feedback` | 单次澄清状态、全链路分诊审计与误判标注 |
+| | `outbound_replies` | 实发（`sent`/`failed`）与影子（`shadow`）审计 |
+| **可恢复配置**（`RESTORABLE_CONFIG_TABLES`，共 6 张；清空历史保留，支持恢复可选同步） | `auto_reply_allowlist` | 动态灰度白名单 |
+| | `preset_drafts` | `1.*` 标准模板草稿、双审记录、乐观锁与 `revision_note` |
+| | `learned_routing_rules` | 决策分流自学习词库（候选、晋升、命中统计与熔断） |
+| | `builtin_template_overrides` | 历史内置模板覆写表（已迁移至 `templates/*.md`） |
+| | `announcements` / `announcement_reads` | 公告板内容、单调 `publish_seq` 与各账号已读水位 |
+| **系统与独立协同**（共 7 张；不受读者历史清空与恢复影响） | `schema_meta` | Schema 版本与公告单调序号等全局元数据 |
+| | `dashboard_users` / `dashboard_sessions` | 馆员独立账号、权限位与会话 |
+| | `service_health_checks` | 服务与外部 API 探活历史（默认留存 14 天） |
+| | `system_logs` | 四级结构化脱敏运行日志（默认留存 7 天 / `debug` 3 天） |
+| | `staff_feedback_items` / `staff_feedback_attachments` | 馆员向管理员内部反馈工单与图片/视频/录屏/文档附件 |
