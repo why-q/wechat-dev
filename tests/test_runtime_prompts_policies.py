@@ -977,9 +977,10 @@ class AssetsMigrationMonitorRestoreCLILifespanTests(unittest.IsolatedAsyncioTest
                 )
             self.assertEqual(rc, 0)
             rep = json.loads(buf.getvalue())
-            self.assertEqual(len(rep["categories"]), 6)
+            self.assertEqual(len(rep["categories"]), len(ASSET_CATEGORIES))
             self.assertTrue(rep["categories"]["prompts"]["seeded_now"])
             self.assertTrue(rep["categories"]["policies"]["seeded_now"])
+            self.assertTrue(rep["categories"]["eval"]["seeded_now"])
 
             buf2 = io.StringIO()
             with contextlib.redirect_stdout(buf2):

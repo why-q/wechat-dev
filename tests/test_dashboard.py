@@ -1190,7 +1190,7 @@ class DashboardRouteTests(unittest.TestCase):
         # 7) POST HTML routes emit GET-able current_path in theme switcher hidden next input
         root_dir = Path(__file__).resolve().parents[1]
         ws = EvalWorkspace(
-            static_cases_path=root_dir / "data" / "eval" / "eval_cases.v1.jsonl",
+            static_cases_path=root_dir / "data" / "seed-assets" / "eval" / "cases.jsonl",
             runtime_dir=Path(self.tempdir.name) / "eval_rt",
             corpus_dir=root_dir / "rag-poc" / "corpus",
             index_dir=Path(self.tempdir.name) / "no_idx",

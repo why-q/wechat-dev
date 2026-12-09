@@ -387,7 +387,13 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertIn('id="eval-case-editor" open', html_out)
         self.assertIn('action="/dashboard/eval/cases/save"', html_out)
         self.assertIn('action="/dashboard/eval/cases/delete"', html_out)
-        self.assertIn("自定义/已覆盖", html_out)
+        self.assertIn("保存评测题", html_out)
+        self.assertNotIn("写入覆盖层", html_out)
+        self.assertNotIn("自定义/已覆盖", html_out)
+        self.assertIn("/dashboard/eval/cases/export", html_out)
+        self.assertIn("导出题库 (.jsonl)", html_out)
+        self.assertIn(">编辑</a>", html_out)
+        self.assertIn(">删除</button>", html_out)
         self.assertIn("eval_custom_099", html_out)
         # Filtered out dev cases and non-matching holdout case
         self.assertNotIn("图书续借", html_out)
@@ -396,7 +402,7 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertIsNone(_INLINE_HANDLER_RE.search(html_out))
 
     def test_cases_tab_loads_versioned_baseline_jsonl(self) -> None:
-        jsonl_path = _REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
+        jsonl_path = _REPO_ROOT / "data" / "seed-assets" / "eval" / "cases.jsonl"
         if jsonl_path.is_file():
             cases = load_eval_cases(jsonl_path)
             html_out = render_eval_workbench(active_tab="cases", cases=cases)

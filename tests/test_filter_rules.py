@@ -36,7 +36,7 @@ from support_backend.filters import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEED_FILTERS_DIR = REPO_ROOT / "data" / "seed-assets" / "filters"
-V1_EVAL_CASES_PATH = REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
+V1_EVAL_CASES_PATH = REPO_ROOT / "data" / "seed-assets" / "eval" / "cases.jsonl"
 
 EXPECTED_SEED_IDS = (
     "wechat_placeholder",

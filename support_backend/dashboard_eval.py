@@ -2304,7 +2304,6 @@ def _format_prefill_csv(raw: Any) -> str:
 def _render_cases_tab(
     *,
     cases: Sequence[EvalCase],
-    custom_case_ids: set[str] | frozenset[str],
     corpus_gap_warnings: Sequence[str],
     prefill_case: Mapping[str, Any] | None,
     split_filter: str,
@@ -2344,8 +2343,6 @@ def _render_cases_tab(
     all_cases = list(cases)
     dev_total = sum(1 for c in all_cases if c.split == "dev")
     holdout_total = sum(1 for c in all_cases if c.split == "holdout")
-    custom_total = sum(1 for c in all_cases if c.case_id in custom_case_ids)
-    static_total = max(0, len(all_cases) - custom_total)
 
     clean_split = split_filter if split_filter in VALID_SPLITS else "all"
     clean_cat = category_filter if category_filter in VALID_CATEGORIES else "all"
@@ -2399,8 +2396,6 @@ def _render_cases_tab(
         f'<span class="badge muted">总计 {len(all_cases)} 题</span>'
         f'<span class="badge eval-badge-teal">dev {dev_total}</span>'
         f'<span class="badge ochre">holdout {holdout_total}</span>'
-        f'<span class="badge muted">基线 {static_total}</span>'
-        f'<span class="badge good">自定义/已覆盖 {custom_total}</span>'
         "</div>"
         "</div>"
         '<form class="eval-filter-bar" method="get" action="/dashboard/eval">'
@@ -2415,6 +2410,7 @@ def _render_cases_tab(
         '<div class="eval-run-actions">'
         '<button class="button button--quiet" type="submit">筛选</button>'
         '<a class="button button--quiet" href="/dashboard/eval?tab=cases">重置</a>'
+        '<a class="button button--quiet" href="/dashboard/eval/cases/export" download>导出题库 (.jsonl)</a>'
         "</div>"
         "</form>"
         "</section>"
@@ -2496,7 +2492,7 @@ def _render_cases_tab(
         '<form class="eval-editor-body" method="post" action="/dashboard/eval/cases/save">'
         '<div class="eval-form-grid">'
         '<label class="eval-field">题号 (case_id)*'
-        f'<input class="form-control" name="case_id" value="{_esc(pf_case_id)}" required placeholder="如 eval_custom_001 或 eval_043">'
+        f'<input class="form-control" name="case_id" value="{_esc(pf_case_id)}" required placeholder="如 eval_069 或 eval_043">'
         "</label>"
         '<label class="eval-field">切分 (split)*'
         '<select class="form-control" name="split">'
@@ -2578,7 +2574,7 @@ def _render_cases_tab(
         "</div>"
         "</fieldset>"
         '<div class="eval-run-actions">'
-        '<button class="button" type="submit">保存评测题（写入覆盖层）</button>'
+        '<button class="button" type="submit">保存评测题</button>'
         "</div>"
         "</form>"
         "</details>"
@@ -2590,7 +2586,6 @@ def _render_cases_tab(
     else:
         rows_html: list[str] = []
         for c in filtered_cases:
-            is_custom = c.case_id in custom_case_ids
             split_badge = (
                 '<span class="badge eval-badge-teal">dev</span>'
                 if c.split == "dev"
@@ -2608,16 +2603,14 @@ def _render_cases_tab(
                 if c.fixture.kind
                 else ""
             )
-            custom_badge = '<span class="badge good">自定义/已覆盖</span>' if is_custom else ""
 
-            delete_form = ""
-            if is_custom:
-                delete_form = (
-                    '<form method="post" action="/dashboard/eval/cases/delete">'
-                    f'<input type="hidden" name="case_id" value="{_esc(c.case_id)}">'
-                    '<button class="button button--danger-quiet button--xs" type="submit">删除覆盖</button>'
-                    "</form>"
-                )
+            edit_href = f"/dashboard/eval?tab=cases&prefill_case_id={_url_q(c.case_id)}#eval-case-editor"
+            delete_form = (
+                '<form method="post" action="/dashboard/eval/cases/delete">'
+                f'<input type="hidden" name="case_id" value="{_esc(c.case_id)}">'
+                '<button class="button button--danger-quiet button--xs" type="submit">删除</button>'
+                "</form>"
+            )
 
             sandbox_href = f"/dashboard/eval?tab=sandbox&q={_url_q(c.question)}"
             display_q = (
@@ -2657,9 +2650,10 @@ def _render_cases_tab(
                 '<div class="eval-case-head">'
                 '<div class="eval-case-badges">'
                 f'<code class="eval-code">{_esc(c.case_id)}</code>'
-                f"{split_badge}{cat_badge}{action_badge}{gap_badge}{fixture_badge}{custom_badge}"
+                f"{split_badge}{cat_badge}{action_badge}{gap_badge}{fixture_badge}"
                 "</div>"
                 '<div class="eval-case-ops">'
+                f'<a class="button button--quiet button--xs" href="{_esc(edit_href)}">编辑</a>'
                 f'<a class="button button--quiet button--xs" href="{_esc(sandbox_href)}">沙盒试跑</a>'
                 f"{delete_form}"
                 "</div>"
@@ -3090,7 +3084,6 @@ def render_eval_workbench(
     if tab == "cases":
         body_html = _render_cases_tab(
             cases=cases,
-            custom_case_ids=custom_case_ids,
             corpus_gap_warnings=corpus_gap_warnings,
             prefill_case=prefill_case,
             split_filter=split_filter,

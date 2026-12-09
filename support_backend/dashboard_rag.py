@@ -3221,7 +3221,7 @@ def run_filter_eval_regression(
     *,
     eval_cases_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Run deterministic regression checks against `eval_cases.v1.jsonl` using `preview_catalog`."""
+    """Run deterministic regression checks against unified eval cases using `preview_catalog`."""
     path = Path(eval_cases_path) if eval_cases_path is not None else DEFAULT_EVAL_CASES_PATH
     if not path.is_file():
         return []
@@ -5588,7 +5588,7 @@ def render_filter_rule_editor_page(
         '<div class="panel-head">'
         "<div>"
         f'<h2 id="rag-filter-editor-title">{_esc(heading)}</h2>'
-        '<p class="panel-note">支持分类：<code>emergency</code> / <code>feedback</code> / <code>greeting</code> / <code>invalid</code> / <code>closing_ack</code> / <code>wechat_placeholder</code> / <code>same_case_fallback</code>。严格禁用未限定通配符（<code>.*</code> / <code>.+</code>）与嵌套量词以防 ReDoS；高风险规则保存前自动执行 <code>eval_cases.v1.jsonl</code> 回归校验。</p>'
+        '<p class="panel-note">支持分类：<code>emergency</code> / <code>feedback</code> / <code>greeting</code> / <code>invalid</code> / <code>closing_ack</code> / <code>wechat_placeholder</code> / <code>same_case_fallback</code>。严格禁用未限定通配符（<code>.*</code> / <code>.+</code>）与嵌套量词以防 ReDoS；高风险规则保存前自动执行 <code>评测题库</code> 回归校验。</p>'
         "</div>"
         "</div>"
         f"{validation_html}"

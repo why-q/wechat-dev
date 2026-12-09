@@ -45,10 +45,12 @@ from fastapi.responses import (
 from .articles import ArticleArchiveError
 from .assets_migration import (
     ASSET_CATEGORIES,
+    EVAL_CASES_FILENAME,
     SEED_STATE_FILENAME,
     is_category_seeded,
     mark_category_seeded,
     resolve_active_corpus_dirs,
+    resolve_active_eval_cases_path,
     resolve_active_presets_dirs,
     resolve_runtime_root,
 )
@@ -193,11 +195,15 @@ from .db import (
 )
 from .schema import SCHEMA_VERSION
 from .eval_schema import (
-    DEFAULT_DYNAMIC_EVAL_CASES_PATH,
     DEFAULT_EVAL_CASES_PATH,
     EvalCase,
     EvalFixture,
     EvidenceRef,
+    VALID_ABSTAIN_REASONS,
+    VALID_ACTIONS,
+    VALID_CATEGORIES,
+    VALID_SPLITS,
+    parse_eval_cases_jsonl,
     validate_eval_cases,
 )
 from .eval_workspace import EvalWorkspace
@@ -3420,7 +3426,7 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         'data-pending-desc="正在在线热备份 SQLite 数据库与所选附件为 ZIP 压缩包，完成后将自动开始下载，请稍候…">'
         '<div class="history-backup-checks">'
         '<label class="confirm-label"><input type="checkbox" name="include_media" value="yes"> 同时打包本地图片附件（受 64 MB 恢复上限约束，超出部分将自动略过；默认仅备份数据库与中继日志）</label>'
-        '<label class="confirm-label"><input type="checkbox" name="include_assets" value="yes"> 同时打包 Markdown 知识与规则资产（0./1./9./模板/过滤/提示词/策略）</label>'
+        '<label class="confirm-label"><input type="checkbox" name="include_assets" value="yes"> 同时打包知识、规则与评测题库资产（0./1./9./模板/过滤/提示词/策略/评测题库）</label>'
         "</div>"
         '<button class="button" type="submit">一键备份全部数据</button>'
         "</form>"
@@ -3447,7 +3453,7 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         "</label>"
         '<label class="confirm-label">'
         '<input type="checkbox" name="restore_assets" value="yes">'
-        " 若备份含 Markdown 资产，同步还原并热重载"
+        " 若备份含知识、规则或评测题库资产，同步还原并热重载"
         "</label>"
         '<label class="confirm-label">'
         '<input type="checkbox" id="history-restore-check" name="confirm" value="yes" required>'
@@ -3648,6 +3654,25 @@ def _collect_backup_asset_entries(
                 entries.append((arc, raw))
 
     runtime_root = asset_dirs.get("runtime_root")
+    eval_dir = asset_dirs.get("eval")
+    if eval_dir is not None:
+        eval_file = resolve_active_eval_cases_path(
+            DEFAULT_EVAL_CASES_PATH,
+            Path(eval_dir),
+            runtime_root=Path(runtime_root) if runtime_root is not None else None,
+        )
+        if not eval_file.is_symlink() and eval_file.is_file():
+            raw_eval: bytes | None = None
+            try:
+                raw_eval = eval_file.read_bytes()
+            except OSError:
+                raw_eval = None
+            if raw_eval is not None and len(raw_eval) <= MAX_UPLOAD_FILE_BYTES:
+                arc = f"assets/eval/{EVAL_CASES_FILENAME}"
+                if arc not in seen_arcs:
+                    seen_arcs.add(arc)
+                    entries.append((arc, raw_eval))
+
     if runtime_root is not None:
         seed_state_path = Path(runtime_root) / SEED_STATE_FILENAME
         if not seed_state_path.is_symlink() and seed_state_path.is_file():
@@ -3849,7 +3874,7 @@ def _validate_relay_jsonl_bytes(raw_bytes: bytes) -> None:
             raise ValueError("invalid_relay_log_json")
 
 
-_BACKUP_ASSET_CATEGORIES = frozenset(ASSET_CATEGORIES) | {"prompts", "policies"}
+_BACKUP_ASSET_CATEGORIES = frozenset(ASSET_CATEGORIES) | {"prompts", "policies", "eval"}
 
 
 def _filter_supported_kwargs(fn: Any, candidates: Mapping[str, Any]) -> dict[str, Any]:
@@ -3925,13 +3950,9 @@ def _extract_backup_upload(
                         and parts[2]
                         and not parts[2].startswith(".")
                         and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in parts[2])
-                        and parts[2].lower().endswith(".md")
+                        and _is_backup_asset_file(parts[1], parts[2])
                     ):
                         cat, leaf = parts[1], parts[2]
-                        if cat == "corpus" and not (leaf.startswith("0.") or leaf.startswith("9.")):
-                            raise ValueError("unsafe_assets_zip_path")
-                        if cat == "presets" and not leaf.startswith("1."):
-                            raise ValueError("unsafe_assets_zip_path")
                         rel_key = f"{cat}/{leaf}"
                     else:
                         raise ValueError("unsafe_assets_zip_path")
@@ -4010,6 +4031,8 @@ def _extract_backup_upload(
 
 
 def _is_backup_asset_file(cat: str, filename: str) -> bool:
+    if cat == "eval":
+        return filename == EVAL_CASES_FILENAME
     if not filename.lower().endswith(".md"):
         return False
     if cat == "corpus":
@@ -4040,10 +4063,8 @@ def _validate_backup_assets(
         if "/" not in rel_key:
             raise ValueError("unsafe_assets_zip_path")
         cat, leaf = rel_key.split("/", 1)
-        if cat not in _BACKUP_ASSET_CATEGORIES or not leaf.lower().endswith(".md"):
+        if cat not in _BACKUP_ASSET_CATEGORIES or not _is_backup_asset_file(cat, leaf):
             raise ValueError("unsafe_assets_zip_path")
-        if not _is_backup_asset_file(cat, leaf):
-            raise ValueError("invalid_backup_assets")
         if cat in ("corpus", "presets"):
             try:
                 _, body = split_frontmatter(text)
@@ -4067,7 +4088,28 @@ def _validate_backup_assets(
             val_pol = validate_policy_markdown(text, allow_overwrite=True)
             if not val_pol.ok:
                 raise ValueError("invalid_backup_assets")
-        by_category.setdefault(cat, {})[leaf] = text if text.endswith("\n") else (text + "\n")
+        elif cat == "eval":
+            try:
+                parsed_eval = parse_eval_cases_jsonl(text, split="all")
+            except (ValueError, TypeError) as exc:
+                raise ValueError("invalid_backup_assets") from exc
+            seen_ids: set[str] = set()
+            intent_splits: dict[str, set[str]] = {}
+            for item in parsed_eval:
+                if (
+                    item.case_id in seen_ids
+                    or item.split not in VALID_SPLITS
+                    or item.category not in VALID_CATEGORIES
+                    or item.expected_action not in VALID_ACTIONS
+                    or item.abstain_reason not in VALID_ABSTAIN_REASONS
+                ):
+                    raise ValueError("invalid_backup_assets")
+                seen_ids.add(item.case_id)
+                intent_splits.setdefault(item.intent_group, set()).add(item.split)
+            if any(len(splits) > 1 for splits in intent_splits.values()):
+                raise ValueError("invalid_backup_assets")
+        normalized_text = text if (not text or text.endswith("\n")) else (text + "\n")
+        by_category.setdefault(cat, {})[leaf] = normalized_text
 
     return by_category, seed_state_text
 
@@ -4152,6 +4194,7 @@ def _write_validated_backup_assets(
     filters_dir: Path,
     prompts_dir: Path | None = None,
     policies_dir: Path | None = None,
+    eval_dir: Path | None = None,
     runtime_root: Path | None,
 ) -> tuple[int, set[str], bool]:
     """Atomically write previously validated backup assets to runtime directories."""
@@ -4165,6 +4208,7 @@ def _write_validated_backup_assets(
         "filters": filters_dir,
         "prompts": prompts_dir,
         "policies": policies_dir,
+        "eval": eval_dir,
     }
     restored_count = 0
     restored_categories: set[str] = set()
@@ -4199,6 +4243,7 @@ def _write_validated_backup_assets(
         dynamic_presets_dir=dynamic_presets_dir,
         templates_dir=templates_dir,
         filters_dir=filters_dir,
+        eval_dir=eval_dir,
     )
     if eff_root is not None:
         if seed_state_text is not None:
@@ -4226,6 +4271,7 @@ def _validate_and_restore_backup_assets(
     filters_dir: Path,
     prompts_dir: Path | None = None,
     policies_dir: Path | None = None,
+    eval_dir: Path | None = None,
     runtime_root: Path | None,
 ) -> tuple[int, set[str], bool]:
     """Validate every extracted backup asset before atomically writing them to runtime directories."""
@@ -4241,6 +4287,7 @@ def _validate_and_restore_backup_assets(
         filters_dir=filters_dir,
         prompts_dir=prompts_dir,
         policies_dir=policies_dir,
+        eval_dir=eval_dir,
         runtime_root=runtime_root,
     )
 
@@ -4962,14 +5009,30 @@ def _templates_dir_active_for_presets(
     )
 
 
+def _eval_dir_from_request(request: Request, store: SupportStore | None) -> Path:
+    explicit_dir = getattr(request.app.state, "eval_dir", None)
+    if isinstance(explicit_dir, Path):
+        return explicit_dir
+    runtime_raw = os.environ.get("SUPPORT_EVAL_DIR", "").strip()
+    if runtime_raw:
+        return Path(runtime_raw)
+    if store is not None and getattr(store, "db_path", None):
+        return Path(store.db_path).parent / "eval"
+    return Path(__file__).resolve().parents[1] / "data" / "eval" / "runtime"
+
+
 def _eval_cases_path_from_request(request: Request) -> Path:
     explicit = getattr(request.app.state, "eval_cases_path", None)
     if isinstance(explicit, Path):
         return explicit
+    existing_ws = getattr(request.app.state, "eval_workspace", None)
+    if isinstance(existing_ws, EvalWorkspace):
+        return existing_ws.active_cases_path()
+    store = _store_from_request(request)
+    eval_dir = _eval_dir_from_request(request, store)
     env_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
-    if env_raw:
-        return Path(env_raw)
-    return DEFAULT_EVAL_CASES_PATH
+    seed_path = Path(env_raw) if (env_raw and Path(env_raw).is_file()) else DEFAULT_EVAL_CASES_PATH
+    return resolve_active_eval_cases_path(seed_path, eval_dir)
 
 
 def _prompt_policy_dirs_from_request(
@@ -5473,7 +5536,7 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
     if result == "filter-deleted":
         return "已移除该过滤规则并热重载生效。", "success"
     if result == "filter-regression-blocked":
-        return "该高风险过滤规则变更触发了 eval_cases.v1.jsonl 评测回归拦截，操作已中止；请进入规则编辑页查看具体冲突用例。", "error"
+        return "该高风险过滤规则变更触发了评测题库回归拦截，操作已中止；请进入规则编辑页查看具体冲突用例。", "error"
     if result == "prompt-saved":
         return "LLM 提示词已通过校验并保存，已立即热重载生效。", "success"
     if result == "prompt-created":
@@ -7863,6 +7926,7 @@ def create_dashboard_router(
             )
             templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
             prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
+            eval_dir = _eval_dir_from_request(request, store)
             asset_dirs = {
                 "static_corpus": corpus_dir,
                 "corpus": dynamic_corpus_dir,
@@ -7872,11 +7936,13 @@ def create_dashboard_router(
                 "filters": filters_dir,
                 "prompts": prompts_dir,
                 "policies": policies_dir,
+                "eval": eval_dir,
                 "runtime_root": resolve_runtime_root(
                     dynamic_corpus_dir=dynamic_corpus_dir,
                     dynamic_presets_dir=dynamic_presets_dir,
                     templates_dir=templates_dir,
                     filters_dir=filters_dir,
+                    eval_dir=eval_dir,
                     db_path=store.db_path,
                 ),
             }
@@ -8079,11 +8145,13 @@ def create_dashboard_router(
                         )
                         templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
                         prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
+                        eval_dir = _eval_dir_from_request(request, store)
                         runtime_root = resolve_runtime_root(
                             dynamic_corpus_dir=dynamic_corpus_dir,
                             dynamic_presets_dir=dynamic_presets_dir,
                             templates_dir=templates_dir,
                             filters_dir=filters_dir,
+                            eval_dir=eval_dir,
                             db_path=store.db_path,
                         )
                         target_dirs: dict[str, Path | None] = {
@@ -8093,12 +8161,14 @@ def create_dashboard_router(
                             "filters": filters_dir,
                             "prompts": prompts_dir,
                             "policies": policies_dir,
+                            "eval": eval_dir,
                         }
                         eff_root = runtime_root or resolve_runtime_root(
                             dynamic_corpus_dir=dynamic_corpus_dir,
                             dynamic_presets_dir=dynamic_presets_dir,
                             templates_dir=templates_dir,
                             filters_dir=filters_dir,
+                            eval_dir=eval_dir,
                         )
                         async with preset_publish_lock:
                             async with templates_lock:
@@ -8124,6 +8194,7 @@ def create_dashboard_router(
                                                         filters_dir=filters_dir,
                                                         prompts_dir=prompts_dir,
                                                         policies_dir=policies_dir,
+                                                        eval_dir=eval_dir,
                                                         runtime_root=runtime_root,
                                                     )
                                                 )
@@ -13121,24 +13192,20 @@ def create_dashboard_router(
                     static_index_dir = candidate_static
 
         _, model_router = _model_registry_and_router_from_request(request)
-        static_cases_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
-        static_cases_path = (
-            Path(static_cases_raw)
-            if static_cases_raw
-            else root / "data" / "eval" / "eval_cases.v1.jsonl"
+        seed_cases_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
+        seed_assets_raw = os.environ.get("SUPPORT_SEED_ASSETS_DIR", "").strip()
+        seed_asset_eval = (
+            (Path(seed_assets_raw) / "eval" / EVAL_CASES_FILENAME)
+            if seed_assets_raw
+            else (root / "data" / "seed-assets" / "eval" / EVAL_CASES_FILENAME)
         )
-
-        dynamic_cases_raw = os.environ.get("SUPPORT_EVAL_DYNAMIC_CASES_PATH", "").strip()
-        dynamic_cases_path = Path(dynamic_cases_raw) if dynamic_cases_raw else DEFAULT_DYNAMIC_EVAL_CASES_PATH
-        if not dynamic_cases_raw and not dynamic_cases_path.is_file():
-            dynamic_cases_path = None
-        runtime_raw = os.environ.get("SUPPORT_EVAL_DIR", "").strip()
-        if runtime_raw:
-            runtime_dir = Path(runtime_raw)
-        elif store is not None and getattr(store, "db_path", None):
-            runtime_dir = Path(store.db_path).parent / "eval"
+        if seed_cases_raw and Path(seed_cases_raw).is_file():
+            static_cases_path = Path(seed_cases_raw)
+        elif seed_asset_eval.is_file():
+            static_cases_path = seed_asset_eval
         else:
-            runtime_dir = root / "data" / "eval" / "runtime"
+            static_cases_path = DEFAULT_EVAL_CASES_PATH
+        runtime_dir = _eval_dir_from_request(request, store)
         resolved_corpus_dir = corpus_dir
         if not resolved_corpus_dir.is_absolute() and not resolved_corpus_dir.exists():
             candidate_corpus = root / resolved_corpus_dir
@@ -13154,7 +13221,6 @@ def create_dashboard_router(
             runtime_dir=runtime_dir,
             corpus_dir=resolved_corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,
-            dynamic_cases_path=dynamic_cases_path,
             index_dir=static_index_dir,
             runtime_index_dir=runtime_index_dir,
             dynamic_presets_dir=dyn_presets,
@@ -13211,9 +13277,9 @@ def create_dashboard_router(
             "eval-done": ("在线评测任务已完成，已加载最新评测报告。", "success"),
             "eval-failed": (msg or "后台评测任务执行异常中断，请查看下方错误详情。", "error"),
             "busy": ("已有评测任务正在运行，请等待当前任务完成后再启动新任务。", "warn"),
-            "saved": ("评测题已保存至运行期动态覆盖集并即时生效。", "success"),
-            "deleted": ("已移除该自定义覆盖评测题。", "success"),
-            "not-found": ("未找到指定的自定义评测题。", "warn"),
+            "saved": ("评测题已保存至统一题库并即时生效。", "success"),
+            "deleted": ("已从题库移除该评测题。", "success"),
+            "not-found": ("未找到指定的评测题。", "warn"),
             "scanned": ("已完成只读脱敏扫描，请审核下方候选样本。", "success"),
             "invalid": ("提交参数格式有误，请检查后重试。", "error"),
             "error": (msg or "操作执行失败，请检查配置或输入参数。", "error"),
@@ -13271,7 +13337,7 @@ def create_dashboard_router(
         result_msg = (request.query_params.get("msg") or "").strip()[:200]
         notice, notice_kind = _eval_notice(result_code, result_msg)
 
-        cases, custom_ids = await asyncio.to_thread(ws.load_merged_cases, split="all")
+        cases = await asyncio.to_thread(ws.load_cases, split="all")
         corpus_gap_warnings: Sequence[str] = ()
         if tab == "cases":
             validation = await asyncio.to_thread(
@@ -13327,18 +13393,25 @@ def create_dashboard_router(
                             if prefill_action == "answer"
                             else ("" if item.expect_staff_todo is None else str(item.expect_staff_todo).lower())
                         ),
+                        "fixture": item.fixture.to_dict() if item.fixture.kind else {},
                     }
                     break
         elif prefill_q:
+            max_case_num = 0
+            for existing_item in cases:
+                num_match = re.match(r"^(?:eval|dyn|custom)_(\d+)$", existing_item.case_id)
+                if num_match is not None:
+                    max_case_num = max(max_case_num, int(num_match.group(1)))
+            next_num = max(max_case_num, len(cases)) + 1
             prefill_case = {
-                "case_id": f"custom_{len(cases) + 1:03d}",
+                "case_id": f"eval_{next_num:03d}",
                 "split": "dev",
                 "category": (
                     prefill_action
                     if prefill_action in ("answer", "clarify", "staff", "abstain")
                     else "staff"
                 ),
-                "intent_group": f"intake_{len(cases) + 1:03d}",
+                "intent_group": f"intake_{next_num:03d}",
                 "question": prefill_q,
                 "expected_action": prefill_action or "staff",
             }
@@ -13351,7 +13424,6 @@ def create_dashboard_router(
             history_count=history_count,
             running_job=running_job,
             cases=cases,
-            custom_case_ids=custom_ids,
             corpus_gap_warnings=corpus_gap_warnings,
             sandbox_form_defaults=sandbox_defaults,
             candidates=candidates,
@@ -13452,16 +13524,26 @@ def create_dashboard_router(
             question = form.get("question", "").strip()
             expected_action = form.get("expected_action", "answer").strip().lower()
 
+            existing_cases = await asyncio.to_thread(ws.load_cases, split="all")
+            existing_case = next((item for item in existing_cases if item.case_id == case_id), None)
+
             preset_ids = tuple(
                 p.strip() for p in re.split(r"[,，\n]+", form.get("expected_preset_ids", "")) if p.strip()
             )
             ev_file = form.get("evidence_file", "").strip()
             ev_sec = form.get("evidence_section", "").strip()
-            evidence_refs = (
-                (EvidenceRef(file_name=ev_file, section_title=ev_sec),)
-                if ev_file and ev_sec
-                else ()
-            )
+            if ev_file and ev_sec:
+                if (
+                    existing_case is not None
+                    and existing_case.evidence_refs
+                    and existing_case.evidence_refs[0].file_name == ev_file
+                    and existing_case.evidence_refs[0].section_title == ev_sec
+                ):
+                    evidence_refs = existing_case.evidence_refs
+                else:
+                    evidence_refs = (EvidenceRef(file_name=ev_file, section_title=ev_sec),)
+            else:
+                evidence_refs = ()
             must_include: list[tuple[str, ...]] = []
             for raw_line in form.get("must_include_any", "").splitlines():
                 tokens = tuple(t.strip() for t in re.split(r"[|｜,，]+", raw_line) if t.strip())
@@ -13487,6 +13569,14 @@ def create_dashboard_router(
                 intent_group=intent_group,
                 question=question,
                 expected_action=expected_action,
+                msg_type=existing_case.msg_type if existing_case is not None else "text",
+                event=existing_case.event if existing_case is not None else "",
+                expected_filter_category=(
+                    existing_case.expected_filter_category if existing_case is not None else ""
+                ),
+                expect_exact_alias=(
+                    existing_case.expect_exact_alias if existing_case is not None else None
+                ),
                 expected_preset_ids=preset_ids,
                 evidence_refs=evidence_refs,
                 must_include_any=tuple(must_include),
@@ -13496,10 +13586,14 @@ def create_dashboard_router(
                 gap_keywords=gap_keywords,
                 expect_staff_todo=expect_staff_todo,
                 fixture=fixture,
+                reference_points=(
+                    existing_case.reference_points if existing_case is not None else ()
+                ),
+                notes=existing_case.notes if existing_case is not None else "",
             )
-            if not case.case_id or not case.intent_group or not case.question:
+            if not case.case_id or not case.intent_group or (case.msg_type == "text" and not case.question):
                 raise ValueError("case_id、intent_group 与问题内容均为必填项")
-            await asyncio.to_thread(ws.save_custom_case, case)
+            await asyncio.to_thread(ws.save_case, case)
         except ValueError as exc:
             return _redirect_eval("error", tab="cases", msg=str(exc))
         except Exception:
@@ -13518,8 +13612,26 @@ def create_dashboard_router(
             return _plain_error(400, "invalid form")
         ws = _eval_workspace_from_request(request)
         case_id = form.get("case_id", "").strip()
-        removed = await asyncio.to_thread(ws.delete_custom_case, case_id)
+        removed = await asyncio.to_thread(ws.delete_case, case_id)
         return _redirect_eval("deleted" if removed else "not-found", tab="cases")
+
+    @router.get("/dashboard/eval/cases/export")
+    async def eval_export_cases_action(request: Request) -> Response:
+        _, error = await _auth(request, require_admin=True)
+        if error is not None:
+            return error
+        ws = _eval_workspace_from_request(request)
+        payload = await asyncio.to_thread(ws.export_cases_jsonl)
+        stamp = datetime.now(_UTC8).strftime("%Y%m%d-%H%M%S")
+        headers = {
+            **_EVAL_SECURITY_HEADERS,
+            "Content-Disposition": f'attachment; filename="eval-cases-{stamp}.jsonl"',
+        }
+        return Response(
+            content=payload.encode("utf-8"),
+            media_type="application/x-ndjson; charset=utf-8",
+            headers=headers,
+        )
 
     @router.post("/dashboard/eval/sandbox", response_class=HTMLResponse)
     async def eval_sandbox_action(request: Request) -> Response:
@@ -13549,7 +13661,7 @@ def create_dashboard_router(
             decision_client=dc,
             knowledge_responder=kr,
         )
-        cases, custom_ids = await asyncio.to_thread(ws.load_merged_cases, split="all")
+        cases = await asyncio.to_thread(ws.load_cases, split="all")
         history_count = await asyncio.to_thread(_count_eval_report_files, ws)
         candidates_count = await asyncio.to_thread(_count_eval_cached_candidates, ws)
         sandbox_err = (
@@ -13567,7 +13679,6 @@ def create_dashboard_router(
             active_tab="sandbox",
             history_count=history_count,
             cases=cases,
-            custom_case_ids=custom_ids,
             corpus_gap_warnings=(),
             sandbox_result=sandbox_result,
             sandbox_form_defaults=dict(form),

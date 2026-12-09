@@ -17,6 +17,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "safe_article_filename": (".articles", "safe_article_filename"),
     # assets_migration
     "ASSET_CATEGORIES": (".assets_migration", "ASSET_CATEGORIES"),
+    "EVAL_CASES_FILENAME": (".assets_migration", "EVAL_CASES_FILENAME"),
     "SEED_STATE_FILENAME": (".assets_migration", "SEED_STATE_FILENAME"),
     "export_runtime_assets": (".assets_migration", "export_runtime_assets"),
     "is_category_seeded": (".assets_migration", "is_category_seeded"),
@@ -24,6 +25,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "migrate_runtime_assets": (".assets_migration", "migrate_runtime_assets"),
     "read_seed_state": (".assets_migration", "read_seed_state"),
     "resolve_active_corpus_dirs": (".assets_migration", "resolve_active_corpus_dirs"),
+    "resolve_active_eval_cases_path": (".assets_migration", "resolve_active_eval_cases_path"),
     "resolve_active_presets_dirs": (".assets_migration", "resolve_active_presets_dirs"),
     "resolve_runtime_root": (".assets_migration", "resolve_runtime_root"),
     # auth

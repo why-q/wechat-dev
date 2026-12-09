@@ -10,14 +10,14 @@ import unittest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from support_backend.eval_schema import load_eval_cases
+from support_backend.eval_schema import DEFAULT_EVAL_CASES_PATH, load_eval_cases
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
 from support_backend.eval_workspace import EvalWorkspace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
-V1_CASES = REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
+V1_CASES = DEFAULT_EVAL_CASES_PATH
 PUBLIC_ORIGIN = "https://wechat-dev.997881.xyz"
 
 
@@ -142,6 +142,56 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         self.assertEqual(del_resp.status_code, 303)
         self.assertIn("result=deleted", del_resp.headers["location"])
 
+        # Edit existing seeded case preserves unmodified fields (e.g. expect_exact_alias, source_url, fixture)
+        edit_page = self.client.get(
+            "/dashboard/eval?tab=cases&prefill_case_id=eval_001",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(edit_page.status_code, 200)
+        self.assertIn('id="eval-case-editor" open', edit_page.text)
+        edit_resp = self.client.post(
+            "/dashboard/eval/cases/save",
+            headers=self.admin_headers,
+            data={
+                "case_id": "eval_001",
+                "split": "dev",
+                "category": "answer",
+                "intent_group": "renewal_alias",
+                "question": "图书怎么续借？",
+                "expected_action": "answer",
+                "expected_preset_ids": "preset_book_renewal",
+                "must_include_any": "15 天|15天\n续借一次|续借1次",
+                "must_not_include": "已为您办理",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(edit_resp.status_code, 303)
+        self.assertIn("result=saved", edit_resp.headers["location"])
+        edited = next(c for c in self.workspace.load_cases(split="all") if c.case_id == "eval_001")
+        self.assertEqual(edited.question, "图书怎么续借？")
+        self.assertTrue(edited.expect_exact_alias)
+
+        # Delete a seeded case directly and verify it remains deleted
+        del_seed = self.client.post(
+            "/dashboard/eval/cases/delete",
+            headers=self.admin_headers,
+            data={"case_id": "eval_001"},
+            follow_redirects=False,
+        )
+        self.assertEqual(del_seed.status_code, 303)
+        self.assertIn("result=deleted", del_seed.headers["location"])
+        self.assertNotIn("eval_001", {c.case_id for c in self.workspace.load_cases(split="all")})
+
+        # Export endpoint: librarian blocked, admin gets JSONL download with no-store
+        lib_export = self.client.get("/dashboard/eval/cases/export", headers=self.lib_headers)
+        self.assertEqual(lib_export.status_code, 403)
+        admin_export = self.client.get("/dashboard/eval/cases/export", headers=self.admin_headers)
+        self.assertEqual(admin_export.status_code, 200)
+        self.assertEqual(admin_export.headers.get("cache-control"), "no-store")
+        self.assertIn("attachment; filename=\"eval-cases-", admin_export.headers.get("content-disposition", ""))
+        self.assertIn("eval_002", admin_export.text)
+        self.assertNotIn('"case_id": "eval_001"', admin_export.text)
+
     def test_sandbox_probe_renders_exact_alias_trace(self) -> None:
         resp = self.client.post(
             "/dashboard/eval/sandbox",
@@ -255,7 +305,7 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         # 3) Unexpected non-ValueError exceptions are NOT leaked into 303 ?msg=, and GET msg is truncated to 200 chars
         with mock.patch.object(
             self.workspace,
-            "save_custom_case",
+            "save_case",
             side_effect=OSError("/secret/internal/path/boom"),
         ):
             err_resp = self.client.post(

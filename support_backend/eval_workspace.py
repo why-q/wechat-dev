@@ -12,7 +12,12 @@ import threading
 import time
 from typing import Any, Mapping
 
-from .assets_migration import resolve_active_presets_dirs
+from .assets_migration import (
+    EVAL_CASES_FILENAME,
+    is_category_seeded,
+    resolve_active_eval_cases_path,
+    resolve_active_presets_dirs,
+)
 from .db import BatchSnapshot, FlushOutcome, SupportStore
 from .eval_export import export_eval_candidates
 from .eval_runner import (
@@ -26,12 +31,13 @@ from .eval_runner import (
     write_eval_report,
 )
 from .eval_schema import (
+    DEFAULT_EVAL_CASES_PATH,
     EvalCase,
     EvalFixture,
-    filter_eval_cases_to_current_evidence,
-    load_compiled_eval_cases,
+    eval_case_to_dict,
     load_eval_cases,
     run_deterministic_eval,
+    serialize_eval_cases_jsonl,
     validate_eval_cases,
 )
 from .filter_rules import FilterRuleCatalog
@@ -66,61 +72,17 @@ def _safe_eval_error(exc: Exception) -> str:
     return _safe_error_tag(exc)
 
 
-def eval_case_to_dict(case: EvalCase) -> dict[str, Any]:
-    """Serialize an EvalCase back to canonical JSONL-compatible dict."""
-    out: dict[str, Any] = {
-        "case_id": case.case_id,
-        "split": case.split,
-        "category": case.category,
-        "intent_group": case.intent_group,
-        "question": case.question,
-        "expected_action": case.expected_action,
-    }
-    if case.msg_type and case.msg_type != "text":
-        out["msg_type"] = case.msg_type
-    if case.event:
-        out["event"] = case.event
-    if case.expected_filter_category:
-        out["expected_filter_category"] = case.expected_filter_category
-    if case.expect_exact_alias is not None:
-        out["expect_exact_alias"] = case.expect_exact_alias
-    if case.expected_preset_ids:
-        out["expected_preset_ids"] = list(case.expected_preset_ids)
-    if case.evidence_refs:
-        out["evidence_refs"] = [r.to_dict() for r in case.evidence_refs]
-    if case.must_include_any:
-        out["must_include_any"] = [list(g) for g in case.must_include_any]
-    if case.must_not_include:
-        out["must_not_include"] = list(case.must_not_include)
-    if case.abstain_reason:
-        out["abstain_reason"] = case.abstain_reason
-    if case.gap_topic:
-        out["gap_topic"] = case.gap_topic
-    if case.gap_keywords:
-        out["gap_keywords"] = list(case.gap_keywords)
-    if case.expect_staff_todo is not None:
-        out["expect_staff_todo"] = case.expect_staff_todo
-    if case.fixture.kind:
-        out["fixture"] = case.fixture.to_dict()
-    if case.reference_points:
-        out["reference_points"] = list(case.reference_points)
-    if case.notes:
-        out["notes"] = case.notes
-    return out
-
-
 class EvalWorkspace:
-    """Manages static/supplementary benchmarks, runtime overlays, reports, and async runs."""
+    """Manages unified runtime evaluation cases, reports, sandbox probe, and async runs."""
 
     def __init__(
         self,
         *,
-        static_cases_path: Path,
+        static_cases_path: Path = DEFAULT_EVAL_CASES_PATH,
         runtime_dir: Path,
         corpus_dir: Path,
         index_dir: Path,
         dynamic_corpus_dir: Path | None = None,
-        dynamic_cases_path: Path | None = None,
         dynamic_presets_dir: Path | None = None,
         templates_dir: Path | None = None,
         filters_dir: Path | None = None,
@@ -137,7 +99,6 @@ class EvalWorkspace:
         self.corpus_dir = Path(corpus_dir)
         self.index_dir = Path(index_dir)
         self.dynamic_corpus_dir = Path(dynamic_corpus_dir) if dynamic_corpus_dir else None
-        self.dynamic_cases_path = Path(dynamic_cases_path) if dynamic_cases_path else None
         self.dynamic_presets_dir = Path(dynamic_presets_dir) if dynamic_presets_dir else None
         self.templates_dir = Path(templates_dir) if templates_dir else None
         self.filters_dir = Path(filters_dir) if filters_dir else None
@@ -162,8 +123,11 @@ class EvalWorkspace:
         return self.index_dir
 
     @property
-    def custom_cases_path(self) -> Path:
-        return self.runtime_dir / "custom_cases.jsonl"
+    def cases_path(self) -> Path:
+        return self.runtime_dir / EVAL_CASES_FILENAME
+
+    def active_cases_path(self) -> Path:
+        return resolve_active_eval_cases_path(self.static_cases_path, self.runtime_dir)
 
     @property
     def reports_dir(self) -> Path:
@@ -197,99 +161,35 @@ class EvalWorkspace:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.reports_dir.mkdir(parents=True, exist_ok=True)
 
-    def load_merged_cases(self, *, split: str = "all") -> tuple[list[EvalCase], frozenset[str]]:
-        """Load compiled static/dynamic cases overlaid by runtime custom_cases.jsonl."""
+    def load_cases(self, *, split: str = "all") -> list[EvalCase]:
+        """Load unified runtime cases (falling back to read-only seed only before seeded)."""
         with self._lock:
-            base_cases = (
-                load_compiled_eval_cases(
-                    self.static_cases_path,
-                    dynamic_cases_path=self.dynamic_cases_path,
-                    corpus_dir=self.corpus_dir,
-                    dynamic_corpus_dir=self.dynamic_corpus_dir,
-                )
-                if self.static_cases_path.is_file()
-                else []
-            )
-            custom_cases = (
-                load_eval_cases(self.custom_cases_path, split="all")
-                if self.custom_cases_path.is_file()
-                else []
-            )
-            custom_answers = [
-                case
-                for case in custom_cases
-                if case.expected_action == "answer" and case.evidence_refs
-            ]
-            # Admin-reviewed answers may grade paraphrases absent from verbatim source text.
-            active_custom_answers = (
-                filter_eval_cases_to_current_evidence(
-                    custom_answers,
-                    corpus_dir=self.corpus_dir,
-                    dynamic_corpus_dir=self.dynamic_corpus_dir,
-                    require_declared_facts=False,
-                )
-                if custom_answers
-                else []
-            )
-            custom_gap_keys = {
-                (case.intent_group, case.split, case.question) for case in active_custom_answers
-            }
-            base_cases = [
-                case
-                for case in base_cases
-                if not (
-                    case.abstain_reason == "corpus_gap"
-                    and (case.intent_group, case.split, case.question) in custom_gap_keys
-                )
-            ]
-            merged: dict[str, EvalCase] = {}
-            order: list[str] = []
-            for case in base_cases:
-                merged[case.case_id] = case
-                order.append(case.case_id)
-            custom_ids = {case.case_id for case in custom_cases}
-            for case in custom_cases:
-                if case.case_id not in merged:
-                    order.append(case.case_id)
-                merged[case.case_id] = case
-            result = [
-                merged[cid]
-                for cid in order
-                if split == "all" or merged[cid].split == split
-            ]
-            return result, frozenset(custom_ids)
+            runtime_file = self.cases_path
+            if runtime_file.is_file():
+                return load_eval_cases(runtime_file, split=split)
+            if is_category_seeded(self.runtime_dir.parent, "eval"):
+                return []
+            if self.static_cases_path.is_file():
+                return load_eval_cases(self.static_cases_path, split=split)
+            return []
 
-    def save_custom_case(self, case: EvalCase) -> None:
-        """Validate and atomically persist a custom or overriding EvalCase."""
+    def save_case(self, case: EvalCase) -> None:
+        """Validate and atomically persist an added or updated EvalCase to unified cases.jsonl."""
         with self._lock:
             self._ensure_dirs()
-            existing_custom: dict[str, EvalCase] = {}
-            order: list[str] = []
-            if self.custom_cases_path.is_file():
-                for item in load_eval_cases(self.custom_cases_path, split="all"):
-                    existing_custom[item.case_id] = item
-                    order.append(item.case_id)
-            if case.case_id not in existing_custom:
-                order.append(case.case_id)
-            existing_custom[case.case_id] = case
+            current = self.load_cases(split="all")
+            updated = list(current)
+            replaced = False
+            for idx, item in enumerate(updated):
+                if item.case_id == case.case_id:
+                    updated[idx] = case
+                    replaced = True
+                    break
+            if not replaced:
+                updated.append(case)
 
-            # Validate against active compiled cases before writing.
-            merged = {
-                item.case_id: item
-                for item in (
-                    load_compiled_eval_cases(
-                        self.static_cases_path,
-                        dynamic_cases_path=self.dynamic_cases_path,
-                        corpus_dir=self.corpus_dir,
-                        dynamic_corpus_dir=self.dynamic_corpus_dir,
-                    )
-                    if self.static_cases_path.is_file()
-                    else []
-                )
-            }
-            merged.update(existing_custom)
             validation = validate_eval_cases(
-                list(merged.values()),
+                updated,
                 corpus_dir=self.corpus_dir,
                 dynamic_corpus_dir=self.dynamic_corpus_dir,
                 dynamic_presets_dir=self.dynamic_presets_dir,
@@ -297,27 +197,36 @@ class EvalWorkspace:
             if not validation.ok:
                 raise ValueError("；".join(validation.errors[:3]))
 
-            lines = [
-                json.dumps(eval_case_to_dict(existing_custom[cid]), ensure_ascii=False)
-                for cid in order
-            ]
-            atomic_write_text(self.custom_cases_path, "\n".join(lines) + ("\n" if lines else ""))
+            atomic_write_text(
+                self.cases_path,
+                serialize_eval_cases_jsonl(updated),
+                mode=0o600,
+                dir_mode=0o700,
+            )
 
-    def delete_custom_case(self, case_id: str) -> bool:
-        """Remove a runtime custom/override entry by case_id."""
+    def delete_case(self, case_id: str) -> bool:
+        """Remove a case by case_id from unified runtime cases.jsonl."""
         clean_id = (case_id or "").strip()
         if not clean_id:
             return False
         with self._lock:
-            if not self.custom_cases_path.is_file():
+            current = self.load_cases(split="all")
+            kept = [item for item in current if item.case_id != clean_id]
+            if len(kept) == len(current):
                 return False
-            items = load_eval_cases(self.custom_cases_path, split="all")
-            kept = [item for item in items if item.case_id != clean_id]
-            if len(kept) == len(items):
-                return False
-            lines = [json.dumps(eval_case_to_dict(c), ensure_ascii=False) for c in kept]
-            atomic_write_text(self.custom_cases_path, "\n".join(lines) + ("\n" if lines else ""))
+            self._ensure_dirs()
+            atomic_write_text(
+                self.cases_path,
+                serialize_eval_cases_jsonl(kept),
+                mode=0o600,
+                dir_mode=0o700,
+            )
             return True
+
+    def export_cases_jsonl(self) -> str:
+        """Return canonical JSONL serialization of the active case bank."""
+        with self._lock:
+            return serialize_eval_cases_jsonl(self.load_cases(split="all"))
 
     def list_reports(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """List saved JSON evaluation reports newest-first."""
@@ -474,7 +383,7 @@ class EvalWorkspace:
         if split not in {"all", "dev", "holdout"}:
             raise ValueError(f"Unsupported split: {split}")
 
-        cases, _ = self.load_merged_cases(split=split)
+        cases = self.load_cases(split=split)
         if layer == "deterministic":
             with self._lock:
                 if self._running_job is not None and self._running_job.get("status") == "running":

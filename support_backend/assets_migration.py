@@ -20,6 +20,7 @@ from .presets import _FRONTMATTER_RE, _extract_preset_id, split_frontmatter
 from .shared import atomic_write_text
 
 SEED_STATE_FILENAME = ".seed-state.json"
+EVAL_CASES_FILENAME = "cases.jsonl"
 ASSET_CATEGORIES: tuple[str, ...] = (
     "corpus",
     "presets",
@@ -27,6 +28,7 @@ ASSET_CATEGORIES: tuple[str, ...] = (
     "filters",
     "prompts",
     "policies",
+    "eval",
 )
 
 _UTC_PLUS_8 = timezone(timedelta(hours=8))
@@ -84,6 +86,10 @@ def _is_plain_markdown(path: Path) -> bool:
     return not path.is_symlink() and path.is_file() and path.suffix.lower() == ".md"
 
 
+def _is_eval_cases_file(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file() and path.name == EVAL_CASES_FILENAME
+
+
 def _list_matching_files(directory: Path, category: str) -> list[Path]:
     if not directory.is_dir():
         return []
@@ -94,6 +100,7 @@ def _list_matching_files(directory: Path, category: str) -> list[Path]:
         "filters": _is_plain_markdown,
         "prompts": _is_plain_markdown,
         "policies": _is_plain_markdown,
+        "eval": _is_eval_cases_file,
     }[category]
     return [path for path in sorted(directory.iterdir()) if predicate(path)]
 
@@ -198,6 +205,7 @@ def resolve_runtime_root(
     filters_dir: Path | None = None,
     prompts_dir: Path | None = None,
     policies_dir: Path | None = None,
+    eval_dir: Path | None = None,
     db_path: Path | None = None,
 ) -> Path | None:
     """Resolve the shared writable runtime root from DB path or any runtime asset subdir."""
@@ -210,10 +218,27 @@ def resolve_runtime_root(
         filters_dir,
         prompts_dir,
         policies_dir,
+        eval_dir,
     ):
         if candidate is not None:
             return Path(candidate).parent
     return None
+
+
+def resolve_active_eval_cases_path(
+    seed_cases_path: Path,
+    eval_dir: Path | None,
+    *,
+    runtime_root: Path | None = None,
+) -> Path:
+    """Return runtime ``eval/cases.jsonl`` once seeded or present, else ``seed_cases_path``."""
+    if eval_dir is not None:
+        ev_dir = Path(eval_dir)
+        runtime_file = ev_dir / EVAL_CASES_FILENAME
+        root = Path(runtime_root) if runtime_root is not None else ev_dir.parent
+        if is_category_seeded(root, "eval") or runtime_file.is_file():
+            return runtime_file
+    return Path(seed_cases_path)
 
 
 def resolve_active_corpus_dirs(
@@ -612,6 +637,195 @@ def _migrate_plain_markdown_category(
     }
 
 
+def _migrate_eval_category(
+    *,
+    root: Path,
+    src_dir: Path | None,
+    dst_dir: Path,
+    static_corpus_dir: Path | None,
+    dynamic_corpus_dir: Path | None,
+    legacy_dynamic_cases_path: Path | None,
+    dry_run: bool,
+    file_mode: int,
+    dir_mode: int,
+) -> dict[str, Any]:
+    # Function-local import breaks circular dependency with eval_schema (which imports assets_migration).
+    from .eval_schema import (
+        _scan_corpus_headers,
+        load_eval_cases,
+        normalize_section_title,
+        serialize_eval_cases_jsonl,
+    )
+
+    dst_file = dst_dir / EVAL_CASES_FILENAME
+    if dst_file.exists() or dst_file.is_symlink():
+        existing_count = len(_list_matching_files(dst_dir, "eval"))
+        seeded_now = False
+        if not dry_run:
+            mark_category_seeded(
+                root,
+                "eval",
+                details={
+                    "copied_count": 0,
+                    "skipped_count": 1,
+                    "final_count": existing_count,
+                },
+                file_mode=file_mode,
+                dir_mode=dir_mode,
+            )
+            seeded_now = True
+        return {
+            "already_seeded": False,
+            "copied": [],
+            "skipped_existing": [EVAL_CASES_FILENAME],
+            "inherited_overrides": [],
+            "final_count": existing_count,
+            "seeded_now": seeded_now,
+            "errors": [],
+        }
+
+    seed_file = (src_dir / EVAL_CASES_FILENAME) if src_dir is not None else None
+    if seed_file is None or seed_file.is_symlink() or not seed_file.is_file():
+        return {
+            "already_seeded": False,
+            "copied": [],
+            "skipped_existing": [],
+            "inherited_overrides": [],
+            "final_count": 0,
+            "seeded_now": False,
+            "errors": [],
+        }
+
+    errors: list[str] = []
+    try:
+        unified_cases = load_eval_cases(seed_file, split="all")
+    except (OSError, ValueError) as exc:
+        return {
+            "already_seeded": False,
+            "copied": [],
+            "skipped_existing": [],
+            "inherited_overrides": [],
+            "final_count": 0,
+            "seeded_now": False,
+            "errors": [f"{EVAL_CASES_FILENAME}: {exc}"],
+        }
+
+    if (
+        legacy_dynamic_cases_path is not None
+        and not Path(legacy_dynamic_cases_path).is_symlink()
+        and Path(legacy_dynamic_cases_path).is_file()
+    ):
+        try:
+            dyn_cases = load_eval_cases(Path(legacy_dynamic_cases_path), split="all")
+            eff_corpus = static_corpus_dir if static_corpus_dir is not None else dynamic_corpus_dir
+            eff_dyn = dynamic_corpus_dir if static_corpus_dir is not None else None
+            section_urls: dict[tuple[str, str], set[str]] = {}
+            if eff_corpus is not None and (eff_corpus.is_dir() or (eff_dyn is not None and eff_dyn.is_dir())):
+                for fn, _doc_title, sec_title, src_url in _scan_corpus_headers(
+                    eff_corpus,
+                    dynamic_corpus_dir=eff_dyn,
+                ):
+                    section_urls.setdefault((fn, normalize_section_title(sec_title)), set())
+                    if src_url:
+                        section_urls[(fn, normalize_section_title(sec_title))].add(src_url)
+            active_dyn = []
+            for dcase in dyn_cases:
+                if not dcase.evidence_refs:
+                    active_dyn.append(dcase)
+                    continue
+                if not section_urls:
+                    continue
+                all_refs_ok = True
+                for ref in dcase.evidence_refs:
+                    key = (ref.file_name, normalize_section_title(ref.section_title))
+                    urls = section_urls.get(key)
+                    if urls is None or (ref.source_url and urls and ref.source_url not in urls):
+                        all_refs_ok = False
+                        break
+                if all_refs_ok:
+                    active_dyn.append(dcase)
+            activating_keys = {
+                (c.intent_group, c.split, c.question)
+                for c in active_dyn
+                if c.expected_action == "answer" and c.evidence_refs
+            }
+            unified_cases = [
+                c
+                for c in unified_cases
+                if not (
+                    c.abstain_reason == "corpus_gap"
+                    and (c.intent_group, c.split, c.question) in activating_keys
+                )
+            ]
+            seen_ids = {c.case_id for c in unified_cases}
+            for dcase in active_dyn:
+                if dcase.case_id not in seen_ids:
+                    unified_cases.append(dcase)
+                    seen_ids.add(dcase.case_id)
+        except (OSError, ValueError) as exc:
+            errors.append(f"legacy_dynamic_cases: {exc}")
+
+    inherited_overrides: list[str] = []
+    legacy_custom = dst_dir / "custom_cases.jsonl"
+    if not legacy_custom.is_symlink() and legacy_custom.is_file():
+        try:
+            custom_cases = load_eval_cases(legacy_custom, split="all")
+            by_id = {c.case_id: idx for idx, c in enumerate(unified_cases)}
+            for ccase in custom_cases:
+                if ccase.case_id in by_id:
+                    unified_cases[by_id[ccase.case_id]] = ccase
+                else:
+                    by_id[ccase.case_id] = len(unified_cases)
+                    unified_cases.append(ccase)
+                inherited_overrides.append(ccase.case_id)
+        except (OSError, ValueError) as exc:
+            errors.append(f"custom_cases.jsonl: {exc}")
+
+    if errors:
+        return {
+            "already_seeded": False,
+            "copied": [],
+            "skipped_existing": [],
+            "inherited_overrides": inherited_overrides,
+            "final_count": 0,
+            "seeded_now": False,
+            "errors": errors,
+        }
+
+    seeded_now = False
+    if not dry_run:
+        _ensure_dir(dst_dir, dir_mode)
+        atomic_write_text(
+            dst_file,
+            serialize_eval_cases_jsonl(unified_cases),
+            mode=file_mode,
+            dir_mode=dir_mode,
+        )
+        mark_category_seeded(
+            root,
+            "eval",
+            details={
+                "copied_count": 1,
+                "case_count": len(unified_cases),
+                "inherited_override_count": len(inherited_overrides),
+                "final_count": 1,
+            },
+            file_mode=file_mode,
+            dir_mode=dir_mode,
+        )
+        seeded_now = True
+
+    return {
+        "already_seeded": False,
+        "copied": [EVAL_CASES_FILENAME],
+        "skipped_existing": [],
+        "inherited_overrides": inherited_overrides,
+        "final_count": 1,
+        "seeded_now": seeded_now,
+        "errors": [],
+    }
+
+
 def migrate_runtime_assets(
     *,
     runtime_root: Path,
@@ -622,7 +836,9 @@ def migrate_runtime_assets(
     filters_dir: Path | None = None,
     prompts_dir: Path | None = None,
     policies_dir: Path | None = None,
+    eval_dir: Path | None = None,
     seed_assets_dir: Path | None = None,
+    legacy_dynamic_cases_path: Path | None = None,
     db_path: Path | None = None,
     categories: Sequence[str] | None = None,
     dry_run: bool = False,
@@ -639,12 +855,14 @@ def migrate_runtime_assets(
     filters_dst = Path(filters_dir) if filters_dir is not None else root / "filters"
     prompts_dst = Path(prompts_dir) if prompts_dir is not None else root / "prompts"
     policies_dst = Path(policies_dir) if policies_dir is not None else root / "policies"
+    eval_dst = Path(eval_dir) if eval_dir is not None else root / "eval"
 
     static_src = Path(static_corpus_dir) if static_corpus_dir is not None else None
     templates_src = (Path(seed_assets_dir) / "templates") if seed_assets_dir is not None else None
     filters_src = (Path(seed_assets_dir) / "filters") if seed_assets_dir is not None else None
     prompts_src = (Path(seed_assets_dir) / "prompts") if seed_assets_dir is not None else None
     policies_src = (Path(seed_assets_dir) / "policies") if seed_assets_dir is not None else None
+    eval_src = (Path(seed_assets_dir) / "eval") if seed_assets_dir is not None else None
 
     target_by_cat = {
         "corpus": corpus_dst,
@@ -653,6 +871,7 @@ def migrate_runtime_assets(
         "filters": filters_dst,
         "prompts": prompts_dst,
         "policies": policies_dst,
+        "eval": eval_dst,
     }
     plain_src_by_cat = {
         "filters": filters_src,
@@ -713,6 +932,18 @@ def migrate_runtime_assets(
                 file_mode=file_mode,
                 dir_mode=dir_mode,
             )
+        elif cat == "eval":
+            category_results[cat] = _migrate_eval_category(
+                root=root,
+                src_dir=eval_src,
+                dst_dir=dst_dir,
+                static_corpus_dir=static_src,
+                dynamic_corpus_dir=corpus_dst,
+                legacy_dynamic_cases_path=legacy_dynamic_cases_path,
+                dry_run=dry_run,
+                file_mode=file_mode,
+                dir_mode=dir_mode,
+            )
 
     return {
         "runtime_root": str(root),
@@ -732,9 +963,10 @@ def export_runtime_assets(
     filters_dir: Path | None = None,
     prompts_dir: Path | None = None,
     policies_dir: Path | None = None,
+    eval_dir: Path | None = None,
     categories: Sequence[str] | None = None,
 ) -> dict[str, list[Path]]:
-    """Export runtime Markdown assets cleanly into ``target_dir/{corpus,presets,templates,filters,prompts,policies}``."""
+    """Export runtime assets cleanly into ``target_dir/{corpus,presets,templates,filters,prompts,policies,eval}``."""
     root = Path(runtime_root)
     dst_root = Path(target_dir)
     requested = _normalize_categories(categories)
@@ -746,6 +978,7 @@ def export_runtime_assets(
         "filters": Path(filters_dir) if filters_dir is not None else root / "filters",
         "prompts": Path(prompts_dir) if prompts_dir is not None else root / "prompts",
         "policies": Path(policies_dir) if policies_dir is not None else root / "policies",
+        "eval": Path(eval_dir) if eval_dir is not None else root / "eval",
     }
 
     _ensure_dir(dst_root, 0o755)

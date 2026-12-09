@@ -41,7 +41,7 @@ from support_backend.responder import SupportResponder
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
-V1_CASES = REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
+V1_CASES = REPO_ROOT / "data" / "seed-assets" / "eval" / "cases.jsonl"
 
 
 @dataclass

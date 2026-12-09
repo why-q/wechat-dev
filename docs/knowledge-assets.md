@@ -1,8 +1,8 @@
-# 知识与规则资产库、文章清洗与索引热重载
+# 知识、规则与评测资产库、文章清洗与索引热重载
 
-## 1. 统一可写运行时 Markdown 资产与首次幂等 Seed
+## 1. 统一可写运行时资产与首次幂等 Seed
 
-静态仓库中的 [rag-poc/corpus/](../rag-poc/corpus/) 与 [data/seed-assets/](../data/seed-assets/) 在 `wechat-relay.service` 中仅作**只读初始种子**挂载。系统首次启动或执行 `python -m support_backend migrate-assets` 时按类别执行幂等迁移并在 `/var/lib/private/wechat-relay/.seed-state.json` 登记，之后运行时**仅读写可写目录**（已删除的文档、卡片或规则不会在重启后复活）：
+静态仓库中的 [rag-poc/corpus/](../rag-poc/corpus/) 与 [data/seed-assets/](../data/seed-assets/) 在 `wechat-relay.service` 中仅作**只读初始种子**挂载。系统首次启动或执行 `python -m support_backend migrate-assets` 时按类别执行幂等迁移并在 `/var/lib/private/wechat-relay/.seed-state.json` 登记，之后运行时**仅读写可写目录**（已删除的文档、卡片、规则或题库不会在重启后复活）：
 
 | 类别 | 只读初始种子 | 运行时可写目录 | 用途与管理能力 |
 |---|---|---|---|
@@ -12,6 +12,7 @@
 | 过滤规则 `*.md` | `data/seed-assets/filters/` | `SUPPORT_FILTERS_DIR`（`/var/lib/private/wechat-relay/filters`） | 8 组前置过滤与工单续接兜底规则 + 自定义规则；支持 ReDoS 校验、启停切换、实时单句试测与高危规则保存前确定性评测回归门控 |
 | LLM 提示词 `*.md` | `data/seed-assets/prompts/` | `SUPPORT_PROMPTS_DIR`（`/var/lib/private/wechat-relay/prompts`） | 8 个系统必需 LLM 提示词（Tier 1b 决策结构与 Chat 包装、Tier 2 RAG 合成、澄清提问、模板生成/自审/终审、评测语义裁判）+ 自定义提示词；强制校验必需占位符与结构键 |
 | 策略规则 `*.md` | `data/seed-assets/policies/` | `SUPPORT_POLICIES_DIR`（`/var/lib/private/wechat-relay/policies`） | 4 类系统策略（自学习准入护栏、脱敏与公有联络保留、文章清洗 Chrome/编审词、站点品牌与长文出处格式）+ 自定义策略；ReDoS 校验与站点品牌热生效 |
+| 评测题库 `cases.jsonl` | `data/seed-assets/eval/cases.jsonl` | `SUPPORT_EVAL_DIR`（`/var/lib/private/wechat-relay/eval/cases.jsonl`） | 统一 JSONL 评测题库（迁移继承历史 `custom_cases.jsonl` 并支持一次性 `--legacy-dynamic-cases` 合并）；网页 `/dashboard/eval?tab=cases` 支持全量新增/编辑/删除/导出（`.jsonl`），CLI 与高危过滤规则门控共用同一运行期文件 |
 | 暂存区 | — | `SUPPORT_ARTICLES_DIR`（`/var/lib/private/wechat-relay/articles`） | 待清洗/审核的上传或同步文章 |
 
 ## 2. 管理员「知识与规则」资产库（`/dashboard/admin/rag`）

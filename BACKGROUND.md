@@ -45,6 +45,7 @@
 | 2026-12-05 | 上线公告板（管理员页 + 馆员右上角红点与登录/每日首进 `<dialog>` 浮窗）；落地多模态消息闭环（表情包占位过滤、链接解析与 180s 上下文关联、不走 AI 的馆员看图与单次多达 5 图回复）；新增工单/私信「忽略」第四态与撤销、全站居中等待/结果弹窗（`#dashboard-feedback-dialog`）及待审草稿 `revision_note` 修改补充说明。 | [architecture.md](docs/architecture.md)、[dashboard.md](docs/dashboard.md) |
 | 2026-12-08 | 完成 6 类硬编码资产全量迁移至统一可写 Markdown 根目录（语料、卡片、10 模板、8 过滤规则、8 LLM 提示词、4 业务策略），升级 `/dashboard/admin/rag` 为 9 页签「知识与规则」资产库；新增 Tier 1b `feedback` 语义路由、全量分级 `route_confidence` 门控与分诊审计/私信纠偏沉淀闭环。 | [knowledge-assets.md](docs/knowledge-assets.md)、[architecture.md](docs/architecture.md)、[dashboard.md](docs/dashboard.md) |
 | 2026-12-09 | 上线馆员向管理员反馈协同页面（`SCHEMA_VERSION = 13`、`/dashboard/staff-feedback`，支持零权限落页、多模态附件与 `getDisplayMedia` 网页录屏、Range `206` 回放与实时通知）；完成馆员使用指南编写与全仓文档清理、去重、对齐及 `humanizer-zh` 润色。 | [dashboard.md](docs/dashboard.md)、[librarian-guide.md](docs/librarian-guide.md) |
+| 2026-12-09 | 统一评测题库为第 7 类动态资产（`eval`）：取消静态/动态/覆盖层三层拆分与隐式缺口顶替，以 `data/seed-assets/eval/cases.jsonl` 作只读种子、`/var/lib/private/wechat-relay/eval/cases.jsonl` 作单一可写运行期真源；支持网页端全量编辑/真删除/导出、CLI/高危过滤规则门控共用及备份恢复 ZIP 校验。 | [knowledge-assets.md](docs/knowledge-assets.md)、[evaluation.md](docs/evaluation.md)、[dashboard.md](docs/dashboard.md) |
 
 ## 参考资料
 

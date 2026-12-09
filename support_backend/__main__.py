@@ -10,7 +10,11 @@ import os
 from pathlib import Path
 import sys
 
-from .assets_migration import export_runtime_assets, migrate_runtime_assets
+from .assets_migration import (
+    export_runtime_assets,
+    migrate_runtime_assets,
+    resolve_active_eval_cases_path,
+)
 from .db import SupportStore
 from .eval_export import main as export_eval_candidates_main
 from .eval_runner import (
@@ -21,9 +25,8 @@ from .eval_runner import (
     write_eval_report,
 )
 from .eval_schema import (
-    DEFAULT_DYNAMIC_EVAL_CASES_PATH,
     DEFAULT_EVAL_CASES_PATH,
-    load_compiled_eval_cases,
+    load_eval_cases,
     run_deterministic_eval,
 )
 from .filter_rules import FilterRuleCatalog
@@ -53,7 +56,7 @@ def _parse_categories_arg(raw_values: list[str] | None) -> list[str] | None:
 def _migrate_assets_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m support_backend migrate-assets",
-        description="Idempotently seed runtime Markdown assets (corpus, presets, templates, filters, prompts, policies).",
+        description="Idempotently seed runtime assets (corpus, presets, templates, filters, prompts, policies, eval).",
     )
     parser.add_argument(
         "--runtime-root",
@@ -71,7 +74,7 @@ def _migrate_assets_cli(argv: list[str]) -> int:
         "--seed-assets",
         type=Path,
         default=Path("data/seed-assets"),
-        help="Seed assets root directory containing templates/, filters/, prompts/, and policies/ subdirs",
+        help="Seed assets root directory containing templates/, filters/, prompts/, policies/, and eval/ subdirs",
     )
     parser.add_argument(
         "--prompts-dir",
@@ -86,6 +89,18 @@ def _migrate_assets_cli(argv: list[str]) -> int:
         help="Optional target policies directory (default: <runtime-root>/policies)",
     )
     parser.add_argument(
+        "--eval-dir",
+        type=Path,
+        default=None,
+        help="Optional target eval directory (default: <runtime-root>/eval)",
+    )
+    parser.add_argument(
+        "--legacy-dynamic-cases",
+        type=Path,
+        default=None,
+        help="Optional legacy eval_cases.dynamic.v1.jsonl file to merge into eval/cases.jsonl on initial seed",
+    )
+    parser.add_argument(
         "--db",
         type=Path,
         default=None,
@@ -95,7 +110,7 @@ def _migrate_assets_cli(argv: list[str]) -> int:
         "--categories",
         nargs="+",
         default=None,
-        help="Optional asset categories subset (corpus, presets, templates, filters, prompts, policies; comma or space separated)",
+        help="Optional asset categories subset (corpus, presets, templates, filters, prompts, policies, eval; comma or space separated)",
     )
     parser.add_argument(
         "--dry-run",
@@ -116,7 +131,9 @@ def _migrate_assets_cli(argv: list[str]) -> int:
             static_corpus_dir=args.static_corpus,
             prompts_dir=args.prompts_dir,
             policies_dir=args.policies_dir,
+            eval_dir=args.eval_dir,
             seed_assets_dir=args.seed_assets,
+            legacy_dynamic_cases_path=args.legacy_dynamic_cases,
             db_path=db_path,
             categories=cats,
             dry_run=args.dry_run,
@@ -150,7 +167,7 @@ def _migrate_assets_cli(argv: list[str]) -> int:
 def _export_assets_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m support_backend export-assets",
-        description="Export runtime Markdown assets cleanly into <to>/{corpus,presets,templates,filters,prompts,policies}.",
+        description="Export runtime assets cleanly into <to>/{corpus,presets,templates,filters,prompts,policies,eval}.",
     )
     parser.add_argument(
         "--runtime-root",
@@ -178,10 +195,16 @@ def _export_assets_cli(argv: list[str]) -> int:
         help="Optional runtime policies directory (default: <runtime-root>/policies)",
     )
     parser.add_argument(
+        "--eval-dir",
+        type=Path,
+        default=None,
+        help="Optional runtime eval directory (default: <runtime-root>/eval)",
+    )
+    parser.add_argument(
         "--categories",
         nargs="+",
         default=None,
-        help="Optional asset categories subset (corpus, presets, templates, filters, prompts, policies; comma or space separated)",
+        help="Optional asset categories subset (corpus, presets, templates, filters, prompts, policies, eval; comma or space separated)",
     )
     parser.add_argument(
         "--json",
@@ -196,6 +219,7 @@ def _export_assets_cli(argv: list[str]) -> int:
             target_dir=args.target_dir,
             prompts_dir=args.prompts_dir,
             policies_dir=args.policies_dir,
+            eval_dir=args.eval_dir,
             categories=cats,
         )
     except ValueError as exc:
@@ -356,18 +380,13 @@ def _eval_cli(argv: list[str]) -> int:
         "--cases",
         type=Path,
         default=None,
-        help="Use this JSONL dataset alone; default compiles the versioned benchmark with applicable dynamic cases",
+        help="Use this JSONL dataset path (default: runtime SUPPORT_EVAL_DIR/cases.jsonl if seeded, else seed cases)",
     )
     parser.add_argument(
-        "--dynamic-cases",
+        "--eval-dir",
         type=Path,
         default=None,
-        help="Explicit supplementary JSONL dataset (default only when --cases is omitted)",
-    )
-    parser.add_argument(
-        "--no-dynamic-cases",
-        action="store_true",
-        help="Disable the default supplementary dataset",
+        help="Runtime evaluation directory containing cases.jsonl (default: SUPPORT_EVAL_DIR)",
     )
     parser.add_argument(
         "--layer",
@@ -498,7 +517,7 @@ def _eval_cli(argv: list[str]) -> int:
     if args.layer == "deterministic":
         path_env_keys = (
             "SUPPORT_EVAL_CASES_PATH",
-            "SUPPORT_EVAL_DYNAMIC_CASES_PATH",
+            "SUPPORT_EVAL_DIR",
             "SUPPORT_CORPUS_DIR",
             "SUPPORT_DYNAMIC_CORPUS_DIR",
             "SUPPORT_DYNAMIC_PRESETS_DIR",
@@ -514,22 +533,20 @@ def _eval_cli(argv: list[str]) -> int:
             env_map = load_env_map(args.env_file)
         except FileNotFoundError as exc:
             parser.error(str(exc))
-    if args.dynamic_cases is not None and args.no_dynamic_cases:
-        parser.error("--dynamic-cases and --no-dynamic-cases cannot be used together")
-    cases_path = args.cases or Path(
-        env_map.get("SUPPORT_EVAL_CASES_PATH") or DEFAULT_EVAL_CASES_PATH
-    )
-    dynamic_cases_path = args.dynamic_cases
-    if dynamic_cases_path is None and not args.no_dynamic_cases and args.cases is None:
-        dynamic_cases_raw = env_map.get("SUPPORT_EVAL_DYNAMIC_CASES_PATH", "").strip()
-        if dynamic_cases_raw:
-            dynamic_cases_path = Path(dynamic_cases_raw)
-            if not dynamic_cases_path.is_file():
-                parser.error(f"Dynamic eval cases file not found: {dynamic_cases_path}")
-        elif DEFAULT_DYNAMIC_EVAL_CASES_PATH.is_file():
-            dynamic_cases_path = DEFAULT_DYNAMIC_EVAL_CASES_PATH
-    if dynamic_cases_path is not None and not dynamic_cases_path.is_file():
-        parser.error(f"Dynamic eval cases file not found: {dynamic_cases_path}")
+    eval_dir_raw = env_map.get("SUPPORT_EVAL_DIR", "").strip()
+    eval_dir = args.eval_dir or (Path(eval_dir_raw) if eval_dir_raw else None)
+    if args.cases is not None:
+        cases_path = args.cases
+    else:
+        env_cases_raw = env_map.get("SUPPORT_EVAL_CASES_PATH", "").strip()
+        if env_cases_raw and Path(env_cases_raw).is_file():
+            cases_path = Path(env_cases_raw)
+        elif eval_dir is not None:
+            cases_path = resolve_active_eval_cases_path(DEFAULT_EVAL_CASES_PATH, eval_dir)
+        else:
+            cases_path = DEFAULT_EVAL_CASES_PATH
+    if not cases_path.is_file():
+        parser.error(f"Eval cases file not found: {cases_path}")
     corpus_dir = args.corpus or Path(
         env_map.get("SUPPORT_CORPUS_DIR") or "rag-poc/corpus"
     )
@@ -570,13 +587,7 @@ def _eval_cli(argv: list[str]) -> int:
         index_dir = runtime_index_dir
     else:
         index_dir = Path(env_map.get("SUPPORT_INDEX_DIR") or "rag-poc/index_v2")
-    cases = load_compiled_eval_cases(
-        cases_path,
-        dynamic_cases_path=dynamic_cases_path,
-        corpus_dir=corpus_dir,
-        dynamic_corpus_dir=dynamic_corpus_dir,
-        split=args.split,
-    )
+    cases = load_eval_cases(cases_path, split=args.split)
 
     def _cli_progress(prog: dict[str, object]) -> None:
         comp = int(prog.get("completed") or 0)
@@ -680,8 +691,8 @@ commands:
   eval                   Run Step 6 layered evaluation (deterministic / retrieval / e2e)
   export-corpus          Export runtime dynamic corpus overlay files to Git corpus directory
   export-presets         Export runtime dynamic presets to Git corpus directory
-  migrate-assets         Idempotently seed runtime Markdown assets (corpus/presets/templates/filters/prompts/policies)
-  export-assets          Export runtime Markdown assets cleanly to a target directory
+  migrate-assets         Idempotently seed runtime assets (corpus/presets/templates/filters/prompts/policies/eval)
+  export-assets          Export runtime assets cleanly to a target directory
   export-learned-rules   Write back active learned routing rules to 1.*.md aliases & lexicon JSON
   clean-obsidian         Clean Obsidian clipper markdown files into corpus format
   export-eval-candidates Export evaluation candidate cases from the support database

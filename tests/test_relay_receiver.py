@@ -670,7 +670,7 @@ class RelayReceiverTests(unittest.TestCase):
             }
 
         with (
-            patch.object(sb_main, "load_compiled_eval_cases", return_value=[]),
+            patch.object(sb_main, "load_eval_cases", return_value=[]),
             patch.object(sb_main, "run_retrieval_eval", side_effect=fake_retrieval),
             patch.object(sb_main, "write_eval_report"),
             contextlib.redirect_stdout(io.StringIO()),

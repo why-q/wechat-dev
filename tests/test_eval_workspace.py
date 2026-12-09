@@ -13,16 +13,16 @@ from unittest.mock import patch
 
 from support_backend.db import SupportStore
 from support_backend.decision_client import DecisionAnswer
-from support_backend.eval_schema import EvalCase, EvalFixture, EvidenceRef
+from support_backend.eval_schema import DEFAULT_EVAL_CASES_PATH, EvalCase, EvalFixture, EvidenceRef
 from support_backend.eval_workspace import EvalWorkspace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
-V1_CASES = REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
+V1_CASES = DEFAULT_EVAL_CASES_PATH
 
 
 class TestEvalWorkspace(unittest.TestCase):
-    def test_merged_cases_overlay_save_delete_and_deterministic_run(self) -> None:
+    def test_unified_cases_save_delete_and_deterministic_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = EvalWorkspace(
                 static_cases_path=V1_CASES,
@@ -31,11 +31,11 @@ class TestEvalWorkspace(unittest.TestCase):
                 index_dir=REPO_ROOT / "rag-poc" / "index_v2",
                 env_map={},
             )
-            cases, custom_ids = ws.load_merged_cases(split="all")
-            self.assertEqual(len(cases), 68)
-            self.assertEqual(custom_ids, frozenset())
+            cases = ws.load_cases(split="all")
+            initial_count = len(cases)
+            self.assertGreater(initial_count, 0)
 
-            # Save a new custom case
+            # Save a new case into unified runtime cases.jsonl
             new_case = EvalCase(
                 case_id="custom_eval_001",
                 split="dev",
@@ -45,11 +45,11 @@ class TestEvalWorkspace(unittest.TestCase):
                 expected_action="emergency",
                 expected_filter_category="emergency",
             )
-            ws.save_custom_case(new_case)
+            ws.save_case(new_case)
 
-            cases2, custom_ids2 = ws.load_merged_cases(split="all")
-            self.assertEqual(len(cases2), 69)
-            self.assertIn("custom_eval_001", custom_ids2)
+            cases2 = ws.load_cases(split="all")
+            self.assertEqual(len(cases2), initial_count + 1)
+            self.assertIn("custom_eval_001", {c.case_id for c in cases2})
 
             # Validation rejects split leakage before writing
             bad_case = EvalCase(
@@ -61,7 +61,7 @@ class TestEvalWorkspace(unittest.TestCase):
                 expected_action="emergency",
             )
             with self.assertRaises(ValueError):
-                ws.save_custom_case(bad_case)
+                ws.save_case(bad_case)
 
             # Deterministic sync run persists report
             report_id, job = ws.run_sync_or_start_job(layer="deterministic", split="all")
@@ -72,13 +72,19 @@ class TestEvalWorkspace(unittest.TestCase):
             loaded = ws.load_report(report_id)
             self.assertIsNotNone(loaded)
             self.assertTrue(loaded["passed"])
-            self.assertEqual(loaded["total_cases"], 69)
+            self.assertEqual(loaded["total_cases"], initial_count + 1)
 
-            # Delete custom case
-            self.assertTrue(ws.delete_custom_case("custom_eval_001"))
-            cases3, custom_ids3 = ws.load_merged_cases(split="all")
-            self.assertEqual(len(cases3), 68)
-            self.assertEqual(custom_ids3, frozenset())
+            # Delete newly added case
+            self.assertTrue(ws.delete_case("custom_eval_001"))
+            cases3 = ws.load_cases(split="all")
+            self.assertEqual(len(cases3), initial_count)
+            self.assertNotIn("custom_eval_001", {c.case_id for c in cases3})
+
+            # Deleting a seeded case persists and does not resurrect
+            self.assertTrue(ws.delete_case("eval_001"))
+            cases4 = ws.load_cases(split="all")
+            self.assertEqual(len(cases4), initial_count - 1)
+            self.assertNotIn("eval_001", {c.case_id for c in cases4})
 
     def test_sandbox_probe_runs_exact_alias_and_filter_without_network(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,7 +262,7 @@ class TestEvalWorkspace(unittest.TestCase):
                     ),
                 ),
             )
-            ws.save_custom_case(dyn_case)
+            ws.save_case(dyn_case)
             report_id, _ = ws.run_sync_or_start_job(layer="deterministic", split="all")
             loaded = ws.load_report(report_id)
             self.assertIsNotNone(loaded)

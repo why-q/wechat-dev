@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
@@ -15,9 +15,8 @@ from .filters import classify_message, is_reader_closing_ack
 from .knowledge import list_tier2_source_files
 from .presets import PresetCatalog, split_frontmatter
 
-_DEFAULT_EVAL_DIR = Path(__file__).resolve().parents[1] / "data" / "eval"
-DEFAULT_EVAL_CASES_PATH = _DEFAULT_EVAL_DIR / "eval_cases.v1.jsonl"
-DEFAULT_DYNAMIC_EVAL_CASES_PATH = _DEFAULT_EVAL_DIR / "eval_cases.dynamic.v1.jsonl"
+_DEFAULT_EVAL_DIR = Path(__file__).resolve().parents[1] / "data" / "seed-assets" / "eval"
+DEFAULT_EVAL_CASES_PATH = _DEFAULT_EVAL_DIR / "cases.jsonl"
 
 VALID_SPLITS = frozenset({"dev", "holdout"})
 VALID_CATEGORIES = frozenset(
@@ -331,15 +330,56 @@ class EvalCase:
         )
 
 
-def load_eval_cases(path: Path, *, split: str = "all") -> list[EvalCase]:
-    """Load JSONL evaluation cases and optionally filter by split ('dev', 'holdout', 'all')."""
+def eval_case_to_dict(case: EvalCase) -> dict[str, Any]:
+    """Serialize an EvalCase back to canonical JSONL-compatible dict."""
+    out: dict[str, Any] = {
+        "case_id": case.case_id,
+        "split": case.split,
+        "category": case.category,
+        "intent_group": case.intent_group,
+        "question": case.question,
+        "expected_action": case.expected_action,
+    }
+    if case.msg_type and case.msg_type != "text":
+        out["msg_type"] = case.msg_type
+    if case.event:
+        out["event"] = case.event
+    if case.expected_filter_category:
+        out["expected_filter_category"] = case.expected_filter_category
+    if case.expect_exact_alias is not None:
+        out["expect_exact_alias"] = case.expect_exact_alias
+    if case.expected_preset_ids:
+        out["expected_preset_ids"] = list(case.expected_preset_ids)
+    if case.evidence_refs:
+        out["evidence_refs"] = [r.to_dict() for r in case.evidence_refs]
+    if case.must_include_any:
+        out["must_include_any"] = [list(g) for g in case.must_include_any]
+    if case.must_not_include:
+        out["must_not_include"] = list(case.must_not_include)
+    if case.abstain_reason:
+        out["abstain_reason"] = case.abstain_reason
+    if case.gap_topic:
+        out["gap_topic"] = case.gap_topic
+    if case.gap_keywords:
+        out["gap_keywords"] = list(case.gap_keywords)
+    if case.expect_staff_todo is not None:
+        out["expect_staff_todo"] = case.expect_staff_todo
+    if case.fixture.kind:
+        out["fixture"] = case.fixture.to_dict()
+    if case.reference_points:
+        out["reference_points"] = list(case.reference_points)
+    if case.notes:
+        out["notes"] = case.notes
+    return out
+
+
+def parse_eval_cases_jsonl(text: str, *, split: str = "all") -> list[EvalCase]:
+    """Parse JSONL evaluation cases and optionally filter by split ('dev', 'holdout', 'all')."""
     if split not in {"all", "dev", "holdout"}:
         raise ValueError(f"Unsupported split filter: {split}")
-    if not path.is_file():
-        raise FileNotFoundError(f"Eval cases file not found: {path}")
 
     cases: list[EvalCase] = []
-    for idx, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for idx, raw_line in enumerate((text or "").splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -351,6 +391,24 @@ def load_eval_cases(path: Path, *, split: str = "all") -> list[EvalCase]:
         if split == "all" or case.split == split:
             cases.append(case)
     return cases
+
+
+def serialize_eval_cases_jsonl(cases: Sequence[EvalCase]) -> str:
+    """Serialize a sequence of EvalCase instances to canonical JSONL text."""
+    lines = [
+        json.dumps(eval_case_to_dict(case), ensure_ascii=False)
+        for case in cases
+    ]
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def load_eval_cases(path: Path, *, split: str = "all") -> list[EvalCase]:
+    """Load JSONL evaluation cases and optionally filter by split ('dev', 'holdout', 'all')."""
+    if split not in {"all", "dev", "holdout"}:
+        raise ValueError(f"Unsupported split filter: {split}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Eval cases file not found: {path}")
+    return parse_eval_cases_jsonl(path.read_text(encoding="utf-8"), split=split)
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,140 +469,6 @@ def _scan_corpus_headers(
         for section_title in sections:
             entries.append((file_path.name, doc_title, section_title, source_url))
     return entries
-
-
-def _scan_corpus_evidence(
-    corpus_dir: Path,
-    *,
-    dynamic_corpus_dir: Path | None = None,
-) -> dict[tuple[str, str], tuple[str, str]]:
-    """Index effective source sections as (source URL, normalized text)."""
-    evidence: dict[tuple[str, str], tuple[str, str]] = {}
-    active_corpus, active_dynamic = resolve_active_corpus_dirs(
-        corpus_dir, dynamic_corpus_dir
-    )
-    for file_path in list_tier2_source_files(
-        active_corpus, dynamic_corpus_dir=active_dynamic
-    ):
-        meta, body = split_frontmatter(file_path.read_text(encoding="utf-8"))
-        source_url = str(meta.get("source") or "").strip()
-        doc_title = str(meta.get("title") or "").strip()
-        doc_title = doc_title or file_path.stem.removeprefix("0.").strip() or file_path.stem
-        section_text: dict[str, list[str]] = {}
-        stack: list[tuple[int, str]] = []
-        preamble: list[str] = []
-        in_fence = False
-        for line in body.splitlines():
-            stripped = line.strip()
-            if stripped.startswith(("```", "~~~")):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            match = _HEADING_LINE_RE.match(line)
-            if match is not None:
-                level = len(line) - len(line.lstrip("#"))
-                title = match.group(1).strip()
-                while stack and stack[-1][0] >= level:
-                    stack.pop()
-                stack.append((level, title))
-                for _, ancestor in stack:
-                    section_text.setdefault(ancestor, []).append(title)
-            elif stack:
-                for _, ancestor in stack:
-                    section_text.setdefault(ancestor, []).append(line)
-            elif stripped:
-                preamble.append(line)
-        if preamble or not section_text:
-            title = doc_title or "正文"
-            section_text[title] = preamble
-        for title, lines in section_text.items():
-            key = (file_path.name, normalize_section_title(title))
-            text = normalize_match_text("\n".join(lines))
-            if key in evidence:
-                text = normalize_match_text(f"{evidence[key][1]} {text}")
-            evidence[key] = (source_url, text)
-    return evidence
-
-
-def filter_eval_cases_to_current_evidence(
-    cases: Sequence[EvalCase],
-    *,
-    corpus_dir: Path,
-    dynamic_corpus_dir: Path | None,
-    require_declared_facts: bool = True,
-) -> list[EvalCase]:
-    """Keep current refs and optionally require source-verbatim answer facts."""
-    evidence = _scan_corpus_evidence(corpus_dir, dynamic_corpus_dir=dynamic_corpus_dir)
-    active: list[EvalCase] = []
-    for case in cases:
-        if not case.evidence_refs:
-            active.append(case)
-            continue
-        refs: list[EvidenceRef] = []
-        source_texts: list[str] = []
-        for ref in case.evidence_refs:
-            source = evidence.get((ref.file_name, normalize_section_title(ref.section_title)))
-            if source is None or (ref.source_url and ref.source_url != source[0]):
-                continue
-            refs.append(ref)
-            source_texts.append(source[1])
-        if not refs:
-            continue
-        if require_declared_facts and case.expected_action == "answer":
-            if not case.must_include_any or any(
-                not any(
-                    normalize_match_text(variant) in text
-                    for variant in group
-                    for text in source_texts
-                )
-                for group in case.must_include_any
-            ):
-                continue
-        active.append(replace(case, evidence_refs=tuple(refs)))
-    return active
-
-
-def _case_key(case: EvalCase) -> tuple[str, str, str]:
-    return case.intent_group, case.split, case.question
-
-
-def load_compiled_eval_cases(
-    static_cases_path: Path,
-    *,
-    dynamic_cases_path: Path | None = None,
-    corpus_dir: Path,
-    dynamic_corpus_dir: Path | None = None,
-    split: str = "all",
-) -> list[EvalCase]:
-    """Compile static benchmark with source-applicable supplementary cases."""
-    if split not in {"all", "dev", "holdout"}:
-        raise ValueError(f"Unsupported split filter: {split}")
-    cases = load_eval_cases(static_cases_path, split="all")
-    if dynamic_cases_path is not None:
-        supplementary = load_eval_cases(dynamic_cases_path, split="all")
-        seen_ids = {case.case_id for case in cases}
-        for case in supplementary:
-            if case.case_id in seen_ids:
-                raise ValueError(f"{case.case_id}: duplicate case_id in supplementary evaluation dataset")
-            seen_ids.add(case.case_id)
-        active = filter_eval_cases_to_current_evidence(
-            supplementary,
-            corpus_dir=corpus_dir,
-            dynamic_corpus_dir=dynamic_corpus_dir,
-        )
-        activating_keys = {
-            _case_key(case)
-            for case in active
-            if case.expected_action == "answer" and case.evidence_refs
-        }
-        cases = [
-            case
-            for case in cases
-            if not (case.abstain_reason == "corpus_gap" and _case_key(case) in activating_keys)
-        ]
-        cases.extend(active)
-    return [case for case in cases if split == "all" or case.split == split]
 
 
 def validate_eval_cases(

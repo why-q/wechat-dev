@@ -18,6 +18,7 @@ from support_backend.eval_runner import (
     write_eval_report,
 )
 from support_backend.eval_schema import (
+    DEFAULT_EVAL_CASES_PATH,
     EvalCase,
     EvalFixture,
     EvidenceRef,
@@ -29,7 +30,7 @@ from support_backend.responder import SupportResponder
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
-V1_CASES_PATH = REPO_ROOT / "data" / "eval" / "eval_cases.v1.jsonl"
+V1_CASES_PATH = DEFAULT_EVAL_CASES_PATH
 
 
 @dataclass

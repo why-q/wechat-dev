@@ -37,7 +37,7 @@ flowchart LR
 | [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 主服务：Token 鉴权、`x-wx-*` 校验、7 天回调事件日志（`relay-events.jsonl`，`0600`）与 `/relay/*` 接口 |
 | [support_backend/](support_backend/) | 核心业务模块：存储（`schema.py`/`db.py`）、过滤与调度（`filters.py`/`pipeline.py`）、问答与检索（`presets.py`/`decision_client.py`/`knowledge.py`/`responder.py`）、自学习与多模态（`learned_rules.py`/`media.py`）、动态 Markdown 资产迁移与热加载（`assets_migration.py`/`templates.py`/`filter_rules.py`/`prompts.py`/`policies.py`/`articles.py`/`obsidian_cleaner.py`/`rag_pipeline.py`）、模型路由（`model_config.py`/`llm_client.py`）、评测（`eval_*.py`）、监控日志与通知（`monitor.py`/`runtime_logs.py`/`notifications.py`）与后台页面（`dashboard*.py`） |
 | [rag-poc/](rag-poc/) | 只读初始种子语料（`corpus/`：`0.*` 5 份、`1.*` 3 份、`9.*` 3 份）、`uv.lock` 虚拟环境与离线 PoC CLI |
-| [data/](data/) | 脱敏真实样本（[Questions.md](data/Questions.md)）、评测集（`eval/eval_cases.*.jsonl`：68 题静态基准 + 43 题动态补充集）与 30 份默认 Markdown 种子资产（`seed-assets/`） |
+| [data/](data/) | 脱敏真实样本（[Questions.md](data/Questions.md)）、评测报告目录（`eval/reports/`）与 7 类默认种子资产（`seed-assets/`：30 份 Markdown 规则资产 + `eval/cases.jsonl` 68 题基线题库） |
 | [deploy/](deploy/) | Nginx 反代配置（[nginx-wechat-dev-test.conf](deploy/nginx-wechat-dev-test.conf)）与环境变量模板（[wechat-relay.env.example](deploy/wechat-relay.env.example)） |
 | [docs/](docs/) | 馆员指南、主题技术文档与后台共享样式/字体（[dashboard-demo/](docs/dashboard-demo/)） |
 

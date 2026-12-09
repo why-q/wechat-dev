@@ -134,8 +134,10 @@ class AssetsMigrationTests(unittest.TestCase):
         )
         p_dir = self.seed_assets / "prompts"
         pol_dir = self.seed_assets / "policies"
+        e_dir = self.seed_assets / "eval"
         p_dir.mkdir(parents=True, exist_ok=True)
         pol_dir.mkdir(parents=True, exist_ok=True)
+        e_dir.mkdir(parents=True, exist_ok=True)
         (p_dir / "clarify_question.md").write_text(
             "---\n"
             "id: \"clarify_question\"\n"
@@ -157,6 +159,21 @@ class AssetsMigrationTests(unittest.TestCase):
             "site_name: \"图书馆智能客服\"\n"
             "---\n"
             "站点品牌配置。\n",
+            encoding="utf-8",
+        )
+        (e_dir / "cases.jsonl").write_text(
+            json.dumps(
+                {
+                    "case_id": "seed_eval_001",
+                    "split": "dev",
+                    "category": "filter_guard",
+                    "intent_group": "seed_emergency",
+                    "question": "被困图书馆了",
+                    "expected_action": "emergency",
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
             encoding="utf-8",
         )
 
@@ -323,6 +340,7 @@ class AssetsMigrationTests(unittest.TestCase):
         (self.runtime_root / "filters" / "02-emergency.md").unlink()
         (self.runtime_root / "prompts" / "clarify_question.md").unlink()
         (self.runtime_root / "policies" / "site_branding.md").unlink()
+        (self.runtime_root / "eval" / "cases.jsonl").unlink()
 
         # Re-running migration MUST skip all already-seeded categories and never resurrect deleted files!
         second = migrate_runtime_assets(
@@ -342,6 +360,7 @@ class AssetsMigrationTests(unittest.TestCase):
         self.assertFalse((self.runtime_root / "filters" / "02-emergency.md").exists())
         self.assertFalse((self.runtime_root / "prompts" / "clarify_question.md").exists())
         self.assertFalse((self.runtime_root / "policies" / "site_branding.md").exists())
+        self.assertFalse((self.runtime_root / "eval" / "cases.jsonl").exists())
 
     def test_templates_seed_inherits_sqlite_overrides_preserving_frontmatter(self) -> None:
         self._create_seed_templates_and_filters()
@@ -690,6 +709,7 @@ class AssetsMigrationTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in exported["filters"]), ["01-greetings.md", "02-emergency.md"])
         self.assertEqual(sorted(p.name for p in exported["prompts"]), ["clarify_question.md"])
         self.assertEqual(sorted(p.name for p in exported["policies"]), ["site_branding.md"])
+        self.assertEqual(sorted(p.name for p in exported["eval"]), ["cases.jsonl"])
 
         for cat, paths in exported.items():
             cat_dir = export_dir / cat

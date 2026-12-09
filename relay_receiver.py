@@ -1173,6 +1173,12 @@ async def _lifespan(application: FastAPI):
             if seed_assets_raw
             else (Path(__file__).resolve().parent / "data" / "seed-assets")
         )
+        eval_dir_raw = os.environ.get("SUPPORT_EVAL_DIR", "").strip()
+        eval_dir = (
+            Path(eval_dir_raw)
+            if eval_dir_raw
+            else (db_path.parent / "eval")
+        )
 
         try:
             migration_report = migrate_runtime_assets(
@@ -1184,6 +1190,7 @@ async def _lifespan(application: FastAPI):
                 filters_dir=filters_dir,
                 prompts_dir=prompts_dir,
                 policies_dir=policies_dir,
+                eval_dir=eval_dir,
                 seed_assets_dir=seed_assets_dir if seed_assets_dir.is_dir() else None,
                 db_path=db_path,
             )
@@ -1369,6 +1376,7 @@ async def _lifespan(application: FastAPI):
             staged_dir=articles_dir,
             reload_index_fn=responder.reload_knowledge_index,
         )
+        application.state.eval_dir = eval_dir
         service_monitor = ServiceMonitor(
             support_store,
             pipeline=pipeline,
@@ -1464,6 +1472,7 @@ async def _lifespan(application: FastAPI):
         application.state.relay_store = None
         application.state.rag_promotion_manager = None
         application.state.eval_workspace = None
+        application.state.eval_dir = None
         application.state.templates_dir = None
         application.state.filters_dir = None
         application.state.prompts_dir = None
