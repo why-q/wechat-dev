@@ -90,9 +90,8 @@ rag-poc/.venv/bin/python -m support_backend build-index \
   --index-dir rag-poc/index_v2 \
   --models-config /var/lib/private/wechat-relay/models.json
 
-# 运行时 Markdown 资产迁移与导出 / 自学习词库回写（支持 --help 查看全部子命令）
+# 运行时 Markdown 资产迁移（支持 --help 查看全部子命令）
 rag-poc/.venv/bin/python -m support_backend migrate-assets --dry-run
-rag-poc/.venv/bin/python -m support_backend export-learned-rules --dry-run
 
 # 重启服务并检查健康状态
 sudo systemctl restart wechat-relay.service

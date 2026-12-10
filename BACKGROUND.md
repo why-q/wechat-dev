@@ -46,6 +46,7 @@
 | 2026-12-08 | 完成 6 类硬编码资产全量迁移至统一可写 Markdown 根目录（语料、卡片、10 模板、8 过滤规则、8 LLM 提示词、4 业务策略），升级 `/dashboard/admin/rag` 为 9 页签「知识与规则」资产库；新增 Tier 1b `feedback` 语义路由、全量分级 `route_confidence` 门控与分诊审计/私信纠偏沉淀闭环。 | [knowledge-assets.md](docs/knowledge-assets.md)、[architecture.md](docs/architecture.md)、[dashboard.md](docs/dashboard.md) |
 | 2026-12-09 | 上线馆员向管理员反馈协同页面（`SCHEMA_VERSION = 13`、`/dashboard/staff-feedback`，支持零权限落页、多模态附件与 `getDisplayMedia` 网页录屏、Range `206` 回放与实时通知）；完成馆员使用指南编写与全仓文档清理、去重、对齐及 `humanizer-zh` 润色。 | [dashboard.md](docs/dashboard.md)、[librarian-guide.md](docs/librarian-guide.md) |
 | 2026-12-09 | 统一评测题库为第 7 类动态资产（`eval`）：取消静态/动态/覆盖层三层拆分与隐式缺口顶替，以 `data/seed-assets/eval/cases.jsonl` 作只读种子、`/var/lib/private/wechat-relay/eval/cases.jsonl` 作单一可写运行期真源；支持网页端全量编辑/真删除/导出、CLI/高危过滤规则门控共用及备份恢复 ZIP 校验。 | [knowledge-assets.md](docs/knowledge-assets.md)、[evaluation.md](docs/evaluation.md)、[dashboard.md](docs/dashboard.md) |
+| 2026-12-10 | 移除自学习词条 Markdown 回写 CLI 与页面提示；SQLite 仍为规则真源，运行时直接加载已生效词条。模板删除不级联删除自学习记录，缺失目标仍保留为孤儿并可重新绑定；未改既有删除行为。 | [dashboard.md](docs/dashboard.md) |
 
 ## 参考资料
 

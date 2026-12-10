@@ -12764,7 +12764,6 @@ def create_dashboard_router(
                     notice=learned_notice,
                     base_url="/dashboard/presets",
                     embedded_tab=tab,
-                    show_cli_tip=principal.is_admin,
                     show_markdown_edit_links=principal.is_admin,
                 )
                 if tab == "active":

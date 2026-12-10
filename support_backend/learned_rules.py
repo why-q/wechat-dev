@@ -1,17 +1,14 @@
-"""Feedback-enhancement self-learning routing rules: guardrails, hot-reload matcher, and writeback."""
+"""Feedback-enhancement self-learning routing rules: guardrails and hot-reload matcher."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
-import json
-from pathlib import Path
 import re
 import unicodedata
 from typing import Any
 
-from .assets_migration import resolve_active_presets_dirs
 from .filters import (
     GREETING_REPLY,
     _GREETING_EXACT_TOKENS,
@@ -22,9 +19,7 @@ from .filters import (
 from .presets import (
     PresetCatalog,
     normalize_alias_text,
-    write_dynamic_preset,
 )
-from .shared import atomic_write_text
 
 VALID_LEARNED_TARGET_KINDS = frozenset(
     {"preset", "greeting", "vague_complaint", "unknown", "invalid"}
@@ -517,151 +512,3 @@ def build_target_template_registry(
     return templates
 
 
-def _select_export_alias(rule: LearnedRule) -> str:
-    """Choose the alias text to merge into a `1.*.md` preset, ignoring stale or mismatched raw examples."""
-    raw = " ".join(str(rule.raw_example or "").split()).strip()
-    pattern = " ".join(str(rule.normalized_pattern or "").split()).strip()
-    if (
-        raw
-        and pattern
-        and normalize_learned_pattern(raw) == normalize_learned_pattern(pattern)
-        and normalize_alias_text(raw) == normalize_alias_text(pattern)
-    ):
-        return raw
-    return pattern or raw
-
-
-def export_learned_rules(
-    *,
-    active_rules: Sequence[LearnedRule],
-    static_corpus_dir: Path,
-    target_presets_dir: Path,
-    lexicon_out_path: Path | None = None,
-    dynamic_presets_dir: Path | None = None,
-    min_hits: int = 0,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Write back active learned rules: merge exact preset aliases into `1.*.md` and export others to JSON."""
-    active_static, active_dynamic = resolve_active_presets_dirs(
-        static_corpus_dir,
-        dynamic_presets_dir,
-    )
-    catalog = PresetCatalog.from_corpus_dirs(active_static, active_dynamic)
-    filtered = [
-        r for r in active_rules
-        if r.status == "active" and int(r.hit_count) >= int(min_hits)
-    ]
-
-    alias_owners: dict[str, str] = {}
-    for preset in catalog.presets:
-        for alias in preset.aliases:
-            key = normalize_alias_text(alias)
-            if key:
-                alias_owners[key] = preset.preset_id
-
-    preset_additions: dict[str, list[tuple[LearnedRule, str]]] = {}
-    lexicon_entries: list[dict[str, Any]] = []
-    skipped_missing_preset: list[dict[str, Any]] = []
-    skipped_conflicting_aliases: list[dict[str, Any]] = []
-
-    for rule in filtered:
-        if rule.target_kind == "preset" and rule.match_type == "exact":
-            preset = catalog.get_by_id(rule.target_id)
-            if preset is None:
-                skipped_missing_preset.append(
-                    {"rule_id": rule.rule_id, "target_id": rule.target_id, "pattern": rule.normalized_pattern}
-                )
-                continue
-            preset_additions.setdefault(rule.target_id, []).append((rule, _select_export_alias(rule)))
-        else:
-            lexicon_entries.append(
-                {
-                    "rule_id": rule.rule_id,
-                    "target_kind": rule.target_kind,
-                    "target_id": rule.target_id,
-                    "match_type": rule.match_type,
-                    "pattern": rule.normalized_pattern,
-                    "raw_example": rule.raw_example,
-                    "source": rule.source,
-                    "hit_count": rule.hit_count,
-                }
-            )
-
-    updated_presets: list[dict[str, Any]] = []
-    for preset_id, candidates in sorted(preset_additions.items()):
-        preset = catalog.get_by_id(preset_id)
-        if preset is None:
-            continue
-        merged_aliases = list(preset.aliases)
-        added: list[str] = []
-        for rule, candidate in candidates:
-            cand_norm = normalize_alias_text(candidate)
-            if not cand_norm:
-                continue
-            owner = alias_owners.get(cand_norm)
-            if owner == preset_id:
-                continue
-            if owner is not None:
-                skipped_conflicting_aliases.append(
-                    {
-                        "rule_id": rule.rule_id,
-                        "target_id": preset_id,
-                        "alias": candidate,
-                        "normalized_alias": cand_norm,
-                        "conflict_preset_id": owner,
-                    }
-                )
-                continue
-            alias_owners[cand_norm] = preset_id
-            merged_aliases.append(candidate)
-            added.append(candidate)
-        if not added:
-            continue
-        written_path = ""
-        if not dry_run:
-            path = write_dynamic_preset(
-                target_presets_dir,
-                preset_id=preset.preset_id,
-                title=preset.title,
-                aliases=merged_aliases,
-                applicability=preset.applicability,
-                body=preset.body,
-                file_mode=0o644,
-                dir_mode=0o755,
-            )
-            written_path = str(path)
-        updated_presets.append(
-            {
-                "preset_id": preset.preset_id,
-                "title": preset.title,
-                "added_aliases": added,
-                "path": written_path,
-            }
-        )
-
-    lexicon_written_path = ""
-    if lexicon_out_path is not None and not dry_run:
-        payload = {
-            "version": 1,
-            "rules": sorted(
-                lexicon_entries,
-                key=lambda item: (item["target_kind"], item["match_type"], item["pattern"]),
-            ),
-        }
-        atomic_write_text(
-            lexicon_out_path,
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            mode=0o644,
-            dir_mode=0o755,
-        )
-        lexicon_written_path = str(lexicon_out_path)
-
-    return {
-        "dry_run": dry_run,
-        "total_active_considered": len(filtered),
-        "updated_presets": updated_presets,
-        "lexicon_rules_count": len(lexicon_entries),
-        "lexicon_out_path": lexicon_written_path or (str(lexicon_out_path) if lexicon_out_path else ""),
-        "skipped_missing_preset": skipped_missing_preset,
-        "skipped_conflicting_aliases": skipped_conflicting_aliases,
-    }

@@ -432,21 +432,6 @@ LEARNED_EXTRA_CSS = """
   font-size: 12.5px;
   color: var(--muted);
 }
-.learned-cli-footer {
-  margin: 14px 0 0;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-.learned-cli-footer code {
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--surface-tint);
-  border: 1px solid var(--rule);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
-}
 @media (max-width: 640px) {
   .learned-toolbar {
     align-items: stretch;
@@ -854,7 +839,6 @@ def render_learned_rules_page(
     notice: tuple[str, str] | None = None,
     base_url: str = "/dashboard/presets",
     embedded_tab: str = "",
-    show_cli_tip: bool = True,
     show_markdown_edit_links: bool = True,
 ) -> str:
     """Render the body HTML for templates + learned lexicon management (zero duplicate tab bars)."""
@@ -1076,13 +1060,5 @@ def render_learned_rules_page(
                 "</section></div>"
             )
 
-    cli_tip = (
-        '<p class="learned-cli-footer">'
-        "回写命令：<code>python -m support_backend export-learned-rules --dry-run</code>"
-        "（可将已生效 1.* 词条同步回写至模板 <code>aliases</code> 与词库 JSON）"
-        "</p>"
-        if show_cli_tip
-        else ""
-    )
 
-    return f"{notice_html}{metric_html}{toolbar_html}{body_html}{cli_tip}"
+    return f"{notice_html}{metric_html}{toolbar_html}{body_html}"

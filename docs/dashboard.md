@@ -35,7 +35,7 @@
 
 - **模板草稿生成与双审热重载**：支持新建（`create`）或并入已有同类模板（`merge` 展示 Diff）。发布前依次通过确定性护栏（别名冲突、单字泛化词、隐私/个案措辞）与独立 AI 终审，以 `asyncio.Lock` 与乐观锁防并发覆盖；通过后原子写入 `SUPPORT_DYNAMIC_PRESETS_DIR` 并即刻热刷新运行态。
 - **修改补充说明（`revision_note`）**：编辑待审草稿可填最多 1000 字的「修改补充说明」，保存与终审时作为 `editor_revision_note` 传给 AI 终审说明口径变更或删改原因，防止因前后差异反复驳回；该说明不写入对外 `1.*.md`，也不豁免正文隐私与安全红线，并在已发布/已驳回页签保留审计。
-- **自学习词库管理（`/dashboard/admin/learned-rules` → 重定向至 `/dashboard/presets?tab=active|learned`）**：支持按目标模板或规则流查看候选池、已生效规则、已停用与已拉黑规则，人工一键批准/拉黑/停用、手工新增精确词或全句锚定正则（`^...$`，审批前强制跑确定性评测回归门控）；支持 `python -m support_backend export-learned-rules` 将已生效规则回写 `1.*.md` `aliases` 与词库 JSON。
+- **自学习词库管理（`/dashboard/admin/learned-rules` → 重定向至 `/dashboard/presets?tab=active|learned`）**：支持按目标模板或规则流查看候选池、已生效规则、已停用与已拉黑规则，人工一键批准/拉黑/停用、手工新增精确词或全句锚定正则（`^...$`，审批前强制跑确定性评测回归门控）；自学习词条及状态保存在 SQLite，运行时直接加载已生效规则参与路由；模板 Markdown `aliases` 与自学习词库保持独立，不做规则回写。
 - 其他 6 类动态 Markdown 资产管理见 [知识与规则资产库](knowledge-assets.md)（`/dashboard/admin/rag`）。
 
 ## 4. 浏览器桌面通知与分级提醒（`notifications.py`）

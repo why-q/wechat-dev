@@ -31,7 +31,6 @@ from .eval_schema import (
 )
 from .filter_rules import FilterRuleCatalog
 from .knowledge import main as knowledge_main
-from .learned_rules import export_learned_rules
 from .llm_client import UnifiedModelRouter
 from .model_config import ModelRegistry
 from .obsidian_cleaner import main as obsidian_cleaner_main
@@ -284,91 +283,6 @@ def _export_presets_cli(argv: list[str]) -> int:
     return 0
 
 
-def _export_learned_rules_cli(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(
-        prog="python -m support_backend export-learned-rules",
-        description="Write back active learned routing rules into 1.*.md preset aliases and lexicon JSON.",
-    )
-    parser.add_argument(
-        "--db",
-        type=Path,
-        default=Path("/var/lib/private/wechat-relay/library-support.db"),
-        help="Support SQLite database path",
-    )
-    parser.add_argument(
-        "--static-corpus",
-        type=Path,
-        default=Path("rag-poc/corpus"),
-        help="Static corpus directory containing baseline 1.*.md files",
-    )
-    parser.add_argument(
-        "--dynamic-presets",
-        type=Path,
-        default=None,
-        help="Optional runtime dynamic presets overlay directory",
-    )
-    parser.add_argument(
-        "--to-presets",
-        type=Path,
-        default=Path("rag-poc/corpus"),
-        help="Target directory to write merged 1.*.md preset files",
-    )
-    parser.add_argument(
-        "--lexicon-out",
-        type=Path,
-        default=Path("data/learned-lexicon.json"),
-        help="Output JSON path for non-preset and regex learned rules",
-    )
-    parser.add_argument(
-        "--min-hits",
-        type=int,
-        default=0,
-        help="Only export active rules with at least this many runtime hits",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Preview writeback changes without modifying any files",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print machine-readable JSON summary",
-    )
-    args = parser.parse_args(argv)
-    if not args.db.is_file():
-        print(f"Database not found: {args.db}", file=sys.stderr)
-        return 1
-
-    store = SupportStore(args.db)
-    try:
-        active_rules = store.list_active_learned_rules()
-    finally:
-        store.close()
-
-    report = export_learned_rules(
-        active_rules=active_rules,
-        static_corpus_dir=args.static_corpus,
-        dynamic_presets_dir=args.dynamic_presets,
-        target_presets_dir=args.to_presets,
-        lexicon_out_path=args.lexicon_out,
-        min_hits=args.min_hits,
-        dry_run=args.dry_run,
-    )
-    if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-    else:
-        mode_tag = "[DRY-RUN] " if args.dry_run else ""
-        print(
-            f"{mode_tag}Considered {report['total_active_considered']} active learned rule(s): "
-            f"{len(report['updated_presets'])} preset(s) updated, "
-            f"{report['lexicon_rules_count']} lexicon rule(s) exported."
-        )
-        for item in report["updated_presets"]:
-            print(f"  - {item['preset_id']} (+{len(item['added_aliases'])}): {', '.join(item['added_aliases'])}")
-        if report["lexicon_out_path"]:
-            print(f"  - lexicon: {report['lexicon_out_path']}")
-    return 0
 
 
 def _eval_cli(argv: list[str]) -> int:
@@ -693,7 +607,6 @@ commands:
   export-presets         Export runtime dynamic presets to Git corpus directory
   migrate-assets         Idempotently seed runtime assets (corpus/presets/templates/filters/prompts/policies/eval)
   export-assets          Export runtime assets cleanly to a target directory
-  export-learned-rules   Write back active learned routing rules to 1.*.md aliases & lexicon JSON
   clean-obsidian         Clean Obsidian clipper markdown files into corpus format
   export-eval-candidates Export evaluation candidate cases from the support database
 
@@ -711,8 +624,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args[0] == "export-presets":
         return _export_presets_cli(args[1:])
-    if args[0] == "export-learned-rules":
-        return _export_learned_rules_cli(args[1:])
     if args[0] == "export-corpus":
         return _export_corpus_cli(args[1:])
     if args[0] == "migrate-assets":
