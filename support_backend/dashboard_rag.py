@@ -93,8 +93,6 @@ from .prompts import (
 )
 from .shared import atomic_write_text, escape_html, render_notice_html
 from .templates import (
-    MAX_AI_DISCLOSURE_BODY_BYTES,
-    MAX_TEMPLATE_BODY_BYTES,
     REQUIRED_SYSTEM_TEMPLATE_IDS,
     SYSTEM_TEMPLATE_MAP,
     TemplateCatalog,
@@ -102,6 +100,7 @@ from .templates import (
     TemplateLoadError,
     TemplateMarkdownValidation,
     render_template_markdown,
+    template_body_byte_limit,
     validate_template_markdown,
 )
 
@@ -4363,7 +4362,7 @@ def render_admin_rag_page(
                 f"{desc_span}"
                 "</div>"
                 '<div class="rag-row-actions">'
-                f'<span class="rag-tab-count">{body_bytes:,} / {MAX_TEMPLATE_BODY_BYTES} B</span>'
+                f'<span class="rag-tab-count">{body_bytes:,} / {template_body_byte_limit(doc.template_id)} B</span>'
                 f"{edit_btn}{reset_form}{delete_form}"
                 "</div>"
                 "</div>"
@@ -5427,7 +5426,7 @@ def render_template_markdown_editor_page(
     back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
     tpl_id = "" if is_create else template.template_id
     is_system = (not is_create) and (not template.is_custom)
-    body_limit = MAX_AI_DISCLOSURE_BODY_BYTES if tpl_id == "ai_disclosure" else MAX_TEMPLATE_BODY_BYTES
+    body_limit = template_body_byte_limit(tpl_id)
 
     validation_html = ""
     if validation is not None:

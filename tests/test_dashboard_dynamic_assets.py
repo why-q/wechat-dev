@@ -599,6 +599,15 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
             "GET", "/dashboard/admin/rag", query="tab=templates", headers=self.admin_auth
         )
         self.assertIn("AI 答复提示", tab.text)
+        for template_id, limit in (("ai_disclosure", 600), ("greeting", 1800)):
+            card = re.search(
+                rf'<article class="rag-doc-row">(?:(?!</article>).)*?title="{template_id}"'
+                r'(?:(?!</article>).)*?</article>',
+                tab.text,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(card, template_id)
+            self.assertRegex(card.group(), rf'\b[\d,]+ / {limit} B')
         editor = self.client.https_request(
             "GET", "/dashboard/admin/rag/templates/edit",
             query="template_id=ai_disclosure&tab=templates", headers=self.admin_auth,
@@ -629,7 +638,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertEqual(greeting_path.read_text(encoding="utf-8"), greeting_before)
 
     def test_fixed_templates_crud_protection_reset_and_presets_sync(self) -> None:
-        # Fixed templates tab renders all 10 system slots and NEVER shows delete button for system slots.
+        # Fixed templates tab renders system slots without delete buttons.
         tab_resp = self.client.https_request(
             "GET", "/dashboard/admin/rag", query="tab=templates", headers=self.admin_auth
         )

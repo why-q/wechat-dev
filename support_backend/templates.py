@@ -157,6 +157,10 @@ MAX_TEMPLATE_BODY_BYTES = 1800
 MAX_AI_DISCLOSURE_BODY_BYTES = 600
 MAX_TEMPLATE_FILE_BYTES = 64 * 1024
 
+def template_body_byte_limit(template_id: str) -> int:
+    return MAX_AI_DISCLOSURE_BODY_BYTES if template_id == "ai_disclosure" else MAX_TEMPLATE_BODY_BYTES
+
+
 _TEMPLATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 _FRONTMATTER_RE = re.compile(
     r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)?---[ \t]*(?:\r?\n|\Z)",
@@ -536,7 +540,7 @@ def validate_template_markdown(
     if not body:
         errors.append("模板正文不能为空")
     else:
-        body_limit = MAX_AI_DISCLOSURE_BODY_BYTES if template_id == "ai_disclosure" else MAX_TEMPLATE_BODY_BYTES
+        body_limit = template_body_byte_limit(template_id)
         if body_utf8_bytes > body_limit:
             errors.append(
                 f"模板正文超出上限（当前 {body_utf8_bytes} 字节，上限 {body_limit} UTF-8 字节）"
@@ -575,7 +579,7 @@ def _build_system_fallback_doc(
             clean_override = _normalize_newlines(raw_override).strip()
             if clean_override and (
                 spec.template_id != "ai_disclosure"
-                or len(clean_override.encode("utf-8")) <= MAX_AI_DISCLOSURE_BODY_BYTES
+                or len(clean_override.encode("utf-8")) <= template_body_byte_limit(spec.template_id)
             ):
                 effective_body = clean_override
     raw_markdown = render_template_markdown(
