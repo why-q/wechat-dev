@@ -102,6 +102,9 @@ class DashboardRouteTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.store = SupportStore(Path(self.tempdir.name) / "support.sqlite")
+        self.store.create_dashboard_user(
+            username="librarian", password="librarian-test-password", department="circulation"
+        )
         self.pipeline = SupportPipeline(self.store)
         self.app = FastAPI()
         self.app.include_router(

@@ -99,6 +99,9 @@ class _BaseMultimodalRouteTestCase(unittest.TestCase):
         self.root = Path(self.tempdir.name)
         self.now = [1_750_000_000.0]
         self.store = SupportStore(self.root / "support.sqlite", clock=lambda: self.now[0])
+        self.store.create_dashboard_user(
+            username="librarian", password="librarian-test-password", department="circulation"
+        )
         self.sent_texts: list[tuple[str, str]] = []
         self.sent_images: list[tuple[str, bytes, str, str]] = []
         self.text_ok = True
@@ -198,10 +201,12 @@ class _BaseMultimodalRouteTestCase(unittest.TestCase):
 
 class MediaServingRouteTests(_BaseMultimodalRouteTestCase):
     def test_media_endpoint_auth_cross_site_validation_and_serving(self) -> None:
+        case_id, _ = self._seed_reader_case_and_event()
         stored_png = self.store.media_store.save_bytes(_PNG_BYTES)
         att_id = self.store.create_outbound_image_attachment(
             account_id="gh_lib",
             reader_id="o_mm_reader_1",
+            case_id=case_id,
             mime_type=stored_png.mime_type,
             byte_size=stored_png.byte_size,
             storage_name=stored_png.storage_name,
@@ -299,7 +304,7 @@ class MediaServingRouteTests(_BaseMultimodalRouteTestCase):
         self.assertEqual(ok_lib.content, _PNG_BYTES)
         self.assertEqual(ok_lib.headers["content-type"], "image/png")
         self.assertEqual(ok_lib.headers["x-content-type-options"], "nosniff")
-        self.assertEqual(ok_lib.headers["cache-control"], "private, max-age=300")
+        self.assertEqual(ok_lib.headers["cache-control"], "private, no-store")
         self.assertEqual(ok_lib.headers["content-disposition"], "inline")
 
         # 6) Authenticated admin also allowed, WebP inbound raster served cleanly

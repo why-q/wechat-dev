@@ -601,6 +601,9 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
         self.root = Path(self.tempdir.name)
         self.now = 1_800_000_000.0
         self.store = SupportStore(self.root / "routes.db", clock=lambda: self.now)
+        self.store.create_dashboard_user(
+            username="librarian", password="librarian-test-password", department="circulation"
+        )
         self.pipeline = SupportPipeline(self.store)
         self.app = FastAPI()
         self.app.state.support_pipeline = self.pipeline
@@ -721,6 +724,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
             password="viewer-password",
             role="librarian",
             permissions=(PERM_VIEW_WORKBENCH,),
+            department="circulation",
         )
         denied = self.client.request(
             "POST",
