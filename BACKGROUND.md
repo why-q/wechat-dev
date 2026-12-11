@@ -49,6 +49,7 @@
 | 2026-12-10 | 移除自学习词条 Markdown 回写 CLI 与页面提示；SQLite 仍为规则真源，运行时直接加载已生效词条。模板删除不级联删除自学习记录，缺失目标仍保留为孤儿并可重新绑定；未改既有删除行为。 | [dashboard.md](docs/dashboard.md) |
 | 2026-12-11 | Tier 2 回复披露 AI 生成并提供「反馈：具体问题」反馈口令，提示文案可在固定模板中编辑；「人工」直转 `staff_todo`，开放工单后续消息不再重复回执，且抢占未完成 AI 批次。 | [architecture.md](docs/architecture.md) |
 | 2026-12-11 | **方案讨论/待确认**：记录流通部首接、校区分队、部门流转及校区知识范围方案；AI 已答消息是否进入人工待办仍待用户确认，尚未实现或上线。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md) |
+| 2026-12-11 | **方案修订**：用户确定校区只作事项标签，不按校区分队列；流通部可查 AI 已答私信且不自动生成待办。新版取代上一行的校区分队及待确认提案，具体流转和权限边界仍属拟议，尚未实现或上线。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md) |
 
 ## 参考资料
 
