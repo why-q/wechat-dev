@@ -3471,6 +3471,7 @@ class SupportStore:
         reply_content: str = "",
         *,
         operator_username: str = "",
+        expected_department: str | None = None,
         now_epoch: float | None = None,
         attachment_id: int | None = None,
     ) -> bool:
@@ -3480,7 +3481,10 @@ class SupportStore:
             text = "[图片回复]"
         if not text:
             return False
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if expected_department is not None and not self.can_access_case(case_id, expected_department):
+                return False
             row = self._conn.execute(
                 "SELECT case_id, status FROM staff_cases WHERE case_id = ?", (case_id,)
             ).fetchone()
@@ -3864,9 +3868,14 @@ class SupportStore:
                 "restored_case_id": restored_case_id,
             }
 
-    def clear_inbox_event_ignored(self, event_seq: int) -> bool:
+    def clear_inbox_event_ignored(self, event_seq: int, *, expected_department: str | None = None) -> bool:
         """Clear ignored flag on a single inbox event (e.g. when staff replies directly)."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if expected_department is not None and not self.can_access_inbox_event(
+                event_seq, expected_department, write=True
+            ):
+                return False
             with self._conn:
                 cur = self._conn.execute(
                     """
@@ -7402,10 +7411,16 @@ class SupportStore:
         seq: int,
         *,
         operator_username: str = "",
+        expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Convert an inbound text event into a `feedback_records` row idempotently (no PII returned)."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if expected_department is not None and not self.can_access_inbox_event(
+                seq, expected_department, write=True
+            ):
+                return None
             row = self._conn.execute(
                 """
                 SELECT seq, account_id, reader_id, msg_type, content, filter_category, feedback_id, batch_id
@@ -7564,10 +7579,16 @@ class SupportStore:
         seq: int,
         *,
         operator_username: str = "",
+        expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Create (or restore) an open `staff_todo` case for an inbound text event."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if expected_department is not None and not self.can_access_inbox_event(
+                seq, expected_department, write=True
+            ):
+                return None
             row = self._conn.execute(
                 """
                 SELECT seq, account_id, reader_id, msg_type, content, filter_category, batch_id, staff_case_id
@@ -7587,7 +7608,10 @@ class SupportStore:
                 return None
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
-            existing_case_id = int(row["staff_case_id"]) if row["staff_case_id"] is not None else None
+            case_ids = self._event_case_ids_locked(int(seq))
+            if len(case_ids) > 1:
+                return None
+            existing_case_id = case_ids[0] if case_ids else None
             with self._conn:
                 if existing_case_id is not None:
                     self._conn.execute(
@@ -7613,6 +7637,9 @@ class SupportStore:
                         "already_existed": True,
                     }
                 batch_id = int(row["batch_id"]) if row["batch_id"] is not None else None
+                if batch_id is not None:
+                    _, batch_text = self._ordered_batch_texts_locked(batch_id)
+                    content = batch_text or content
                 case_id = self._create_staff_case_locked(
                     account_id=str(row["account_id"] or "default"),
                     reader_id=str(row["reader_id"]),
@@ -7624,6 +7651,15 @@ class SupportStore:
                     now_val=now_val,
                     now_utc=now_utc,
                 )
+                if batch_id is not None:
+                    self._conn.execute(
+                        """UPDATE merge_batches
+                           SET status = 'flushed', route_stage = 'staff_case_appended',
+                               merged_text = ?, flushed_at_epoch = ?, generation = generation + 1
+                           WHERE batch_id = ? AND (status IN ('open', 'processing', 'queued')
+                               OR (status = 'flushed' AND route_stage = 'ready_for_triage'))""",
+                        (content, now_val, batch_id),
+                    )
                 self._conn.execute(
                     "UPDATE inbound_events SET ignored_at_epoch = NULL, ignored_by = '' WHERE seq = ?",
                     (int(seq),),
@@ -8784,6 +8820,8 @@ class SupportStore:
             ).fetchall()}
             if row["case_id"] is not None:
                 case_ids.add(int(row["case_id"]))
+            if row["event_seq"] is not None:
+                case_ids.update(self._event_case_ids_locked(int(row["event_seq"])))
             if case_ids:
                 return all(self.can_access_case(case_id, department) for case_id in case_ids)
             return department == "circulation" and row["event_seq"] is not None
