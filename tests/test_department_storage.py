@@ -35,6 +35,8 @@ class DepartmentStorageTests(unittest.TestCase):
         self.assertIsNone(self.store.transfer_staff_case(case.case_id, expected_department="technology", target_department="circulation", actor="bob"))
         self.assertIsNotNone(self.store.transfer_staff_case(case.case_id, expected_department="technology", target_department="circulation", actor="bob", reason="需要进一步核实"))
         self.assertEqual(self.store.get_staff_case_with_messages(case.case_id)["status"], "open")
+        self.assertEqual([msg["content"] for msg in self.store.get_staff_case_with_messages(case.case_id)["messages"]], ["问题"])
+        self.assertEqual(self.store.get_latest_active_staff_case("library", "reader")["recent_messages_text"], "问题")
         records = self.store._conn.execute("SELECT from_department, to_department, actor, reason FROM staff_case_transfers ORDER BY transfer_id").fetchall()
         self.assertEqual([tuple(row) for row in records], [("circulation", "technology", "alice", ""), ("technology", "circulation", "bob", "需要进一步核实")])
 

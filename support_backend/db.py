@@ -2274,7 +2274,7 @@ class SupportStore:
         rows = self._conn.execute(
             """
             SELECT content FROM staff_case_messages
-            WHERE case_id = ?
+            WHERE case_id = ? AND sender_role <> 'transfer'
             ORDER BY item_id DESC
             LIMIT ?
             """,
@@ -3146,7 +3146,7 @@ class SupportStore:
                     """
                     SELECT sender_role, content
                     FROM staff_case_messages
-                    WHERE case_id = ?
+                    WHERE case_id = ? AND sender_role <> 'transfer'
                     ORDER BY item_id DESC
                     LIMIT ?
                     """,
@@ -5369,7 +5369,7 @@ class SupportStore:
                 SELECT case_id, item_id, batch_id, event_seq, sender_role, content,
                        operator_username, attachment_id, link_meta_json, created_at_utc
                 FROM staff_case_messages
-                WHERE case_id IN ({placeholders})
+                WHERE case_id IN ({placeholders}) AND sender_role <> 'transfer'
                 ORDER BY item_id ASC
                 """,
                 case_ids,
@@ -5415,7 +5415,7 @@ class SupportStore:
                 SELECT item_id, batch_id, event_seq, sender_role, content,
                        operator_username, attachment_id, link_meta_json, created_at_utc
                 FROM staff_case_messages
-                WHERE case_id = ?
+                WHERE case_id = ? AND sender_role <> 'transfer'
                 ORDER BY item_id ASC
                 """,
                 (int(case_id),),
@@ -7876,7 +7876,7 @@ class SupportStore:
                     SELECT case_id, sender_role, content, operator_username, created_at_epoch,
                            attachment_id, link_meta_json
                     FROM staff_case_messages
-                    WHERE case_id IN ({placeholders})
+                    WHERE case_id IN ({placeholders}) AND sender_role <> 'transfer'
                     ORDER BY item_id ASC
                     """,
                     msg_case_ids,
