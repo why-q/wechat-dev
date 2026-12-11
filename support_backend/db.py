@@ -494,7 +494,7 @@ class SupportStore:
         self._clock = clock
         self._same_case_matcher = same_case_matcher
         self._filter_rules_getter: Callable[[], Any] | None = filter_rules_getter
-        self._campus_reply_parser: Callable[[str, str | None], str | None] | None = None
+        self._campus_reply_parser: Callable[[str, str | None, str], str | None] | None = None
         self._lock = threading.RLock()
         self._wal_perms_checked = False
         self._maintenance_epoch: int = 0
@@ -517,7 +517,7 @@ class SupportStore:
         with self._lock:
             self._filter_rules_getter = getter
 
-    def set_campus_reply_parser(self, parser: Callable[[str, str | None], str | None] | None) -> None:
+    def set_campus_reply_parser(self, parser: Callable[[str, str | None, str], str | None] | None) -> None:
         """Set the parser for short, unambiguous campus follow-ups."""
         with self._lock:
             self._campus_reply_parser = parser
@@ -1220,7 +1220,7 @@ class SupportStore:
                     (campus_case := self._recent_campus_case_locked(account_id, reader_id, now_epoch, 1800, before_seq=seq))
                     is not None
                 ) and (
-                    (campus := self._campus_reply_parser(content_raw, campus_case["campus"]))
+                    (campus := self._campus_reply_parser(content_raw, campus_case["campus"], str(campus_case["summary"])))
                     in ("sangpushan", "east_coast")
                 ):
                     staff_case_id = int(campus_case["case_id"])

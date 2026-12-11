@@ -25,7 +25,7 @@ class CampusStorageTests(unittest.TestCase):
         self.assertIsNone(case.campus)
         self.assertIsNone(case.campus_asked_at_epoch)
         self.store.set_campus_reply_parser(
-            lambda text, existing: {"桑浦山三楼": "sangpushan", "更正东海岸": "east_coast"}.get(text)
+            lambda text, existing, summary: {"桑浦山三楼": "sangpushan", "更正东海岸": "east_coast"}.get(text)
         )
         for number, (text, campus) in enumerate((("桑浦山三楼", "sangpushan"), ("更正东海岸", "east_coast"))):
             self.now += 1
@@ -56,7 +56,7 @@ class CampusStorageTests(unittest.TestCase):
 
     def test_new_unlinked_topic_blocks_old_campus_followup(self):
         case = self.store.create_campus_case(account_id="library", reader_id="reader", summary="太热")
-        self.store.set_campus_reply_parser(lambda text, existing: "east_coast" if text == "东海岸" else None)
+        self.store.set_campus_reply_parser(lambda text, existing, summary: "east_coast" if text == "东海岸" else None)
         for number, text in enumerate(("开馆时间是什么时候？", "东海岸")):
             self.now += 1
             result = self.store.ingest_event(
