@@ -488,6 +488,7 @@ class SupportStore:
         self._clock = clock
         self._same_case_matcher = same_case_matcher
         self._filter_rules_getter: Callable[[], Any] | None = filter_rules_getter
+        self._campus_reply_parser: Callable[[str], str | None] | None = None
         self._lock = threading.RLock()
         self._wal_perms_checked = False
         self._maintenance_epoch: int = 0
@@ -509,6 +510,11 @@ class SupportStore:
         """Attach or clear a zero-arg callable returning the live FilterRuleCatalog."""
         with self._lock:
             self._filter_rules_getter = getter
+
+    def set_campus_reply_parser(self, parser: Callable[[str], str | None] | None) -> None:
+        """Set the parser for short, unambiguous campus follow-ups."""
+        with self._lock:
+            self._campus_reply_parser = parser
 
     def _get_filter_rule_catalog(self) -> Any:
         getter = self._filter_rules_getter
@@ -587,6 +593,10 @@ class SupportStore:
                 str(row["name"])
                 for row in self._conn.execute("PRAGMA table_info(inbound_events)").fetchall()
             }
+            user_cols = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(dashboard_users)").fetchall()
+            }
             preset_draft_cols = {
                 str(row["name"])
                 for row in self._conn.execute("PRAGMA table_info(preset_drafts)").fetchall()
@@ -608,6 +618,16 @@ class SupportStore:
                     self._conn.execute(
                         "ALTER TABLE staff_cases ADD COLUMN closed_by TEXT NOT NULL DEFAULT ''"
                     )
+                for column, definition in (
+                    ("department", "TEXT NOT NULL DEFAULT 'circulation'"),
+                    ("campus", "TEXT"),
+                    ("needs_campus", "INTEGER NOT NULL DEFAULT 0"),
+                    ("campus_asked_at_epoch", "REAL"),
+                ):
+                    if column not in staff_cases_cols:
+                        self._conn.execute(f"ALTER TABLE staff_cases ADD COLUMN {column} {definition}")
+                if "department" not in user_cols:
+                    self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN department TEXT")
                 if "operator_username" not in case_msg_cols:
                     self._conn.execute(
                         "ALTER TABLE staff_case_messages ADD COLUMN operator_username TEXT NOT NULL DEFAULT ''"
@@ -774,6 +794,10 @@ class SupportStore:
             closed_at_utc=row["closed_at_utc"],
             resolution_note=str(row["resolution_note"]),
             closed_by=closed_by,
+            department=str(row["department"]),
+            campus=row["campus"],
+            needs_campus=bool(row["needs_campus"]),
+            campus_asked_at_epoch=row["campus_asked_at_epoch"],
         )
 
     def ingest_event(
@@ -1184,6 +1208,29 @@ class SupportStore:
                         category="human_request",
                         reason="explicit_human_followup",
                         normalized_text=decision.normalized_text,
+                    )
+
+                elif decision.category == "question" and reader_id and self._campus_reply_parser and (
+                    (campus := self._campus_reply_parser(content_raw)) in ("sangpushan", "east_coast")
+                ) and (
+                    (campus_case := self._recent_campus_case_locked(account_id, reader_id, now_epoch, 1800))
+                    is not None
+                ):
+                    staff_case_id = int(campus_case["case_id"])
+                    self._append_followup_to_staff_case_locked(
+                        staff_case_id, merged_text=content_raw, source_event_seq=seq,
+                        now_epoch=now_epoch, now_utc=now_utc,
+                    )
+                    self._conn.execute(
+                        "UPDATE staff_cases SET campus = ? WHERE case_id = ?",
+                        (campus, staff_case_id),
+                    )
+                    effective_decision = FilterDecision(
+                        category="question", reason="campus_followup",
+                        normalized_text=decision.normalized_text,
+                    )
+                    self._conn.execute(
+                        "UPDATE inbound_events SET filter_reason = 'campus_followup' WHERE seq = ?", (seq,)
                     )
 
                 elif decision.category == "question" and reader_id:
@@ -2899,6 +2946,132 @@ class SupportStore:
             row = self._conn.execute("SELECT * FROM staff_cases WHERE case_id = ?", (case_id,)).fetchone()
             assert row is not None
             return self._row_to_case(row)
+
+    def create_campus_case(
+        self, *, account_id: str, reader_id: str, summary: str,
+        latest_message: str = "", source_batch_id: int | None = None,
+        source_event_seq: int | None = None, campus: str | None = None,
+        needs_campus: bool = True, expected_generation: int | None = None,
+        now_epoch: float | None = None,
+    ) -> StaffCaseSnapshot | None:
+        """Create and link a campus case only while its source is still available."""
+        if campus not in (None, "sangpushan", "east_coast") or not reader_id:
+            raise ValueError("invalid campus case")
+        account_id = account_id or "default"
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self._find_open_explicit_handoff_case_locked(account_id, reader_id) is not None:
+                return None
+            if source_batch_id is not None:
+                batch = self._conn.execute(
+                    "SELECT * FROM merge_batches WHERE batch_id = ?", (source_batch_id,)
+                ).fetchone()
+                if (
+                    batch is None or batch["account_id"] != account_id or batch["reader_id"] != reader_id
+                    or batch["status"] != "flushed" or batch["route_stage"] != "ready_for_triage"
+                    or batch["staff_case_id"] is not None
+                    or (expected_generation is not None and batch["generation"] != expected_generation)
+                ):
+                    return None
+            if source_event_seq is not None:
+                event = self._conn.execute(
+                    "SELECT account_id, reader_id, batch_id, staff_case_id FROM inbound_events WHERE seq = ?",
+                    (source_event_seq,),
+                ).fetchone()
+                if (
+                    event is None or event["account_id"] != account_id or event["reader_id"] != reader_id
+                    or event["staff_case_id"] is not None
+                    or (source_batch_id is not None and event["batch_id"] != source_batch_id)
+                ):
+                    return None
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            case_id = self._create_staff_case_locked(
+                account_id=account_id, reader_id=reader_id, summary=summary,
+                latest_message=latest_message, source_batch_id=source_batch_id,
+                source_event_seq=source_event_seq, now_val=now_val, now_utc=_utc_iso(now_val),
+            )
+            self._conn.execute(
+                "UPDATE staff_cases SET campus = ?, needs_campus = ? WHERE case_id = ?",
+                (campus, int(needs_campus), case_id),
+            )
+            row = self._conn.execute("SELECT * FROM staff_cases WHERE case_id = ?", (case_id,)).fetchone()
+            return self._row_to_case(row)
+
+    def _recent_campus_case_locked(
+        self, account_id: str, reader_id: str, now_epoch: float, window_seconds: float,
+    ) -> sqlite3.Row | None:
+        row = self._conn.execute(
+            """SELECT * FROM staff_cases
+               WHERE account_id = ? AND reader_id = ? AND status IN ('open', 'replied')
+                 AND updated_at_epoch >= ? AND updated_at_epoch <= ?
+               ORDER BY updated_at_epoch DESC, case_id DESC LIMIT 1""",
+            (account_id or "default", reader_id, now_epoch - window_seconds, now_epoch),
+        ).fetchone()
+        return row if row is not None and row["needs_campus"] else None
+
+    def get_recent_campus_case(
+        self, account_id: str, reader_id: str, *, now_epoch: float | None = None,
+        window_seconds: float = 1800,
+    ) -> dict[str, Any] | None:
+        """Return the latest relevant case, including an already specified campus."""
+        with self._lock:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            row = self._recent_campus_case_locked(account_id, reader_id, now_val, window_seconds)
+            return self._row_to_case(row).to_dict() if row is not None else None
+
+    def mark_campus_question_sent(self, case_id: int, *, now_epoch: float | None = None) -> bool:
+        """Record a campus question only after the caller confirms live delivery."""
+        with self._lock, self._conn:
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            cursor = self._conn.execute(
+                """UPDATE staff_cases SET campus_asked_at_epoch = ?
+                   WHERE case_id = ? AND needs_campus = 1 AND campus IS NULL
+                     AND campus_asked_at_epoch IS NULL AND status IN ('open', 'replied')""",
+                (now_val, case_id),
+            )
+            return cursor.rowcount == 1
+
+    def append_campus_followup(
+        self, case_id: int, *, account_id: str, reader_id: str, merged_text: str,
+        campus: str, source_batch_id: int | None = None, source_event_seq: int | None = None,
+        now_epoch: float | None = None,
+    ) -> StaffCaseSnapshot | None:
+        """Attach a reader's campus correction to its original case atomically."""
+        if campus not in ("sangpushan", "east_coast") or not merged_text.strip():
+            return None
+        account_id = account_id or "default"
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            row = self._recent_campus_case_locked(account_id, reader_id, now_val, 1800)
+            if row is None or row["case_id"] != case_id:
+                return None
+            if source_batch_id is not None:
+                batch = self._conn.execute(
+                    "SELECT account_id, reader_id, staff_case_id FROM merge_batches WHERE batch_id = ?",
+                    (source_batch_id,),
+                ).fetchone()
+                if (batch is None or batch["account_id"] != account_id or batch["reader_id"] != reader_id
+                    or batch["staff_case_id"] not in (None, case_id)):
+                    return None
+            if source_event_seq is not None:
+                event = self._conn.execute(
+                    "SELECT account_id, reader_id, batch_id, staff_case_id FROM inbound_events WHERE seq = ?",
+                    (source_event_seq,),
+                ).fetchone()
+                if (event is None or event["account_id"] != account_id or event["reader_id"] != reader_id
+                    or event["staff_case_id"] not in (None, case_id)
+                    or (source_batch_id is not None and event["batch_id"] != source_batch_id)):
+                    return None
+                if event["staff_case_id"] == case_id:
+                    return self._row_to_case(row)
+            self._append_followup_to_staff_case_locked(
+                case_id, merged_text=merged_text, source_batch_id=source_batch_id,
+                source_event_seq=source_event_seq, now_epoch=now_val, now_utc=_utc_iso(now_val),
+            )
+            self._conn.execute("UPDATE staff_cases SET campus = ? WHERE case_id = ?", (campus, case_id))
+            updated = self._conn.execute("SELECT * FROM staff_cases WHERE case_id = ?", (case_id,)).fetchone()
+            return self._row_to_case(updated)
 
     def get_latest_active_staff_case(
         self,

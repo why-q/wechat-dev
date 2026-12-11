@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -63,6 +63,10 @@ class StaffCaseSnapshot:
     closed_at_utc: str | None = None
     resolution_note: str = ""
     closed_by: str = ""
+    department: str = "circulation"
+    campus: str | None = None
+    needs_campus: bool = False
+    campus_asked_at_epoch: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +83,10 @@ class StaffCaseSnapshot:
             "closed_at_utc": self.closed_at_utc,
             "resolution_note": self.resolution_note,
             "closed_by": self.closed_by,
+            "department": self.department,
+            "campus": self.campus,
+            "needs_campus": self.needs_campus,
+            "campus_asked_at_epoch": self.campus_asked_at_epoch,
         }
 
 
@@ -354,7 +362,11 @@ CREATE TABLE IF NOT EXISTS staff_cases (
     updated_at_utc TEXT NOT NULL,
     closed_at_utc TEXT,
     resolution_note TEXT NOT NULL DEFAULT '',
-    closed_by TEXT NOT NULL DEFAULT ''
+    closed_by TEXT NOT NULL DEFAULT '',
+    department TEXT NOT NULL DEFAULT 'circulation',
+    campus TEXT,
+    needs_campus INTEGER NOT NULL DEFAULT 0,
+    campus_asked_at_epoch REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_staff_cases_open_reader
@@ -613,7 +625,8 @@ CREATE TABLE IF NOT EXISTS dashboard_users (
     created_at_utc TEXT NOT NULL,
     updated_at_epoch REAL NOT NULL,
     updated_at_utc TEXT NOT NULL,
-    last_login_utc TEXT
+    last_login_utc TEXT,
+    department TEXT
 );
 
 CREATE TABLE IF NOT EXISTS dashboard_sessions (
