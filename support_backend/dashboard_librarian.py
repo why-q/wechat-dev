@@ -246,7 +246,7 @@ def _render_view_tabs(
     ]
     links: list[str] = []
     for key, href, label, count in tabs:
-        disabled = department is not None and (key == "feedback" or key == "inbox" and department != "circulation")
+        disabled = department not in (None, "circulation") and key in ("feedback", "inbox")
         if disabled:
             links.append(f'<span class="view-tab" aria-disabled="true">{escape_html(label)}</span>')
             continue
@@ -1361,7 +1361,7 @@ def render_librarian_queue_panel(
         if isinstance(raw_todo, Sequence) and not isinstance(raw_todo, (str, bytes))
         else []
     )
-    if department is not None:
+    if department not in (None, "circulation"):
         raw_emergency = data.get("open_emergency")
         if isinstance(raw_emergency, Sequence) and not isinstance(raw_emergency, (str, bytes)):
             open_todo = [item for item in raw_emergency if isinstance(item, Mapping)] + open_todo
@@ -1406,7 +1406,7 @@ def render_librarian_emergency_banners(
     department: str | None = None,
 ) -> str:
     """Render only the emergency banners HTML for partial fragment updates."""
-    if department is not None:
+    if department not in (None, "circulation"):
         return ""
     view = active_view if active_view in _VALID_VIEWS else "all"
     data = analytics if isinstance(analytics, Mapping) else {}
@@ -1672,7 +1672,7 @@ def render_librarian_workbench(
     - ``render_hbar_fn(items, *, aria_label="", show_stack_bar=True) -> str``
     """
     view = active_view if active_view in _VALID_VIEWS else "all"
-    if department is not None and (view == "feedback" or view == "inbox" and department != "circulation"):
+    if department not in (None, "circulation") and view in ("feedback", "inbox"):
         view = "cases"
     data = analytics if isinstance(analytics, Mapping) else {}
 
@@ -1688,7 +1688,7 @@ def render_librarian_workbench(
         if isinstance(raw_todo, Sequence) and not isinstance(raw_todo, (str, bytes))
         else []
     )
-    if department is not None:
+    if department not in (None, "circulation"):
         open_todo = open_emergency + open_todo
     raw_closed_cases = data.get("closed_cases")
     closed_cases = (
@@ -1755,7 +1755,7 @@ def render_librarian_workbench(
     hbar_fn = render_hbar_fn or _default_hbar
 
     show_cases = view in ("all", "cases")
-    show_feedback = department is None and view in ("all", "feedback")
+    show_feedback = department in (None, "circulation") and view in ("all", "feedback")
     show_inbox = department in (None, "circulation") and view in ("all", "inbox")
 
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
@@ -1777,7 +1777,7 @@ def render_librarian_workbench(
             can_draft_preset=can_draft_preset,
             department=department,
         )
-        if department is None and show_cases and open_emergency
+        if department in (None, "circulation") and show_cases and open_emergency
         else ""
     )
     urgent_hidden = "" if show_cases else " hidden"

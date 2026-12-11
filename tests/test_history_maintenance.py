@@ -187,6 +187,7 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
 
     def test_clear_operational_history_wipes_all_history_preserves_config_and_monotonic_ids(self) -> None:
         seeded = _seed_full_store(self.store)
+        self.store.transfer_staff_case(seeded["case_id"], expected_department="circulation", target_department="office", actor="admin")
         before = self.store.history_table_counts()
         for table in OPERATIONAL_HISTORY_TABLES:
             self.assertGreater(before[table], 0, f"expected non-zero seed rows in {table}")

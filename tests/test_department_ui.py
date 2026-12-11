@@ -3,7 +3,9 @@ import unittest
 from pathlib import Path
 
 from support_backend.dashboard_inbox import render_inbox
-from support_backend.dashboard_librarian import render_librarian_workbench
+from support_backend.dashboard_librarian import (
+    render_librarian_emergency_banners, render_librarian_queue_panel, render_librarian_workbench,
+)
 from support_backend.dashboard_pages import render_admin_users_page
 from support_backend.db import SupportStore
 from support_backend.filters import FilterDecision
@@ -59,3 +61,17 @@ class DepartmentUITests(unittest.TestCase):
         self.assertIn("忽略误报", html)
         self.assertIn('name="confirm"', html)
         self.assertIn(">紧急</span>", html)
+        self.assertIn('id="case-1"', render_librarian_emergency_banners(analytics, department="circulation"))
+        self.assertNotIn('id="case-1"', render_librarian_queue_panel(analytics, department="circulation"))
+
+    def test_feedback_remains_available_to_circulation_only(self):
+        self.store.ingest_event(
+            {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "feedback", "content": "建议延长开放时间"},
+            FilterDecision(category="feedback", reason="feedback", normalized_text="建议延长开放时间"),
+        )
+        circulation = self.store.dashboard_librarian_analytics(department="circulation")
+        other = self.store.dashboard_librarian_analytics(department="technology")
+        self.assertIn("建议延长开放时间", str(circulation))
+        self.assertNotIn("建议延长开放时间", str(other))
+        html = render_librarian_workbench(circulation, inbox_html="", department="circulation", active_view="feedback")
+        self.assertIn("建议延长开放时间", html)

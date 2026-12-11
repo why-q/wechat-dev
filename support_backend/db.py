@@ -8160,7 +8160,7 @@ class SupportStore:
 
             feedback_rows = []
             feedback_total = 0
-            if department is None:
+            if department in (None, "circulation"):
                 feedback_total_row = self._conn.execute("SELECT COUNT(*) FROM feedback_records").fetchone()
                 feedback_total = int(feedback_total_row[0]) if feedback_total_row is not None else 0
                 feedback_rows = self._conn.execute(
