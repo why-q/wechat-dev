@@ -7619,7 +7619,14 @@ def create_dashboard_router(
         redir_kw = _librarian_redirect_kwargs(form, request.query_params)
         destination = form.get("target_department", "").strip()
         reason = form.get("reason", "").strip()
-        if identifier < 1 or identifier > _MAX_SQLITE_INTEGER or destination not in DEPARTMENT_LABELS or not _valid_resolution_note(reason):
+        source = form.get("expected_department", "").strip()
+        try:
+            expected_version = int(form.get("expected_version", ""))
+        except ValueError:
+            return _redirect_librarian("invalid", **redir_kw)
+        if (identifier < 1 or identifier > _MAX_SQLITE_INTEGER or destination not in DEPARTMENT_LABELS
+            or source not in DEPARTMENT_LABELS or not 0 <= expected_version <= _MAX_SQLITE_INTEGER
+            or not _valid_resolution_note(reason)):
             return _redirect_librarian("invalid", **redir_kw)
         target = store.get_inbox_event_target(identifier) if inbox else store.get_staff_case_target(identifier)
         if target is None:
@@ -7628,7 +7635,8 @@ def create_dashboard_router(
             target = store.get_inbox_event_target(identifier) if inbox else store.get_staff_case_target(identifier)
             if target is None:
                 return _redirect_librarian("not-found", **redir_kw)
-            source = "circulation" if inbox else str(target.get("department") or "")
+            if not inbox and target.get("department") != source:
+                return _redirect_librarian("not-found", **redir_kw)
             if not principal.is_admin and (not principal.department or principal.department != source):
                 return _plain_error(404, "not found")
             if inbox and not principal.is_admin and not store.can_access_inbox_event(identifier, principal.department or "", write=True):
@@ -7642,6 +7650,7 @@ def create_dashboard_router(
             transfer = store.transfer_inbox_event if inbox else store.transfer_staff_case
             moved = transfer(
                 identifier, expected_department=source, target_department=destination,
+                expected_version=expected_version,
                 actor=principal.username, reason=reason, is_admin=principal.is_admin,
             )
         return _redirect_librarian("transferred" if moved else "not-found", **redir_kw)

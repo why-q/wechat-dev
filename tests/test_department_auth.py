@@ -54,7 +54,11 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         return await self.client.request(method, path, auth=(username, password), **kwargs)
 
     async def transfer(self, username, target, reason=""):
-        return await self.request(username, "POST", f"/dashboard/librarian/cases/{self.case.case_id}/transfer", data={"target_department": target, "reason": reason})
+        current = self.store.get_staff_case_target(self.case.case_id)
+        return await self.request(username, "POST", f"/dashboard/librarian/cases/{self.case.case_id}/transfer", data={
+            "target_department": target, "reason": reason, "expected_department": current["department"],
+            "expected_version": str(current["transfer_version"]),
+        })
 
     async def test_scoped_workbench_notifications_and_personal_pages(self):
         await self.transfer("circulation_user", self.department)
@@ -86,6 +90,17 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         target = self.store.get_staff_case_target(self.case.case_id)
         self.assertEqual(target["department"], "circulation")
         self.assertEqual(target["status"], initial)
+        stale = await self.request("circulation_user", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/transfer", data={
+            "target_department": self.other, "expected_department": "circulation", "expected_version": "0",
+        })
+        self.assertIn("not-found", stale.headers["location"])
+        self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["department"], "circulation")
+        admin = await self.request("admin", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/transfer", data={
+            "target_department": self.other, "expected_department": "circulation",
+            "expected_version": str(self.store.get_staff_case_target(self.case.case_id)["transfer_version"]),
+        })
+        self.assertIn("transferred", admin.headers["location"])
+        self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["department"], self.other)
 
     async def test_circulation_reads_transferred_inbox_but_cannot_write_it(self):
         await self.transfer("circulation_user", self.department)
@@ -103,12 +118,16 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             FilterDecision(category="question", reason="test", normalized_text="unattached message"),
         )
         path = f"/dashboard/librarian/inbox/{event.seq}/transfer"
-        result = await self.request("circulation_user", "POST", path, data={"target_department": self.department})
+        result = await self.request("circulation_user", "POST", path, data={
+            "target_department": self.department, "expected_department": "circulation", "expected_version": "0",
+        })
         self.assertIn("transferred", result.headers["location"])
         linked = self.store.get_inbox_event_target(event.seq)["staff_case_id"]
         self.assertIsNotNone(linked)
         self.assertEqual(self.store.get_staff_case_target(linked)["department"], self.department)
-        await self.request("circulation_user", "POST", path, data={"target_department": self.other})
+        await self.request("circulation_user", "POST", path, data={
+            "target_department": self.other, "expected_department": "circulation", "expected_version": "0",
+        })
         self.assertEqual(self.store.get_inbox_event_target(event.seq)["staff_case_id"], linked)
         self.assertEqual(self.store.get_staff_case_target(linked)["department"], self.department)
 
