@@ -3,7 +3,7 @@
 这是汕头大学图书馆微信公众号/服务号的 AI 自动客服、工单协同与运维评测系统，采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
 
 - **微信云托管入口（[app.py](app.py) / [Dockerfile](Dockerfile)）**：只接收微信 `/wechat` 推送（含 `CheckContainerPath` 探测），用 `2` 项必填环境变量把消息同步转发到自建后端，不跑大模型也不存读者数据。
-- **自建服务器全栈（[relay_receiver.py](relay_receiver.py) + [support_backend/](support_backend/)）**：运行在 `wechat-relay.service`（Nginx HTTPS 域名 `wechat-dev.997881.xyz`），负责前置过滤、SQLite WAL（`SCHEMA_VERSION=13`）、即时抢占/防抖调度、Tier 1 别名/自学习词库/多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、直连微信 `custom/send` 回发，以及含 RBAC、多图直复、模板双审、6 类动态 Markdown 资产库、模型热配、分层评测、服务监控、四级日志、分流航图、公告板与馆员问题反馈的后台。
+- **自建服务器全栈（[relay_receiver.py](relay_receiver.py) + [support_backend/](support_backend/)）**：运行在 `wechat-relay.service`（Nginx HTTPS 域名 `wechat-dev.997881.xyz`），负责前置过滤、SQLite WAL（`SCHEMA_VERSION=16`）、即时抢占/防抖调度、Tier 1 别名/自学习词库/多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、直连微信 `custom/send` 回发，以及含 RBAC、多图直复、模板双审、6 类动态 Markdown 资产库、模型热配、分层评测、服务监控、四级日志、分流航图、公告板与馆员问题反馈的后台。
 
 > [!NOTE]
 > 旧单机回滚服务（`wechat-dev-test.service`）与离线 PoC CLI（[rag-poc/README.md](rag-poc/README.md)）仅保留作应急回滚与参考，不参与日常流量。
@@ -69,8 +69,8 @@ WECHAT_FORWARD_TOKEN=<与服务器 RELAY_INGEST_TOKEN 或 RELAY_AUTH_TOKEN 一�
 
 - **管理后台（`/dashboard/*`，仅 HTTPS + Session Cookie / Basic Auth + 同源 `Origin` 校验）**：
   - `/dashboard/login`、`/dashboard/account/password`：登录会话管理与数据库账号自助改密
-  - `/dashboard/librarian`、`/dashboard/media/{attachment_id}`：馆员工作台（紧急置顶、四态工单、48h 图文直复、影子采用、私信纠偏、意见反馈导出 `/dashboard/feedback/export`）与鉴权看图
-  - `/dashboard/admin`、`/dashboard/flow`：管理员总览、运营图表、动态白名单、历史备份/恢复/清空与分诊审计纠偏；全员只读实时消息分流航图
+  - `/dashboard/librarian`、`/dashboard/media/{attachment_id}`：馆员工作台（紧急置顶、四态工单、部门工单转派及校区标签、48h 图文直复、影子采用、私信纠偏、意见反馈导出 `/dashboard/feedback/export`）与鉴权看图
+  - `/dashboard/admin`、`/dashboard/flow`：管理员总览、运营图表、动态白名单、历史备份/恢复/清空与分诊审计纠偏；流通部及管理员只读实时消息分流航图
   - `/dashboard/presets`（含 `/dashboard/admin/learned-rules`）、`/dashboard/admin/users`：`1.*` 模板 AI 双审与自学习词库管理、独立馆员账号与细粒度权限
   - `/dashboard/admin/rag`、`/dashboard/admin/models`：9 页签「知识与规则」动态 Markdown 资产库与热重载、多提供商模型与槽位主备配置
   - `/dashboard/eval`、`/dashboard/admin/monitor`、`/dashboard/admin/logs`：分层评测工作台、内置依赖健康监控（馆员只读可见）、四级结构化运行日志与导出
@@ -106,12 +106,12 @@ rag-poc/.venv/bin/python -m support_backend eval --layer deterministic --split a
 
 ## 文档索引
 
-- [馆员工作台使用指南](docs/librarian-guide.md) — 面向一线馆员的日常接单、多图回复、模板投稿、公告与问题反馈指南
-- [系统架构与消息处理链路](docs/architecture.md) — 转发、Filter、调度合批、工单续接、Tier 1/2 RAG、自学习词库、多模态边界与 SQLite 表结构
-- [管理后台、权限体系与前端规范](docs/dashboard.md) — RBAC、图文直复、模板双审、公告板、历史维护、馆员反馈、分级通知与阅览室视觉规范
-- [知识与规则资产库、文章清洗与索引热重载](docs/knowledge-assets.md) — 6 类可写运行时 Markdown 资产、9 页签资产库、Obsidian 清洗与备用同步链路
-- [模型配置、协议路由与并发控制](docs/model-config.md) — `models.json`、`openai_chat`/`openai_responses`/`systemone` 路由与限流退避
-- [全链路分层评测与样本回流](docs/evaluation.md) — 三层评测引擎、68 题静态基准 + 43 题动态补充集、`/dashboard/eval` 与只读脱敏导出
-- [服务监控与结构化运行日志](docs/observability.md) — 8 项内置依赖监控与四级脱敏日志检索/导出
-- [待办与暂缓事项清单](docs/backlog.md) — 语料补齐、值班出站告警、阈值校准等后续计划
+- [馆员工作台使用指南](docs/librarian-guide.md)：面向一线馆员的日常接单、多图回复、模板投稿、公告与问题反馈指南
+- [系统架构与消息处理链路](docs/architecture.md)：转发、Filter、调度合批、工单续接、Tier 1/2 RAG、自学习词库、多模态边界与 SQLite 表结构
+- [管理后台、权限体系与前端规范](docs/dashboard.md)：RBAC、图文直复、模板双审、公告板、历史维护、馆员反馈、分级通知与阅览室视觉规范
+- [知识与规则资产库、文章清洗与索引热重载](docs/knowledge-assets.md)：6 类可写运行时 Markdown 资产、9 页签资产库、Obsidian 清洗与备用同步链路
+- [模型配置、协议路由与并发控制](docs/model-config.md)：`models.json`、`openai_chat`/`openai_responses`/`systemone` 路由与限流退避
+- [全链路分层评测与样本回流](docs/evaluation.md)：三层评测引擎、68 题静态基准 + 43 题动态补充集、`/dashboard/eval` 与只读脱敏导出
+- [服务监控与结构化运行日志](docs/observability.md)：8 项内置依赖监控与四级脱敏日志检索/导出
+- [待办与暂缓事项清单](docs/backlog.md)：语料补齐、值班出站告警、阈值校准等后续计划
 - [项目背景与演进记录](BACKGROUND.md)、[动作流水日志](PROGRESS.jsonl)、[离线 PoC 参考](rag-poc/README.md)

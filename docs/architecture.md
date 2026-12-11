@@ -2,7 +2,7 @@
 
 系统采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
 
-- **微信云托管（`app.py`）**：仅接收 `/wechat` 回调并在 5 秒窗口内同步转发至自建后端，不运行模型、不存读者数据。同 `MsgId` 转发失败第 1–2 次返回 `502` 触发微信重试，第 3 次对文本消息下发静态维护与人工电话提示（可通过 `WECHAT_MAINTENANCE_FALLBACK_REPLY` 覆盖）并返回 `200`。
+- **微信云托管（`app.py`）**：仅接收 `/wechat` 回调并在 5 秒窗口内同步转发至自建后端，不运行模型、不存读者数据。同 `MsgId` 转发失败第 1-2 次返回 `502` 触发微信重试，第 3 次对文本消息下发静态维护与人工电话提示（可通过 `WECHAT_MAINTENANCE_FALLBACK_REPLY` 覆盖）并返回 `200`。
 - **自建服务器（`relay_receiver.py` + `support_backend/`）**：运行于 `wechat-relay.service`（Nginx HTTPS 域名 `wechat-dev.997881.xyz`），承载前置过滤、调度合批、分层问答、工单流转、直连 `custom/send` 回发与 Web 管理后台。
 
 ## 整体流程
@@ -38,6 +38,12 @@ flowchart TD
     T2 -->|无依据 / 异常 / 澄清超限| FBK
 ```
 
+现场处置事项先进入流通部工单。确需校区但读者未说明时只追问一次；读者补充校区或楼层后更新原工单并保留对话，不新建工单或自动改派。新事项不继承旧事项的校区。校区标签不决定队列或访问权限。
+
+服务台联系方式只处理明确的窄范围问题：从动态公开检索结果中提取联系方式，所需校区均有且各自只有一条无歧义证据时，按读者指定校区回答或并列回答两校区；证据缺失或冲突时不猜号码，转人工。其他问题继续走通用 RAG。
+
+流通部可将私信或既有工单转派给其他部门；已有工单保持同一编号和对话，未建单的私信关联原消息建单。其他部门只能处理本部门承办工单，并将原单退回流通部，不得横转。工单转派不改变 `open`、`replied`、`closed`、`ignored` 状态。
+
 ## 1. 前置过滤与动态规则目录（`filters.py` + `filter_rules.py`）
 
 结构化协议检查（非文本、空文本、纯 URL、表情/标点剥离、环境变量灰度口令）保留在 `filters.py`；业务词集、正则与文案统一托管于 `/var/lib/private/wechat-relay/` 下的可写 Markdown 根目录，支持零停机热重载（必需槽位损坏时自动回退内置默认并在健康监控告警）：
@@ -56,7 +62,7 @@ flowchart TD
 | `greeting` | 孤立问候（`你好`、`在吗`、`hi` 等，含自学习问候词） | 零延迟直返问候语，不建单 |
 | `gray_enroll` | 整句匹配服务端环境变量 `SUPPORT_GRAY_ENROLL_KEYWORD`（未设默认关闭） | 原子写入 `auto_reply_allowlist` 并回执 |
 | `emergency` | 无歧义硬正则（火情、爆管、急救、人身被困，排除找书/储物柜/校园卡等） | 建 `emergency` 工单并立即回复热线 |
-| `feedback` | 非紧急建议、表扬；发送「反馈：具体问题」或「反馈:具体问题」时优先登记反馈，即使说明含问句，紧急情况仍优先 | 写入 `feedback_records` 并回执，不进入 AI 分诊 |
+| `feedback` | 非紧急建议、表扬；发送 `反馈：具体问题` 或 `反馈:具体问题` 时优先登记反馈，即使说明含问句，紧急情况仍优先 | 写入 `feedback_records` 并回执，不进入 AI 分诊 |
 | `human_request` | 用户发送「人工」等明确转人工口令 | 直接登记 `staff_todo`，绕过 AI；新显式请求回执一次，开放工单后续消息并入工单且不重复回执。私信时间线包含首次请求前 48 小时内仍保留、且在其他工单最后一条消息之后的同账号同读者记录及其回复。 |
 | `question` | 其余有效文本 | 进入问答调度管道 |
 
@@ -74,6 +80,10 @@ flowchart TD
 - **第 0 层**：短致谢正则自动结案；Tier 1a 精确别名直返，不被旧工单劫持。
 - **第 1 层（语义续接）**：读者存在 `open`、24h 内 `replied`（`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=86400`）或 72h 内 `closed`（`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=259200`）工单时，将工单摘要与最近 6 条对话并入同一次 Tier 1b 决策调用，由 `case_relation` 判定 `same_case_followup`（追加/重开）、`same_case_ack`（自动结案或忽略）或 `new_topic`（阈值 `SUPPORT_CASE_RELATION_MIN_CONFIDENCE=0.65`）。已忽略（`ignored`）工单与私信不参与 72h 续聊重开。
 - **第 2 层（降级兜底）**：仅决策模型不可用时退回保守关键词/追问词匹配。
+
+### 部门账号与读者数据范围
+
+部门归属独立于原管理员/馆员角色和操作权限。新工单默认归流通部；校区只标记事项。管理员保留全局访问，流通部可查看全量私信、反馈、分流航图和全局草稿；其他部门仅访问本部门工单及处理所需对话、附件和通知。有原 `draft_preset` 权限的馆员可从本部门工单生成草稿，公共模板不按部门隔离。迁移不会为旧数据库账号自动分配部门，管理员可在账号页直接分配；环境变量共用馆员账号不能在账号页分配，须由管理员创建并分配独立馆员账号。未分配账号不能访问读者数据。
 
 ### Tier 1 与 Tier 2 分流（`presets.py` / `knowledge.py`）
 - **运行时单一可写根目录**：首次启动通过幂等 Seed 迁移（`.seed-state.json`）将只读种子 `rag-poc/corpus/` 迁入 `/var/lib/private/wechat-relay/`。迁移后 `1.*` 卡片读取 `SUPPORT_DYNAMIC_PRESETS_DIR`（`presets/`），`0.*`/`9.*` 语料读取 `SUPPORT_DYNAMIC_CORPUS_DIR`（`corpus/`）；未迁移环境回退读取 `rag-poc/corpus/`。
@@ -104,17 +114,18 @@ flowchart TD
   - 在 `SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内先发链接后打字自动将链接摘要拼入分诊上下文；先发图后打字则仅在转人工建单/续单时自动挂入工单时间线；已有 `open` 或 24h 内 `replied` 工单时发图/发链接直接追加并将 `replied` 切回 `open`。
 - **灰度控制与额度**：`SUPPORT_AUTO_REPLY_ENABLED=true` 且 `SUPPORT_AUTO_REPLY_ALLOWLIST` 或 `SUPPORT_GRAY_ENROLL_KEYWORD` 任一非空时，仅白名单（静态 + 动态入组）实发 `custom/send`，其余读者记为 `outbound_replies(status='shadow')`。微信服务号 48h 内 `custom/send` 限 5 条，单条上限 1800 UTF-8 字节。
 
-## 5. SQLite 存储与留存（`SCHEMA_VERSION = 13`）
+## 5. SQLite 存储与留存（`SCHEMA_VERSION = 16`）
 
-默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；媒体附件分存同级 `media/`（`SUPPORT_MEDIA_DIR`）与 `staff-feedback-media/`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`），目录 `0700`、文件 `0600`：
+默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；媒体附件分存同级 `media/`（`SUPPORT_MEDIA_DIR`）与 `staff-feedback-media/`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`），目录 `0700`、文件 `0600`。`staff_cases` 保存承办部门、可选校区及待确认状态；部门归属不由校区推断：
 
 | 分组 / 留存策略 | 表名 | 职责 |
 |---|---|---|
-| **读者业务历史**（`OPERATIONAL_HISTORY_TABLES`，共 12 张；随 7 天过期与一键清空删除，支持备份还原） | `inbound_events` | 全量入站审计、去重、`link_meta_json`、上下文消费标记、忽略标记与 7 天过期基准 |
+| **读者业务历史**（`OPERATIONAL_HISTORY_TABLES`，共 13 张；随 7 天过期与一键清空删除，支持备份还原） | `inbound_events` | 全量入站审计、去重、`link_meta_json`、上下文消费标记、忽略标记与 7 天过期基准 |
 | | `media_attachments` | 读者入站/出站图片附件元数据与 7 天同步删盘基准 |
 | | `daily_inbound_stats` | 按日聚合统计，避免 7 天清理导致历史趋势失真 |
 | | `merge_batches` / `batch_messages` | 活动/排队/已冲刷批次与构成文本 |
-| | `staff_cases` / `staff_case_messages` | 紧急与待办工单（`open`/`replied`/`closed`/`ignored`）及图文/链接时间线 |
+| | `staff_cases` / `staff_case_messages` | 紧急与待办工单（`open`/`replied`/`closed`/`ignored`）、承办部门、可选校区与图文/链接时间线 |
+| | `staff_case_transfers` | 部门转派与退回记录，含前后部门、操作人、内部理由和时间 |
 | | `feedback_records` | 读者非紧急建议与表扬 |
 | | `clarification_states` / `triage_runs` / `triage_feedback` | 单次澄清状态、全链路分诊审计与误判标注 |
 | | `outbound_replies` | 实发（`sent`/`failed`）与影子（`shadow`）审计 |
@@ -124,7 +135,7 @@ flowchart TD
 | | `builtin_template_overrides` | 历史内置模板覆写表（已迁移至 `templates/*.md`） |
 | | `announcements` / `announcement_reads` | 公告板内容、单调 `publish_seq` 与各账号已读水位 |
 | **系统与独立协同**（共 7 张；不受读者历史清空与恢复影响） | `schema_meta` | Schema 版本与公告单调序号等全局元数据 |
-| | `dashboard_users` / `dashboard_sessions` | 馆员独立账号、权限位与会话 |
+| | `dashboard_users` / `dashboard_sessions` | 馆员独立账号、部门归属、权限位与会话；旧账号不自动分配部门 |
 | | `service_health_checks` | 服务与外部 API 探活历史（默认留存 14 天） |
 | | `system_logs` | 四级结构化脱敏运行日志（默认留存 7 天 / `debug` 3 天） |
 | | `staff_feedback_items` / `staff_feedback_attachments` | 馆员向管理员内部反馈工单与图片/视频/录屏/文档附件 |

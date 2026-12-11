@@ -12,9 +12,14 @@
   - `draft_preset`：创建/编辑 `1.*` 模板草稿
   - `review_preset`：审核并热发布 `1.*` 模板，管理自学习词库
 - **自助修改密码（`/dashboard/account/password`）**：所有已登录数据库账号（不限细分权限位）均可在侧栏底部「修改密码」校验旧密码后改密；含 5 次/5 分钟独立限流、CAS 防并发覆盖与 `auth.password_changed` 审计，改密后立即清空该账号全量会话并跳转登录页。环境变量兜底账号仍由 `/etc/wechat-relay.env` 托管。
+- **部门范围与存量账号**：部门独立于管理员/馆员角色及五项操作权限。旧数据库馆员账号可在账号页直接分配部门；环境变量共用馆员账号不能在账号页分配，管理员须新建独立馆员账号并明确分配部门。未分配账号不读取读者私信、工单或附件。管理员保留全局访问。
 - 所有回复、结案、草稿与审核动作均记录 `operator_username`。
 
 ## 2. 馆员工作台、工单流转与纠偏闭环（`/dashboard/librarian`）
+
+- **可见范围**：流通部可查看全部读者私信（包括 AI 已答）、反馈和分流航图。其他部门只读取分配给本部门的工单及处理所需上下文、附件和工单通知，不能查看全量私信、反馈或全局航图。部门不替代五项操作权限。
+- **转派与退回**：流通部可在私信或工单中点「转到其他部门」。已有工单转派只改变承办部门；未建单的私信关联原消息创建工单，不复制对话。其他部门如需退回流通部再分配，点「退回流通部」并填写必填的内部理由；不能横转。退回不是工单已处理或结案后的必经操作。流转记录保存前后部门、时间、操作人和理由，工单状态与原对话保持不变。
+- **部门草稿范围**：保留原有 `draft_preset` 权限。馆员可从本部门工单生成草稿；全局草稿管理仅流通部和管理员可见。公共模板不按部门隔离。
 
 - **工单四态与忽略**：
   - `open`：待回复（默认视图仅展示未结案，支持切换「全部工单」）。
@@ -28,7 +33,7 @@
 - **影子回复采用、快捷模板与纠偏**：
   - 私信流中的 `shadow` 回复在有 `reply_reader` 权限且处于 48h 额度内时，支持「采用并发送」（`<details>` 两步确认 + `POST /dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send`，防重发，成功后晋升为 `sent`）与「填入回复框」；手写回复区同步提供快捷模板选择填入。一旦私信或关联工单已有实发回复或被忽略，参考草稿默认折叠。
   - 私信文本支持一键「转入反馈」（`/inbox/{event_seq}/to-feedback`，48h 内可选同步补发回执）与「转人工工单」（`/inbox/{event_seq}/to-staff`）。
-  - 管理员「最近分诊路由审计」（`/dashboard/admin`）支持 `triage_feedback` 误判标注（含 `feedback`/`vague_complaint`/`greeting`/`unknown`）、一键转反馈/补建工单、私信直达锚点，以及将 2–18 字短句经安全护栏校验后直接「沉淀为快捷触发词」（`/dashboard/admin/triage/{run_id}/learn-rule`）；标注记录同步流入在线评测候选池。
+  - 管理员「最近分诊路由审计」（`/dashboard/admin`）支持 `triage_feedback` 误判标注（含 `feedback`/`vague_complaint`/`greeting`/`unknown`）、一键转反馈/补建工单、私信直达锚点，以及将 2-18 字短句经安全护栏校验后直接「沉淀为快捷触发词」（`/dashboard/admin/triage/{run_id}/learn-rule`）；标注记录同步流入在线评测候选池。
 - **自动模板草稿扫描**：馆员每次文字回复后，后台异步调用 `preset_workflow` 提取公共知识生成待审 `1.*` 草稿。
 
 ## 3. `1.*` 标准模板双审与自学习词库（`/dashboard/presets`）
@@ -40,9 +45,9 @@
 
 ## 4. 浏览器桌面通知与分级提醒（`notifications.py`）
 
-- **增量轮询**：`GET /dashboard/notifications/poll`（管理员或 `view_workbench`，脱敏且遮蔽灰度入组口令）同步跟踪 5 路状态：全部读者来信（`after_inbound_id`，仅 `L1` 请求并剔除 `event` 推送）、人工工单待办（`after_id`）、服务宕机无备选告警（`after_monitor_id`）、公告未读/增量（`after_announcement_seq`）及馆员反馈未读/增量（`after_staff_feedback_id`）。
+- **增量轮询**：`GET /dashboard/notifications/poll`（管理员或 `view_workbench`，脱敏且遮蔽灰度入组口令）同步跟踪 5 路状态：流通部和管理员可见的全部读者来信（`after_inbound_id`，仅 `L1` 请求并剔除 `event` 推送）；其他部门只收本部门工单提醒；人工工单待办（`after_id`）、服务宕机无备选告警（`after_monitor_id`）、公告未读/增量（`after_announcement_seq`）及馆员反馈未读/增量（`after_staff_feedback_id`）。
 - **三级提醒频率**（侧栏常驻切换，`localStorage` 跨标签同步）：
-  - `L1 全部`：任意真实读者新消息均弹窗提醒（同轮询已命中工单去重），直达 `#inbox-{seq}`。
+  - `L1 全部`：流通部和管理员对任意真实读者新消息弹窗提醒（同轮询已命中工单去重），直达 `#inbox-{seq}`；其他部门只收到本部门工单提醒。
   - `L2 人工`（默认）：仅智能客服兜底、人工跟进、读者追问、紧急求助与服务宕机弹窗。
   - `L3 紧急`：仅紧急求助与服务宕机弹窗，普通待办静默更新角标与工作台列表。
 - 放宽提醒等级时自动重锚游标防补弹历史消息；`Notification` API 不可用或被拒时降级页内 Toast 与侧栏角标。
@@ -50,7 +55,7 @@
 ## 5. 实时消息分流航图（`/dashboard/flow`）
 
 - 管理员与拥有 `view_workbench` 权限的馆员可用，配套脱敏接口 `GET /dashboard/flow/feed`（2.5 秒双游标 `after_seq` + `after_run_id` 增量轮询）。
-- 以 5 个空域扇区、6 个中继节点（`微信入站` → `前置过滤` → `合批调度` → `Tier 1a` → `Tier 1b` → `Tier 2`）与 7 个处理闸口实时展示分流轨迹；支持在途盘旋、`0.25×`–`4×` 变速、点击节点筛选、原地展开读者原文与完整分流详情、重放最近与 7 航路模拟试飞（不写库）。
+- 以 5 个空域扇区、6 个中继节点（`微信入站` → `前置过滤` → `合批调度` → `Tier 1a` → `Tier 1b` → `Tier 2`）与 7 个处理闸口实时展示分流轨迹；支持在途盘旋、`0.25×-4×` 变速、点击节点筛选、原地展开读者原文与完整分流详情、重放最近与 7 航路模拟试飞（不写库）。
 
 ## 6. 公告板（`dashboard_announcements.py`）
 
@@ -60,8 +65,8 @@
 ## 7. 历史数据维护、备份与反馈导出
 
 - **一键热备份（仅管理员，`POST /dashboard/admin/history/backup`）**：通过 `sqlite3.Connection.backup` 原子打包 `support.sqlite`、`backup-manifest.json` 与 `relay-events.jsonl` 为 ZIP；支持勾选 `include_media=yes` 打包本地图片与 `include_assets=yes` 打包全部 7 类运行期资产（含 6 类 Markdown 资产与统一评测题库 `eval/cases.jsonl`）。
-- **导入恢复（仅管理员，`POST /dashboard/admin/history/restore`）**：Nginx 放宽至 `64m`（解压上限 `256 MB` 防 Zip Bomb），支持 `.zip`/`.sqlite`；在单事务内按外键安全顺序还原 12 张业务表与 `relay-events.jsonl`，可选同步还原图片、白名单/草稿/自学习词库与 7 类资产（含 `eval/cases.jsonl` Schema 校验）并热重载建库；始终保留账号、会话、日志、探活与馆员反馈，自动归档原未完结合批并保持自增序列单调。
-- **一键清空历史（仅管理员，`POST /dashboard/admin/history/clear`）**：需二次确认并完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录`；排空在途任务后清空 12 张读者业务表、读者图片与 `relay-events.jsonl`，严格保留账号、配置规则、资产库、日志、探活与馆员反馈且不重置自增序列。
+- **导入恢复（仅管理员，`POST /dashboard/admin/history/restore`）**：Nginx 放宽至 `64m`（解压上限 `256 MB` 防 Zip Bomb），支持 `.zip`/`.sqlite`；在单事务内按外键安全顺序还原 13 张读者业务表与 `relay-events.jsonl`，可选同步还原图片、白名单/草稿/自学习词库与 7 类资产（含 `eval/cases.jsonl` Schema 校验）并热重载建库；始终保留账号、会话、日志、探活与馆员反馈，自动归档原未完结合批并保持自增序列单调。
+- **一键清空历史（仅管理员，`POST /dashboard/admin/history/clear`）**：需二次确认并完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录`；排空在途任务后清空 13 张读者业务表、读者图片与 `relay-events.jsonl`，严格保留账号、配置规则、资产库、日志、探活与馆员反馈且不重置自增序列。
 - **意见反馈导出（`GET /dashboard/feedback/export?format=md|csv`）**：管理员或 `view_workbench` 可用，全量导出脱敏后的 `feedback_records`（支持 `.md` 与带 UTF-8 BOM 防公式注入的 `.csv`）。
 
 ## 8. 统一等待进度与结果反馈弹窗（`#dashboard-feedback-dialog`）

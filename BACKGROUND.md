@@ -50,6 +50,7 @@
 | 2026-12-11 | Tier 2 回复披露 AI 生成并提供「反馈：具体问题」反馈口令，提示文案可在固定模板中编辑；「人工」直转 `staff_todo`，开放工单后续消息不再重复回执，且抢占未完成 AI 批次。 | [architecture.md](docs/architecture.md) |
 | 2026-12-11 | **方案讨论/待确认**：记录流通部首接、校区分队、部门流转及校区知识范围方案；AI 已答消息是否进入人工待办仍待用户确认，尚未实现或上线。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md) |
 | 2026-12-11 | **方案修订**：用户确定校区只作事项标签，不按校区分队列；流通部可查 AI 已答私信且不自动生成待办。新版取代上一行的校区分队及待确认提案，具体流转和权限边界仍属拟议，尚未实现或上线。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md) |
+| 2026-12-11 | **已实现，待最后验证，未部署**：Schema 升至 16，含 13 张读者业务历史表；增加部门归属、工单范围与原子转派/退回；加入校区标记、现场事项同单续接和基于动态检索证据的服务台联系方式直答。旧数据库账号可由管理员显式分配部门；环境变量共用馆员账号须先创建独立馆员账号；管理员保留全局访问。最终发布状态待复核后更新。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md)、[librarian-guide.md](docs/librarian-guide.md)、[dashboard.md](docs/dashboard.md)、[architecture.md](docs/architecture.md) |
 
 ## 参考资料
 

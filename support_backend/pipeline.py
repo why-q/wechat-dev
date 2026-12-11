@@ -2432,7 +2432,15 @@ class SupportPipeline:
 
         if batch_id is not None:
             current_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
-            if current_batch is not None and current_batch.route_stage == "staff_case_appended":
+            if (
+                current_batch is not None
+                and current_batch.route_stage == "staff_case_appended"
+                and not (
+                    trigger_kind == "staff_case_reopened"
+                    and case_id is not None
+                    and current_batch.staff_case_id == case_id
+                )
+            ):
                 return 0
 
         if batch_id is not None and await asyncio.to_thread(

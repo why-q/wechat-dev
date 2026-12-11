@@ -2162,7 +2162,15 @@ class SupportResponder:
             if "seq" in deliver_params:
                 deliver_kwargs["seq"] = source_event_seq
             latest_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
-            if latest_batch is not None and latest_batch.route_stage == "staff_case_appended":
+            if (
+                latest_batch is not None
+                and latest_batch.route_stage == "staff_case_appended"
+                and not (
+                    reopened_existing
+                    and created_case_id is not None
+                    and latest_batch.staff_case_id == created_case_id
+                )
+            ):
                 return
             if await asyncio.to_thread(
                 self.store.has_open_explicit_handoff, account_id, reader_id

@@ -2396,6 +2396,7 @@ class InboxProjectionTests(unittest.TestCase):
                     password="lib-viewer-pw",
                     role="librarian",
                     permissions=(PERM_VIEW_WORKBENCH,),
+                    department="circulation",
                 )
                 store.create_dashboard_user(
                     username="no_wb_user",

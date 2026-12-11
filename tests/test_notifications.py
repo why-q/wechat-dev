@@ -522,6 +522,7 @@ class NotificationRouteAndCSPTests(unittest.TestCase):
             display_name="值班馆员",
             role="librarian",
             permissions=(PERM_VIEW_WORKBENCH,),
+            department="circulation",
         )
 
     def tearDown(self):

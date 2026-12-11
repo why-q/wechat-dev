@@ -978,9 +978,17 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
             )
         )
         self.app.state.support_pipeline = self.pipeline
+        # A database-backed librarian needs an explicit department for reader-data routes.
+        self.store.create_dashboard_user(
+            username="circulation_librarian",
+            display_name="流通馆员",
+            password="lib-secret-pw",
+            role="librarian",
+            department="circulation",
+        )
         self.client = _ASGIClient(self.app)
         self.admin_hdr = {"authorization": _basic_auth("admin", "admin-secret-pw")}
-        self.lib_hdr = {"authorization": _basic_auth("librarian", "lib-secret-pw")}
+        self.lib_hdr = {"authorization": _basic_auth("circulation_librarian", "lib-secret-pw")}
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
