@@ -4410,9 +4410,10 @@ class SupportStore:
     def get_inbox_message_history(self, event_seq: int) -> dict[str, Any] | None:
         """Return sanitized chronological topic history for one retained inbox message.
 
-        Only includes messages/replies connected to the same topic (same staff_case,
-        same clarification turn chain, or same merged batch). A standalone new-topic
-        message returns only itself (plus any replies directly bound to it).
+        Includes messages/replies connected by case, clarification chain, or merged
+        batch. Explicit handoffs also include retained reader context from the 48
+        hours before the first request, after the last message of another case.
+        Standalone topics include only their own messages and directly bound replies.
         Never exposes ``reader_id`` or ``account_id`` or raw ``gray_enroll`` text.
         """
         with self._lock:
