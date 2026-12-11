@@ -26,6 +26,7 @@ from .filters import (
     GRAY_ENROLL_ALREADY_REPLY,
     GREETING_REPLY,
     classify_message,
+    HUMAN_HANDOFF_REPLY,
 )
 from .media import MediaValidationError, validate_image_bytes
 from .runtime_logs import (
@@ -525,7 +526,17 @@ class SupportPipeline:
             )
         else:
             category = result.filter_decision.category
-            if category == "question":
+            if category == "human_request":
+                flow_stage = "Filter → 人工请求直通"
+                summary = f"读者请求人工跟进并登记工单（case #{result.staff_case_id if result.staff_case_id is not None else '-'}）"
+                detail = {
+                    "category": category,
+                    "reason": safe_reason,
+                    "case_id": result.staff_case_id,
+                    "reader_hash": reader_hash,
+                    "text_len": len(content),
+                }
+            elif category == "question":
                 flow_stage = "Filter → 进入提问队列"
                 summary = (
                     f"Filter 判定为提问并入队（batch #{batch_id}，累计 {result.batch.message_count} 条，状态 {result.batch.status}）"
@@ -660,7 +671,20 @@ class SupportPipeline:
         account_id = payload.get("to_user") if isinstance(payload.get("to_user"), str) else "default"
         reader_id = payload.get("from_user") if isinstance(payload.get("from_user"), str) else ""
 
-        if category == "emergency" and reader_id:
+        if category == "human_request" and reader_id:
+            if result.preempted_batch_id is not None:
+                self._cancel_batch_task(result.preempted_batch_id)
+            if result.filter_decision.reason == "explicit_human_request":
+                await self._deliver_reply(
+                    account_id=account_id,
+                    reader_id=reader_id,
+                    trigger_kind="fallback_staff",
+                    trigger_ref_id=result.staff_case_id,
+                    content=HUMAN_HANDOFF_REPLY,
+                    case_id=result.staff_case_id,
+                    seq=result.seq,
+                )
+        elif category == "emergency" and reader_id:
             await self._deliver_reply(
                 account_id=account_id,
                 reader_id=reader_id,
@@ -1491,7 +1515,17 @@ class SupportPipeline:
             safe_reason,
             extra={"_runtime_log_recorded": True},
         )
+        handoff_won = False
         if run_triage:
+            current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
+            handoff_won = current_batch is not None and current_batch.route_stage == "staff_case_appended"
+            if not handoff_won:
+                handoff_won = await asyncio.to_thread(
+                    self.store.has_open_explicit_handoff,
+                    outcome.batch.account_id,
+                    outcome.batch.reader_id,
+                )
+        if run_triage and not handoff_won:
             try:
                 triage_result = await self._run_triage(outcome)
             except Exception as exc:
@@ -1514,7 +1548,7 @@ class SupportPipeline:
                     extra={"_runtime_log_recorded": True},
                 )
         commit_failed = False
-        if self.commit_handler is not None:
+        if self.commit_handler is not None and not handoff_won:
             try:
                 commit_res = self.commit_handler(outcome, triage_result)
                 if inspect.isawaitable(commit_res):
@@ -2324,6 +2358,11 @@ class SupportPipeline:
             if not in_dynamic:
                 shadow_reason = "not_in_allowlist"
 
+        if batch_id is not None and await asyncio.to_thread(
+            self.store.has_open_explicit_handoff, account_id, reader_id
+        ):
+            # Zero reply ID means this batch was suppressed after an explicit handoff.
+            return 0
         reader_hash = mask_reader_id(reader_id)
         log_debug(
             "outbound",

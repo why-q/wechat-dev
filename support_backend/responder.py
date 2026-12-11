@@ -53,6 +53,7 @@ from .runtime_logs import (
     mask_reader_id,
 )
 from .templates import TemplateCatalog
+from .shared import MAX_CUSTOMER_MESSAGE_BYTES, truncate_utf8
 
 FALLBACK_TEMPLATE_REPLY = (
     "抱歉，当前自动客服暂无法准确确认您的具体情况。我们已为您登记至馆员待办队列，"
@@ -62,6 +63,8 @@ FALLBACK_TEMPLATE_REPLY = (
     "• 桑浦山校区总服务台：0754-8650 2958\n"
     "• 东海岸校区服务台：0754-8650 2999"
 )
+
+AI_RESPONSE_DISCLOSURE_FOOTER = "\n\n—— 以上答复由 AI 生成，仅供参考。如有错误或不合逻辑，请发送「答错了：具体问题」，将登记为读者反馈，不进入 AI 分诊。需人工协助，请发送「人工」。"
 
 UNKNOWN_SCOPE_TEMPLATE_REPLY = (
     "抱歉，我目前仅支持解答汕头大学图书馆相关业务咨询（如开闭馆时间、图书借还续借预约、空间与电子资源使用等）。\n"
@@ -1782,6 +1785,15 @@ class SupportResponder:
         deliver_reply_fn: DeliverReplyFn,
     ) -> None:
         """Apply durable DB side effects (clarification/staff todo/triage audit) and deliver reply."""
+        if await asyncio.to_thread(
+            self.store.has_open_explicit_handoff,
+            outcome.batch.account_id,
+            outcome.batch.reader_id,
+        ):
+            return
+        current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
+        if current_batch is not None and current_batch.route_stage == "staff_case_appended":
+            return
         source_event_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
         if plan is None:
             if outcome.route_stage != "ready_for_triage":
@@ -1991,6 +2003,11 @@ class SupportResponder:
             if reopened_existing and plan.reply_text in (FALLBACK_TEMPLATE_REPLY, fallback_reply)
             else plan.reply_text
         )
+
+        outbound_reply = reply_to_send
+        if plan.stage_path in {"tier2_short", "tier2_long"} and reply_to_send:
+            body_limit = MAX_CUSTOMER_MESSAGE_BYTES - len(AI_RESPONSE_DISCLOSURE_FOOTER.encode("utf-8"))
+            outbound_reply = truncate_utf8(reply_to_send, body_limit) + AI_RESPONSE_DISCLOSURE_FOOTER
         stage_to_record = (
             "reopened_closed_case_followup"
             if reopened_existing and plan.create_staff_todo and plan.stage_path != "reopened_closed_case_followup"
@@ -2012,7 +2029,7 @@ class SupportResponder:
             preset_id=plan.preset_id,
             source_url=plan.source_url,
             section_title=plan.section_title,
-            reply_preview=reply_to_send,
+            reply_preview=outbound_reply,
             staff_case_id=created_case_id,
             learned_rule_id=plan.learned_rule_id,
         )
@@ -2041,13 +2058,13 @@ class SupportResponder:
                 "preset_id": plan.preset_id,
                 "clarify_consumed": bool(plan.consume_clarification and reader_id),
                 "clarify_set": bool(plan.set_clarification_prompt and reader_id),
-                "reply_len": len(reply_to_send),
+                "reply_len": len(outbound_reply),
                 "reopened_existing": reopened_existing,
             },
             store=self.store,
         )
 
-        if reply_to_send and reader_id:
+        if outbound_reply and reader_id:
             trigger_ref_id = (
                 created_feedback_id
                 if created_feedback_id is not None
@@ -2058,7 +2075,7 @@ class SupportResponder:
                 "reader_id": reader_id,
                 "trigger_kind": "staff_case_reopened" if reopened_existing else plan.trigger_kind,
                 "trigger_ref_id": trigger_ref_id,
-                "content": reply_to_send,
+                "content": outbound_reply,
             }
             try:
                 deliver_params = inspect.signature(deliver_reply_fn).parameters
@@ -2070,6 +2087,13 @@ class SupportResponder:
                 deliver_kwargs["case_id"] = created_case_id
             if "seq" in deliver_params:
                 deliver_kwargs["seq"] = source_event_seq
+            latest_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
+            if latest_batch is not None and latest_batch.route_stage == "staff_case_appended":
+                return
+            if await asyncio.to_thread(
+                self.store.has_open_explicit_handoff, account_id, reader_id
+            ):
+                return
             await deliver_reply_fn(**deliver_kwargs)
 
         if (

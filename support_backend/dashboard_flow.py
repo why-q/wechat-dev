@@ -149,7 +149,7 @@ FLOW_GATES: Final[tuple[dict[str, Any], ...]] = (
     {
         "id": "gate_staff",
         "label": "馆员人工工单",
-        "sub": "人工核查 · 工单续接 · 异常兜底",
+        "sub": "人工口令 · 核查 · 工单续接 · 异常兜底",
         "x": 866,
         "y": 334,
         "tone": "ochre",
@@ -213,6 +213,13 @@ FLOW_EDGES: Final[tuple[dict[str, Any], ...]] = (
         "tone": "rust",
     },
     # Scheduler splits
+    {
+        "id": "e_flt_handoff",
+        "from": "filter",
+        "to": "gate_staff",
+        "d": "M 218 220 C 330 288, 568 328, 866 334",
+        "tone": "ochre",
+    },
     {
         "id": "e_sch_t1a",
         "from": "scheduler",
@@ -553,6 +560,7 @@ _NON_TEXT_MSG_TYPE_LABELS: Final[dict[str, str]] = {
 }
 
 _FILTER_LABELS: Final[dict[str, str]] = {
+    "human_request": "人工请求",
     "question": "普通提问",
     "greeting": "问候直返",
     "feedback": "意见反馈",
@@ -578,6 +586,8 @@ _FILTER_REASON_ZH: Final[dict[str, str]] = {
     "safety_or_medical_keyword": "安全/医疗紧急词硬规则",
     "gray_allowlist_keyword": "灰度白名单口令命中",
     "suggestion": "读者建议或表扬",
+    "explicit_human_request": "读者主动请求人工",
+    "explicit_human_followup": "人工待办追问",
     "non_text": "图片/语音等非文本消息",
     "url_only": "纯链接输入",
     "text_only_url": "纯链接输入",
@@ -661,6 +671,13 @@ def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
         tone = "green"
         severity = "good"
         stage_label = "自学习问候直返" if freason == "learned_greeting" else "问候零延迟直返"
+    elif fcat == "human_request":
+        gate_id = "gate_staff"
+        waypoints = ("inbound", "filter", "gate_staff")
+        edges = ("e_in_flt", "e_flt_handoff")
+        tone = "ochre"
+        severity = "ochre"
+        stage_label = "读者请求人工"
     elif fcat == "feedback":
         gate_id = "gate_instant"
         waypoints = ("inbound", "filter", "gate_instant")

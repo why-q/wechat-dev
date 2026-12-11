@@ -553,6 +553,192 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_preflushed_snapshot_skips_triage_after_explicit_handoff(self):
+        clock = FakeClock()
+        store = SupportStore(
+            self.db_path,
+            quiet_seconds=3.0,
+            max_wait_seconds=10.0,
+            merge_enabled=True,
+            clock=clock,
+        )
+        triaged: list[int] = []
+
+        async def triage(outcome):
+            triaged.append(outcome.batch.batch_id)
+
+        pipeline = SupportPipeline(store, triage_fn=triage)
+
+        async def scenario():
+            await pipeline.start()
+            try:
+                first_payload = {"to_user": "gh_lib", "from_user": "late_handoff", "msg_type": "text", "msg_id": "late-q1", "content": "第一条未处理问题"}
+                first = pipeline.ingest_sync(first_payload)
+                clock.advance(3.5)
+
+                second_payload = {"to_user": "gh_lib", "from_user": "late_handoff", "msg_type": "text", "msg_id": "late-q2", "content": "第二条待处理问题"}
+                second = pipeline.ingest_sync(second_payload)
+                self.assertEqual(len(second.pre_flushed), 1)
+                self.assertEqual(second.pre_flushed[0].route_stage, "ready_for_triage")
+
+                handoff_payload = {"to_user": "gh_lib", "from_user": "late_handoff", "msg_type": "text", "msg_id": "late-handoff", "content": "人工"}
+                handoff = pipeline.ingest_sync(handoff_payload)
+                self.assertEqual(handoff.filter_decision.category, "human_request")
+                self.assertEqual(store.get_batch(first.batch.batch_id).route_stage, "staff_case_appended")
+                self.assertEqual(store.get_batch(second.batch.batch_id).route_stage, "staff_case_appended")
+
+                await pipeline.process_ingest_side_effects(second, second_payload)
+                await pipeline.process_ingest_side_effects(handoff, handoff_payload)
+                self.assertEqual(triaged, [])
+                self.assertEqual(len(store.list_staff_cases(status="open")), 1)
+            finally:
+                await pipeline.stop()
+                store.close()
+
+        asyncio.run(scenario())
+
+    def test_handoff_arriving_before_reply_delivery_suppresses_ai_reply(self):
+        from support_backend.responder import TriagePlan
+
+        clock = FakeClock()
+        store = SupportStore(self.db_path, quiet_seconds=3.0, merge_enabled=True, clock=clock)
+        try:
+            payload = {"to_user": "gh_lib", "from_user": "reply_handoff", "msg_type": "text", "msg_id": "reply-q1", "content": "请问几点开门"}
+            store.ingest_event(payload, classify_message("text", payload["content"]))
+            clock.advance(3.5)
+            outcome = store.flush_due_batches()[0]
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=PresetCatalog.from_corpus_dir(Path("rag-poc/corpus")),
+            )
+            responder.auto_learn_enabled = False
+            delivered: list[dict[str, object]] = []
+
+            async def fake_deliver(**kwargs):
+                delivered.append(kwargs)
+                return 1
+
+            record_triage_run = store.record_triage_run
+
+            def record_then_handoff(*args, **kwargs):
+                recorded = record_triage_run(*args, **kwargs)
+                handoff = {"to_user": "gh_lib", "from_user": "reply_handoff", "msg_type": "text", "msg_id": "reply-handoff", "content": "人工"}
+                store.ingest_event(handoff, classify_message("text", handoff["content"]))
+                return recorded
+
+            with patch.object(store, "record_triage_run", side_effect=record_then_handoff):
+                asyncio.run(
+                    responder.apply_committed_plan(
+                        outcome,
+                        TriagePlan(
+                            stage_path="tier2_short",
+                            clarified_already=False,
+                            combined_question="请问几点开门",
+                            reply_text="AI answer",
+                        ),
+                        deliver_reply_fn=fake_deliver,
+                    )
+                )
+
+            self.assertTrue(store.has_open_explicit_handoff("gh_lib", "reply_handoff"))
+            self.assertEqual(delivered, [])
+        finally:
+            store.close()
+    def test_explicit_handoff_preempts_queued_batches_and_keeps_followups_off_ai(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        triaged: list[int] = []
+        sent: list[tuple[str, str]] = []
+
+        async def slow_triage(outcome):
+            triaged.append(outcome.batch.batch_id)
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        catalog = PresetCatalog.from_corpus_dir(Path("rag-poc/corpus"))
+        store = SupportStore(self.db_path, merge_enabled=False, max_preempts=0)
+        pipeline = SupportPipeline(
+            store,
+            send_text_fn=lambda user, text: sent.append((user, text)) or {"ok": True, "errcode": 0},
+            auto_reply_enabled=True,
+            auto_reply_allowlist={"reader_handoff"},
+            triage_fn=slow_triage,
+        )
+
+        async def scenario():
+            await pipeline.start()
+            try:
+                p1 = {"to_user": "gh_lib", "from_user": "reader_handoff", "msg_type": "text", "msg_id": "handoff-q1", "content": "续借遇到问题"}
+                r1 = pipeline.ingest_sync(p1)
+                await pipeline.process_ingest_side_effects(r1, p1)
+                await asyncio.wait_for(started.wait(), 2)
+
+                p2 = {"to_user": "gh_lib", "from_user": "reader_handoff", "msg_type": "text", "msg_id": "handoff-q2", "content": "还想问开放时间"}
+                r2 = pipeline.ingest_sync(p2)
+                self.assertEqual(r2.batch.status, "queued")
+                await pipeline.process_ingest_side_effects(r2, p2)
+                stale_outcome = store.prepare_immediate_generation(r1.batch.batch_id, r1.batch.generation)
+                self.assertIsNotNone(stale_outcome)
+
+                handoff_payload = {"to_user": "gh_lib", "from_user": "reader_handoff", "msg_type": "text", "msg_id": "handoff-command", "content": "人工"}
+                handoff = pipeline.ingest_sync(handoff_payload)
+                self.assertEqual(handoff.filter_decision.category, "human_request")
+                self.assertIsNone(handoff.batch)
+                await pipeline.process_ingest_side_effects(handoff, handoff_payload)
+                await asyncio.wait_for(cancelled.wait(), 2)
+                await pipeline.wait_for_idle(timeout=2)
+
+                self.assertEqual(triaged, [r1.batch.batch_id])
+                cases = store.list_staff_cases(status="open")
+                self.assertEqual(len(cases), 1)
+                case_id = handoff.staff_case_id
+                self.assertEqual(cases[0]["case_id"], case_id)
+                for batch_id in (r1.batch.batch_id, r2.batch.batch_id):
+                    batch = store.get_batch(batch_id)
+                    self.assertEqual((batch.status, batch.route_stage, batch.staff_case_id), ("flushed", "staff_case_appended", case_id))
+                stale_commit, promoted = store.commit_batch_generation(r1.batch.batch_id, r1.batch.generation, route_stage="ready_for_triage")
+                self.assertIsNone(stale_commit)
+                self.assertIsNone(promoted)
+
+                responder = SupportResponder(store=store, preset_catalog=catalog)
+                runs_before = store.list_triage_runs(limit=10)
+                await responder.apply_committed_plan(stale_outcome, None, deliver_reply_fn=pipeline.deliver_reply)
+                self.assertEqual(store.list_triage_runs(limit=10), runs_before)
+
+                followup_payload = {"to_user": "gh_lib", "from_user": "reader_handoff", "msg_type": "text", "msg_id": "handoff-followup", "content": "人工"}
+                followup = pipeline.ingest_sync(followup_payload)
+                self.assertEqual(followup.filter_decision.category, "human_request")
+                self.assertEqual(followup.staff_case_id, case_id)
+                await pipeline.process_ingest_side_effects(followup, followup_payload)
+
+                detail_payload = {"to_user": "gh_lib", "from_user": "reader_handoff", "msg_type": "text", "msg_id": "handoff-detail", "content": "补充说明：系统显示仍可续借"}
+                detail = pipeline.ingest_sync(detail_payload)
+                self.assertEqual(detail.filter_decision.category, "human_request")
+                self.assertEqual(detail.staff_case_id, case_id)
+                self.assertIsNone(detail.batch)
+                await pipeline.process_ingest_side_effects(detail, detail_payload)
+                self.assertTrue(all("不经过 AI 分诊" in text for user, text in sent if user == "reader_handoff"))
+                self.assertEqual(
+                    sum("不经过 AI 分诊" in text for user, text in sent if user == "reader_handoff"),
+                    1,
+                )
+                self.assertEqual(triaged, [r1.batch.batch_id])
+
+                store.create_staff_case(account_id="gh_lib", reader_id="ordinary_reader", summary="普通待办")
+                ordinary_payload = {"to_user": "gh_lib", "from_user": "ordinary_reader", "msg_type": "text", "msg_id": "ordinary-followup", "content": "另一个普通问题"}
+                ordinary = pipeline.ingest_sync(ordinary_payload)
+                self.assertEqual(ordinary.filter_decision.category, "question")
+                self.assertIsNotNone(ordinary.batch)
+            finally:
+                await pipeline.stop()
+                store.close()
+
+        asyncio.run(scenario())
+
     def test_immediate_mode_preemption_barrier_cap_and_restart_recovery(self):
         clock = FakeClock()
         store = SupportStore(

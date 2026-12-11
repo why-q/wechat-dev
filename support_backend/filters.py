@@ -27,6 +27,9 @@ GREETING_REPLY = (
     "（支持咨询开闭馆时间、图书借还续借预约、电子资源及馆内服务等）"
 )
 
+HUMAN_HANDOFF_REPLY = "已为您登记馆员待办，本条请求不经过 AI 分诊。馆员会通过图书馆公众号跟进；需要补充时请继续发送消息。"
+_EXPLICIT_HUMAN_REQUEST_TOKENS = frozenset({"人工", "转人工", "人工客服", "转人工客服"})
+
 DEFAULT_GRAY_ENROLL_KEYWORD = ""
 
 GRAY_ENROLL_ADDED_REPLY = (
@@ -149,6 +152,8 @@ _FEEDBACK_POSITIVE_OR_SUGGESTION_RE = re.compile(
     r"表扬(?:一下)?(?:图书馆|工作人员|馆员|阿姨)|建议(?:图书馆|贵馆|你们|二楼|三楼|东海岸|桑浦山)?(?:增加|增设|多加|多放|改进|调整|优化|改善|取消|开通|配备))"
 )
 
+_AI_RESPONSE_REPORT_RE = re.compile(r"^答错了[：:]\s*\S")
+
 _STRONG_FOLLOW_UP_MARKERS = (
     "还是不行",
     "依然不行",
@@ -225,7 +230,7 @@ def is_reader_closing_ack(text: str, *, rule_catalog: Any = None) -> bool:
 class FilterDecision:
     """Outcome of classifying one inbound WeChat message or event."""
 
-    category: str  # emergency | feedback | greeting | gray_enroll | unsupported | question | invalid
+    category: str  # emergency | feedback | greeting | gray_enroll | human_request | unsupported | question | invalid
     reason: str
     normalized_text: str
 
@@ -353,6 +358,13 @@ def classify_message(
 
     enroll_target = _normalize_keyword(gray_enroll_keyword)
     normalized_phrase = _normalize_keyword(without_emoji)
+    if normalized_phrase.replace(" ", "") in _EXPLICIT_HUMAN_REQUEST_TOKENS:
+        return FilterDecision(
+            category="human_request",
+            reason="explicit_human_request",
+            normalized_text=trimmed_text,
+        )
+
     if enroll_target and normalized_phrase == enroll_target:
         return FilterDecision(category="gray_enroll", reason="gray_allowlist_keyword", normalized_text=trimmed_text)
 
@@ -411,6 +423,9 @@ def classify_message(
                 normalized_text=trimmed_text,
             )
 
+        if _AI_RESPONSE_REPORT_RE.match(normalized_text):
+            return FilterDecision(category="feedback", reason="reader_suggestion", normalized_text=trimmed_text)
+
         matched_feedback, feedback_reason = rule_catalog.match_feedback(normalized_text)
         if matched_feedback:
             return FilterDecision(
@@ -424,6 +439,9 @@ def classify_message(
 
         if _is_hard_physical_trapped_emergency(normalized_text):
             return FilterDecision(category="emergency", reason="physical_trapped", normalized_text=trimmed_text)
+
+        if _AI_RESPONSE_REPORT_RE.match(normalized_text):
+            return FilterDecision(category="feedback", reason="reader_suggestion", normalized_text=trimmed_text)
 
         if (
             _FEEDBACK_POSITIVE_OR_SUGGESTION_RE.search(normalized_text)

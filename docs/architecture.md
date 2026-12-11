@@ -15,6 +15,7 @@ flowchart TD
     B -->|greeting| GRT[零延迟直返问候语]
     B -->|emergency| EMG[建 emergency 工单 + 热线回复]
     B -->|feedback| FB[写 feedback_records + 回执]
+    B -->|显式人工请求| HR[直接登记 staff_todo，不进入 AI 分诊]
     B -->|question| SCH[即时抢占 / 可选防抖合批]
 
     SCH --> T1A{"Tier 1a：1.* 别名 / 自学习词库"}
@@ -46,7 +47,7 @@ flowchart TD
 - **LLM 提示词**（`SUPPORT_PROMPTS_DIR` / `PromptCatalog`）：8 个系统必需提示词（决策、RAG、澄清、模板生成/自审/双审、评测裁判）+ 自定义提示词。
 - **业务策略**（`SUPPORT_POLICIES_DIR` / `PolicyCatalog`）：4 类系统策略（自学习准入护栏、脱敏与公有联络保留、文章清洗、站点品牌与长文出处格式）+ 自定义策略。
 
-前置过滤按优先级判定 7 类消息：
+前置过滤按优先级判定 8 类消息：
 
 | 分类 | 触发条件 | 动作 |
 |---|---|---|
@@ -55,7 +56,8 @@ flowchart TD
 | `greeting` | 孤立问候（`你好`、`在吗`、`hi` 等，含自学习问候词） | 零延迟直返问候语，不建单 |
 | `gray_enroll` | 整句匹配服务端环境变量 `SUPPORT_GRAY_ENROLL_KEYWORD`（未设默认关闭） | 原子写入 `auto_reply_allowlist` 并回执 |
 | `emergency` | 无歧义硬正则（火情、爆管、急救、人身被困，排除找书/储物柜/校园卡等） | 建 `emergency` 工单并立即回复热线 |
-| `feedback` | 非紧急建议或表扬（不拦截荐购咨询与现场投诉） | 写 `feedback_records` 并回执 |
+| `feedback` | 非紧急建议、表扬；AI 答复错误或不合逻辑时发送「答错了：具体问题」，优先登记反馈，即使说明含问句 | 写入 `feedback_records` 并回执，不进入 AI 分诊 |
+| `human_request` | 用户发送「人工」等明确转人工口令 | 直接登记 `staff_todo`，绕过 AI；新显式请求回执一次，开放工单后续消息并入工单且不重复回执 |
 | `question` | 其余有效文本 | 进入问答调度管道 |
 
 ## 2. 调度合批与提交屏障（`pipeline.py`）
@@ -64,6 +66,7 @@ flowchart TD
 - **即时抢占模式（默认，`SUPPORT_MERGE_ENABLED=false`）**：首条 `question` 立即启动分诊；提交前同读者连发消息且未超 `SUPPORT_IMMEDIATE_MAX_PREEMPTS`（默认 `2`，即单轮最多 3 条）与 `10s` 上限时，追加文本、递增 `generation` 并取消旧任务重跑；通过 `commit_batch_generation` 提交屏障防双发；超限后锁批并将后续消息排入 `queued` 接力。
 - **防抖合并模式（可选，`SUPPORT_MERGE_ENABLED=true`）**：`3s` 静默 / `10s` 上限统一到期冲刷。
 - **停机与重启恢复**：优雅停机等待在途任务最多 10 秒；重启后自动恢复 `processing`/`queued` 及已 `flushed` 但缺失 `triage_runs` 的批次。
+- **显式转人工**：原子创建 `staff_todo`，将未完成的提问批次并入工单，取消可取消的在途任务并阻止过期提交；已启动的模型请求可能无法撤回。
 
 ## 3. 工单续接、分层问答与自学习词库
 

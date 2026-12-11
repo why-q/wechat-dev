@@ -212,6 +212,9 @@ def safe_errmsg(value: object) -> str:
     return " ".join(cleaned.split())[:96]
 
 
+
+MAX_CUSTOMER_MESSAGE_BYTES = 1800
+
 def truncate_utf8(text: str, byte_limit: int) -> str:
     """Truncate text cleanly at UTF-8 character boundaries within byte_limit."""
     if byte_limit <= 0:

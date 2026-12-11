@@ -1149,6 +1149,43 @@ class SupportStore:
                         )
                         staff_case_id = active_case_id
 
+                elif decision.category == "human_request" and reader_id:
+                    staff_case_id, preempted_batch_id, handoff_reason = self._route_explicit_handoff_locked(
+                        account_id=account_id,
+                        reader_id=reader_id,
+                        seq=seq,
+                        text=decision.normalized_text,
+                        now_epoch=now_epoch,
+                        now_utc=now_utc,
+                    )
+                    effective_decision = FilterDecision(
+                        category="human_request",
+                        reason=handoff_reason,
+                        normalized_text=decision.normalized_text,
+                    )
+
+                elif decision.category == "question" and reader_id and (
+                    (explicit_case_id := self._find_open_explicit_handoff_case_locked(account_id, reader_id))
+                    is not None
+                ):
+                    self._append_followup_to_staff_case_locked(
+                        explicit_case_id,
+                        merged_text=decision.normalized_text,
+                        source_event_seq=seq,
+                        now_epoch=now_epoch,
+                        now_utc=now_utc,
+                    )
+                    self._conn.execute(
+                        "UPDATE inbound_events SET filter_category = 'human_request', filter_reason = 'explicit_human_followup' WHERE seq = ?",
+                        (seq,),
+                    )
+                    staff_case_id = explicit_case_id
+                    effective_decision = FilterDecision(
+                        category="human_request",
+                        reason="explicit_human_followup",
+                        normalized_text=decision.normalized_text,
+                    )
+
                 elif decision.category == "question" and reader_id:
                     if is_reader_closing_ack(content_raw, rule_catalog=self._get_filter_rule_catalog()):
                         closed_ack_id = self._auto_close_replied_case_on_ack_locked(
@@ -2629,6 +2666,144 @@ class SupportStore:
                 return None
             return float(row["next_flush"])
 
+    def _find_open_explicit_handoff_case_locked(self, account_id: str, reader_id: str) -> int | None:
+        row = self._conn.execute(
+            """
+            SELECT sc.case_id
+            FROM staff_cases AS sc
+            JOIN inbound_events AS ie ON ie.staff_case_id = sc.case_id
+            WHERE sc.account_id = ? AND sc.reader_id = ?
+              AND sc.case_kind = 'staff_todo' AND sc.status = 'open'
+              AND ie.filter_category = 'human_request'
+              AND ie.filter_reason = 'explicit_human_request'
+            ORDER BY ie.received_at_epoch DESC, sc.case_id DESC
+            LIMIT 1
+            """,
+            (account_id or "default", reader_id),
+        ).fetchone()
+        return int(row["case_id"]) if row is not None else None
+
+    def has_open_explicit_handoff(self, account_id: str, reader_id: str) -> bool:
+        """Return whether reader has an unresolved explicit handoff case."""
+        with self._lock:
+            return self._find_open_explicit_handoff_case_locked(account_id, reader_id) is not None
+
+    def _route_explicit_handoff_locked(
+        self,
+        *,
+        account_id: str,
+        reader_id: str,
+        seq: int,
+        text: str,
+        now_epoch: float,
+        now_utc: str,
+    ) -> tuple[int, int | None, str]:
+        active_case_id = self._find_open_explicit_handoff_case_locked(account_id, reader_id)
+        pending_rows = self._conn.execute(
+            """
+            SELECT batch_id, status, generation
+            FROM merge_batches
+            WHERE account_id = ? AND reader_id = ? AND staff_case_id IS NULL
+              AND (
+                  status IN ('open', 'processing', 'queued')
+                  OR (
+                      status = 'flushed' AND route_stage = 'ready_for_triage'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM triage_runs
+                          WHERE triage_runs.batch_id = merge_batches.batch_id
+                      )
+                  )
+              )
+            ORDER BY first_received_at_epoch, batch_id
+            """,
+            (account_id or "default", reader_id),
+        ).fetchall()
+        case_id = active_case_id
+        pending_start = 0
+        preempted_batch_id: int | None = None
+
+        if case_id is None and pending_rows:
+            first = pending_rows[0]
+            first_batch_id = int(first["batch_id"])
+            _, first_text = self._ordered_batch_texts_locked(first_batch_id)
+            first_text = first_text or "读者请求人工服务"
+            case_id = self._create_staff_case_locked(
+                account_id=account_id,
+                reader_id=reader_id,
+                summary=first_text[:120],
+                latest_message=first_text,
+                source_batch_id=first_batch_id,
+                now_val=now_epoch,
+                now_utc=now_utc,
+            )
+            cursor = self._conn.execute(
+                """
+                UPDATE merge_batches
+                SET status = 'flushed', merged_text = ?, flushed_at_epoch = ?,
+                    route_stage = 'staff_case_appended', staff_case_id = ?
+                WHERE batch_id = ? AND status = ? AND generation = ?
+                """,
+                (
+                    first_text if first_text != "读者请求人工服务" else "",
+                    now_epoch,
+                    case_id,
+                    first_batch_id,
+                    str(first["status"]),
+                    int(first["generation"]),
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Pending handoff batch changed during transaction")
+            self._conn.execute(
+                "UPDATE inbound_events SET staff_case_id = ? WHERE batch_id = ?",
+                (case_id, first_batch_id),
+            )
+            if str(first["status"]) == "processing":
+                preempted_batch_id = first_batch_id
+            pending_start = 1
+        elif case_id is None:
+            case_id = self._create_staff_case_locked(
+                account_id=account_id,
+                reader_id=reader_id,
+                summary="读者请求人工服务",
+                latest_message=text,
+                source_event_seq=seq,
+                now_val=now_epoch,
+                now_utc=now_utc,
+            )
+
+        for pending in pending_rows[pending_start:]:
+            batch_id = int(pending["batch_id"])
+            event_seqs, merged_text = self._ordered_batch_texts_locked(batch_id)
+            committed = self._apply_flush_commit_locked(
+                batch_id=batch_id,
+                event_seqs=event_seqs,
+                merged_text=merged_text,
+                route_stage="staff_case_appended",
+                matched_case_id=case_id,
+                now_epoch=now_epoch,
+                expected_status=str(pending["status"]),
+                expected_generation=int(pending["generation"]),
+            )
+            if not committed:
+                raise RuntimeError("Pending handoff batch changed during transaction")
+            if str(pending["status"]) == "processing":
+                preempted_batch_id = batch_id
+
+        if active_case_id is not None or pending_rows:
+            self._append_followup_to_staff_case_locked(
+                case_id,
+                merged_text=text,
+                source_event_seq=seq,
+                now_epoch=now_epoch,
+                now_utc=now_utc,
+            )
+        return (
+            case_id,
+            preempted_batch_id,
+            "explicit_human_followup" if active_case_id is not None else "explicit_human_request",
+        )
+
     def _create_staff_case_locked(
         self,
         *,
@@ -2796,6 +2971,56 @@ class SupportStore:
             case_dict["recent_messages_text"] = " ".join(m["content"] for m in recent_messages)
             return case_dict
 
+    def _append_followup_to_staff_case_locked(
+        self,
+        case_id: int,
+        *,
+        merged_text: str,
+        source_batch_id: int | None = None,
+        source_event_seq: int | None = None,
+        now_epoch: float,
+        now_utc: str,
+    ) -> StaffCaseSnapshot | None:
+        body = (merged_text or "").strip()
+        if not body or self._conn.execute(
+            "SELECT 1 FROM staff_cases WHERE case_id = ?", (case_id,)
+        ).fetchone() is None:
+            return None
+        self._conn.execute(
+            """
+            UPDATE staff_cases
+            SET status = 'open', closed_at_utc = NULL, closed_by = '', resolution_note = '',
+                latest_message = ?, updated_at_epoch = ?, updated_at_utc = ?
+            WHERE case_id = ?
+            """,
+            (body, now_epoch, now_utc, case_id),
+        )
+        self._conn.execute(
+            """
+            INSERT INTO staff_case_messages(
+                case_id, batch_id, event_seq, sender_role, content, created_at_epoch, created_at_utc
+            ) VALUES (?, ?, ?, 'reader', ?, ?, ?)
+            """,
+            (case_id, source_batch_id, source_event_seq, body, now_epoch, now_utc),
+        )
+        if source_batch_id is not None:
+            self._conn.execute(
+                "UPDATE merge_batches SET route_stage = 'staff_case_appended', staff_case_id = ? WHERE batch_id = ?",
+                (case_id, source_batch_id),
+            )
+            self._conn.execute(
+                "UPDATE inbound_events SET staff_case_id = ? WHERE batch_id = ?",
+                (case_id, source_batch_id),
+            )
+            self._attach_batch_context_to_case_locked(case_id, source_batch_id, now_epoch, now_utc)
+        elif source_event_seq is not None:
+            self._conn.execute(
+                "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ?",
+                (case_id, source_event_seq),
+            )
+        row = self._conn.execute("SELECT * FROM staff_cases WHERE case_id = ?", (case_id,)).fetchone()
+        return self._row_to_case(row) if row is not None else None
+
     def append_followup_to_staff_case(
         self,
         case_id: int,
@@ -2806,60 +3031,20 @@ class SupportStore:
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
         """Append a reader follow-up to an existing case and flip it back to `open`."""
-        body = (merged_text or "").strip()
-        if not body:
+        if not (merged_text or "").strip():
             return None
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
-            now_utc = _utc_iso(now_val)
-            existing = self._conn.execute(
-                "SELECT case_id FROM staff_cases WHERE case_id = ?",
-                (case_id,),
-            ).fetchone()
-            if existing is None:
-                return None
             with self._conn:
-                self._conn.execute(
-                    """
-                    UPDATE staff_cases
-                    SET status = 'open',
-                        closed_at_utc = NULL,
-                        closed_by = '',
-                        resolution_note = '',
-                        latest_message = ?,
-                        updated_at_epoch = ?,
-                        updated_at_utc = ?
-                    WHERE case_id = ?
-                    """,
-                    (body, now_val, now_utc, case_id),
+                return self._append_followup_to_staff_case_locked(
+                    case_id,
+                    merged_text=merged_text,
+                    source_batch_id=source_batch_id,
+                    source_event_seq=source_event_seq,
+                    now_epoch=now_val,
+                    now_utc=_utc_iso(now_val),
                 )
-                self._conn.execute(
-                    """
-                    INSERT INTO staff_case_messages(
-                        case_id, batch_id, event_seq, sender_role, content, created_at_epoch, created_at_utc
-                    ) VALUES (?, ?, ?, 'reader', ?, ?, ?)
-                    """,
-                    (case_id, source_batch_id, source_event_seq, body, now_val, now_utc),
-                )
-                if source_batch_id is not None:
-                    self._conn.execute(
-                        "UPDATE merge_batches SET route_stage = 'staff_case_appended', staff_case_id = ? WHERE batch_id = ?",
-                        (case_id, source_batch_id),
-                    )
-                    self._conn.execute(
-                        "UPDATE inbound_events SET staff_case_id = ? WHERE batch_id = ?",
-                        (case_id, source_batch_id),
-                    )
-                    self._attach_batch_context_to_case_locked(
-                        case_id, source_batch_id, now_val, now_utc
-                    )
-                elif source_event_seq is not None:
-                    self._conn.execute(
-                        "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ?",
-                        (case_id, source_event_seq),
-                    )
-            row = self._conn.execute("SELECT * FROM staff_cases WHERE case_id = ?", (case_id,)).fetchone()
-            return self._row_to_case(row) if row is not None else None
+
 
     def close_replied_staff_case_on_ack(
         self,

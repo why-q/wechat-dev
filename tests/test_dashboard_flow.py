@@ -132,6 +132,7 @@ class DashboardFlowUnitTests(unittest.TestCase):
             ("feedback", "gate_instant"),
             ("gray_enroll", "gate_instant"),
             ("emergency", "gate_emergency"),
+            ("human_request", "gate_staff"),
         ):
             plan = resolve_flight_plan({"seq": 1, "filter_category": cat})
             self.assertEqual(plan["status"], "landed")

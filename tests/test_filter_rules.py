@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
@@ -287,12 +288,17 @@ class SeedFilesAndParityTests(unittest.TestCase):
             ("text", "意见：希望能延长自习室开放时间", ""),
             ("text", "提个建议，阅览区可以多放一些台灯", ""),
             ("text", "反馈一下，今天馆内温度很舒适", ""),
+            ("text", "反馈：AI回答错误，开馆时间与官网不一致", ""),
+            ("text", "人工", ""),
+            ("text", "转人工", ""),
+            ("text", "人工客服", ""),
             ("text", "点赞图书馆新换的座椅", ""),
             ("text", "建议图书馆推荐购买新书", ""),
             ("text", "如何向图书馆荐购图书", ""),
             ("text", "建议图书馆多开点座位可以吗？", ""),
             ("text", "反馈一下研讨室预约系统报错", ""),
             ("text", "投诉！有人在阅览区占座吵死了", ""),
+            ("text", "答错了：你刚才回答几点开门？", ""),
             ("text", "意见：为什么不能延长借期？", ""),
         ]
 
@@ -320,6 +326,24 @@ class SeedFilesAndParityTests(unittest.TestCase):
                 (base.category, base.reason, base.normalized_text),
                 f"default parity mismatch for ({msg_type!r}, {content!r}, {event!r})",
             )
+            if content in {
+                "反馈：AI回答错误，开馆时间与官网不一致",
+                "答错了：你刚才回答几点开门？",
+            }:
+                self.assertEqual((base.category, seed.category, dflt.category), ("feedback",) * 3)
+            if content.startswith("答错了："):
+                feedback_rule = self.seeded_catalog.get("feedback")
+                assert feedback_rule is not None
+                legacy_catalog = self.seeded_catalog.with_draft_override(
+                    replace(feedback_rule, override_patterns=())
+                )
+                legacy_decision = classify_message(
+                    msg_type=msg_type,
+                    content=content,
+                    event=event,
+                    rule_catalog=legacy_catalog,
+                )
+                self.assertEqual(legacy_decision.category, "feedback")
             if msg_type == "text":
                 self.assertEqual(
                     is_reader_closing_ack(content, rule_catalog=self.seeded_catalog),

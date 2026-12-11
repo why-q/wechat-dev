@@ -91,6 +91,7 @@ from support_backend.runtime_logs import (
 
 from support_backend.shared import (
     atomic_write_text as _atomic_write_text,
+    MAX_CUSTOMER_MESSAGE_BYTES,
     build_ssrf_safe_opener,
     env_bool as _env_bool,
     env_float as _env_float,
@@ -190,7 +191,6 @@ _CLOUD_ECHO_TEXT = os.environ.get("RELAY_CLOUD_ECHO_TEXT", "").strip()
 MAX_BODY_BYTES = 512 * 1024
 MAX_ARTICLES_BODY_BYTES = 8 * 1024 * 1024
 MAX_UPSTREAM_RESPONSE_BYTES = 1 * 1024 * 1024
-MAX_CUSTOMER_MESSAGE_BYTES = 1800
 MAX_TEST_REPLY_CHARS = 2000
 MAX_USER_ID_CHARS = 128
 MAX_CASE_SUMMARY_CHARS = 512

@@ -31,6 +31,7 @@ from support_backend import (
     format_grounded_answer,
     normalize_alias_text,
 )
+from support_backend.responder import AI_RESPONSE_DISCLOSURE_FOOTER
 
 
 async def _asgi_req(
@@ -360,7 +361,10 @@ class Step3OrchestrationTests(unittest.TestCase):
             if "续借出问题" in q:
                 return Tier2Result(
                     outcome="answered",
-                    reply_text="请先检查图书是否已逾期或被他人预约，若仍失败可联系总服务台 0754-8650 2958。",
+                    reply_text=(
+                        "请先检查图书是否已逾期或被他人预约，若仍失败可联系总服务台。"
+                        + "图书馆规则说明。" * 400
+                    ),
                     short_conclusion="检查是否逾期或被预约。",
                     source_url="https://www.lib.stu.edu.cn/faq-page",
                     section_title="书刊借阅",
@@ -411,6 +415,11 @@ class Step3OrchestrationTests(unittest.TestCase):
                 ["exact_alias", "tier2_short", "tier2_fallback"],
             )
             self.assertEqual(runs_by_batch[2]["decision_route"], "timeout")
+            tier2_reply = next(content for user, content in sent if user == "o_timeout_ok")
+            self.assertTrue(tier2_reply.endswith(AI_RESPONSE_DISCLOSURE_FOOTER))
+            self.assertIn("答错了：具体问题", tier2_reply)
+            self.assertIn("需人工协助，请发送「人工」。", tier2_reply)
+            self.assertLessEqual(len(tier2_reply.encode("utf-8")), relay_receiver.MAX_CUSTOMER_MESSAGE_BYTES)
             cases = verify_store.list_staff_cases(status="open")
             self.assertEqual(len(cases), 1)
             self.assertIn("个人欠款详情", cases[0]["summary"])
@@ -3959,6 +3968,51 @@ class RagPresetAutoScanTests(unittest.TestCase):
             self.assertEqual(verify.list_preset_drafts(status="draft", limit=50), [])
         finally:
             verify.close()
+
+    def test_tier2_preset_scan_receives_raw_answer_after_outbound_footer(self):
+        from support_backend.filters import classify_message
+        from support_backend.responder import TriagePlan
+        from support_backend.schema import FlushOutcome
+
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            question = "东海岸静音舱怎么预约？开放到几点？"
+            payload = {"to_user": "gh_lib", "from_user": "o_scan_footer", "msg_type": "text", "msg_id": "scan-footer", "content": question}
+            event = store.ingest_event(payload, classify_message("text", question))
+            self.assertIsNotNone(event.batch)
+            outcome = FlushOutcome(batch=event.batch, event_seqs=(event.seq,), route_stage="ready_for_triage")
+            responder = SupportResponder(
+                store=store,
+                preset_catalog=self.catalog,
+                rag_preset_scan_enabled=True,
+            )
+            responder.auto_learn_enabled = False
+            raw_answer = "东海岸静音舱需提前预约。"
+            delivered: list[dict[str, object]] = []
+            scanned: list[dict[str, object]] = []
+
+            async def fake_deliver(**kwargs):
+                delivered.append(kwargs)
+                return 1
+
+            with patch.object(responder, "_schedule_rag_preset_scan", side_effect=lambda **kwargs: scanned.append(kwargs)):
+                asyncio.run(
+                    responder.apply_committed_plan(
+                        outcome,
+                        TriagePlan(
+                            stage_path="tier2_short",
+                            clarified_already=False,
+                            combined_question=question,
+                            reply_text=raw_answer,
+                        ),
+                        deliver_reply_fn=fake_deliver,
+                    )
+                )
+
+            self.assertEqual(delivered[0]["content"], raw_answer + AI_RESPONSE_DISCLOSURE_FOOTER)
+            self.assertEqual(scanned[0]["reply_text"], raw_answer)
+        finally:
+            store.close()
 
     def test_rag_preset_scan_runs_after_delivery_and_survives_blocked_cancel_on_shutdown(self):
         events: list[str] = []
