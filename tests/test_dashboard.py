@@ -1908,10 +1908,18 @@ eval(src);
             latest_message="三楼阅览室漏水了！",
         )
         self.assertGreater(emg.case_id, 0)
+        self.store.create_dashboard_user(
+            username="circulation_librarian",
+            password="librarian-test-password",
+            display_name="流通馆员",
+            role="librarian",
+            department="circulation",
+        )
+        librarian_headers = self._request_headers("circulation_librarian", "librarian-test-password")
         page_res = self.client.request(
             "GET",
             "/dashboard/librarian",
-            headers=self._request_headers("librarian", "librarian-test-password"),
+            headers=librarian_headers,
         )
         self.assertEqual(page_res.status_code, 200)
         self.assertIn('<div id="urgent-banners">', page_res.text)
@@ -1920,12 +1928,12 @@ eval(src);
         frag_res = self.client.request(
             "GET",
             "/dashboard/librarian/lists-fragment",
-            headers=self._request_headers("librarian", "librarian-test-password"),
+            headers=librarian_headers,
         )
         self.assertEqual(frag_res.status_code, 200)
         payload = json.loads(frag_res.text)
         self.assertIn("urgent_html", payload)
-        self.assertIn("漏水紧急处理", payload["queue_html"])
+        self.assertIn("漏水紧急处理", payload["urgent_html"])
         self.assertIsInstance(payload.get("open_total"), int)
         self.assertGreaterEqual(payload["open_total"], 1)
 
