@@ -3587,6 +3587,7 @@ class SupportStore:
         *,
         reason: str = "",
         ignored_by: str = "",
+        expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
         """Mark an open/replied staff case as ignored (excluded from KPIs and 72h follow-up)."""
@@ -3606,8 +3607,10 @@ class SupportStore:
                         resolution_note = ?,
                         closed_by = ?
                     WHERE case_id = ? AND status IN ('open', 'replied')
+                      AND (? IS NULL OR department = ?)
                     """,
-                    (now_utc, now_val, now_utc, clean_reason, clean_operator, int(case_id)),
+                    (now_utc, now_val, now_utc, clean_reason, clean_operator, int(case_id),
+                     expected_department, expected_department),
                 )
                 if cursor.rowcount > 0:
                     self._set_case_events_ignored_locked(
@@ -3615,6 +3618,8 @@ class SupportStore:
                         ignored_at_epoch=now_val,
                         ignored_by=clean_operator,
                     )
+                if cursor.rowcount == 0 and expected_department is not None:
+                    return None
             row = self._conn.execute(
                 "SELECT * FROM staff_cases WHERE case_id = ?", (int(case_id),)
             ).fetchone()
@@ -3624,6 +3629,7 @@ class SupportStore:
         self,
         case_id: int,
         *,
+        expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
         """Restore an ignored staff case back to open and clear ignored flags on its events."""
@@ -3640,9 +3646,9 @@ class SupportStore:
                         resolution_note = '',
                         updated_at_epoch = ?,
                         updated_at_utc = ?
-                    WHERE case_id = ? AND status = 'ignored'
+                    WHERE case_id = ? AND status = 'ignored' AND (? IS NULL OR department = ?)
                     """,
-                    (now_val, now_utc, int(case_id)),
+                    (now_val, now_utc, int(case_id), expected_department, expected_department),
                 )
                 if cursor.rowcount > 0:
                     self._set_case_events_ignored_locked(
@@ -3650,6 +3656,8 @@ class SupportStore:
                         ignored_at_epoch=None,
                         ignored_by="",
                     )
+                if cursor.rowcount == 0 and expected_department is not None:
+                    return None
             row = self._conn.execute(
                 "SELECT * FROM staff_cases WHERE case_id = ?", (int(case_id),)
             ).fetchone()
@@ -3694,10 +3702,16 @@ class SupportStore:
         event_seq: int,
         *,
         ignored_by: str = "",
+        expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Mark a retained reader inbox event as ignored and also ignore its linked active case if any."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if expected_department is not None and not self.can_access_inbox_event(
+                event_seq, expected_department, write=True
+            ):
+                return None
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             clean_operator = ignored_by.strip()[:64]
@@ -3773,10 +3787,16 @@ class SupportStore:
         self,
         event_seq: int,
         *,
+        expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Undo ignore on a retained inbox event and reopen its linked ignored case if any."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if expected_department is not None and not self.can_access_inbox_event(
+                event_seq, expected_department, write=True
+            ):
+                return None
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             clauses = [
@@ -3864,6 +3884,7 @@ class SupportStore:
         *,
         resolution_note: str = "",
         closed_by: str = "",
+        expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
         """Mark a staff case resolved on the Dashboard so later questions take normal flow."""
@@ -3882,9 +3903,10 @@ class SupportStore:
                         updated_at_utc = ?,
                         resolution_note = ?,
                         closed_by = ?
-                    WHERE case_id = ? AND status IN ('open', 'replied')
+                    WHERE case_id = ? AND status IN ('open', 'replied') AND (? IS NULL OR department = ?)
                     """,
-                    (now_utc, now_val, now_utc, clean_note, clean_operator, case_id),
+                    (now_utc, now_val, now_utc, clean_note, clean_operator, case_id,
+                     expected_department, expected_department),
                 )
                 if cursor.rowcount > 0 and clean_note:
                     self._conn.execute(
@@ -3895,6 +3917,8 @@ class SupportStore:
                         """,
                         (case_id, clean_note, clean_operator, now_val, now_utc),
                     )
+                if cursor.rowcount == 0 and expected_department is not None:
+                    return None
             row = self._conn.execute("SELECT * FROM staff_cases WHERE case_id = ?", (case_id,)).fetchone()
             return self._row_to_case(row) if row is not None else None
 
@@ -7721,7 +7745,7 @@ class SupportStore:
             }
 
     def dashboard_librarian_analytics(
-        self, now_epoch: float | None = None, include_closed: bool = False
+        self, now_epoch: float | None = None, include_closed: bool = False, *, department: str | None = None
     ) -> dict[str, Any]:
         """Return UTC+8 librarian queue, latency, and feedback analytics without ever exposing reader_id."""
         with self._lock:
@@ -7733,58 +7757,63 @@ class SupportStore:
 
             open_emerg_rows = self._conn.execute(
                 """
-                SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch
+                SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
+                       department, campus, needs_campus
                 FROM staff_cases
-                WHERE status = 'open' AND case_kind = 'emergency'
+                WHERE status = 'open' AND case_kind = 'emergency' AND (? IS NULL OR department = ?)
                 ORDER BY created_at_epoch ASC, case_id ASC
                 LIMIT 100
-                """
+                """, (department, department)
             ).fetchall()
             open_todo_rows = self._conn.execute(
                 """
-                SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch
+                SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
+                       department, campus, needs_campus
                 FROM staff_cases
-                WHERE status = 'open' AND case_kind <> 'emergency'
+                WHERE status = 'open' AND case_kind <> 'emergency' AND (? IS NULL OR department = ?)
                 ORDER BY created_at_epoch ASC, case_id ASC
                 LIMIT 500
-                """
+                """, (department, department)
             ).fetchall()
 
             closed_display_limit = 500 if include_closed else 20
             recent_closed_rows = self._conn.execute(
                 """
                 SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
-                       created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by
+                       created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
+                       department, campus, needs_campus
                 FROM staff_cases
-                WHERE status = 'closed'
+                WHERE status = 'closed' AND (? IS NULL OR department = ?)
                 ORDER BY updated_at_epoch DESC, case_id DESC
                 LIMIT ?
                 """,
-                (closed_display_limit,),
+                (department, department, closed_display_limit),
             ).fetchall()
 
             replied_rows = self._conn.execute(
                 """
                 SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
-                       created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by
+                       created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
+                       department, campus, needs_campus
                 FROM staff_cases
-                WHERE status = 'replied'
+                WHERE status = 'replied' AND (? IS NULL OR department = ?)
                 ORDER BY updated_at_epoch DESC, case_id DESC
                 LIMIT 200
-                """
+                """, (department, department)
             ).fetchall()
 
             ignored_rows = (
                 self._conn.execute(
                     """
                     SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
-                           created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by
+                           created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
+                           department, campus, needs_campus
                     FROM staff_cases
-                    WHERE status = 'ignored'
+                    WHERE status = 'ignored' AND (? IS NULL OR department = ?)
                     ORDER BY updated_at_epoch DESC, case_id DESC
                     LIMIT ?
                     """,
-                    (closed_display_limit,),
+                    (department, department, closed_display_limit),
                 ).fetchall()
                 if include_closed
                 else []
@@ -7801,6 +7830,7 @@ class SupportStore:
                 + [int(r["case_id"]) for r in closed_detail_rows]
             )
             messages_by_case: dict[int, list[dict[str, Any]]] = {cid: [] for cid in msg_case_ids}
+            transfers_by_case: dict[int, list[dict[str, Any]]] = {cid: [] for cid in msg_case_ids}
             if msg_case_ids:
                 placeholders = ",".join("?" for _ in msg_case_ids)
                 msg_rows = self._conn.execute(
@@ -7813,6 +7843,12 @@ class SupportStore:
                     """,
                     msg_case_ids,
                 ).fetchall()
+                for transfer in self._conn.execute(
+                    f"""SELECT case_id, from_department, to_department, actor, reason, created_at_utc
+                        FROM staff_case_transfers WHERE case_id IN ({placeholders}) ORDER BY transfer_id""",
+                    msg_case_ids,
+                ).fetchall():
+                    transfers_by_case[int(transfer["case_id"])].append(dict(transfer))
                 att_map = self._load_public_attachments_by_ids_locked(
                     int(mrow["attachment_id"])
                     for mrow in msg_rows
@@ -7857,6 +7893,10 @@ class SupportStore:
                 return {
                     "case_id": cid,
                     "case_kind": str(row["case_kind"]),
+                    "department": str(row["department"]),
+                    "campus": row["campus"],
+                    "needs_campus": bool(row["needs_campus"]),
+                    "transfers": transfers_by_case.get(cid, []),
                     "summary": str(row["summary"]),
                     "latest_message": str(row["latest_message"]),
                     "created_at_utc8": created_dt.strftime("%Y-%m-%d %H:%M"),
@@ -7917,8 +7957,9 @@ class SupportStore:
                 FROM staff_cases
                 WHERE created_at_epoch >= ? AND created_at_epoch < ?
                   AND status <> 'ignored'
+                  AND (? IS NULL OR department = ?)
                 """,
-                (today_start_epoch, tomorrow_start_epoch),
+                (today_start_epoch, tomorrow_start_epoch, department, department),
             ).fetchall()
             created_today_count = len(created_today_rows)
             for row in created_today_rows:
@@ -7928,9 +7969,9 @@ class SupportStore:
                 """
                 SELECT case_id, created_at_epoch, updated_at_epoch, closed_at_utc
                 FROM staff_cases
-                WHERE status = 'closed' AND updated_at_epoch >= ?
+                WHERE status = 'closed' AND updated_at_epoch >= ? AND (? IS NULL OR department = ?)
                 """,
-                (today_start_epoch,),
+                (today_start_epoch, department, department),
             ).fetchall()
             closed_today_samples: list[tuple[float, int, int]] = []
             for row in closed_today_candidates:
@@ -8051,6 +8092,10 @@ class SupportStore:
                     {
                         "case_id": cid,
                         "case_kind": str(row["case_kind"]),
+                        "department": str(row["department"]),
+                        "campus": row["campus"],
+                        "needs_campus": bool(row["needs_campus"]),
+                        "transfers": transfers_by_case.get(cid, []),
                         "status": row_status,
                         "summary": str(row["summary"]),
                         "latest_message": str(row["latest_message"]),
@@ -8065,18 +8110,15 @@ class SupportStore:
                     }
                 )
 
-            feedback_total_row = self._conn.execute(
-                "SELECT COUNT(*) FROM feedback_records"
-            ).fetchone()
-            feedback_total = int(feedback_total_row[0]) if feedback_total_row is not None else 0
-            feedback_rows = self._conn.execute(
-                """
-                SELECT feedback_id, created_at_epoch, content, status, staff_note
-                FROM feedback_records
-                ORDER BY feedback_id DESC
-                LIMIT 20
-                """
-            ).fetchall()
+            feedback_rows = []
+            feedback_total = 0
+            if department is None:
+                feedback_total_row = self._conn.execute("SELECT COUNT(*) FROM feedback_records").fetchone()
+                feedback_total = int(feedback_total_row[0]) if feedback_total_row is not None else 0
+                feedback_rows = self._conn.execute(
+                    """SELECT feedback_id, created_at_epoch, content, status, staff_note
+                       FROM feedback_records ORDER BY feedback_id DESC LIMIT 20"""
+                ).fetchall()
             recent_feedbacks = [
                 {
                     "feedback_id": int(row["feedback_id"]),
@@ -8771,8 +8813,8 @@ class SupportStore:
         self._conn.execute(
             """INSERT INTO staff_case_messages
                (case_id, sender_role, content, operator_username, created_at_epoch, created_at_utc)
-               VALUES (?, 'transfer', '', ?, ?, ?)""",
-            (case_id, actor.strip(), now_val, stamp),
+               VALUES (?, 'transfer', ?, ?, ?, ?)""",
+            (case_id, target_department, actor.strip(), now_val, stamp),
         )
         return {"case_id": case_id, "from_department": current, "to_department": target_department}
 
@@ -9877,6 +9919,64 @@ class SupportStore:
                 "open_count": total,
                 "emergency_count": emergency,
                 "todo_count": max(0, total - emergency),
+            }
+
+    def poll_department_notifications(
+        self, department: str, *, after_id: int | None = None, limit: int = 20,
+    ) -> dict[str, Any]:
+        """Return only current department cases, including transfers since the cursor."""
+        limit = max(1, min(50, int(limit)))
+        with self._lock:
+            now_dt = _epoch_to_utc8(float(self._clock()))
+            counts = self._conn.execute(
+                """SELECT COUNT(*) AS total,
+                          COALESCE(SUM(case_kind = 'emergency'), 0) AS emergency
+                   FROM staff_cases WHERE department = ? AND status = 'open'""",
+                (department,),
+            ).fetchone()
+            latest = int(self._conn.execute(
+                "SELECT COALESCE(MAX(item_id), 0) FROM staff_case_messages"
+            ).fetchone()[0])
+            rows = []
+            if after_id is not None:
+                rows = self._conn.execute(
+                    """SELECT m.item_id, m.case_id, m.event_seq, m.content, m.sender_role,
+                              m.created_at_epoch, m.created_at_utc, c.case_kind, c.summary
+                       FROM staff_case_messages m JOIN staff_cases c ON c.case_id = m.case_id
+                       WHERE m.item_id > ? AND c.department = ?
+                         AND ((m.sender_role = 'reader' AND c.status = 'open')
+                              OR (m.sender_role = 'transfer' AND m.content = ?))
+                       ORDER BY m.item_id LIMIT ?""",
+                    (max(0, int(after_id)), department, department, limit + 1),
+                ).fetchall()
+            has_more = len(rows) > limit
+            items = []
+            for row in rows[:limit]:
+                transferred = row["sender_role"] == "transfer"
+                case_id = int(row["case_id"])
+                items.append({
+                    "notification_id": int(row["item_id"]),
+                    "case_id": case_id,
+                    "event_seq": int(row["event_seq"]) if row["event_seq"] is not None else None,
+                    "case_kind": str(row["case_kind"]),
+                    "reason_code": "transferred" if transferred else "followup",
+                    "reason_label": "工单转入" if transferred else "读者留言",
+                    "reason_hint": "",
+                    "stage_path": "",
+                    "summary": truncate_notification_text(str(row["summary"]), limit=80),
+                    "message_preview": truncate_notification_text(str(row["summary"] if transferred else row["content"] or row["summary"]), limit=120),
+                    "created_hm": _epoch_to_utc8(float(row["created_at_epoch"])).strftime("%H:%M"),
+                    "created_at_utc": str(row["created_at_utc"]),
+                    "target_url": build_case_target_url(case_id),
+                })
+            if has_more and items:
+                latest = items[-1]["notification_id"]
+            total = int(counts["total"])
+            emergency = int(counts["emergency"])
+            return {
+                "latest_id": latest, "has_more": has_more, "open_count": total,
+                "emergency_count": emergency, "todo_count": total - emergency,
+                "server_time_utc8": now_dt.strftime("%H:%M:%S"), "items": items,
             }
 
     def poll_manual_reply_notifications(

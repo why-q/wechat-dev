@@ -55,3 +55,34 @@ class DepartmentStorageTests(unittest.TestCase):
         self.assertEqual(batch.staff_case_id, moved["case_id"])
         self.assertEqual(batch.route_stage, "staff_case_appended")
         self.assertNotEqual(batch.generation, original_generation)
+
+    def test_scoped_queue_notifications_and_stale_mutations(self):
+        private = self.store.create_staff_case(account_id="library", reader_id="reader1", summary="仅技术部可见")
+        other = self.store.create_staff_case(account_id="library", reader_id="reader2", summary="仅流通部可见")
+        cursor = self.store.poll_department_notifications("technology")["latest_id"]
+        self.store.transfer_staff_case(private.case_id, expected_department="circulation", target_department="technology", actor="alice")
+        payload = self.store.poll_department_notifications("technology", after_id=cursor)
+        self.assertEqual([item["case_id"] for item in payload["items"]], [private.case_id])
+        self.assertEqual(payload["items"][0]["reason_code"], "transferred")
+        scoped = self.store.dashboard_librarian_analytics(include_closed=True, department="technology")
+        self.assertEqual([case["case_id"] for case in scoped["open_todo"]], [private.case_id])
+        self.assertNotIn("仅流通部可见", str(scoped))
+        self.assertEqual(self.store.dashboard_librarian_analytics(department="")["open_counts"]["total"], 0)
+        self.assertIsNone(self.store.close_staff_case(private.case_id, expected_department="circulation"))
+        self.assertIsNone(self.store.ignore_staff_case(private.case_id, expected_department="circulation"))
+        self.assertEqual(self.store.get_staff_case_target(private.case_id)["status"], "open")
+        self.assertIsNotNone(self.store.ignore_staff_case(private.case_id, expected_department="technology"))
+        self.assertIsNone(self.store.restore_ignored_staff_case(private.case_id, expected_department="circulation"))
+        self.assertIsNotNone(self.store.restore_ignored_staff_case(private.case_id, expected_department="technology"))
+        self.assertFalse(self.store.can_access_case(other.case_id, "technology"))
+
+    def test_backup_restores_transfer_audit_and_owner(self):
+        case = self.store.create_staff_case(account_id="library", reader_id="reader", summary="问题")
+        self.store.transfer_staff_case(case.case_id, expected_department="circulation", target_department="office", actor="alice")
+        backup = Path(self.tmp.name) / "backup.sqlite"
+        self.store.export_sqlite_backup(backup)
+        self.store.clear_operational_history()
+        self.store.restore_from_sqlite(backup)
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["department"], "office")
+        audit = self.store._conn.execute("SELECT actor, to_department FROM staff_case_transfers").fetchone()
+        self.assertEqual(tuple(audit), ("alice", "office"))
