@@ -298,7 +298,10 @@ class SeedFilesAndParityTests(unittest.TestCase):
             ("text", "建议图书馆多开点座位可以吗？", ""),
             ("text", "反馈一下研讨室预约系统报错", ""),
             ("text", "投诉！有人在阅览区占座吵死了", ""),
-            ("text", "答错了：你刚才回答几点开门？", ""),
+            ("text", "反馈：你刚才回答几点开门？", ""),
+            ("text", "反馈:为什么借不了书?", ""),
+            ("text", "反馈系统什么时候开放？", ""),
+            ("text", "反馈：救命！有人晕倒了", ""),
             ("text", "意见：为什么不能延长借期？", ""),
         ]
 
@@ -328,10 +331,11 @@ class SeedFilesAndParityTests(unittest.TestCase):
             )
             if content in {
                 "反馈：AI回答错误，开馆时间与官网不一致",
-                "答错了：你刚才回答几点开门？",
+                "反馈：你刚才回答几点开门？",
+                "反馈:为什么借不了书?",
             }:
                 self.assertEqual((base.category, seed.category, dflt.category), ("feedback",) * 3)
-            if content.startswith("答错了："):
+            if content.startswith(("反馈：你", "反馈:")):
                 feedback_rule = self.seeded_catalog.get("feedback")
                 assert feedback_rule is not None
                 legacy_catalog = self.seeded_catalog.with_draft_override(
@@ -344,6 +348,10 @@ class SeedFilesAndParityTests(unittest.TestCase):
                     rule_catalog=legacy_catalog,
                 )
                 self.assertEqual(legacy_decision.category, "feedback")
+            if content == "反馈系统什么时候开放？":
+                self.assertEqual((base.category, seed.category, dflt.category), ("question",) * 3)
+            if content == "反馈：救命！有人晕倒了":
+                self.assertEqual((base.category, seed.category, dflt.category), ("emergency",) * 3)
             if msg_type == "text":
                 self.assertEqual(
                     is_reader_closing_ack(content, rule_catalog=self.seeded_catalog),

@@ -152,7 +152,7 @@ _FEEDBACK_POSITIVE_OR_SUGGESTION_RE = re.compile(
     r"表扬(?:一下)?(?:图书馆|工作人员|馆员|阿姨)|建议(?:图书馆|贵馆|你们|二楼|三楼|东海岸|桑浦山)?(?:增加|增设|多加|多放|改进|调整|优化|改善|取消|开通|配备))"
 )
 
-_AI_RESPONSE_REPORT_RE = re.compile(r"^答错了[：:]\s*\S")
+_AI_RESPONSE_REPORT_RE = re.compile(r"^反馈[：:]\s*\S")
 
 _STRONG_FOLLOW_UP_MARKERS = (
     "还是不行",

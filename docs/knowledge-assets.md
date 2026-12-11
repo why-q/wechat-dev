@@ -8,7 +8,7 @@
 |---|---|---|---|
 | `0.*.md` / `9.*.md` | `rag-poc/corpus/` | `SUPPORT_DYNAMIC_CORPUS_DIR`（`/var/lib/private/wechat-relay/corpus`） | `0.` 进入 Tier 2 向量索引（`SUPPORT_RUNTIME_INDEX_DIR`），`9.` 作背景资料；支持在线新建/编辑/删除/直传，以及 `0.` 与 `9.` 之间单篇/批量双向转移，`0.` 增删改转均自动触发原子重建索引与热重载 |
 | `1.*.md` | `rag-poc/corpus/` | `SUPPORT_DYNAMIC_PRESETS_DIR`（`/var/lib/private/wechat-relay/presets`） | Tier 1 固定答案与 YAML 别名精确匹配（迁移按 `preset_id` 去重，动态优先）；支持在线新建/编辑/删除、规范 `.md` 校验直发及 AI 双审草稿发布 |
-| 固定模板 `*.md` | `data/seed-assets/templates/` | `SUPPORT_TEMPLATES_DIR`（`/var/lib/private/wechat-relay/templates`） | 10 个系统必选回复模板（迁移继承 SQLite `builtin_template_overrides` 线上覆写，禁删空、支持恢复默认与损坏回退告警）+ 自定义扩展模板 |
+| 固定模板 `*.md` | `data/seed-assets/templates/` | `SUPPORT_TEMPLATES_DIR`（`/var/lib/private/wechat-relay/templates`） | 11 个系统必选模板（含 AI 答复提示，正文最多 600 UTF-8 字节；迁移继承 SQLite `builtin_template_overrides` 线上覆写，禁删空、支持恢复默认与损坏回退告警）+ 自定义扩展模板 |
 | 过滤规则 `*.md` | `data/seed-assets/filters/` | `SUPPORT_FILTERS_DIR`（`/var/lib/private/wechat-relay/filters`） | 8 组前置过滤与工单续接兜底规则 + 自定义规则；支持 ReDoS 校验、启停切换、实时单句试测与高危规则保存前确定性评测回归门控 |
 | LLM 提示词 `*.md` | `data/seed-assets/prompts/` | `SUPPORT_PROMPTS_DIR`（`/var/lib/private/wechat-relay/prompts`） | 8 个系统必需 LLM 提示词（Tier 1b 决策结构与 Chat 包装、Tier 2 RAG 合成、澄清提问、模板生成/自审/终审、评测语义裁判）+ 自定义提示词；强制校验必需占位符与结构键 |
 | 策略规则 `*.md` | `data/seed-assets/policies/` | `SUPPORT_POLICIES_DIR`（`/var/lib/private/wechat-relay/policies`） | 4 类系统策略（自学习准入护栏、脱敏与公有联络保留、文章清洗 Chrome/编审词、站点品牌与长文出处格式）+ 自定义策略；ReDoS 校验与站点品牌热生效 |

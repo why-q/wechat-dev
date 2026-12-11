@@ -93,6 +93,7 @@ from .prompts import (
 )
 from .shared import atomic_write_text, escape_html, render_notice_html
 from .templates import (
+    MAX_AI_DISCLOSURE_BODY_BYTES,
     MAX_TEMPLATE_BODY_BYTES,
     REQUIRED_SYSTEM_TEMPLATE_IDS,
     SYSTEM_TEMPLATE_MAP,
@@ -5426,6 +5427,7 @@ def render_template_markdown_editor_page(
     back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
     tpl_id = "" if is_create else template.template_id
     is_system = (not is_create) and (not template.is_custom)
+    body_limit = MAX_AI_DISCLOSURE_BODY_BYTES if tpl_id == "ai_disclosure" else MAX_TEMPLATE_BODY_BYTES
 
     validation_html = ""
     if validation is not None:
@@ -5443,7 +5445,7 @@ def render_template_markdown_editor_page(
                 f"ID：{validation.template_id}",
                 f"标题：{validation.title}",
                 f"槽位：{validation.slot}",
-                f"正文大小：{validation.body_utf8_bytes:,} / {MAX_TEMPLATE_BODY_BYTES} UTF-8 B",
+                f"正文大小：{validation.body_utf8_bytes:,} / {body_limit} UTF-8 B",
             ]
             validation_html = (
                 '<div class="rag-val-box rag-val-box--ok" role="status">'
@@ -5506,7 +5508,7 @@ def render_template_markdown_editor_page(
         '<div class="panel-head">'
         "<div>"
         f'<h2 id="rag-template-editor-title">{_esc(heading)}</h2>'
-        f'<p class="panel-note">首行须为 YAML Frontmatter（包含 <code>id</code>、<code>title</code>、<code>slot</code>、<code>enabled</code>）；正文须非空、禁止危险 HTML 标签且不超过 {MAX_TEMPLATE_BODY_BYTES} UTF-8 字节。</p>'
+        f'<p class="panel-note">首行须为 YAML Frontmatter（包含 <code>id</code>、<code>title</code>、<code>slot</code>、<code>enabled</code>）；正文须非空、禁止危险 HTML 标签且不超过 {body_limit} UTF-8 字节。</p>'
         "</div>"
         "</div>"
         f"{validation_html}"

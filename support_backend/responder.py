@@ -64,8 +64,6 @@ FALLBACK_TEMPLATE_REPLY = (
     "• 东海岸校区服务台：0754-8650 2999"
 )
 
-AI_RESPONSE_DISCLOSURE_FOOTER = "\n\n—— 以上答复由 AI 生成，仅供参考。如有错误或不合逻辑，请发送「答错了：具体问题」，将登记为读者反馈，不进入 AI 分诊。需人工协助，请发送「人工」。"
-
 UNKNOWN_SCOPE_TEMPLATE_REPLY = (
     "抱歉，我目前仅支持解答汕头大学图书馆相关业务咨询（如开闭馆时间、图书借还续借预约、空间与电子资源使用等）。\n"
     "若您咨询的是馆内业务但暂未被识别，欢迎补充具体问题，或致电人工咨询：\n"
@@ -2006,8 +2004,9 @@ class SupportResponder:
 
         outbound_reply = reply_to_send
         if plan.stage_path in {"tier2_short", "tier2_long"} and reply_to_send:
-            body_limit = MAX_CUSTOMER_MESSAGE_BYTES - len(AI_RESPONSE_DISCLOSURE_FOOTER.encode("utf-8"))
-            outbound_reply = truncate_utf8(reply_to_send, body_limit) + AI_RESPONSE_DISCLOSURE_FOOTER
+            footer = "\n\n" + self.get_builtin_reply("ai_disclosure")
+            body_limit = MAX_CUSTOMER_MESSAGE_BYTES - len(footer.encode("utf-8"))
+            outbound_reply = truncate_utf8(reply_to_send, body_limit) + footer
         stage_to_record = (
             "reopened_closed_case_followup"
             if reopened_existing and plan.create_staff_todo and plan.stage_path != "reopened_closed_case_followup"

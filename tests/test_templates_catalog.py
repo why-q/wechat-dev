@@ -40,6 +40,7 @@ EXPECTED_CODE_DEFAULTS: dict[str, str] = {
     "default_clarify": responder.DEFAULT_CLARIFY_QUESTION,
     "gray_enroll_added": filters.GRAY_ENROLL_ADDED_REPLY,
     "gray_enroll_already": filters.GRAY_ENROLL_ALREADY_REPLY,
+    "ai_disclosure": SYSTEM_TEMPLATE_MAP["ai_disclosure"].default_body,
 }
 
 CANONICAL_SYSTEM_IDS: tuple[str, ...] = (
@@ -53,6 +54,7 @@ CANONICAL_SYSTEM_IDS: tuple[str, ...] = (
     "default_clarify",
     "gray_enroll_added",
     "gray_enroll_already",
+    "ai_disclosure",
 )
 
 
@@ -72,7 +74,7 @@ class TemplateCatalogTests(unittest.TestCase):
         self.assertEqual(REQUIRED_SYSTEM_TEMPLATE_IDS, frozenset(CANONICAL_SYSTEM_IDS))
 
         seed_files = sorted(SEED_TEMPLATES_DIR.glob("*.md"))
-        self.assertEqual(len(seed_files), 10)
+        self.assertEqual(len(seed_files), len(CANONICAL_SYSTEM_IDS))
         self.assertEqual({p.stem for p in seed_files}, set(CANONICAL_SYSTEM_IDS))
 
         for spec in SYSTEM_TEMPLATE_SPECS:
@@ -125,8 +127,8 @@ class TemplateCatalogTests(unittest.TestCase):
         catalog = TemplateCatalog.from_dir(SEED_TEMPLATES_DIR)
 
         self.assertEqual(catalog.load_errors, ())
-        self.assertEqual(len(catalog.templates), 10)
-        self.assertEqual(len(catalog.system_templates), 10)
+        self.assertEqual(len(catalog.templates), len(CANONICAL_SYSTEM_IDS))
+        self.assertEqual(len(catalog.system_templates), len(CANONICAL_SYSTEM_IDS))
         self.assertEqual(catalog.custom_templates, ())
         self.assertEqual(
             tuple(doc.template_id for doc in catalog.templates),
@@ -188,9 +190,9 @@ class TemplateCatalogTests(unittest.TestCase):
 
             catalog = TemplateCatalog.from_dir(tpl_dir)
             self.assertEqual(catalog.load_errors, ())
-            self.assertEqual(len(catalog.templates), 12)
+            self.assertEqual(len(catalog.templates), len(CANONICAL_SYSTEM_IDS) + 2)
             self.assertEqual(
-                tuple(d.template_id for d in catalog.templates[:10]),
+                tuple(d.template_id for d in catalog.templates[:len(CANONICAL_SYSTEM_IDS)]),
                 CANONICAL_SYSTEM_IDS,
             )
             self.assertEqual(
@@ -384,7 +386,7 @@ class TemplateCatalogTests(unittest.TestCase):
 
             catalog = TemplateCatalog.from_dir(tpl_dir)
 
-            self.assertEqual(len(catalog.system_templates), 10)
+            self.assertEqual(len(catalog.system_templates), len(CANONICAL_SYSTEM_IDS))
             self.assertEqual(catalog.get_reply("greeting"), filters.GREETING_REPLY)
             self.assertEqual(catalog.get_reply("emergency"), filters.EMERGENCY_CONTACT_REPLY)
             self.assertEqual(catalog.get_reply("fallback"), responder.FALLBACK_TEMPLATE_REPLY)
@@ -589,7 +591,7 @@ class TemplateCatalogTests(unittest.TestCase):
 
         catalog_none = TemplateCatalog.from_dir(None, fallback_overrides=overrides)
         self.assertEqual(catalog_none.load_errors, ())
-        self.assertEqual(len(catalog_none.templates), 10)
+        self.assertEqual(len(catalog_none.templates), len(CANONICAL_SYSTEM_IDS))
         self.assertEqual(catalog_none.get_reply("greeting"), "来自 SQLite 覆写的问候语")
         self.assertTrue(catalog_none.is_overridden("greeting"))
         self.assertEqual(catalog_none.get_reply("unknown"), "自定义超范围回复\n第二行")

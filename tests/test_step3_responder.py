@@ -31,7 +31,7 @@ from support_backend import (
     format_grounded_answer,
     normalize_alias_text,
 )
-from support_backend.responder import AI_RESPONSE_DISCLOSURE_FOOTER
+from support_backend.templates import SYSTEM_TEMPLATE_MAP
 
 
 async def _asgi_req(
@@ -343,6 +343,27 @@ class Step3OrchestrationTests(unittest.TestCase):
         res = pipeline.ingest_sync(payload)
         return res, payload
 
+    def test_explicit_feedback_records_question_and_sends_receipt(self):
+        sent = []
+
+        def send(reader_id, content):
+            sent.append((reader_id, content))
+            return {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 1}
+
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            pipeline = SupportPipeline(store, send_text_fn=send, auto_reply_enabled=True)
+            text = "反馈：为什么刚才说的开馆时间不对？"
+            result, payload = self._run_question(pipeline, "feedback1", "reader", text)
+            self.assertEqual(result.filter_decision.category, "feedback")
+            self.assertIsNotNone(result.feedback_id)
+            self.assertIsNone(result.batch)
+            asyncio.run(pipeline.process_ingest_side_effects(result, payload))
+            self.assertEqual(store.list_feedbacks()[0]["content"], text)
+            self.assertIn("感谢您的意见与反馈", sent[0][1])
+        finally:
+            store.close()
+
     def test_decision_timeout_degrades_to_tier2_and_delivery_failure_keeps_staff_todo(self):
         sent: list[tuple[str, str]] = []
 
@@ -416,8 +437,8 @@ class Step3OrchestrationTests(unittest.TestCase):
             )
             self.assertEqual(runs_by_batch[2]["decision_route"], "timeout")
             tier2_reply = next(content for user, content in sent if user == "o_timeout_ok")
-            self.assertTrue(tier2_reply.endswith(AI_RESPONSE_DISCLOSURE_FOOTER))
-            self.assertIn("答错了：具体问题", tier2_reply)
+            self.assertTrue(tier2_reply.endswith("\n\n" + SYSTEM_TEMPLATE_MAP["ai_disclosure"].default_body))
+            self.assertIn("反馈：具体问题", tier2_reply)
             self.assertIn("需人工协助，请发送「人工」。", tier2_reply)
             self.assertLessEqual(len(tier2_reply.encode("utf-8")), relay_receiver.MAX_CUSTOMER_MESSAGE_BYTES)
             cases = verify_store.list_staff_cases(status="open")
@@ -4009,8 +4030,47 @@ class RagPresetAutoScanTests(unittest.TestCase):
                     )
                 )
 
-            self.assertEqual(delivered[0]["content"], raw_answer + AI_RESPONSE_DISCLOSURE_FOOTER)
+            self.assertEqual(delivered[0]["content"], raw_answer + "\n\n" + SYSTEM_TEMPLATE_MAP["ai_disclosure"].default_body)
             self.assertEqual(scanned[0]["reply_text"], raw_answer)
+        finally:
+            store.close()
+
+    def test_disclosure_reload_and_fixed_reply_boundary(self):
+        from support_backend.filters import classify_message
+        from support_backend.responder import TriagePlan
+        from support_backend.schema import FlushOutcome
+        from support_backend.templates import write_template_file
+
+        store = SupportStore(self.db_path, merge_enabled=False)
+        try:
+            templates_dir = self.root / "templates"
+            responder = SupportResponder(store=store, preset_catalog=self.catalog, templates_dir=templates_dir)
+            responder.auto_learn_enabled = False
+            footer = "新提" * 100
+            write_template_file(templates_dir, template_id="ai_disclosure", title="AI 答复提示", body=footer)
+            responder.reload_templates()
+            delivered = []
+
+            async def deliver(**kwargs):
+                delivered.append(kwargs["content"])
+                return 1
+
+            for index, stage in enumerate(("tier2_short", "exact_alias")):
+                question = f"测试问题{index}"
+                payload = {"to_user": "gh_lib", "from_user": f"reader{index}", "msg_type": "text",
+                           "msg_id": f"footer{index}", "content": question}
+                event = store.ingest_event(payload, classify_message("text", question))
+                outcome = FlushOutcome(batch=event.batch, event_seqs=(event.seq,), route_stage="ready_for_triage")
+                asyncio.run(responder.apply_committed_plan(
+                    outcome,
+                    TriagePlan(stage_path=stage, clarified_already=False, combined_question=question,
+                               reply_text="答" * 1000 if index == 0 else "固定回复"),
+                    deliver_reply_fn=deliver,
+                ))
+            self.assertTrue(delivered[0].endswith("\n\n" + footer))
+            self.assertTrue(delivered[0].startswith("答"))
+            self.assertLessEqual(len(delivered[0].encode("utf-8")), 1800)
+            self.assertEqual(delivered[1], "固定回复")
         finally:
             store.close()
 

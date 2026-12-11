@@ -43,7 +43,7 @@ flowchart TD
 结构化协议检查（非文本、空文本、纯 URL、表情/标点剥离、环境变量灰度口令）保留在 `filters.py`；业务词集、正则与文案统一托管于 `/var/lib/private/wechat-relay/` 下的可写 Markdown 根目录，支持零停机热重载（必需槽位损坏时自动回退内置默认并在健康监控告警）：
 
 - **过滤规则**（`SUPPORT_FILTERS_DIR` / `FilterRuleCatalog`）：8 组内置前置过滤与续接兜底规则 + 自定义规则。
-- **固定模板**（`SUPPORT_TEMPLATES_DIR` / `TemplateCatalog`）：10 个系统必需固定回复模板 + 自定义模板。
+- **固定模板**（`SUPPORT_TEMPLATES_DIR` / `TemplateCatalog`）：11 个系统必需模板（含 AI 答复提示）+ 自定义模板。
 - **LLM 提示词**（`SUPPORT_PROMPTS_DIR` / `PromptCatalog`）：8 个系统必需提示词（决策、RAG、澄清、模板生成/自审/双审、评测裁判）+ 自定义提示词。
 - **业务策略**（`SUPPORT_POLICIES_DIR` / `PolicyCatalog`）：4 类系统策略（自学习准入护栏、脱敏与公有联络保留、文章清洗、站点品牌与长文出处格式）+ 自定义策略。
 
@@ -56,7 +56,7 @@ flowchart TD
 | `greeting` | 孤立问候（`你好`、`在吗`、`hi` 等，含自学习问候词） | 零延迟直返问候语，不建单 |
 | `gray_enroll` | 整句匹配服务端环境变量 `SUPPORT_GRAY_ENROLL_KEYWORD`（未设默认关闭） | 原子写入 `auto_reply_allowlist` 并回执 |
 | `emergency` | 无歧义硬正则（火情、爆管、急救、人身被困，排除找书/储物柜/校园卡等） | 建 `emergency` 工单并立即回复热线 |
-| `feedback` | 非紧急建议、表扬；AI 答复错误或不合逻辑时发送「答错了：具体问题」，优先登记反馈，即使说明含问句 | 写入 `feedback_records` 并回执，不进入 AI 分诊 |
+| `feedback` | 非紧急建议、表扬；发送「反馈：具体问题」或「反馈:具体问题」时优先登记反馈，即使说明含问句，紧急情况仍优先 | 写入 `feedback_records` 并回执，不进入 AI 分诊 |
 | `human_request` | 用户发送「人工」等明确转人工口令 | 直接登记 `staff_todo`，绕过 AI；新显式请求回执一次，开放工单后续消息并入工单且不重复回执 |
 | `question` | 其余有效文本 | 进入问答调度管道 |
 
@@ -86,6 +86,7 @@ flowchart TD
   - `emergency` 须 `>= SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE`（`0.35`）下发热线并建 `emergency` 工单，低置信度降级普通 `staff_todo`；`staff_action` 先建 `staff_todo` 再发兜底模板。
   - `triage_runs.decision_confidence` 对非预设路由统一记录 `route_confidence`。
 - **Tier 2（仅 `0.*` 公开语料 RAG）**：仅收录 `0.` 前缀文档，提取 `source` 并剥离 YAML，按 `MarkdownNodeParser` + `SentenceSplitter(512, 80)` 分块，默认 `top_k=4`、`min_score=0.2`。剔除模型裸链，严格依据命中节点元数据核对出处；超 `220` 字时返回简短结论 + 按站点策略格式化的来源与小节标题。支持 `emergency` 出口（`tier2_emergency`）；每个问题最多澄清 `1` 次（状态有效 30 分钟），超限转人工兜底。开启 `SUPPORT_RAG_PRESET_SCAN_ENABLED=true`（默认关闭）时，Tier 2 命中回复可复用 `maybe_scan_preset_draft` 生成待双审 `1.*` 草稿。
+- **AI 答复提示**：仅 Tier 2 答复附加，可在「知识与规则 → 固定模板」编辑；提示正文上限 600 UTF-8 字节，整条消息上限 1800 字节。旧运行目录缺少此模板时使用内置文案，首次保存后持久化。
 
 ### 自学习词库闭环（`learned_rules.py`）
 - **覆盖目标**：覆盖无工单固定分流目标 `preset`、`greeting`、`vague_complaint`、`unknown` 与 `invalid`（`emergency` 与 `staff_action` 不参与自动沉淀）。

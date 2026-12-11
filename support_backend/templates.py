@@ -139,6 +139,13 @@ SYSTEM_TEMPLATE_SPECS: tuple[SystemTemplateSpec, ...] = (
             "您已在图书馆 AI 客服自动回复灰度测试白名单中，可直接发送图书馆相关问题进行测试。"
         ),
     ),
+    SystemTemplateSpec(
+        template_id="ai_disclosure",
+        title="AI 答复提示",
+        slot="ai_disclosure",
+        description="附在 AI 答复末尾的提示，不用于固定回复",
+        default_body="—— 以上答复由 AI 生成，仅供参考。如有错误或不合逻辑，请发送「反馈：具体问题」，将登记为读者反馈。需人工协助，请发送「人工」。",
+    ),
 )
 
 SYSTEM_TEMPLATE_MAP: dict[str, SystemTemplateSpec] = {
@@ -147,6 +154,7 @@ SYSTEM_TEMPLATE_MAP: dict[str, SystemTemplateSpec] = {
 REQUIRED_SYSTEM_TEMPLATE_IDS: frozenset[str] = frozenset(SYSTEM_TEMPLATE_MAP.keys())
 
 MAX_TEMPLATE_BODY_BYTES = 1800
+MAX_AI_DISCLOSURE_BODY_BYTES = 600
 MAX_TEMPLATE_FILE_BYTES = 64 * 1024
 
 _TEMPLATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
@@ -527,10 +535,12 @@ def validate_template_markdown(
 
     if not body:
         errors.append("模板正文不能为空")
-    elif body_utf8_bytes > MAX_TEMPLATE_BODY_BYTES:
-        errors.append(
-            f"模板正文超出微信客服消息上限（当前 {body_utf8_bytes} 字节，上限 {MAX_TEMPLATE_BODY_BYTES} UTF-8 字节）"
-        )
+    else:
+        body_limit = MAX_AI_DISCLOSURE_BODY_BYTES if template_id == "ai_disclosure" else MAX_TEMPLATE_BODY_BYTES
+        if body_utf8_bytes > body_limit:
+            errors.append(
+                f"模板正文超出上限（当前 {body_utf8_bytes} 字节，上限 {body_limit} UTF-8 字节）"
+            )
 
     if not dangerous_found and any(
         _DANGEROUS_HTML_TAG_RE.search(field) is not None
@@ -563,7 +573,10 @@ def _build_system_fallback_doc(
         raw_override = fallback_overrides.get(spec.template_id)
         if isinstance(raw_override, str):
             clean_override = _normalize_newlines(raw_override).strip()
-            if clean_override:
+            if clean_override and (
+                spec.template_id != "ai_disclosure"
+                or len(clean_override.encode("utf-8")) <= MAX_AI_DISCLOSURE_BODY_BYTES
+            ):
                 effective_body = clean_override
     raw_markdown = render_template_markdown(
         template_id=spec.template_id,
@@ -633,7 +646,7 @@ class TemplateCatalog:
         *,
         fallback_overrides: Mapping[str, str] | None = None,
     ) -> "TemplateCatalog":
-        """Load templates from `templates_dir`, isolating bad files and guaranteeing all 10 system slots."""
+        """Load templates from disk, isolating bad files and providing all system slots."""
         if templates_dir is None:
             defaults = [
                 _build_system_fallback_doc(spec, fallback_overrides=fallback_overrides)
@@ -732,8 +745,10 @@ class TemplateCatalog:
                 _build_system_fallback_doc(spec, fallback_overrides=fallback_overrides)
             )
             expected_filename = f"{spec.template_id}.md"
+            # Older seeded catalogs predate this slot; editing persists its fallback normally.
             if (
                 expected_filename not in errored_filenames
+                and spec.template_id != "ai_disclosure"
                 and spec.template_id not in errored_template_ids
             ):
                 load_errors.append(

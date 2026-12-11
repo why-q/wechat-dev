@@ -581,6 +581,53 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         logs = self.store.query_system_logs(q="preset.deleted")["items"]
         self.assertTrue(any(getattr(item, "event", None) == "preset.deleted" for item in logs))
 
+    def test_ai_disclosure_editor_on_already_seeded_catalog(self) -> None:
+        disclosure_path = self.templates_dir / "ai_disclosure.md"
+        disclosure_path.unlink()
+        greeting_path = self.templates_dir / "greeting.md"
+        greeting_before = greeting_path.read_text(encoding="utf-8")
+        report = migrate_runtime_assets(
+            runtime_root=self.runtime_root,
+            seed_assets_dir=self.seed_assets_dir,
+            categories=("templates",),
+        )
+        self.assertTrue(report["categories"]["templates"]["already_seeded"])
+        self.responder.reload_templates()
+        self.assertEqual(self.responder.template_catalog.load_errors, ())
+        self.assertEqual(greeting_path.read_text(encoding="utf-8"), greeting_before)
+        tab = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=templates", headers=self.admin_auth
+        )
+        self.assertIn("AI 答复提示", tab.text)
+        editor = self.client.https_request(
+            "GET", "/dashboard/admin/rag/templates/edit",
+            query="template_id=ai_disclosure&tab=templates", headers=self.admin_auth,
+        )
+        self.assertEqual(editor.status_code, 200)
+        self.assertIn("600 UTF-8 字节", editor.text)
+
+        def save(body: str):
+            markdown = render_template_markdown(
+                template_id="ai_disclosure", title="AI 答复提示", body=body,
+                slot="ai_disclosure", required=True, enabled=True,
+            )
+            return self.client.https_request(
+                "POST", "/dashboard/admin/rag/templates/edit",
+                body=urlencode({
+                    "mode": "edit", "template_id": "ai_disclosure", "tab": "templates",
+                    "action": "save", "markdown_content": markdown,
+                }).encode("utf-8"),
+                headers=self.admin_post_headers,
+            )
+
+        self.assertEqual(save("提" * 201).status_code, 422)
+        self.assertFalse(disclosure_path.exists())
+        custom = "AI 生成，如有问题请发送「反馈：具体问题」。"
+        self.assertEqual(save(custom).status_code, 303)
+        self.assertEqual(self.responder.template_catalog.get_reply("ai_disclosure"), custom)
+        self.assertEqual(TemplateCatalog.from_dir(self.templates_dir).get_reply("ai_disclosure"), custom)
+        self.assertEqual(greeting_path.read_text(encoding="utf-8"), greeting_before)
+
     def test_fixed_templates_crud_protection_reset_and_presets_sync(self) -> None:
         # Fixed templates tab renders all 10 system slots and NEVER shows delete button for system slots.
         tab_resp = self.client.https_request(
