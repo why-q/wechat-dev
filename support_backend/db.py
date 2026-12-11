@@ -2294,14 +2294,14 @@ class SupportStore:
         """Close the reader's latest `replied` staff case when they reply with thanks/ack."""
         row = self._conn.execute(
             """
-            SELECT case_id, resolution_note FROM staff_cases
+            SELECT case_id, resolution_note, needs_campus, campus FROM staff_cases
             WHERE account_id = ? AND reader_id = ? AND status = 'replied'
             ORDER BY updated_at_epoch DESC, case_id DESC
             LIMIT 1
             """,
             (account_id or "default", reader_id),
         ).fetchone()
-        if row is None:
+        if row is None or (row["needs_campus"] and row["campus"] is None):
             return None
         case_id = int(row["case_id"])
         now_utc = _utc_iso(now_epoch)
@@ -3251,11 +3251,13 @@ class SupportStore:
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
         """Auto-close an active (`open` or `replied`) case after decision-model confirms natural-language reader ack."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             row = self._conn.execute(
-                "SELECT case_id, resolution_note FROM staff_cases WHERE case_id = ? AND status IN ('open', 'replied')",
+                """SELECT case_id, resolution_note FROM staff_cases WHERE case_id = ?
+                   AND status IN ('open', 'replied') AND NOT (needs_campus = 1 AND campus IS NULL)""",
                 (case_id,),
             ).fetchone()
             if row is None:
@@ -3274,6 +3276,7 @@ class SupportStore:
                         updated_at_utc = ?,
                         resolution_note = ?
                     WHERE case_id = ? AND status IN ('open', 'replied')
+                      AND NOT (needs_campus = 1 AND campus IS NULL)
                     """,
                     (now_utc, now_val, now_utc, final_note, case_id),
                 )
@@ -3462,6 +3465,7 @@ class SupportStore:
                             ELSE resolution_note
                         END
                     WHERE status = 'replied' AND updated_at_epoch <= ?
+                      AND NOT (needs_campus = 1 AND campus IS NULL)
                     """,
                     (now_utc, now_val, now_utc, cutoff),
                 )
@@ -3488,14 +3492,18 @@ class SupportStore:
             if expected_department is not None and not self.can_access_case(case_id, expected_department):
                 return False
             row = self._conn.execute(
-                "SELECT case_id, status FROM staff_cases WHERE case_id = ?", (case_id,)
+                "SELECT case_id, status, needs_campus, campus FROM staff_cases WHERE case_id = ?", (case_id,)
             ).fetchone()
             if row is None:
                 return False
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             prev_status = str(row["status"])
-            next_status = "replied" if prev_status != "closed" else "closed"
+            next_status = (
+                "closed" if prev_status == "closed"
+                else "open" if row["needs_campus"] and row["campus"] is None
+                else "replied"
+            )
             with self._conn:
                 self._conn.execute(
                     """

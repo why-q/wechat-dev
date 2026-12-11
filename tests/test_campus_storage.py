@@ -73,3 +73,24 @@ class CampusStorageTests(unittest.TestCase):
         self.assertTrue(self.store.mark_campus_question_sent(case.case_id))
         self.assertFalse(self.store.mark_campus_question_sent(case.case_id))
         self.assertEqual(self.store.get_recent_campus_case("library", "reader")["campus_asked_at_epoch"], self.now)
+
+    def test_unknown_campus_stays_open_until_manually_closed(self):
+        case = self.store.create_campus_case(account_id="library", reader_id="reader", summary="太热")
+        self.store.mark_staff_case_replied(case.case_id, "请问是哪个校区？")
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "open")
+        self.assertIsNone(self.store.close_replied_staff_case_on_ack(case.case_id, ack_text="谢谢"))
+        with self.store._conn:
+            self.store._conn.execute("UPDATE staff_cases SET status = 'replied' WHERE case_id = ?", (case.case_id,))
+        self.now += 90000
+        self.assertEqual(self.store.auto_close_stale_replied_cases(), 0)
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "replied")
+        self.assertEqual(self.store.close_staff_case(case.case_id).status, "closed")
+
+    def test_known_campus_keeps_normal_reply_lifecycle(self):
+        case = self.store.create_campus_case(
+            account_id="library", reader_id="reader", summary="太热", campus="east_coast"
+        )
+        self.store.mark_staff_case_replied(case.case_id, "已联系处理")
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "replied")
+        self.now += 90000
+        self.assertEqual(self.store.auto_close_stale_replied_cases(), 1)
