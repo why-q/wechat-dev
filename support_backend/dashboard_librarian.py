@@ -1234,7 +1234,11 @@ def _render_open_todo_panel(
         wait_min = max(0, _int(case.get("wait_minutes")))
         bar_pct = max(6, round((wait_min / max_wait) * 100)) if max_wait > 0 and wait_min > 0 else 0
 
-        if wait_min >= 60:
+        if raw_kind == "emergency":
+            wait_cls = "wait-label wait-label--high"
+            bar_cls = "bar-fill c-rust"
+            priority_badge = '<span class="badge urgent queue-action">紧急</span>'
+        elif wait_min >= 60:
             wait_cls = "wait-label wait-label--high"
             bar_cls = "bar-fill c-rust"
             priority_badge = '<span class="badge urgent queue-action">优先</span>'
@@ -1269,7 +1273,7 @@ def _render_open_todo_panel(
         close_html = (
             _render_case_secondary_actions(
                 case.get("case_id", ""),
-                is_emergency=False,
+                is_emergency=raw_kind == "emergency",
                 active_view=active_view,
                 show_closed=show_closed,
                 hide_auto_replied=hide_auto_replied,

@@ -49,3 +49,13 @@ class DepartmentUITests(unittest.TestCase):
             self.assertIn(label, html)
         self.assertIn('<option value="technology" selected>', html)
         self.assertIn('<option value="">未分配</option>', html)
+
+    def test_scoped_emergency_requires_false_alarm_confirmation(self):
+        self.store.create_staff_case(
+            account_id="library", reader_id="reader", summary="紧急求助", case_kind="emergency"
+        )
+        analytics = self.store.dashboard_librarian_analytics(department="circulation")
+        html = render_librarian_workbench(analytics, inbox_html="", department="circulation")
+        self.assertIn("忽略误报", html)
+        self.assertIn('name="confirm"', html)
+        self.assertIn(">紧急</span>", html)
