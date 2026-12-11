@@ -1629,6 +1629,133 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_explicit_handoff_history_includes_answered_previous_topic(self):
+        from support_backend.dashboard_inbox import format_inbox_history_payload
+
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "handoff_history.db", clock=lambda: now[0])
+            try:
+                def ingest(text, msg_id, reader="reader", account="library"):
+                    return store.ingest_event(
+                        {"transport": "cloud", "msg_type": "text", "event": "",
+                         "msg_id": msg_id, "from_user": reader, "to_user": account,
+                         "content": text, "create_time": str(int(now[0]))},
+                        classify_message(msg_type="text", content=text), client_ip="",
+                    )
+
+                old = ingest("你好", "old")
+                now[0] += 172801
+                question = ingest("续借为什么失败？", "question")
+                store.commit_batch_generation(
+                    question.batch.batch_id, question.batch.generation,
+                    route_stage="ready_for_triage", now_epoch=now[0] + 1,
+                )
+                store.record_triage_run(
+                    batch_id=question.batch.batch_id, account_id="library", reader_id="reader",
+                    generation=question.batch.generation, clarified_already=False, stage_path="tier2_short",
+                    now_epoch=now[0] + 2,
+                )
+                store.record_outbound_reply(
+                    account_id="library", reader_id="reader", trigger_kind="tier2_short",
+                    trigger_ref_id=question.batch.batch_id, content="请检查借阅状态。",
+                    delivery_mode="direct_https", status="sent", now_epoch=now[0] + 3,
+                )
+                original_batch = store.get_batch(question.batch.batch_id).to_dict()
+                original_runs = store.list_triage_runs(limit=10)
+                now[0] += 4 * 3600
+                ingest("其他读者隐私", "other-reader", reader="other")
+                ingest("其他账号隐私", "other-account", account="other-library")
+                handoff = ingest("人工", "handoff")
+                now[0] += 1
+                followup = ingest("我仍然无法续借", "followup")
+
+                expected = [
+                    ("reader", "续借为什么失败？"),
+                    ("auto", "请检查借阅状态。"),
+                    ("reader", "人工"),
+                    ("reader", "我仍然无法续借"),
+                ]
+                for clicked in (handoff.seq, followup.seq):
+                    history = format_inbox_history_payload(store.get_inbox_message_history(clicked))
+                    self.assertEqual([(item["role"], item["content"]) for item in history["items"]], expected)
+                    self.assertEqual([item["seq"] for item in history["items"] if item["is_current"]], [clicked])
+                    self.assertEqual(history["case"]["case_id"], handoff.staff_case_id)
+                self.assertEqual(store.get_batch(question.batch.batch_id).to_dict(), original_batch)
+                self.assertEqual(store.list_triage_runs(limit=10), original_runs)
+                self.assertEqual(
+                    [item["content"] for item in store.get_inbox_message_history(question.seq)["items"]],
+                    ["续借为什么失败？", "请检查借阅状态。"],
+                )
+                self.assertEqual(
+                    [item["content"] for item in store.get_inbox_message_history(old.seq)["items"]],
+                    ["你好"],
+                )
+                now[0] += 24 * 3600
+                ingest("你好", "unrelated-after-handoff")
+                now[0] += 24 * 3600
+                again = ingest("人工", "handoff-again")
+                repeated = format_inbox_history_payload(store.get_inbox_message_history(again.seq))
+                self.assertEqual(
+                    [(item["role"], item["content"]) for item in repeated["items"]],
+                    expected + [("reader", "人工")],
+                )
+            finally:
+                store.close()
+
+    def test_explicit_handoff_context_respects_window_retention_and_other_cases(self):
+        for retention, age, previous_case in (
+            (604800, 172801, False), (604800, 172800, False),
+            (1200, 1300, False), (604800, 1300, True),
+        ):
+            with self.subTest(retention=retention, age=age, previous_case=previous_case), tempfile.TemporaryDirectory() as temp:
+                now = [1_800_000_000.0]
+                store = SupportStore(Path(temp) / "handoff_boundary.db", clock=lambda: now[0],
+                                     retention_seconds=retention)
+                try:
+                    def ingest(text, msg_id):
+                        return store.ingest_event(
+                            {"msg_type": "text", "msg_id": msg_id, "from_user": "reader",
+                             "to_user": "library", "content": text},
+                            classify_message(msg_type="text", content=text), client_ip="",
+                        )
+
+                    ingest("你好", "outside")
+                    now[0] += age - 100
+                    if previous_case:
+                        previous_handoff = ingest("人工", "previous-handoff")
+                        store.close_staff_case(previous_handoff.staff_case_id)
+                    now[0] += 50
+                    ingest("您好", "retained")
+                    now[0] += 50
+                    handoff = ingest("人工", "handoff")
+                    history = store.get_inbox_message_history(handoff.seq)
+                    self.assertEqual(
+                        [item["content"] for item in history["items"]],
+                        (["你好"] if age == 172800 else []) + ["您好", "人工"],
+                    )
+                finally:
+                    store.close()
+
+    def test_explicit_handoff_context_has_no_hidden_message_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / "handoff_many.db", clock=lambda: 1_800_000_000.0)
+            try:
+                def ingest(text, msg_id):
+                    return store.ingest_event(
+                        {"msg_type": "text", "msg_id": msg_id, "from_user": "reader",
+                         "to_user": "library", "content": text},
+                        classify_message(msg_type="text", content=text), client_ip="",
+                    )
+
+                for index in range(51):
+                    ingest("你好", str(index))
+                handoff = ingest("人工", "handoff")
+                history = store.get_inbox_message_history(handoff.seq)
+                self.assertEqual([item["content"] for item in history["items"]], ["你好"] * 51 + ["人工"])
+            finally:
+                store.close()
+
     def test_inbox_history_new_topic_only_returns_single_message_and_isolates_prior_topics(self):
         import json
 

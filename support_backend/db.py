@@ -4472,8 +4472,9 @@ class SupportStore:
                 else ({}, {}, {})
             )
             used_clarification = False
+            handoff_context_cases: set[int] = set()
 
-            # Fixed-point expansion strictly within the same topic (case / batch / clarify chain).
+            # Expand linked topics, plus retained context before an explicit handoff.
             for _ in range(12):
                 before_size = (len(seqs), len(batch_ids), len(case_ids))
 
@@ -4520,6 +4521,55 @@ class SupportStore:
                 if case_ids:
                     c_ph = ",".join("?" for _ in case_ids)
                     c_params = [account_id, reader_id, *sorted(case_ids)]
+                    for handoff in self._conn.execute(
+                        f"""
+                        SELECT staff_case_id, seq, received_at_epoch
+                        FROM inbound_events
+                        WHERE account_id = ? AND reader_id = ?
+                          AND staff_case_id IN ({c_ph})
+                          AND filter_category = 'human_request'
+                          AND filter_reason = 'explicit_human_request'
+                        ORDER BY received_at_epoch, seq
+                        """,
+                        c_params,
+                    ).fetchall():
+                        case_id = int(handoff["staff_case_id"])
+                        if case_id in handoff_context_cases:
+                            continue
+                        handoff_context_cases.add(case_id)
+                        handoff_time = float(handoff["received_at_epoch"])
+                        cutoff = handoff_time - WECHAT_INTERACTION_WINDOW_SECONDS
+                        if self.retention_seconds > 0:
+                            cutoff = max(cutoff, now - self.retention_seconds)
+                        barrier = self._conn.execute(
+                            """
+                            SELECT received_at_epoch, seq FROM inbound_events
+                            WHERE account_id = ? AND reader_id = ?
+                              AND staff_case_id IS NOT NULL AND staff_case_id <> ?
+                              AND received_at_epoch >= ?
+                              AND (received_at_epoch < ? OR (received_at_epoch = ? AND seq < ?))
+                            ORDER BY received_at_epoch DESC, seq DESC LIMIT 1
+                            """,
+                            (account_id, reader_id, case_id, cutoff, handoff_time, handoff_time, int(handoff["seq"])),
+                        ).fetchone()
+                        barrier_time = float(barrier["received_at_epoch"]) if barrier else cutoff
+                        barrier_seq = int(barrier["seq"]) if barrier else 0
+                        for row in self._conn.execute(
+                            """
+                            SELECT seq FROM inbound_events
+                            WHERE account_id = ? AND reader_id = ?
+                              AND staff_case_id IS NULL
+                              AND LOWER(msg_type) <> 'event' AND event = ''
+                              AND (received_at_epoch > ? OR (received_at_epoch = ? AND seq > ?))
+                              AND (received_at_epoch < ? OR (received_at_epoch = ? AND seq < ?))
+                              AND (expires_at_epoch IS NULL OR expires_at_epoch > ?)
+                            ORDER BY received_at_epoch DESC, seq DESC
+                            """,
+                            (account_id, reader_id, barrier_time, barrier_time, barrier_seq,
+                             handoff_time, handoff_time, int(handoff["seq"]), now),
+                        ).fetchall():
+                            seqs.add(int(row["seq"]))
+
                     for row in self._conn.execute(
                         f"""
                         SELECT seq, batch_id FROM inbound_events
