@@ -1,0 +1,51 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from support_backend.dashboard_inbox import render_inbox
+from support_backend.dashboard_librarian import render_librarian_workbench
+from support_backend.dashboard_pages import render_admin_users_page
+from support_backend.db import SupportStore
+from support_backend.filters import FilterDecision
+
+
+class DepartmentUITests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = SupportStore(Path(self.tmp.name) / "support.db", clock=lambda: 1800000000.0)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_scoped_queue_has_campus_return_and_internal_history(self):
+        case = self.store.create_campus_case(account_id="library", reader_id="reader", summary="馆内太热")
+        self.store.transfer_staff_case(case.case_id, expected_department="circulation", target_department="technology", actor="alice", reason="需要检查")
+        analytics = self.store.dashboard_librarian_analytics(department="technology")
+        html = render_librarian_workbench(analytics, inbox_html="secret inbox", department="technology")
+        self.assertIn("校区待确认", html)
+        self.assertIn("退回流通部", html)
+        self.assertIn("内部流转记录", html)
+        self.assertIn("需要检查", html)
+        self.assertIn('name="reason" maxlength="500" required', html)
+        self.assertNotIn("secret inbox", html)
+        self.assertIn('aria-disabled="true"', html)
+
+    def test_inbox_shows_transferred_event_without_write_controls(self):
+        event = self.store.ingest_event(
+            {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "22", "content": "原始私信"},
+            FilterDecision(category="question", reason="question", normalized_text="原始私信"),
+        )
+        self.store.transfer_inbox_event(event.seq, expected_department="circulation", target_department="office", actor="alice")
+        html = render_inbox(self.store, department="circulation", can_reply=True, can_ignore=True)
+        self.assertIn("原始私信", html)
+        self.assertNotIn(f"/inbox/{event.seq}/transfer", html)
+        self.assertNotIn(f"/inbox/{event.seq}/ignore", html)
+        self.assertNotIn(f"/inbox/{event.seq}/reply", html)
+
+    def test_admin_can_assign_any_fixed_department(self):
+        html = render_admin_users_page([{"username": "alice", "department": "technology"}], current_username="admin")
+        for label in ("采编部", "流通部", "学科部", "特藏部", "技术部", "办公室"):
+            self.assertIn(label, html)
+        self.assertIn('<option value="technology" selected>', html)
+        self.assertIn('<option value="">未分配</option>', html)

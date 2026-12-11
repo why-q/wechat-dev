@@ -7,6 +7,7 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
 
+from .auth import DEPARTMENT_LABELS
 from .dashboard_charts import (
     render_donut,
     render_grouped_pace_chart,
@@ -22,6 +23,7 @@ from .dashboard_inbox import (
     WECHAT_UNSUPPORTED_FRIENDLY_TEXT,
     normalize_page_size,
     render_attachment_html,
+    render_department_transfer_form,
     render_link_card_html,
     render_reply_composer_html,
     render_reply_media_bar_html,
@@ -233,6 +235,7 @@ def _render_view_tabs(
     hide_auto_replied: bool = False,
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
+    department: str | None = None,
 ) -> str:
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     tabs: list[tuple[str, str, str, int | None]] = [
@@ -243,6 +246,10 @@ def _render_view_tabs(
     ]
     links: list[str] = []
     for key, href, label, count in tabs:
+        disabled = department is not None and (key == "feedback" or key == "inbox" and department != "circulation")
+        if disabled:
+            links.append(f'<span class="view-tab" aria-disabled="true">{escape_html(label)}</span>')
+            continue
         current = ' aria-current="page"' if active_view == key else ""
         count_html = f' <span class="view-tab-count">{count}</span>' if count is not None else ""
         links.append(f'<a href="{href}"{current}>{escape_html(label)}{count_html}</a>')
@@ -383,6 +390,8 @@ def _render_case_thread(case: Mapping[str, Any]) -> str:
         if not isinstance(msg, Mapping):
             continue
         role_raw = str(msg.get("sender_role") or "reader").strip().lower()
+        if role_raw == "transfer":
+            continue
         role_label = _SENDER_ROLE_LABELS.get(role_raw, role_raw or "读者")
         operator = str(msg.get("operator_username") or "").strip()
         if role_raw in {"staff", "librarian", "admin"} and operator:
@@ -443,6 +452,45 @@ def _render_case_thread(case: Mapping[str, Any]) -> str:
         else:
             lines.append('<div class="queue-thread">暂无留言记录。</div>')
     return "".join(lines)
+
+
+def _case_campus_label(case: Mapping[str, Any]) -> str:
+    campus = case.get("campus")
+    label = {"sangpushan": "桑浦山", "east_coast": "东海岸"}.get(campus, "")
+    if not label and case.get("needs_campus"):
+        label = "校区待确认"
+    return f'<span class="badge muted">{escape_html(label)}</span>' if label else ""
+
+
+def _case_transfer_history(case: Mapping[str, Any]) -> str:
+    transfers = case.get("transfers")
+    if not isinstance(transfers, Sequence) or isinstance(transfers, (str, bytes)):
+        return ""
+    entries = []
+    for transfer in transfers:
+        if not isinstance(transfer, Mapping):
+            continue
+        source = DEPARTMENT_LABELS.get(str(transfer.get("from_department") or ""), "")
+        target = DEPARTMENT_LABELS.get(str(transfer.get("to_department") or ""), "")
+        actor = str(transfer.get("actor") or "")
+        stamp = str(transfer.get("created_at_utc") or "")
+        reason = str(transfer.get("reason") or "")
+        detail = f"{stamp} · {actor} · {source} → {target}"
+        if reason:
+            detail += f" · 理由：{reason}"
+        entries.append(f"<li>{escape_html(detail)}</li>")
+    return f'<details class="queue-details"><summary>内部流转记录</summary><ol>{"".join(entries)}</ol></details>' if entries else ""
+
+
+def _case_transfer_form(case: Mapping[str, Any], department: str | None, can_close: bool) -> str:
+    owner = str(case.get("department") or "circulation")
+    case_id = _safe_case_id(case.get("case_id", ""))
+    if not case_id:
+        return ""
+    return render_department_transfer_form(
+        f"/dashboard/librarian/cases/{case_id}/transfer", owner=owner,
+        department=department, can_manage=can_close,
+    )
 
 
 def _render_librarian_state_inputs(
@@ -868,6 +916,7 @@ def _render_emergency_banners(
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
+    department: str | None = None,
 ) -> str:
     banners: list[str] = []
     details_label = _details_summary_label(can_reply=can_reply, can_close=can_close, is_open=True)
@@ -920,13 +969,14 @@ def _render_emergency_banners(
             '<span class="urgent-dot" aria-hidden="true"></span>'
             '<span class="badge urgent">紧急</span>'
             f'<h2 id="{heading_id}">{escape_html(summary)}</h2>'
+            f'{_case_campus_label(case)}'
             f'<span class="urgent-banner-desc">{escape_html(" · ".join(desc_parts))}</span>'
             "</div>"
             '<div class="urgent-banner-meta"><span>已发紧急联系方式</span></div>'
             "</div>"
             f'<details class="queue-details"{open_attr}>'
             f"<summary>{details_label}</summary>"
-            f"{thread_html}{reply_html}{close_html}"
+            f"{thread_html}{_case_transfer_history(case)}{reply_html}{close_html}{_case_transfer_form(case, department, can_close)}"
             "</details>"
             "</section>"
         )
@@ -946,6 +996,7 @@ def _render_closed_cases_section(
     cases_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
+    department: str | None = None,
 ) -> str:
     count = len(closed_cases)
     safe_size = normalize_page_size(page_size)
@@ -1060,12 +1111,13 @@ def _render_closed_cases_section(
             '<div class="queue-title-line">'
             f"{status_badge}"
             f"<h3>{escape_html(summary)}</h3>"
+            f'{_case_campus_label(case)}'
             "</div>"
             f"{meta_html}"
             f"{note_html}"
             '<details class="queue-details">'
             f"<summary>{details_label}</summary>"
-            f"{thread_html}{reply_html}{restore_form_html}{draft_form_html}"
+            f"{thread_html}{_case_transfer_history(case)}{reply_html}{restore_form_html}{draft_form_html}{_case_transfer_form(case, department, can_close)}"
             "</details>"
             "</li>"
         )
@@ -1107,6 +1159,7 @@ def _render_open_todo_panel(
     cases_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
+    department: str | None = None,
 ) -> str:
     count = len(open_todo)
     safe_size = normalize_page_size(page_size)
@@ -1128,7 +1181,7 @@ def _render_open_todo_panel(
     )
     header = (
         '<div class="panel-head">'
-        '<h2 id="queue-title">普通未结案队列</h2>'
+        f'<h2 id="queue-title">{"未结案工单" if department is not None else "普通未结案队列"}</h2>'
         '<div class="panel-head-actions">'
         f"{toggle_html}"
         f'<span class="period-chip">{chip_text}</span>'
@@ -1148,6 +1201,7 @@ def _render_open_todo_panel(
             cases_page=current_page,
             closed_page=closed_page,
             inbox_page=inbox_page,
+            department=department,
         )
         if show_closed
         else ""
@@ -1236,6 +1290,7 @@ def _render_open_todo_panel(
             '<div class="queue-title-line">'
             f"<h3>{escape_html(summary)}</h3>"
             f'<span class="badge muted">{escape_html(kind_label)}</span>'
+            f'{_case_campus_label(case)}'
             f"{time_html}"
             "</div>"
             '<div class="queue-row-meta">'
@@ -1249,7 +1304,7 @@ def _render_open_todo_panel(
             f"{preview_html}"
             '<details class="queue-details">'
             f"<summary>{details_label}</summary>"
-            f"{thread_html}{reply_html}{close_html}"
+            f"{thread_html}{_case_transfer_history(case)}{reply_html}{close_html}{_case_transfer_form(case, department, can_close)}"
             "</details>"
             "</li>"
         )
@@ -1291,6 +1346,7 @@ def render_librarian_queue_panel(
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
+    department: str | None = None,
 ) -> str:
     """Render only the main open/closed cases queue panel for partial fragment updates."""
     view = active_view if active_view in _VALID_VIEWS else "all"
@@ -1301,6 +1357,10 @@ def render_librarian_queue_panel(
         if isinstance(raw_todo, Sequence) and not isinstance(raw_todo, (str, bytes))
         else []
     )
+    if department is not None:
+        raw_emergency = data.get("open_emergency")
+        if isinstance(raw_emergency, Sequence) and not isinstance(raw_emergency, (str, bytes)):
+            open_todo = [item for item in raw_emergency if isinstance(item, Mapping)] + open_todo
     raw_closed = data.get("closed_cases")
     closed_cases = (
         [item for item in raw_closed if isinstance(item, Mapping)]
@@ -1321,6 +1381,7 @@ def render_librarian_queue_panel(
         cases_page=cases_page,
         closed_page=closed_page,
         inbox_page=inbox_page,
+        department=department,
     )
 
 
@@ -1338,8 +1399,11 @@ def render_librarian_emergency_banners(
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
+    department: str | None = None,
 ) -> str:
     """Render only the emergency banners HTML for partial fragment updates."""
+    if department is not None:
+        return ""
     view = active_view if active_view in _VALID_VIEWS else "all"
     data = analytics if isinstance(analytics, Mapping) else {}
     raw_emergency = data.get("open_emergency")
@@ -1363,6 +1427,7 @@ def render_librarian_emergency_banners(
         can_reply=can_reply,
         can_close=can_close,
         can_draft_preset=can_draft_preset,
+        department=department,
     )
 
 
@@ -1586,6 +1651,7 @@ def render_librarian_workbench(
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
+    department: str | None = None,
     render_sparkline_fn: Callable[[Sequence[int | float]], str] | None = None,
     render_donut_fn: Callable[..., str] | None = None,
     render_pace_fn: Callable[[Sequence[Mapping[str, Any]]], str] | None = None,
@@ -1602,6 +1668,8 @@ def render_librarian_workbench(
     - ``render_hbar_fn(items, *, aria_label="", show_stack_bar=True) -> str``
     """
     view = active_view if active_view in _VALID_VIEWS else "all"
+    if department is not None and (view == "feedback" or view == "inbox" and department != "circulation"):
+        view = "cases"
     data = analytics if isinstance(analytics, Mapping) else {}
 
     raw_emergency = data.get("open_emergency")
@@ -1616,6 +1684,8 @@ def render_librarian_workbench(
         if isinstance(raw_todo, Sequence) and not isinstance(raw_todo, (str, bytes))
         else []
     )
+    if department is not None:
+        open_todo = open_emergency + open_todo
     raw_closed_cases = data.get("closed_cases")
     closed_cases = (
         [item for item in raw_closed_cases if isinstance(item, Mapping)]
@@ -1681,8 +1751,8 @@ def render_librarian_workbench(
     hbar_fn = render_hbar_fn or _default_hbar
 
     show_cases = view in ("all", "cases")
-    show_feedback = view in ("all", "feedback")
-    show_inbox = view in ("all", "inbox")
+    show_feedback = department is None and view in ("all", "feedback")
+    show_inbox = department in (None, "circulation") and view in ("all", "inbox")
 
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_page_size = normalize_page_size(page_size)
@@ -1701,8 +1771,9 @@ def render_librarian_workbench(
             can_reply=can_reply,
             can_close=can_close,
             can_draft_preset=can_draft_preset,
+            department=department,
         )
-        if show_cases and open_emergency
+        if department is None and show_cases and open_emergency
         else ""
     )
     urgent_hidden = "" if show_cases else " hidden"
@@ -1753,6 +1824,7 @@ def render_librarian_workbench(
             show_closed=show_closed,
             inbox_filter=resolved_filter,
             page_size=safe_page_size,
+            department=department,
         )
         + _render_page_size_control(
             active_view=view,
@@ -1780,6 +1852,7 @@ def render_librarian_workbench(
                 cases_page=cases_page,
                 closed_page=closed_page,
                 inbox_page=inbox_page,
+                department=department,
             )
         )
     if show_inbox:

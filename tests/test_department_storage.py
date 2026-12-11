@@ -86,3 +86,27 @@ class DepartmentStorageTests(unittest.TestCase):
         self.assertEqual(self.store.get_staff_case_target(case.case_id)["department"], "office")
         audit = self.store._conn.execute("SELECT actor, to_department FROM staff_case_transfers").fetchone()
         self.assertEqual(tuple(audit), ("alice", "office"))
+
+    def test_attachment_case_message_link_and_transfer_revoke(self):
+        case = self.store.create_staff_case(account_id="library", reader_id="reader", summary="问题")
+        self.store.transfer_staff_case(case.case_id, expected_department="circulation", target_department="technology", actor="alice")
+        with self.store._conn:
+            attachment = self.store._conn.execute(
+                """INSERT INTO media_attachments(direction, account_id, reader_id, created_at_epoch, created_at_utc)
+                   VALUES ('outbound', 'library', 'reader', 1800000000, '2027-01-15T08:00:00+00:00')"""
+            ).lastrowid
+            unrelated = self.store._conn.execute(
+                """INSERT INTO media_attachments(direction, account_id, reader_id, created_at_epoch, created_at_utc)
+                   VALUES ('outbound', 'library', 'reader', 1800000000, '2027-01-15T08:00:00+00:00')"""
+            ).lastrowid
+            self.store._conn.execute(
+                """INSERT INTO staff_case_messages(case_id, sender_role, content, created_at_epoch, created_at_utc, attachment_id)
+                   VALUES (?, 'staff', '[图片回复]', 1800000000, '2027-01-15T08:00:00+00:00', ?)""",
+                (case.case_id, attachment),
+            )
+        self.assertTrue(self.store.can_access_attachment(attachment, "technology"))
+        self.assertFalse(self.store.can_access_attachment(attachment, "circulation"))
+        self.assertFalse(self.store.can_access_attachment(unrelated, "technology"))
+        self.store.transfer_staff_case(case.case_id, expected_department="technology", target_department="circulation", actor="bob", reason="退回")
+        self.assertFalse(self.store.can_access_attachment(attachment, "technology"))
+        self.assertTrue(self.store.can_access_attachment(attachment, "circulation"))

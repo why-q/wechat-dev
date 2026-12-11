@@ -8771,13 +8771,22 @@ class SupportStore:
     def can_access_attachment(self, attachment_id: int, department: str | None) -> bool:
         with self._lock:
             row = self._conn.execute(
-                "SELECT case_id, event_seq FROM media_attachments WHERE attachment_id = ?", (attachment_id,)
+                "SELECT case_id, event_seq, direction FROM media_attachments WHERE attachment_id = ?", (attachment_id,)
             ).fetchone()
             if row is None or department == "":
                 return False
-            if department is None or department == "circulation":
+            if department is None:
                 return True
-            return row["case_id"] is not None and self.can_access_case(int(row["case_id"]), department)
+            if department == "circulation" and row["event_seq"] is not None and row["direction"] == "inbound":
+                return True
+            case_ids = {int(item["case_id"]) for item in self._conn.execute(
+                "SELECT case_id FROM staff_case_messages WHERE attachment_id = ?", (attachment_id,)
+            ).fetchall()}
+            if row["case_id"] is not None:
+                case_ids.add(int(row["case_id"]))
+            if case_ids:
+                return all(self.can_access_case(case_id, department) for case_id in case_ids)
+            return department == "circulation" and row["event_seq"] is not None
 
     def _transfer_staff_case_locked(
         self, case_id: int, *, expected_department: str | None, target_department: str,

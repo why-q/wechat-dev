@@ -9,6 +9,7 @@ from urllib.parse import quote
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEFAULT_LIBRARIAN_PERMISSIONS,
+    DEPARTMENT_LABELS,
     PERMISSION_LABELS,
 )
 from .preset_workflow import MAX_REVISION_NOTE_CHARS, compute_preset_diff
@@ -59,6 +60,14 @@ def _render_permission_checkboxes(selected: set[str] | frozenset[str]) -> str:
             "</label>"
         )
     return f'<div class="perm-grid">{"".join(chips)}</div>'
+
+
+def _render_department_select(selected: str = "") -> str:
+    options = ['<option value="">未分配</option>']
+    for key, label in DEPARTMENT_LABELS.items():
+        current = " selected" if key == selected else ""
+        options.append(f'<option value="{escape_html(key)}"{current}>{escape_html(label)}</option>')
+    return '<label>所属部门<select class="form-control" name="department">' + "".join(options) + "</select></label>"
 
 
 def render_login_page(
@@ -194,6 +203,7 @@ def render_admin_users_page(
         '<option value="admin">管理员</option>'
         "</select>"
         "</label>"
+        f"{_render_department_select()}"
         "</div>"
         '<div class="user-perms-block">'
         '<span class="perm-label">权限配置</span>'
@@ -266,6 +276,7 @@ def render_admin_users_page(
                 f'<option value="admin"{sel_admin}>管理员</option>'
                 "</select>"
                 "</label>"
+                f'{_render_department_select(str(user.get("department") or ""))}'
                 "<label>账号状态"
                 '<select class="form-control" name="is_active">'
                 f'<option value="1"{sel_active}>启用</option>'

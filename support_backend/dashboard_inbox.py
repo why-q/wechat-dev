@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .auth import DEPARTMENT_LABELS
 from .db import (
     INBOX_FILTER_ALL,
     INBOX_FILTER_HIDE_AUTO,
@@ -1016,6 +1017,36 @@ def _render_inbox_remediation_controls(
     return f'<div class="inbox-remediation-actions">{"".join(parts)}</div>'
 
 
+def render_department_transfer_form(
+    action: str, *, owner: str, department: str | None, can_manage: bool,
+) -> str:
+    """Render the existing workbench's inline transfer or return action."""
+    if not can_manage or owner not in DEPARTMENT_LABELS or (department is not None and department != owner):
+        return ""
+    if owner == "circulation":
+        options = "".join(
+            f'<option value="{escape_html(key)}">{escape_html(label)}</option>'
+            for key, label in DEPARTMENT_LABELS.items() if key != "circulation"
+        )
+        controls = (
+            '<label>目标部门<select class="form-control" name="target_department" required>'
+            '<option value="">请选择部门</option>' + options + '</select></label>'
+            '<label>内部转派说明（可选）<input class="form-control" name="reason" maxlength="500"></label>'
+        )
+        label = "转到其他部门"
+    else:
+        controls = (
+            '<input type="hidden" name="target_department" value="circulation">'
+            '<label>内部退回理由<input class="form-control" name="reason" maxlength="500" required></label>'
+        )
+        label = "退回流通部"
+    return (
+        f'<details class="inbox-action-details"><summary class="button button--quiet button--xs">{label}</summary>'
+        f'<form method="post" action="{escape_html(action)}">{controls}'
+        f'<button class="button button--xs" type="submit">{label}</button></form></details>'
+    )
+
+
 def render_inbox(
     store: SupportStore,
     *,
@@ -1032,9 +1063,12 @@ def render_inbox(
     show_closed: bool = False,
     hide_auto_replied: bool = False,
     inbox_filter: str | None = None,
+    department: str | None = None,
     total_count: int | None = None,
 ) -> str:
     """Render retained reader DMs compactly on one line, with pagination and optional 48h direct reply controls."""
+    if department not in (None, "circulation"):
+        return ""
     view = active_view if active_view in _VALID_VIEWS else "all"
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_size = normalize_page_size(page_size)
@@ -1105,6 +1139,8 @@ def render_inbox(
 
     items: list[str] = []
     for row in page_rows:
+        row_can_manage = can_ignore and store.can_access_inbox_event(int(row["seq"]), department, write=True)
+        row_can_reply = can_reply and store.can_access_inbox_event(int(row["seq"]), department, write=True)
         raw_content = str(row["content"] or "").strip()
         content = raw_content
         msg_type = str(row["msg_type"] or "").strip().lower()
@@ -1161,7 +1197,7 @@ def render_inbox(
         state_html = _render_inbox_state(row)
         auto_replies_html = _render_auto_replies(
             row,
-            can_reply=can_reply,
+            can_reply=row_can_reply,
             active_view=view,
             show_closed=show_closed,
             inbox_filter=resolved_filter,
@@ -1182,7 +1218,7 @@ def render_inbox(
                 cases_page=cases_page,
                 closed_page=closed_page,
             )
-            if can_ignore
+            if row_can_manage
             else ""
         )
         reply_control_html = (
@@ -1198,7 +1234,7 @@ def render_inbox(
                 cases_page=cases_page,
                 closed_page=closed_page,
             )
-            if can_reply
+            if row_can_reply
             else ""
         )
         is_text_eligible = (
@@ -1209,8 +1245,8 @@ def render_inbox(
         )
         remediation_html = _render_inbox_remediation_controls(
             row,
-            can_manage=can_ignore,
-            can_reply=can_reply,
+            can_manage=row_can_manage,
+            can_reply=row_can_reply,
             is_text_eligible=is_text_eligible,
             active_view=view,
             show_closed=show_closed,
@@ -1221,6 +1257,13 @@ def render_inbox(
             closed_page=closed_page,
         )
 
+        linked_id = _safe_int(row.get("staff_case_id"), 0)
+        linked_case = store.get_staff_case_target(linked_id) if linked_id else None
+        owner = str(linked_case.get("department") or "") if linked_case else "circulation"
+        transfer_html = render_department_transfer_form(
+            f'/dashboard/librarian/inbox/{_safe_int(row.get("seq"), 0)}/transfer',
+            owner=owner, department=department, can_manage=row_can_manage and category != "gray_enroll",
+        )
         seq = _safe_int(row.get("seq"), 0)
         is_staff_replied = _row_has_staff_reply(row)
         is_ignored = bool(row.get("ignored"))
@@ -1301,6 +1344,7 @@ def render_inbox(
             f"{reply_control_html}"
             f"{auto_replies_html}"
             f"{remediation_html}"
+            f"{transfer_html}"
             "</li>"
         )
 
