@@ -18,6 +18,7 @@ import unicodedata
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEFAULT_LIBRARIAN_PERMISSIONS,
+    DEPARTMENT_LABELS,
     DUMMY_PASSWORD_HASH,
     VALID_ROLES,
     DashboardPrincipal,
@@ -108,6 +109,7 @@ OPERATIONAL_HISTORY_TABLES: tuple[str, ...] = (
     "triage_feedback",
     "triage_runs",
     "clarification_states",
+    "staff_case_transfers",
     "staff_case_messages",
     "batch_messages",
     "inbound_events",
@@ -8127,6 +8129,7 @@ class SupportStore:
         return {
             "user_id": int(row["user_id"]),
             "username": str(row["username"]),
+            "department": row["department"],
             "display_name": str(row["display_name"]),
             "role": str(row["role"]),
             "permissions": list(perms),
@@ -8151,6 +8154,7 @@ class SupportStore:
         display_name: str = "",
         role: str = "librarian",
         permissions: Iterable[str] | None = None,
+        department: str | None = None,
         is_active: bool = True,
         now_epoch: float | None = None,
     ) -> dict[str, Any]:
@@ -8163,6 +8167,8 @@ class SupportStore:
         clean_role = role.strip() if isinstance(role, str) else ""
         if clean_role not in VALID_ROLES:
             raise ValueError(f"invalid role: {role!r}")
+        if department not in (None, "") and department not in DEPARTMENT_LABELS:
+            raise ValueError(f"invalid department: {department!r}")
 
         if permissions is None:
             norm_perms = (
@@ -8184,8 +8190,8 @@ class SupportStore:
                         INSERT INTO dashboard_users(
                             username, display_name, password_hash, role, permissions_json,
                             is_active, created_at_epoch, created_at_utc,
-                            updated_at_epoch, updated_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            updated_at_epoch, updated_at_utc, department
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_user,
@@ -8198,6 +8204,7 @@ class SupportStore:
                             now_utc,
                             now_val,
                             now_utc,
+                            department or None,
                         ),
                     )
                     user_id = int(cursor.lastrowid)
@@ -8206,7 +8213,7 @@ class SupportStore:
             row = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc
+                       created_at_utc, updated_at_utc, last_login_utc, department
                 FROM dashboard_users
                 WHERE user_id = ?
                 """,
@@ -8221,7 +8228,7 @@ class SupportStore:
             rows = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc
+                       created_at_utc, updated_at_utc, last_login_utc, department
                 FROM dashboard_users
                 ORDER BY user_id ASC
                 """
@@ -8237,7 +8244,7 @@ class SupportStore:
             row = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc
+                       created_at_utc, updated_at_utc, last_login_utc, department
                 FROM dashboard_users
                 WHERE username = ?
                 """,
@@ -8252,6 +8259,7 @@ class SupportStore:
         display_name: str | None = None,
         role: str | None = None,
         permissions: Iterable[str] | None = None,
+        department: str | None = None,
         is_active: bool | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
@@ -8265,11 +8273,13 @@ class SupportStore:
                 raise ValueError(f"invalid role: {role!r}")
         else:
             clean_role = None
+        if department not in (None, "") and department not in DEPARTMENT_LABELS:
+            raise ValueError(f"invalid department: {department!r}")
 
         with self._lock:
             existing = self._conn.execute(
                 """
-                SELECT user_id, username, display_name, role, permissions_json, is_active
+                SELECT user_id, username, display_name, role, permissions_json, is_active, department
                 FROM dashboard_users
                 WHERE username = ?
                 """,
@@ -8288,6 +8298,7 @@ class SupportStore:
             else:
                 new_perms_json = str(existing["permissions_json"])
             new_active = (1 if is_active else 0) if is_active is not None else int(existing["is_active"])
+            new_department = existing["department"] if department is None else department or None
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
 
@@ -8299,19 +8310,20 @@ class SupportStore:
                         role = ?,
                         permissions_json = ?,
                         is_active = ?,
+                        department = ?,
                         updated_at_epoch = ?,
                         updated_at_utc = ?
                     WHERE username = ?
                     """,
-                    (new_display, new_role, new_perms_json, new_active, now_val, now_utc, clean_user),
+                    (new_display, new_role, new_perms_json, new_active, new_department, now_val, now_utc, clean_user),
                 )
-                if is_active is False or new_role != str(existing["role"]):
+                if is_active is False or new_role != str(existing["role"]) or new_department != existing["department"]:
                     self._delete_user_sessions_locked(clean_user)
 
             row = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc
+                       created_at_utc, updated_at_utc, last_login_utc, department
                 FROM dashboard_users
                 WHERE username = ?
                 """,
@@ -8481,7 +8493,7 @@ class SupportStore:
                     return None
             fresh = self._conn.execute(
                 """
-                SELECT username, display_name, role, permissions_json
+                SELECT username, display_name, role, permissions_json, department
                 FROM dashboard_users
                 WHERE user_id = ? AND is_active = 1 AND password_hash = ?
                 """,
@@ -8504,6 +8516,7 @@ class SupportStore:
             display_name=display_name,
             role=role,
             permissions=perms,
+            department=fresh["department"],
             source="db",
         )
 
@@ -8679,12 +8692,174 @@ class SupportStore:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             return self._reader_reply_quota_locked(account_id, reader_id, now_epoch=now_val)
 
+    def can_access_case(self, case_id: int, department: str | None) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT department FROM staff_cases WHERE case_id = ?", (case_id,)
+            ).fetchone()
+            return row is not None and (department is None or bool(department) and row["department"] == department)
+
+    def _event_case_ids_locked(self, event_seq: int) -> list[int]:
+        rows = self._conn.execute(
+            """SELECT staff_case_id AS case_id FROM inbound_events WHERE seq = ? AND staff_case_id IS NOT NULL
+               UNION SELECT case_id FROM staff_cases WHERE source_event_seq = ?
+               UNION SELECT case_id FROM staff_case_messages WHERE event_seq = ?
+               UNION SELECT mb.staff_case_id FROM inbound_events ie
+                     JOIN merge_batches mb ON mb.batch_id = ie.batch_id
+                     WHERE ie.seq = ? AND mb.staff_case_id IS NOT NULL""",
+            (event_seq, event_seq, event_seq, event_seq),
+        ).fetchall()
+        return [int(row["case_id"]) for row in rows]
+
+    def can_access_inbox_event(self, event_seq: int, department: str | None, *, write: bool = False) -> bool:
+        with self._lock:
+            event = self._conn.execute(
+                "SELECT 1 FROM inbound_events WHERE seq = ? AND reader_id <> '' AND event = '' AND LOWER(msg_type) <> 'event'",
+                (event_seq,),
+            ).fetchone()
+            if event is None or department == "":
+                return False
+            if department is None or department == "circulation" and not write:
+                return True
+            ids = self._event_case_ids_locked(event_seq)
+            if not ids:
+                return department == "circulation"
+            return all(self.can_access_case(case_id, department) for case_id in ids)
+
+    def can_access_attachment(self, attachment_id: int, department: str | None) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT case_id, event_seq FROM media_attachments WHERE attachment_id = ?", (attachment_id,)
+            ).fetchone()
+            if row is None or department == "":
+                return False
+            if department is None or department == "circulation":
+                return True
+            return row["case_id"] is not None and self.can_access_case(int(row["case_id"]), department)
+
+    def _transfer_staff_case_locked(
+        self, case_id: int, *, expected_department: str | None, target_department: str,
+        actor: str, reason: str, is_admin: bool, now_val: float,
+    ) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT department FROM staff_cases WHERE case_id = ?", (case_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        current = str(row["department"])
+        reason = reason.strip()
+        if (target_department not in DEPARTMENT_LABELS or current not in DEPARTMENT_LABELS
+            or current == target_department or not actor.strip() or len(reason) > 500
+            or (not is_admin and (not expected_department or expected_department != current))
+            or (expected_department is not None and expected_department != current)
+            or (current != "circulation" and (target_department != "circulation" or not reason))
+            or (current == "circulation" and target_department == "circulation")):
+            return None
+        cursor = self._conn.execute(
+            "UPDATE staff_cases SET department = ? WHERE case_id = ? AND department = ?",
+            (target_department, case_id, current),
+        )
+        if cursor.rowcount != 1:
+            return None
+        stamp = _utc_iso(now_val)
+        self._conn.execute(
+            """INSERT INTO staff_case_transfers
+               (case_id, from_department, to_department, actor, reason, created_at_epoch, created_at_utc)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (case_id, current, target_department, actor.strip(), reason, now_val, stamp),
+        )
+        self._conn.execute(
+            """INSERT INTO staff_case_messages
+               (case_id, sender_role, content, operator_username, created_at_epoch, created_at_utc)
+               VALUES (?, 'transfer', '', ?, ?, ?)""",
+            (case_id, actor.strip(), now_val, stamp),
+        )
+        return {"case_id": case_id, "from_department": current, "to_department": target_department}
+
+    def transfer_staff_case(
+        self, case_id: int, *, expected_department: str | None, target_department: str,
+        actor: str, reason: str = "", is_admin: bool = False,
+    ) -> dict[str, Any] | None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            return self._transfer_staff_case_locked(
+                case_id, expected_department=expected_department, target_department=target_department,
+                actor=actor, reason=reason, is_admin=is_admin, now_val=float(self._clock()),
+            )
+
+    def transfer_inbox_event(
+        self, event_seq: int, *, expected_department: str | None, target_department: str,
+        actor: str, reason: str = "", is_admin: bool = False,
+    ) -> dict[str, Any] | None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            event = self._conn.execute(
+                """SELECT * FROM inbound_events WHERE seq = ? AND reader_id <> '' AND event = ''
+                   AND LOWER(msg_type) <> 'event' AND filter_category <> 'gray_enroll'""",
+                (event_seq,),
+            ).fetchone()
+            if event is None:
+                return None
+            now_val = float(self._clock())
+            if (event["expires_at_epoch"] is not None and event["expires_at_epoch"] <= now_val
+                or self.retention_seconds > 0 and event["received_at_epoch"] < now_val - self.retention_seconds):
+                return None
+            case_ids = self._event_case_ids_locked(event_seq)
+            if len(case_ids) > 1:
+                return None
+            if case_ids:
+                case_id = case_ids[0]
+            else:
+                if ((not is_admin and expected_department != "circulation")
+                    or expected_department not in (None, "circulation")
+                    or target_department not in DEPARTMENT_LABELS or target_department == "circulation"
+                    or not actor.strip() or len(reason.strip()) > 500):
+                    return None
+                batch_id = int(event["batch_id"]) if event["batch_id"] is not None else None
+                content = str(event["content"] or "").strip()
+                if batch_id is not None:
+                    _, batch_text = self._ordered_batch_texts_locked(batch_id)
+                    content = batch_text or content
+                if not content and str(event["msg_type"]).lower() == "image":
+                    content = "[图片消息]"
+                if not content:
+                    return None
+                case_id = self._create_staff_case_locked(
+                    account_id=str(event["account_id"]), reader_id=str(event["reader_id"]),
+                    summary=content[:120], latest_message=content, source_batch_id=batch_id,
+                    source_event_seq=event_seq, now_val=now_val, now_utc=_utc_iso(now_val),
+                )
+                if batch_id is not None:
+                    self._conn.execute(
+                        """UPDATE merge_batches
+                           SET status = 'flushed', route_stage = 'staff_case_appended',
+                               merged_text = ?, flushed_at_epoch = ?, generation = generation + 1
+                           WHERE batch_id = ? AND (status IN ('open', 'processing', 'queued')
+                               OR (status = 'flushed' AND route_stage = 'ready_for_triage'))""",
+                        (content, now_val, batch_id),
+                    )
+                self._conn.execute(
+                    "UPDATE media_attachments SET case_id = ? WHERE event_seq = ? AND case_id IS NULL",
+                    (case_id, event_seq),
+                )
+                self._conn.execute(
+                    """UPDATE staff_case_messages SET
+                       attachment_id = (SELECT attachment_id FROM media_attachments WHERE event_seq = ? LIMIT 1),
+                       link_meta_json = ?
+                       WHERE case_id = ? AND event_seq = ?""",
+                    (event_seq, event["link_meta_json"], case_id, event_seq),
+                )
+            return self._transfer_staff_case_locked(
+                case_id, expected_department=expected_department, target_department=target_department,
+                actor=actor, reason=reason, is_admin=is_admin, now_val=now_val,
+            )
+
     def get_staff_case_target(self, case_id: int) -> dict[str, Any] | None:
         """Return internal routing metadata for a staff case (backend-only, contains reader_id)."""
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message
+                SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message, department
                 FROM staff_cases
                 WHERE case_id = ?
                 """,
@@ -8699,6 +8874,7 @@ class SupportStore:
                 "case_kind": str(row["case_kind"]),
                 "status": str(row["status"]),
                 "summary": str(row["summary"]),
+                "department": str(row["department"]),
                 "latest_message": str(row["latest_message"]),
             }
 

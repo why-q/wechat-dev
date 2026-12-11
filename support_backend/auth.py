@@ -42,6 +42,15 @@ PERMISSION_LABELS: dict[str, str] = {
 
 VALID_ROLES: tuple[str, ...] = ("admin", "librarian")
 
+DEPARTMENT_LABELS: dict[str, str] = {
+    "acquisitions": "采编部",
+    "circulation": "流通部",
+    "subject": "学科部",
+    "special_collections": "特藏部",
+    "technology": "技术部",
+    "office": "办公室",
+}
+
 _PBKDF2_SCHEME = "pbkdf2_sha256"
 _DEFAULT_PBKDF2_ITERATIONS = 200_000
 _MIN_PBKDF2_ITERATIONS = 10_000
@@ -63,6 +72,7 @@ class DashboardPrincipal:
     role: str
     permissions: frozenset[str]
     source: str
+    department: str | None = None
 
     @property
     def is_admin(self) -> bool:

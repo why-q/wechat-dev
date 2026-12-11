@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -368,6 +368,20 @@ CREATE TABLE IF NOT EXISTS staff_cases (
     needs_campus INTEGER NOT NULL DEFAULT 0,
     campus_asked_at_epoch REAL
 );
+
+CREATE TABLE IF NOT EXISTS staff_case_transfers (
+    transfer_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id INTEGER NOT NULL REFERENCES staff_cases(case_id) ON DELETE CASCADE,
+    from_department TEXT NOT NULL,
+    to_department TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at_epoch REAL NOT NULL,
+    created_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_staff_case_transfers_case
+    ON staff_case_transfers(case_id, transfer_id);
 
 CREATE INDEX IF NOT EXISTS idx_staff_cases_open_reader
     ON staff_cases(account_id, reader_id, status, updated_at_epoch);
