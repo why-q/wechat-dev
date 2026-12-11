@@ -112,10 +112,10 @@ SYSTEM_PROMPT_SPECS: tuple[SystemPromptSpec, ...] = (
                 "public_qa": "公开信息咨询、借还续借预约/开闭馆规则查询或通用功能排障；只要业务意图明确（未说明校区或图书类别时默认按常规普通规则理解），直接匹配预设或进 Tier 2 检索，不要轻易反问澄清。",
                 "clarify": "仅当留言过于简略或存在根本歧义（例如只发「预约」「办证」「那个用不了」），不追问就无法判断对应哪种馆内业务时才选。",
                 "clarify_already": "已澄清过一次仍缺少核心业务意图（调用方将按单次澄清上限转 Fallback 待办）。",
-                "staff_action": "明确需要馆员后台核查个人账号/借阅/扣费记录、退费免罚、处置现场占座噪音投诉或人工干预。",
+                "staff_action": "明确需要馆员后台核查个人账号/借阅/扣费记录、退费免罚，或处置正在发生的现场温度、占座、噪音和设施故障等问题。",
                 "feedback": "读者提出具体的图书馆服务、环境、设施、活动改进建议、合理期许或表扬肯定（即使未出现「建议」「反馈」字样，或采用「不知道有没有机会……」「希望能……」等委婉语气，只要核心是建议或表扬而非业务规则咨询或现时故障投诉，即选此项）；购书荐购选 public_qa，要求人工核查个人记录/现场处置占座噪音或报错故障选 staff_action。",
                 "greeting": "读者仅打招呼、问候或试探客服是否在线（如「早上好」「老师好」「图书馆你好」「请问有人在吗」），不含具体业务咨询、反馈或投诉。",
-                "vague_complaint": "读者在抱怨、吐槽或表达不满情绪，但内容过于笼统缺少具体建议、地点、业务对象或报错细节（如「SB网络」「系统真垃圾」「空调太热」「太差了」），暂无法定位具体问题；若已提出具体改进建议或期许则选 feedback，若已说明具体占座/噪音/扣费/故障并要求处理则选 staff_action。",
+                "vague_complaint": "读者在抱怨、吐槽或表达不满情绪，但内容过于笼统缺少具体业务对象或情境（如「SB网络」「系统真垃圾」「太差了」）。现场温度问题需现场处置，选 staff_action；纯建议、期许或表扬选 feedback。",
                 "unknown": "无明确语义、纯闲聊、或完全超出图书馆服务与资源范围（非问候、非馆内体验抱怨）。",
             },
             "preset_instructions": "判断是否有一条 `1.` 固定答案可直接完整回答读者诉求；若不完全适用务必选 none。",
@@ -177,8 +177,8 @@ SYSTEM_PROMPT_SPECS: tuple[SystemPromptSpec, ...] = (
             "clarify_rule",
         ),
         default_extra_meta={
-            "clarify_allowed_rule": "- If the sources show different rules (e.g. campus/role differences) and the reader hasn't specified which applies, set outcome='need_clarify' and ask one short specific question in clarify_question.",
-            "clarify_exhausted_rule": "- Clarification was ALREADY attempted once. Do NOT choose 'need_clarify'. Either give a complete conditional answer covering both cases if supported, or choose 'staff_action'/'unsupported'.",
+            "clarify_allowed_rule": "- For campus-specific facts, if both campuses are supported by the Sources and the answer is compact, answer both side by side with campus labels. If the reader asks about one campus, answer only that campus. Never infer one campus from the other. Ask one short clarifying question only when choosing is essential and the supported answers cannot be presented clearly together. Otherwise, when sources differ by role, clarify if necessary.",
+            "clarify_exhausted_rule": "- Clarification was ALREADY attempted once. Do NOT choose 'need_clarify'. If one campus is requested, answer only that campus when supported. Otherwise, give a compact answer for both campuses with labels when both are supported. Never infer one campus from the other; choose 'staff_action'/'unsupported' when necessary.",
             "extra_ctx_template": "\nPrior clarification context:\n{clarification_context}\n",
         },
     ),
@@ -1110,6 +1110,12 @@ class PromptCatalog:
         for key in _TIER1_EMIT_ROUTE_KEYS:
             lookup_key = "clarify_already" if (key == "clarify" and clarified_already) else key
             raw_val = raw_route_criteria.get(lookup_key)
+            legacy_routes = {
+                "staff_action": "明确需要馆员后台核查个人账号/借阅/扣费记录、退费免罚、处置现场占座噪音投诉或人工干预。",
+                "vague_complaint": "读者在抱怨、吐槽或表达不满情绪，但内容过于笼统缺少具体建议、地点、业务对象或报错细节（如「SB网络」「系统真垃圾」「空调太热」「太差了」），暂无法定位具体问题；若已提出具体改进建议或期许则选 feedback，若已说明具体占座/噪音/扣费/故障并要求处理则选 staff_action。",
+            }
+            if raw_val == legacy_routes.get(lookup_key):
+                raw_val = default_route_criteria[lookup_key]
             if isinstance(raw_val, str) and raw_val.strip():
                 route_criteria[key] = raw_val
             else:
@@ -1197,10 +1203,14 @@ class PromptCatalog:
         meta = doc.extra_meta if (doc is not None and doc.enabled) else default_meta
 
         clarify_allowed = meta.get("clarify_allowed_rule")
+        if clarify_allowed == "- If the sources show different rules (e.g. campus/role differences) and the reader hasn't specified which applies, set outcome='need_clarify' and ask one short specific question in clarify_question.":
+            clarify_allowed = default_meta["clarify_allowed_rule"]
         if not isinstance(clarify_allowed, str) or not clarify_allowed.strip():
             clarify_allowed = str(default_meta["clarify_allowed_rule"])
 
         clarify_exhausted = meta.get("clarify_exhausted_rule")
+        if clarify_exhausted == "- Clarification was ALREADY attempted once. Do NOT choose 'need_clarify'. Either give a complete conditional answer covering both cases if supported, or choose 'staff_action'/'unsupported'.":
+            clarify_exhausted = default_meta["clarify_exhausted_rule"]
         if not isinstance(clarify_exhausted, str) or not clarify_exhausted.strip():
             clarify_exhausted = str(default_meta["clarify_exhausted_rule"])
 

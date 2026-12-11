@@ -7,6 +7,8 @@ import re
 from typing import Any
 import unicodedata
 
+from .campus import campus_reply, has_explicit_new_topic, is_live_onsite_issue
+
 EMERGENCY_CONTACT_REPLY = (
     "如您遇到紧急情况，请立即联系图书馆值班工作人员：\n"
     "• 桑浦山校区服务台：0754-8650 2958（校园网短号 882958）\n"
@@ -365,6 +367,19 @@ def classify_message(
             normalized_text=trimmed_text,
         )
 
+    if campus_reply(normalized_text) is not None:
+        return FilterDecision(category="question", reason="campus_reply", normalized_text=trimmed_text)
+
+    if is_live_onsite_issue(normalized_text):
+        if rule_catalog is not None:
+            emergency, reason = rule_catalog.match_emergency(normalized_text)
+        else:
+            emergency = _is_hard_safety_or_medical_emergency(normalized_text) or _is_hard_physical_trapped_emergency(normalized_text)
+            reason = "emergency_rule"
+        if emergency:
+            return FilterDecision(category="emergency", reason=reason or "emergency_rule", normalized_text=trimmed_text)
+        return FilterDecision(category="question", reason="live_onsite_issue", normalized_text=trimmed_text)
+
     if enroll_target and normalized_phrase == enroll_target:
         return FilterDecision(category="gray_enroll", reason="gray_allowlist_keyword", normalized_text=trimmed_text)
 
@@ -465,6 +480,9 @@ def default_same_case_matcher(
     normalized = _normalize_for_match(merged_text)
     if not normalized:
         return False, "empty_text"
+
+    if has_explicit_new_topic(normalized) and open_case.get("needs_campus"):
+        return False, "distinct_new_topic"
 
     case_ts_raw = open_case.get("updated_at_epoch")
     if case_ts_raw is None:

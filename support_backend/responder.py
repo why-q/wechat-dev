@@ -10,6 +10,7 @@ from pathlib import Path
 import threading
 from typing import Any, Awaitable, Callable
 
+from .campus import campus_from_text, campus_reply, has_explicit_new_topic, is_live_onsite_issue
 from .assets_migration import resolve_active_presets_dirs
 from .db import DEFAULT_AUTO_CLOSE_REPLIED_SECONDS, FlushOutcome, SupportStore
 from .decision_client import DecisionClientError, SystemOneClient
@@ -18,6 +19,7 @@ from .filters import (
     EMERGENCY_CONTACT_REPLY,
     FEEDBACK_RECEIVED_REPLY,
     GREETING_REPLY,
+    HUMAN_HANDOFF_REPLY,
     default_same_case_matcher,
 )
 from .knowledge import (
@@ -152,6 +154,8 @@ class TriagePlan:
     learned_rule_id: int | None = None
     route_confidence: float | None = None
     decision_has_active_case: bool = False
+    campus_issue: bool = False
+    campus: str | None = None
 
 
 class SupportResponder:
@@ -612,6 +616,20 @@ class SupportResponder:
             else merged_text
         )
 
+        if is_live_onsite_issue(merged_text):
+            campus = campus_from_text(merged_text)
+            return TriagePlan(
+                stage_path="campus_staff",
+                clarified_already=False,
+                combined_question=merged_text,
+                reply_text="已为您登记馆员待办。请问是桑浦山校区还是东海岸校区？" if campus is None else HUMAN_HANDOFF_REPLY,
+                trigger_kind="campus_clarify" if campus is None else "campus_staff",
+                decision_route="staff_action",
+                consume_clarification=clarified_already,
+                campus_issue=True,
+                campus=campus,
+            )
+
         with self._preset_lock:
             preset_catalog = self.preset_catalog
 
@@ -877,6 +895,12 @@ class SupportResponder:
                     type(exc).__name__,
                     extra={"_runtime_log_recorded": True},
                 )
+
+        if active_case is not None and active_case.get("needs_campus") and (
+            campus_reply(merged_text) is not None or has_explicit_new_topic(merged_text)
+        ):
+            case_relation = "new_topic"
+            case_relation_confidence = None
 
         effective_route_conf = route_confidence if route_confidence is not None else decision_confidence
 
@@ -1846,7 +1870,24 @@ class SupportResponder:
         created_feedback_id: int | None = None
         reopened_existing = False
 
-        if plan.close_case_on_ack and plan.target_staff_case_id is not None and reader_id:
+        if plan.campus_issue and reader_id:
+            case = await asyncio.to_thread(
+                self.store.create_campus_case,
+                account_id=account_id,
+                reader_id=reader_id,
+                summary=plan.combined_question[:120],
+                latest_message=plan.combined_question,
+                source_batch_id=batch_id,
+                expected_generation=outcome.batch.generation,
+                source_event_seq=source_event_seq,
+                campus=plan.campus,
+                needs_campus=True,
+            )
+            if case is None:
+                return
+            created_case_id = case.case_id
+
+        elif plan.close_case_on_ack and plan.target_staff_case_id is not None and reader_id:
             closed_case = await asyncio.to_thread(
                 self.store.close_replied_staff_case_on_ack,
                 plan.target_staff_case_id,
@@ -2038,7 +2079,7 @@ class SupportResponder:
                 await asyncio.to_thread(self.store.record_learned_rule_hit, plan.learned_rule_id)
             except Exception:
                 pass
-        elif self.auto_learn_enabled:
+        elif self.auto_learn_enabled and not plan.campus_issue:
             try:
                 await asyncio.to_thread(self._maybe_capture_learned_rule, outcome, plan, source_event_seq)
             except Exception as exc:

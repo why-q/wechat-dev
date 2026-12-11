@@ -1398,9 +1398,9 @@ class Tier2KnowledgeResponder:
         allow_clarify: bool,
     ) -> str:
         clarify_rule = (
-            "- If the sources show different rules (e.g. campus/role differences) and the reader hasn't specified which applies, set outcome='need_clarify' and ask one short specific question in clarify_question."
+            "- For campus-specific facts, if both campuses are supported by the Sources and the answer is compact, answer both side by side with campus labels. If the reader asks about one campus, answer only that campus. Never infer one campus from the other. Ask one short clarifying question only when choosing is essential and the supported answers cannot be presented clearly together. Otherwise, when sources differ by role, clarify if necessary."
             if allow_clarify
-            else "- Clarification was ALREADY attempted once. Do NOT choose 'need_clarify'. Either give a complete conditional answer covering both cases if supported, or choose 'staff_action'/'unsupported'."
+            else "- Clarification was ALREADY attempted once. Do NOT choose 'need_clarify'. If one campus is requested, answer only that campus when supported. Otherwise, give a compact answer for both campuses with labels when both are supported. Never infer one campus from the other; choose 'staff_action'/'unsupported' when necessary."
         )
         extra_ctx = f"\nPrior clarification context:\n{clarification_context}\n" if clarification_context else ""
         return (

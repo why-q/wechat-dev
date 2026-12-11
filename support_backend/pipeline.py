@@ -10,6 +10,7 @@ import logging
 import sqlite3
 from typing import Any, Awaitable, Callable
 
+from .campus import campus_reply
 from .db import (
     DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
     DEFAULT_LOG_MAX_ROWS,
@@ -82,6 +83,7 @@ class SupportPipeline:
         log_max_rows: int = DEFAULT_LOG_MAX_ROWS,
     ) -> None:
         self.store = store
+        self.store.set_campus_reply_parser(campus_reply)
         self.send_text_fn = send_text_fn
         self.fetch_media_fn = fetch_media_fn
         self.send_image_fn = send_image_fn
@@ -2196,6 +2198,10 @@ class SupportPipeline:
         case_id: int | None = None,
     ) -> dict[str, Any]:
         """Release a stored shadow reply via custom/send and promote its row to sent on success."""
+        if trigger_kind == "campus_clarify" and case_id is not None:
+            case = await asyncio.to_thread(self.store.get_recent_campus_case, account_id, reader_id)
+            if case is None or case["case_id"] != case_id or case["campus"] is not None or case["campus_asked_at_epoch"] is not None:
+                return {"ok": False, "reply_id": reply_id, "errcode": None, "errmsg": "campus_question_stale"}
         reader_hash = mask_reader_id(reader_id)
         if self.send_text_fn is None:
             log_error(
@@ -2272,6 +2278,8 @@ class SupportPipeline:
                 duration_ms=duration_ms,
                 operator_username=operator_username,
             )
+            if promoted and trigger_kind == "campus_clarify" and case_id is not None:
+                await asyncio.to_thread(self.store.mark_campus_question_sent, case_id)
             log_info(
                 "outbound",
                 "outbound.shadow_sent",
@@ -2346,6 +2354,10 @@ class SupportPipeline:
         case_id: int | None = None,
         seq: int | None = None,
     ) -> int:
+        if trigger_kind == "campus_clarify" and case_id is not None:
+            case = await asyncio.to_thread(self.store.get_recent_campus_case, account_id, reader_id)
+            if case is None or case["case_id"] != case_id or case["campus"] is not None or case["campus_asked_at_epoch"] is not None:
+                return 0
         shadow_reason: str | None = None
         if not self.auto_reply_enabled or self.send_text_fn is None:
             shadow_reason = "disabled"
@@ -2491,6 +2503,8 @@ class SupportPipeline:
             duration_ms=duration_ms,
         )
         if ok:
+            if trigger_kind == "campus_clarify" and case_id is not None:
+                await asyncio.to_thread(self.store.mark_campus_question_sent, case_id)
             log_info(
                 "outbound",
                 "outbound.sent",
