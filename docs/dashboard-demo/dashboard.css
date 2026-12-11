@@ -1359,6 +1359,9 @@ textarea:focus-visible {
 .analytics-drawer-body > .panel {
   grid-column: span 4;
 }
+.analytics-drawer-body > .metric-strip {
+  grid-column: 1 / -1;
+}
 
 .right-stack {
   display: flex;

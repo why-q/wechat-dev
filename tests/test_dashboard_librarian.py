@@ -194,6 +194,14 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn("已结咨询 #5", html_out)
         self.assertNotIn("已结咨询 #6", html_out)
 
+        drawer_tag = '<details class="analytics-drawer analytics-drawer--top">'
+        self.assertIn(drawer_tag, html_out)
+        drawer_start = html_out.index(drawer_tag)
+        drawer_end = html_out.index("</details>", drawer_start)
+        drawer_html = html_out[drawer_start:drawer_end]
+        self.assertIn('class="metric-strip"', drawer_html)
+        self.assertIn("今日入队 vs 已结", drawer_html)
+
         # Charts row
         self.assertIn("今日入队 vs 已结", html_out)
         self.assertIn("已结响应耗时分布", html_out)

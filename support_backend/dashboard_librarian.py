@@ -1712,17 +1712,15 @@ def render_librarian_workbench(
     if notice_html:
         parts.append(notice_html)
 
-    parts.append(
-        _render_metric_strip(
-            open_total=open_total,
-            open_emg=open_emg,
-            open_todo_count=open_todo_count,
-            longest_wait=longest_wait,
-            today_stats=today_stats,
-            response_stats=response_stats,
-            micro_bar_fn=micro_bar_fn,
-            sparkline_fn=sparkline_fn,
-        )
+    metric_strip = _render_metric_strip(
+        open_total=open_total,
+        open_emg=open_emg,
+        open_todo_count=open_todo_count,
+        longest_wait=longest_wait,
+        today_stats=today_stats,
+        response_stats=response_stats,
+        micro_bar_fn=micro_bar_fn,
+        sparkline_fn=sparkline_fn,
     )
 
     wait_panel = _render_wait_donut_panel(
@@ -1739,9 +1737,9 @@ def render_librarian_workbench(
         hbar_fn=hbar_fn,
     )
     parts.append(
-        '<details class="analytics-drawer analytics-drawer--top" open>'
-        "<summary>今日运行统计图表（待办结构 · 入队趋势 · 响应耗时分布）</summary>"
-        f'<div class="analytics-drawer-body">{wait_panel}{charts_html}</div>'
+        '<details class="analytics-drawer analytics-drawer--top">'
+        "<summary>数据统计与图表</summary>"
+        f'<div class="analytics-drawer-body">{metric_strip}{wait_panel}{charts_html}</div>'
         "</details>"
     )
 
