@@ -4418,6 +4418,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "inbox-to-staff": ("已为该条私信创建人工待办工单。", "info"),
     "inbox-already-staff": ("该条私信已关联人工工单（若原工单已忽略则已恢复）。", "info"),
     "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或 24 小时无追问将自动结案）；系统将自动检查是否可整理为常用模板。", "info"),
+    "replied-campus-pending": ("微信回复已发送，工单仍待校区确认。", "info"),
     "shadow-sent": ("已将智能客服的参考回复通过微信发送给读者。", "info"),
     "shadow-already-sent": ("该条参考回复已发送给读者，无需重复发送。", "info"),
     "draft-created": ("已生成常用模板草稿，请前往「模板与词库」查看审核。", "info"),
@@ -4433,6 +4434,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
 }
 _LIBRARIAN_REPLY_JSON_STATUS_MAP: dict[str, int] = {
     "replied": 200,
+    "replied-campus-pending": 200,
     "invalid": 400,
     "image-invalid": 400,
     "too-many-images": 400,
@@ -5468,7 +5470,7 @@ def _librarian_reply_response(
         msg = message_override
     return JSONResponse(
         {
-            "ok": code == "replied",
+            "ok": code in ("replied", "replied-campus-pending"),
             "result": code,
             "message": msg,
             "kind": kind,
@@ -5476,6 +5478,13 @@ def _librarian_reply_response(
         status_code=_LIBRARIAN_REPLY_JSON_STATUS_MAP.get(code, 400),
         headers=_SECURITY_HEADERS,
     )
+
+
+def _reply_needs_campus_confirmation(store: SupportStore, case_id: int | None) -> bool:
+    if case_id is None:
+        return False
+    case = store.get_staff_case_target(case_id)
+    return bool(case and case.get("status") == "open" and case.get("needs_campus") and not case.get("campus"))
 
 
 def _parse_non_negative_notice_int(raw: str | None, *, default: int = 0) -> int:
@@ -7002,6 +7011,7 @@ def create_dashboard_router(
                     operator_username=principal.username,
                     expected_department=None if principal.is_admin else (principal.department or ""),
                 )
+            pending_campus = _reply_needs_campus_confirmation(store, case_id)
 
         if has_text and principal.has_permission(PERM_DRAFT_PRESET):
             catalog = _active_preset_catalog(request)
@@ -7023,13 +7033,13 @@ def create_dashboard_router(
                 policy_catalog=_active_policy_catalog(request, store),
             )
         ok_msg = ""
-        if wants_json and has_images and not has_text:
+        if not pending_campus and wants_json and has_images and not has_text:
             ok_msg = (
                 f"已发送 {len(image_uploads)} 张微信图片回复，工单已标记为「已处理」。"
                 if len(image_uploads) > 1
                 else "微信图片回复已发送，工单已标记为「已处理」。"
             )
-        return _reply_result("replied", message_override=ok_msg)
+        return _reply_result("replied-campus-pending" if pending_campus else "replied", message_override=ok_msg)
 
     @router.post("/dashboard/librarian/cases/{case_id}/draft-preset")
     async def draft_preset_from_case(request: Request, case_id: int) -> Response:
@@ -7491,6 +7501,7 @@ def create_dashboard_router(
                         expected_department=None if principal.is_admin else (principal.department or ""),
                     )
                 store.clear_inbox_event_ignored(event_seq, expected_department=None if principal.is_admin else (principal.department or ""))
+            pending_campus = _reply_needs_campus_confirmation(store, linked_case_id)
 
         will_scan_preset = (
             has_text
@@ -7518,7 +7529,7 @@ def create_dashboard_router(
                 policy_catalog=_active_policy_catalog(request, store),
             )
         ok_msg = ""
-        if wants_json:
+        if wants_json and not pending_campus:
             if has_images and not has_text:
                 ok_msg = (
                     f"已发送 {len(image_uploads)} 张微信图片回复。"
@@ -7531,7 +7542,7 @@ def create_dashboard_router(
                     if will_scan_preset
                     else "微信回复已发送。"
                 )
-        return _reply_result("replied", message_override=ok_msg)
+        return _reply_result("replied-campus-pending" if pending_campus else "replied", message_override=ok_msg)
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send")
     async def send_shadow_reply_from_dashboard(

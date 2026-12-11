@@ -131,6 +131,34 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_inbox_event_target(event.seq)["staff_case_id"], linked)
         self.assertEqual(self.store.get_staff_case_target(linked)["department"], self.department)
 
+    async def test_reply_notice_tracks_pending_campus_for_case_and_inbox(self):
+        with patch.object(self.pipeline, "deliver_staff_reply", new=AsyncMock(return_value={"ok": True})):
+            reply = await self.request(
+                "circulation_user", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply",
+                data={"reply_text": "synthetic reply"}, headers={"accept": "application/json"},
+            )
+            self.assertEqual(reply.status_code, 200)
+            self.assertTrue(reply.json()["ok"])
+            self.assertIn("仍待校区确认", reply.json()["message"])
+            self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["status"], "open")
+            inbox_reply = await self.request(
+                "circulation_user", "POST", f"/dashboard/librarian/inbox/{self.event.seq}/reply",
+                data={"reply_text": "another synthetic reply"},
+            )
+            self.assertIn("result=replied-campus-pending", inbox_reply.headers["location"])
+            page = await self.request("circulation_user", "GET", inbox_reply.headers["location"])
+            self.assertIn("仍待校区确认", page.text)
+            self.store.ingest_event(
+                {"to_user": "library", "from_user": "reader-1", "msg_type": "text", "msg_id": "campus-answer", "content": "东海岸"},
+                FilterDecision(category="question", reason="test", normalized_text="东海岸"),
+            )
+            resolved = await self.request(
+                "circulation_user", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply",
+                data={"reply_text": "confirmed"}, headers={"accept": "application/json"},
+            )
+            self.assertEqual(resolved.json()["result"], "replied")
+            self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["status"], "replied")
+
     async def test_account_department_change_revokes_existing_session(self):
         response = await self.client.post("/dashboard/login", data={"username": "unassigned_user", "password": "password-123"})
         self.assertEqual(response.status_code, 303)
