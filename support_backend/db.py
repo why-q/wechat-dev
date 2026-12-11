@@ -8962,7 +8962,8 @@ class SupportStore:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message, department, transfer_version
+                SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
+                       department, transfer_version, needs_campus, campus
                 FROM staff_cases
                 WHERE case_id = ?
                 """,
@@ -8979,6 +8980,8 @@ class SupportStore:
                 "summary": str(row["summary"]),
                 "department": str(row["department"]),
                 "transfer_version": int(row["transfer_version"]),
+                "needs_campus": bool(row["needs_campus"]),
+                "campus": row["campus"],
                 "latest_message": str(row["latest_message"]),
             }
 

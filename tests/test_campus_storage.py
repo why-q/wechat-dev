@@ -78,6 +78,9 @@ class CampusStorageTests(unittest.TestCase):
         case = self.store.create_campus_case(account_id="library", reader_id="reader", summary="太热")
         self.store.mark_staff_case_replied(case.case_id, "请问是哪个校区？")
         self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "open")
+        target = self.store.get_staff_case_target(case.case_id)
+        self.assertTrue(target["needs_campus"])
+        self.assertIsNone(target["campus"])
         self.assertIsNone(self.store.close_replied_staff_case_on_ack(case.case_id, ack_text="谢谢"))
         with self.store._conn:
             self.store._conn.execute("UPDATE staff_cases SET status = 'replied' WHERE case_id = ?", (case.case_id,))
