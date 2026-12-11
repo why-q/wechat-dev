@@ -1018,7 +1018,7 @@ def _render_inbox_remediation_controls(
 
 
 def render_department_transfer_form(
-    action: str, *, owner: str, department: str | None, can_manage: bool,
+    action: str, *, owner: str, department: str | None, can_manage: bool, transfer_version: int = 0,
 ) -> str:
     """Render the existing workbench's inline transfer or return action."""
     if not can_manage or owner not in DEPARTMENT_LABELS or (department is not None and department != owner):
@@ -1042,7 +1042,9 @@ def render_department_transfer_form(
         label = "退回流通部"
     return (
         f'<details class="inbox-action-details"><summary class="button button--quiet button--xs">{label}</summary>'
-        f'<form method="post" action="{escape_html(action)}">{controls}'
+        f'<form method="post" action="{escape_html(action)}">'
+        f'<input type="hidden" name="expected_department" value="{escape_html(owner)}">'
+        f'<input type="hidden" name="expected_version" value="{int(transfer_version)}">{controls}'
         f'<button class="button button--xs" type="submit">{label}</button></form></details>'
     )
 
@@ -1263,6 +1265,7 @@ def render_inbox(
         transfer_html = render_department_transfer_form(
             f'/dashboard/librarian/inbox/{_safe_int(row.get("seq"), 0)}/transfer',
             owner=owner, department=department, can_manage=row_can_manage and category != "gray_enroll",
+            transfer_version=int(linked_case.get("transfer_version", 0)) if linked_case else 0,
         )
         seq = _safe_int(row.get("seq"), 0)
         is_staff_replied = _row_has_staff_reply(row)

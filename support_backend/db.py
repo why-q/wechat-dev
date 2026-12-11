@@ -629,6 +629,7 @@ class SupportStore:
                     ("campus", "TEXT"),
                     ("needs_campus", "INTEGER NOT NULL DEFAULT 0"),
                     ("campus_asked_at_epoch", "REAL"),
+                    ("transfer_version", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if column not in staff_cases_cols:
                         self._conn.execute(f"ALTER TABLE staff_cases ADD COLUMN {column} {definition}")
@@ -804,6 +805,7 @@ class SupportStore:
             campus=row["campus"],
             needs_campus=bool(row["needs_campus"]),
             campus_asked_at_epoch=row["campus_asked_at_epoch"],
+            transfer_version=int(row["transfer_version"]),
         )
 
     def ingest_event(
@@ -7794,7 +7796,7 @@ class SupportStore:
             open_emerg_rows = self._conn.execute(
                 """
                 SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
-                       department, campus, needs_campus
+                       department, campus, needs_campus, transfer_version
                 FROM staff_cases
                 WHERE status = 'open' AND case_kind = 'emergency' AND (? IS NULL OR department = ?)
                 ORDER BY created_at_epoch ASC, case_id ASC
@@ -7804,7 +7806,7 @@ class SupportStore:
             open_todo_rows = self._conn.execute(
                 """
                 SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
-                       department, campus, needs_campus
+                       department, campus, needs_campus, transfer_version
                 FROM staff_cases
                 WHERE status = 'open' AND case_kind <> 'emergency' AND (? IS NULL OR department = ?)
                 ORDER BY created_at_epoch ASC, case_id ASC
@@ -7817,7 +7819,7 @@ class SupportStore:
                 """
                 SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
                        created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
-                       department, campus, needs_campus
+                       department, campus, needs_campus, transfer_version
                 FROM staff_cases
                 WHERE status = 'closed' AND (? IS NULL OR department = ?)
                 ORDER BY updated_at_epoch DESC, case_id DESC
@@ -7830,7 +7832,7 @@ class SupportStore:
                 """
                 SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
                        created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
-                       department, campus, needs_campus
+                       department, campus, needs_campus, transfer_version
                 FROM staff_cases
                 WHERE status = 'replied' AND (? IS NULL OR department = ?)
                 ORDER BY updated_at_epoch DESC, case_id DESC
@@ -7843,7 +7845,7 @@ class SupportStore:
                     """
                     SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
                            created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
-                           department, campus, needs_campus
+                           department, campus, needs_campus, transfer_version
                     FROM staff_cases
                     WHERE status = 'ignored' AND (? IS NULL OR department = ?)
                     ORDER BY updated_at_epoch DESC, case_id DESC
@@ -7930,6 +7932,7 @@ class SupportStore:
                     "case_id": cid,
                     "case_kind": str(row["case_kind"]),
                     "department": str(row["department"]),
+                    "transfer_version": int(row["transfer_version"]),
                     "campus": row["campus"],
                     "needs_campus": bool(row["needs_campus"]),
                     "transfers": transfers_by_case.get(cid, []),
@@ -8129,6 +8132,7 @@ class SupportStore:
                         "case_id": cid,
                         "case_kind": str(row["case_kind"]),
                         "department": str(row["department"]),
+                        "transfer_version": int(row["transfer_version"]),
                         "campus": row["campus"],
                         "needs_campus": bool(row["needs_campus"]),
                         "transfers": transfers_by_case.get(cid, []),
@@ -8828,10 +8832,10 @@ class SupportStore:
 
     def _transfer_staff_case_locked(
         self, case_id: int, *, expected_department: str | None, target_department: str,
-        actor: str, reason: str, is_admin: bool, now_val: float,
+        actor: str, reason: str, is_admin: bool, now_val: float, expected_version: int | None,
     ) -> dict[str, Any] | None:
         row = self._conn.execute(
-            "SELECT department FROM staff_cases WHERE case_id = ?", (case_id,)
+            "SELECT department, transfer_version FROM staff_cases WHERE case_id = ?", (case_id,)
         ).fetchone()
         if row is None:
             return None
@@ -8841,12 +8845,13 @@ class SupportStore:
             or current == target_department or not actor.strip() or len(reason) > 500
             or (not is_admin and (not expected_department or expected_department != current))
             or (expected_department is not None and expected_department != current)
+            or (expected_version is not None and expected_version != int(row["transfer_version"]))
             or (current != "circulation" and (target_department != "circulation" or not reason))
             or (current == "circulation" and target_department == "circulation")):
             return None
         cursor = self._conn.execute(
-            "UPDATE staff_cases SET department = ? WHERE case_id = ? AND department = ?",
-            (target_department, case_id, current),
+            "UPDATE staff_cases SET department = ?, transfer_version = transfer_version + 1 WHERE case_id = ? AND department = ? AND transfer_version = ?",
+            (target_department, case_id, current, int(row["transfer_version"])),
         )
         if cursor.rowcount != 1:
             return None
@@ -8867,18 +8872,18 @@ class SupportStore:
 
     def transfer_staff_case(
         self, case_id: int, *, expected_department: str | None, target_department: str,
-        actor: str, reason: str = "", is_admin: bool = False,
+        actor: str, reason: str = "", is_admin: bool = False, expected_version: int | None = None,
     ) -> dict[str, Any] | None:
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             return self._transfer_staff_case_locked(
                 case_id, expected_department=expected_department, target_department=target_department,
-                actor=actor, reason=reason, is_admin=is_admin, now_val=float(self._clock()),
+                actor=actor, reason=reason, is_admin=is_admin, now_val=float(self._clock()), expected_version=expected_version,
             )
 
     def transfer_inbox_event(
         self, event_seq: int, *, expected_department: str | None, target_department: str,
-        actor: str, reason: str = "", is_admin: bool = False,
+        actor: str, reason: str = "", is_admin: bool = False, expected_version: int | None = None,
     ) -> dict[str, Any] | None:
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -8902,6 +8907,7 @@ class SupportStore:
                 if ((not is_admin and expected_department != "circulation")
                     or expected_department not in (None, "circulation")
                     or target_department not in DEPARTMENT_LABELS or target_department == "circulation"
+                    or expected_version not in (None, 0)
                     or not actor.strip() or len(reason.strip()) > 500):
                     return None
                 batch_id = int(event["batch_id"]) if event["batch_id"] is not None else None
@@ -8940,7 +8946,7 @@ class SupportStore:
                 )
             return self._transfer_staff_case_locked(
                 case_id, expected_department=expected_department, target_department=target_department,
-                actor=actor, reason=reason, is_admin=is_admin, now_val=now_val,
+                actor=actor, reason=reason, is_admin=is_admin, now_val=now_val, expected_version=expected_version,
             )
 
     def get_staff_case_target(self, case_id: int) -> dict[str, Any] | None:
@@ -8948,7 +8954,7 @@ class SupportStore:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message, department
+                SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message, department, transfer_version
                 FROM staff_cases
                 WHERE case_id = ?
                 """,
@@ -8964,6 +8970,7 @@ class SupportStore:
                 "status": str(row["status"]),
                 "summary": str(row["summary"]),
                 "department": str(row["department"]),
+                "transfer_version": int(row["transfer_version"]),
                 "latest_message": str(row["latest_message"]),
             }
 
@@ -8984,6 +8991,10 @@ class SupportStore:
             if row is None:
                 return None
             filter_category = str(row["filter_category"] or "").strip().lower()
+            case_ids = self._event_case_ids_locked(event_seq)
+            if len(case_ids) > 1:
+                return None
+            linked = self.get_staff_case_target(case_ids[0]) if case_ids else None
             return {
                 "seq": int(row["seq"]),
                 "account_id": str(row["account_id"]),
@@ -8991,7 +9002,9 @@ class SupportStore:
                 "content": "" if filter_category == "gray_enroll" else str(row["content"]),
                 "filter_category": filter_category,
                 "received_at_epoch": float(row["received_at_epoch"]),
-                "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
+                "staff_case_id": case_ids[0] if case_ids else None,
+                "department": linked["department"] if linked else "circulation",
+                "transfer_version": linked["transfer_version"] if linked else 0,
             }
 
     def get_inbox_shadow_reply_target(

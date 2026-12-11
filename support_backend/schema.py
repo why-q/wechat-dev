@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -67,6 +67,7 @@ class StaffCaseSnapshot:
     campus: str | None = None
     needs_campus: bool = False
     campus_asked_at_epoch: float | None = None
+    transfer_version: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +88,7 @@ class StaffCaseSnapshot:
             "campus": self.campus,
             "needs_campus": self.needs_campus,
             "campus_asked_at_epoch": self.campus_asked_at_epoch,
+            "transfer_version": self.transfer_version,
         }
 
 
@@ -366,7 +368,8 @@ CREATE TABLE IF NOT EXISTS staff_cases (
     department TEXT NOT NULL DEFAULT 'circulation',
     campus TEXT,
     needs_campus INTEGER NOT NULL DEFAULT 0,
-    campus_asked_at_epoch REAL
+    campus_asked_at_epoch REAL,
+    transfer_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS staff_case_transfers (

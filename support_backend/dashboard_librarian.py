@@ -489,7 +489,7 @@ def _case_transfer_form(case: Mapping[str, Any], department: str | None, can_clo
         return ""
     return render_department_transfer_form(
         f"/dashboard/librarian/cases/{case_id}/transfer", owner=owner,
-        department=department, can_manage=can_close,
+        department=department, can_manage=can_close, transfer_version=int(case.get("transfer_version") or 0),
     )
 
 

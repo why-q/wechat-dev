@@ -38,6 +38,22 @@ class DepartmentStorageTests(unittest.TestCase):
         records = self.store._conn.execute("SELECT from_department, to_department, actor, reason FROM staff_case_transfers ORDER BY transfer_id").fetchall()
         self.assertEqual([tuple(row) for row in records], [("circulation", "technology", "alice", ""), ("technology", "circulation", "bob", "需要进一步核实")])
 
+    def test_transfer_version_rejects_replayed_form_after_round_trip(self):
+        case = self.store.create_staff_case(account_id="library", reader_id="reader", summary="问题")
+        self.assertIsNotNone(self.store.transfer_staff_case(
+            case.case_id, expected_department="circulation", target_department="technology",
+            expected_version=0, actor="alice",
+        ))
+        self.assertIsNotNone(self.store.transfer_staff_case(
+            case.case_id, expected_department="technology", target_department="circulation",
+            expected_version=1, actor="bob", reason="退回",
+        ))
+        self.assertIsNone(self.store.transfer_staff_case(
+            case.case_id, expected_department="circulation", target_department="office",
+            expected_version=0, actor="alice",
+        ))
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["transfer_version"], 2)
+
     def test_inflight_event_transfer_links_once_and_preempts_batch(self):
         event = self.store.ingest_event(
             {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "12", "content": "需要帮助"},
