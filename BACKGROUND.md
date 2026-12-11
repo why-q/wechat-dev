@@ -48,6 +48,7 @@
 | 2026-12-09 | 统一评测题库为第 7 类动态资产（`eval`）：取消静态/动态/覆盖层三层拆分与隐式缺口顶替，以 `data/seed-assets/eval/cases.jsonl` 作只读种子、`/var/lib/private/wechat-relay/eval/cases.jsonl` 作单一可写运行期真源；支持网页端全量编辑/真删除/导出、CLI/高危过滤规则门控共用及备份恢复 ZIP 校验。 | [knowledge-assets.md](docs/knowledge-assets.md)、[evaluation.md](docs/evaluation.md)、[dashboard.md](docs/dashboard.md) |
 | 2026-12-10 | 移除自学习词条 Markdown 回写 CLI 与页面提示；SQLite 仍为规则真源，运行时直接加载已生效词条。模板删除不级联删除自学习记录，缺失目标仍保留为孤儿并可重新绑定；未改既有删除行为。 | [dashboard.md](docs/dashboard.md) |
 | 2026-12-11 | Tier 2 回复披露 AI 生成并提供「反馈：具体问题」反馈口令，提示文案可在固定模板中编辑；「人工」直转 `staff_todo`，开放工单后续消息不再重复回执，且抢占未完成 AI 批次。 | [architecture.md](docs/architecture.md) |
+| 2026-12-11 | **方案讨论/待确认**：记录流通部首接、校区分队、部门流转及校区知识范围方案；AI 已答消息是否进入人工待办仍待用户确认，尚未实现或上线。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md) |
 
 ## 参考资料
 
