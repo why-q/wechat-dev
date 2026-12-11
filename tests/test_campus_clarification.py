@@ -15,8 +15,8 @@ from support_backend.knowledge import Tier2KnowledgeResponder, Tier2Result, buil
 from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog, PresetDocument
 from support_backend.prompts import PromptCatalog
-from support_backend.responder import SupportResponder
-from support_backend.db import SupportStore
+from support_backend.responder import SupportResponder, TriagePlan
+from support_backend.db import FlushOutcome, SupportStore
 
 
 EXAMPLE = "图书馆太热了😭降温也不用开这么大的暖气吧"
@@ -158,6 +158,22 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.staff_case_id, case_id)
         self.assertEqual(self.cases()[0]["campus"], "east_coast")
         self.assertEqual(self.cases()[0]["status"], "open")
+
+    async def test_declined_ack_close_neither_sends_receipt_nor_records_closure(self):
+        initial = await self.message(EXAMPLE)
+        case_id = self.cases()[0]["case_id"]
+        batch = self.store.get_batch(initial.batch.batch_id)
+        outcome = FlushOutcome(batch=batch, event_seqs=(initial.seq,), route_stage="ready_for_triage")
+        plan = TriagePlan(
+            stage_path="decision_case_ack_close", clarified_already=False,
+            combined_question="谢谢", reply_text="工单已结案",
+            close_case_on_ack=True, target_staff_case_id=case_id,
+        )
+        sent_before = list(self.sent)
+        await self.responder.apply_committed_plan(outcome, plan, deliver_reply_fn=self.pipeline.deliver_reply)
+        self.assertEqual(self.cases()[0]["status"], "open")
+        self.assertEqual(self.sent, sent_before)
+        self.assertEqual(self.store.list_triage_runs(limit=1)[0]["stage_path"], "decision_case_ack_not_closed")
 
     async def test_campus_reply_after_window_does_not_update_old_case(self):
         await self.message(EXAMPLE)

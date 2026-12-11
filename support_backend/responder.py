@@ -1012,8 +1012,8 @@ class SupportResponder:
                 log_info(
                     "responder",
                     "triage.routed",
-                    f"读者致谢确认已解决，关联工单 #{active_case_id} 自动结案",
-                    flow_stage="智能分诊 → 工单致谢结案",
+                    f"读者致谢确认，准备检查工单 #{active_case_id} 是否可以结案",
+                    flow_stage="智能分诊 → 检查工单结案",
                     seq=source_seq,
                     batch_id=batch_id,
                     case_id=active_case_id,
@@ -1896,6 +1896,7 @@ class SupportResponder:
         created_case_id: int | None = outcome.staff_case_id
         created_feedback_id: int | None = None
         reopened_existing = False
+        ack_close_skipped = False
 
         if plan.campus_issue and reader_id:
             case = await asyncio.to_thread(
@@ -1922,18 +1923,20 @@ class SupportResponder:
                 source_batch_id=batch_id,
                 source_event_seq=source_event_seq,
             )
+            ack_close_skipped = closed_case is None
             created_case_id = closed_case.case_id if closed_case is not None else plan.target_staff_case_id
-            log_info(
-                "case",
-                "case.transition",
-                f"工单 #{created_case_id} 因读者确认致谢自动结案",
-                flow_stage="工单流转 → 致谢自动结案",
-                seq=source_event_seq,
-                batch_id=batch_id,
-                case_id=created_case_id,
-                detail={"action": "auto_close_on_ack", "stage_path": plan.stage_path},
-                store=self.store,
-            )
+            if closed_case is not None:
+                log_info(
+                    "case",
+                    "case.transition",
+                    f"工单 #{created_case_id} 因读者确认致谢自动结案",
+                    flow_stage="工单流转 → 致谢自动结案",
+                    seq=source_event_seq,
+                    batch_id=batch_id,
+                    case_id=created_case_id,
+                    detail={"action": "auto_close_on_ack", "stage_path": plan.stage_path},
+                    store=self.store,
+                )
         elif plan.append_to_staff_case and plan.target_staff_case_id is not None and reader_id:
             appended_case = await asyncio.to_thread(
                 self.store.append_followup_to_staff_case,
@@ -2065,9 +2068,11 @@ class SupportResponder:
         fallback_reply = self.get_builtin_reply("fallback") or FALLBACK_TEMPLATE_REPLY
         reopened_reply = self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY
         reply_to_send = (
-            reopened_reply
-            if reopened_existing and plan.reply_text in (FALLBACK_TEMPLATE_REPLY, fallback_reply)
-            else plan.reply_text
+            "" if ack_close_skipped else (
+                reopened_reply
+                if reopened_existing and plan.reply_text in (FALLBACK_TEMPLATE_REPLY, fallback_reply)
+                else plan.reply_text
+            )
         )
 
         outbound_reply = reply_to_send
@@ -2076,6 +2081,8 @@ class SupportResponder:
             body_limit = MAX_CUSTOMER_MESSAGE_BYTES - len(footer.encode("utf-8"))
             outbound_reply = truncate_utf8(reply_to_send, body_limit) + footer
         stage_to_record = (
+            "decision_case_ack_not_closed"
+            if ack_close_skipped else
             "reopened_closed_case_followup"
             if reopened_existing and plan.create_staff_todo and plan.stage_path != "reopened_closed_case_followup"
             else plan.stage_path
