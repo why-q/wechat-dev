@@ -1925,7 +1925,7 @@ eval(src);
         self.assertEqual(frag_res.status_code, 200)
         payload = json.loads(frag_res.text)
         self.assertIn("urgent_html", payload)
-        self.assertIn("漏水紧急处理", payload["urgent_html"])
+        self.assertIn("漏水紧急处理", payload["queue_html"])
         self.assertIsInstance(payload.get("open_total"), int)
         self.assertGreaterEqual(payload["open_total"], 1)
 
@@ -1996,6 +1996,8 @@ const nav = mkEl();
 nav.querySelectorAll = (sel) => (sel === 'a[href]' ? [linkAll, linkCases, linkInbox] : []);
 nav.querySelector = (sel) => (sel.indexOf('view=cases') >= 0 ? casesTabCount : null);
 const q = mkEl();
+let transferOpen = false;
+q.querySelector = (sel) => sel === 'details.inbox-action-details[open] form[action$="/transfer"]' && transferOpen ? {} : null;
 const origQAppend = q.appendChild.bind(q);
 q.appendChild = (c) => { queueSwaps += 1; return origQAppend(c); };
 const ib = mkEl();
@@ -2014,6 +2016,7 @@ const responses = [
   { open_total: 3, urgent_html: '<section class="urgent-banner">emg-1</section>', queue_html: '<section class="panel--queue-main"><div>q-v1</div></section>', inbox_html: '<section data-inbox-count="1" data-inbox-total="1"><div>i-v1</div></section>' },
   { open_total: 3, urgent_html: '<section class="urgent-banner">emg-1</section>', queue_html: '<section class="panel--queue-main"><div>q-v1</div></section>', inbox_html: '<section data-inbox-count="1" data-inbox-total="1"><div>i-v1</div></section>' },
   { open_total: 4, urgent_html: '<section class="urgent-banner">emg-2</section>', queue_html: '<section class="panel--queue-main"><div>q-v2</div></section>', inbox_html: '<section data-inbox-count="2" data-inbox-total="2"><div>i-v2</div></section>' },
+  { open_total: 4, urgent_html: '<section class="urgent-banner">emg-2</section>', queue_html: '<section class="panel--queue-main"><div>q-v3</div></section>', inbox_html: '<section data-inbox-count="3" data-inbox-total="3"><div>i-v3</div></section>' },
 ];
 global.window = {
   addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
@@ -2077,7 +2080,17 @@ eval(src);
   for (let i = 0; i < 8; i++) await Promise.resolve();
   const afterEvent = { queueSwaps, inboxSwaps, urgentSwaps, openTab: casesTabCount.textContent };
 
-  console.log(JSON.stringify({ delay: firstTimer.ms, fetchedCount: fetched.length, afterTick1, afterTick2, afterEvent }));
+  // An open, untouched transfer form must survive refresh; closing it resumes updates.
+  q.querySelectorAll = () => [];
+  transferOpen = true;
+  global.window.dispatchEvent({ type: 'dashboard:new-messages' });
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  const afterOpen = { queueSwaps, inboxSwaps };
+  transferOpen = false;
+  global.window.dispatchEvent({ type: 'dashboard:new-messages' });
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  const afterClose = { queueSwaps, inboxSwaps };
+  console.log(JSON.stringify({ delay: firstTimer.ms, fetchedCount: fetched.length, afterTick1, afterTick2, afterEvent, afterOpen, afterClose }));
 })();
 """
         raw = subprocess.run(
@@ -2090,7 +2103,7 @@ eval(src);
         ).stdout
         res_js = json.loads(raw)
         self.assertEqual(res_js["delay"], 10000)
-        self.assertEqual(res_js["fetchedCount"], 3)
+        self.assertEqual(res_js["fetchedCount"], 5)
         self.assertEqual(res_js["afterTick1"]["openTab"], "3")
         self.assertGreater(res_js["afterTick1"]["queueSwaps"], 0)
         self.assertGreater(res_js["afterTick1"]["inboxSwaps"], 0)
@@ -2107,6 +2120,9 @@ eval(src);
         self.assertGreater(res_js["afterEvent"]["inboxSwaps"], res_js["afterTick2"]["inboxSwaps"])
         self.assertGreater(res_js["afterEvent"]["urgentSwaps"], res_js["afterTick2"]["urgentSwaps"])
         self.assertEqual(res_js["afterEvent"]["openTab"], "4")
+        self.assertEqual(res_js["afterOpen"]["queueSwaps"], res_js["afterEvent"]["queueSwaps"])
+        self.assertGreater(res_js["afterOpen"]["inboxSwaps"], res_js["afterEvent"]["inboxSwaps"])
+        self.assertGreater(res_js["afterClose"]["queueSwaps"], res_js["afterOpen"]["queueSwaps"])
 
     def test_unified_soft_nav_csp_rag_tabs_and_swap_behavior(self) -> None:
         headers = self._request_headers("admin", "admin-test-password")

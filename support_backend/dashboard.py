@@ -523,6 +523,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "function isPanelBusy(el){"
     "if(!el)return false;"
     "var ae=document.activeElement;"
+    "if(el.querySelector('details.inbox-action-details[open] form[action$=\"/transfer\"]'))return true;"
     "if(ae&&el.contains(ae)&&/^(TEXTAREA|INPUT|SELECT)$/.test(ae.tagName))return true;"
     "var fields=el.querySelectorAll('textarea,input[type=\"text\"],input[type=\"search\"]');"
     "for(var i=0;i<fields.length;i++){if(String(fields[i].value||'').trim())return true;}"
