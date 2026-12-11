@@ -160,6 +160,7 @@ _ROUTING_STAFF_FALLBACK = frozenset(
         "decision_case_followup",
         "fallback_case_followup",
         "reopened_closed_case_followup",
+        "campus_staff",
     }
 )
 _AUTO_REPLY_BATCH_TRIGGER_KINDS: tuple[str, ...] = (
@@ -184,6 +185,8 @@ _AUTO_REPLY_CASE_TRIGGER_KINDS: tuple[str, ...] = (
     "fallback_unsupported",
     "case_ack_close",
     "staff_case_reopened",
+    "campus_clarify",
+    "campus_staff",
 )
 _AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS: tuple[str, ...] = (
     "fallback_staff",
@@ -215,6 +218,7 @@ _FLOW_STAGE_PREFERRED_TRIGGER_KINDS: dict[str, tuple[str, ...]] = {
     "tier2_emergency": ("emergency",),
     "decision_staff": ("fallback_staff",),
     "tier2_staff": ("fallback_staff",),
+    "campus_staff": ("campus_clarify", "campus_staff"),
     "clarify_limit_fallback": ("fallback_clarify_limit",),
     "tier2_unavailable_fallback": ("fallback_tier2_unavailable",),
     "tier2_error_fallback": ("fallback_tier2_error",),
@@ -488,7 +492,7 @@ class SupportStore:
         self._clock = clock
         self._same_case_matcher = same_case_matcher
         self._filter_rules_getter: Callable[[], Any] | None = filter_rules_getter
-        self._campus_reply_parser: Callable[[str], str | None] | None = None
+        self._campus_reply_parser: Callable[[str, str | None], str | None] | None = None
         self._lock = threading.RLock()
         self._wal_perms_checked = False
         self._maintenance_epoch: int = 0
@@ -511,7 +515,7 @@ class SupportStore:
         with self._lock:
             self._filter_rules_getter = getter
 
-    def set_campus_reply_parser(self, parser: Callable[[str], str | None] | None) -> None:
+    def set_campus_reply_parser(self, parser: Callable[[str, str | None], str | None] | None) -> None:
         """Set the parser for short, unambiguous campus follow-ups."""
         with self._lock:
             self._campus_reply_parser = parser
@@ -1211,10 +1215,11 @@ class SupportStore:
                     )
 
                 elif decision.category == "question" and reader_id and self._campus_reply_parser and (
-                    (campus := self._campus_reply_parser(content_raw)) in ("sangpushan", "east_coast")
-                ) and (
-                    (campus_case := self._recent_campus_case_locked(account_id, reader_id, now_epoch, 1800))
+                    (campus_case := self._recent_campus_case_locked(account_id, reader_id, now_epoch, 1800, before_seq=seq))
                     is not None
+                ) and (
+                    (campus := self._campus_reply_parser(content_raw, campus_case["campus"]))
+                    in ("sangpushan", "east_coast")
                 ):
                     staff_case_id = int(campus_case["case_id"])
                     self._append_followup_to_staff_case_locked(
@@ -2999,6 +3004,7 @@ class SupportStore:
 
     def _recent_campus_case_locked(
         self, account_id: str, reader_id: str, now_epoch: float, window_seconds: float,
+        *, before_seq: int | None = None,
     ) -> sqlite3.Row | None:
         row = self._conn.execute(
             """SELECT * FROM staff_cases
@@ -3007,7 +3013,19 @@ class SupportStore:
                ORDER BY updated_at_epoch DESC, case_id DESC LIMIT 1""",
             (account_id or "default", reader_id, now_epoch - window_seconds, now_epoch),
         ).fetchone()
-        return row if row is not None and row["needs_campus"] else None
+        if row is None or not row["needs_campus"]:
+            return None
+        if before_seq is not None:
+            previous = self._conn.execute(
+                """SELECT staff_case_id FROM inbound_events
+                   WHERE account_id = ? AND reader_id = ? AND seq < ? AND event = ''
+                     AND received_at_epoch >= ?
+                   ORDER BY seq DESC LIMIT 1""",
+                (account_id or "default", reader_id, before_seq, row["created_at_epoch"]),
+            ).fetchone()
+            if previous is not None and previous["staff_case_id"] != row["case_id"]:
+                return None
+        return row
 
     def get_recent_campus_case(
         self, account_id: str, reader_id: str, *, now_epoch: float | None = None,
