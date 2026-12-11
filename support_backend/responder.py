@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 import logging
 from pathlib import Path
 import threading
 from typing import Any, Awaitable, Callable
 
-from .campus import campus_from_text, campus_reply, has_explicit_new_topic, is_live_onsite_issue
+from .campus import campus_from_text, campus_reply, explicit_new_topic, has_explicit_new_topic, is_live_onsite_issue
 from .assets_migration import resolve_active_presets_dirs
 from .db import DEFAULT_AUTO_CLOSE_REPLIED_SECONDS, FlushOutcome, SupportStore
 from .decision_client import DecisionClientError, SystemOneClient
@@ -28,6 +28,7 @@ from .knowledge import (
     DEFAULT_TOP_K,
     KnowledgeError,
     Tier2KnowledgeResponder,
+    is_campus_contact_question,
     _is_explicit_file_config_active,
     strip_model_urls,
 )
@@ -606,6 +607,13 @@ class SupportResponder:
         merged_text = (outcome.batch.merged_text or "").strip()
         account_id = outcome.batch.account_id
         reader_id = outcome.batch.reader_id
+        new_topic = explicit_new_topic(merged_text)
+        if new_topic:
+            recent_case = await asyncio.to_thread(self.store.get_recent_campus_case, account_id, reader_id)
+            if recent_case is not None:
+                merged_text = new_topic
+            else:
+                new_topic = ""
         active_clarify = await asyncio.to_thread(
             self.store.get_active_clarification, account_id, reader_id
         )
@@ -616,7 +624,7 @@ class SupportResponder:
             else merged_text
         )
 
-        if is_live_onsite_issue(merged_text):
+        if is_live_onsite_issue(merged_text) and not has_explicit_new_topic(merged_text):
             campus = campus_from_text(merged_text)
             return TriagePlan(
                 stage_path="campus_staff",
@@ -628,6 +636,25 @@ class SupportResponder:
                 consume_clarification=clarified_already,
                 campus_issue=True,
                 campus=campus,
+            )
+
+        if is_campus_contact_question(merged_text):
+            plan = await self._run_tier2(
+                batch_id=batch_id,
+                combined_question=merged_text,
+                clarification_context="",
+                clarified_already=False,
+                decision_route="public_qa",
+                decision_preset_id="",
+                decision_confidence=None,
+                decision_duration_ms=None,
+                allow_closed_case_reopen=False,
+                seq=source_seq,
+            )
+            return replace(
+                plan,
+                consume_clarification=clarified_already,
+                reply_text="暂时无法核实服务台联系方式，已登记馆员待办，请稍候。" if plan.create_staff_todo else plan.reply_text,
             )
 
         with self._preset_lock:
@@ -897,7 +924,7 @@ class SupportResponder:
                 )
 
         if active_case is not None and active_case.get("needs_campus") and (
-            campus_reply(merged_text) is not None or has_explicit_new_topic(merged_text)
+            campus_reply(merged_text) is not None or bool(new_topic) or has_explicit_new_topic(merged_text)
         ):
             case_relation = "new_topic"
             case_relation_confidence = None

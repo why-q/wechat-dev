@@ -8,6 +8,7 @@ import contextlib
 import inspect
 import logging
 import sqlite3
+import threading
 from typing import Any, Awaitable, Callable
 
 from .campus import campus_reply
@@ -51,6 +52,52 @@ _LOGGER = logging.getLogger("uvicorn.error")
 DEFAULT_MAX_CONCURRENT_TRIAGE = 4
 
 
+class _ReaderReplyLockPool:
+    """Event-loop-scoped per-reader async locks with refcount cleanup."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._entries: dict[tuple[int, str, str], tuple[asyncio.Lock, int]] = {}
+        self._owners: dict[tuple[int, str, str], asyncio.Task[Any] | None] = {}
+
+    @contextlib.asynccontextmanager
+    async def acquire(self, account_id: str, reader_id: str):
+        key = (id(asyncio.get_running_loop()), account_id, reader_id)
+        task = asyncio.current_task()
+        with self._guard:
+            reentrant = self._owners.get(key) is task and key in self._owners
+        if reentrant:
+            yield
+            return
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is None:
+                lock = asyncio.Lock()
+                self._entries[key] = (lock, 1)
+            else:
+                lock, count = entry
+                self._entries[key] = (lock, count + 1)
+        try:
+            async with lock:
+                with self._guard:
+                    self._owners[key] = task
+                try:
+                    yield
+                finally:
+                    with self._guard:
+                        self._owners.pop(key, None)
+        finally:
+            with self._guard:
+                current = self._entries.get(key)
+                if current is not None:
+                    cur_lock, count = current
+                    if cur_lock is lock:
+                        if count <= 1:
+                            self._entries.pop(key, None)
+                        else:
+                            self._entries[key] = (cur_lock, count - 1)
+
+
 def _safe_token(value: str) -> str:
     return safe_token(value, allow_colon=True)
 
@@ -84,6 +131,7 @@ class SupportPipeline:
     ) -> None:
         self.store = store
         self.store.set_campus_reply_parser(campus_reply)
+        self.reader_reply_locks = _ReaderReplyLockPool()
         self.send_text_fn = send_text_fn
         self.fetch_media_fn = fetch_media_fn
         self.send_image_fn = send_image_fn
@@ -1201,6 +1249,9 @@ class SupportPipeline:
             )
             if prepared is None:
                 return
+            current_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
+            if current_batch is not None and current_batch.route_stage == "staff_case_appended":
+                return
 
             triage_result: Any = None
             triage_failed = False
@@ -1517,16 +1568,14 @@ class SupportPipeline:
             safe_reason,
             extra={"_runtime_log_recorded": True},
         )
-        handoff_won = False
-        if run_triage:
-            current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
-            handoff_won = current_batch is not None and current_batch.route_stage == "staff_case_appended"
-            if not handoff_won:
-                handoff_won = await asyncio.to_thread(
-                    self.store.has_open_explicit_handoff,
-                    outcome.batch.account_id,
-                    outcome.batch.reader_id,
-                )
+        current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
+        handoff_won = current_batch is not None and current_batch.route_stage == "staff_case_appended"
+        if not handoff_won:
+            handoff_won = await asyncio.to_thread(
+                self.store.has_open_explicit_handoff,
+                outcome.batch.account_id,
+                outcome.batch.reader_id,
+            )
         if run_triage and not handoff_won:
             try:
                 triage_result = await self._run_triage(outcome)
@@ -1549,33 +1598,43 @@ class SupportPipeline:
                     type(exc).__name__,
                     extra={"_runtime_log_recorded": True},
                 )
-        commit_failed = False
-        if self.commit_handler is not None and not handoff_won:
-            try:
-                commit_res = self.commit_handler(outcome, triage_result)
-                if inspect.isawaitable(commit_res):
-                    await commit_res
-            except Exception as exc:
-                commit_failed = True
-                log_error(
-                    "pipeline",
-                    "batch.commit_failed",
-                    f"分诊结果提交异常，升级人工兜底（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
-                    flow_stage="提交异常 → 升级人工兜底",
-                    seq=source_seq,
-                    batch_id=outcome.batch.batch_id,
-                    detail=format_exception_detail(exc),
-                    store=self.store,
-                    also_stdlib=False,
-                )
-                _LOGGER.warning(
-                    "Support batch commit handler failed: batch_id=%d reason=%s",
-                    outcome.batch.batch_id,
-                    type(exc).__name__,
-                    extra={"_runtime_log_recorded": True},
-                )
-        if triage_failed or commit_failed:
-            await self._escalate_failed_batch(outcome)
+        async with self.reader_reply_locks.acquire(outcome.batch.account_id, outcome.batch.reader_id):
+            if not handoff_won:
+                current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
+                handoff_won = current_batch is not None and current_batch.route_stage == "staff_case_appended"
+                if not handoff_won:
+                    handoff_won = await asyncio.to_thread(
+                        self.store.has_open_explicit_handoff,
+                        outcome.batch.account_id,
+                        outcome.batch.reader_id,
+                    )
+            commit_failed = False
+            if self.commit_handler is not None and not handoff_won:
+                try:
+                    commit_res = self.commit_handler(outcome, triage_result)
+                    if inspect.isawaitable(commit_res):
+                        await commit_res
+                except Exception as exc:
+                    commit_failed = True
+                    log_error(
+                        "pipeline",
+                        "batch.commit_failed",
+                        f"分诊结果提交异常，升级人工兜底（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
+                        flow_stage="提交异常 → 升级人工兜底",
+                        seq=source_seq,
+                        batch_id=outcome.batch.batch_id,
+                        detail=format_exception_detail(exc),
+                        store=self.store,
+                        also_stdlib=False,
+                    )
+                    _LOGGER.warning(
+                        "Support batch commit handler failed: batch_id=%d reason=%s",
+                        outcome.batch.batch_id,
+                        type(exc).__name__,
+                        extra={"_runtime_log_recorded": True},
+                    )
+            if (triage_failed or commit_failed) and not handoff_won:
+                await self._escalate_failed_batch(outcome)
         if self.on_batch_flushed is not None:
             try:
                 hook_result = self.on_batch_flushed(outcome)
@@ -1612,16 +1671,17 @@ class SupportPipeline:
         case_id: int | None = None,
         seq: int | None = None,
     ) -> int:
-        return await self._deliver_reply(
-            account_id=account_id,
-            reader_id=reader_id,
-            trigger_kind=trigger_kind,
-            trigger_ref_id=trigger_ref_id,
-            content=content,
-            batch_id=batch_id,
-            case_id=case_id,
-            seq=seq,
-        )
+        async with self.reader_reply_locks.acquire(account_id, reader_id):
+            return await self._deliver_reply(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_kind=trigger_kind,
+                trigger_ref_id=trigger_ref_id,
+                content=content,
+                batch_id=batch_id,
+                case_id=case_id,
+                seq=seq,
+            )
 
     async def deliver_staff_reply(
         self,
@@ -2369,6 +2429,11 @@ class SupportPipeline:
             )
             if not in_dynamic:
                 shadow_reason = "not_in_allowlist"
+
+        if batch_id is not None:
+            current_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
+            if current_batch is not None and current_batch.route_stage == "staff_case_appended":
+                return 0
 
         if batch_id is not None and await asyncio.to_thread(
             self.store.has_open_explicit_handoff, account_id, reader_id

@@ -13,8 +13,10 @@ import re
 import shutil
 import tempfile
 import threading
+import unicodedata
 from typing import Any, Callable, Mapping, Sequence
 
+from .campus import campus_from_text
 from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
 from .model_config import CHAT_COMPATIBLE_PROTOCOLS, ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .presets import split_frontmatter
@@ -98,6 +100,41 @@ class Tier2Result:
     header_path: str = ""
     clarify_question: str = ""
     staff_reason: str = ""
+
+
+_CONTACT_QUESTION_RE = re.compile(
+    r"^(?:请问|想问|想知道)?(?:图书馆)?"
+    r"(?:(?:桑浦山|东海岸)(?:校区|馆区)?|(?:两|两个)校区)?(?:图书馆)?(?:的)?"
+    r"服务台(?:的)?(?:电话|联系电话|联系方式|联系号码|号码)"
+    r"(?:分别)?(?:是多少|是什么|有吗|多少|怎么查)?[？?。！!]*$"
+)
+_CONTACT_LINE_RE = re.compile(
+    r"^\s*[-*]?\s*服务台\((桑浦山|东海岸)(?:校区|馆区)?\)电话\s*[:：]\s*"
+    r"(\+?\d[\d \-]{5,}\d)\s*$"
+)
+
+
+def is_campus_contact_question(text: str) -> bool:
+    normalized = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    return bool(_CONTACT_QUESTION_RE.fullmatch(normalized))
+
+
+def _campus_contact_answer(question: str, selected: Sequence[Any]) -> Tier2Result:
+    requested = campus_from_text(question)
+    needed = ("桑浦山",) if requested == "sangpushan" else ("东海岸",) if requested == "east_coast" else ("桑浦山", "东海岸")
+    numbers: dict[str, dict[str, str]] = {campus: {} for campus in needed}
+    for item in selected:
+        node = getattr(item, "node", item)
+        for line in unicodedata.normalize("NFKC", node.get_content()).splitlines():
+            match = _CONTACT_LINE_RE.fullmatch(line)
+            if match and match.group(1) in numbers:
+                number = match.group(2).strip()
+                key = re.sub(r"[ -]", "", number)
+                numbers[match.group(1)][key] = number
+    if any(len(numbers[campus]) != 1 for campus in needed):
+        return Tier2Result(outcome="unsupported")
+    answer = "\n".join(f"{campus}校区服务台：{next(iter(numbers[campus].values()))}" for campus in needed)
+    return Tier2Result(outcome="answered", reply_text=answer, short_conclusion=answer)
 
 
 def strip_model_urls(text: str) -> str:
@@ -1197,6 +1234,9 @@ class Tier2KnowledgeResponder:
         )
         if not selected:
             return Tier2Result(outcome="unsupported")
+
+        if is_campus_contact_question(question):
+            return _campus_contact_answer(question, selected)
 
         context_blocks: list[str] = []
         for idx, item in enumerate(selected, start=1):

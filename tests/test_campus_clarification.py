@@ -45,6 +45,9 @@ class CampusRoutingTests(unittest.TestCase):
         self.assertIsNone(campus_reply("桑浦山", "east_coast"))
         self.assertEqual(campus_reply("更正，桑浦山校区二楼", "east_coast"), "sangpushan")
         self.assertIsNone(campus_reply("东海岸三楼，另外开馆时间是几点？"))
+        self.assertEqual(campus_reply("东海岸三楼，暖气还是太热", None, EXAMPLE), "east_coast")
+        self.assertIsNone(campus_reply("东海岸三楼，暖气还是太热", None, "馆内有人占座"))
+        self.assertIsNone(campus_reply("东海岸三楼，暖气还是太热，另外开馆时间？", None, EXAMPLE))
 
     def test_builtin_and_seeded_prompt_instruct_grounded_parallel_answers(self):
         for directory in (None, Path("data/seed-assets/prompts")):
@@ -134,6 +137,18 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.cases()), 1)
         self.assertEqual(len(self.sent), 1)
 
+    async def test_campus_with_same_temperature_detail_reuses_case(self):
+        await self.message(EXAMPLE)
+        case_id = self.cases()[0]["case_id"]
+        text = "东海岸三楼，暖气还是太热"
+        result = await self.message(text)
+        self.assertIsNone(result.batch)
+        self.assertEqual(result.staff_case_id, case_id)
+        self.assertEqual(len(self.cases()), 1)
+        self.assertEqual(self.cases()[0]["campus"], "east_coast")
+        messages = self.store._conn.execute("SELECT content FROM staff_case_messages WHERE case_id=?", (case_id,)).fetchall()
+        self.assertIn(text, [row["content"] for row in messages])
+
     async def test_reply_after_staff_response_reopens_same_case(self):
         await self.message(EXAMPLE)
         case_id = self.cases()[0]["case_id"]
@@ -199,10 +214,19 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reply_with_new_topic_is_not_consumed_as_campus_answer(self):
         await self.message(EXAMPLE)
+        questions = []
+
+        class Answer:
+            def query(self, question, *, clarification_context="", allow_clarify=True):
+                questions.append(question)
+                return Tier2Result(outcome="answered", reply_text="请查阅图书馆开放时间。")
+
+        self.responder.knowledge_responder = Answer()
         result = await self.message("东海岸三楼，另外开馆时间是几点？")
         self.assertIsNotNone(result.batch)
         original = self.cases()[0]
         self.assertIsNone(original["campus"])
+        self.assertEqual(questions, ["开馆时间是几点？"])
 
     async def test_different_bare_campus_does_not_override_known_campus(self):
         await self.message("东海岸图书馆空调太冷了")
@@ -222,6 +246,24 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         result = await self.message("东海岸")
         self.assertIsNotNone(result.batch)
         self.assertIsNone(self.cases()[0]["campus"])
+
+    async def test_transfer_wins_before_queued_auto_send(self):
+        initial = await self.message(EXAMPLE)
+        batch_id = initial.batch.batch_id
+        sent_before = list(self.sent)
+        async with self.pipeline.reader_reply_locks.acquire("library", "reader"):
+            task = asyncio.create_task(self.pipeline.deliver_reply(
+                account_id="library", reader_id="reader", trigger_kind="triage_reply",
+                trigger_ref_id=batch_id, content="过期的 AI 答复", batch_id=batch_id,
+            ))
+            await asyncio.sleep(0)
+            with self.store._conn:
+                self.store._conn.execute(
+                    "UPDATE merge_batches SET route_stage='staff_case_appended' WHERE batch_id=?",
+                    (batch_id,),
+                )
+        self.assertEqual(await task, 0)
+        self.assertEqual(self.sent, sent_before)
 
     async def test_human_and_emergency_take_priority(self):
         human = await self.message("人工", "human")
@@ -259,25 +301,12 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
                     for chunk in self.chunks
                 ]
 
-        class Model:
-            def chat_json(self, slot, *, system_prompt, user_prompt):
-                sources, question = user_prompt.split("Reader Question:\n", 1)
-                self_prompt = "both side by side"
-                if self_prompt not in user_prompt:
-                    raise AssertionError("campus synthesis policy missing")
-                available = [line for line in lines if line in sources]
-                if "桑浦山" in question.split("Return ONE", 1)[0]:
-                    available = [line for line in available if "桑浦山" in line]
-                if not available:
-                    return {"outcome": "unsupported"}, None
-                answer = "\n".join(available)
-                return {"outcome": "answered", "source_index": 1, "answer": answer}, None
 
         rag = Tier2KnowledgeResponder.__new__(Tier2KnowledgeResponder)
         rag._lock = threading.Lock()
         rag._retriever = Retriever()
         rag._llm = None
-        rag._model_router = Model()
+        rag._model_router = None
         rag._prompt_catalog_getter = lambda: self.responder.get_prompt_catalog()
         rag.min_score = 0.2
         rag.top_k = 4
@@ -286,18 +315,33 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.message("服务台电话", "both")
         await self.message("桑浦山服务台电话", "single")
         replies = dict(self.sent)
-        self.assertIn(lines[0], replies["both"])
-        self.assertIn(lines[1], replies["both"])
-        self.assertIn(lines[0], replies["single"])
-        self.assertNotIn(lines[1], replies["single"])
+        numbers = [line.split("：", 1)[1] for line in lines]
+        self.assertIn(numbers[0], replies["both"])
+        self.assertIn(numbers[1], replies["both"])
+        self.assertIn(numbers[0], replies["single"])
+        self.assertNotIn(numbers[1], replies["single"])
         self.assertEqual(self.cases(), [])
 
         card.write_text("---\ntitle: 联系我们\n---\n其他业务内容\n", encoding="utf-8")
         rag._retriever.reload()
         await self.message("服务台电话", "missing")
         self.assertEqual(len(self.cases()), 1)
-        self.assertNotIn(lines[0], dict(self.sent)["missing"])
-        self.assertNotIn(lines[1], dict(self.sent)["missing"])
+        self.assertNotIn(numbers[0], dict(self.sent)["missing"])
+        self.assertNotIn(numbers[1], dict(self.sent)["missing"])
+
+        card.write_text(source.replace("- " + lines[1], ""), encoding="utf-8")
+        rag._retriever.reload()
+        await self.message("服务台电话", "partial")
+        await self.message("桑浦山服务台电话", "available")
+        self.assertIn(numbers[0], dict(self.sent)["available"])
+        self.assertNotIn(numbers[0], dict(self.sent)["partial"])
+        self.assertNotIn(numbers[1], dict(self.sent)["partial"])
+
+        card.write_text(source + "\n- " + lines[1].replace("东海岸", "桑浦山") + "\n", encoding="utf-8")
+        rag._retriever.reload()
+        await self.message("桑浦山服务台电话", "conflict")
+        self.assertNotIn(numbers[0], dict(self.sent)["conflict"])
+        self.assertNotIn(numbers[1], dict(self.sent)["conflict"])
 
     async def test_contact_faq_without_model_falls_back_to_staff(self):
         await self.message("服务台电话")

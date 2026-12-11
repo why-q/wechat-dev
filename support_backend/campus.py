@@ -23,6 +23,7 @@ _CAMPUS_REPLY_RE = re.compile(
     r"抱歉|不好意思|刚才说错了|补充(?:一下)?|(?:刚才|之前)?(?:这个问题|温度|空调|暖气)(?:是在|在|是)?)[，,。；;：:\s]*)*"
     r"(?P<campus>桑浦山|东海岸)(?:校区|馆区|图书馆)?"
     r"(?:[，,。；;、\s]*(?:的|在)?(?:第)?[一二三四五六七八九十\d]+(?:楼|层)(?:的)?(?:阅览室|自习室)?)?"
+    r"(?P<temperature_followup>[，,。；;、\s]+(?:暖气|空调|温度)(?:还是|依然|仍然|现在)?(?:太热|太冷|很热|很冷|过热|过冷)(?:了|啊|呢)?)?"
     r"[。！!，,\s]*$"
 )
 
@@ -33,11 +34,13 @@ def campus_from_text(text: str) -> str | None:
     return _CAMPUS_CODES[next(iter(campuses))] if len(campuses) == 1 else None
 
 
-def campus_reply(text: str, existing_campus: str | None = None) -> str | None:
+def campus_reply(text: str, existing_campus: str | None = None, case_summary: str = "") -> str | None:
     """Recognize a campus-only answer or an explicit correction to a known campus."""
     normalized = unicodedata.normalize("NFKC", text).strip()
     match = _CAMPUS_REPLY_RE.fullmatch(normalized)
     if not match:
+        return None
+    if match.group("temperature_followup") and not is_live_temperature_issue(case_summary):
         return None
     campus = _CAMPUS_CODES[match.group("campus")]
     if existing_campus and campus != existing_campus and not re.search(
@@ -67,6 +70,13 @@ def is_live_onsite_issue(text: str) -> bool:
     ))
 
 
+def explicit_new_topic(text: str) -> str:
+    """Return a separate topic after a campus answer, without carrying its campus forward."""
+    if not _CAMPUS_RE.search(text):
+        return ""
+    marker = re.search(r"(?:另外|另一个问题|换个话题|顺便问|再问|还有(?:个|一个)问题)", text)
+    return text[marker.end():].lstrip("，,。；;：:？? \t") if marker else ""
+
+
 def has_explicit_new_topic(text: str) -> bool:
-    """Keep a campus answer with an explicit second topic out of case-only continuation."""
-    return bool(_CAMPUS_RE.search(text) and re.search(r"(?:另外|另一个问题|换个话题|顺便问|再问|还有(?:个|一个)问题)", text))
+    return bool(explicit_new_topic(text))
