@@ -186,6 +186,9 @@ class AdminUsersPageRenderTests(unittest.TestCase):
         self.assertIn("Alice &lt;b&gt;&quot;XSS&quot;&lt;/b&gt;", html_out)
         self.assertIn('action="/dashboard/admin/users/lib_alice/update"', html_out)
         self.assertIn('action="/dashboard/admin/users/lib_alice/password"', html_out)
+        self.assertIn('action="/dashboard/admin/users/lib_alice/delete"', html_out)
+        self.assertIn('name="confirm" value="yes"', html_out)
+        self.assertIn("历史记录保留，用户名不可重用", html_out)
         self.assertIn("2026-11-28T03:00:00Z", html_out)
         self.assertIn('<span class="badge good">启用</span>', html_out)
 

@@ -266,6 +266,70 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         after_disable = self.client.request("GET", "/dashboard/librarian", headers={"cookie": alice_cookie})
         self.assertEqual(after_disable.status_code, 401)
 
+    def test_delete_user_revokes_access_and_preserves_history(self):
+        self.store.create_dashboard_user(username="alice", password="alice-password")
+        alice_cookie = self._login("alice", "alice-password")
+        admin_cookie = self._login("admin", "admin-secret-password")
+        with self.store._conn:
+            self.store._conn.execute(
+                "INSERT INTO preset_drafts(created_by, created_at_epoch, created_at_utc, "
+                "updated_at_epoch, updated_at_utc) VALUES ('alice', 1, 'then', 1, 'then')"
+            )
+        target = "/dashboard/admin/users/alice/delete"
+        confirmed = urlencode({"confirm": "yes"}).encode()
+        denied = self.client.request("POST", target, body=confirmed, headers={**self.same_origin, "cookie": alice_cookie})
+        self.assertEqual(denied.status_code, 403)
+        csrf = self.client.request("POST", target, body=confirmed, headers={"cookie": admin_cookie})
+        self.assertEqual(csrf.status_code, 403)
+        missing = self.client.request("POST", target, headers={**self.same_origin, "cookie": admin_cookie})
+        self.assertIn("result=invalid", missing.headers["location"])
+        self.assertIsNotNone(self.store.get_dashboard_user("alice"))
+
+        deleted = self.client.request("POST", target, body=confirmed, headers={**self.same_origin, "cookie": admin_cookie})
+        self.assertIn("result=deleted", deleted.headers["location"])
+        self.assertIsNone(self.store.get_dashboard_user("alice"))
+        self.assertNotIn("alice", [user["username"] for user in self.store.list_dashboard_users()])
+        self.assertIsNone(self.store.verify_dashboard_user("alice", "alice-password"))
+        self.assertEqual(self.client.request("GET", "/dashboard/librarian", headers={"cookie": alice_cookie}).status_code, 401)
+        self.assertFalse(self.store.set_dashboard_user_password("alice", "new-password"))
+        self.assertIsNone(self.store.update_dashboard_user("alice", is_active=True))
+        self.assertEqual(self.store._conn.execute("SELECT created_by FROM preset_drafts").fetchone()[0], "alice")
+        tombstone = self.store._conn.execute(
+            "SELECT password_hash, deleted_at_utc, deleted_by FROM dashboard_users WHERE username = 'alice'"
+        ).fetchone()
+        self.assertEqual(tombstone["password_hash"], "")
+        self.assertTrue(tombstone["deleted_at_utc"])
+        self.assertEqual(tombstone["deleted_by"], "admin")
+        repeated = self.client.request("POST", target, body=confirmed, headers={**self.same_origin, "cookie": admin_cookie})
+        self.assertIn("result=not-found", repeated.headers["location"])
+        recreated = self.client.request(
+            "POST", "/dashboard/admin/users/create",
+            body=urlencode({"username": "alice", "password": "new-password", "role": "librarian"}).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertIn("result=duplicate", recreated.headers["location"])
+
+    def test_delete_self_and_last_admin_are_protected(self):
+        self.store.create_dashboard_user(username="sole_admin", password="sole-password", role="admin")
+        self.assertEqual(
+            self.store.delete_dashboard_user("sole_admin", operator="sole_admin", has_bootstrap_admin=True),
+            "self-protected",
+        )
+        self.assertEqual(
+            self.store.delete_dashboard_user("sole_admin", operator="other", has_bootstrap_admin=False),
+            "last-admin",
+        )
+        self.assertTrue(self.store.get_dashboard_user("sole_admin")["is_active"])
+        self.store.create_dashboard_user(username="librarian", password="lib-password")
+        admin_cookie = self._login("admin", "admin-secret-password")
+        protected = self.client.request(
+            "POST", "/dashboard/admin/users/librarian/delete",
+            body=urlencode({"confirm": "yes"}).encode(),
+            headers={**self.same_origin, "cookie": admin_cookie},
+        )
+        self.assertIn("result=reserved", protected.headers["location"])
+        self.assertIsNotNone(self.store.get_dashboard_user("librarian"))
+
     def test_direct_reply_open_closed_inbox_and_dual_review_preset_hot_reload(self):
         # Seed a reader inbound message (opens 48h window) and a staff case
         ev = self.store.ingest_event(

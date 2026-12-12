@@ -4387,13 +4387,14 @@ _VALID_TRIAGE_FEEDBACK_ROUTES = frozenset(
 _USER_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "created": ("馆员账号已创建。", "info"),
     "updated": ("账号权限与状态已保存。", "info"),
+    "deleted": ("账号已删除，历史记录保留，用户名不可重用。", "info"),
     "pw-updated": ("密码已重置，旧会话已全部失效。", "info"),
     "not-found": ("未找到该账号。", "error"),
     "invalid": ("操作未执行，请检查用户名（2–32位字母数字下划线）和密码（至少 6 位）。", "error"),
     "duplicate": ("该用户名已存在。", "error"),
     "reserved": ("admin 与 librarian 为系统保留内置账号名，请使用其他用户名。", "error"),
-    "self-protected": ("不能停用当前登录的管理员账号或取消自身的管理员角色。", "error"),
-    "last-admin": ("未配置环境变量管理员密码时，不能停用或降级最后一个启用的管理员账号。", "error"),
+    "self-protected": ("不能删除、停用当前登录的管理员账号或取消自身的管理员角色。", "error"),
+    "last-admin": ("未配置环境变量管理员密码时，不能删除、停用或降级最后一个启用的管理员账号。", "error"),
 }
 _ACCOUNT_PASSWORD_NOTICES: dict[str, tuple[str, str]] = {
     "wrong-current": ("当前密码不正确，请重新输入。", "error"),
@@ -12668,7 +12669,7 @@ def create_dashboard_router(
                 is_active=True,
             )
         except ValueError:
-            return _redirect_users("invalid")
+            return _redirect_users("duplicate")
         return _redirect_users("created")
 
     @router.post("/dashboard/admin/users/{username}/update")
@@ -12725,6 +12726,34 @@ def create_dashboard_router(
         if updated is None:
             return _redirect_users("not-found")
         return _redirect_users("updated")
+
+    @router.post("/dashboard/admin/users/{username}/delete")
+    async def admin_delete_user(request: Request, username: str) -> Response:
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=4096, max_fields=8)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        if not valid_username(username) or form.get("confirm", "").strip().lower() != "yes":
+            return _redirect_users("invalid")
+        if username.lower() in _RESERVED_BOOTSTRAP_USERNAMES:
+            return _redirect_users("reserved")
+        result = store.delete_dashboard_user(
+            username, operator=principal.username, has_bootstrap_admin=bool(settings.admin_password)
+        )
+        if result == "deleted":
+            log_info(
+                "dashboard", "user.deleted", "管理员删除账号",
+                flow_stage="账号权限 → 删除账号",
+                detail={"username": username, "operator": principal.username}, store=store,
+            )
+        return _redirect_users(result)
 
     @router.post("/dashboard/admin/users/{username}/password")
     async def admin_reset_user_password(request: Request, username: str) -> Response:

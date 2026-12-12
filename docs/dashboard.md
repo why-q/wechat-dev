@@ -6,6 +6,7 @@
 
 - **登录与安全护栏**：`/dashboard/login` 下发 `HttpOnly; Secure; SameSite=Lax` Session Cookie 并兼容 `Authorization: Basic`；环境变量 `SUPPORT_DASHBOARD_ADMIN_PASSWORD` 保留为兜底超级管理员。PBKDF2-HMAC-SHA256 在线程与存储锁外校验，含哑哈希防用户名枚举与 IP/账号 LRU 限流；所有写表单校验同源 `Origin`。
 - **独立馆员账号（`/dashboard/admin/users`）**：管理员可增删改账号、启停与重置密码，按需勾选 5 项权限：
+  删除需二次确认，立即撤销会话和登录凭据；历史记录及操作人保留，删除的用户名不可重用。当前登录管理员不能删除自身；无环境变量兜底管理员时，不能删除最后一个启用的管理员。
   - `view_workbench`：访问馆员工作台、分流航图与只读服务监控页
   - `reply_reader`：通过面板直连 `custom/send` 回复读者
   - `close_case`：手工结案、忽略/恢复工单及私信，以及私信转反馈/转人工

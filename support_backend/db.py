@@ -635,6 +635,10 @@ class SupportStore:
                         self._conn.execute(f"ALTER TABLE staff_cases ADD COLUMN {column} {definition}")
                 if "department" not in user_cols:
                     self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN department TEXT")
+                if "deleted_at_utc" not in user_cols:
+                    self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN deleted_at_utc TEXT")
+                if "deleted_by" not in user_cols:
+                    self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN deleted_by TEXT")
                 if "operator_username" not in case_msg_cols:
                     self._conn.execute(
                         "ALTER TABLE staff_case_messages ADD COLUMN operator_username TEXT NOT NULL DEFAULT ''"
@@ -8320,6 +8324,7 @@ class SupportStore:
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
                        created_at_utc, updated_at_utc, last_login_utc, department
                 FROM dashboard_users
+                WHERE deleted_at_utc IS NULL
                 ORDER BY user_id ASC
                 """
             ).fetchall()
@@ -8336,7 +8341,7 @@ class SupportStore:
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
                        created_at_utc, updated_at_utc, last_login_utc, department
                 FROM dashboard_users
-                WHERE username = ?
+                WHERE username = ? AND deleted_at_utc IS NULL
                 """,
                 (clean_user,),
             ).fetchone()
@@ -8371,7 +8376,7 @@ class SupportStore:
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active, department
                 FROM dashboard_users
-                WHERE username = ?
+                WHERE username = ? AND deleted_at_utc IS NULL
                 """,
                 (clean_user,),
             ).fetchone()
@@ -8403,7 +8408,7 @@ class SupportStore:
                         department = ?,
                         updated_at_epoch = ?,
                         updated_at_utc = ?
-                    WHERE username = ?
+                    WHERE username = ? AND deleted_at_utc IS NULL
                     """,
                     (new_display, new_role, new_perms_json, new_active, new_department, now_val, now_utc, clean_user),
                 )
@@ -8420,6 +8425,39 @@ class SupportStore:
                 (clean_user,),
             ).fetchone()
             return self._row_to_dashboard_user(row) if row is not None else None
+
+    def delete_dashboard_user(
+        self, username: str, *, operator: str, has_bootstrap_admin: bool
+    ) -> str:
+        """Remove account access while retaining its identity for historical attribution."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT role, is_active FROM dashboard_users WHERE username = ? AND deleted_at_utc IS NULL",
+                (username,),
+            ).fetchone()
+            if row is None:
+                return "not-found"
+            if username == operator:
+                return "self-protected"
+            if row["role"] == "admin" and row["is_active"] and not has_bootstrap_admin:
+                other = self._conn.execute(
+                    "SELECT 1 FROM dashboard_users WHERE username != ? AND role = 'admin' "
+                    "AND is_active = 1 AND deleted_at_utc IS NULL LIMIT 1",
+                    (username,),
+                ).fetchone()
+                if other is None:
+                    return "last-admin"
+            now_val = float(self._clock())
+            now_utc = _utc_iso(now_val)
+            self._conn.execute(
+                "UPDATE dashboard_users SET is_active = 0, password_hash = '', permissions_json = '[]', "
+                "deleted_at_utc = ?, deleted_by = ?, updated_at_epoch = ?, updated_at_utc = ? "
+                "WHERE username = ? AND deleted_at_utc IS NULL",
+                (now_utc, operator, now_val, now_utc, username),
+            )
+            self._delete_user_sessions_locked(username)
+            return "deleted"
 
     def set_dashboard_user_password(
         self,
@@ -8443,7 +8481,7 @@ class SupportStore:
                     """
                     UPDATE dashboard_users
                     SET password_hash = ?, updated_at_epoch = ?, updated_at_utc = ?
-                    WHERE username = ?
+                    WHERE username = ? AND deleted_at_utc IS NULL
                     """,
                     (pw_hash, now_val, now_utc, clean_user),
                 )

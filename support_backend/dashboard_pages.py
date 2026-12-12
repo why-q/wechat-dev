@@ -299,6 +299,14 @@ def render_admin_users_page(
                 '<button class="button button--quiet button--xs" type="submit">更新密码并强制重新登录</button>'
                 "</form>"
                 "</details>"
+                '<details class="trash-confirm">'
+                '<summary class="button button--danger-quiet button--xs">删除账号</summary>'
+                f'<form class="trash-confirm-popover" method="post" action="/dashboard/admin/users/{action_user}/delete">'
+                '<input type="hidden" name="confirm" value="yes">'
+                '<span class="trash-confirm-label">确认删除账号？会话将失效，历史记录保留，用户名不可重用。</span>'
+                '<button class="button button--danger button--xs" type="submit">确认删除</button>'
+                "</form>"
+                "</details>"
                 "</article>"
             )
         list_body = f'<div class="user-list">{"".join(cards)}</div>'

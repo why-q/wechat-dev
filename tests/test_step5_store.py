@@ -142,6 +142,29 @@ class Step5StoreTests(unittest.TestCase):
     def _epoch_utc8(year: int, month: int, day: int, hour: int, minute: int = 0) -> float:
         return datetime(year, month, day, hour, minute, tzinfo=_UTC8).timestamp()
 
+    def test_account_delete_migration_preserves_existing_users(self):
+        store = SupportStore(self.db_path)
+        store.create_dashboard_user(username="legacy_user", password="legacy-password")
+        store.close()
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                conn.execute("ALTER TABLE dashboard_users DROP COLUMN deleted_by")
+                conn.execute("ALTER TABLE dashboard_users DROP COLUMN deleted_at_utc")
+                conn.execute("UPDATE schema_meta SET value = '16' WHERE key = 'schema_version'")
+        finally:
+            conn.close()
+        store = SupportStore(self.db_path)
+        try:
+            self.assertIsNotNone(store.verify_dashboard_user("legacy_user", "legacy-password"))
+            self.assertEqual(
+                store.delete_dashboard_user("legacy_user", operator="admin", has_bootstrap_admin=True),
+                "deleted",
+            )
+            self.assertIsNone(store.get_dashboard_user("legacy_user"))
+        finally:
+            store.close()
+
     def test_v4_to_v5_schema_migration(self):
         conn = sqlite3.connect(self.db_path)
         conn.executescript(
