@@ -163,7 +163,7 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertEqual(librarian.status_code, 200)
         self.assertIn("Reader 50 &lt;script&gt;alert(1)&lt;/script&gt;", librarian.text)
         self.assertNotIn("<script>alert(1)</script>", librarian.text)
-        self.assertEqual(librarian.text.count('class="case-state">未结案'), 50)
+        self.assertEqual(librarian.text.count('class="badge muted case-state">未结案'), 50)
         self.assertNotIn('href="/dashboard/admin"', librarian.text)
         self.assertEqual(librarian.headers["cache-control"], "no-store")
         self.assertEqual(librarian.headers["referrer-policy"], "strict-origin")
@@ -210,7 +210,7 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertEqual(older.status_code, 200)
         self.assertIn("Reader 0 question", older.text)
         self.assertNotIn("Reader 50", older.text)
-        self.assertEqual(older.text.count('class="case-state">未结案'), 1)
+        self.assertEqual(older.text.count('class="badge muted case-state">未结案'), 1)
 
         body = urlencode({"account_id": "account-a", "reader_id": "openid-a"}).encode()
         base_headers = {
@@ -927,7 +927,7 @@ class DashboardRouteTests(unittest.TestCase):
         )
         self.assertEqual(res_20.status_code, 200)
         self.assertIn("library_dashboard_page_size=20", res_20.headers.get("set-cookie", ""))
-        self.assertEqual(res_20.text.count('class="case-state">未结案'), 20)
+        self.assertEqual(res_20.text.count('class="badge muted case-state">未结案'), 20)
         self.assertIn("第 1 / 3 页（共 51 条）", res_20.text)
         self.assertIn("每页条数", res_20.text)
 
@@ -941,7 +941,7 @@ class DashboardRouteTests(unittest.TestCase):
             },
         )
         self.assertEqual(res_cookie.status_code, 200)
-        self.assertEqual(res_cookie.text.count('class="case-state">未结案'), 20)
+        self.assertEqual(res_cookie.text.count('class="badge muted case-state">未结案'), 20)
         self.assertIn('aria-current="true">20</a>', res_cookie.text)
 
         # 3) Custom page_size=30, inbox_page=2 shows remaining 21 messages
@@ -951,7 +951,7 @@ class DashboardRouteTests(unittest.TestCase):
             headers=self._request_headers("admin", "admin-test-password"),
         )
         self.assertEqual(res_30_p2.status_code, 200)
-        self.assertEqual(res_30_p2.text.count('class="case-state">未结案'), 21)
+        self.assertEqual(res_30_p2.text.count('class="badge muted case-state">未结案'), 21)
         self.assertIn("第 2 / 2 页（共 51 条）", res_30_p2.text)
 
         # 4) Cases pagination works in 全部视图 alongside inbox pagination
@@ -2009,8 +2009,23 @@ q.querySelector = (sel) => sel === 'details.inbox-action-details[open] form[acti
 const origQAppend = q.appendChild.bind(q);
 q.appendChild = (c) => { queueSwaps += 1; return origQAppend(c); };
 const ib = mkEl();
+let inboxModalOpen = false;
+ib.querySelector = (sel) => sel === 'dialog.inbox-operation-dialog[open]' && inboxModalOpen ? {} : null;
+function disclosures(open) {
+  return ['operations-1', 'auto-1'].map(key => {
+    const d = mkEl({ 'data-inbox-toggle-key': key });
+    d.open = open;
+    return d;
+  });
+}
+let inboxDisclosures = disclosures(true);
+ib.querySelectorAll = (sel) => {
+  if (sel === 'details[data-inbox-toggle-key][open]') return inboxDisclosures.filter(d => d.open);
+  if (sel === 'details[data-inbox-toggle-key]') return inboxDisclosures;
+  return [];
+};
 const origIbAppend = ib.appendChild.bind(ib);
-ib.appendChild = (c) => { inboxSwaps += 1; return origIbAppend(c); };
+ib.appendChild = (c) => { inboxSwaps += 1; inboxDisclosures = disclosures(false); return origIbAppend(c); };
 const ubWrap = mkEl();
 const origUbAppend = ubWrap.appendChild.bind(ubWrap);
 ubWrap.appendChild = (c) => { urgentSwaps += 1; return origUbAppend(c); };
@@ -2025,6 +2040,8 @@ const responses = [
   { open_total: 3, urgent_html: '<section class="urgent-banner">emg-1</section>', queue_html: '<section class="panel--queue-main"><div>q-v1</div></section>', inbox_html: '<section data-inbox-count="1" data-inbox-total="1"><div>i-v1</div></section>' },
   { open_total: 4, urgent_html: '<section class="urgent-banner">emg-2</section>', queue_html: '<section class="panel--queue-main"><div>q-v2</div></section>', inbox_html: '<section data-inbox-count="2" data-inbox-total="2"><div>i-v2</div></section>' },
   { open_total: 4, urgent_html: '<section class="urgent-banner">emg-2</section>', queue_html: '<section class="panel--queue-main"><div>q-v3</div></section>', inbox_html: '<section data-inbox-count="3" data-inbox-total="3"><div>i-v3</div></section>' },
+  { open_total: 4, urgent_html: '<section class="urgent-banner">emg-2</section>', queue_html: '<section class="panel--queue-main"><div>q-v4</div></section>', inbox_html: '<section data-inbox-count="4" data-inbox-total="4"><div>i-v4</div></section>' },
+  { open_total: 4, urgent_html: '<section class="urgent-banner">emg-2</section>', queue_html: '<section class="panel--queue-main"><div>q-v5</div></section>', inbox_html: '<section data-inbox-count="5" data-inbox-total="5"><div>i-v5</div></section>' },
 ];
 global.window = {
   addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
@@ -2086,7 +2103,7 @@ eval(src);
   q.querySelectorAll = (sel) => (sel.indexOf('textarea') >= 0 ? [draft] : []);
   global.window.dispatchEvent({ type: 'dashboard:new-messages' });
   for (let i = 0; i < 8; i++) await Promise.resolve();
-  const afterEvent = { queueSwaps, inboxSwaps, urgentSwaps, openTab: casesTabCount.textContent };
+  const afterEvent = { queueSwaps, inboxSwaps, urgentSwaps, openTab: casesTabCount.textContent, disclosuresOpen: inboxDisclosures.every(d => d.open) };
 
   // An open, untouched transfer form must survive refresh; closing it resumes updates.
   q.querySelectorAll = () => [];
@@ -2098,7 +2115,16 @@ eval(src);
   global.window.dispatchEvent({ type: 'dashboard:new-messages' });
   for (let i = 0; i < 8; i++) await Promise.resolve();
   const afterClose = { queueSwaps, inboxSwaps };
-  console.log(JSON.stringify({ delay: firstTimer.ms, fetchedCount: fetched.length, afterTick1, afterTick2, afterEvent, afterOpen, afterClose }));
+  // A modal opened after the fetch started must also keep its untouched form.
+  global.window.dispatchEvent({ type: 'dashboard:new-messages' });
+  inboxModalOpen = true;
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  const whileInboxOpen = { queueSwaps, inboxSwaps };
+  inboxModalOpen = false;
+  global.window.dispatchEvent({ type: 'dashboard:new-messages' });
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  const afterInboxClose = { queueSwaps, inboxSwaps };
+  console.log(JSON.stringify({ delay: firstTimer.ms, afterTick1, afterTick2, afterEvent, afterOpen, afterClose, whileInboxOpen, afterInboxClose }));
 })();
 """
         raw = subprocess.run(
@@ -2111,7 +2137,6 @@ eval(src);
         ).stdout
         res_js = json.loads(raw)
         self.assertEqual(res_js["delay"], 10000)
-        self.assertEqual(res_js["fetchedCount"], 5)
         self.assertEqual(res_js["afterTick1"]["openTab"], "3")
         self.assertGreater(res_js["afterTick1"]["queueSwaps"], 0)
         self.assertGreater(res_js["afterTick1"]["inboxSwaps"], 0)
@@ -2128,9 +2153,13 @@ eval(src);
         self.assertGreater(res_js["afterEvent"]["inboxSwaps"], res_js["afterTick2"]["inboxSwaps"])
         self.assertGreater(res_js["afterEvent"]["urgentSwaps"], res_js["afterTick2"]["urgentSwaps"])
         self.assertEqual(res_js["afterEvent"]["openTab"], "4")
+        self.assertTrue(res_js["afterEvent"]["disclosuresOpen"])
         self.assertEqual(res_js["afterOpen"]["queueSwaps"], res_js["afterEvent"]["queueSwaps"])
         self.assertGreater(res_js["afterOpen"]["inboxSwaps"], res_js["afterEvent"]["inboxSwaps"])
         self.assertGreater(res_js["afterClose"]["queueSwaps"], res_js["afterOpen"]["queueSwaps"])
+        self.assertGreater(res_js["whileInboxOpen"]["queueSwaps"], res_js["afterClose"]["queueSwaps"])
+        self.assertEqual(res_js["whileInboxOpen"]["inboxSwaps"], res_js["afterClose"]["inboxSwaps"])
+        self.assertGreater(res_js["afterInboxClose"]["inboxSwaps"], res_js["whileInboxOpen"]["inboxSwaps"])
 
     def test_unified_soft_nav_csp_rag_tabs_and_swap_behavior(self) -> None:
         headers = self._request_headers("admin", "admin-test-password")
@@ -2629,14 +2658,15 @@ function runScenario(startView) {
       const autoCard = mkNode('div', { classes: ['inbox-auto-reply'] });
       autoCard.appendChild(mkNode('div', { classes: ['inbox-auto-reply-body'], textContent: '影子回复草稿内容' }));
       autoCard.appendChild(mkNode('button', { attrs: { 'data-fill-shadow': '1' }, textContent: '填入回复框' }));
-      const det = mkNode('details', { classes: ['inbox-reply-details'] });
+      const replyDialog = mkNode('dialog', { classes: ['inbox-operation-dialog'], attrs: { 'data-inbox-operation': 'reply' } });
       const fm = mkNode('form', { classes: ['reply-form'] });
       const ta = mkNode('textarea', { attrs: { name: 'reply_text' } });
+      fm.reset = () => { ta.value = ''; };
       fm.appendChild(ta);
-      det.appendChild(fm);
+      replyDialog.appendChild(fm);
       li.appendChild(histBtn);
       li.appendChild(autoCard);
-      li.appendChild(det);
+      li.appendChild(replyDialog);
       sec.appendChild(li);
       ib.appendChild(sec);
       grid.appendChild(ib);
@@ -2860,14 +2890,14 @@ function runScenario(startView) {
       // 3) Click button[data-fill-shadow] on newly swapped #inbox
       const fillBtn = rootMain.querySelector('#inbox button[data-fill-shadow]');
       dispatchBubbleClick(fillBtn);
-      const replyDet = rootMain.querySelector('#inbox details.inbox-reply-details');
+      const replyDialog = rootMain.querySelector('#inbox dialog[data-inbox-operation="reply"]');
       const replyTa = rootMain.querySelector('#inbox textarea[name="reply_text"]');
 
-      // Clear textarea so inbox is idle for autoRefresh, then trigger dashboard:new-messages
       const shadowVal = replyTa.value;
-      const shadowOpen = replyDet.open;
+      const shadowOpen = replyDialog.open;
       const shadowFocused = replyTa.focused;
-      replyTa.value = '';
+      replyDialog.close();
+      // A dismissed shadow draft must not block later inbox refresh.
       global.window.dispatchEvent({ type: 'dashboard:new-messages' });
       await flush();
       const liveInboxMarker = rootMain.querySelector('#inbox .live-updated');

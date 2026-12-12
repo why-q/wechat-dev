@@ -2394,6 +2394,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             display_name="只读馆员",
             password="ViewerPassword#123",
             role="librarian",
+            department="circulation",
             permissions=["view_workbench"],
         )
         self.store.create_dashboard_user(
@@ -2401,6 +2402,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             display_name="发信馆员",
             password="SenderPassword#123",
             role="librarian",
+            department="circulation",
             permissions=["view_workbench", "reply_reader"],
         )
         viewer_cookie = self._login("shadow_viewer", "ViewerPassword#123")
@@ -2615,7 +2617,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         self.assertIn("result=quota-blocked", quota_resp.headers["location"])
         self.assertEqual(len(self.sent_messages), 1)
 
-        # 9) Ignoring an inbox event collapses its shadow draft by default; confirming shadow-send un-ignores it
+        # 9) Ignored messages retain the collapsed draft; confirming shadow-send un-ignores them
         self.now[0] += 10
         ev_d = self.store.ingest_event(
             {
@@ -2647,8 +2649,8 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             "GET", "/dashboard/librarian?view=inbox", headers={"cookie": sender_cookie}
         )
         self.assertEqual(ignored_page.status_code, 200)
-        self.assertIn(f'data-shadow-toggle-key="shadow-{ev_d.seq}"', ignored_page.text)
-        self.assertIn("查看参考草稿（未发送）", ignored_page.text)
+        self.assertIn(f'data-inbox-toggle-key="auto-{ev_d.seq}"', ignored_page.text)
+        self.assertIn('inbox-reply-toggle">智能客服参考草稿</summary>', ignored_page.text)
 
         send_d_resp = self.client.request(
             "POST",

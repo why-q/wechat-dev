@@ -629,7 +629,7 @@ def _render_inbox_state(row: Mapping[str, object]) -> str:
         if latest_kind in _HANDOFF_TRIGGER_KINDS:
             return '<span class="badge ochre case-state">智能客服已回复·转人工</span>'
         return '<span class="badge good case-state">智能客服已回复</span>'
-    return '<span class="case-state">未结案</span>'
+    return '<span class="badge muted case-state">未结案</span>'
 
 
 def _inbox_form_state_inputs(
@@ -687,10 +687,10 @@ def _render_auto_replies(
     inbox_page: int = 1,
     cases_page: int = 1,
     closed_page: int = 1,
-) -> str:
+) -> tuple[str, bool]:
     raw_replies = row.get("auto_replies")
     if not isinstance(raw_replies, Sequence) or isinstance(raw_replies, (str, bytes)):
-        return ""
+        return "", False
     seq = _safe_int(row.get("seq"), 0)
     raw_quota = row.get("reply_quota")
     quota = raw_quota if isinstance(raw_quota, Mapping) else {}
@@ -709,18 +709,9 @@ def _render_auto_replies(
         if (can_reply and quota_can_reply)
         else ""
     )
-    hide_shadow = (
-        bool(row.get("ignored"))
-        or _row_has_staff_reply(row)
-        or any(
-            isinstance(rep, Mapping)
-            and str(rep.get("status") or "").strip().lower() == "sent"
-            and bool(str(rep.get("operator_username") or "").strip())
-            for rep in raw_replies
-        )
-    )
     visible_parts: list[str] = []
-    collapsed_shadow_parts: list[str] = []
+    visible_statuses: set[str] = set()
+    sent_kind = ""
     for rep in raw_replies:
         if not isinstance(rep, Mapping):
             continue
@@ -732,6 +723,9 @@ def _render_auto_replies(
         kind_label = _AUTO_REPLY_KIND_LABELS.get(kind, "智能回复")
         hm = _format_reply_hm(rep.get("created_hm") or rep.get("created_at_utc") or "")
         status = str(rep.get("status") or "").strip().lower()
+        visible_statuses.add(status)
+        if status == "sent":
+            sent_kind = kind
         operator = str(rep.get("operator_username") or "").strip()
         actions_html = ""
         if status == "shadow":
@@ -773,26 +767,31 @@ def _render_auto_replies(
             f"{actions_html}"
             "</div>"
         )
-        if status == "shadow" and hide_shadow:
-            collapsed_shadow_parts.append(card_html)
-        else:
-            visible_parts.append(card_html)
-    if collapsed_shadow_parts:
-        toggle_label = (
-            "查看参考草稿（未发送）"
-            if len(collapsed_shadow_parts) == 1
-            else f"查看参考草稿（{len(collapsed_shadow_parts)} 条未发送）"
-        )
-        toggle_key_attr = f' data-shadow-toggle-key="shadow-{seq}"' if seq > 0 else ""
-        visible_parts.append(
-            f'<details class="inbox-shadow-collapsed" data-shadow-collapsed="1"{toggle_key_attr}>'
-            f'<summary class="inbox-shadow-toggle">{escape_html(toggle_label)}</summary>'
-            f'<div class="inbox-shadow-collapsed-list">{"".join(collapsed_shadow_parts)}</div>'
-            "</details>"
-        )
+        visible_parts.append(card_html)
     if not visible_parts:
-        return ""
-    return f'<div class="inbox-auto-replies">{"".join(visible_parts)}</div>'
+        return "", False
+    toggle_key_attr = f' data-inbox-toggle-key="auto-{seq}"' if seq > 0 else ""
+    if "sent" in visible_statuses:
+        handoff = sent_kind in _HANDOFF_TRIGGER_KINDS
+        label = "智能客服已回复·转人工" if handoff else "智能客服已回复"
+        badge_class = "ochre" if handoff else "good"
+    elif visible_statuses == {"shadow"}:
+        label = "智能客服参考草稿"
+        badge_class = "ochre"
+    elif visible_statuses == {"failed"}:
+        label = "智能客服发送失败"
+        badge_class = "urgent"
+    else:
+        label = "智能客服回复记录"
+        badge_class = "muted"
+    return (
+        '<div class="inbox-auto-replies">'
+        f'<details class="inbox-auto-reply-details"{toggle_key_attr}>'
+        f'<summary class="badge {badge_class} case-state inbox-reply-toggle">{label}</summary>'
+        f'<div class="inbox-auto-reply-list">{"".join(visible_parts)}</div>'
+        "</details></div>",
+        "sent" in visible_statuses,
+    )
 
 
 def _render_staff_replies(row: Mapping[str, object]) -> str:
@@ -826,6 +825,28 @@ def _render_staff_replies(row: Mapping[str, object]) -> str:
     return f'<div class="inbox-remediation-actions">{"".join(parts)}</div>'
 
 
+def _inbox_operation(
+    seq: int, action: str, label: str, body: str, *, quota: str = "", blocked: bool = False,
+) -> tuple[str, str]:
+    dialog_id = f"inbox-operation-{seq}-{action}"
+    quota_html = f'<span class="inbox-quota">{escape_html(quota)}</span>' if quota else ""
+    close_label = "关闭" if blocked else "取消"
+    trigger = (
+        '<button class="inbox-operation-trigger" type="button" aria-haspopup="dialog" '
+        f'aria-controls="{dialog_id}"><span>{label}</span>{quota_html}</button>'
+    )
+    dialog = (
+        f'<dialog class="inbox-operation-dialog" id="{dialog_id}" '
+        f'data-inbox-operation="{action}" aria-labelledby="{dialog_id}-title">'
+        '<header class="inbox-history-head">'
+        f'<div><h2 class="inbox-history-title" id="{dialog_id}-title">{label}</h2>'
+        f'{quota_html}</div><button type="button" class="button button--quiet button--xs" '
+        f'data-close-inbox-operation autofocus>{close_label}</button></header>'
+        f'<div class="inbox-operation-body">{body}</div></dialog>'
+    )
+    return trigger, dialog
+
+
 def _render_inbox_reply_control(
     row: Mapping[str, object],
     *,
@@ -839,7 +860,7 @@ def _render_inbox_reply_control(
     inbox_page: int = 1,
     cases_page: int = 1,
     closed_page: int = 1,
-) -> str:
+) -> tuple[str, str]:
     seq = _safe_int(row.get("seq"), 0)
     raw_quota = row.get("reply_quota")
     quota = raw_quota if isinstance(raw_quota, Mapping) else {}
@@ -851,10 +872,9 @@ def _render_inbox_reply_control(
     window_open = bool(quota.get("window_open", False))
 
     if quota_can_reply:
+        summary_text = f"已用 {sent}/{limit} 条"
         if rem_sec > 0:
-            summary_text = f"回复（剩{_format_remaining_short(rem_sec)}·{sent}/{limit}）"
-        else:
-            summary_text = "回复"
+            summary_text = f"剩 {_format_remaining_short(rem_sec)} · {summary_text}"
         remaining_quota = max(0, _safe_int(quota.get("remaining_quota"), max(0, limit - sent)))
         state_inputs = _inbox_form_state_inputs(
             active_view=active_view,
@@ -884,9 +904,8 @@ def _render_inbox_reply_control(
                 '<button class="button button--quiet button--xs" type="button" data-fill-template="1">填入回复框</button>'
                 "</div>"
             )
-        return (
-            '<details class="inbox-reply-details">'
-            f"<summary>{escape_html(summary_text)}</summary>"
+        return _inbox_operation(
+            seq, "reply", "回复",
             f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply" '
             f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}" '
             'data-pending-immediate="1" data-pending-title="正在发送微信回复" '
@@ -894,16 +913,17 @@ def _render_inbox_reply_control(
             f"{state_inputs}"
             f"{tpl_bar_html}"
             f"{render_reply_composer_html(placeholder='输入要直接发送给读者的微信回复（最多 600 字），也可直接粘贴截图', submit_label='发送微信回复', draft_hint_html=hint_html)}"
-            "</form>"
-            "</details>"
+            "</form>",
+            quota=summary_text,
         )
 
-    blocked_tag = "已达上限" if (blocked_reason == "quota_exhausted" or (window_open and sent >= limit)) else "超48小时"
-    return (
-        '<details class="inbox-reply-details">'
-        f'<summary><span class="inbox-quota-blocked">{blocked_tag}</span></summary>'
-        '<p class="panel-note">已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。</p>'
-        "</details>"
+    exhausted = blocked_reason == "quota_exhausted" or (window_open and sent >= limit)
+    blocked_tag = "已达上限" if exhausted else "超48小时"
+    blocked_note = "已达微信 5 条回复上限" if exhausted else "已超过微信 48 小时回复时限"
+    return _inbox_operation(
+        seq, "reply", "回复",
+        f'<p class="panel-note">{blocked_note}，请前往微信公众号后台回复。</p>',
+        quota=f"{blocked_tag} · 已用 {sent}/{limit} 条", blocked=True,
     )
 
 
@@ -918,10 +938,8 @@ def _render_inbox_ignore_control(
     inbox_page: int = 1,
     cases_page: int = 1,
     closed_page: int = 1,
-) -> str:
+) -> tuple[str, str]:
     seq = _safe_int(row.get("seq"), 0)
-    if seq <= 0:
-        return ""
     state_inputs = _inbox_form_state_inputs(
         active_view=active_view,
         show_closed=show_closed,
@@ -932,19 +950,15 @@ def _render_inbox_ignore_control(
         cases_page=cases_page,
         closed_page=closed_page,
     )
-    if bool(row.get("ignored")):
-        return (
-            f'<form class="inbox-ignore-form" method="post" action="/dashboard/librarian/inbox/{seq}/restore">'
-            f"{state_inputs}"
-            '<button class="button button--quiet button--xs inbox-ignore-btn" type="submit">撤销忽略</button>'
-            "</form>"
-        )
-    return (
-        f'<form class="inbox-ignore-form" method="post" action="/dashboard/librarian/inbox/{seq}/ignore">'
-        f"{state_inputs}"
-        '<button class="button button--quiet button--xs inbox-ignore-btn" type="submit" '
-        'title="标记为无需回复（不发送微信消息）">忽略</button>'
-        "</form>"
+    ignored = bool(row.get("ignored"))
+    action = "restore" if ignored else "ignore"
+    label = "撤销忽略" if ignored else "忽略"
+    note = "撤销后，这条私信会恢复为原来的处理状态。" if ignored else "将这条私信标为无需回复。此操作不会发送微信消息。"
+    return _inbox_operation(
+        seq, action, label,
+        f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/{action}">'
+        f'{state_inputs}<p class="panel-note">{note}</p>'
+        f'<button class="button button--xs" type="submit">确认{label}</button></form>',
     )
 
 
@@ -962,67 +976,56 @@ def _render_inbox_remediation_controls(
     inbox_page: int = 1,
     cases_page: int = 1,
     closed_page: int = 1,
-) -> str:
+) -> list[tuple[str, str]]:
     seq = _safe_int(row.get("seq"), 0)
-    if seq <= 0 or not is_text_eligible:
-        return ""
+    if seq <= 0 or not is_text_eligible or not can_manage:
+        return []
     raw_fb_id = row.get("feedback_id")
     fb_id = _safe_int(raw_fb_id, 0) if raw_fb_id is not None else 0
     raw_case_id = row.get("staff_case_id")
     case_id = _safe_int(raw_case_id, 0) if raw_case_id is not None else 0
-    parts: list[str] = []
-    if fb_id > 0:
-        parts.append(f'<span class="badge good">已入反馈 #{fb_id}</span>')
-    if can_manage:
-        state_inputs = _inbox_form_state_inputs(
-            active_view=active_view,
-            show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
-            inbox_filter=inbox_filter,
-            page_size=page_size,
-            inbox_page=inbox_page,
-            cases_page=cases_page,
-            closed_page=closed_page,
+    state_inputs = _inbox_form_state_inputs(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
+        page_size=page_size,
+        inbox_page=inbox_page,
+        cases_page=cases_page,
+        closed_page=closed_page,
+    )
+    parts: list[tuple[str, str]] = []
+    if fb_id <= 0:
+        raw_quota = row.get("reply_quota")
+        quota = raw_quota if isinstance(raw_quota, Mapping) else {}
+        receipt_html = (
+            '<label class="inbox-receipt-check">'
+            '<input type="checkbox" name="send_receipt" value="yes"> 同时补发反馈回执'
+            "</label>"
+            if can_reply and quota.get("can_reply", False)
+            else ""
         )
-        if fb_id <= 0:
-            raw_quota = row.get("reply_quota")
-            quota = raw_quota if isinstance(raw_quota, Mapping) else {}
-            quota_can_reply = bool(quota.get("can_reply", False))
-            receipt_html = (
-                '<label class="inbox-receipt-check">'
-                '<input type="checkbox" name="send_receipt" value="yes"> 同时补发反馈回执'
-                "</label>"
-                if (can_reply and quota_can_reply)
-                else ""
-            )
-            parts.append(
-                '<details class="inbox-action-details">'
-                '<summary class="button button--quiet button--xs">转入反馈</summary>'
-                f'<form class="inbox-feedback-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-feedback">'
-                f"{state_inputs}"
-                f"{receipt_html}"
-                '<button class="button button--xs" type="submit">确认转入</button>'
-                "</form>"
-                "</details>"
-            )
-        if case_id <= 0:
-            parts.append(
-                f'<form class="inbox-ignore-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-staff">'
-                f"{state_inputs}"
-                '<button class="button button--quiet button--xs" type="submit">转人工工单</button>'
-                "</form>"
-            )
-    if not parts:
-        return ""
-    return f'<div class="inbox-remediation-actions">{"".join(parts)}</div>'
+        parts.append(_inbox_operation(
+            seq, "to-feedback", "转入反馈",
+            f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-feedback">'
+            f'{state_inputs}<p class="panel-note">将这条私信收录到「意见反馈」。</p>{receipt_html}'
+            '<button class="button button--xs" type="submit">确认转入</button></form>',
+        ))
+    if case_id <= 0:
+        parts.append(_inbox_operation(
+            seq, "to-staff", "转人工工单",
+            f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-staff">'
+            f'{state_inputs}<p class="panel-note">创建一条人工工单，供馆员跟进。</p>'
+            '<button class="button button--xs" type="submit">确认转人工工单</button></form>',
+        ))
+    return parts
 
 
-def render_department_transfer_form(
-    action: str, *, owner: str, department: str | None, can_manage: bool, transfer_version: int = 0,
-) -> str:
-    """Render the existing workbench's inline transfer or return action."""
+def _department_transfer_fields(
+    *, owner: str, department: str | None, can_manage: bool, transfer_version: int,
+) -> tuple[str, str] | None:
     if not can_manage or owner not in DEPARTMENT_LABELS or (department is not None and department != owner):
-        return ""
+        return None
     if owner == "circulation":
         options = "".join(
             f'<option value="{escape_html(key)}">{escape_html(label)}</option>'
@@ -1040,11 +1043,25 @@ def render_department_transfer_form(
             '<label>内部退回理由<input class="form-control" name="reason" maxlength="500" required></label>'
         )
         label = "退回流通部"
-    return (
-        f'<details class="inbox-action-details"><summary class="button button--quiet button--xs">{label}</summary>'
-        f'<form method="post" action="{escape_html(action)}">'
+    return label, (
         f'<input type="hidden" name="expected_department" value="{escape_html(owner)}">'
         f'<input type="hidden" name="expected_version" value="{int(transfer_version)}">{controls}'
+    )
+
+
+def render_department_transfer_form(
+    action: str, *, owner: str, department: str | None, can_manage: bool, transfer_version: int = 0,
+) -> str:
+    """Render the existing case workbench's inline transfer or return action."""
+    transfer = _department_transfer_fields(
+        owner=owner, department=department, can_manage=can_manage, transfer_version=transfer_version,
+    )
+    if transfer is None:
+        return ""
+    label, fields = transfer
+    return (
+        f'<details class="inbox-action-details"><summary class="button button--quiet button--xs">{label}</summary>'
+        f'<form method="post" action="{escape_html(action)}">{fields}'
         f'<button class="button button--xs" type="submit">{label}</button></form></details>'
     )
 
@@ -1197,7 +1214,7 @@ def render_inbox(
 
         is_auto_replied, _ = _row_auto_reply_info(row)
         state_html = _render_inbox_state(row)
-        auto_replies_html = _render_auto_replies(
+        auto_replies_html, has_sent_reply = _render_auto_replies(
             row,
             can_reply=row_can_reply,
             active_view=view,
@@ -1208,66 +1225,61 @@ def render_inbox(
             cases_page=cases_page,
             closed_page=closed_page,
         )
+        if has_sent_reply and not bool(row.get("ignored")):
+            state_html = ""
+        state_html += auto_replies_html
         reply_logs_html = _render_staff_replies(row)
-        ignore_control_html = (
-            _render_inbox_ignore_control(
-                row,
-                active_view=view,
-                show_closed=show_closed,
-                inbox_filter=resolved_filter,
-                page_size=safe_size,
-                inbox_page=current_page,
-                cases_page=cases_page,
-                closed_page=closed_page,
-            )
-            if row_can_manage
-            else ""
+        actions: list[tuple[str, str]] = []
+        action_state = dict(
+            active_view=view, show_closed=show_closed, inbox_filter=resolved_filter,
+            page_size=safe_size, inbox_page=current_page, cases_page=cases_page, closed_page=closed_page,
         )
-        reply_control_html = (
-            _render_inbox_reply_control(
-                row,
-                can_draft_preset=can_draft_preset,
-                quick_templates=quick_templates,
-                active_view=view,
-                show_closed=show_closed,
-                inbox_filter=resolved_filter,
-                page_size=safe_size,
-                inbox_page=current_page,
-                cases_page=cases_page,
-                closed_page=closed_page,
-            )
-            if row_can_reply
-            else ""
-        )
+        if row_can_reply:
+            actions.append(_render_inbox_reply_control(
+                row, can_draft_preset=can_draft_preset, quick_templates=quick_templates, **action_state,
+            ))
+        if row_can_manage:
+            actions.append(_render_inbox_ignore_control(row, **action_state))
         is_text_eligible = (
             (not msg_type or msg_type == "text")
             and category != "gray_enroll"
             and bool(raw_content)
             and not is_sticker_placeholder
         )
-        remediation_html = _render_inbox_remediation_controls(
-            row,
-            can_manage=row_can_manage,
-            can_reply=row_can_reply,
-            is_text_eligible=is_text_eligible,
-            active_view=view,
-            show_closed=show_closed,
-            inbox_filter=resolved_filter,
-            page_size=safe_size,
-            inbox_page=current_page,
-            cases_page=cases_page,
-            closed_page=closed_page,
-        )
+        feedback_id = _safe_int(row.get("feedback_id"), 0)
+        if is_text_eligible and feedback_id > 0:
+            state_html += f'<span class="badge good">已入反馈 #{feedback_id}</span>'
+        actions.extend(_render_inbox_remediation_controls(
+            row, can_manage=row_can_manage, can_reply=row_can_reply,
+            is_text_eligible=is_text_eligible, **action_state,
+        ))
 
-        linked_id = _safe_int(row.get("staff_case_id"), 0)
-        linked_case = store.get_staff_case_target(linked_id) if linked_id else None
-        owner = str(linked_case.get("department") or "") if linked_case else "circulation"
-        transfer_html = render_department_transfer_form(
-            f'/dashboard/librarian/inbox/{_safe_int(row.get("seq"), 0)}/transfer',
-            owner=owner, department=department, can_manage=row_can_manage and category != "gray_enroll",
-            transfer_version=int(linked_case.get("transfer_version", 0)) if linked_case else 0,
-        )
         seq = _safe_int(row.get("seq"), 0)
+        if row_can_manage and category != "gray_enroll":
+            linked_id = _safe_int(row.get("staff_case_id"), 0)
+            linked_case = store.get_staff_case_target(linked_id) if linked_id else None
+            transfer = _department_transfer_fields(
+                owner=str(linked_case.get("department") or "") if linked_case else "circulation",
+                department=department, can_manage=True,
+                transfer_version=int(linked_case.get("transfer_version", 0)) if linked_case else 0,
+            )
+            if transfer is not None:
+                label, fields = transfer
+                actions.append(_inbox_operation(
+                    seq, "transfer", label,
+                    f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/transfer">'
+                    f'{_inbox_form_state_inputs(**action_state)}{fields}'
+                    f'<button class="button button--xs" type="submit">确认{label}</button></form>',
+                ))
+        operations_html = ""
+        if actions:
+            triggers, dialogs = zip(*actions)
+            operations_html = (
+                f'<details class="inbox-operations-details" data-inbox-toggle-key="operations-{seq}">'
+                '<summary class="inbox-shadow-toggle">操作</summary>'
+                f'<div class="inbox-operations-list">{"".join(triggers)}</div></details>'
+                f'{"".join(dialogs)}'
+            )
         is_staff_replied = _row_has_staff_reply(row)
         is_ignored = bool(row.get("ignored"))
         auto_attr = "1" if is_auto_replied else "0"
@@ -1341,13 +1353,9 @@ def render_inbox(
             f'<li class="{row_cls}"{id_attr} data-auto-replied="{auto_attr}" data-staff-replied="{staff_attr}" data-ignored="{ignored_attr}"{seq_attr}>'
             f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">{escape_html(short_time)}</time>'
             f"{text_html}"
-            f"{state_html}"
+            f'<div class="inbox-state-group">{state_html}</div>'
             f"{reply_logs_html}"
-            f"{ignore_control_html}"
-            f"{reply_control_html}"
-            f"{auto_replies_html}"
-            f"{remediation_html}"
-            f"{transfer_html}"
+            f"{operations_html}"
             "</li>"
         )
 

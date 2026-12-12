@@ -32,7 +32,7 @@
   - 支持纯文字、单次多图（选图或连续 `Ctrl+V` 粘贴截图；PNG/JPG/GIF，单张 ≤ 10MB、单次最多 5 张）及图文同发；前端按 `文字数 + 图片数` 实时提示总消耗条数，后端校验剩余 48h/5 条额度后顺序发出（Nginx 对 `/dashboard/librarian/(cases|inbox)/` 放宽至 `52m` / `60s`）。
   - 转发链接展示为安全卡片；入站/出站图片经鉴权接口 `GET /dashboard/media/{attachment_id}`（符合 `img-src 'self' data:` CSP）缩略图与大图预览；纯图回复不触发模板草稿扫描。
 - **影子回复采用、快捷模板与纠偏**：
-  - 私信流中的 `shadow` 回复在有 `reply_reader` 权限且处于 48h 额度内时，支持「采用并发送」（`<details>` 两步确认 + `POST /dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send`，防重发，成功后晋升为 `sent`）与「填入回复框」；手写回复区同步提供快捷模板选择填入。一旦私信或关联工单已有实发回复或被忽略，参考草稿默认折叠。
+  - 私信流中智能客服回复默认折叠，点击「智能客服已回复」或「智能客服已回复·转人工」状态标签可查看实发记录；未成功发送的回复或 `shadow` 草稿点击「智能客服发送失败」或「智能客服参考草稿」查看，混合记录可能显示「智能客服回复记录」。`shadow` 回复在有 `reply_reader` 权限且处于 48h 额度内时，支持「采用并发送」（`<details>` 两步确认 + `POST /dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send`，防重发，成功后晋升为 `sent`）与「填入回复框」；手写回复区同步提供快捷模板选择填入。私信的忽略、转反馈、转人工、转部门及回复操作集中在「操作」下拉菜单中。
   - 私信文本支持一键「转入反馈」（`/inbox/{event_seq}/to-feedback`，48h 内可选同步补发回执）与「转人工工单」（`/inbox/{event_seq}/to-staff`）。
   - 管理员「最近分诊路由审计」（`/dashboard/admin`）支持 `triage_feedback` 误判标注（含 `feedback`/`vague_complaint`/`greeting`/`unknown`）、一键转反馈/补建工单、私信直达锚点，以及将 2-18 字短句经安全护栏校验后直接「沉淀为快捷触发词」（`/dashboard/admin/triage/{run_id}/learn-rule`）；标注记录同步流入在线评测候选池。
 - **自动模板草稿扫描**：馆员每次文字回复后，后台异步调用 `preset_workflow` 提取公共知识生成待审 `1.*` 草稿。

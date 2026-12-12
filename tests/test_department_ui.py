@@ -32,6 +32,16 @@ class DepartmentUITests(unittest.TestCase):
         self.assertIn('name="reason" maxlength="500" required', html)
         self.assertNotIn("secret inbox", html)
         self.assertIn('aria-disabled="true"', html)
+        self.assertNotIn('id="inbox"', html)
+        self.assertNotIn('id="feedback"', html)
+        self.assertNotIn("dashboard-grid--workbench", html)
+
+        cases = render_librarian_workbench(
+            analytics, inbox_html="secret inbox", department="technology", active_view="cases"
+        )
+        self.assertIn('class="panel panel--span-12 panel--queue-main"', cases)
+        self.assertNotIn("dashboard-grid--workbench", cases)
+        self.assertNotIn("secret inbox", cases)
 
     def test_inbox_shows_transferred_event_without_write_controls(self):
         event = self.store.ingest_event(

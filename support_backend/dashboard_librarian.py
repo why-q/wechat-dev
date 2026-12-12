@@ -1867,6 +1867,10 @@ def render_librarian_workbench(
     if show_cases:
         grid_parts.append(_render_recent_closed_panel(recent_closed, split=split_bottom))
 
-    grid_cls = "dashboard-grid dashboard-grid--workbench" if view == "all" else "dashboard-grid"
+    grid_cls = (
+        "dashboard-grid dashboard-grid--workbench"
+        if view == "all" and show_inbox and show_feedback
+        else "dashboard-grid"
+    )
     parts.append(f'<div class="{grid_cls}">{"".join(grid_parts)}</div>')
     return "".join(parts)

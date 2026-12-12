@@ -10,6 +10,10 @@ from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 
 
+def _inbox_row_count(html: str) -> int:
+    return len(re.findall(r'<li\b(?=[^>]*\bdata-inbox-seq="\d+")', html))
+
+
 class InboxProjectionTests(unittest.TestCase):
     def test_projects_reader_messages_and_pages_by_sequence(self):
         now = [1_800_000_000.0]
@@ -32,13 +36,13 @@ class InboxProjectionTests(unittest.TestCase):
                 no_sender = {"transport": "cloud", "msg_type": "text", "event": "", "from_user": "", "to_user": "library", "content": "synthetic", "create_time": "1800000000"}
                 store.ingest_event(no_sender, classify_message(msg_type="text", content="synthetic"), client_ip="")
                 first = render_inbox(store)
-                self.assertEqual(first.count('class="case-state"'), 50)
+                self.assertEqual(_inbox_row_count(first), 50)
                 self.assertIn("更早私信", first)
                 self.assertIn("&lt;reader&gt; &amp; private", first)
                 self.assertNotIn(private_id, first)
                 self.assertNotIn("o_private_&lt;unique&gt;&amp;", first)
                 older = render_inbox(store, before=seqs[2])
-                self.assertEqual(older.count('class="case-state"'), 2)
+                self.assertEqual(_inbox_row_count(older), 2)
                 self.assertNotIn("更早私信", older)
                 self.assertIn("返回最新", older)
                 now[0] += 8 * 24 * 3600
@@ -127,7 +131,7 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn('class="inbox-reply-log"', rendered)
                 self.assertIn("已回复（alice&lt;b&gt;", rendered)
                 self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
-                self.assertIn("回复（剩47小时·1/5）", rendered)
+                self.assertIn(f'aria-controls="inbox-operation-{res.seq}-reply"><span>回复</span><span class="inbox-quota">剩 47小时 · 已用 1/5 条</span></button>', rendered)
                 self.assertIn(f'action="/dashboard/librarian/inbox/{res.seq}/reply"', rendered)
                 self.assertIn('<input type="hidden" name="view" value="inbox">', rendered)
                 self.assertIn('<input type="hidden" name="show" value="all">', rendered)
@@ -197,11 +201,16 @@ class InboxProjectionTests(unittest.TestCase):
                     )
 
                 rendered = render_inbox(store, can_reply=True)
-                self.assertIn('<span class="inbox-quota-blocked">超48小时</span>', rendered)
-                self.assertIn('<span class="inbox-quota-blocked">已达上限</span>', rendered)
-                self.assertIn("已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。", rendered)
-                self.assertNotIn(f'action="/dashboard/librarian/inbox/{res_old.seq}/reply"', rendered)
-                self.assertNotIn(f'action="/dashboard/librarian/inbox/{res_full.seq}/reply"', rendered)
+                for event, quota, note in (
+                    (res_old, "超48小时 · 已用 0/5 条", "已超过微信 48 小时回复时限"),
+                    (res_full, "已达上限 · 已用 5/5 条", "已达微信 5 条回复上限"),
+                ):
+                    dialog_id = f"inbox-operation-{event.seq}-reply"
+                    self.assertIn(f'aria-controls="{dialog_id}"', rendered)
+                    dialog = rendered.split(f'id="{dialog_id}"', 1)[1].split("</dialog>", 1)[0]
+                    self.assertIn(quota, dialog)
+                    self.assertIn(f"{note}，请前往微信公众号后台回复。", dialog)
+                    self.assertNotIn("<form", dialog)
                 self.assertNotIn("o_secret_", rendered)
             finally:
                 store.close()
@@ -385,8 +394,10 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn('data-inbox-count="6"', rendered_all)
                 self.assertEqual(rendered_all.count('data-auto-replied="1"'), 3)
                 self.assertEqual(rendered_all.count('data-auto-replied="0"'), 3)
-                self.assertIn('<span class="badge good case-state">智能客服已回复</span>', rendered_all)
-                self.assertIn('<span class="badge ochre case-state">智能客服已回复·转人工</span>', rendered_all)
+                self.assertIn('<summary class="badge good case-state inbox-reply-toggle">智能客服已回复</summary>', rendered_all)
+                self.assertIn('<summary class="badge ochre case-state inbox-reply-toggle">智能客服已回复·转人工</summary>', rendered_all)
+                self.assertIn('<span class="badge muted case-state">未结案</span>', rendered_all)
+                self.assertNotIn("查看智能客服回复", rendered_all)
                 self.assertIn("智能客服 · 知识库回答", rendered_all)
                 self.assertIn("普通图书可续借 1 次。&lt;script&gt;bad()&lt;/script&gt;", rendered_all)
                 self.assertIn("已为您转交馆员人工处理。", rendered_all)
@@ -394,6 +405,16 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn("闭馆时间为 22:00（影子拟回复）。", rendered_all)
                 self.assertIn("智能客服（发送失败） · 知识库详细回答", rendered_all)
                 self.assertIn("感谢您的建议，已记录反馈。", rendered_all)
+                for seq in (res_rag.seq, res_handoff.seq, res_failed.seq, res_fb.seq):
+                    row = re.search(rf'<li\b[^>]*id="inbox-{seq}"[^>]*>.*?</li>', rendered_all, re.S).group(0)
+                    self.assertIn(f'<details class="inbox-auto-reply-details" data-inbox-toggle-key="auto-{seq}">', row)
+                    self.assertLess(row.index('class="inbox-auto-reply-details"'), row.index('class="inbox-auto-reply-body"'))
+                for seq in (res_rag.seq, res_handoff.seq, res_fb.seq):
+                    row = re.search(rf'<li\b[^>]*id="inbox-{seq}"[^>]*>.*?</li>', rendered_all, re.S).group(0)
+                    self.assertEqual(row.count("智能客服已回复"), 1)
+                failed_row = re.search(rf'<li\b[^>]*id="inbox-{res_failed.seq}"[^>]*>.*?</li>', rendered_all, re.S).group(0)
+                self.assertIn('inbox-reply-toggle">智能客服发送失败</summary>', failed_row)
+                self.assertIn('inbox-reply-toggle">智能客服参考草稿</summary>', rendered_all)
                 self.assertNotIn("<script>bad()</script>", rendered_all)
                 self.assertNotIn("o_secret_", rendered_all)
 
@@ -778,7 +799,7 @@ class InboxProjectionTests(unittest.TestCase):
                     )
 
                 p1 = render_inbox(store, page=1, page_size=20)
-                self.assertEqual(p1.count('class="case-state"'), 20)
+                self.assertEqual(_inbox_row_count(p1), 20)
                 self.assertIn("第 1 / 3 页（共 55 条）", p1)
                 self.assertIn("私信消息 #54", p1)
                 self.assertNotIn("私信消息 #34", p1)
@@ -787,25 +808,25 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertNotIn("上一页", p1)
 
                 p2 = render_inbox(store, page=2, page_size=20)
-                self.assertEqual(p2.count('class="case-state"'), 20)
+                self.assertEqual(_inbox_row_count(p2), 20)
                 self.assertIn("第 2 / 3 页（共 55 条）", p2)
                 self.assertIn("私信消息 #34", p2)
                 self.assertIn("上一页", p2)
                 self.assertIn("下一页（更早私信）", p2)
 
                 p3 = render_inbox(store, page=3, page_size=20)
-                self.assertEqual(p3.count('class="case-state"'), 15)
+                self.assertEqual(_inbox_row_count(p3), 15)
                 self.assertIn("第 3 / 3 页（共 55 条）", p3)
                 self.assertIn("私信消息 #00", p3)
                 self.assertNotIn("下一页（更早私信）", p3)
 
                 p100 = render_inbox(store, page=1, page_size=100)
-                self.assertEqual(p100.count('class="case-state"'), 55)
+                self.assertEqual(_inbox_row_count(p100), 55)
                 self.assertNotIn('aria-label="私信分页"', p100)
 
                 # Clamping below min (5)
                 p_min = render_inbox(store, page=1, page_size=1)
-                self.assertEqual(p_min.count('class="case-state"'), 5)
+                self.assertEqual(_inbox_row_count(p_min), 5)
             finally:
                 store.close()
 
@@ -1121,7 +1142,7 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_shadow_reply_hides_by_default_when_staff_replied_or_ignored(self):
+    def test_shadow_reply_hides_by_default_for_all_message_states(self):
         import re
 
         now = [1_800_000_000.0]
@@ -1134,7 +1155,7 @@ class InboxProjectionTests(unittest.TestCase):
                     assert m is not None
                     return m.group(0)
 
-                # 1) Direct inbox message with shadow reply: visible while unhandled, even after failed staff reply
+                # 1) Shadow draft remains available under the closed reply disclosure.
                 ev_direct = store.ingest_event(
                     {
                         "transport": "cloud",
@@ -1160,7 +1181,7 @@ class InboxProjectionTests(unittest.TestCase):
                     status="shadow",
                     now_epoch=now[0] + 1,
                 )
-                # Failed staff reply must NOT hide the shadow draft
+                # A failed staff reply does not remove the shadow draft.
                 store.record_outbound_reply(
                     account_id="library",
                     reader_id="o_reader_direct",
@@ -1176,10 +1197,23 @@ class InboxProjectionTests(unittest.TestCase):
                 html_before = render_inbox(store, can_reply=True, can_ignore=True, active_view="inbox")
                 li_before = _row_li(html_before, ev_direct.seq)
                 self.assertIn("inbox-auto-reply--shadow", li_before)
+                self.assertIn(f'<details class="inbox-auto-reply-details" data-inbox-toggle-key="auto-{ev_direct.seq}">', li_before)
                 self.assertNotIn("inbox-shadow-collapsed", li_before)
+                menu, dialogs = li_before.split('<div class="inbox-operations-list">', 1)[1].split("</details>", 1)
+                self.assertNotIn("<form", menu)
+                self.assertNotIn('type="submit"', menu)
+                actions = ("reply", "ignore", "to-feedback", "to-staff", "transfer")
+                positions = []
+                for action in actions:
+                    dialog_id = f"inbox-operation-{ev_direct.seq}-{action}"
+                    positions.append(menu.index(f'aria-controls="{dialog_id}"'))
+                    dialog = dialogs.split(f'id="{dialog_id}"', 1)[1].split("</dialog>", 1)[0]
+                    self.assertIn(f'action="/dashboard/librarian/inbox/{ev_direct.seq}/{action}"', dialog)
+                    self.assertIn('type="submit"', dialog)
+                self.assertEqual(positions, sorted(positions))
                 self.assertNotIn("影子", html_before)
 
-                # Sent manual inbox reply -> shadow draft collapses by default
+                # A sent manual reply keeps the same closed disclosure.
                 store.record_outbound_reply(
                     account_id="library",
                     reader_id="o_reader_direct",
@@ -1194,15 +1228,15 @@ class InboxProjectionTests(unittest.TestCase):
                 html_replied = render_inbox(store, can_reply=True, can_ignore=True, active_view="inbox")
                 li_replied = _row_li(html_replied, ev_direct.seq)
                 self.assertIn(
-                    f'<details class="inbox-shadow-collapsed" data-shadow-collapsed="1" data-shadow-toggle-key="shadow-{ev_direct.seq}">',
+                    f'<details class="inbox-auto-reply-details" data-inbox-toggle-key="auto-{ev_direct.seq}">',
                     li_replied,
                 )
-                self.assertNotIn('class="inbox-shadow-collapsed" open', li_replied)
-                self.assertIn('<summary class="inbox-shadow-toggle">查看参考草稿（未发送）</summary>', li_replied)
+                self.assertNotIn("inbox-shadow-collapsed", li_replied)
+                self.assertIn('<summary class="badge ochre case-state inbox-reply-toggle">智能客服参考草稿</summary>', li_replied)
                 self.assertIn("携带校园卡前往总服务台挂失补办。", li_replied)
                 self.assertNotIn("影子", html_replied)
 
-                # 2) Ignored inbox message -> shadow draft collapses, restore -> expands again
+                # 2) Ignoring and restoring keep the draft available behind one disclosure.
                 now[0] += 20
                 ev_ign = store.ingest_event(
                     {
@@ -1233,8 +1267,10 @@ class InboxProjectionTests(unittest.TestCase):
                 html_ign = render_inbox(store, can_reply=True, can_ignore=True, active_view="inbox")
                 li_ign = _row_li(html_ign, ev_ign.seq)
                 self.assertIn('data-ignored="1"', li_ign)
-                self.assertIn("inbox-shadow-collapsed", li_ign)
-                self.assertIn("查看参考草稿（未发送）", li_ign)
+                self.assertIn(f'data-inbox-toggle-key="auto-{ev_ign.seq}"', li_ign)
+                self.assertIn('inbox-reply-toggle">智能客服参考草稿</summary>', li_ign)
+                self.assertIn('class="badge muted case-state">已忽略</span>', li_ign)
+                self.assertIn(f'action="/dashboard/librarian/inbox/{ev_ign.seq}/restore"', li_ign)
 
                 self.assertIsNotNone(store.restore_ignored_inbox_event(ev_ign.seq))
                 html_restored = render_inbox(store, can_reply=True, can_ignore=True, active_view="inbox")
@@ -1243,7 +1279,7 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn("inbox-auto-reply--shadow", li_restored)
                 self.assertNotIn("inbox-shadow-collapsed", li_restored)
 
-                # 3) Merged batch sibling reply collapses shared shadow draft on both messages
+                # 3) Merged batch siblings each retain the shared draft behind one disclosure.
                 now[0] += 20
                 ev_b1 = store.ingest_event(
                     {
@@ -1298,11 +1334,10 @@ class InboxProjectionTests(unittest.TestCase):
                     now_epoch=now[0] + 3,
                 )
                 html_batch = render_inbox(store, can_reply=True, active_view="inbox")
-                self.assertIn("inbox-shadow-collapsed", _row_li(html_batch, ev_b1.seq))
-                self.assertIn("inbox-shadow-collapsed", _row_li(html_batch, ev_b2.seq))
+                self.assertIn(f'data-inbox-toggle-key="auto-{ev_b1.seq}"', _row_li(html_batch, ev_b1.seq))
+                self.assertIn(f'data-inbox-toggle-key="auto-{ev_b2.seq}"', _row_li(html_batch, ev_b2.seq))
 
-                # 4) Multi-batch staff case: replying to case collapses earlier turns' shadow drafts,
-                #    but a newer follow-up message after the reply keeps its shadow draft visible.
+                # 4) Earlier and newer turns both retain their drafts behind one disclosure.
                 now[0] += 30
                 ev_c1 = store.ingest_event(
                     {
@@ -1374,7 +1409,7 @@ class InboxProjectionTests(unittest.TestCase):
                     operator_username="alice",
                     now_epoch=now[0] + 5,
                 )
-                # Reader sends a new follow-up AFTER the librarian reply -> new shadow draft stays expanded
+                # A new follow-up after the librarian reply keeps its shadow draft collapsed.
                 now[0] += 30
                 ev_c3 = store.ingest_event(
                     {
@@ -1418,10 +1453,11 @@ class InboxProjectionTests(unittest.TestCase):
                 html_case = render_inbox(store, can_reply=True, active_view="inbox")
                 li_c1 = _row_li(html_case, ev_c1.seq)
                 li_c3 = _row_li(html_case, ev_c3.seq)
-                self.assertIn("inbox-shadow-collapsed", li_c1)
-                self.assertIn("查看参考草稿（2 条未发送）", li_c1)
+                self.assertIn(f'data-inbox-toggle-key="auto-{ev_c1.seq}"', li_c1)
+                self.assertEqual(li_c1.count("inbox-auto-reply--shadow"), 2)
                 self.assertIn("inbox-auto-reply--shadow", li_c3)
-                self.assertNotIn("inbox-shadow-collapsed", li_c3)
+                self.assertIn(f'data-inbox-toggle-key="auto-{ev_c3.seq}"', li_c3)
+                self.assertNotIn("inbox-shadow-collapsed", li_c1 + li_c3)
             finally:
                 store.close()
 
