@@ -2248,7 +2248,7 @@ textarea.form-control {
 .inbox-row-actions {
   grid-column: 2;
   grid-row: 2;
-  justify-self: end;
+  place-self: start end;
   display: flex;
   gap: 4px;
 }
@@ -2390,8 +2390,17 @@ textarea.form-control {
   white-space: normal;
 }
 
-.inbox-state-group .inbox-auto-replies:has(> details[open]) {
-  flex: 1 1 min-content;
+@supports selector(details::details-content) {
+  .inbox-auto-replies:has(> details[open]),
+  .inbox-auto-reply-details[open] {
+    display: contents;
+  }
+
+  .inbox-auto-reply-details[open]::details-content {
+    order: 1;
+    flex: 0 0 100%;
+    min-width: 0;
+  }
 }
 
 .inbox-reply-toggle {
