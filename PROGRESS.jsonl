@@ -241,3 +241,4 @@
 {"date":"2026-12-13","event":"align_inbox_reply_card","change":"Align expanded draft and sent reply cards to the first badge.","browser":"Chromium 1440/390/320px: matching left edges, fixed action buttons, no horizontal overflow on open and close."}
 {"date":"2026-12-13","event":"inbox_message_draft_scope","change":"Bind draft display and adoption to the most recent matching inbound message at draft creation, including merged messages and repeated case turns. Leave delivered replies unchanged.","checks":"Inbox projection, cross-message draft adoption, pagination and synthetic Chromium disclosure."}
 {"date":"2026-12-13","event":"shadow_sender_assertion","change":"Check display name, username and department in the draft confirmation route test."}
+{"date":"2026-12-13","event":"inline_librarian_reply_mode","change":"Show reply mode next to 待办咨询 instead of a separate banner; wrap on narrow screens."}

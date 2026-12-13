@@ -2852,10 +2852,6 @@ def _librarian_reply_mode(pipeline: object) -> str:
     return "自动回复已全面开启，常见咨询将由智能客服自动回复，需人工处理的会转入下方待办。"
 
 
-def _status_banner(text: str) -> str:
-    return f'<p class="status-note" role="status">{escape_html(text)}</p>'
-
-
 _NAV_ICONS = {
     "admin": (
         '<svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" '
@@ -4625,9 +4621,9 @@ def _librarian_dashboard(
     main = (
         _compact_page_head(
             title="待办咨询",
+            subtitle=_librarian_reply_mode(pipeline),
             snapshot=snapshot,
         )
-        + _status_banner(_librarian_reply_mode(pipeline))
         + workbench
     )
     return _page_frame(
