@@ -68,12 +68,17 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         for username in ("circulation_user", "other_user", "unassigned_user"):
             response = await self.request(username, "GET", "/dashboard/librarian?view=cases")
             self.assertNotIn("private-reader-one", response.text)
-        self.assertIn("private-reader-one", (await self.request("circulation_user", "GET", "/dashboard/librarian?view=inbox")).text)
-        for path in (f"/dashboard/librarian/inbox/{self.event.seq}/history", "/dashboard/librarian/inbox-fragment", "/dashboard/flow", "/dashboard/feedback/export"):
-            self.assertIn((await self.request("department_user", "GET", path)).status_code, (403, 404))
-        payload = (await self.request("unassigned_user", "GET", "/dashboard/notifications/poll?after_id=0&after_inbound_id=0")).json()
-        self.assertNotIn("private-reader-one", str(payload))
-        self.assertEqual(payload["open_count"], 0)
+        for username in ("circulation_user", "other_user", "unassigned_user", "department_user", "admin"):
+            for path in ("/dashboard/librarian?view=inbox", "/dashboard/librarian/inbox-fragment", "/dashboard/librarian/lists-fragment?only=inbox"):
+                response = await self.request(username, "GET", path)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("private-reader-one", response.text)
+            history = (await self.request(username, "GET", f"/dashboard/librarian/inbox/{self.event.seq}/history")).json()
+            self.assertEqual(history["case"] is not None, username in ("department_user", "admin"))
+            poll = (await self.request(username, "GET", "/dashboard/notifications/poll?after_id=0&after_inbound_id=0")).json()
+            self.assertEqual(bool(poll["items"]), username in ("department_user", "admin"))
+            self.assertEqual(bool(poll["inbound_items"]), username in ("department_user", "admin"))
+        self.assertEqual((await self.request("unassigned_user", "GET", "/dashboard/flow")).status_code, 200)
         self.assertEqual((await self.request("unassigned_user", "GET", "/dashboard/account/password")).status_code, 200)
         self.assertEqual((await self.request("unassigned_user", "GET", "/dashboard/staff-feedback")).status_code, 200)
 
@@ -102,15 +107,37 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("transferred", admin.headers["location"])
         self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["department"], self.other)
 
-    async def test_circulation_reads_transferred_inbox_but_cannot_write_it(self):
+    async def test_unassigned_reply_and_feedback_do_not_mutate_transferred_case(self):
         await self.transfer("circulation_user", self.department)
-        history = await self.request("circulation_user", "GET", f"/dashboard/librarian/inbox/{self.event.seq}/history")
-        self.assertEqual(history.status_code, 200)
-        self.assertIn("private-reader-one", history.text)
-        for action, data in (("reply", {"reply_text": "must not send"}), ("ignore", {}), ("restore", {}), ("to-feedback", {}), ("to-staff", {})):
-            result = await self.request("circulation_user", "POST", f"/dashboard/librarian/inbox/{self.event.seq}/{action}", data={"view": "inbox", **data})
+        case_before = self.store.get_staff_case_with_messages(self.case.case_id)
+        sent = []
+        self.pipeline.send_text_fn = lambda reader, text: sent.append((reader, text)) or {"ok": True, "errcode": 0}
+        path = f"/dashboard/librarian/inbox/{self.event.seq}"
+        result = await self.request("unassigned_user", "POST", f"{path}/reply", data={"reply_text": "synthetic shared reply"}, headers={"accept": "application/json"})
+        self.assertEqual(result.json()["result"], "replied")
+        self.assertEqual(sent, [("reader-1", "synthetic shared reply")])
+        history = await self.request("department_user", "GET", f"{path}/history")
+        self.assertIn("synthetic shared reply", history.text)
+        for action in ("ignore", "restore", "to-staff"):
+            result = await self.request("unassigned_user", "POST", f"{path}/{action}", data={"view": "inbox"})
             self.assertEqual(result.status_code, 404, action)
-        self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["department"], self.department)
+        result = await self.request("unassigned_user", "POST", f"{path}/to-feedback", data={"view": "inbox"})
+        self.assertIn("result=inbox-to-feedback", result.headers["location"])
+        for url in ("/dashboard/librarian?view=feedback", "/dashboard/feedback/export"):
+            feedback = await self.request("other_user", "GET", url)
+            self.assertEqual(feedback.status_code, 200)
+            self.assertIn("private-reader-one", feedback.text)
+        self.assertEqual(self.store.get_staff_case_with_messages(self.case.case_id), case_before)
+
+    async def test_case_notes_follow_owner_in_shared_history(self):
+        await self.transfer("circulation_user", self.department)
+        self.store.close_staff_case(self.case.case_id, resolution_note="internal resolution", closed_by="department_user")
+        path = f"/dashboard/librarian/inbox/{self.event.seq}/history"
+        for username in ("other_user", "unassigned_user", "circulation_user", "department_user", "admin"):
+            response = await self.request(username, "GET", path)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("private-reader-one", response.text)
+            self.assertEqual("internal resolution" in response.text, username in ("department_user", "admin"))
 
     async def test_unattached_inbox_transfer_creates_one_case(self):
         event = self.store.ingest_event(
@@ -162,7 +189,8 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
     async def test_account_department_change_revokes_existing_session(self):
         response = await self.client.post("/dashboard/login", data={"username": "unassigned_user", "password": "password-123"})
         self.assertEqual(response.status_code, 303)
-        self.assertNotIn("private-reader-one", (await self.client.get("/dashboard/librarian")).text)
+        self.assertIn("private-reader-one", (await self.client.get("/dashboard/librarian?view=inbox")).text)
+        self.assertNotIn("private-reader-one", (await self.client.get("/dashboard/librarian?view=cases")).text)
         page = await self.request("admin", "GET", "/dashboard/admin/users")
         self.assertIn("采编部", page.text)
         result = await self.request("admin", "POST", "/dashboard/admin/users/unassigned_user/update", data={
@@ -179,7 +207,8 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual((await self.client.get("/dashboard/librarian")).status_code, 401)
         await self.client.post("/dashboard/login", data={"username": "unassigned_user", "password": "password-123"})
-        self.assertNotIn("private-reader-one", (await self.client.get("/dashboard/librarian")).text)
+        self.assertIn("private-reader-one", (await self.client.get("/dashboard/librarian?view=inbox")).text)
+        self.assertNotIn("private-reader-one", (await self.client.get("/dashboard/librarian?view=cases")).text)
 
     async def test_attachment_access_follows_current_owner(self):
         image = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
@@ -197,6 +226,15 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         await self.transfer("circulation_user", self.department)
         self.assertEqual((await self.request("circulation_user", "GET", path)).status_code, 404)
         self.assertEqual((await self.request("department_user", "GET", path)).content, image)
+        self.assertEqual((await self.request("unassigned_user", "GET", path)).status_code, 404)
+
+        self.store.record_outbound_reply(
+            account_id="library", reader_id="reader-1", trigger_kind="staff_case_reply",
+            trigger_ref_id=self.case.case_id, content="[图片回复]", msg_type="image",
+            delivery_mode="direct_https", status="sent", attachment_id=attachment,
+        )
+        for username in ("circulation_user", "department_user", "unassigned_user"):
+            self.assertEqual((await self.request(username, "GET", path)).content, image)
 
     async def test_case_owner_can_create_preset_draft_but_global_history_is_private(self):
         self.store.mark_staff_case_replied(self.case.case_id, "synthetic staff reply", operator_username="circulation_user")

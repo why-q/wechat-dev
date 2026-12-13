@@ -3048,11 +3048,14 @@ def _render_theme_switcher(*, theme: str, next_path: str) -> str:
     )
 
 
-def _open_case_counts(store: SupportStore | None) -> dict[str, int]:
+def _open_case_counts(
+    store: SupportStore | None, principal: DashboardPrincipal | None = None,
+) -> dict[str, int]:
     if store is None:
         return {"open_count": 0, "emergency_count": 0, "todo_count": 0}
+    department = (principal.department or "") if principal and not principal.is_admin else None
     try:
-        return store.get_open_case_counts()
+        return store.get_open_case_counts(department=department)
     except Exception:
         return {"open_count": 0, "emergency_count": 0, "todo_count": 0}
 
@@ -3144,7 +3147,7 @@ def _page_frame(
         nav_items.append(("staff_feedback", "/dashboard/staff-feedback", "馆员反馈"))
     if principal.is_admin:
         nav_items.append(("admin", "/dashboard/admin", "服务总览"))
-    if principal.is_admin or (principal.has_permission(PERM_VIEW_WORKBENCH) and principal.department == "circulation"):
+    if principal.has_permission(PERM_VIEW_WORKBENCH):
         nav_items.append(("flow", FLOW_PAGE_PATH, "分流航图"))
     if principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH):
         nav_items.append(("monitor", "/dashboard/admin/monitor", "服务监控"))
@@ -4567,9 +4570,6 @@ def _librarian_dashboard(
     can_close = principal.has_permission(PERM_CLOSE_CASE)
     can_draft = principal.has_permission(PERM_DRAFT_PRESET)
     department = None if principal.is_admin else (principal.department or "")
-    can_view_inbox = department is None or department == "circulation"
-    if not can_view_inbox:
-        view = "cases"
     analytics = store.dashboard_librarian_analytics(include_closed=show_closed, department=department)
     if focus_case is not None and not explicit_cases_page:
         raw_todo = analytics.get("open_todo")
@@ -4582,7 +4582,7 @@ def _librarian_dashboard(
                             break
                     except (TypeError, ValueError, OverflowError):
                         continue
-    inbox_total = store.count_librarian_inbox(inbox_filter=resolved_filter) if can_view_inbox else 0
+    inbox_total = store.count_librarian_inbox(inbox_filter=resolved_filter)
     analytics["inbox_count"] = inbox_total
     inbox_html = (
         render_inbox(
@@ -4602,11 +4602,11 @@ def _librarian_dashboard(
             total_count=inbox_total,
             department=department,
         )
-        if can_view_inbox and view in ("all", "inbox")
+        if view in ("all", "inbox")
         else ""
     )
     notice, notice_kind = _LIBRARIAN_RESULT_NOTICES.get(result, ("", "info"))
-    if result == "draft-created" and not can_view_inbox:
+    if result == "draft-created" and department not in (None, "circulation"):
         notice = "已生成常用模板草稿，供流通部或管理员审核。"
     snapshot = str(analytics.get("snapshot_at_utc8") or "")
 
@@ -5971,10 +5971,7 @@ def create_dashboard_router(
             if not principal.is_admin:
                 department = principal.department or ""
                 case_id = kwargs.get("source_case_id")
-                event_seq = kwargs.get("source_event_seq")
                 if case_id is not None and not store.can_access_case(case_id, department):
-                    return
-                if event_seq is not None and not store.can_access_inbox_event(event_seq, department, write=True):
                     return
             await asyncio.to_thread(_auto_scan_preset_draft_sync, **kwargs)
 
@@ -6271,8 +6268,8 @@ def create_dashboard_router(
             notice_kind=notice_kind,
         )
         open_counts = (
-            _open_case_counts(store)
-            if (principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH))
+            _open_case_counts(store, principal)
+            if principal.has_permission(PERM_VIEW_WORKBENCH)
             else None
         )
         ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
@@ -6486,10 +6483,10 @@ def create_dashboard_router(
             store.poll_service_down_notifications,
             after_check_id=after_monitor_id,
         )
-        if department is None or department == "circulation":
-            inb_payload = await asyncio.to_thread(store.poll_inbound_message_notifications, after_seq=after_inbound_id, limit=limit)
-        else:
-            inb_payload = {"latest_seq": 0, "has_more": False, "items": []}
+        inb_payload = await asyncio.to_thread(
+            store.poll_inbound_message_notifications, department=department,
+            after_seq=after_inbound_id, limit=limit,
+        )
         ann_payload = await asyncio.to_thread(
             store.poll_announcement_notifications,
             after_seq=after_announcement_seq,
@@ -6635,27 +6632,27 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        if not principal.is_admin and principal.department != "circulation":
-            return _plain_error(404, "not found")
         if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
             return JSONResponse(
                 {"error": "invalid_event_seq"},
                 status_code=400,
                 headers=_SECURITY_HEADERS,
             )
-        raw_history = await asyncio.to_thread(store.get_inbox_message_history, event_seq)
+        raw_history = await asyncio.to_thread(
+            store.get_inbox_message_history, event_seq,
+            department=None if principal.is_admin else (principal.department or ""),
+        )
         if raw_history is None:
             return JSONResponse(
                 {"error": "not_found"},
                 status_code=404,
                 headers=_SECURITY_HEADERS,
             )
-        can_write = principal.is_admin or store.can_access_inbox_event(event_seq, principal.department or "", write=True)
         return JSONResponse(
             format_inbox_history_payload(
                 raw_history,
-                can_reply=can_write and principal.has_permission(PERM_REPLY_READER),
-                can_draft_preset=can_write and principal.has_permission(PERM_DRAFT_PRESET),
+                can_reply=principal.has_permission(PERM_REPLY_READER),
+                can_draft_preset=principal.has_permission(PERM_DRAFT_PRESET),
             ),
             headers=_SECURITY_HEADERS,
         )
@@ -6671,8 +6668,6 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        if not principal.is_admin and principal.department != "circulation":
-            return _plain_error(403, "permission denied")
 
         before_values = request.query_params.getlist("before")
         if len(before_values) > 1:
@@ -6755,9 +6750,6 @@ def create_dashboard_router(
         can_draft = principal.has_permission(PERM_DRAFT_PRESET)
         quick_templates = _inbox_quick_templates(request, store) if only != "queue" else ()
         department = None if principal.is_admin else (principal.department or "")
-        can_view_inbox = department is None or department == "circulation"
-        if not can_view_inbox:
-            active_view = "cases"
 
         def _build_payload() -> dict[str, Any]:
             queue_html = ""
@@ -6799,7 +6791,7 @@ def create_dashboard_router(
                     can_draft_preset=can_draft,
                     department=department,
                 )
-            if only != "queue" and can_view_inbox:
+            if only != "queue":
                 inbox_html = render_inbox(
                     store,
                     before=before,
@@ -7441,8 +7433,6 @@ def create_dashboard_router(
             target = store.get_inbox_event_target(event_seq)
             if target is None:
                 return _reply_result("not-found")
-            if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
-                return _plain_error(404, "not found")
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
             if not quota.get("can_reply"):
                 return _reply_result("quota-blocked")
@@ -7458,9 +7448,7 @@ def create_dashboard_router(
                     message_override=f"本次回复需要消耗 {needed_quota} 条回复额度，当前仅剩 {remaining} 条，请减少图片数量或分开发送。",
                 )
 
-            linked_case_id: int | None = (
-                int(target["staff_case_id"]) if target.get("staff_case_id") else None
-            )
+            linked_case_id = target["staff_case_id"] if principal.is_admin or target["department"] == principal.department else None
 
             if has_images:
                 delivery = await pipeline.deliver_staff_multimodal_reply(
@@ -7500,7 +7488,7 @@ def create_dashboard_router(
                                 attachment_id=img_res.get("attachment_id"),
                             )
                 if int(delivery.get("sent_count", 0) or 0) > 0 or delivery.get("ok"):
-                    store.clear_inbox_event_ignored(event_seq, expected_department=None if principal.is_admin else (principal.department or ""))
+                    store.clear_inbox_event_ignored(event_seq)
                 if delivery.get("partial_sent"):
                     sent_n = int(delivery.get("sent_count", 0))
                     exp_n = int(delivery.get("expected_count", needed_quota))
@@ -7530,7 +7518,7 @@ def create_dashboard_router(
                         operator_username=principal.username,
                         expected_department=None if principal.is_admin else (principal.department or ""),
                     )
-                store.clear_inbox_event_ignored(event_seq, expected_department=None if principal.is_admin else (principal.department or ""))
+                store.clear_inbox_event_ignored(event_seq)
             pending_campus = _reply_needs_campus_confirmation(store, linked_case_id)
 
         will_scan_preset = (
@@ -7611,8 +7599,6 @@ def create_dashboard_router(
             return _redirect_librarian("not-found", **redir_kw)
 
         async with pipeline.reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
-            if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
-                return _plain_error(404, "not found")
             fresh = store.get_inbox_shadow_reply_target(event_seq, reply_id)
             if fresh is None:
                 return _redirect_librarian("not-found", **redir_kw)
@@ -7642,7 +7628,7 @@ def create_dashboard_router(
             )
             if not delivery.get("ok"):
                 return _redirect_librarian("send-failed", **redir_kw)
-            store.clear_inbox_event_ignored(event_seq, expected_department=None if principal.is_admin else (principal.department or ""))
+            store.clear_inbox_event_ignored(event_seq)
 
         return _redirect_librarian("shadow-sent", **redir_kw)
 
@@ -7960,13 +7946,10 @@ def create_dashboard_router(
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
         async with request.app.state.support_pipeline.reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
-            if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
-                return _plain_error(404, "not found")
             converted = await asyncio.to_thread(
                 store.convert_inbound_event_to_feedback,
                 event_seq,
                 operator_username=principal.username,
-                expected_department=None if principal.is_admin else (principal.department or ""),
             )
             if converted is None:
                 return _redirect_librarian("not-found", **redir_kw)
@@ -8525,8 +8508,6 @@ def create_dashboard_router(
         principal, error = await _auth(request, any_permissions=(PERM_VIEW_WORKBENCH,))
         if error is not None or principal is None:
             return error or _plain_error(403, "permission denied")
-        if not principal.is_admin and principal.department != "circulation":
-            return _plain_error(403, "permission denied")
         if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
             return _plain_error(403, "same-origin request required")
         store = _store_from_request(request)
@@ -8538,7 +8519,10 @@ def create_dashboard_router(
         now_epoch = store.now()
 
         def _fetch_and_format() -> tuple[bytes, str, int, bool]:
-            items, truncated = store.export_feedbacks(limit=DEFAULT_FEEDBACK_EXPORT_LIMIT)
+            items, truncated = store.export_feedbacks(
+                limit=DEFAULT_FEEDBACK_EXPORT_LIMIT,
+                include_notes=principal.is_admin or principal.department == "circulation",
+            )
             body, media = _format_feedback_export(
                 items,
                 fmt=fmt,
@@ -8578,8 +8562,6 @@ def create_dashboard_router(
         principal, error = await _auth(request, any_permissions=(PERM_VIEW_WORKBENCH,))
         if error is not None or principal is None:
             return error or _plain_error(403, "permission denied")
-        if not principal.is_admin and principal.department != "circulation":
-            return _plain_error(403, "permission denied")
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
@@ -8587,6 +8569,7 @@ def create_dashboard_router(
             store.list_flow_events,
             limit=24,
             include_content=True,
+            department=None if principal.is_admin else (principal.department or ""),
         )
         flow_payload = build_flow_feed_payload(raw_flow)
         snapshot = str(flow_payload.get("snapshot_at_utc8") or "")
@@ -8613,7 +8596,7 @@ def create_dashboard_router(
                 extra_css=FLOW_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default=FLOW_PAGE_PATH),
-                open_case_counts=_open_case_counts(store),
+                open_case_counts=_open_case_counts(store, principal),
                 staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
@@ -8631,8 +8614,6 @@ def create_dashboard_router(
         principal, error = await _auth(request, any_permissions=(PERM_VIEW_WORKBENCH,))
         if error is not None or principal is None:
             return error or _plain_error(403, "permission denied")
-        if not principal.is_admin and principal.department != "circulation":
-            return _plain_error(403, "permission denied")
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
@@ -8646,6 +8627,7 @@ def create_dashboard_router(
             after_run_id=after_run_id,
             limit=limit,
             include_content=True,
+            department=None if principal.is_admin else (principal.department or ""),
         )
         return JSONResponse(
             build_flow_feed_payload(raw_flow),
@@ -11079,7 +11061,7 @@ def create_dashboard_router(
                 extra_css=MONITOR_EXTRA_CSS,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/monitor"),
-                open_case_counts=_open_case_counts(store_for_monitor),
+                open_case_counts=_open_case_counts(store_for_monitor, principal),
                 staff_feedback_badge_count=_staff_feedback_badge_count(principal, store_for_monitor),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
@@ -11850,7 +11832,7 @@ def create_dashboard_router(
                 footer="公告板",
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/announcements"),
-                open_case_counts=_open_case_counts(store),
+                open_case_counts=_open_case_counts(store, principal),
                 staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
@@ -12159,8 +12141,8 @@ def create_dashboard_router(
             request, principal, store
         )
         open_counts = (
-            _open_case_counts(store)
-            if (principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH))
+            _open_case_counts(store, principal)
+            if principal.has_permission(PERM_VIEW_WORKBENCH)
             else None
         )
         page_title = "馆员反馈" if principal.is_admin else "问题反馈"
@@ -12995,7 +12977,7 @@ def create_dashboard_router(
                 extra_css=extra_css,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/presets"),
-                open_case_counts=_open_case_counts(store),
+                open_case_counts=_open_case_counts(store, principal),
                 staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,

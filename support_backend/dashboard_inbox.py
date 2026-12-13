@@ -966,6 +966,7 @@ def _render_inbox_remediation_controls(
     row: Mapping[str, object],
     *,
     can_manage: bool,
+    can_escalate: bool,
     can_reply: bool,
     is_text_eligible: bool,
     active_view: str,
@@ -1011,7 +1012,7 @@ def _render_inbox_remediation_controls(
             f'{state_inputs}<p class="panel-note">将这条私信收录到「意见反馈」。</p>{receipt_html}'
             '<button class="button button--xs" type="submit">确认转入</button></form>',
         ))
-    if case_id <= 0:
+    if can_escalate and case_id <= 0:
         parts.append(_inbox_operation(
             seq, "to-staff", "转人工工单",
             f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-staff">'
@@ -1086,8 +1087,6 @@ def render_inbox(
     total_count: int | None = None,
 ) -> str:
     """Render retained reader DMs compactly on one line, with pagination and optional 48h direct reply controls."""
-    if department not in (None, "circulation"):
-        return ""
     view = active_view if active_view in _VALID_VIEWS else "all"
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_size = normalize_page_size(page_size)
@@ -1159,7 +1158,6 @@ def render_inbox(
     items: list[str] = []
     for row in page_rows:
         row_can_manage = can_ignore and store.can_access_inbox_event(int(row["seq"]), department, write=True)
-        row_can_reply = can_reply and store.can_access_inbox_event(int(row["seq"]), department, write=True)
         raw_content = str(row["content"] or "").strip()
         content = raw_content
         msg_type = str(row["msg_type"] or "").strip().lower()
@@ -1216,7 +1214,7 @@ def render_inbox(
         state_html = _render_inbox_state(row)
         auto_replies_html, has_sent_reply = _render_auto_replies(
             row,
-            can_reply=row_can_reply,
+            can_reply=can_reply,
             active_view=view,
             show_closed=show_closed,
             inbox_filter=resolved_filter,
@@ -1234,7 +1232,7 @@ def render_inbox(
             active_view=view, show_closed=show_closed, inbox_filter=resolved_filter,
             page_size=safe_size, inbox_page=current_page, cases_page=cases_page, closed_page=closed_page,
         )
-        if row_can_reply:
+        if can_reply:
             actions.append(_render_inbox_reply_control(
                 row, can_draft_preset=can_draft_preset, quick_templates=quick_templates, **action_state,
             ))
@@ -1250,7 +1248,7 @@ def render_inbox(
         if is_text_eligible and feedback_id > 0:
             state_html += f'<span class="badge good">已入反馈 #{feedback_id}</span>'
         actions.extend(_render_inbox_remediation_controls(
-            row, can_manage=row_can_manage, can_reply=row_can_reply,
+            row, can_manage=can_ignore, can_escalate=row_can_manage, can_reply=can_reply,
             is_text_eligible=is_text_eligible, **action_state,
         ))
 

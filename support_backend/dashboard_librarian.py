@@ -235,7 +235,6 @@ def _render_view_tabs(
     hide_auto_replied: bool = False,
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
-    department: str | None = None,
 ) -> str:
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     tabs: list[tuple[str, str, str, int | None]] = [
@@ -246,10 +245,6 @@ def _render_view_tabs(
     ]
     links: list[str] = []
     for key, href, label, count in tabs:
-        disabled = department not in (None, "circulation") and key in ("feedback", "inbox")
-        if disabled:
-            links.append(f'<span class="view-tab" aria-disabled="true">{escape_html(label)}</span>')
-            continue
         current = ' aria-current="page"' if active_view == key else ""
         count_html = f' <span class="view-tab-count">{count}</span>' if count is not None else ""
         links.append(f'<a href="{href}"{current}>{escape_html(label)}{count_html}</a>')
@@ -1672,8 +1667,6 @@ def render_librarian_workbench(
     - ``render_hbar_fn(items, *, aria_label="", show_stack_bar=True) -> str``
     """
     view = active_view if active_view in _VALID_VIEWS else "all"
-    if department not in (None, "circulation") and view in ("feedback", "inbox"):
-        view = "cases"
     data = analytics if isinstance(analytics, Mapping) else {}
 
     raw_emergency = data.get("open_emergency")
@@ -1755,8 +1748,8 @@ def render_librarian_workbench(
     hbar_fn = render_hbar_fn or _default_hbar
 
     show_cases = view in ("all", "cases")
-    show_feedback = department in (None, "circulation") and view in ("all", "feedback")
-    show_inbox = department in (None, "circulation") and view in ("all", "inbox")
+    show_feedback = view in ("all", "feedback")
+    show_inbox = view in ("all", "inbox")
 
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_page_size = normalize_page_size(page_size)
@@ -1828,7 +1821,6 @@ def render_librarian_workbench(
             show_closed=show_closed,
             inbox_filter=resolved_filter,
             page_size=safe_page_size,
-            department=department,
         )
         + _render_page_size_control(
             active_view=view,

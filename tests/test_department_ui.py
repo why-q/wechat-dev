@@ -24,17 +24,15 @@ class DepartmentUITests(unittest.TestCase):
         case = self.store.create_campus_case(account_id="library", reader_id="reader", summary="馆内太热")
         self.store.transfer_staff_case(case.case_id, expected_department="circulation", target_department="technology", actor="alice", reason="需要检查")
         analytics = self.store.dashboard_librarian_analytics(department="technology")
-        html = render_librarian_workbench(analytics, inbox_html="secret inbox", department="technology")
+        html = render_librarian_workbench(analytics, inbox_html="shared inbox", department="technology")
         self.assertIn("校区待确认", html)
         self.assertIn("退回流通部", html)
         self.assertIn("内部流转记录", html)
         self.assertIn("需要检查", html)
         self.assertIn('name="reason" maxlength="500" required', html)
-        self.assertNotIn("secret inbox", html)
-        self.assertIn('aria-disabled="true"', html)
-        self.assertNotIn('id="inbox"', html)
-        self.assertNotIn('id="feedback"', html)
-        self.assertNotIn("dashboard-grid--workbench", html)
+        self.assertIn("shared inbox", html)
+        self.assertIn('id="inbox"', html)
+        self.assertIn('id="feedback"', html)
 
         cases = render_librarian_workbench(
             analytics, inbox_html="secret inbox", department="technology", active_view="cases"
@@ -43,7 +41,7 @@ class DepartmentUITests(unittest.TestCase):
         self.assertNotIn("dashboard-grid--workbench", cases)
         self.assertNotIn("secret inbox", cases)
 
-    def test_inbox_shows_transferred_event_without_write_controls(self):
+    def test_inbox_shows_transferred_event_with_shared_reply_only(self):
         event = self.store.ingest_event(
             {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "22", "content": "原始私信"},
             FilterDecision(category="question", reason="question", normalized_text="原始私信"),
@@ -53,7 +51,8 @@ class DepartmentUITests(unittest.TestCase):
         self.assertIn("原始私信", html)
         self.assertNotIn(f"/inbox/{event.seq}/transfer", html)
         self.assertNotIn(f"/inbox/{event.seq}/ignore", html)
-        self.assertNotIn(f"/inbox/{event.seq}/reply", html)
+        self.assertIn(f"/inbox/{event.seq}/reply", html)
+        self.assertIn(f"/inbox/{event.seq}/to-feedback", html)
 
     def test_admin_can_assign_any_fixed_department(self):
         html = render_admin_users_page([{"username": "alice", "department": "technology"}], current_username="admin")
@@ -74,14 +73,13 @@ class DepartmentUITests(unittest.TestCase):
         self.assertIn('id="case-1"', render_librarian_emergency_banners(analytics, department="circulation"))
         self.assertNotIn('id="case-1"', render_librarian_queue_panel(analytics, department="circulation"))
 
-    def test_feedback_remains_available_to_circulation_only(self):
+    def test_feedback_remains_available_to_unassigned_members(self):
         self.store.ingest_event(
             {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "feedback", "content": "建议延长开放时间"},
             FilterDecision(category="feedback", reason="feedback", normalized_text="建议延长开放时间"),
         )
         circulation = self.store.dashboard_librarian_analytics(department="circulation")
-        other = self.store.dashboard_librarian_analytics(department="technology")
+        unassigned = self.store.dashboard_librarian_analytics(department="")
         self.assertIn("建议延长开放时间", str(circulation))
-        self.assertNotIn("建议延长开放时间", str(other))
-        html = render_librarian_workbench(circulation, inbox_html="", department="circulation", active_view="feedback")
+        html = render_librarian_workbench(unassigned, inbox_html="", department="", active_view="feedback")
         self.assertIn("建议延长开放时间", html)

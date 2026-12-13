@@ -3882,24 +3882,18 @@ class SupportStore:
                 "restored_case_id": restored_case_id,
             }
 
-    def clear_inbox_event_ignored(self, event_seq: int, *, expected_department: str | None = None) -> bool:
-        """Clear ignored flag on a single inbox event (e.g. when staff replies directly)."""
+    def clear_inbox_event_ignored(self, event_seq: int) -> bool:
+        """Clear only the inbox flag after replying; leave any linked case untouched."""
         with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            if expected_department is not None and not self.can_access_inbox_event(
-                event_seq, expected_department, write=True
-            ):
-                return False
-            with self._conn:
-                cur = self._conn.execute(
-                    """
-                    UPDATE inbound_events
-                    SET ignored_at_epoch = NULL, ignored_by = ''
-                    WHERE seq = ? AND ignored_at_epoch IS NOT NULL
-                    """,
-                    (int(event_seq),),
-                )
-            return int(cur.rowcount or 0) > 0
+            cur = self._conn.execute(
+                """
+                UPDATE inbound_events
+                SET ignored_at_epoch = NULL, ignored_by = ''
+                WHERE seq = ? AND ignored_at_epoch IS NOT NULL
+                """,
+                (int(event_seq),),
+            )
+            return cur.rowcount > 0
 
     def close_staff_case(
         self,
@@ -4647,7 +4641,9 @@ class SupportStore:
                 backward[best_bid] = orig_bid
         return forward, backward, clarify_by_orig_batch
 
-    def get_inbox_message_history(self, event_seq: int) -> dict[str, Any] | None:
+    def get_inbox_message_history(
+        self, event_seq: int, *, department: str | None = None,
+    ) -> dict[str, Any] | None:
         """Return sanitized chronological topic history for one retained inbox message.
 
         Includes messages/replies connected by case, clarification chain, or merged
@@ -4926,7 +4922,7 @@ class SupportStore:
                 c_ph = ",".join("?" for _ in c_list)
                 for scrow in self._conn.execute(
                     f"""
-                    SELECT case_id, case_kind, status, closed_by, resolution_note
+                    SELECT case_id, case_kind, status, closed_by, resolution_note, department
                     FROM staff_cases
                     WHERE account_id = ? AND reader_id = ? AND case_id IN ({c_ph})
                     ORDER BY case_id ASC
@@ -4940,6 +4936,7 @@ class SupportStore:
                         "status": str(scrow["status"] or "open"),
                         "closed_by": str(scrow["closed_by"] or ""),
                         "resolution_note": str(scrow["resolution_note"] or ""),
+                        "department": str(scrow["department"]),
                     }
                 primary_cid = (
                     int(target["staff_case_id"])
@@ -4947,7 +4944,9 @@ class SupportStore:
                     else (max(case_rows_by_id) if case_rows_by_id else None)
                 )
                 if primary_cid is not None:
-                    case_info = dict(case_rows_by_id[primary_cid])
+                    primary_case = case_rows_by_id[primary_cid]
+                    if department is None or primary_case["department"] == department:
+                        case_info = {key: value for key, value in primary_case.items() if key != "department"}
 
                 if case_rows_by_id:
                     valid_cids = sorted(case_rows_by_id)
@@ -5246,7 +5245,10 @@ class SupportStore:
                 if matched_outbound:
                     continue
                 cid = int(mrow["case_id"])
-                c_meta = case_rows_by_id.get(cid, {})
+                c_meta = case_rows_by_id[cid]
+                # A case-only staff entry may be an internal note, even on an older ticket.
+                if department is not None and c_meta["department"] != department:
+                    continue
                 is_close_note = (
                     str(c_meta.get("status") or "") == "closed"
                     and str(c_meta.get("resolution_note") or "").strip() == content
@@ -6112,18 +6114,20 @@ class SupportStore:
         self,
         *,
         limit: int = DEFAULT_FEEDBACK_EXPORT_LIMIT,
+        include_notes: bool = True,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Export sanitized reader feedbacks (strictly omitting reader_id and account_id)."""
         bounded = max(1, min(int(limit), DEFAULT_FEEDBACK_EXPORT_LIMIT))
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT feedback_id, created_at_epoch, created_at_utc, content, status, staff_note
+                SELECT feedback_id, created_at_epoch, created_at_utc, content, status,
+                       CASE WHEN ? THEN staff_note ELSE '' END AS staff_note
                 FROM feedback_records
                 ORDER BY feedback_id DESC
                 LIMIT ?
                 """,
-                (bounded + 1,),
+                (include_notes, bounded + 1),
             ).fetchall()
             truncated = len(rows) > bounded
             if truncated:
@@ -6751,6 +6755,7 @@ class SupportStore:
         limit: int = 24,
         now_epoch: float | None = None,
         include_content: bool = True,
+        department: str | None = None,
     ) -> dict[str, Any]:
         """Return sanitized recent or incremental inbound routing records for the live flow radar.
 
@@ -7019,9 +7024,9 @@ class SupportStore:
                     f"""
                     SELECT case_id, case_kind, status, summary
                     FROM staff_cases
-                    WHERE case_id IN ({cph})
+                    WHERE case_id IN ({cph}) AND (? IS NULL OR department = ?)
                     """,
-                    sorted_cases,
+                    (*sorted_cases, department, department),
                 ).fetchall():
                     cases_by_id[int(crow["case_id"])] = {
                         "case_kind": str(crow["case_kind"] or ""),
@@ -7218,7 +7223,7 @@ class SupportStore:
                         "section_title": t_info["section_title"] if t_info is not None else "",
                         "learned_rule_id": t_info["learned_rule_id"] if t_info is not None else None,
                         "clarified_already": t_info["clarified_already"] if t_info is not None else False,
-                        "staff_case_id": case_id,
+                        "staff_case_id": case_id if case_info is not None else None,
                         "case_kind": case_info["case_kind"] if case_info is not None else "",
                         "case_status": case_info["status"] if case_info is not None else "",
                         "case_summary": truncate_notification_text(case_info["summary"], limit=80)
@@ -7425,16 +7430,11 @@ class SupportStore:
         seq: int,
         *,
         operator_username: str = "",
-        expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Convert an inbound text event into a `feedback_records` row idempotently (no PII returned)."""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            if expected_department is not None and not self.can_access_inbox_event(
-                seq, expected_department, write=True
-            ):
-                return None
             row = self._conn.execute(
                 """
                 SELECT seq, account_id, reader_id, msg_type, content, filter_category, feedback_id, batch_id
@@ -8162,15 +8162,13 @@ class SupportStore:
                     }
                 )
 
-            feedback_rows = []
-            feedback_total = 0
-            if department in (None, "circulation"):
-                feedback_total_row = self._conn.execute("SELECT COUNT(*) FROM feedback_records").fetchone()
-                feedback_total = int(feedback_total_row[0]) if feedback_total_row is not None else 0
-                feedback_rows = self._conn.execute(
-                    """SELECT feedback_id, created_at_epoch, content, status, staff_note
-                       FROM feedback_records ORDER BY feedback_id DESC LIMIT 20"""
-                ).fetchall()
+            feedback_total = int(self._conn.execute("SELECT COUNT(*) FROM feedback_records").fetchone()[0])
+            feedback_rows = self._conn.execute(
+                """SELECT feedback_id, created_at_epoch, content, status,
+                          CASE WHEN ? THEN staff_note ELSE '' END AS staff_note
+                   FROM feedback_records ORDER BY feedback_id DESC LIMIT 20""",
+                (department in (None, "circulation"),),
+            ).fetchall()
             recent_feedbacks = [
                 {
                     "feedback_id": int(row["feedback_id"]),
@@ -8845,9 +8843,9 @@ class SupportStore:
                 "SELECT 1 FROM inbound_events WHERE seq = ? AND reader_id <> '' AND event = '' AND LOWER(msg_type) <> 'event'",
                 (event_seq,),
             ).fetchone()
-            if event is None or department == "":
+            if event is None:
                 return False
-            if department is None or department == "circulation" and not write:
+            if not write or department is None:
                 return True
             ids = self._event_case_ids_locked(event_seq)
             if not ids:
@@ -8859,11 +8857,16 @@ class SupportStore:
             row = self._conn.execute(
                 "SELECT case_id, event_seq, direction FROM media_attachments WHERE attachment_id = ?", (attachment_id,)
             ).fetchone()
-            if row is None or department == "":
+            if row is None:
                 return False
-            if department is None:
+            if department is None or (row["event_seq"] is not None and row["direction"] == "inbound"):
                 return True
-            if department == "circulation" and row["event_seq"] is not None and row["direction"] == "inbound":
+            if self._conn.execute(
+                """SELECT 1 FROM outbound_replies
+                   WHERE attachment_id = ? AND trigger_kind IN ('staff_dashboard_reply', 'staff_case_reply')
+                     AND status IN ('sent', 'failed') LIMIT 1""",
+                (attachment_id,),
+            ).fetchone() is not None:
                 return True
             case_ids = {int(item["case_id"]) for item in self._conn.execute(
                 "SELECT case_id FROM staff_case_messages WHERE attachment_id = ?", (attachment_id,)
@@ -10010,7 +10013,7 @@ class SupportStore:
             },
         }
 
-    def get_open_case_counts(self) -> dict[str, int]:
+    def get_open_case_counts(self, *, department: str | None = None) -> dict[str, int]:
         """Return lightweight counts of currently open manual-reply cases (zero PII)."""
         with self._lock:
             row = self._conn.execute(
@@ -10019,8 +10022,9 @@ class SupportStore:
                     COUNT(*) AS open_total,
                     COALESCE(SUM(CASE WHEN case_kind = 'emergency' THEN 1 ELSE 0 END), 0) AS open_emergency
                 FROM staff_cases
-                WHERE status = 'open'
-                """
+                WHERE status = 'open' AND (? IS NULL OR department = ?)
+                """,
+                (department, department),
             ).fetchone()
             total = int(row["open_total"]) if row is not None else 0
             emergency = int(row["open_emergency"]) if row is not None else 0
@@ -10227,6 +10231,7 @@ class SupportStore:
     def poll_inbound_message_notifications(
         self,
         *,
+        department: str | None = None,
         after_seq: int | None = None,
         limit: int = 20,
         now_epoch: float | None = None,
@@ -10249,6 +10254,16 @@ class SupportStore:
             if self.retention_seconds > 0:
                 base_clauses.append("ie.received_at_epoch >= ?")
                 base_params.append(now_val - self.retention_seconds)
+            if department is not None:
+                base_clauses.append(
+                    """COALESCE((SELECT c.department FROM staff_cases c
+                       WHERE c.case_id = COALESCE(ie.staff_case_id,
+                           (SELECT mb.staff_case_id FROM merge_batches mb WHERE mb.batch_id = ie.batch_id),
+                           (SELECT m.case_id FROM staff_case_messages m WHERE m.event_seq = ie.seq ORDER BY m.item_id DESC LIMIT 1),
+                           (SELECT sc.case_id FROM staff_cases sc WHERE sc.source_event_seq = ie.seq ORDER BY sc.case_id DESC LIMIT 1)
+                       )), 'circulation') = ?"""
+                )
+                base_params.append(department)
             where_base = " AND ".join(base_clauses)
 
             latest_row = self._conn.execute(
