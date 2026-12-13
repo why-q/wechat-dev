@@ -1922,10 +1922,10 @@ function flushDownload() {
                 # Next poll sees no new alerts
                 self.assertEqual(store.poll_service_down_notifications(after_check_id=cur)["items"], [])
 
-                # Pagination test: 5 distinct alertable transitions interleaved with suppressed downs, limit=2
+                # Paginate five ongoing outages interleaved with suppressed downs, limit=2.
                 burst = []
-                for round_i in range(5):
-                    burst.append({"service_key": "cloud_hosting", "status": "ok", "summary": "ok"})
+                service_keys = ("cloud_hosting", "sqlite_store", "decision_api", "rag_embedding_api", "rag_index")
+                for round_i, service_key in enumerate(service_keys):
                     burst.append({
                         "service_key": "rag_llm_api",
                         "status": "down",
@@ -1934,18 +1934,18 @@ function flushDownload() {
                         "detail": {"has_fallback": True},
                     })
                     burst.append({
-                        "service_key": "cloud_hosting",
+                        "service_key": service_key,
                         "status": "down",
                         "error_code": f"outage_{round_i}",
                         "summary": f"outage #{round_i}",
                     })
                     burst.append({
-                        "service_key": "cloud_hosting",
+                        "service_key": service_key,
                         "status": "down",
                         "error_code": f"outage_{round_i}_dup",
                         "summary": "consecutive down",
                     })
-                burst.append({"service_key": "sqlite_store", "status": "ok", "summary": "trailing ok"})
+                burst.append({"service_key": "wechat_api", "status": "ok", "summary": "trailing ok"})
                 saved_burst = store.record_service_health_checks(burst)
                 global_max = saved_burst[-1].check_id
 
@@ -1973,6 +1973,27 @@ function flushDownload() {
                 self.assertEqual(collected, [f"outage_{i}" for i in range(5)])
             finally:
                 store.close()
+
+    def test_monitor_poll_skips_outages_that_ended_before_delivery(self) -> None:
+        rows = self.store.record_service_health_checks([
+            {"service_key": "wechat_api", "status": "ok"},
+            {"service_key": "wechat_api", "status": "down", "error_code": "timeout"},
+            {"service_key": "decision_api", "status": "down", "error_code": "timeout"},
+            {"service_key": "rag_llm_api", "status": "down", "error_code": "http_503"},
+            {"service_key": "wechat_api", "status": "ok"},
+            {"service_key": "decision_api", "status": "degraded"},
+            {"service_key": "rag_llm_api", "status": "down", "detail": {"has_fallback": True}},
+        ])
+        response = self.client.request(
+            "GET",
+            f"/dashboard/notifications/poll?after_id=0&after_monitor_id={rows[0].check_id}",
+            headers={"authorization": _basic_auth("admin", "admin-test-password")},
+        )
+        self.assertEqual(response.status_code, 200)
+        body = json.loads(response.text)
+        self.assertEqual(body["monitor_alerts"], [])
+        self.assertEqual(body["monitor_latest_id"], rows[-1].check_id)
+        self.assertFalse(body["monitor_has_more"])
 
     def test_monitor_cursor_endpoint_and_client_js_pagination_and_no_rewind(self) -> None:
         import shutil
@@ -2203,7 +2224,6 @@ function runMonScenario(initialMon, responses, onFetch) {
                 self.assertEqual(
                     [(it["service_key"], it["error_code"]) for it in res["items"]],
                     [
-                        ("cloud_hosting", "ch_1"),
                         ("wechat_api", "wx_1"),
                         ("cloud_hosting", "ch_2"),
                         ("relay_pipeline", "rp_2"),

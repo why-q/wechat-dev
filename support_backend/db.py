@@ -10444,8 +10444,7 @@ class SupportStore:
 
         - Only `status = 'down'` emits alerts; `degraded` / `ok` / `unconfigured` never notify.
         - Checks with `detail.has_fallback == True` are skipped (fallback covers the outage).
-        - Consecutive uncovered `down` checks for the same `service_key` are deduplicated so each
-          uncovered outage notifies once on transition into `down` without fallback.
+        - Only an ongoing uncovered outage can notify, once at the start of its streak.
         """
         clamped_limit = max(1, min(20, int(limit)))
         service_names = {
@@ -10470,6 +10469,7 @@ class SupportStore:
                 scan_cursor = max(0, int(after_check_id))
                 batch_size = 500
                 prev_uncovered_down: dict[str, bool] = {}
+                active_alerts: dict[str, sqlite3.Row] = {}
                 while scan_cursor < latest_check_id:
                     rows = self._conn.execute(
                         """
@@ -10497,10 +10497,11 @@ class SupportStore:
                         scan_cursor = check_id
                         service_key = str(row["service_key"] or "").strip()
                         is_uncovered_down = self._is_uncovered_down(row["status"], row["detail_json"])
+                        if not is_uncovered_down:
+                            prev_uncovered_down[service_key] = False
+                            active_alerts.pop(service_key, None)
+                            continue
                         if service_key not in prev_uncovered_down:
-                            if not is_uncovered_down:
-                                prev_uncovered_down[service_key] = False
-                                continue
                             # Seed prior alertable state once per service_key to avoid per-row O(N^2) lookups.
                             prev_row = self._conn.execute(
                                 """
@@ -10517,34 +10518,36 @@ class SupportStore:
                                 if prev_row is not None
                                 else False
                             )
-                        was_uncovered_down = prev_uncovered_down[service_key]
-                        prev_uncovered_down[service_key] = is_uncovered_down
-                        if not is_uncovered_down or was_uncovered_down:
-                            continue
-                        if len(items) >= clamped_limit:
-                            has_more = True
-                            break
-                        checked_dt = _epoch_to_utc8(float(row["checked_at_epoch"]))
-                        svc_name = service_names.get(service_key, service_key or "未知服务")
-                        summary = truncate_notification_text(
-                            str(row["summary"] or row["error_code"] or f"{svc_name} 不可用"),
-                            limit=120,
-                        )
-                        items.append(
-                            {
-                                "check_id": check_id,
-                                "service_key": service_key,
-                                "service_name": svc_name,
-                                "error_code": str(row["error_code"] or ""),
-                                "summary": summary,
-                                "checked_hm": checked_dt.strftime("%H:%M"),
-                                "checked_at_utc": str(row["checked_at_utc"] or ""),
-                                "target_url": "/dashboard/admin/monitor",
-                            }
-                        )
-                    if has_more or len(rows) < batch_size:
+                        if not prev_uncovered_down[service_key]:
+                            active_alerts[service_key] = row
+                            prev_uncovered_down[service_key] = True
+                    if len(rows) < batch_size:
                         break
-                if has_more and items:
+
+                # Paginate only after later checks have had a chance to cancel stale alerts.
+                has_more = len(active_alerts) > clamped_limit
+                for service_key, row in active_alerts.items():
+                    if len(items) == clamped_limit:
+                        break
+                    checked_dt = _epoch_to_utc8(float(row["checked_at_epoch"]))
+                    svc_name = service_names.get(service_key, service_key or "未知服务")
+                    summary = truncate_notification_text(
+                        str(row["summary"] or row["error_code"] or f"{svc_name} 不可用"),
+                        limit=120,
+                    )
+                    items.append(
+                        {
+                            "check_id": int(row["check_id"]),
+                            "service_key": service_key,
+                            "service_name": svc_name,
+                            "error_code": str(row["error_code"] or ""),
+                            "summary": summary,
+                            "checked_hm": checked_dt.strftime("%H:%M"),
+                            "checked_at_utc": str(row["checked_at_utc"] or ""),
+                            "target_url": "/dashboard/admin/monitor",
+                        }
+                    )
+                if has_more:
                     latest_check_id = items[-1]["check_id"]
 
         return {
