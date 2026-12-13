@@ -377,7 +377,7 @@ def format_inbox_history_payload(
                 attachment = None
             elif filter_reason == "wechat_unsupported_placeholder" or is_wechat_unsupported_placeholder(content):
                 sub_label = "表情包或暂不支持"
-                badge_tone = "muted"
+                badge_tone = "special"
                 content = WECHAT_UNSUPPORTED_FRIENDLY_TEXT
             elif cat == "emergency":
                 sub_label = "紧急消息"
@@ -386,16 +386,16 @@ def format_inbox_history_payload(
                     content = "[紧急消息]"
             elif mtype == "image" and attachment:
                 sub_label = "图片消息"
-                badge_tone = "muted"
+                badge_tone = "special"
                 content = content or "[图片消息]"
             elif link_meta:
                 sub_label = "链接消息"
-                badge_tone = "muted"
+                badge_tone = "special"
                 content = content or link_meta.get("title") or link_meta.get("url") or "[链接消息]"
             elif mtype and mtype != "text":
                 type_label = _NON_TEXT_TYPES.get(mtype, "其他消息")
                 sub_label = type_label
-                badge_tone = "muted"
+                badge_tone = "special"
                 if not content:
                     content = f"[{type_label}]"
             elif not content:
@@ -653,7 +653,7 @@ def _render_inbox_state(row: Mapping[str, object]) -> str:
         if latest_kind in _HANDOFF_TRIGGER_KINDS:
             return '<span class="badge ochre case-state">智能客服已回复·转人工</span>'
         return '<span class="badge good case-state">智能客服已回复</span>'
-    return '<span class="badge muted case-state">未结案</span>'
+    return '<span class="badge teal case-state">未结案</span>'
 
 
 def _inbox_form_state_inputs(
@@ -854,14 +854,19 @@ def _render_staff_replies(row: Mapping[str, object]) -> str:
 
 
 def _inbox_operation(
-    seq: int, action: str, label: str, body: str, *, quota: str = "", blocked: bool = False,
+    seq: int, action: str, label: str, body: str, *, quota: str = "", compact_quota: str = "", blocked: bool = False,
 ) -> tuple[str, str]:
     dialog_id = f"inbox-operation-{seq}-{action}"
     quota_html = f'<span class="inbox-quota">{escape_html(quota)}</span>' if quota else ""
     close_label = "关闭" if blocked else "取消"
+    trigger_class = "inbox-operation-trigger"
+    trigger_quota = ""
+    if compact_quota:
+        trigger_class += " button button--quiet button--xs"
+        trigger_quota = f'<span class="inbox-quota" title="{escape_html(quota)}">{escape_html(compact_quota)}</span>'
     trigger = (
-        '<button class="inbox-operation-trigger" type="button" aria-haspopup="dialog" '
-        f'aria-controls="{dialog_id}"><span>{label}</span>{quota_html}</button>'
+        f'<button class="{trigger_class}" type="button" aria-haspopup="dialog" '
+        f'aria-controls="{dialog_id}"><span>{label}</span>{trigger_quota}</button>'
     )
     dialog = (
         f'<dialog class="inbox-operation-dialog" id="{dialog_id}" '
@@ -900,9 +905,12 @@ def _render_inbox_reply_control(
     window_open = bool(quota.get("window_open", False))
 
     if quota_can_reply:
-        summary_text = f"已用 {sent}/{limit} 条"
+        compact_quota = f"{sent}/{limit}"
+        summary_text = f"已用 {compact_quota} 条"
         if rem_sec > 0:
-            summary_text = f"剩 {_format_remaining_short(rem_sec)} · {summary_text}"
+            remaining_time = _format_remaining_short(rem_sec)
+            summary_text = f"剩 {remaining_time} · {summary_text}"
+            compact_quota = f"剩{remaining_time} · {compact_quota}"
         remaining_quota = max(0, _safe_int(quota.get("remaining_quota"), max(0, limit - sent)))
         state_inputs = _inbox_form_state_inputs(
             active_view=active_view,
@@ -942,7 +950,7 @@ def _render_inbox_reply_control(
             f"{tpl_bar_html}"
             f"{render_reply_composer_html(placeholder='输入要直接发送给读者的微信回复（最多 600 字），也可直接粘贴截图', submit_label='发送微信回复', draft_hint_html=hint_html)}"
             "</form>",
-            quota=summary_text,
+            quota=summary_text, compact_quota=compact_quota,
         )
 
     exhausted = blocked_reason == "quota_exhausted" or (window_open and sent >= limit)
@@ -951,7 +959,7 @@ def _render_inbox_reply_control(
     return _inbox_operation(
         seq, "reply", "回复",
         f'<p class="panel-note">{blocked_note}，请前往微信公众号后台回复。</p>',
-        quota=f"{blocked_tag} · 已用 {sent}/{limit} 条", blocked=True,
+        quota=f"{blocked_tag} · 已用 {sent}/{limit} 条", compact_quota=f"{blocked_tag} · {sent}/{limit}", blocked=True,
     )
 
 
@@ -1207,7 +1215,7 @@ def render_inbox(
             link_meta = None
             attachment = None
         elif is_sticker_placeholder:
-            badge_html = '<span class="badge muted">表情包或暂不支持</span>'
+            badge_html = '<span class="badge special">表情包或暂不支持</span>'
             content = WECHAT_UNSUPPORTED_FRIENDLY_TEXT
             link_meta = None
             attachment = None
@@ -1217,7 +1225,7 @@ def render_inbox(
                 content = "[紧急消息]"
         elif msg_type and msg_type != "text":
             type_label = _NON_TEXT_TYPES.get(msg_type, "其他消息")
-            badge_html = f'<span class="badge muted">{escape_html(type_label)}</span>'
+            badge_html = f'<span class="badge special">{escape_html(type_label)}</span>'
             if not content:
                 content = f"[{type_label}]"
         elif not content:
@@ -1260,10 +1268,11 @@ def render_inbox(
             active_view=view, show_closed=show_closed, inbox_filter=resolved_filter,
             page_size=safe_size, inbox_page=current_page, cases_page=cases_page, closed_page=closed_page,
         )
+        reply_trigger = reply_dialog = ""
         if can_reply:
-            actions.append(_render_inbox_reply_control(
+            reply_trigger, reply_dialog = _render_inbox_reply_control(
                 row, can_draft_preset=can_draft_preset, quick_templates=quick_templates, **action_state,
-            ))
+            )
         if row_can_manage:
             actions.append(_render_inbox_ignore_control(row, **action_state))
         is_text_eligible = (
@@ -1297,15 +1306,20 @@ def render_inbox(
                     f'{_inbox_form_state_inputs(**action_state)}{fields}'
                     f'<button class="button button--xs" type="submit">确认{label}</button></form>',
                 ))
-        operations_html = ""
+        operations_html = operation_dialogs = ""
         if actions:
             triggers, dialogs = zip(*actions)
+            menu_id = f"inbox-operations-{seq}"
             operations_html = (
-                f'<details class="inbox-operations-details" data-inbox-toggle-key="operations-{seq}">'
-                '<summary class="inbox-shadow-toggle">操作</summary>'
-                f'<div class="inbox-operations-list">{"".join(triggers)}</div></details>'
-                f'{"".join(dialogs)}'
+                '<button class="button button--quiet button--xs inbox-operations-toggle" type="button" '
+                f'popovertarget="{menu_id}">操作</button>'
+                f'<div class="inbox-operations-list" id="{menu_id}" popover>{"".join(triggers)}</div>'
             )
+            operation_dialogs = "".join(dialogs)
+        row_actions = (
+            f'<div class="inbox-row-actions">{reply_trigger}{operations_html}</div>{reply_dialog}{operation_dialogs}'
+            if reply_trigger or operations_html else ""
+        )
         is_staff_replied = _row_has_staff_reply(row)
         is_ignored = bool(row.get("ignored"))
         auto_attr = "1" if is_auto_replied else "0"
@@ -1325,7 +1339,7 @@ def render_inbox(
             else:
                 text_html = f'<p class="inbox-text" title="{escape_html(content)}">{inner_html}</p>'
         elif attachment is not None:
-            img_badge = badge_html or '<span class="badge muted">图片消息</span>'
+            img_badge = badge_html or '<span class="badge special">图片消息</span>'
             extra_text = raw_content if (raw_content and raw_content not in _IMAGE_PLACEHOLDER_TEXTS) else ""
             f_status = attachment["fetch_status"]
             is_gif = bool(attachment["is_gif"])
@@ -1377,11 +1391,11 @@ def render_inbox(
             text_html = f'<p class="inbox-text" title="{escape_html(content)}">{badge_html}{escape_html(content)}</p>'
         items.append(
             f'<li class="{row_cls}"{id_attr} data-auto-replied="{auto_attr}" data-staff-replied="{staff_attr}" data-ignored="{ignored_attr}"{seq_attr}>'
-            f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">{escape_html(short_time)}</time>'
-            f"{text_html}"
+            f'<div class="inbox-row-message">{text_html}'
+            f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">{escape_html(short_time)}</time></div>'
             f'<div class="inbox-state-group">{state_html}</div>'
             f"{reply_logs_html}"
-            f"{operations_html}"
+            f"{row_actions}"
             "</li>"
         )
 

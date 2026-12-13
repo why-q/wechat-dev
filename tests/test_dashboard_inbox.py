@@ -14,6 +14,12 @@ def _inbox_row_count(html: str) -> int:
     return len(re.findall(r'<li\b(?=[^>]*\bdata-inbox-seq="\d+")', html))
 
 
+def _row_li(html: str, seq: int) -> str:
+    match = re.search(rf'<li\b[^>]*id="inbox-{seq}"[^>]*>.*?</li>', html, re.S)
+    assert match is not None, f"Missing inbox row for seq={seq}"
+    return match.group(0)
+
+
 class InboxProjectionTests(unittest.TestCase):
     def test_projects_reader_messages_and_pages_by_sequence(self):
         now = [1_800_000_000.0]
@@ -131,7 +137,10 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn('class="inbox-reply-log"', rendered)
                 self.assertIn("已回复（alice&lt;b&gt;", rendered)
                 self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
-                self.assertIn(f'aria-controls="inbox-operation-{res.seq}-reply"><span>回复</span><span class="inbox-quota">剩 47小时 · 已用 1/5 条</span></button>', rendered)
+                row = _row_li(rendered, res.seq)
+                self.assertIn(f'aria-controls="inbox-operation-{res.seq}-reply"><span>回复</span>', row)
+                self.assertIn('title="剩 47小时 · 已用 1/5 条">剩47小时 · 1/5</span>', row)
+                self.assertNotIn('popovertarget=', row)
                 self.assertIn(f'action="/dashboard/librarian/inbox/{res.seq}/reply"', rendered)
                 self.assertIn('<input type="hidden" name="view" value="inbox">', rendered)
                 self.assertIn('<input type="hidden" name="show" value="all">', rendered)
@@ -201,12 +210,14 @@ class InboxProjectionTests(unittest.TestCase):
                     )
 
                 rendered = render_inbox(store, can_reply=True)
-                for event, quota, note in (
-                    (res_old, "超48小时 · 已用 0/5 条", "已超过微信 48 小时回复时限"),
-                    (res_full, "已达上限 · 已用 5/5 条", "已达微信 5 条回复上限"),
+                for event, compact_quota, quota, note in (
+                    (res_old, "超48小时 · 0/5", "超48小时 · 已用 0/5 条", "已超过微信 48 小时回复时限"),
+                    (res_full, "已达上限 · 5/5", "已达上限 · 已用 5/5 条", "已达微信 5 条回复上限"),
                 ):
                     dialog_id = f"inbox-operation-{event.seq}-reply"
-                    self.assertIn(f'aria-controls="{dialog_id}"', rendered)
+                    row = _row_li(rendered, event.seq)
+                    self.assertIn(f'aria-controls="{dialog_id}"><span>回复</span>', row)
+                    self.assertIn(f'title="{quota}">{compact_quota}</span>', row)
                     dialog = rendered.split(f'id="{dialog_id}"', 1)[1].split("</dialog>", 1)[0]
                     self.assertIn(quota, dialog)
                     self.assertIn(f"{note}，请前往微信公众号后台回复。", dialog)
@@ -396,7 +407,7 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertEqual(rendered_all.count('data-auto-replied="0"'), 3)
                 self.assertIn('<summary class="badge good case-state inbox-reply-toggle">智能客服已回复</summary>', rendered_all)
                 self.assertIn('<summary class="badge ochre case-state inbox-reply-toggle">智能客服已回复·转人工</summary>', rendered_all)
-                self.assertIn('<span class="badge muted case-state">未结案</span>', rendered_all)
+                self.assertIn('<span class="badge teal case-state">未结案</span>', rendered_all)
                 self.assertNotIn("查看智能客服回复", rendered_all)
                 self.assertIn("智能客服 · 知识库回答", rendered_all)
                 self.assertIn("普通图书可续借 1 次。&lt;script&gt;bad()&lt;/script&gt;", rendered_all)
@@ -1143,18 +1154,10 @@ class InboxProjectionTests(unittest.TestCase):
                 store.close()
 
     def test_shadow_reply_hides_by_default_for_all_message_states(self):
-        import re
-
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:
             store = SupportStore(Path(temp) / "shadow_hide.db", merge_enabled=True, clock=lambda: now[0])
             try:
-                def _row_li(html_text: str, seq: int) -> str:
-                    m = re.search(rf'<li\b[^>]*id="inbox-{seq}"[^>]*>.*?</li>', html_text, re.S)
-                    self.assertIsNotNone(m, f"Missing inbox row for seq={seq}")
-                    assert m is not None
-                    return m.group(0)
-
                 # 1) Shadow draft remains available under the closed reply disclosure.
                 ev_direct = store.ingest_event(
                     {
@@ -1199,14 +1202,20 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn("inbox-auto-reply--shadow", li_before)
                 self.assertIn(f'<details class="inbox-auto-reply-details" data-inbox-toggle-key="auto-{ev_direct.seq}">', li_before)
                 self.assertNotIn("inbox-shadow-collapsed", li_before)
-                menu, dialogs = li_before.split('<div class="inbox-operations-list">', 1)[1].split("</details>", 1)
+                row_actions = li_before.split('<div class="inbox-row-actions">', 1)[1]
+                triggers, menu = row_actions.split(f'<div class="inbox-operations-list" id="inbox-operations-{ev_direct.seq}" popover>', 1)
+                menu, dialogs = menu.split("</div>", 1)
+                reply_control = f'aria-controls="inbox-operation-{ev_direct.seq}-reply"'
+                self.assertLess(triggers.index(reply_control), triggers.index(f'popovertarget="inbox-operations-{ev_direct.seq}"'))
+                self.assertNotIn(reply_control, menu)
                 self.assertNotIn("<form", menu)
                 self.assertNotIn('type="submit"', menu)
                 actions = ("reply", "ignore", "to-feedback", "to-staff", "transfer")
                 positions = []
                 for action in actions:
                     dialog_id = f"inbox-operation-{ev_direct.seq}-{action}"
-                    positions.append(menu.index(f'aria-controls="{dialog_id}"'))
+                    if action != "reply":
+                        positions.append(menu.index(f'aria-controls="{dialog_id}"'))
                     dialog = dialogs.split(f'id="{dialog_id}"', 1)[1].split("</dialog>", 1)[0]
                     self.assertIn(f'action="/dashboard/librarian/inbox/{ev_direct.seq}/{action}"', dialog)
                     self.assertIn('type="submit"', dialog)

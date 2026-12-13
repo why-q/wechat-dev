@@ -1307,19 +1307,19 @@ global.window = {
         },
         items: [
           {
-            role: 'reader', role_label: '读者', sub_label: '链接', badge_tone: 'muted',
+            role: 'reader', role_label: '读者', sub_label: '链接消息', badge_tone: 'special',
             content: '借阅指南', time_short: '12-05 10:00', time_full: '2026-12-05 10:00',
             seq: 50, is_current: true, status: '',
             link_meta: { url: 'https://lib.example.edu/guide', title: '图书馆借阅指南', description: '新生借阅规则说明' },
           },
           {
-            role: 'reader', role_label: '读者', sub_label: '图片', badge_tone: 'muted',
+            role: 'reader', role_label: '读者', sub_label: '图片消息', badge_tone: 'special',
             content: '[图片消息]', time_short: '12-05 10:01', time_full: '2026-12-05 10:01',
             seq: 51, is_current: false, status: '',
             attachment: { attachment_id: 7, url: '/dashboard/media/7', mime_type: 'image/gif', fetch_status: 'ready', is_gif: true },
           },
           {
-            role: 'reader', role_label: '读者', sub_label: '图片', badge_tone: 'muted',
+            role: 'reader', role_label: '读者', sub_label: '图片消息', badge_tone: 'special',
             content: '[图片消息]', time_short: '12-05 10:02', time_full: '2026-12-05 10:02',
             seq: 52, is_current: false, status: '',
             attachment: { attachment_id: 8, url: '/dashboard/media/8', mime_type: 'image/png', fetch_status: 'pending', is_gif: false },
@@ -1363,6 +1363,7 @@ function clickTrig(t) {
   const dlg = body.children.find(c => c.id === 'inbox-history-dialog');
   const linkCard = dlg.querySelector('.msg-link-card');
   const thumbBtn = dlg.querySelector('.media-thumb-btn');
+  const specialBadge = dlg.querySelector('.special');
   const gifTag = dlg.querySelector('.media-gif-tag');
   const pendingPill = dlg.querySelector('.media-status-pill');
 
@@ -1480,6 +1481,7 @@ function clickTrig(t) {
   document.dispatchDoc('submit', { target: inlineForm, preventDefault() { emptyPrevented = true; } });
 
   console.log(JSON.stringify({
+    specialBadgeClass: specialBadge ? specialBadge.className : '',
     linkHref: linkCard ? linkCard.getAttribute('href') : '',
     linkRel: linkCard ? linkCard.getAttribute('rel') : '',
     gifText: gifTag ? gifTag.textContent : '',
@@ -1524,6 +1526,7 @@ function clickTrig(t) {
             timeout=10,
         ).stdout
         res = json.loads(out)
+        self.assertEqual(res["specialBadgeClass"], "badge special")
         self.assertEqual(res["linkHref"], "https://lib.example.edu/guide")
         self.assertEqual(res["linkRel"], "noopener noreferrer")
         self.assertEqual(res["gifText"], "GIF")

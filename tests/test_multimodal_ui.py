@@ -300,12 +300,31 @@ class InboxMultimodalTests(unittest.TestCase):
                     client_ip="",
                 )
 
+                # Add a voice message to cover the generic non-text path.
+                now[0] += 10
+                ev_voice = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "msg_type": "voice",
+                        "event": "",
+                        "msg_id": "m-voice",
+                        "from_user": "reader_e",
+                        "to_user": "library",
+                        "content": "",
+                        "raw_body": '{"MediaId":"wx_voice_1","Format":"amr"}',
+                        "create_time": "1800000040",
+                    },
+                    classify_message(msg_type="voice", content=""),
+                    client_ip="",
+                )
+
                 rendered = render_inbox(store, can_reply=True, can_draft_preset=True)
 
                 # Sticker placeholder friendly copy, zero raw placeholder leak
                 self.assertIn('class="inbox-placeholder-note"', rendered)
                 self.assertIn(FRIENDLY_PLACEHOLDER, rendered)
                 self.assertIn("表情包或暂不支持", rendered)
+                self.assertIn('<span class="badge special">表情包或暂不支持</span>', rendered)
                 self.assertNotIn(RAW_WECHAT_PLACEHOLDER, rendered)
 
                 # Link card rendered with safe attributes
@@ -321,6 +340,8 @@ class InboxMultimodalTests(unittest.TestCase):
                 self.assertIn('class="inbox-image-hint"', rendered)
                 self.assertIn("点击查看动图", rendered)
                 self.assertIn("图片加载中，点击查看", rendered)
+                self.assertIn('<span class="badge special">图片消息</span>', rendered)
+                self.assertIn('<span class="badge special">语音消息</span>', rendered)
                 self.assertIn("librarian_li", rendered)
                 self.assertIn("[图片]", rendered)
 
@@ -370,7 +391,16 @@ class InboxMultimodalTests(unittest.TestCase):
                 self.assertEqual(hist_sticker["items"][0]["content"], FRIENDLY_PLACEHOLDER)
                 self.assertNotIn(RAW_WECHAT_PLACEHOLDER, str(hist_sticker))
                 self.assertIn("link_meta", hist_sticker["items"][0])
+                self.assertEqual(hist_sticker["items"][0]["badge_tone"], "special")
+                self.assertNotIn(RAW_WECHAT_PLACEHOLDER, str(hist_sticker))
                 self.assertIn("attachment", hist_sticker["items"][0])
+
+                hist_voice = format_inbox_history_payload(
+                    store.get_inbox_message_history(ev_voice.seq) or {},
+                    can_reply=True,
+                )
+                self.assertEqual(hist_voice["items"][0]["sub_label"], "语音消息")
+                self.assertEqual(hist_voice["items"][0]["badge_tone"], "special")
             finally:
                 store.close()
 
@@ -451,16 +481,24 @@ class InboxMultimodalTests(unittest.TestCase):
                     "link_meta": {"url": "https://secret.invalid", "title": "secret"},
                     "created_at_utc": "2026-12-05T01:04:00Z",
                 },
+                {
+                    "role": "reader",
+                    "seq": 101,
+                    "msg_type": "voice",
+                    "filter_category": "unsupported",
+                    "content": "",
+                    "created_at_utc": "2026-12-05T01:05:00Z",
+                },
             ],
         }
         payload = format_inbox_history_payload(raw, can_reply=True, can_draft_preset=True)
         self.assertEqual(payload["reply"]["remaining_quota"], 1)
         items = payload["items"]
-        self.assertEqual(len(items), 5)
+        self.assertEqual(len(items), 6)
 
         # Sticker item
         self.assertEqual(items[0]["sub_label"], "表情包或暂不支持")
-        self.assertEqual(items[0]["badge_tone"], "muted")
+        self.assertEqual(items[0]["badge_tone"], "special")
         self.assertEqual(items[0]["content"], FRIENDLY_PLACEHOLDER)
         self.assertIsNone(items[0]["link_meta"])
         self.assertIsNone(items[0]["attachment"])
@@ -480,10 +518,17 @@ class InboxMultimodalTests(unittest.TestCase):
         self.assertEqual(items[3]["role"], "staff")
         self.assertEqual(items[3]["content"], "[图片回复]")
         self.assertEqual(items[3]["attachment"]["attachment_id"], 52)
+        self.assertEqual(items[1]["badge_tone"], "special")
+        self.assertEqual(items[2]["badge_tone"], "special")
 
         # Gray enroll item redacted completely
+        self.assertEqual(items[4]["badge_tone"], "muted")
         self.assertIsNone(items[4]["link_meta"])
         self.assertNotIn("SECRET_TOKEN", items[4]["content"])
+
+        # Voice message keeps the special tone in history.
+        self.assertEqual(items[5]["sub_label"], "语音消息")
+        self.assertEqual(items[5]["badge_tone"], "special")
 
         # Blocked quota reports remaining_quota == 0
         blocked = format_inbox_history_payload(
@@ -734,6 +779,7 @@ class MultimodalStylesheetTests(unittest.TestCase):
         required_selectors = (
             ".msg-link-card",
             ".msg-link-badge",
+            ".badge.special",
             ".msg-link-title",
             ".msg-link-desc",
             ".msg-link-url",
@@ -773,6 +819,8 @@ class MultimodalStylesheetTests(unittest.TestCase):
         for selector in required_selectors:
             self.assertIn(selector, css, f"Missing CSS selector {selector}")
 
+        self.assertIn("--special-message-soft: oklch(0.95 0.035 300)", css)
+        self.assertIn("--special-message-soft: oklch(0.27 0.045 300)", css)
         self.assertIn(':root[data-theme="dark"] .msg-link-card', css)
         self.assertIn("@media (prefers-color-scheme: dark)", css)
         self.assertIn("@media (max-width: 640px)", css)
