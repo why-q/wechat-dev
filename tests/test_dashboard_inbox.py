@@ -900,6 +900,33 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_shadow_drafts_follow_their_own_message_in_a_shared_batch(self):
+        now = [1_800_000_000.0]
+        with tempfile.TemporaryDirectory() as temp:
+            store = SupportStore(Path(temp) / 'drafts.db', merge_enabled=True, clock=lambda: now[0])
+            self.addCleanup(store.close)
+            events, drafts = [], []
+            for index, text in enumerate(('哪里可以充电？', '自习区有插座吗？')):
+                event = store.ingest_event(
+                    {'msg_type': 'text', 'msg_id': str(index), 'from_user': 'reader',
+                     'to_user': 'library', 'content': text, 'create_time': str(int(now[0]))},
+                    classify_message(msg_type='text', content=text), client_ip='',
+                )
+                events.append(event)
+                drafts.append(store.record_outbound_reply(
+                    account_id='library', reader_id='reader', trigger_kind='tier2_short',
+                    trigger_ref_id=event.batch.batch_id, content=f'草稿{index}',
+                    delivery_mode='shadow', status='shadow',
+                ))
+                now[0] += 1
+            self.assertEqual(events[0].batch.batch_id, events[1].batch.batch_id)
+            for index, event in enumerate(events):
+                row = store.list_librarian_inbox(limit=1, offset=1-index)[0]
+                self.assertEqual(row['seq'], event.seq)
+                self.assertEqual([r['reply_id'] for r in row['auto_replies']], [drafts[index]])
+                self.assertIsNone(store.get_inbox_shadow_reply_target(event.seq, drafts[1-index]))
+                self.assertIsNotNone(store.get_inbox_shadow_reply_target(event.seq, drafts[index]))
+
     def test_shadow_reply_controls_visibility_and_promoted_rendering(self):
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:
@@ -1288,7 +1315,7 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn("inbox-auto-reply--shadow", li_restored)
                 self.assertNotIn("inbox-shadow-collapsed", li_restored)
 
-                # 3) Merged batch siblings each retain the shared draft behind one disclosure.
+                # 3) Only the final message of a merged batch owns its draft.
                 now[0] += 20
                 ev_b1 = store.ingest_event(
                     {
@@ -1343,7 +1370,7 @@ class InboxProjectionTests(unittest.TestCase):
                     now_epoch=now[0] + 3,
                 )
                 html_batch = render_inbox(store, can_reply=True, active_view="inbox")
-                self.assertIn(f'data-inbox-toggle-key="auto-{ev_b1.seq}"', _row_li(html_batch, ev_b1.seq))
+                self.assertNotIn('inbox-auto-reply--shadow', _row_li(html_batch, ev_b1.seq))
                 self.assertIn(f'data-inbox-toggle-key="auto-{ev_b2.seq}"', _row_li(html_batch, ev_b2.seq))
 
                 # 4) Earlier and newer turns both retain their drafts behind one disclosure.
@@ -1463,8 +1490,11 @@ class InboxProjectionTests(unittest.TestCase):
                 li_c1 = _row_li(html_case, ev_c1.seq)
                 li_c3 = _row_li(html_case, ev_c3.seq)
                 self.assertIn(f'data-inbox-toggle-key="auto-{ev_c1.seq}"', li_c1)
-                self.assertEqual(li_c1.count("inbox-auto-reply--shadow"), 2)
-                self.assertIn("inbox-auto-reply--shadow", li_c3)
+                self.assertIn("已转交馆员核查您的借阅记录。", li_c1)
+                self.assertNotIn("缴费流程", li_c1)
+                self.assertNotIn("inbox-auto-reply--shadow", _row_li(html_case, ev_c2.seq))
+                self.assertIn("已补充转交馆员为您说明缴费流程。", li_c3)
+                self.assertNotIn("核查您的借阅记录", li_c3)
                 self.assertIn(f'data-inbox-toggle-key="auto-{ev_c3.seq}"', li_c3)
                 self.assertNotIn("inbox-shadow-collapsed", li_c1 + li_c3)
             finally:

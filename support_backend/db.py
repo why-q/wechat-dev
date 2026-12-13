@@ -276,6 +276,18 @@ _INBOX_AUTO_REPLY_MATCH_SQL = (
     "OR (o.trigger_kind = 'greeting' AND ie.batch_id IS NULL AND o.trigger_ref_id = ie.seq)"
     ")"
 )
+# A case or batch can span multiple messages. Anchor each draft at generation time,
+# independent of which inbox page is visible. Delivered replies keep their group scope.
+_INBOX_ROW_REPLY_MATCH_SQL = f"""
+    {_INBOX_AUTO_REPLY_MATCH_SQL}
+    AND (o.status <> 'shadow' OR ie.seq = (
+        SELECT ie.seq FROM inbound_events AS ie
+        WHERE ie.received_at_epoch <= o.created_at_epoch
+          AND {_INBOX_AUTO_REPLY_MATCH_SQL}
+        ORDER BY ie.received_at_epoch DESC, ie.seq DESC
+        LIMIT 1
+    ))
+"""
 _INBOX_STAFF_REPLY_MATCH_SQL = (
     "o.account_id = ie.account_id "
     "AND o.reader_id = ie.reader_id "
@@ -4500,7 +4512,7 @@ class SupportStore:
                        o.created_at_utc
                 FROM inbound_events AS ie
                 JOIN outbound_replies AS o
-                  ON {_INBOX_AUTO_REPLY_MATCH_SQL}
+                  ON {_INBOX_ROW_REPLY_MATCH_SQL}
                 WHERE ie.seq IN ({placeholders})
                 ORDER BY o.reply_id ASC
                 """,
@@ -9140,7 +9152,7 @@ class SupportStore:
                        o.status
                 FROM inbound_events AS ie
                 JOIN outbound_replies AS o
-                  ON {_INBOX_AUTO_REPLY_MATCH_SQL}
+                  ON {_INBOX_ROW_REPLY_MATCH_SQL}
                 WHERE ie.seq = ?
                   AND o.reply_id = ?
                   AND ie.reader_id <> ''
