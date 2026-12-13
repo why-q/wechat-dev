@@ -4521,6 +4521,22 @@ class SupportStore:
                     }
                 )
 
+            reply_maps = (replies_by_seq, auto_replies_by_seq)
+            operator_profiles = self._operator_identity_profiles_locked(
+                reply.get("operator_username", "")
+                for reply_map in reply_maps
+                for replies in reply_map.values()
+                for reply in replies
+            )
+            for reply_map in reply_maps:
+                for replies in reply_map.values():
+                    for reply in replies:
+                        profile = operator_profiles.get(
+                            str(reply.get("operator_username") or "").strip()
+                        )
+                        if profile is not None:
+                            reply.update(profile)
+
             quota_cache: dict[tuple[str, str], dict[str, Any]] = {}
             results: list[dict[str, Any]] = []
             for row in rows:
@@ -5298,6 +5314,18 @@ class SupportStore:
                 topic_kind = "single"
                 is_new_topic = True
 
+            operator_profiles = self._operator_identity_profiles_locked(
+                item.get("operator_username", "")
+                for item in entries
+                if item.get("role") in {"auto", "staff"}
+            )
+            for item in entries:
+                profile = operator_profiles.get(
+                    str(item.get("operator_username") or "").strip()
+                )
+                if profile is not None:
+                    item.update(profile)
+
             cleaned_items: list[dict[str, Any]] = []
             for item in entries:
                 cleaned_items.append(
@@ -5315,6 +5343,10 @@ class SupportStore:
                         "status": item["status"],
                         "trigger_kind": item["trigger_kind"],
                         "operator_username": item["operator_username"],
+                        "operator_display_name": str(item.get("operator_display_name") or ""),
+                        "operator_department": str(item.get("operator_department") or ""),
+                        "operator_profile_found": bool(item.get("operator_profile_found", False)),
+                        "operator_deleted": bool(item.get("operator_deleted", False)),
                     }
                 )
             reply_quota = self._reader_reply_quota_locked(
@@ -7893,6 +7925,9 @@ class SupportStore:
                     """,
                     msg_case_ids,
                 ).fetchall()
+                operator_profiles = self._operator_identity_profiles_locked(
+                    str(mrow["operator_username"] or "").strip() for mrow in msg_rows
+                )
                 for transfer in self._conn.execute(
                     f"""SELECT case_id, from_department, to_department, actor, reason, created_at_utc
                         FROM staff_case_transfers WHERE case_id IN ({placeholders}) ORDER BY transfer_id""",
@@ -7917,6 +7952,7 @@ class SupportStore:
                         op_user = str(mrow["operator_username"] or "").strip()
                         if op_user:
                             item_msg["operator_username"] = op_user
+                            item_msg.update(operator_profiles.get(op_user, {}))
                         aid = mrow["attachment_id"]
                         if aid is not None and int(aid) in att_map:
                             item_msg["attachment"] = dict(att_map[int(aid)])
@@ -8344,6 +8380,32 @@ class SupportStore:
                 (clean_user,),
             ).fetchone()
             return self._row_to_dashboard_user(row) if row is not None else None
+
+    def _operator_identity_profiles_locked(
+        self, usernames: Iterable[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Load current display identities for stored usernames in bounded batches."""
+        names = sorted({str(username or "").strip() for username in usernames} - {""})
+        profiles: dict[str, dict[str, Any]] = {}
+        for offset in range(0, len(names), 500):
+            batch = names[offset : offset + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(
+                f"""
+                SELECT username, display_name, department, deleted_at_utc
+                FROM dashboard_users
+                WHERE username IN ({placeholders})
+                """,
+                batch,
+            ).fetchall()
+            for row in rows:
+                profiles[str(row["username"])] = {
+                    "operator_display_name": str(row["display_name"] or ""),
+                    "operator_department": str(row["department"] or ""),
+                    "operator_profile_found": True,
+                    "operator_deleted": row["deleted_at_utc"] is not None,
+                }
+        return profiles
 
     def update_dashboard_user(
         self,

@@ -261,6 +261,25 @@ def _format_reply_hm(raw_stamp: object) -> str:
     return parsed.astimezone(_SHANGHAI).strftime("%H:%M")
 
 
+def _format_operator_identity_label(entry: Mapping[str, Any]) -> str:
+    """Format the stored operator identity with only directory-backed display data."""
+    username = str(entry.get("operator_username") or "").strip()
+    if not username:
+        return "账号未记录"
+
+    display_name = str(entry.get("operator_display_name") or "").strip()
+    label = display_name or username
+    if display_name and display_name != username:
+        label += f"（{username}）"
+    if bool(entry.get("operator_deleted")):
+        label += "（账号已删除）"
+
+    if bool(entry.get("operator_profile_found")):
+        department = str(entry.get("operator_department") or "").strip()
+        label += f" · {DEPARTMENT_LABELS.get(department, '部门未知') if department else '部门未分配'}"
+    return label
+
+
 _CASE_KIND_LABELS = {
     "staff_todo": "待办工单",
     "emergency": "紧急工单",
@@ -388,12 +407,16 @@ def format_inbox_history_payload(
                 role_label = "智能客服（发送失败）"
                 badge_tone = "urgent"
             else:
-                role_label = f"智能客服（{op} 确认发送）" if op else "智能客服"
+                role_label = (
+                    f"智能客服（{_format_operator_identity_label(entry)} 确认发送）"
+                    if op
+                    else "智能客服"
+                )
                 badge_tone = "ochre" if tkind in _HANDOFF_TRIGGER_KINDS else "good"
             if attachment and not content:
                 content = "[图片回复]"
         else:
-            role_label = f"馆员 ({op})" if op else "馆员"
+            role_label = f"馆员（{_format_operator_identity_label(entry)}）"
             if status == "failed":
                 sub_label = "发送失败"
                 badge_tone = "urgent"
@@ -412,6 +435,7 @@ def format_inbox_history_payload(
             {
                 "role": role,
                 "role_label": role_label,
+                "operator_username": op,
                 "sub_label": sub_label,
                 "badge_tone": badge_tone,
                 "content": content,
@@ -755,7 +779,11 @@ def _render_auto_replies(
             who = "智能客服（发送失败）"
         else:
             cls = "inbox-auto-reply inbox-auto-reply--sent"
-            who = f"智能客服（{operator} 确认发送）" if operator else "智能客服"
+            who = (
+                f"智能客服（{_format_operator_identity_label(rep)} 确认发送）"
+                if operator
+                else "智能客服"
+            )
         meta_parts = [who, kind_label]
         if hm:
             meta_parts.append(hm)
@@ -806,7 +834,7 @@ def _render_staff_replies(row: Mapping[str, object]) -> str:
         attachment = _normalize_attachment(rep.get("attachment"))
         if not content and attachment is None:
             continue
-        operator = str(rep.get("operator_username") or "").strip() or "馆员"
+        operator = _format_operator_identity_label(rep)
         hm = _format_reply_hm(rep.get("created_hm") or rep.get("created_at_utc") or "")
         who = f"{operator} {hm}" if hm else operator
         status = str(rep.get("status") or "").strip().lower()

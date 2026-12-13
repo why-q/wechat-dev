@@ -21,6 +21,7 @@ from .dashboard_inbox import (
     PAGE_SIZE,
     PAGE_SIZE_PRESETS,
     WECHAT_UNSUPPORTED_FRIENDLY_TEXT,
+    _format_operator_identity_label,
     normalize_page_size,
     render_attachment_html,
     render_department_transfer_form,
@@ -388,9 +389,8 @@ def _render_case_thread(case: Mapping[str, Any]) -> str:
         if role_raw == "transfer":
             continue
         role_label = _SENDER_ROLE_LABELS.get(role_raw, role_raw or "读者")
-        operator = str(msg.get("operator_username") or "").strip()
-        if role_raw in {"staff", "librarian", "admin"} and operator:
-            role_label = f"{role_label} ({operator})"
+        if role_raw in {"staff", "librarian", "admin"}:
+            role_label = f"{role_label}（{_format_operator_identity_label(msg)}）"
         hm = _extract_hm(msg.get("created_hm") or msg.get("created_at_utc8"))
         content = str(msg.get("content") or "").strip()
         raw_att = msg.get("attachment")
