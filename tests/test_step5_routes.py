@@ -2559,7 +2559,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         )
         self.assertEqual(after_page.status_code, 200)
         self.assertIn("已将智能客服的参考回复通过微信发送给读者", after_page.text)
-        self.assertIn("智能客服（shadow_sender 确认发送）", after_page.text)
+        self.assertIn("智能客服（发信馆员（shadow_sender） · 流通部 确认发送）", after_page.text)
         self.assertNotIn(send_url, after_page.text)
 
         # 7) Re-posting same shadow URL is idempotent and does NOT double-send
