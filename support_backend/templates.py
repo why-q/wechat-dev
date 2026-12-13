@@ -131,12 +131,12 @@ SYSTEM_TEMPLATE_SPECS: tuple[SystemTemplateSpec, ...] = (
         ),
     ),
     SystemTemplateSpec(
-        template_id="gray_enroll_already",
-        title="已在灰度名单回执",
-        slot="gray_enroll_already",
-        description="已在白名单的读者重复发送灰度口令时的回执",
+        template_id="gray_enroll_removed",
+        title="退出灰度名单回执",
+        slot="gray_enroll_removed",
+        description="读者再次发送灰度口令退出自动回复白名单时的回执",
         default_body=(
-            "您已在图书馆 AI 客服自动回复灰度测试白名单中，可直接发送图书馆相关问题进行测试。"
+            "您已退出图书馆 AI 客服自动回复测试白名单。再次发送相同口令即可重新加入。"
         ),
     ),
     SystemTemplateSpec(
@@ -752,7 +752,7 @@ class TemplateCatalog:
             # Older seeded catalogs predate this slot; editing persists its fallback normally.
             if (
                 expected_filename not in errored_filenames
-                and spec.template_id != "ai_disclosure"
+                and spec.template_id not in {"ai_disclosure", "gray_enroll_removed"}
                 and spec.template_id not in errored_template_ids
             ):
                 load_errors.append(

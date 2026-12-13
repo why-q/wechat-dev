@@ -619,6 +619,12 @@ CREATE INDEX IF NOT EXISTS idx_triage_runs_case
     ON triage_runs(staff_case_id, run_id DESC)
     WHERE staff_case_id IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS static_allowlist_opt_out (
+    account_id TEXT NOT NULL,
+    reader_id TEXT NOT NULL,
+    PRIMARY KEY (account_id, reader_id)
+);
+
 CREATE TABLE IF NOT EXISTS auto_reply_allowlist (
     account_id TEXT NOT NULL,
     reader_id TEXT NOT NULL,

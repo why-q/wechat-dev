@@ -121,6 +121,7 @@ OPERATIONAL_HISTORY_TABLES: tuple[str, ...] = (
 )
 RESTORABLE_CONFIG_TABLES: tuple[str, ...] = (
     "auto_reply_allowlist",
+    "static_allowlist_opt_out",
     "preset_drafts",
     "learned_routing_rules",
     "builtin_template_overrides",
@@ -238,7 +239,7 @@ _FLOW_STAGE_STRICT_CASE_STAGES = frozenset(
     }
 )
 _PRESET_DRAFT_DEDUPE_STATUSES: tuple[str, ...] = ("draft", "rejected", "published")
-_GRAY_ENROLL_REDACTED_TEXT = "灰度入组消息，内容不展示"
+_GRAY_ENROLL_REDACTED_TEXT = "灰度名单口令消息，内容不展示"
 INBOX_FILTER_ALL = "all"
 INBOX_FILTER_HIDE_AUTO = "unreplied"
 INBOX_FILTER_HIDE_REPLIED = "hide_replied"
@@ -831,6 +832,7 @@ class SupportStore:
         *,
         client_ip: str = "",
         received_at_epoch: float | None = None,
+        static_member: bool = False,
     ) -> IngestResult:
         """Persist an inbound event atomically, deduplicate by (account, MsgId), and route by Filter."""
         account_id = _coerce_str(payload.get("to_user")).strip() or "default"
@@ -1366,13 +1368,25 @@ class SupportStore:
                     )
 
                 elif decision.category == "gray_enroll" and reader_id:
-                    allowlist_enrolled = self._enroll_allowlist_locked(
-                        account_id=account_id,
-                        reader_id=reader_id,
-                        source="keyword",
-                        now_epoch=now_epoch,
-                        now_utc=now_utc,
-                    )
+                    # Toggle inside the MsgId dedup transaction, never on callback retries.
+                    key = (account_id, reader_id)
+                    if self.is_allowlisted(account_id, reader_id, static_member=static_member):
+                        self._conn.execute(
+                            "DELETE FROM auto_reply_allowlist WHERE account_id = ? AND reader_id = ?", key
+                        )
+                        if static_member:
+                            self._conn.execute("INSERT INTO static_allowlist_opt_out VALUES (?, ?)", key)
+                        allowlist_enrolled = False
+                    elif static_member:
+                        self._conn.execute(
+                            "DELETE FROM static_allowlist_opt_out WHERE account_id = ? AND reader_id = ?", key
+                        )
+                        allowlist_enrolled = True
+                    else:
+                        allowlist_enrolled = self._enroll_allowlist_locked(
+                            account_id=account_id, reader_id=reader_id, source="keyword",
+                            now_epoch=now_epoch, now_utc=now_utc,
+                        )
 
             if not self._wal_perms_checked:
                 self._enforce_permissions()
@@ -1905,6 +1919,9 @@ class SupportStore:
         now_utc: str,
     ) -> bool:
         acct = account_id or "default"
+        self._conn.execute(
+            "DELETE FROM static_allowlist_opt_out WHERE account_id = ? AND reader_id = ?", (acct, reader_id)
+        )
         existing = self._conn.execute(
             "SELECT 1 FROM auto_reply_allowlist WHERE account_id = ? AND reader_id = ?",
             (acct, reader_id),
@@ -1954,20 +1971,25 @@ class SupportStore:
                     now_utc=now_utc,
                 )
 
-    def is_allowlisted(self, account_id: str, reader_id: str) -> bool:
-        """Return whether `(account_id, reader_id)` is present in the dynamic allowlist."""
+    def is_allowlisted(self, account_id: str, reader_id: str, *, static_member: bool = False) -> bool:
         if not reader_id:
             return False
         with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT 1 FROM auto_reply_allowlist
-                WHERE account_id = ? AND reader_id = ?
-                LIMIT 1
-                """,
-                (account_id or "default", reader_id),
-            ).fetchone()
-            return row is not None
+            key = (account_id or "default", reader_id)
+            if static_member:
+                return self._conn.execute(
+                    "SELECT 1 FROM static_allowlist_opt_out WHERE account_id = ? AND reader_id = ?", key
+                ).fetchone() is None
+            return self._conn.execute(
+                "SELECT 1 FROM auto_reply_allowlist WHERE account_id = ? AND reader_id = ?", key
+            ).fetchone() is not None
+
+    def active_static_readers(self, configured: frozenset[str]) -> frozenset[str]:
+        if not configured:
+            return configured
+        with self._lock:
+            rows = self._conn.execute("SELECT DISTINCT reader_id FROM static_allowlist_opt_out")
+            return configured.difference(row[0] for row in rows)
 
     def allowlist_reader_ids(self) -> frozenset[str]:
         """Return distinct reader IDs enrolled in the dynamic allowlist."""

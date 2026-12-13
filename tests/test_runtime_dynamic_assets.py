@@ -190,7 +190,7 @@ class DynamicTemplatesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(responder.get_asset_load_errors(), [])
 
                 # 1-5: Filter-stage templates via SupportPipeline:
-                # emergency, feedback, greeting, gray_enroll_added, gray_enroll_already
+                # emergency, feedback, greeting, gray_enroll_added, gray_enroll_removed
                 async def ingest_and_process(reader: str, text: str, mid: str) -> str:
                     sent_replies.clear()
                     payload = _make_payload(reader_id=reader, content=text, msg_id=mid)
@@ -202,8 +202,11 @@ class DynamicTemplatesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 reply_enroll_added = await ingest_and_process("r_gray", "灰度暗号", "m-gray-1")
                 self.assertEqual(reply_enroll_added, custom_bodies["gray_enroll_added"])
 
-                reply_enroll_already = await ingest_and_process("r_gray", "灰度暗号", "m-gray-2")
-                self.assertEqual(reply_enroll_already, custom_bodies["gray_enroll_already"])
+                removed = await ingest_and_process("r_gray", "灰度暗号", "m-gray-2")
+                self.assertEqual(removed, custom_bodies["gray_enroll_removed"])
+                self.assertEqual(await ingest_and_process("r_gray", "你好", "m-gray-off"), "")
+                rejoined = await ingest_and_process("r_gray", "灰度暗号", "m-gray-3")
+                self.assertEqual(rejoined, custom_bodies["gray_enroll_added"])
 
                 reply_emergency = await ingest_and_process("r_gray", "救命！二楼着火了", "m-emg-1")
                 self.assertEqual(reply_emergency, custom_bodies["emergency"])

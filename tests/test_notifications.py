@@ -168,7 +168,7 @@ class NotificationClassificationTests(unittest.TestCase):
         # Inbound classification + passphrase masking + non-text labels
         self.assertEqual(
             classify_inbound_notification(msg_type="text", filter_category="gray_enroll", content="SECRET_KEYWORD_999"),
-            ("gray_enroll", "测试入组", "测试名单入组消息，内容不展示"),
+            ("gray_enroll", "测试名单", "测试名单口令消息，内容不展示"),
         )
         self.assertEqual(
             classify_inbound_notification(msg_type="text", filter_category="emergency", content="电梯停电"),
@@ -468,13 +468,13 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
             [(it["reason_code"], it["reason_label"]) for it in all_items],
             [
                 ("inbound", "新私信"),
-                ("gray_enroll", "测试入组"),
+                ("gray_enroll", "测试名单"),
                 ("media", "图片消息"),
                 ("emergency", "紧急私信"),
             ],
         )
         self.assertEqual(all_items[0]["target_url"], f"/dashboard/librarian?view=inbox#inbox-{q_ing.seq}")
-        self.assertEqual(all_items[1]["message_preview"], "测试名单入组消息，内容不展示")
+        self.assertEqual(all_items[1]["message_preview"], "测试名单口令消息，内容不展示")
         self.assertEqual(all_items[2]["message_preview"], "[图片消息]")
         self.assertEqual(all_items[3]["staff_case_id"], emg_ing.staff_case_id)
         self.assertEqual(
@@ -645,7 +645,7 @@ class NotificationRouteAndCSPTests(unittest.TestCase):
             inb_data["inbound_items"][0]["target_url"],
             f"/dashboard/librarian?view=inbox#inbox-{inb_msg.seq}",
         )
-        self.assertEqual(inb_data["inbound_items"][1]["message_preview"], "测试名单入组消息，内容不展示")
+        self.assertEqual(inb_data["inbound_items"][1]["message_preview"], "测试名单口令消息，内容不展示")
         self.assertNotIn("openid-inb-secret", inb_resp.text)
         self.assertNotIn("SECRET_GRAY_CODE_XYZ", inb_resp.text)
 

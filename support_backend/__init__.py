@@ -105,7 +105,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "EMERGENCY_CONTACT_REPLY": (".filters", "EMERGENCY_CONTACT_REPLY"),
     "FEEDBACK_RECEIVED_REPLY": (".filters", "FEEDBACK_RECEIVED_REPLY"),
     "GRAY_ENROLL_ADDED_REPLY": (".filters", "GRAY_ENROLL_ADDED_REPLY"),
-    "GRAY_ENROLL_ALREADY_REPLY": (".filters", "GRAY_ENROLL_ALREADY_REPLY"),
+    "GRAY_ENROLL_REMOVED_REPLY": (".filters", "GRAY_ENROLL_REMOVED_REPLY"),
     "FilterDecision": (".filters", "FilterDecision"),
     "classify_message": (".filters", "classify_message"),
     "default_same_case_matcher": (".filters", "default_same_case_matcher"),

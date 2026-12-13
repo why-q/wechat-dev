@@ -20,7 +20,7 @@ from support_backend import (
     EMERGENCY_CONTACT_REPLY,
     FEEDBACK_RECEIVED_REPLY,
     GRAY_ENROLL_ADDED_REPLY,
-    GRAY_ENROLL_ALREADY_REPLY,
+    GRAY_ENROLL_REMOVED_REPLY,
     PresetCatalog,
     SupportPipeline,
     SupportResponder,
@@ -1049,7 +1049,11 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                         ("g2", "o_guest", f"「{test_kw}」"),
                         ("g2", "o_guest", f"「{test_kw}」"),  # duplicate MsgId retry ignored
                         ("g3", "o_guest", f"{test_kw}！"),
+                        ("g3", "o_guest", f"{test_kw}！"),
+                        ("g3-off", "o_guest", "你好"),
+                        ("g3-on", "o_guest", test_kw),
                         ("g4", "o_static_admin", test_kw),
+                        ("g4-off", "o_static_admin", "你好"),
                     ]:
                         payload = {
                             "to_user": "gh_lib",
@@ -1090,8 +1094,9 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                 sent_calls,
                 [
                     ("o_guest", GRAY_ENROLL_ADDED_REPLY),
-                    ("o_guest", GRAY_ENROLL_ALREADY_REPLY),
-                    ("o_static_admin", GRAY_ENROLL_ALREADY_REPLY),
+                    ("o_guest", GRAY_ENROLL_REMOVED_REPLY),
+                    ("o_guest", GRAY_ENROLL_ADDED_REPLY),
+                    ("o_static_admin", GRAY_ENROLL_REMOVED_REPLY),
                     ("o_guest", catalog.get_by_id("preset_opening_hours").body),
                 ],
             )
@@ -1118,6 +1123,10 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
             pipeline2.commit_handler = lambda outcome, plan: responder2.apply_committed_plan(
                 outcome, plan, deliver_reply_fn=pipeline2.deliver_reply
             )
+
+            self.assertFalse(store2.is_allowlisted("gh_lib", "o_static_admin", static_member=True))
+            self.assertTrue(store2.is_allowlisted("other", "o_static_admin", static_member=True))
+            self.assertFalse(store2.active_static_readers(pipeline2.auto_reply_allowlist))
 
             async def run_phase2():
                 await pipeline2.start()

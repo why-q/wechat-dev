@@ -39,7 +39,7 @@ EXPECTED_CODE_DEFAULTS: dict[str, str] = {
     "reopened_case_followup": responder.REOPENED_CASE_FOLLOWUP_REPLY,
     "default_clarify": responder.DEFAULT_CLARIFY_QUESTION,
     "gray_enroll_added": filters.GRAY_ENROLL_ADDED_REPLY,
-    "gray_enroll_already": filters.GRAY_ENROLL_ALREADY_REPLY,
+    "gray_enroll_removed": filters.GRAY_ENROLL_REMOVED_REPLY,
     "ai_disclosure": SYSTEM_TEMPLATE_MAP["ai_disclosure"].default_body,
 }
 
@@ -53,7 +53,7 @@ CANONICAL_SYSTEM_IDS: tuple[str, ...] = (
     "reopened_case_followup",
     "default_clarify",
     "gray_enroll_added",
-    "gray_enroll_already",
+    "gray_enroll_removed",
     "ai_disclosure",
 )
 

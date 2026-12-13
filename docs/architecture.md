@@ -112,6 +112,7 @@ flowchart TD
   - 表情包以 `MsgType=text` 固定占位文本（`[收到不支持的消息类型，暂无法显示]` / `【…】` / 英文变体）送达，前置归为 `invalid` 静默入库。
   - 真实 `image` 消息异步从 `cgi-bin/media/get` 拉取（失败时仅对微信官方图床白名单 `PicUrl` 回退），校验 JPEG/PNG/GIF/WebP 魔数（上限 10 MB），以扁平 UUID 存于 `SUPPORT_MEDIA_DIR`（默认同级 `media/`，目录 `0700`、文件 `0600`）。
   - 在 `SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内先发链接后打字自动将链接摘要拼入分诊上下文；先发图后打字则仅在转人工建单/续单时自动挂入工单时间线；已有 `open` 或 24h 内 `replied` 工单时发图/发链接直接追加并将 `replied` 切回 `open`。
+- **测试名单口令**：向同一服务号发送口令，名单外加入，名单内退出，再发可重新加入。每条新消息切换一次，微信重试同一消息不会重复切换。静态名单也可退出，重启后仍生效。灰度模式下退出回执仍可送达，后续自动回复只保留参考草稿。馆员仍可手动回复。
 - **灰度控制与额度**：`SUPPORT_AUTO_REPLY_ENABLED=true` 且 `SUPPORT_AUTO_REPLY_ALLOWLIST` 或 `SUPPORT_GRAY_ENROLL_KEYWORD` 任一非空时，仅白名单（静态 + 动态入组）实发 `custom/send`，其余读者记为 `outbound_replies(status='shadow')`。微信服务号 48h 内 `custom/send` 限 5 条，单条上限 1800 UTF-8 字节。
 
 ## 5. SQLite 存储与留存（`SCHEMA_VERSION = 16`）

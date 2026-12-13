@@ -64,7 +64,7 @@ _AUTO_REPLY_KIND_LABELS = {
     "feedback": "反馈确认",
     "greeting": "问候回复",
     "vague_complaint": "抱怨引导回复",
-    "gray_enroll": "测试名单入组确认",
+    "gray_enroll": "测试名单变更确认",
     "triage_reply": "智能回复",
 }
 _HANDOFF_TRIGGER_KINDS = frozenset(
@@ -370,9 +370,9 @@ def format_inbox_history_payload(
             cat = str(entry.get("filter_category") or "").strip().lower()
             mtype = str(entry.get("msg_type") or "").strip().lower()
             if cat == "gray_enroll":
-                sub_label = "测试名单入组消息"
+                sub_label = "测试名单口令消息"
                 badge_tone = "muted"
-                content = "测试名单入组消息，内容不展示"
+                content = "测试名单口令消息，内容不展示"
                 link_meta = None
                 attachment = None
             elif filter_reason == "wechat_unsupported_placeholder" or is_wechat_unsupported_placeholder(content):
@@ -1210,8 +1210,8 @@ def render_inbox(
         )
         badge_html = ""
         if category == "gray_enroll":
-            badge_html = '<span class="badge muted">测试名单入组消息</span>'
-            content = "测试名单入组消息，内容不展示"
+            badge_html = '<span class="badge muted">测试名单口令消息</span>'
+            content = "测试名单口令消息，内容不展示"
             link_meta = None
             attachment = None
         elif is_sticker_placeholder:

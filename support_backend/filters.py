@@ -38,8 +38,8 @@ GRAY_ENROLL_ADDED_REPLY = (
     "已将您加入图书馆 AI 客服自动回复灰度测试白名单！接下来您可以直接发送图书馆相关问题进行测试。"
 )
 
-GRAY_ENROLL_ALREADY_REPLY = (
-    "您已在图书馆 AI 客服自动回复灰度测试白名单中，可直接发送图书馆相关问题进行测试。"
+GRAY_ENROLL_REMOVED_REPLY = (
+    "您已退出图书馆 AI 客服自动回复测试白名单。再次发送相同口令即可重新加入。"
 )
 
 _URL_ONLY_RE = re.compile(

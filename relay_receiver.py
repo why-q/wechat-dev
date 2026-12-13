@@ -1396,7 +1396,9 @@ async def _lifespan(application: FastAPI):
         application.state.service_monitor = service_monitor
         await pipeline.start()
         await service_monitor.start()
-        effective_allowlist_count = len(pipeline.auto_reply_allowlist | support_store.allowlist_reader_ids())
+        effective_allowlist_count = len(
+            support_store.active_static_readers(pipeline.auto_reply_allowlist) | support_store.allowlist_reader_ids()
+        )
         log_info(
             "system",
             "system.ready",
@@ -1803,13 +1805,16 @@ async def send_test_reply(request: Request) -> JSONResponse:
 async def support_overview(request: Request) -> JSONResponse:
     pipeline = _require_authed_pipeline(request)
     responder = getattr(request.app.state, "support_responder", None)
-    dynamic_readers, metrics = await asyncio.to_thread(
-        lambda: (pipeline.store.allowlist_reader_ids(), pipeline.store.overview_metrics())
+    active_readers, metrics = await asyncio.to_thread(
+        lambda: (
+            pipeline.store.active_static_readers(pipeline.auto_reply_allowlist) | pipeline.store.allowlist_reader_ids(),
+            pipeline.store.overview_metrics(),
+        )
     )
     return JSONResponse(
         {
             "auto_reply_enabled": pipeline.auto_reply_enabled,
-            "auto_reply_allowlist_count": len(pipeline.auto_reply_allowlist | dynamic_readers),
+            "auto_reply_allowlist_count": len(active_readers),
             "gray_enroll_enabled": bool(pipeline.gray_enroll_keyword),
             "preset_count": len(responder.preset_catalog.presets) if responder is not None else 0,
             "decision_router_ready": bool(responder is not None and responder.has_decision_router),
@@ -1829,7 +1834,7 @@ async def list_support_allowlist(
     entries = await asyncio.to_thread(pipeline.store.list_allowlist, limit=limit)
     return JSONResponse(
         {
-            "static_count": len(pipeline.auto_reply_allowlist),
+            "static_count": len(await asyncio.to_thread(pipeline.store.active_static_readers, pipeline.auto_reply_allowlist)),
             "count": len(entries),
             "gray_enroll_enabled": bool(pipeline.gray_enroll_keyword),
             "entries": entries,

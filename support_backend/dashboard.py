@@ -3401,7 +3401,7 @@ def _dynamic_allowlist_rows(entries: list[dict[str, object]]) -> str:
 def _admin_allowlist_panel(store: SupportStore, pipeline: object, metrics: dict[str, object]) -> str:
     entries = store.list_allowlist(limit=200)
     dynamic_total = int(metrics.get("dynamic_allowlist_count", 0))
-    static_total = len(getattr(pipeline, "auto_reply_allowlist", ()))
+    static_total = len(store.active_static_readers(getattr(pipeline, "auto_reply_allowlist", frozenset())))
     batch_form = ""
     batch_controls = ""
     if entries:

@@ -238,8 +238,8 @@ class DashboardFlowUnitTests(unittest.TestCase):
                 "outbound_status": "sent",
             }
         )
-        self.assertEqual(plan["message_text"], "灰度入组消息，内容不展示")
-        self.assertEqual(plan["excerpt"], "灰度入组消息，内容不展示")
+        self.assertEqual(plan["message_text"], "灰度名单口令消息，内容不展示")
+        self.assertEqual(plan["excerpt"], "灰度名单口令消息，内容不展示")
         self.assertNotIn(secret_kw, json.dumps(plan, ensure_ascii=False))
 
         payload = build_flow_feed_payload(
@@ -268,7 +268,7 @@ class DashboardFlowUnitTests(unittest.TestCase):
             }
         )
         html_out = render_flow_radar_panel(payload)
-        self.assertIn("灰度入组消息，内容不展示", html_out)
+        self.assertIn("灰度名单口令消息，内容不展示", html_out)
         self.assertNotIn(secret_kw, json.dumps(payload, ensure_ascii=False))
         self.assertNotIn(secret_kw, html_out)
 
@@ -1618,8 +1618,8 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
         self.assertEqual(len(raw_with_content["items"]), 1)
         raw_item = raw_with_content["items"][0]
         self.assertEqual(raw_item["filter_category"], "gray_enroll")
-        self.assertEqual(raw_item["message_text"], "灰度入组消息，内容不展示")
-        self.assertEqual(raw_item["excerpt"], "灰度入组消息，内容不展示")
+        self.assertEqual(raw_item["message_text"], "灰度名单口令消息，内容不展示")
+        self.assertEqual(raw_item["excerpt"], "灰度名单口令消息，内容不展示")
         self.assertEqual(raw_item["reply_text"], GRAY_ENROLL_ADDED_REPLY)
 
         raw_without_content = self.store.list_flow_events(limit=20, include_content=False)
@@ -1630,7 +1630,7 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
         for role_hdr in (self.lib_hdr, self.admin_hdr):
             page = self.client.request("GET", FLOW_PAGE_PATH, headers=role_hdr)
             self.assertEqual(page.status_code, 200)
-            self.assertIn("灰度入组消息，内容不展示", page.text)
+            self.assertIn("灰度名单口令消息，内容不展示", page.text)
             self.assertNotIn(secret_kw, page.text)
 
             feed = self.client.request("GET", FLOW_FEED_PATH, headers=role_hdr)
@@ -1639,8 +1639,8 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
             body = json.loads(feed.text)
             self.assertEqual(len(body["items"]), 1)
             self.assertEqual(body["items"][0]["filter_category"], "gray_enroll")
-            self.assertEqual(body["items"][0]["message_text"], "灰度入组消息，内容不展示")
-            self.assertEqual(body["items"][0]["excerpt"], "灰度入组消息，内容不展示")
+            self.assertEqual(body["items"][0]["message_text"], "灰度名单口令消息，内容不展示")
+            self.assertEqual(body["items"][0]["excerpt"], "灰度名单口令消息，内容不展示")
 
 
 if __name__ == "__main__":

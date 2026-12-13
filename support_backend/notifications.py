@@ -151,7 +151,7 @@ def classify_inbound_notification(
     reason = (filter_reason or "").strip().lower()
     raw_content = str(content or "").strip()
     if cat == "gray_enroll":
-        return ("gray_enroll", "测试入组", "测试名单入组消息，内容不展示")
+        return ("gray_enroll", "测试名单", "测试名单口令消息，内容不展示")
     if reason == "wechat_unsupported_placeholder" or is_wechat_unsupported_placeholder(raw_content):
         return ("unsupported_placeholder", "表情包/暂不支持", "表情包或微信暂不支持的消息")
     if cat == "emergency":

@@ -546,7 +546,7 @@ _STAGE_SPECS: Final[dict[str, tuple[str, str, str, tuple[str, ...], tuple[str, .
     ),
 }
 
-_GRAY_ENROLL_REDACTED_TEXT: Final[str] = "灰度入组消息，内容不展示"
+_GRAY_ENROLL_REDACTED_TEXT: Final[str] = "灰度名单口令消息，内容不展示"
 _UNSUPPORTED_PLACEHOLDER_FRIENDLY_TEXT: Final[str] = "表情包或微信暂不支持的消息"
 
 _NON_TEXT_MSG_TYPE_LABELS: Final[dict[str, str]] = {
@@ -564,7 +564,7 @@ _FILTER_LABELS: Final[dict[str, str]] = {
     "question": "普通提问",
     "greeting": "问候直返",
     "feedback": "意见反馈",
-    "gray_enroll": "白名单入组",
+    "gray_enroll": "白名单变更",
     "emergency": "紧急热线",
     "invalid": "无效噪音",
     "unsupported": "非文本消息",
@@ -691,7 +691,7 @@ def resolve_flight_plan(raw_item: Mapping[str, Any]) -> dict[str, Any]:
         edges = ("e_in_flt", "e_flt_instant")
         tone = "green"
         severity = "good"
-        stage_label = "白名单口令入组"
+        stage_label = "白名单切换"
     elif fcat == "emergency":
         gate_id = "gate_emergency"
         waypoints = ("inbound", "filter", "gate_emergency")

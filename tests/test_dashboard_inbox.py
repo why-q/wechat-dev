@@ -84,7 +84,7 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn("图片消息", rendered)
                 self.assertIn("https://example.invalid/path", rendered)
                 self.assertIn("建议增加自习室座位", rendered)
-                self.assertIn("测试名单入组消息", rendered)
+                self.assertIn("测试名单口令消息", rendered)
                 self.assertNotIn("文本消息", rendered)
                 self.assertNotIn(keyword, rendered)
                 self.assertIn("&lt;b&gt;markup &amp; text&lt;/b&gt;", rendered)
@@ -2560,7 +2560,7 @@ class InboxProjectionTests(unittest.TestCase):
                 gray_res = _get(app, f"/dashboard/librarian/inbox/{ev_gray.seq}/history", viewer_auth)
                 self.assertEqual(gray_res.status_code, 200)
                 self.assertNotIn(secret_kw, gray_res.text)
-                self.assertIn("测试名单入组消息，内容不展示", gray_res.text)
+                self.assertIn("测试名单口令消息，内容不展示", gray_res.text)
 
                 # Validation & 404 cases
                 self.assertEqual(_get(app, "/dashboard/librarian/inbox/0/history", viewer_auth).status_code, 400)

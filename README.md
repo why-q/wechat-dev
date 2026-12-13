@@ -17,7 +17,7 @@ flowchart LR
     NG -->|"127.0.0.1:8090"| RL["relay_receiver.py"]
     RL --> FLT["前置过滤 · 7 类分流"]
     FLT -->|"unsupported / invalid"| IGN(["仅入库审计 / 上下文关联"])
-    FLT -->|gray_enroll| ENR["写动态白名单 + 回执"]
+    FLT -->|gray_enroll| ENR["切换白名单 + 回执"]
     FLT -->|greeting| GRT["零延迟直返问候"]
     FLT -->|emergency| EMG["写 emergency 工单 + 热线回复"]
     FLT -->|feedback| FB["写 feedback_records + 回执"]

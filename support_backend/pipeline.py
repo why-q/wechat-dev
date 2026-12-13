@@ -25,7 +25,7 @@ from .filters import (
     EMERGENCY_CONTACT_REPLY,
     FEEDBACK_RECEIVED_REPLY,
     GRAY_ENROLL_ADDED_REPLY,
-    GRAY_ENROLL_ALREADY_REPLY,
+    GRAY_ENROLL_REMOVED_REPLY,
     GREETING_REPLY,
     classify_message,
     HUMAN_HANDOFF_REPLY,
@@ -541,7 +541,9 @@ class SupportPipeline:
             extra_invalid_tokens=extra_invalids,
             rule_catalog=rule_catalog,
         )
-        result = self.store.ingest_event(payload, decision, client_ip=client_ip)
+        result = self.store.ingest_event(
+            payload, decision, client_ip=client_ip, static_member=reader_id.strip() in self.auto_reply_allowlist
+        )
         if (
             not result.duplicate
             and decision.reason in ("learned_greeting", "learned_invalid")
@@ -637,7 +639,7 @@ class SupportPipeline:
                     "text_len": len(content),
                 }
             elif category == "gray_enroll":
-                flow_stage = "Filter → 动态灰度入组"
+                flow_stage = "Filter → 动态灰度名单"
                 summary = f"Filter 命中动态灰度入组口令（enrolled={bool(result.allowlist_enrolled)}）"
                 detail = {
                     "category": category,
@@ -763,27 +765,13 @@ class SupportPipeline:
                 seq=result.seq,
             )
         elif category == "gray_enroll" and reader_id:
-            already_static = reader_id in self.auto_reply_allowlist
-            newly_added = bool(result.allowlist_enrolled) and not already_static
+            enrolled = bool(result.allowlist_enrolled)
             log_info(
-                "filter",
-                "gray.allowlist_updated",
-                f"动态灰度白名单处理完成（newly_added={str(newly_added).lower()}）",
-                flow_stage="灰度口令 → 名单更新",
-                seq=result.seq,
-                detail={
-                    "newly_added": newly_added,
-                    "already_static": already_static,
-                    "reader_hash": mask_reader_id(reader_id),
-                },
-                store=self.store,
-                also_stdlib=False,
-            )
-            _LOGGER.info(
-                "Support gray allowlist processed: seq=%d newly_added=%s",
-                result.seq,
-                str(newly_added).lower(),
-                extra={"_runtime_log_recorded": True},
+                "filter", "gray.allowlist_updated",
+                "已加入自动回复白名单" if enrolled else "已退出自动回复白名单",
+                flow_stage="灰度口令 → 名单更新", seq=result.seq,
+                detail={"enrolled": enrolled, "reader_hash": mask_reader_id(reader_id)},
+                store=self.store, also_stdlib=False,
             )
             await self._deliver_reply(
                 account_id=account_id,
@@ -792,8 +780,8 @@ class SupportPipeline:
                 trigger_ref_id=result.seq,
                 content=(
                     self._resolve_template_reply("gray_enroll_added", GRAY_ENROLL_ADDED_REPLY)
-                    if newly_added
-                    else self._resolve_template_reply("gray_enroll_already", GRAY_ENROLL_ALREADY_REPLY)
+                    if enrolled
+                    else self._resolve_template_reply("gray_enroll_removed", GRAY_ENROLL_REMOVED_REPLY)
                 ),
                 seq=result.seq,
             )
@@ -2421,13 +2409,11 @@ class SupportPipeline:
         shadow_reason: str | None = None
         if not self.auto_reply_enabled or self.send_text_fn is None:
             shadow_reason = "disabled"
-        elif (
-            self.auto_reply_allowlist or self.gray_enroll_keyword
-        ) and reader_id not in self.auto_reply_allowlist:
-            in_dynamic = await asyncio.to_thread(
-                self.store.is_allowlisted, account_id, reader_id
+        elif trigger_kind != "gray_enroll" and (self.auto_reply_allowlist or self.gray_enroll_keyword):
+            allowed = await asyncio.to_thread(
+                self.store.is_allowlisted, account_id, reader_id, static_member=reader_id in self.auto_reply_allowlist
             )
-            if not in_dynamic:
+            if not allowed:
                 shadow_reason = "not_in_allowlist"
 
         if batch_id is not None:
