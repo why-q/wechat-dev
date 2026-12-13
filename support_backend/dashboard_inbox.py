@@ -371,8 +371,8 @@ def format_inbox_history_payload(
             mtype = str(entry.get("msg_type") or "").strip().lower()
             if cat == "gray_enroll":
                 sub_label = "测试名单口令消息"
-                badge_tone = "muted"
-                content = "测试名单口令消息，内容不展示"
+                badge_tone = "special"
+                content = "测试名单信息内容不展示"
                 link_meta = None
                 attachment = None
             elif filter_reason == "wechat_unsupported_placeholder" or is_wechat_unsupported_placeholder(content):
@@ -1210,8 +1210,8 @@ def render_inbox(
         )
         badge_html = ""
         if category == "gray_enroll":
-            badge_html = '<span class="badge muted">测试名单口令消息</span>'
-            content = "测试名单口令消息，内容不展示"
+            badge_html = '<span class="badge special">测试名单口令消息</span>'
+            content = "测试名单信息内容不展示"
             link_meta = None
             attachment = None
         elif is_sticker_placeholder:
@@ -1328,7 +1328,7 @@ def render_inbox(
         row_cls = "case-row case-row--compact case-row--ignored" if is_ignored else "case-row case-row--compact"
         id_attr = f' id="inbox-{seq}"' if seq > 0 else ""
         seq_attr = f' data-inbox-seq="{seq}"' if seq > 0 else ""
-        if is_sticker_placeholder:
+        if is_sticker_placeholder or category == "gray_enroll":
             inner_html = f'{badge_html}<span class="inbox-placeholder-note">{escape_html(content)}</span>'
             if seq > 0:
                 text_html = (

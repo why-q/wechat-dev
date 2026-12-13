@@ -6141,6 +6141,13 @@ textarea.form-control {
   flex-shrink: 0;
 }
 
+.inbox-text:has(> .inbox-placeholder-note) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
 .inbox-placeholder-note {
   color: var(--muted);
   font-style: italic;

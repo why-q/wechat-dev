@@ -2560,7 +2560,7 @@ class InboxProjectionTests(unittest.TestCase):
                 gray_res = _get(app, f"/dashboard/librarian/inbox/{ev_gray.seq}/history", viewer_auth)
                 self.assertEqual(gray_res.status_code, 200)
                 self.assertNotIn(secret_kw, gray_res.text)
-                self.assertIn("测试名单口令消息，内容不展示", gray_res.text)
+                self.assertIn("测试名单信息内容不展示", gray_res.text)
 
                 # Validation & 404 cases
                 self.assertEqual(_get(app, "/dashboard/librarian/inbox/0/history", viewer_auth).status_code, 400)
