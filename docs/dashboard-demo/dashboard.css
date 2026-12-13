@@ -2567,6 +2567,7 @@ textarea.form-control {
 }
 
 .inbox-history-dialog,
+.user-dialog,
 .inbox-operation-dialog {
   max-width: none;
   max-height: min(86vh, 780px);
@@ -2587,6 +2588,7 @@ textarea.form-control {
 }
 
 .inbox-history-dialog::backdrop,
+.user-dialog::backdrop,
 .inbox-operation-dialog::backdrop {
   background: var(--backdrop-bg);
   backdrop-filter: blur(2px);
@@ -4020,35 +4022,129 @@ textarea.form-control {
   color: var(--green);
 }
 
-.user-list {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
+.user-list-head {
+  margin-bottom: 0;
 }
 
-.user-card {
-  padding: 16px 0;
-  border-bottom: 1px solid var(--rule);
-  display: flex;
-  flex-direction: column;
+.user-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 5em 6em 5em auto;
+  align-items: center;
   gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  padding: 8px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+  color: var(--body-ink);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
-.user-card:first-child {
-  padding-top: 0;
-}
-
-.user-card:last-child {
-  padding-bottom: 0;
+.user-row:last-of-type {
   border-bottom: 0;
 }
 
-.user-card-head {
+.user-row:hover,
+.user-row:focus-visible {
+  background: var(--surface-tint);
+}
+
+.user-row-name {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
+  gap: 6px;
+}
+
+.user-row code,
+.user-row .user-display-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.user-row .badge {
+  justify-self: start;
+}
+
+.user-row-edit {
+  color: var(--green);
+  font-weight: 600;
+}
+
+.user-dialog {
+  width: min(620px, calc(100vw - 24px));
+  padding: clamp(14px, 3vw, 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.user-dialog h2 {
+  overflow-wrap: anywhere;
+  flex: 1;
+}
+
+.user-dialog .trash-confirm-popover {
+  position: static;
+  margin-top: 8px;
+}
+
+.user-account-actions {
+  display: grid;
+  grid-template-columns: max-content max-content 1fr;
+  gap: 0 10px;
+  margin-top: 12px;
+}
+
+.user-account-actions details {
+  display: contents;
+}
+
+.user-account-actions summary {
+  grid-row: 1;
+}
+
+.user-account-actions details::details-content,
+.user-account-actions form {
+  grid-column: 1 / -1;
+}
+
+.user-account-actions .user-pw-form {
+  margin-top: 8px;
+}
+
+.button--reset-quiet {
+  background: var(--surface);
+  border-color: var(--ochre-border);
+  color: var(--ochre-ink);
+}
+
+.button--reset-quiet:hover:not(:disabled) {
+  background: var(--ochre-soft);
+  border-color: var(--ochre);
+}
+
+@media (max-width: 720px) {
+  .user-row {
+    grid-template-columns: minmax(0, 1fr) 4em 4em auto;
+    padding-inline: 0;
+    gap: 6px;
+    font-size: 13px;
+  }
+
+  .user-row-name,
+  .user-row-role {
+    display: none;
+  }
+
+  .user-list-head .panel-head-title {
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    flex: 1;
+  }
 }
 
 .user-card-identity {
@@ -4058,6 +4154,7 @@ textarea.form-control {
   gap: 8px;
 }
 
+.user-row code,
 .user-card-identity code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 13px;

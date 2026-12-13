@@ -178,12 +178,17 @@ def render_admin_users_page(
     default_perms = frozenset(DEFAULT_LIBRARIAN_PERMISSIONS)
     clean_current = str(current_username or "").strip()
 
+    def dialog_head(key: str, title: str) -> str:
+        return (
+            f'<dialog class="user-dialog" id="{key}" aria-labelledby="{key}-title">'
+            '<div class="panel-head">'
+            f'<h2 id="{key}-title">{escape_html(title)}</h2>'
+            '<button class="button button--quiet button--xs" type="button" data-user-close>关闭</button>'
+            '</div>'
+        )
+
     create_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="user-create-title">'
-        '<div class="panel-head">'
-        '<h2 id="user-create-title">新建账号</h2>'
-        f'<span class="period-chip">当前账号：{escape_html(clean_current)}</span>'
-        "</div>"
+        f'{dialog_head("user-create", "新建账号")}'
         '<form class="user-create-form" method="post" action="/dashboard/admin/users/create">'
         '<div class="user-form-fields">'
         "<label>账号（2-32位字母/数字/下划线）"
@@ -213,7 +218,7 @@ def render_admin_users_page(
         '<button class="button" type="submit">创建账号</button>'
         "</div>"
         "</form>"
-        "</section>"
+        "</dialog>"
     )
 
     user_list = [u for u in users if isinstance(u, Mapping)]
@@ -221,7 +226,9 @@ def render_admin_users_page(
         list_body = '<p class="panel-note">当前暂无数据库馆员账号（环境变量超级管理员始终可用）。</p>'
     else:
         cards: list[str] = []
-        for user in user_list:
+        for index, user in enumerate(user_list):
+            dialog_id = f"user-edit-{index}"
+            department = str(user.get("department") or "")
             username = str(user.get("username") or "").strip()
             display_name = str(user.get("display_name") or "").strip()
             role = str(user.get("role") or "librarian").strip()
@@ -254,17 +261,15 @@ def render_admin_users_page(
             sel_inactive = " selected" if not is_active else ""
 
             cards.append(
-                '<article class="user-card">'
-                '<div class="user-card-head">'
-                '<div class="user-card-identity">'
-                f"<code>{escape_html(username)}</code>"
-                f"{display_html}"
-                f"{role_badge}"
-                f"{status_badge}"
-                f"{self_badge}"
-                "</div>"
-                f'<span class="queue-time">最近登录：{escape_html(last_login)}</span>'
-                "</div>"
+                f'<button class="user-row" type="button" aria-haspopup="dialog" aria-controls="{dialog_id}">'
+                f'<code>{escape_html(username)}</code>'
+                f'<span class="user-row-name">{display_html}{self_badge}</span>'
+                f'<span>{DEPARTMENT_LABELS.get(department, "未分配")}</span>'
+                f'<span class="user-row-role">{role_badge}</span>{status_badge}'
+                '<span class="user-row-edit">编辑</span>'
+                '</button>'
+                f'{dialog_head(dialog_id, "编辑账号 · " + username)}'
+                f'<p class="queue-time">{self_badge} 最近登录：{escape_html(last_login)}</p>'
                 f'<form class="user-edit-form" method="post" action="/dashboard/admin/users/{action_user}/update">'
                 '<div class="user-edit-fields">'
                 "<label>显示姓名"
@@ -276,7 +281,7 @@ def render_admin_users_page(
                 f'<option value="admin"{sel_admin}>管理员</option>'
                 "</select>"
                 "</label>"
-                f'{_render_department_select(str(user.get("department") or ""))}'
+                f'{_render_department_select(department)}'
                 "<label>账号状态"
                 '<select class="form-control" name="is_active">'
                 f'<option value="1"{sel_active}>启用</option>'
@@ -291,15 +296,16 @@ def render_admin_users_page(
                 '<button class="button button--quiet" type="submit">保存权限与状态</button>'
                 "</div>"
                 "</form>"
-                '<details class="queue-details">'
-                "<summary>重置密码</summary>"
+                '<div class="user-account-actions">'
+                f'<details name="{dialog_id}-action">'
+                '<summary class="button button--reset-quiet button--xs">重置密码</summary>'
                 f'<form class="user-pw-form" method="post" action="/dashboard/admin/users/{action_user}/password">'
                 '<input class="form-control" type="password" name="new_password" minlength="6" required '
                 'autocomplete="new-password" placeholder="输入新密码（至少 6 位）">'
                 '<button class="button button--quiet button--xs" type="submit">更新密码并强制重新登录</button>'
                 "</form>"
                 "</details>"
-                '<details class="trash-confirm">'
+                f'<details name="{dialog_id}-action">'
                 '<summary class="button button--danger-quiet button--xs">删除账号</summary>'
                 f'<form class="trash-confirm-popover" method="post" action="/dashboard/admin/users/{action_user}/delete">'
                 '<input type="hidden" name="confirm" value="yes">'
@@ -307,15 +313,17 @@ def render_admin_users_page(
                 '<button class="button button--danger button--xs" type="submit">确认删除</button>'
                 "</form>"
                 "</details>"
-                "</article>"
+                "</div>"
+                "</dialog>"
             )
         list_body = f'<div class="user-list">{"".join(cards)}</div>'
 
     list_panel = (
         '<section class="panel panel--span-12" aria-labelledby="user-list-title">'
-        '<div class="panel-head">'
-        '<h2 id="user-list-title">账号与权限列表</h2>'
-        f'<span class="period-chip">共 {len(user_list)} 个账号</span>'
+        '<div class="panel-head user-list-head">'
+        '<div class="panel-head-title"><h2 id="user-list-title">账号与权限列表</h2>'
+        f'<span class="period-chip">共 {len(user_list)} 个账号</span></div>'
+        '<button class="button button--xs" type="button" aria-haspopup="dialog" aria-controls="user-create">新建账号</button>'
         "</div>"
         f"{list_body}"
         "</section>"

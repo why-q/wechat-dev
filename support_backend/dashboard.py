@@ -337,6 +337,23 @@ _FEEDBACK_EXPORT_STATUS_LABELS = {
     "resolved": "已处理",
 }
 
+_ADMIN_USERS_SCRIPT = """document.addEventListener('click', function(event) {
+    const trigger = event.target.closest('.user-row, .user-list-head button');
+    if (trigger) {
+        const dialog = document.getElementById(trigger.getAttribute('aria-controls'));
+        dialog.showModal();
+        dialog.scrollTop = 0;
+        dialog.addEventListener('close', function() {
+            dialog.querySelectorAll('form').forEach(form => form.reset());
+            dialog.querySelectorAll('details').forEach(section => section.open = false);
+        }, {once: true});
+    } else if (event.target.closest('[data-user-close]')) {
+        event.target.closest('dialog').close();
+    }
+});"""
+_USERS_SCRIPT_SHA256 = base64.b64encode(
+    hashlib.sha256(_ADMIN_USERS_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
 _ADMIN_ALLOWLIST_SCRIPT = (
     "(function(){"
     "var a=document.getElementById('allowlist-select-all');"
@@ -2117,6 +2134,7 @@ def _csp_headers(
 _THEME_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256)
 _PAGE_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256)
 _ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
+_USERS_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _USERS_SCRIPT_SHA256)
 _FLOW_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, FLOW_SCRIPT_SHA256)
 _LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
 _EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
@@ -12624,13 +12642,14 @@ def create_dashboard_router(
                 active="users",
                 main=main,
                 footer="账号权限管理",
+                script=_ADMIN_USERS_SCRIPT,
                 theme=_theme_from_request(request),
                 current_path=_current_path_from_request(request, default="/dashboard/admin/users"),
                 open_case_counts=_open_case_counts(store),
                 staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
-            headers=_PAGE_SECURITY_HEADERS,
+            headers=_USERS_SECURITY_HEADERS,
         )
 
     @router.post("/dashboard/admin/users/create")
