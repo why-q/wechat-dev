@@ -1501,6 +1501,15 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             dashboard_module._MAX_BACKUP_UPLOAD_BYTES,
         )
 
+        case = self.store.create_staff_case(
+            account_id="official-acct", reader_id="openid-media-cap", summary="图片转派测试"
+        )
+        for department in ("circulation", "technology"):
+            self.store.create_dashboard_user(
+                username=department, password="media-test-password", department=department,
+                permissions=[PERM_VIEW_WORKBENCH],
+            )
+
         # Save three distinct ~24 KiB PNG files and register ready attachment rows
         att_ids: list[tuple[int, str, bytes]] = []
         for idx in range(3):
@@ -1509,6 +1518,7 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             att_id = self.store.create_outbound_image_attachment(
                 account_id="official-acct",
                 reader_id="openid-media-cap",
+                case_id=case.case_id,
                 mime_type=stored.mime_type,
                 byte_size=stored.byte_size,
                 storage_name=stored.storage_name,
@@ -1516,6 +1526,10 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
                 fetch_status="ready",
             )
             att_ids.append((att_id, stored.storage_name, raw_png))
+
+        self.store.transfer_staff_case(
+            case.case_id, expected_department="circulation", target_department="technology", actor="circulation"
+        )
 
         # Tight upload ceiling where 2 images + SQLite + relay fit, but all 3 (~72 KiB) exceed the cap
         tight_limit = 80 * 1024
@@ -1580,9 +1594,15 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             media_resp = self.client.request(
                 "GET",
                 f"/dashboard/media/{att_id}",
-                headers=self._librarian_headers(),
+                headers={"authorization": _basic_auth("technology", "media-test-password")},
             )
             if storage_name in bundled_media:
+                previous_owner = self.client.request(
+                    "GET",
+                    f"/dashboard/media/{att_id}",
+                    headers={"authorization": _basic_auth("circulation", "media-test-password")},
+                )
+                self.assertEqual(previous_owner.status_code, 404)
                 self.assertEqual(att["fetch_status"], "ready")
                 self.assertEqual(att["storage_name"], storage_name)
                 self.assertEqual(media_resp.status_code, 200)
