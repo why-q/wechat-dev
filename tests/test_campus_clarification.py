@@ -150,6 +150,31 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.cases()[-1]["status"], "open")
         self.assertEqual(self.sent, [])
 
+    async def test_onsite_rule_first_then_semantic_fallback_and_followup(self):
+        self.responder.decision_client = CampusDecision("none", "vague_complaint")
+        await self.message("图书馆太热了", "rule")
+        self.assertIn("还是东海岸", dict(self.sent)["rule"])
+        self.responder.decision_client = CampusDecision("onsite_unknown")
+        await self.message("图书馆好热")
+        self.assertTrue(self.cases()[-1]["needs_campus"])
+        self.assertIsNone(self.cases()[-1]["campus"])
+        self.assertIn("还是东海岸", dict(self.sent)["reader"])
+        self.responder.decision_client = CampusDecision("sangpushan")
+        await self.message("桑埔山校区二楼，刚才是系统测试，无需现场处理。")
+        self.assertEqual(len(self.cases()), 2)
+        self.assertEqual(self.cases()[-1]["campus"], "sangpushan")
+        self.assertEqual(len(self.sent), 2)
+        self.responder.decision_client = CampusDecision("onsite_east_coast", "vague_complaint")
+        await self.message("新校区图书馆闷得不行", "known")
+        self.assertEqual(self.cases()[-1]["campus"], "east_coast")
+        self.assertNotIn("还是东海岸", dict(self.sent)["known"])
+
+    async def test_uncertain_onsite_does_not_turn_staff_check_into_campus_question(self):
+        self.responder.decision_client = CampusDecision("onsite_unknown", confidence=0.2)
+        await self.message("请帮我查一下借阅记录")
+        self.assertFalse(self.cases()[0]["needs_campus"])
+        self.assertNotIn("还是东海岸", self.sent[0][1])
+
     async def test_onsite_campus_requires_confident_evidence(self):
         self.responder.decision_client = CampusDecision("east_coast")
         await self.message("新校区图书馆空调太冷了", "known")

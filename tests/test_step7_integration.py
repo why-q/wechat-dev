@@ -349,6 +349,7 @@ class TestResponderDecisionFailover(unittest.TestCase):
                     {
                         "route": {"choice": "public_qa", "confidence": 0.94},
                         "preset_id": {"choice": "preset_opening_hours", "confidence": 0.91},
+                        "campus": {"choice": "none", "confidence": 0.91},
                     }
                 )
 
@@ -491,6 +492,7 @@ class TestEvalRunnerAndWorkspaceModelRouter(unittest.TestCase):
                     {
                         "route": {"choice": "public_qa", "confidence": 0.93},
                         "preset_id": {"choice": "preset_opening_hours", "confidence": 0.92},
+                        "campus": {"choice": "none", "confidence": 0.92},
                     }
                 )
 

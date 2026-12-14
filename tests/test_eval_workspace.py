@@ -611,6 +611,7 @@ class TestEvalWorkspace(unittest.TestCase):
                         {
                             "route": {"choice": "public_qa", "confidence": 0.92},
                             "preset_id": {"choice": "none", "confidence": 0.95},
+                            "campus": {"choice": "common", "confidence": 0.95},
                         }
                     )
                 return json.dumps(

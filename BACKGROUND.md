@@ -55,6 +55,7 @@
 | 2026-12-11 | **已实现，待最后验证，未部署**：Schema 升至 16，含 13 张读者业务历史表；增加部门归属、工单范围与原子转派/退回；加入校区标记、现场事项同单续接和基于动态检索证据的服务台联系方式直答。旧数据库账号可由管理员显式分配部门；环境变量共用馆员账号须先创建独立馆员账号；管理员保留全局访问。最终发布状态待复核后更新。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md)、[librarian-guide.md](docs/librarian-guide.md)、[dashboard.md](docs/dashboard.md)、[architecture.md](docs/architecture.md) |
 
 - **校区常识**：用 `BASE.md` 帮助模型理解本部、新校区、口语与错别字，不把读者的不同写法逐一列成关键词。图书预约两校区通用，不追问校区。只有公开资料和标准答复能作为业务答案的依据。
+- **现场问题识别**：固定规则优先。未命中时，AI 结合语境判断是否需要现场处置。校区明确就直接登记，不明才追问。普通个人核查仍走普通人工工单。
 
 ## 参考资料
 

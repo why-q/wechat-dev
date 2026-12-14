@@ -989,8 +989,16 @@ class SupportResponder:
                 decision_route=decision_route, decision_duration_ms=decision_duration_ms,
                 consume_clarification=clarified_already,
             )
-        if onsite:
-            campus = campus_from_text(merged_text) or (campus if not pending else None)
+        # Fixed onsite detection wins. Only the unmatched path offers new onsite choices.
+        semantic_onsite = (
+            not onsite and decision_route in ("staff_action", "vague_complaint", "clarify")
+            and campus_choice in ("onsite_unknown", "onsite_sangpushan", "onsite_east_coast")
+            and not (active_case and rel_conf_ok and case_relation in ("same_case_followup", "same_case_ack"))
+        )
+        if onsite or semantic_onsite:
+            if semantic_onsite:
+                campus = None if campus_choice == "onsite_unknown" else campus_choice.removeprefix("onsite_")
+            campus = campus_from_text(merged_text) or (campus if semantic_onsite or not pending else None)
             return TriagePlan(
                 stage_path="campus_staff", clarified_already=False, combined_question=merged_text,
                 reply_text="已为您登记馆员待办。请问是桑浦山校区还是东海岸校区？" if campus is None else HUMAN_HANDOFF_REPLY,

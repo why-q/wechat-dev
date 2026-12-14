@@ -60,7 +60,7 @@ def campus_reply(
 
 def campus_question(*, pending: bool, onsite: bool) -> dict[str, object]:
     """Ask about this message only. Never use a prior ticket as the reader's default location."""
-    criteria = {"none": "校区不明、歧义、与原单无关或不符合其他选项。"}
+    criteria = {"none": "不符合其他选项，或无法判断。"}
     if pending or onsite:
         subject = "正在补充原单的地点" if pending else "本次现场事项发生地"
         criteria.update({
@@ -71,6 +71,9 @@ def campus_question(*, pending: bool, onsite: bool) -> dict[str, object]:
             criteria["partial"] = "明确在补充原单地点，但仅提供楼层、房间等，无法确定校区。"
     if not onsite:
         criteria.update({
+            "onsite_unknown": "反映馆内正在发生、需要现场处置的新问题，未说明校区或校区不明。",
+            "onsite_sangpushan": "反映桑浦山校区馆内正在发生、需要现场处置的新问题。",
+            "onsite_east_coast": "反映东海岸校区馆内正在发生、需要现场处置的新问题。",
             "desk_sangpushan": "仅询问桑浦山校区服务台的联系方式。",
             "desk_east_coast": "仅询问东海岸校区服务台的联系方式。",
             "common": "业务明确、两校区通用的公开咨询，无需提供校区即可回答。",
@@ -81,6 +84,8 @@ def campus_question(*, pending: bool, onsite: bool) -> dict[str, object]:
             "只判断最新留言。结合 state.base_context 理解校区简称、口语和明显同音错字；不确定不要猜。"
             "等待读者补充校区时，地点后附情况、致谢或无需处理仍是对原单的补充，优先判断地点。"
             "换题或另问业务不算补充，不继承历史校区。"
+            "馆内冷热不适、噪音、设施故障等即使只口语描述现状，也需要现场处置。"
+            "历史叙述、改进建议、咨询流程、个人账户核查不算现场问题。"
         ),
         "criteria": criteria,
     }
