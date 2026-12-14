@@ -82,6 +82,15 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("unassigned_user", "GET", "/dashboard/account/password")).status_code, 200)
         self.assertEqual((await self.request("unassigned_user", "GET", "/dashboard/staff-feedback")).status_code, 200)
 
+    async def test_inbox_shows_closed_ticket_only_to_owner_and_admin(self):
+        await self.transfer("circulation_user", self.department)
+        self.store.close_staff_case(self.case.case_id)
+        for username in ("admin", "department_user", "circulation_user", "unassigned_user"):
+            page = await self.request(username, "GET", "/dashboard/librarian?view=inbox")
+            self.assertIn("private-reader-one", page.text)
+            self.assertNotIn('case-state">未结案', page.text)
+            self.assertEqual('case-state">已结案' in page.text, username in ("admin", "department_user"))
+
     async def test_handoff_requires_owner_and_return_reason(self):
         initial = self.store.get_staff_case_target(self.case.case_id)["status"]
         await self.transfer("circulation_user", self.department)

@@ -4388,6 +4388,7 @@ class SupportStore:
     def list_librarian_inbox(
         self,
         *,
+        department: str | None = None,
         before: int | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -4421,13 +4422,16 @@ class SupportStore:
                        ie.filter_category, ie.filter_reason, ie.link_meta_json,
                        ie.ignored_at_epoch, ie.ignored_by,
                        ie.batch_id, ie.staff_case_id, ie.feedback_id,
-                       ie.account_id, ie.reader_id
+                       ie.account_id, ie.reader_id, sc.status AS case_status
                 FROM inbound_events AS ie
+                LEFT JOIN staff_cases AS sc ON sc.case_id = ie.staff_case_id
+                  AND sc.account_id = ie.account_id AND sc.reader_id = ie.reader_id
+                  AND (? IS NULL OR sc.department = ?)
                 WHERE {' AND '.join(clauses)}
                 ORDER BY ie.seq DESC
                 LIMIT ? OFFSET ?
                 """,
-                tuple(params),
+                (department, department, *params),
             ).fetchall()
             if not rows:
                 return []
@@ -4600,6 +4604,7 @@ class SupportStore:
                         "ignored": row["ignored_at_epoch"] is not None,
                         "ignored_by": str(row["ignored_by"] or ""),
                         "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
+                        "case_status": row["case_status"],
                         "feedback_id": int(row["feedback_id"]) if row["feedback_id"] is not None else None,
                     }
                 )

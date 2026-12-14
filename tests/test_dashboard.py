@@ -163,7 +163,7 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertEqual(librarian.status_code, 200)
         self.assertIn("Reader 50 &lt;script&gt;alert(1)&lt;/script&gt;", librarian.text)
         self.assertNotIn("<script>alert(1)</script>", librarian.text)
-        self.assertEqual(librarian.text.count('class="badge teal case-state">未结案'), 50)
+        self.assertEqual(librarian.text.count('class="badge teal case-state">未回复'), 50)
         self.assertNotIn('href="/dashboard/admin"', librarian.text)
         self.assertEqual(librarian.headers["cache-control"], "no-store")
         self.assertEqual(librarian.headers["referrer-policy"], "strict-origin")
@@ -210,7 +210,7 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertEqual(older.status_code, 200)
         self.assertIn("Reader 0 question", older.text)
         self.assertNotIn("Reader 50", older.text)
-        self.assertEqual(older.text.count('class="badge teal case-state">未结案'), 1)
+        self.assertEqual(older.text.count('class="badge teal case-state">未回复'), 1)
 
         body = urlencode({"account_id": "account-a", "reader_id": "openid-a"}).encode()
         base_headers = {
@@ -927,7 +927,7 @@ class DashboardRouteTests(unittest.TestCase):
         )
         self.assertEqual(res_20.status_code, 200)
         self.assertIn("library_dashboard_page_size=20", res_20.headers.get("set-cookie", ""))
-        self.assertEqual(res_20.text.count('class="badge teal case-state">未结案'), 20)
+        self.assertEqual(res_20.text.count('class="badge teal case-state">未回复'), 20)
         self.assertIn("第 1 / 3 页（共 51 条）", res_20.text)
         self.assertIn("每页条数", res_20.text)
 
@@ -941,7 +941,7 @@ class DashboardRouteTests(unittest.TestCase):
             },
         )
         self.assertEqual(res_cookie.status_code, 200)
-        self.assertEqual(res_cookie.text.count('class="badge teal case-state">未结案'), 20)
+        self.assertEqual(res_cookie.text.count('class="badge teal case-state">未回复'), 20)
         self.assertIn('aria-current="true">20</a>', res_cookie.text)
 
         # 3) Custom page_size=30, inbox_page=2 shows remaining 21 messages
@@ -951,7 +951,7 @@ class DashboardRouteTests(unittest.TestCase):
             headers=self._request_headers("admin", "admin-test-password"),
         )
         self.assertEqual(res_30_p2.status_code, 200)
-        self.assertEqual(res_30_p2.text.count('class="badge teal case-state">未结案'), 21)
+        self.assertEqual(res_30_p2.text.count('class="badge teal case-state">未回复'), 21)
         self.assertIn("第 2 / 2 页（共 51 条）", res_30_p2.text)
 
         # 4) Cases pagination works in 全部视图 alongside inbox pagination

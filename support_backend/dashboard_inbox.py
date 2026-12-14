@@ -647,13 +647,19 @@ def _row_auto_reply_info(row: Mapping[str, object]) -> tuple[bool, list[str]]:
 def _render_inbox_state(row: Mapping[str, object]) -> str:
     if bool(row.get("ignored")):
         return '<span class="badge muted case-state">已忽略</span>'
+    case_state = _CASE_STATUS_LABELS.get(str(row.get("case_status") or ""))
+    if case_state:
+        label, tone = case_state
+        return f'<span class="badge {tone} case-state">{label}</span>'
     is_auto_replied, sent_kinds = _row_auto_reply_info(row)
     if is_auto_replied:
         latest_kind = sent_kinds[-1] if sent_kinds else ""
         if latest_kind in _HANDOFF_TRIGGER_KINDS:
             return '<span class="badge ochre case-state">智能客服已回复·转人工</span>'
         return '<span class="badge good case-state">智能客服已回复</span>'
-    return '<span class="badge teal case-state">未结案</span>'
+    if _row_has_staff_reply(row):
+        return '<span class="badge good case-state">馆员已回复</span>'
+    return '<span class="badge teal case-state">未回复</span>'
 
 
 def _inbox_form_state_inputs(
@@ -1136,6 +1142,7 @@ def render_inbox(
     if before is not None:
         rows = store.list_librarian_inbox(
             before=before,
+            department=department,
             limit=safe_size + 1,
             inbox_filter=resolved_filter,
         )
@@ -1146,6 +1153,7 @@ def render_inbox(
         current_page = max(1, min(max(1, int(page)), total_pages))
         page_rows = store.list_librarian_inbox(
             limit=safe_size,
+            department=department,
             offset=(current_page - 1) * safe_size,
             inbox_filter=resolved_filter,
         )
@@ -1259,7 +1267,7 @@ def render_inbox(
             cases_page=cases_page,
             closed_page=closed_page,
         )
-        if has_sent_reply and not bool(row.get("ignored")):
+        if has_sent_reply and not row.get("ignored") and not row.get("case_status"):
             state_html = ""
         state_html += auto_replies_html
         reply_logs_html = _render_staff_replies(row)
