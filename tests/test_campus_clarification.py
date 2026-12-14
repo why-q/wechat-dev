@@ -112,6 +112,24 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
     def cases(self):
         return self.store._conn.execute("SELECT * FROM staff_cases ORDER BY case_id").fetchall()
 
+    async def test_pending_campus_accepts_location_and_full_explanation(self):
+        self.pipeline.auto_reply_allowlist = frozenset({"another-reader"})
+        for reader, text in enumerate((
+            "桑浦山校区二楼，刚才是系统测试，无需现场处理。",
+            "桑浦山校区二楼靠窗的位置，坐了十分钟了。",
+            "桑浦山校区，二楼。现在已经解决了，谢谢。",
+        )):
+            await self.message("图书馆里温度太高了，请馆员帮忙处理。", str(reader))
+            case_id = self.cases()[-1]["case_id"]
+            answer = await self.message(text, str(reader))
+            self.assertEqual(answer.staff_case_id, case_id)
+            self.assertIsNone(answer.batch)
+            original = self.store.get_staff_case_with_messages(case_id)
+            self.assertEqual(original["messages"][-1]["content"], text)
+            self.assertEqual(self.cases()[-1]["campus"], "sangpushan")
+            self.assertEqual(len(self.cases()), reader + 1)
+        self.assertEqual(self.sent, [])
+
     async def test_pending_reply_and_correction_update_same_case_without_batch(self):
         await self.message(EXAMPLE)
         cases = self.cases()

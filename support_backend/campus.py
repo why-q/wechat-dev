@@ -24,7 +24,7 @@ _CAMPUS_REPLY_RE = re.compile(
     r"(?P<campus>桑浦山|东海岸)(?:校区|馆区|图书馆)?"
     r"(?:[，,。；;、\s]*(?:的|在)?(?:第)?[一二三四五六七八九十\d]+(?:楼|层)(?:的)?(?:阅览室|自习室)?)?"
     r"(?P<temperature_followup>[，,。；;、\s]+(?:暖气|空调|温度)(?:还是|依然|仍然|现在)?(?:太热|太冷|很热|很冷|过热|过冷)(?:了|啊|呢)?)?"
-    r"[。！!，,\s]*$"
+    r"[。！!，,\s]*"
 )
 
 
@@ -35,11 +35,17 @@ def campus_from_text(text: str) -> str | None:
 
 
 def campus_reply(text: str, existing_campus: str | None = None, case_summary: str = "") -> str | None:
-    """Recognize a campus-only answer or an explicit correction to a known campus."""
+    """Allow additional context after a location when answering a pending campus question."""
     normalized = unicodedata.normalize("NFKC", text).strip()
-    match = _CAMPUS_REPLY_RE.fullmatch(normalized)
+    match = _CAMPUS_REPLY_RE.match(normalized)
     if not match:
         return None
+    if match.end() < len(normalized):
+        # Only the pending-ticket path has context. Keep standalone filter matches strict.
+        if not case_summary or existing_campus or has_explicit_new_topic(normalized):
+            return None
+        if campus_from_text(normalized) is None:
+            return None
     if match.group("temperature_followup") and not is_live_temperature_issue(case_summary):
         return None
     campus = _CAMPUS_CODES[match.group("campus")]
