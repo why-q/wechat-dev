@@ -2,6 +2,8 @@
 
 ## 1. 统一可写运行时资产与首次幂等 Seed
 
+馆内常识保存在 [BASE.md](../data/seed-assets/prompts/BASE.md)。管理员可在运行目录 `SUPPORT_PROMPTS_DIR` 下维护同名文件，重新加载提示词后生效。只写可以公开的稳定事实，如本部与新校区的称呼、哪些业务两校区通用。模型用它理解读者的表达，不把它当作规章、联系方式或引用来源。
+
 静态仓库中的 [rag-poc/corpus/](../rag-poc/corpus/) 与 [data/seed-assets/](../data/seed-assets/) 在 `wechat-relay.service` 中仅作**只读初始种子**挂载。系统首次启动或执行 `python -m support_backend migrate-assets` 时按类别执行幂等迁移并在 `/var/lib/private/wechat-relay/.seed-state.json` 登记，之后运行时**仅读写可写目录**（已删除的文档、卡片、规则或题库不会在重启后复活）：
 
 | 类别 | 只读初始种子 | 运行时可写目录 | 用途与管理能力 |

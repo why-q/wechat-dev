@@ -279,6 +279,8 @@ from .presets import (
     write_dynamic_preset,
 )
 from .prompts import (
+    BASE_CONTEXT_FILENAME,
+    MAX_PROMPT_BODY_CHARS,
     REQUIRED_SYSTEM_PROMPT_IDS,
     PromptCatalog,
     delete_prompt_file,
@@ -4153,6 +4155,9 @@ def _validate_backup_assets(
         elif cat == "filters":
             val_flt = validate_filter_rule_markdown(text, allow_overwrite=True)
             if not val_flt.ok:
+                raise ValueError("invalid_backup_assets")
+        elif cat == "prompts" and leaf == BASE_CONTEXT_FILENAME:
+            if not 0 < len(text.lstrip("\ufeff").strip()) <= MAX_PROMPT_BODY_CHARS:
                 raise ValueError("invalid_backup_assets")
         elif cat == "prompts":
             val_prm = validate_prompt_markdown(text, allow_overwrite=True)

@@ -10,7 +10,7 @@ from pathlib import Path
 import threading
 from typing import Any, Awaitable, Callable
 
-from .campus import campus_from_text, campus_reply, explicit_new_topic, has_explicit_new_topic, is_live_onsite_issue
+from .campus import campus_from_text, campus_question, campus_reply, explicit_new_topic, has_explicit_new_topic, is_live_onsite_issue
 from .assets_migration import resolve_active_presets_dirs
 from .db import DEFAULT_AUTO_CLOSE_REPLIED_SECONDS, FlushOutcome, SupportStore
 from .decision_client import DecisionClientError, SystemOneClient
@@ -624,38 +624,9 @@ class SupportResponder:
             else merged_text
         )
 
-        if is_live_onsite_issue(merged_text) and not has_explicit_new_topic(merged_text):
-            campus = campus_from_text(merged_text)
-            return TriagePlan(
-                stage_path="campus_staff",
-                clarified_already=False,
-                combined_question=merged_text,
-                reply_text="已为您登记馆员待办。请问是桑浦山校区还是东海岸校区？" if campus is None else HUMAN_HANDOFF_REPLY,
-                trigger_kind="campus_clarify" if campus is None else "campus_staff",
-                decision_route="staff_action",
-                consume_clarification=clarified_already,
-                campus_issue=True,
-                campus=campus,
-            )
-
+        onsite = is_live_onsite_issue(merged_text) and not has_explicit_new_topic(merged_text)
         if is_campus_contact_question(merged_text):
-            plan = await self._run_tier2(
-                batch_id=batch_id,
-                combined_question=merged_text,
-                clarification_context="",
-                clarified_already=False,
-                decision_route="public_qa",
-                decision_preset_id="",
-                decision_confidence=None,
-                decision_duration_ms=None,
-                allow_closed_case_reopen=False,
-                seq=source_seq,
-            )
-            return replace(
-                plan,
-                consume_clarification=clarified_already,
-                reply_text="暂时无法核实服务台联系方式，已登记馆员待办，请稍候。" if plan.create_staff_todo else plan.reply_text,
-            )
+            return await self._contact_plan(batch_id, source_seq, merged_text, clarified_already)
 
         with self._preset_lock:
             preset_catalog = self.preset_catalog
@@ -678,7 +649,7 @@ class SupportResponder:
         )
 
         # Tier 1a: Exact symmetric alias match against `1.` presets.
-        exact_hit = preset_catalog.match_exact(merged_text)
+        exact_hit = None if onsite else preset_catalog.match_exact(merged_text)
         if exact_hit is not None:
             log_info(
                 "tier1",
@@ -718,7 +689,7 @@ class SupportResponder:
         # Tier 1a-learned: Hot-reloaded learned exact & anchored-regex routing rules.
         with self._learned_lock:
             learned_matcher = self.learned_rule_matcher
-        learned_hit, learned_stage = learned_matcher.match_tier1(merged_text)
+        learned_hit, learned_stage = (None, "") if onsite else learned_matcher.match_tier1(merged_text)
         if learned_hit is not None:
             learned_plan = self._build_learned_hit_plan(
                 learned_hit=learned_hit,
@@ -772,8 +743,15 @@ class SupportResponder:
         decision_duration_ms: int | None = None
         case_relation = ""
         case_relation_confidence: float | None = None
-
+        campus_choice = "none"
+        pending = None
         if self.has_decision_router:
+            if not new_topic and active_case and active_case.get("needs_campus") and not active_case.get("campus"):
+                pending = await asyncio.to_thread(
+                    self.store.get_pending_campus_case, account_id, reader_id, batch_id=batch_id,
+                )
+                if pending and pending["case_id"] != active_case["case_id"]:
+                    pending = None
             try:
                 answers, duration_ms = await asyncio.to_thread(
                     self._call_decision_model,
@@ -784,6 +762,8 @@ class SupportResponder:
                     clarify_prompt=active_clarify.clarify_prompt if active_clarify else "",
                     reader_reply=merged_text if active_clarify else "",
                     active_case=active_case,
+                    pending_campus=pending is not None,
+                    onsite=onsite,
                 )
                 decision_duration_ms = duration_ms
                 route_ans = answers.get("route")
@@ -799,6 +779,10 @@ class SupportResponder:
                 raw_preset = (preset_ans.choice or "").strip() if preset_ans and isinstance(preset_ans.choice, str) else ""
                 decision_preset_id = raw_preset or "none"
                 decision_confidence = preset_ans.confidence if preset_ans else None
+                location = answers.get("campus")
+                if (location and decision_route != "error" and location.choice
+                        and self._route_conf_ok(location.confidence, self.case_relation_min_confidence)):
+                    campus_choice = location.choice
                 if case_rel_ans is not None and isinstance(case_rel_ans.choice, str) and case_rel_ans.choice.strip():
                     case_relation = case_rel_ans.choice.strip()
                     case_relation_confidence = case_rel_ans.confidence
@@ -878,6 +862,8 @@ class SupportResponder:
                         "case_relation_confidence": case_relation_confidence,
                         "preset_min_confidence": self.preset_min_confidence,
                         "case_relation_min_confidence": self.case_relation_min_confidence,
+                        "campus_choice": campus_choice,
+                        "campus_confidence": location.confidence if location else None,
                         "has_active_case": active_case is not None,
                     },
                     store=self.store,
@@ -994,6 +980,32 @@ class SupportResponder:
             case_relation_confidence is None
             or case_relation_confidence >= self.case_relation_min_confidence
         )
+        changed_topic = case_relation == "new_topic" and rel_conf_ok
+        campus = campus_choice if campus_choice in ("sangpushan", "east_coast") else None
+        if pending and not changed_topic and (campus or campus_choice == "partial"):
+            return TriagePlan(
+                stage_path="campus_followup", clarified_already=False, combined_question=merged_text,
+                target_staff_case_id=pending["case_id"], campus_issue=True, campus=campus,
+                decision_route=decision_route, decision_duration_ms=decision_duration_ms,
+                consume_clarification=clarified_already,
+            )
+        if onsite:
+            campus = campus_from_text(merged_text) or (campus if not pending else None)
+            return TriagePlan(
+                stage_path="campus_staff", clarified_already=False, combined_question=merged_text,
+                reply_text="已为您登记馆员待办。请问是桑浦山校区还是东海岸校区？" if campus is None else HUMAN_HANDOFF_REPLY,
+                trigger_kind="campus_clarify" if campus is None else "campus_staff",
+                decision_route="staff_action", consume_clarification=clarified_already,
+                campus_issue=True, campus=campus,
+            )
+        if decision_route in ("public_qa", "clarify"):
+            if campus_choice in ("desk_sangpushan", "desk_east_coast"):
+                # Reuse the evidence-checked contact path. Never take a phone number from the model.
+                desk = "桑浦山" if campus_choice == "desk_sangpushan" else "东海岸"
+                return await self._contact_plan(batch_id, source_seq, merged_text, clarified_already, desk=desk)
+            if campus_choice == "common":
+                decision_route = "public_qa"
+                case_relation = "new_topic"
         allow_closed_case_reopen = not (
             active_case is not None
             and (
@@ -1485,6 +1497,7 @@ class SupportResponder:
             decision_confidence=effective_route_conf,
             decision_duration_ms=decision_duration_ms,
             allow_closed_case_reopen=allow_closed_case_reopen,
+            campus_independent=campus_choice == "common",
         )
 
     def _call_decision_model(
@@ -1497,6 +1510,8 @@ class SupportResponder:
         reader_reply: str,
         preset_catalog: PresetCatalog | None = None,
         active_case: dict[str, Any] | None = None,
+        pending_campus: bool = False,
+        onsite: bool = False,
     ):
         if self.decision_client is None and self.model_router is None:
             raise DecisionClientError("unconfigured")
@@ -1532,11 +1547,21 @@ class SupportResponder:
                 "recent_messages": list(active_case.get("recent_messages") or []),
             }
         prompt_cat = self.get_prompt_catalog()
+        state["base_context"] = prompt_cat.base_context
+        state["awaiting_campus"] = pending_campus
         questions = prompt_cat.render_tier1_decision_questions(
             presets=active_catalog.presets,
             clarified_already=clarified_already,
             has_active_case=(active_case is not None),
         )
+        questions["campus"] = campus_question(pending=pending_campus, onsite=onsite)
+        questions["route"]["instructions"] += (
+            " 用 state.base_context 理解读者表述，不作为答案依据。图书预约等通用问题直接回答，不追问校区。"
+        )
+        if pending_campus:
+            questions["case_relation"]["instructions"] += (
+                " 当前工单正等待确认校区。读者补充地点时，即使附带致谢或无需处理，也选 same_case_followup。"
+            )
         if self.decision_client is not None:
             return self.decision_client.evaluate(state=state, questions=questions)
         assert self.model_router is not None
@@ -1577,6 +1602,20 @@ class SupportResponder:
             )
             return default_clarify
 
+    async def _contact_plan(
+        self, batch_id: int, seq: int | None, text: str, clarified: bool, *, desk: str = "",
+    ) -> TriagePlan:
+        plan = await self._run_tier2(
+            batch_id=batch_id, seq=seq, combined_question=f"{desk}校区服务台电话" if desk else text,
+            clarification_context="", clarified_already=False, decision_route="public_qa",
+            decision_preset_id="", decision_confidence=None, decision_duration_ms=None,
+            allow_closed_case_reopen=False,
+        )
+        return replace(
+            plan, combined_question=text, consume_clarification=clarified,
+            reply_text="暂时无法核实服务台联系方式，已登记馆员待办，请稍候。" if plan.create_staff_todo else plan.reply_text,
+        )
+
     async def _run_tier2(
         self,
         *,
@@ -1591,7 +1630,9 @@ class SupportResponder:
         decision_error_code: str = "",
         allow_closed_case_reopen: bool = True,
         seq: int | None = None,
+        campus_independent: bool = False,
     ) -> TriagePlan:
+        allow_clarify = not clarified_already and not campus_independent
         fallback_kwargs: dict[str, Any] = {
             "clarified_already": clarified_already,
             "combined_question": combined_question,
@@ -1610,7 +1651,7 @@ class SupportResponder:
             batch_id=batch_id,
             detail={
                 "has_clarify_ctx": bool(clarification_context),
-                "allow_clarify": not clarified_already,
+                "allow_clarify": allow_clarify,
                 "top_k": self.tier2_top_k,
                 "min_score": self.tier2_min_score,
             },
@@ -1638,7 +1679,7 @@ class SupportResponder:
                 self.knowledge_responder.query,
                 combined_question,
                 clarification_context=clarification_context,
-                allow_clarify=not clarified_already,
+                allow_clarify=allow_clarify,
             )
         except Exception as exc:
             if isinstance(exc, KnowledgeError):
@@ -1753,7 +1794,7 @@ class SupportResponder:
                 consume_clarification=clarified_already,
             )
 
-        if result.outcome == "need_clarify" and not clarified_already and result.clarify_question:
+        if result.outcome == "need_clarify" and allow_clarify and result.clarify_question:
             log_info(
                 "tier2",
                 "tier2.completed",
@@ -1898,7 +1939,17 @@ class SupportResponder:
         reopened_existing = False
         ack_close_skipped = False
 
-        if plan.campus_issue and reader_id:
+        if plan.campus_issue and plan.target_staff_case_id is not None and reader_id:
+            case = await asyncio.to_thread(
+                self.store.append_campus_followup, plan.target_staff_case_id,
+                account_id=account_id, reader_id=reader_id, merged_text=plan.combined_question,
+                campus=plan.campus, source_batch_id=batch_id, source_event_seq=source_event_seq,
+                expected_generation=outcome.batch.generation,
+            )
+            if case is None:
+                return
+            created_case_id = case.case_id
+        elif plan.campus_issue and reader_id:
             case = await asyncio.to_thread(
                 self.store.create_campus_case,
                 account_id=account_id,

@@ -964,6 +964,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
             manifest = json.loads(zf.read("backup-manifest.json").decode("utf-8"))
         self.assertTrue(manifest["includes_assets"])
         self.assertIn("assets/prompts/clarify_question.md", names)
+        self.assertIn("assets/prompts/BASE.md", names)
         self.assertIn("assets/policies/site_branding.md", names)
 
         # Overwrite prompt & policy on disk after backup.

@@ -130,7 +130,6 @@ class SupportPipeline:
         log_max_rows: int = DEFAULT_LOG_MAX_ROWS,
     ) -> None:
         self.store = store
-        self.store.set_campus_reply_parser(campus_reply)
         self.reader_reply_locks = _ReaderReplyLockPool()
         self.send_text_fn = send_text_fn
         self.fetch_media_fn = fetch_media_fn
@@ -147,6 +146,12 @@ class SupportPipeline:
         self.on_batch_flushed = on_batch_flushed
         self.on_purge = on_purge
         self.responder = responder if responder is not None else getattr(triage_fn, "__self__", None)
+        # Leave free-form explanations to semantic routing when available.
+        self.store.set_campus_reply_parser(
+            lambda text, existing, summary: campus_reply(
+                text, existing, summary, allow_explanation=not getattr(self.responder, "has_decision_router", False),
+            )
+        )
         self.purge_interval_seconds = float(purge_interval_seconds)
         self.poll_interval_seconds = max(0.01, float(poll_interval_seconds))
         self.stale_recovery_interval_seconds = max(0.0, float(stale_recovery_interval_seconds))

@@ -22,6 +22,10 @@ except ModuleNotFoundError:  # pragma: no cover - root venv without PyYAML
 MAX_PROMPT_FILE_BYTES = 128 * 1024
 MAX_PROMPT_BODY_CHARS = 32_000
 
+BASE_CONTEXT_FILENAME = "BASE.md"
+_DEFAULT_BASE_CONTEXT_PATH = (
+    Path(__file__).resolve().parents[1] / "data" / "seed-assets" / "prompts" / BASE_CONTEXT_FILENAME
+)
 _PROMPT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 _FRONTMATTER_RE = re.compile(
     r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)?---[ \t]*(?:\r?\n|\Z)",
@@ -899,14 +903,22 @@ def _read_preset_fields(preset: Any) -> tuple[str, str, str]:
 
 
 class PromptCatalog:
-    """In-memory catalog of system and custom LLM prompt Markdown files."""
+    """In-memory catalog of system and custom LLM prompts and shared background."""
 
     def __init__(
         self,
         prompts: Sequence[PromptDocument],
         *,
         load_errors: Sequence[PromptLoadError] = (),
+        base_context: str = "",
     ) -> None:
+        if not base_context:
+            try:
+                base_context = _DEFAULT_BASE_CONTEXT_PATH.read_text(encoding="utf-8-sig").strip()
+            except (OSError, UnicodeDecodeError) as exc:
+                load_errors = (*load_errors, PromptLoadError(BASE_CONTEXT_FILENAME, f"读取默认背景文件失败：{exc}"))
+        self._base_context = base_context
+
         system_by_id: dict[str, PromptDocument] = {}
         custom_docs: list[PromptDocument] = []
         seen_ids: set[str] = set()
@@ -967,6 +979,7 @@ class PromptCatalog:
         load_errors: list[PromptLoadError] = []
         errored_filenames: set[str] = set()
         errored_prompt_ids: set[str] = set()
+        base_context = ""
 
         for md_path in sorted(dir_path.glob("*.md")):
             if md_path.is_dir():
@@ -981,6 +994,13 @@ class PromptCatalog:
                     )
                 )
                 errored_filenames.add(md_path.name)
+                continue
+
+            if md_path.name == BASE_CONTEXT_FILENAME:
+                base_context = raw_text.lstrip("\ufeff").strip()
+                if not base_context or len(base_context) > MAX_PROMPT_BODY_CHARS:
+                    load_errors.append(PromptLoadError(md_path.name, "背景文件为空或过长，已回退至默认背景"))
+                    base_context = ""
                 continue
 
             validation = validate_prompt_markdown(
@@ -1048,7 +1068,12 @@ class PromptCatalog:
             if prompt_id not in REQUIRED_SYSTEM_PROMPT_IDS:
                 final_docs.append(doc)
 
-        return cls(final_docs, load_errors=load_errors)
+        return cls(final_docs, load_errors=load_errors, base_context=base_context)
+
+    @property
+    def base_context(self) -> str:
+        """Shared Markdown background for interpreting reader questions."""
+        return self._base_context
 
     @property
     def prompts(self) -> tuple[PromptDocument, ...]:
@@ -1197,7 +1222,7 @@ class PromptCatalog:
         source_count: int,
         allow_clarify: bool,
     ) -> str:
-        """Render Tier 2 synthesis prompt matching `KnowledgeBase._build_synthesis_prompt`."""
+        """Render Tier 2 synthesis with shared background and numbered public sources."""
         default_meta = SYSTEM_PROMPT_MAP["tier2_rag_synthesis"].default_extra_meta
         doc = self.get("tier2_rag_synthesis")
         meta = doc.extra_meta if (doc is not None and doc.enabled) else default_meta
@@ -1228,7 +1253,7 @@ class PromptCatalog:
             else ""
         )
         template = self.get_prompt_text("tier2_rag_synthesis")
-        return render_prompt_placeholders(
+        rendered = render_prompt_placeholders(
             template,
             {
                 "source_count": str(source_count),
@@ -1237,6 +1262,16 @@ class PromptCatalog:
                 "extra_ctx": extra_ctx,
                 "clarify_rule": clarify_rule,
             },
+        )
+        if not self.base_context:
+            return rendered
+        return (
+            "Use the campus background below only to interpret campus wording and decide whether campus matters. "
+            "Use context to resolve a likely campus name typo when the intended campus is clear. "
+            "Ask about campus only if it changes the answer. "
+            "Do not cite the background or use it as evidence. Ground the complete answer in the numbered Sources.\n\n"
+            f"<campus_background>\n{self.base_context}\n</campus_background>\n\n"
+            f"{rendered}"
         )
 
 

@@ -34,7 +34,9 @@ def campus_from_text(text: str) -> str | None:
     return _CAMPUS_CODES[next(iter(campuses))] if len(campuses) == 1 else None
 
 
-def campus_reply(text: str, existing_campus: str | None = None, case_summary: str = "") -> str | None:
+def campus_reply(
+    text: str, existing_campus: str | None = None, case_summary: str = "", *, allow_explanation: bool = True,
+) -> str | None:
     """Allow additional context after a location when answering a pending campus question."""
     normalized = unicodedata.normalize("NFKC", text).strip()
     match = _CAMPUS_REPLY_RE.match(normalized)
@@ -42,7 +44,7 @@ def campus_reply(text: str, existing_campus: str | None = None, case_summary: st
         return None
     if match.end() < len(normalized):
         # Only the pending-ticket path has context. Keep standalone filter matches strict.
-        if not case_summary or existing_campus or has_explicit_new_topic(normalized):
+        if not allow_explanation or not case_summary or existing_campus or has_explicit_new_topic(normalized):
             return None
         if campus_from_text(normalized) is None:
             return None
@@ -54,6 +56,34 @@ def campus_reply(text: str, existing_campus: str | None = None, case_summary: st
     ):
         return None
     return campus
+
+
+def campus_question(*, pending: bool, onsite: bool) -> dict[str, object]:
+    """Ask about this message only. Never use a prior ticket as the reader's default location."""
+    criteria = {"none": "校区不明、歧义、与原单无关或不符合其他选项。"}
+    if pending or onsite:
+        subject = "正在补充原单的地点" if pending else "本次现场事项发生地"
+        criteria.update({
+            "sangpushan": f"{subject}，明确指桑浦山校区。",
+            "east_coast": f"{subject}，明确指东海岸校区。",
+        })
+        if pending:
+            criteria["partial"] = "明确在补充原单地点，但仅提供楼层、房间等，无法确定校区。"
+    if not onsite:
+        criteria.update({
+            "desk_sangpushan": "仅询问桑浦山校区服务台的联系方式。",
+            "desk_east_coast": "仅询问东海岸校区服务台的联系方式。",
+            "common": "业务明确、两校区通用的公开咨询，无需提供校区即可回答。",
+        })
+    return {
+        "type": "choice",
+        "instructions": (
+            "只判断最新留言。结合 state.base_context 理解校区简称、口语和明显同音错字；不确定不要猜。"
+            "等待读者补充校区时，地点后附情况、致谢或无需处理仍是对原单的补充，优先判断地点。"
+            "换题或另问业务不算补充，不继承历史校区。"
+        ),
+        "criteria": criteria,
+    }
 
 
 def is_live_temperature_issue(text: str) -> bool:

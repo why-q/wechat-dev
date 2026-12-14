@@ -227,6 +227,7 @@ class PromptsRuntimeWiringTests(unittest.IsolatedAsyncioTestCase):
                     ans = {
                         "route": {"choice": route_choice, "confidence": 0.96},
                         "preset_id": {"choice": "none", "confidence": 0.96},
+                        "campus": {"choice": "none", "confidence": 0.96},
                     }
                     if "case_relation" in payload["questions"]:
                         ans["case_relation"] = {
@@ -401,7 +402,7 @@ class PromptsRuntimeWiringTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("CUSTOM_CHAT_WRAPPER", str(captured_calls[0]["system"]))
                 tier1_user = json.loads(str(captured_calls[0]["user"]))
                 q_spec = tier1_user["questions"]
-                self.assertEqual(q_spec["route"]["instructions"], "CUSTOM_ROUTE_INSTR")
+                self.assertIn("CUSTOM_ROUTE_INSTR", q_spec["route"]["instructions"])
                 self.assertEqual(q_spec["route"]["criteria"]["public_qa"], "CUSTOM_PUBLIC_QA_CRITERIA")
                 self.assertEqual(
                     q_spec["preset_id"]["criteria"]["preset_hours"],
@@ -828,7 +829,7 @@ class AssetsMigrationMonitorRestoreCLILifespanTests(unittest.IsolatedAsyncioTest
                 self.assertFalse(second["categories"][cat]["already_seeded"])
                 self.assertTrue(second["categories"][cat]["seeded_now"])
                 self.assertTrue(is_category_seeded(runtime_root, cat))
-            self.assertEqual(len(second["categories"]["prompts"]["copied"]), 8)
+            self.assertIn("BASE.md", second["categories"]["prompts"]["copied"])
             self.assertEqual(len(second["categories"]["policies"]["copied"]), 4)
 
             # resolve_runtime_root supports prompts_dir & policies_dir
@@ -859,7 +860,8 @@ class AssetsMigrationMonitorRestoreCLILifespanTests(unittest.IsolatedAsyncioTest
             export_dir = root / "export6"
             exported = export_runtime_assets(runtime_root=runtime_root, target_dir=export_dir)
             self.assertEqual(set(exported.keys()), set(ASSET_CATEGORIES))
-            self.assertEqual(len(exported["prompts"]), 7)
+            self.assertIn(export_dir / "prompts" / "BASE.md", exported["prompts"])
+            self.assertNotIn(export_dir / "prompts" / "clarify_question.md", exported["prompts"])
             self.assertEqual(len(exported["policies"]), 3)
 
     async def test_monitor_surfaces_prompt_policy_errors_and_pipeline_restore_reloads(self) -> None:
@@ -998,9 +1000,8 @@ class AssetsMigrationMonitorRestoreCLILifespanTests(unittest.IsolatedAsyncioTest
                 )
             self.assertEqual(rc2, 0)
             exp = json.loads(buf2.getvalue())
-            self.assertEqual(len(exp["categories"]["prompts"]), 8)
+            self.assertTrue((export_dir / "prompts" / "BASE.md").is_file())
             self.assertEqual(len(exp["categories"]["policies"]), 4)
-            self.assertEqual(exp["total_files"], 12)
 
             # EvalWorkspace accepts prompts_dir / policies_dir
             cases_path = root / "cases.jsonl"

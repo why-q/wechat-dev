@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 
 from support_backend.campus import campus_from_text, campus_reply, is_live_temperature_issue
+from support_backend.decision_client import DecisionAnswer
 from support_backend.filters import classify_message
 from support_backend.knowledge import Tier2KnowledgeResponder, Tier2Result, build_chunks_from_corpus
 from support_backend.pipeline import SupportPipeline
@@ -74,10 +75,27 @@ class CampusRoutingTests(unittest.TestCase):
                 self.assertIn(expected, prompt)
 
 
+class CampusDecision:
+    def __init__(self, choice, route="staff_action", relation="same_case_ack", confidence=0.97):
+        self.choice = choice
+        self.route = route
+        self.relation = relation
+        self.confidence = confidence
+
+    def evaluate(self, *, state, questions):
+        if self.choice not in questions["campus"]["criteria"]:
+            raise ValueError("unsupported campus choice")
+        return {
+            "route": DecisionAnswer(self.route, 0.99),
+            "campus": DecisionAnswer(self.choice, self.confidence),
+            "case_relation": DecisionAnswer(self.relation, 0.95 if self.relation == "new_topic" else 0.296),
+        }, 1
+
+
 class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.store = SupportStore(Path(self.tmp.name) / "campus.db", merge_enabled=False)
+        self.store = SupportStore(Path(self.tmp.name) / "campus.db", merge_enabled=False, defer_case_routing_to_triage=True)
         # A conflicting exact alias must not preempt the explicit live issue.
         catalog = PresetCatalog([PresetDocument("bad", "bad", (EXAMPLE,), "", "incorrect", Path("1.bad.md"))])
         self.responder = SupportResponder(store=self.store, preset_catalog=catalog)
@@ -111,6 +129,53 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     def cases(self):
         return self.store._conn.execute("SELECT * FROM staff_cases ORDER BY case_id").fetchall()
+
+    async def test_semantic_campus_answers_beat_low_confidence_ack(self):
+        self.pipeline.auto_reply_allowlist = frozenset({"another-reader"})
+        for reader, text, choice in (
+            ("typo", "桑埔山校区二楼，刚才是系统测试，无需现场处理。", "sangpushan"),
+            ("main", "本部，三楼靠窗。", "sangpushan"),
+            ("new", "我在新校区", "east_coast"),
+            ("floor", "在二楼靠窗", "partial"),
+        ):
+            self.responder.decision_client = None
+            await self.message(EXAMPLE, reader)
+            original = self.cases()[-1]["case_id"]
+            self.responder.decision_client = CampusDecision(choice)
+            await self.message(text, reader)
+            case = self.store.get_staff_case_with_messages(original)
+            self.assertEqual(case["messages"][-1]["content"], text)
+            self.assertEqual(self.cases()[-1]["case_id"], original)
+            self.assertEqual(self.cases()[-1]["campus"], None if choice == "partial" else choice)
+            self.assertEqual(self.cases()[-1]["status"], "open")
+        self.assertEqual(self.sent, [])
+
+    async def test_onsite_campus_requires_confident_evidence(self):
+        self.responder.decision_client = CampusDecision("east_coast")
+        await self.message("新校区图书馆空调太冷了", "known")
+        self.assertEqual(self.cases()[0]["campus"], "east_coast")
+        self.assertNotIn("还是东海岸", dict(self.sent)["known"])
+        self.responder.decision_client = CampusDecision("east_coast", confidence=0.2)
+        await self.message("图书馆里温度太高了", "unknown")
+        self.assertIsNone(self.cases()[-1]["campus"])
+        self.assertIn("还是东海岸", dict(self.sent)["unknown"])
+
+    async def test_campus_independent_reservation_does_not_answer_pending_location(self):
+        await self.message(EXAMPLE)
+        self.responder.decision_client = CampusDecision("common", "clarify", "new_topic")
+
+        class Booking:
+            def query(self, question, *, clarification_context="", allow_clarify=True):
+                if allow_clarify:
+                    return Tier2Result(outcome="need_clarify", clarify_question="哪个校区？")
+                return Tier2Result(outcome="answered", reply_text="请在检索系统提交预约。")
+
+        self.responder.knowledge_responder = Booking()
+        await self.message("本部图书怎么预约？")
+        self.assertIn("提交预约", self.sent[-1][1])
+        self.assertIsNone(self.cases()[0]["campus"])
+        self.assertEqual(len(self.cases()), 1)
+        self.assertIsNone(self.store.get_active_clarification("library", "reader"))
 
     async def test_pending_campus_accepts_location_and_full_explanation(self):
         self.pipeline.auto_reply_allowlist = frozenset({"another-reader"})
@@ -355,6 +420,12 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(numbers[0], replies["single"])
         self.assertNotIn(numbers[1], replies["single"])
         self.assertEqual(self.cases(), [])
+
+        self.responder.decision_client = CampusDecision("desk_east_coast", "public_qa")
+        await self.message("新校区的服务台电话是多少", "alias")
+        self.assertIn(numbers[1], dict(self.sent)["alias"])
+        self.assertNotIn(numbers[0], dict(self.sent)["alias"])
+        self.responder.decision_client = None
 
         card.write_text("---\ntitle: 联系我们\n---\n其他业务内容\n", encoding="utf-8")
         rag._retriever.reload()

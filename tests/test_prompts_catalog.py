@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from support_backend import knowledge, llm_client, prompts as prompts_mod
+from support_backend import llm_client, prompts as prompts_mod
 from support_backend.prompts import (
     MAX_PROMPT_BODY_CHARS,
     MAX_PROMPT_FILE_BYTES,
@@ -107,9 +107,8 @@ class PromptCatalogTests(unittest.TestCase):
         self.assertEqual(set(SYSTEM_PROMPT_MAP.keys()), set(CANONICAL_SYSTEM_IDS))
         self.assertEqual(REQUIRED_SYSTEM_PROMPT_IDS, frozenset(CANONICAL_SYSTEM_IDS))
 
-        seed_files = sorted(SEED_PROMPTS_DIR.glob("*.md"))
-        self.assertEqual(len(seed_files), 8)
-        self.assertEqual({p.stem for p in seed_files}, set(CANONICAL_SYSTEM_IDS))
+        seed_files = {p.stem for p in SEED_PROMPTS_DIR.glob("*.md")}
+        self.assertEqual(seed_files - {"BASE"}, set(CANONICAL_SYSTEM_IDS))
 
         for spec in SYSTEM_PROMPT_SPECS:
             with self.subTest(prompt_id=spec.prompt_id):
@@ -280,26 +279,62 @@ class PromptCatalogTests(unittest.TestCase):
         self.assertEqual(rendered_wrapper, legacy_sys_prompt)
         self.assertEqual(rendered_wrapper.encode("utf-8"), legacy_sys_prompt.encode("utf-8"))
 
-        # 3. Exact byte-for-byte parity for Tier 2 synthesis against KnowledgeBase._build_synthesis_prompt.
+    def test_base_context_falls_back_for_existing_prompt_dirs(self) -> None:
+        default = PromptCatalog.from_dir(None).base_context
+        self.assertIn("桑浦山校区是本部", default)
+        self.assertIn("东海岸校区是新校区", default)
+        self.assertIn("图书预约", default)
+        self.assertEqual(PromptCatalog.from_dir(SEED_PROMPTS_DIR).base_context, default)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prompts_dir = _copy_seed_dir(Path(tmp))
+            base_path = prompts_dir / "BASE.md"
+            base_path.unlink()
+            old_catalog = PromptCatalog.from_dir(prompts_dir)
+            self.assertEqual(old_catalog.base_context, default)
+            self.assertEqual(old_catalog.load_errors, ())
+
+            invalid_backgrounds = {
+                "blank": b" \n",
+                "invalid UTF-8": b"\xff",
+                "overlong": b"x" * (MAX_PROMPT_BODY_CHARS + 1),
+            }
+            for reason, invalid in invalid_backgrounds.items():
+                with self.subTest(reason=reason):
+                    base_path.write_bytes(invalid)
+                    catalog = PromptCatalog.from_dir(prompts_dir)
+                    self.assertEqual(catalog.base_context, default)
+                    self.assertEqual([error.filename for error in catalog.load_errors], ["BASE.md"])
+
+    def test_tier2_keeps_base_override_separate_from_numbered_sources(self) -> None:
+        background = "# 校区说明\n图书预约适用两校区 {source_count}"
+        with tempfile.TemporaryDirectory() as tmp:
+            prompts_dir = _copy_seed_dir(Path(tmp))
+            (prompts_dir / "BASE.md").write_text(background, encoding="utf-8-sig")
+            catalog = PromptCatalog.from_dir(prompts_dir)
+
+        self.assertEqual(catalog.base_context, background)
+        self.assertEqual(catalog.load_errors, ())
+        sources = "[1] 可预约已借出的图书。"
         for allow_clarify in (True, False):
-            for clar_ctx in ("", "读者补充：我在东海岸校区"):
-                with self.subTest(allow_clarify=allow_clarify, has_ctx=bool(clar_ctx)):
-                    legacy_t2 = knowledge.Tier2KnowledgeResponder._build_synthesis_prompt(
-                        question="东海岸校区几点开门？",
-                        clarification_context=clar_ctx,
-                        context_text="[1] 东海岸校区开放时间为 08:00-22:00",
-                        source_count=3,
-                        allow_clarify=allow_clarify,
-                    )
-                    rendered_t2 = catalog.render_tier2_synthesis(
-                        question="东海岸校区几点开门？",
-                        clarification_context=clar_ctx,
-                        context_text="[1] 东海岸校区开放时间为 08:00-22:00",
-                        source_count=3,
-                        allow_clarify=allow_clarify,
-                    )
-                    self.assertEqual(rendered_t2, legacy_t2)
-                    self.assertEqual(rendered_t2.encode("utf-8"), legacy_t2.encode("utf-8"))
+            with self.subTest(allow_clarify=allow_clarify):
+                rendered = catalog.render_tier2_synthesis(
+                    question="那怎么预约？",
+                    clarification_context="读者补充：我在本部",
+                    context_text=sources,
+                    source_count=1,
+                    allow_clarify=allow_clarify,
+                )
+                background_section, source_section = rendered.split("Sources (valid indices 1..1):\n", 1)
+                self.assertIn(background, background_section)
+                self.assertIn("Do not cite the background or use it as evidence.", background_section)
+                self.assertIn("Ask about campus only if it changes the answer.", background_section)
+                self.assertNotIn(background, source_section)
+                self.assertTrue(source_section.startswith(sources))
+                self.assertIn("读者补充：我在本部", source_section)
+                self.assertIn("Only choose outcome='answered' when the Sources explicitly support", source_section)
+                if not allow_clarify:
+                    self.assertIn("Do NOT choose 'need_clarify'", source_section)
 
     def test_render_prompt_placeholders_preserves_json_braces_and_prevents_double_substitution(
         self,
