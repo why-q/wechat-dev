@@ -10,7 +10,7 @@ from pathlib import Path
 import threading
 from typing import Any, Awaitable, Callable
 
-from .campus import campus_from_text, campus_question, campus_reply, explicit_new_topic, has_explicit_new_topic, is_live_onsite_issue
+from .campus import campus_from_text, campus_question, campus_reply, explicit_new_topic, has_explicit_new_topic
 from .assets_migration import resolve_active_presets_dirs
 from .db import DEFAULT_AUTO_CLOSE_REPLIED_SECONDS, FlushOutcome, SupportStore
 from .decision_client import DecisionClientError, SystemOneClient
@@ -36,6 +36,7 @@ from .learned_rules import (
     DEFAULT_LEARN_AUTO_MIN_CONFIDENCE,
     DEFAULT_LEARN_AUTO_MIN_READERS,
     DEFAULT_LEARN_AUTO_PRESET_ROUTE_MIN_CONFIDENCE,
+    DEFAULT_LEARN_CANDIDATE_MIN_CONFIDENCE,
     LearnedRuleMatcher,
     build_preset_alias_owner_map,
     hash_reader_for_quorum,
@@ -624,7 +625,6 @@ class SupportResponder:
             else merged_text
         )
 
-        onsite = is_live_onsite_issue(merged_text) and not has_explicit_new_topic(merged_text)
         if is_campus_contact_question(merged_text):
             return await self._contact_plan(batch_id, source_seq, merged_text, clarified_already)
 
@@ -649,7 +649,7 @@ class SupportResponder:
         )
 
         # Tier 1a: Exact symmetric alias match against `1.` presets.
-        exact_hit = None if onsite else preset_catalog.match_exact(merged_text)
+        exact_hit = preset_catalog.match_exact(merged_text)
         if exact_hit is not None:
             log_info(
                 "tier1",
@@ -689,8 +689,9 @@ class SupportResponder:
         # Tier 1a-learned: Hot-reloaded learned exact & anchored-regex routing rules.
         with self._learned_lock:
             learned_matcher = self.learned_rule_matcher
-        learned_hit, learned_stage = (None, "") if onsite else learned_matcher.match_tier1(merged_text)
-        if learned_hit is not None:
+        learned_hit, learned_stage = learned_matcher.match_tier1(merged_text)
+        onsite_hit = learned_hit is not None and learned_hit.target_kind == "onsite"
+        if learned_hit is not None and not onsite_hit:
             learned_plan = self._build_learned_hit_plan(
                 learned_hit=learned_hit,
                 learned_stage=learned_stage,
@@ -735,6 +736,15 @@ class SupportResponder:
             if active_case is not None
             else ""
         )
+        # A pending conversation needs a relation decision, even for an approved exact phrase.
+        if (onsite_hit and not active_case and not clarified_already and not new_topic
+                and outcome.batch.message_count == 1):
+            log_info(
+                "tier1", "tier1a.learned_exact", f"现场处置精确词 #{learned_hit.rule_id} 命中",
+                flow_stage="自学习精确词 → 现场处置", seq=source_seq, batch_id=batch_id,
+                detail={"rule_id": learned_hit.rule_id, "target_kind": "onsite"}, store=self.store,
+            )
+            return self._onsite_plan(merged_text, campus=None, learned_rule_id=learned_hit.rule_id)
         decision_route = "unconfigured"
         decision_error_code = ""
         decision_preset_id = ""
@@ -744,6 +754,7 @@ class SupportResponder:
         case_relation = ""
         case_relation_confidence: float | None = None
         campus_choice = "none"
+        campus_confidence = None
         pending = None
         if self.has_decision_router:
             if not new_topic and active_case and active_case.get("needs_campus") and not active_case.get("campus"):
@@ -763,7 +774,6 @@ class SupportResponder:
                     reader_reply=merged_text if active_clarify else "",
                     active_case=active_case,
                     pending_campus=pending is not None,
-                    onsite=onsite,
                 )
                 decision_duration_ms = duration_ms
                 route_ans = answers.get("route")
@@ -783,6 +793,7 @@ class SupportResponder:
                 if (location and decision_route != "error" and location.choice
                         and self._route_conf_ok(location.confidence, self.case_relation_min_confidence)):
                     campus_choice = location.choice
+                    campus_confidence = location.confidence
                 if case_rel_ans is not None and isinstance(case_rel_ans.choice, str) and case_rel_ans.choice.strip():
                     case_relation = case_rel_ans.choice.strip()
                     case_relation_confidence = case_rel_ans.confidence
@@ -989,22 +1000,15 @@ class SupportResponder:
                 decision_route=decision_route, decision_duration_ms=decision_duration_ms,
                 consume_clarification=clarified_already,
             )
-        # Fixed onsite detection wins. Only the unmatched path offers new onsite choices.
-        semantic_onsite = (
-            not onsite and decision_route in ("staff_action", "vague_complaint", "clarify")
+        if (
+            decision_route in ("staff_action", "vague_complaint", "clarify")
             and campus_choice in ("onsite_unknown", "onsite_sangpushan", "onsite_east_coast")
             and not (active_case and rel_conf_ok and case_relation in ("same_case_followup", "same_case_ack"))
-        )
-        if onsite or semantic_onsite:
-            if semantic_onsite:
-                campus = None if campus_choice == "onsite_unknown" else campus_choice.removeprefix("onsite_")
-            campus = campus_from_text(merged_text) or (campus if semantic_onsite or not pending else None)
-            return TriagePlan(
-                stage_path="campus_staff", clarified_already=False, combined_question=merged_text,
-                reply_text="已为您登记馆员待办。请问是桑浦山校区还是东海岸校区？" if campus is None else HUMAN_HANDOFF_REPLY,
-                trigger_kind="campus_clarify" if campus is None else "campus_staff",
-                decision_route="staff_action", consume_clarification=clarified_already,
-                campus_issue=True, campus=campus,
+        ):
+            campus = campus_from_text(merged_text) if campus_choice == "onsite_unknown" else campus_choice.removeprefix("onsite_")
+            return self._onsite_plan(
+                merged_text, campus=campus, clarified=clarified_already, has_active_case=active_case is not None,
+                confidence=campus_confidence, duration_ms=decision_duration_ms,
             )
         if decision_route in ("public_qa", "clarify"):
             if campus_choice in ("desk_sangpushan", "desk_east_coast"):
@@ -1508,6 +1512,21 @@ class SupportResponder:
             campus_independent=campus_choice == "common",
         )
 
+    @staticmethod
+    def _onsite_plan(
+        text: str, *, campus: str | None, clarified: bool = False, has_active_case: bool = False,
+        confidence: float | None = None, duration_ms: int | None = None, learned_rule_id: int | None = None,
+    ) -> TriagePlan:
+        return TriagePlan(
+            stage_path="campus_staff", clarified_already=clarified, combined_question=text,
+            reply_text="已为您登记馆员待办。请问是桑浦山校区还是东海岸校区？" if campus is None else HUMAN_HANDOFF_REPLY,
+            trigger_kind="campus_clarify" if campus is None else "campus_staff",
+            decision_route="staff_action", consume_clarification=clarified,
+            decision_confidence=confidence, decision_duration_ms=duration_ms,
+            decision_has_active_case=has_active_case, learned_rule_id=learned_rule_id,
+            campus_issue=True, campus=campus,
+        )
+
     def _call_decision_model(
         self,
         *,
@@ -1519,7 +1538,6 @@ class SupportResponder:
         preset_catalog: PresetCatalog | None = None,
         active_case: dict[str, Any] | None = None,
         pending_campus: bool = False,
-        onsite: bool = False,
     ):
         if self.decision_client is None and self.model_router is None:
             raise DecisionClientError("unconfigured")
@@ -1562,7 +1580,7 @@ class SupportResponder:
             clarified_already=clarified_already,
             has_active_case=(active_case is not None),
         )
-        questions["campus"] = campus_question(pending=pending_campus, onsite=onsite)
+        questions["campus"] = campus_question(pending=pending_campus)
         questions["route"]["instructions"] += (
             " 用 state.base_context 理解读者表述，不作为答案依据。图书预约等通用问题直接回答，不追问校区。"
         )
@@ -2172,7 +2190,7 @@ class SupportResponder:
                 await asyncio.to_thread(self.store.record_learned_rule_hit, plan.learned_rule_id)
             except Exception:
                 pass
-        elif self.auto_learn_enabled and not plan.campus_issue:
+        elif self.auto_learn_enabled:
             try:
                 await asyncio.to_thread(self._maybe_capture_learned_rule, outcome, plan, source_event_seq)
             except Exception as exc:
@@ -2432,7 +2450,12 @@ class SupportResponder:
         primary_conf: float | None = None
         auto_eligible = False
 
-        if plan.stage_path == "decision_preset" and plan.preset_id:
+        if plan.stage_path == "campus_staff" and plan.campus is None:
+            primary_conf = plan.decision_confidence
+            if primary_conf is None or primary_conf < DEFAULT_LEARN_CANDIDATE_MIN_CONFIDENCE:
+                return
+            target_kind = target_id = "onsite"
+        elif plan.stage_path == "decision_preset" and plan.preset_id:
             target_kind = "preset"
             target_id = plan.preset_id
             primary_conf = plan.decision_confidence

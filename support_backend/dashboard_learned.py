@@ -576,6 +576,9 @@ def _render_rule_row(
 
     hidden_ret = f'<input type="hidden" name="return_query" value="{html.escape(return_query)}">'
     target_options = _render_target_options(templates, selected_key=tpl_key)
+    regex_option = "" if rule.target_kind == "onsite" else (
+        f'<option value="regex"{" selected" if rule.match_type == "regex" else ""}>锚定正则 ^...$</option>'
+    )
 
     actions: list[str] = []
     edit_drawer_html = ""
@@ -600,7 +603,7 @@ def _render_rule_row(
             f'<select name="target_key" class="form-control" aria-label="目标模板">{target_options}</select>'
             '<select name="match_type" class="form-control" aria-label="匹配模式">'
             f'<option value="exact"{" selected" if rule.match_type == "exact" else ""}>精确整句</option>'
-            f'<option value="regex"{" selected" if rule.match_type == "regex" else ""}>锚定正则 ^...$</option>'
+            f"{regex_option}"
             "</select>"
             f'<input type="text" name="normalized_pattern" class="form-control" value="{html.escape(rule.normalized_pattern)}" required>'
             '<button type="submit" class="button button--xs">保存并生效</button>'
@@ -622,7 +625,7 @@ def _render_rule_row(
             f'<select name="target_key" class="form-control" aria-label="目标模板">{target_options}</select>'
             '<select name="match_type" class="form-control" aria-label="匹配模式">'
             f'<option value="exact"{" selected" if rule.match_type == "exact" else ""}>精确整句</option>'
-            f'<option value="regex"{" selected" if rule.match_type == "regex" else ""}>锚定正则 ^...$</option>'
+            f"{regex_option}"
             "</select>"
             f'<input type="text" name="normalized_pattern" class="form-control" value="{html.escape(rule.normalized_pattern)}" required>'
             '<button type="submit" class="button button--xs">保存并更新</button>'
@@ -790,6 +793,14 @@ def _render_template_card(
     else:
         list_html = '<p class="learned-empty-inline">该模板当前筛选下暂无自学习词条，可直接在下方添加触发词或正则。</p>'
 
+    if tpl.target_kind == "onsite":
+        regex_option = ""
+        placeholder = "只填不含地点的完整短句"
+        if not rules:
+            list_html = '<p class="learned-empty-inline">暂无词条。现场处置只按整句匹配，候选词须人工批准。</p>'
+    else:
+        regex_option = '<option value="regex">锚定正则 ^...$</option>'
+        placeholder = f"输入绑定到「{html.escape(tpl.title)}」的词条或 ^...$ 正则"
     add_bar = (
         '<form method="post" action="/dashboard/admin/learned-rules/create" class="learned-add-bar">'
         f"{hidden_ret}"
@@ -797,9 +808,9 @@ def _render_template_card(
         '<span class="learned-add-bar-label">添加触发词</span>'
         '<select name="match_type" class="form-control" aria-label="匹配模式">'
         '<option value="exact" selected>精确整句</option>'
-        '<option value="regex">锚定正则 ^...$</option>'
+        f"{regex_option}"
         "</select>"
-        f'<input type="text" name="pattern" class="form-control" placeholder="输入绑定到「{html.escape(tpl.title)}」的词条或 ^...$ 正则" required>'
+        f'<input type="text" name="pattern" class="form-control" placeholder="{placeholder}" required>'
         '<button type="submit" class="button button--xs">+ 添加生效</button>'
         "</form>"
     )

@@ -7,7 +7,7 @@ import re
 from typing import Any
 import unicodedata
 
-from .campus import campus_reply, has_explicit_new_topic, is_live_onsite_issue
+from .campus import campus_reply, has_explicit_new_topic
 
 EMERGENCY_CONTACT_REPLY = (
     "如您遇到紧急情况，请立即联系图书馆值班工作人员：\n"
@@ -146,7 +146,7 @@ _LOCKER_OR_MACHINE_CONTEXT_RE = re.compile(
 _PURCHASE_RECOMMENDATION_RE = re.compile(r"(?:荐购|推荐购买|推荐买|增订期刊|购买新书)")
 _ACTIVE_INCIDENT_OR_QUESTION_RE = re.compile(
     r"(?:怎么|如何|请问|为什么|为何|在哪|几点|什么时候|能否|能不能|可不可以|可以吗|吗[？?]?$|"
-    r"[？?]$|投诉|举报|占位|占座|吵死|扣费|扣钱|罚[款钱]|报错|打不开|扫不了|退钱|丢失|遗失)"
+    r"[？?]$|(?P<incident>投诉|举报|占位|占座|吵死|扣费|扣钱|罚[款钱]|报错|打不开|扫不了|退钱|丢失|遗失))"
 )
 _FEEDBACK_POSITIVE_OR_SUGGESTION_RE = re.compile(
     r"(?:^(?:建议|反馈|意见|意见建议|提议|吐槽|表扬|点赞)[:：\s]*|"
@@ -370,16 +370,6 @@ def classify_message(
     if campus_reply(normalized_text) is not None:
         return FilterDecision(category="question", reason="campus_reply", normalized_text=trimmed_text)
 
-    if is_live_onsite_issue(normalized_text):
-        if rule_catalog is not None:
-            emergency, reason = rule_catalog.match_emergency(normalized_text)
-        else:
-            emergency = _is_hard_safety_or_medical_emergency(normalized_text) or _is_hard_physical_trapped_emergency(normalized_text)
-            reason = "emergency_rule"
-        if emergency:
-            return FilterDecision(category="emergency", reason=reason or "emergency_rule", normalized_text=trimmed_text)
-        return FilterDecision(category="question", reason="live_onsite_issue", normalized_text=trimmed_text)
-
     if enroll_target and normalized_phrase == enroll_target:
         return FilterDecision(category="gray_enroll", reason="gray_allowlist_keyword", normalized_text=trimmed_text)
 
@@ -438,9 +428,19 @@ def classify_message(
                 normalized_text=trimmed_text,
             )
 
-        if _AI_RESPONSE_REPORT_RE.match(normalized_text):
-            return FilterDecision(category="feedback", reason="reader_suggestion", normalized_text=trimmed_text)
+    else:
+        if _is_hard_safety_or_medical_emergency(normalized_text):
+            return FilterDecision(category="emergency", reason="safety_or_medical_keyword", normalized_text=trimmed_text)
+        if _is_hard_physical_trapped_emergency(normalized_text):
+            return FilterDecision(category="emergency", reason="physical_trapped", normalized_text=trimmed_text)
 
+    if _AI_RESPONSE_REPORT_RE.match(normalized_text):
+        incident = _ACTIVE_INCIDENT_OR_QUESTION_RE.search(normalized_text)
+        if incident and incident.group("incident"):
+            return FilterDecision(category="question", reason="normal_text_question", normalized_text=trimmed_text)
+        return FilterDecision(category="feedback", reason="reader_suggestion", normalized_text=trimmed_text)
+
+    if rule_catalog is not None:
         matched_feedback, feedback_reason = rule_catalog.match_feedback(normalized_text)
         if matched_feedback:
             return FilterDecision(
@@ -449,15 +449,6 @@ def classify_message(
                 normalized_text=trimmed_text,
             )
     else:
-        if _is_hard_safety_or_medical_emergency(normalized_text):
-            return FilterDecision(category="emergency", reason="safety_or_medical_keyword", normalized_text=trimmed_text)
-
-        if _is_hard_physical_trapped_emergency(normalized_text):
-            return FilterDecision(category="emergency", reason="physical_trapped", normalized_text=trimmed_text)
-
-        if _AI_RESPONSE_REPORT_RE.match(normalized_text):
-            return FilterDecision(category="feedback", reason="reader_suggestion", normalized_text=trimmed_text)
-
         if (
             _FEEDBACK_POSITIVE_OR_SUGGESTION_RE.search(normalized_text)
             and not _PURCHASE_RECOMMENDATION_RE.search(normalized_text)

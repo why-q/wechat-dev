@@ -9,6 +9,7 @@ import re
 import unicodedata
 from typing import Any
 
+from .campus import _CAMPUS_RE
 from .filters import (
     GREETING_REPLY,
     _GREETING_EXACT_TOKENS,
@@ -22,7 +23,7 @@ from .presets import (
 )
 
 VALID_LEARNED_TARGET_KINDS = frozenset(
-    {"preset", "greeting", "vague_complaint", "unknown", "invalid"}
+    {"preset", "greeting", "vague_complaint", "unknown", "invalid", "onsite"}
 )
 VALID_LEARNED_MATCH_TYPES = frozenset({"exact", "regex"})
 VALID_LEARNED_STATUSES = frozenset({"candidate", "active", "revoked", "denylisted"})
@@ -51,6 +52,7 @@ _HARD_SAFETY_BLOCK_RE = re.compile(
 _INCIDENT_OR_ERROR_BLOCK_RE = re.compile(
     r"(?:报错|失败|不行|不了|打不开|扫不了|连不上|登不上|进不去|投诉|举报|占座|占位|扣费|扣钱|罚款|罚钱|丢失|遗失|坏了|故障|退钱)"
 )
+_ONSITE_LOCATION_RE = re.compile(r"校区|馆区|[一二三四五六七八九十百零两\d]+(?:号(?:房|室)?|楼|层|区|室)")
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*?]")
 _UNGUARDED_WILDCARD_RE = re.compile(r"(?<!\\)\.[*+]")
 
@@ -60,7 +62,7 @@ class LearnedRule:
     """One persisted learned routing rule (exact normalized phrase or anchored regex)."""
 
     rule_id: int
-    target_kind: str  # preset | greeting | vague_complaint | unknown | invalid
+    target_kind: str  # preset | greeting | vague_complaint | unknown | invalid | onsite
     target_id: str  # preset_id or same as target_kind
     match_type: str  # exact | regex
     normalized_pattern: str
@@ -144,34 +146,46 @@ def validate_exact_candidate(
         return False, "invalid_target_kind", ""
     if not clean_target_id:
         return False, "missing_target_id", ""
+    if clean_kind == "onsite" and clean_target_id != "onsite":
+        return False, "invalid_target_id", ""
 
     text = str(raw_text or "")
     if "\n" in text or "\r" in text:
         return False, "multiline_text", ""
-    if _URL_RE.search(text):
-        return False, "contains_url", ""
-    if _BOOK_TITLE_RE.search(text):
-        return False, "contains_book_title", ""
-    if _EMAIL_RE.search(text):
-        return False, "contains_email", ""
-    if _LONG_DIGITS_RE.search(text):
-        return False, "contains_long_digits", ""
+    if clean_kind == "onsite":
+        guard_text = unicodedata.normalize("NFKC", text)
+        without_emoji = _WECHAT_EMOJI_RE.sub("", text)
+        guard_texts = (guard_text, unicodedata.normalize("NFKC", without_emoji)) if without_emoji != text else (guard_text,)
+    else:
+        guard_texts = (text,)
 
     guardrails_cfg = policy_catalog.learned_guardrails if policy_catalog is not None else None
-    if guardrails_cfg is not None:
-        if guardrails_cfg.matches_personal_case(text):
-            return False, "personal_or_case_specific", ""
-        if guardrails_cfg.matches_hard_safety_block(text):
-            return False, "safety_keyword_blocked", ""
-        if clean_kind != "vague_complaint" and guardrails_cfg.matches_incident_or_error_block(text):
-            return False, "incident_or_error_blocked", ""
-    else:
-        if _PERSONAL_CASE_RE.search(text):
-            return False, "personal_or_case_specific", ""
-        if _HARD_SAFETY_BLOCK_RE.search(text):
-            return False, "safety_keyword_blocked", ""
-        if clean_kind != "vague_complaint" and _INCIDENT_OR_ERROR_BLOCK_RE.search(text):
-            return False, "incident_or_error_blocked", ""
+    for guard_text in guard_texts:
+        if _URL_RE.search(guard_text):
+            return False, "contains_url", ""
+        if _BOOK_TITLE_RE.search(guard_text):
+            return False, "contains_book_title", ""
+        if _EMAIL_RE.search(guard_text):
+            return False, "contains_email", ""
+        if _LONG_DIGITS_RE.search(guard_text):
+            return False, "contains_long_digits", ""
+
+        if guardrails_cfg is not None:
+            if guardrails_cfg.matches_personal_case(guard_text):
+                return False, "personal_or_case_specific", ""
+            if guardrails_cfg.matches_hard_safety_block(guard_text):
+                return False, "safety_keyword_blocked", ""
+            if clean_kind != "vague_complaint" and guardrails_cfg.matches_incident_or_error_block(guard_text):
+                return False, "incident_or_error_blocked", ""
+        else:
+            if _PERSONAL_CASE_RE.search(guard_text):
+                return False, "personal_or_case_specific", ""
+            if _HARD_SAFETY_BLOCK_RE.search(guard_text):
+                return False, "safety_keyword_blocked", ""
+            if clean_kind != "vague_complaint" and _INCIDENT_OR_ERROR_BLOCK_RE.search(guard_text):
+                return False, "incident_or_error_blocked", ""
+        if clean_kind == "onsite" and (_CAMPUS_RE.search(guard_text) or _ONSITE_LOCATION_RE.search(guard_text)):
+            return False, "onsite_location_blocked", ""
 
     eff_min_len = (
         int(min_len)
@@ -270,6 +284,10 @@ class LearnedRuleMatcher:
             if rule.status != "active":
                 continue
             if rule.target_kind not in VALID_LEARNED_TARGET_KINDS:
+                continue
+            if rule.target_kind == "onsite" and (
+                rule.target_id != "onsite" or rule.match_type != "exact" or rule.source != "human_approved"
+            ):
                 continue
             if rule.match_type == "exact":
                 key = normalize_learned_pattern(rule.normalized_pattern)
@@ -400,6 +418,8 @@ def parse_target_key(raw_key: str) -> tuple[str, str]:
     clean_id = target_id.strip()
     if clean_kind not in VALID_LEARNED_TARGET_KINDS or not clean_id:
         raise ValueError("invalid target_key")
+    if clean_kind == "onsite" and clean_id != "onsite":
+        raise ValueError("invalid target_key")
     if clean_kind != "preset" and clean_id != clean_kind:
         clean_id = clean_kind
     return clean_kind, clean_id
@@ -495,6 +515,15 @@ def build_target_template_registry(
                 is_builtin=True,
                 editable=True,
                 is_overridden=unknown_overridden,
+            ),
+            TargetTemplate(
+                target_kind="onsite",
+                target_id="onsite",
+                title="现场处置",
+                group_label="内置分流动作",
+                reply_preview="（创建馆员待办，并请读者补充校区）",
+                is_builtin=True,
+                editable=False,
             ),
             TargetTemplate(
                 target_kind="invalid",

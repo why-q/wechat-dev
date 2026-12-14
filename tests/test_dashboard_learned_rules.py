@@ -61,6 +61,30 @@ def _build_app(tmp_path: Path):
 
 
 class DashboardLearnedRulesTests(unittest.TestCase):
+    def test_onsite_approval_rejects_regex_and_loads_only_the_whole_phrase(self):
+        async def scenario(app, store, responder):
+            candidate = store.record_learned_rule_candidate(
+                target_kind="onsite", target_id="onsite", normalized_pattern="图书馆好热",
+                raw_example="图书馆好热", reader_hash="test", confidence=0.99, auto_eligible=False,
+            )["rule"]
+            origin = "https://dashboard.example.test"
+            headers = {"Authorization": _basic_auth("admin", "secret-admin-password-123"), "Origin": origin}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin, headers=headers) as client:
+                url = f"/dashboard/admin/learned-rules/{candidate.rule_id}/approve"
+                refused = await client.post(url, data={"match_type": "regex", "normalized_pattern": "^图书馆好热$"})
+                self.assertIn("result=invalid", refused.headers["location"])
+                self.assertEqual(store.get_learned_rule(candidate.rule_id).status, "candidate")
+                approved = await client.post(url, data={"match_type": "exact"})
+                self.assertIn("result=approved", approved.headers["location"])
+                self.assertEqual(responder.learned_rule_matcher.match_tier1("图书馆好热！")[0].rule_id, candidate.rule_id)
+                self.assertIsNone(responder.learned_rule_matcher.match_tier1("图书馆好热，怎么办")[0])
+
+        with tempfile.TemporaryDirectory() as directory:
+            app, store, responder = _build_app(Path(directory))
+            try:
+                asyncio.run(scenario(app, store, responder))
+            finally:
+                store.close()
     def test_dashboard_learned_rules_approve_regex_revoke_and_triage_auto_revoke(self) -> None:
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)

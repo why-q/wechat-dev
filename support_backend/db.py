@@ -39,6 +39,7 @@ from .learned_rules import (
     VALID_LEARNED_STATUSES,
     VALID_LEARNED_TARGET_KINDS,
     normalize_learned_pattern,
+    validate_exact_candidate,
     validate_regex_pattern,
 )
 from .media import (
@@ -11176,6 +11177,18 @@ class SupportStore:
         clean_hash = str(reader_hash or "").strip()[:32]
         if clean_kind not in VALID_LEARNED_TARGET_KINDS or not clean_target or not clean_pattern:
             return {"action": "ignored", "reason": "invalid_input", "promoted": False, "rule": None}
+        if clean_kind == "onsite":
+            ok, reason, example_pattern = validate_exact_candidate(
+                raw_example or normalized_pattern, target_kind=clean_kind, target_id=clean_target
+            )
+            if not ok or example_pattern != clean_pattern:
+                return {
+                    "action": "ignored",
+                    "reason": reason if not ok else "example_pattern_mismatch",
+                    "promoted": False,
+                    "rule": None,
+                }
+            auto_eligible = False
 
         quorum = max(1, int(auto_min_readers))
         now_val = float(self._clock() if now_epoch is None else now_epoch)
@@ -11443,27 +11456,36 @@ class SupportStore:
             eff_type = str(match_type or row["match_type"] or "exact").strip().lower()
             if eff_type not in VALID_LEARNED_MATCH_TYPES:
                 raise ValueError(f"unsupported match_type: {eff_type!r}")
-            provided_pattern = (
-                str(normalized_pattern).strip()
-                if normalized_pattern is not None and str(normalized_pattern).strip()
-                else ""
-            )
+            raw_input = str(normalized_pattern or "")
+            provided_pattern = raw_input.strip()
             old_pattern = str(row["normalized_pattern"] or "")
-            eff_pattern = provided_pattern if provided_pattern else old_pattern
-            if eff_type == "exact":
+            eff_pattern = provided_pattern or old_pattern
+            eff_raw_example = str(row["raw_example"] or "")
+            if eff_kind == "onsite":
+                if eff_type != "exact":
+                    raise ValueError("onsite_requires_exact")
+                if provided_pattern:
+                    eff_raw_example = raw_input
+                elif normalize_learned_pattern(eff_raw_example) != old_pattern:
+                    eff_raw_example = old_pattern
+                ok, reason, eff_pattern = validate_exact_candidate(
+                    eff_raw_example, target_kind=eff_kind, target_id=eff_target_id
+                )
+                if not ok:
+                    raise ValueError(reason)
+                eff_raw_example = " ".join(eff_raw_example.split())[:32]
+            elif eff_type == "exact":
                 eff_pattern = normalize_learned_pattern(eff_pattern)
                 if not eff_pattern:
                     raise ValueError("empty exact pattern")
+                if provided_pattern and (
+                    eff_pattern != old_pattern or normalize_learned_pattern(eff_raw_example) != eff_pattern
+                ):
+                    eff_raw_example = " ".join(provided_pattern.split())[:32]
             else:
                 ok, reason = validate_regex_pattern(eff_pattern)
                 if not ok:
                     raise ValueError(f"invalid regex pattern: {reason}")
-            eff_raw_example = str(row["raw_example"] or "")
-            if eff_type == "exact" and provided_pattern and (
-                eff_pattern != old_pattern
-                or normalize_learned_pattern(eff_raw_example) != eff_pattern
-            ):
-                eff_raw_example = " ".join(provided_pattern.split()).strip()[:32]
             try:
                 with self._conn:
                     self._conn.execute(
@@ -11521,12 +11543,21 @@ class SupportStore:
         clean_target = str(target_id or "").strip()
         clean_type = str(match_type or "exact").strip().lower()
         clean_op = str(operator_username or "").strip()[:64]
-        raw_input = " ".join(str(pattern or "").split()).strip()
+        raw_pattern = str(pattern or "")
+        raw_input = " ".join(raw_pattern.split()).strip()
         if clean_kind not in VALID_LEARNED_TARGET_KINDS or not clean_target:
             raise ValueError("invalid_target")
         if clean_type not in VALID_LEARNED_MATCH_TYPES:
             raise ValueError("invalid_match_type")
-        if clean_type == "exact":
+        if clean_kind == "onsite":
+            if clean_type != "exact":
+                raise ValueError("onsite_requires_exact")
+            ok, reason, eff_pattern = validate_exact_candidate(
+                raw_pattern, target_kind=clean_kind, target_id=clean_target
+            )
+            if not ok:
+                raise ValueError(reason)
+        elif clean_type == "exact":
             eff_pattern = normalize_learned_pattern(raw_input)
             if not eff_pattern or len(eff_pattern) > 24:
                 raise ValueError("invalid_exact_pattern")

@@ -9,12 +9,12 @@ import threading
 from types import SimpleNamespace
 import unittest
 
-from support_backend.campus import campus_from_text, campus_reply, is_live_temperature_issue
+from support_backend.campus import campus_from_text, campus_reply
 from support_backend.decision_client import DecisionAnswer
 from support_backend.filters import classify_message
 from support_backend.knowledge import Tier2KnowledgeResponder, Tier2Result, build_chunks_from_corpus
 from support_backend.pipeline import SupportPipeline
-from support_backend.presets import PresetCatalog, PresetDocument
+from support_backend.presets import PresetCatalog
 from support_backend.prompts import PromptCatalog
 from support_backend.responder import SupportResponder, TriagePlan
 from support_backend.db import FlushOutcome, SupportStore
@@ -24,18 +24,15 @@ EXAMPLE = "图书馆太热了😭降温也不用开这么大的暖气吧"
 
 
 class CampusRoutingTests(unittest.TestCase):
-    def test_explicit_live_issue_does_not_match_historical_or_contact_questions(self):
-        self.assertTrue(is_live_temperature_issue(EXAMPLE))
-        self.assertTrue(is_live_temperature_issue("东海岸图书馆空调太冷了"))
-        for text in ("去年图书馆太热的意见", "图书馆太热怎么联系服务台报修", "建议以后改善图书馆温度", "表扬图书馆"):
-            self.assertFalse(is_live_temperature_issue(text), text)
-        self.assertEqual(classify_message("text", EXAMPLE).reason, "live_onsite_issue")
+    def test_unlearned_complaints_reach_triage_without_bypassing_emergency(self):
+        for text in (EXAMPLE, "图书馆好热", "东海岸图书馆空调太冷了", "去年图书馆太热的意见", "图书馆太热怎么联系服务台报修"):
+            self.assertEqual(classify_message("text", text).category, "question", text)
         self.assertEqual(classify_message("text", "人工").category, "human_request")
         self.assertEqual(classify_message("text", "图书馆着火了，太热了").category, "emergency")
         self.assertEqual(classify_message("text", "反馈：建议增加座位").category, "feedback")
 
     def test_actionable_feedback_keeps_campus_policy(self):
-        self.assertEqual(classify_message("text", "反馈：馆内有人占座").reason, "live_onsite_issue")
+        self.assertEqual(classify_message("text", "反馈：馆内有人占座").category, "question")
         self.assertEqual(classify_message("text", "反馈：建议增加座位").category, "feedback")
 
     def test_campus_parser_rejects_mixed_new_topics(self):
@@ -47,7 +44,7 @@ class CampusRoutingTests(unittest.TestCase):
         self.assertEqual(campus_reply("更正，桑浦山校区二楼", "east_coast"), "sangpushan")
         self.assertIsNone(campus_reply("东海岸三楼，另外开馆时间是几点？"))
         self.assertEqual(campus_reply("东海岸三楼，暖气还是太热", None, EXAMPLE), "east_coast")
-        self.assertIsNone(campus_reply("东海岸三楼，暖气还是太热", None, "馆内有人占座"))
+        self.assertIsNone(campus_reply("东海岸三楼，暖气还是太热", None, "馆内有人占座", allow_explanation=False))
         self.assertIsNone(campus_reply("东海岸三楼，暖气还是太热，另外开馆时间？", None, EXAMPLE))
 
     def test_builtin_and_seeded_prompt_instruct_grounded_parallel_answers(self):
@@ -81,8 +78,10 @@ class CampusDecision:
         self.route = route
         self.relation = relation
         self.confidence = confidence
+        self.calls = 0
 
     def evaluate(self, *, state, questions):
+        self.calls += 1
         if self.choice not in questions["campus"]["criteria"]:
             raise ValueError("unsupported campus choice")
         return {
@@ -96,9 +95,9 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = SupportStore(Path(self.tmp.name) / "campus.db", merge_enabled=False, defer_case_routing_to_triage=True)
-        # A conflicting exact alias must not preempt the explicit live issue.
-        catalog = PresetCatalog([PresetDocument("bad", "bad", (EXAMPLE,), "", "incorrect", Path("1.bad.md"))])
-        self.responder = SupportResponder(store=self.store, preset_catalog=catalog)
+        self.responder = SupportResponder(
+            store=self.store, preset_catalog=PresetCatalog([]), decision_client=CampusDecision("onsite_unknown"),
+        )
         self.sent = []
         self.pipeline = SupportPipeline(
             self.store, auto_reply_enabled=True, send_text_fn=self.send,
@@ -138,7 +137,7 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
             ("new", "我在新校区", "east_coast"),
             ("floor", "在二楼靠窗", "partial"),
         ):
-            self.responder.decision_client = None
+            self.responder.decision_client = CampusDecision("onsite_unknown")
             await self.message(EXAMPLE, reader)
             original = self.cases()[-1]["case_id"]
             self.responder.decision_client = CampusDecision(choice)
@@ -150,11 +149,35 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.cases()[-1]["status"], "open")
         self.assertEqual(self.sent, [])
 
-    async def test_onsite_rule_first_then_semantic_fallback_and_followup(self):
-        self.responder.decision_client = CampusDecision("none", "vague_complaint")
-        await self.message("图书馆太热了", "rule")
-        self.assertIn("还是东海岸", dict(self.sent)["rule"])
-        self.responder.decision_client = CampusDecision("onsite_unknown")
+    async def test_onsite_exact_requires_approval_and_never_matches_a_longer_message(self):
+        model = self.responder.decision_client
+        for reader in ("first", "second"):
+            await self.message("图书馆好热", reader)
+        self.assertEqual(model.calls, 2)
+        candidate, = self.store.list_learned_rules(status="candidate", target_kind="onsite")
+        self.assertEqual(candidate.distinct_readers_count, 2)
+        self.store.approve_learned_rule(candidate.rule_id, operator_username="reviewer")
+        self.responder.reload_learned_rules()
+        await self.message("图书馆好热！", "approved")
+        self.assertEqual(model.calls, 2)
+        self.assertEqual(self.store.get_learned_rule(candidate.rule_id).hit_count, 1)
+        self.assertIn("还是东海岸", dict(self.sent)["approved"])
+        model.choice = "onsite_east_coast"
+        await self.message("图书馆好热，我在新校区", "longer")
+        self.assertEqual(model.calls, 3)
+        self.assertEqual(self.cases()[-1]["campus"], "east_coast")
+        self.assertEqual(len(self.store.list_learned_rules(target_kind="onsite")), 1)
+        self.store.set_learned_rule_status(candidate.rule_id, status="denylisted", operator_username="reviewer")
+        self.responder.reload_learned_rules()
+        model.choice = "onsite_unknown"
+        await self.message("图书馆好热", "revoked")
+        self.assertEqual(model.calls, 4)
+        self.assertEqual(self.store.get_learned_rule(candidate.rule_id).status, "denylisted")
+
+    async def test_unlearned_onsite_uses_semantic_decision_and_followup(self):
+        await self.message("图书馆太热了", "unlearned")
+        self.assertIn("还是东海岸", dict(self.sent)["unlearned"])
+        self.assertEqual(self.responder.decision_client.calls, 1)
         await self.message("图书馆好热")
         self.assertTrue(self.cases()[-1]["needs_campus"])
         self.assertIsNone(self.cases()[-1]["campus"])
@@ -176,11 +199,11 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("还是东海岸", self.sent[0][1])
 
     async def test_onsite_campus_requires_confident_evidence(self):
-        self.responder.decision_client = CampusDecision("east_coast")
+        self.responder.decision_client = CampusDecision("onsite_east_coast")
         await self.message("新校区图书馆空调太冷了", "known")
         self.assertEqual(self.cases()[0]["campus"], "east_coast")
         self.assertNotIn("还是东海岸", dict(self.sent)["known"])
-        self.responder.decision_client = CampusDecision("east_coast", confidence=0.2)
+        self.responder.decision_client = CampusDecision("onsite_unknown")
         await self.message("图书馆里温度太高了", "unknown")
         self.assertIsNone(self.cases()[-1]["campus"])
         self.assertIn("还是东海岸", dict(self.sent)["unknown"])
@@ -211,9 +234,9 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         )):
             await self.message("图书馆里温度太高了，请馆员帮忙处理。", str(reader))
             case_id = self.cases()[-1]["case_id"]
-            answer = await self.message(text, str(reader))
-            self.assertEqual(answer.staff_case_id, case_id)
-            self.assertIsNone(answer.batch)
+            self.responder.decision_client = CampusDecision("sangpushan")
+            await self.message(text, str(reader))
+            self.responder.decision_client = CampusDecision("onsite_unknown")
             original = self.store.get_staff_case_with_messages(case_id)
             self.assertEqual(original["messages"][-1]["content"], text)
             self.assertEqual(self.cases()[-1]["campus"], "sangpushan")
@@ -249,9 +272,9 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.message(EXAMPLE)
         case_id = self.cases()[0]["case_id"]
         text = "东海岸三楼，暖气还是太热"
-        result = await self.message(text)
-        self.assertIsNone(result.batch)
-        self.assertEqual(result.staff_case_id, case_id)
+        self.responder.decision_client = CampusDecision("east_coast")
+        await self.message(text)
+        self.assertEqual(self.cases()[0]["case_id"], case_id)
         self.assertEqual(len(self.cases()), 1)
         self.assertEqual(self.cases()[0]["campus"], "east_coast")
         messages = self.store._conn.execute("SELECT content FROM staff_case_messages WHERE case_id=?", (case_id,)).fetchall()
@@ -292,6 +315,7 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.cases()[0]["campus"])
 
     async def test_known_campus_and_no_reply_stay_open(self):
+        self.responder.decision_client = CampusDecision("onsite_east_coast")
         await self.message("东海岸图书馆空调太冷了")
         case = self.cases()[0]
         self.assertEqual(case["campus"], "east_coast")
@@ -345,6 +369,7 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
                 questions.append(question)
                 return Tier2Result(outcome="answered", reply_text="请查阅图书馆开放时间。")
 
+        self.responder.decision_client = CampusDecision("common", "public_qa", "new_topic")
         self.responder.knowledge_responder = Answer()
         result = await self.message("东海岸三楼，另外开馆时间是几点？")
         self.assertIsNotNone(result.batch)
@@ -353,6 +378,7 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(questions, ["开馆时间是几点？"])
 
     async def test_different_bare_campus_does_not_override_known_campus(self):
+        self.responder.decision_client = CampusDecision("onsite_east_coast")
         await self.message("东海岸图书馆空调太冷了")
         result = await self.message("桑浦山")
         self.assertIsNotNone(result.batch)
@@ -365,6 +391,7 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
             def query(self, question, *, clarification_context="", allow_clarify=True):
                 return Tier2Result(outcome="answered", reply_text="请查阅图书馆开放时间。")
 
+        self.responder.decision_client = CampusDecision("common", "public_qa", "new_topic")
         self.responder.knowledge_responder = Answer()
         await self.message("开馆时间是几点？")
         result = await self.message("东海岸")

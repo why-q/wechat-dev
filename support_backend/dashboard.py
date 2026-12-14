@@ -5166,7 +5166,7 @@ def _learned_target_options(request: Request, store: SupportStore) -> list[tuple
         template_catalog=tpl_cat,
         filter_rule_catalog=filter_cat,
     )
-    return [(t.target_key, f"{t.group_label} · {t.title}") for t in templates]
+    return [(t.target_key, f"{t.group_label} · {t.title}") for t in templates if t.target_kind != "onsite"]
 
 
 def _inbox_quick_templates(request: Request, store: SupportStore) -> list[tuple[str, str]]:
@@ -7330,7 +7330,7 @@ def create_dashboard_router(
             target_kind, target_id = parse_target_key(raw_target)
         except ValueError:
             return _redirect_admin("invalid")
-        if target_kind not in VALID_LEARNED_TARGET_KINDS:
+        if target_kind not in VALID_LEARNED_TARGET_KINDS or target_kind == "onsite":
             return _redirect_admin("invalid")
 
         catalog = _active_preset_catalog(request)

@@ -11,8 +11,10 @@ from support_backend.filters import classify_message
 from support_backend.learned_rules import (
     LearnedRule,
     LearnedRuleMatcher,
+    build_target_template_registry,
     hash_reader_for_quorum,
     normalize_learned_pattern,
+    parse_target_key,
     validate_exact_candidate,
     validate_regex_pattern,
 )
@@ -90,6 +92,87 @@ class LearnedRulesTests(unittest.TestCase):
         assert validate_regex_pattern("^早上好.*$")[0] is False  # unguarded .*
         assert validate_regex_pattern("^(a+)+$")[0] is False  # nested quantifier
         assert validate_regex_pattern("^[unclosed$")[0] is False  # invalid regex
+
+    def test_onsite_target_catalog_and_guardrails(self) -> None:
+        template = next(
+            t for t in build_target_template_registry(None, builtin_overrides={"onsite": "自定义回复"})
+            if t.target_key == "onsite:onsite"
+        )
+        assert template.title == "现场处置"
+        assert template.is_builtin and not template.editable and not template.is_overridden
+        assert "补充校区" in template.reply_preview
+        assert parse_target_key(template.target_key) == ("onsite", "onsite")
+        with self.assertRaises(ValueError):
+            parse_target_key("onsite:east_coast")
+
+        for phrase, expected in (
+            ("图书馆好热！", (True, "ok", "图书馆好热")),
+            ("图书馆着火了", (False, "safety_keyword_blocked", "")),
+            ("图书馆着[微笑]火了", (False, "safety_keyword_blocked", "")),
+            ("图书馆好热打１１９", (False, "safety_keyword_blocked", "")),
+            ("我学号是壹贰叁", (False, "personal_or_case_specific", "")),
+            ("东海岸桑浦山都热", (False, "onsite_location_blocked", "")),
+            ("三楼好热", (False, "onsite_location_blocked", "")),
+        ):
+            with self.subTest(phrase=phrase):
+                assert validate_exact_candidate(phrase, target_kind="onsite", target_id="onsite") == expected
+
+    def test_onsite_capture_never_promotes_and_approval_matches_exact_phrase(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, SupportStore(Path(tmpdir) / "support.db") as store:
+            capture = {
+                "target_kind": "onsite",
+                "target_id": "onsite",
+                "normalized_pattern": "图书馆好热",
+                "raw_example": "图书馆好热！",
+                "confidence": 0.99,
+                "auto_eligible": True,
+                "auto_min_readers": 1,
+            }
+            for overrides in (
+                {"target_id": "east_coast"},
+                {"raw_example": "图书馆好热[我学号是壹贰叁]"},
+                {"raw_example": "馆里好热"},
+            ):
+                result = store.record_learned_rule_candidate(**(capture | overrides), reader_hash="a")
+                assert result["action"] == "ignored"
+
+            for reader in ("a", "b", "c"):
+                result = store.record_learned_rule_candidate(**capture, reader_hash=reader)
+                assert result["promoted"] is False
+                assert result["rule"].status == "candidate"
+            candidate = result["rule"]
+            assert candidate.distinct_readers_count == 3
+            assert LearnedRuleMatcher(store.list_active_learned_rules()).match_tier1("图书馆好热") == (None, "")
+
+            for edit in (
+                {"target_id": "east_coast"},
+                {"match_type": "regex", "normalized_pattern": "^图书馆好热$"},
+                {"normalized_pattern": "东海岸太热"},
+                {"normalized_pattern": "图书馆着火了"},
+            ):
+                with self.assertRaises(ValueError):
+                    store.approve_learned_rule(candidate.rule_id, operator_username="reviewer", **edit)
+            approved = store.approve_learned_rule(candidate.rule_id, operator_username="reviewer")
+            assert approved.source == "human_approved" and approved.status == "active"
+            matcher = LearnedRuleMatcher(store.list_active_learned_rules())
+            assert matcher.match_tier1("图书馆好热？！") == (approved, "learned_exact")
+            assert matcher.match_tier1("今天图书馆好热") == (None, "")
+
+    def test_onsite_manual_creation_validates_target_kind_and_pattern(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, SupportStore(Path(tmpdir) / "support.db") as store:
+            create = {"target_kind": "onsite", "target_id": "onsite", "operator_username": "reviewer"}
+            for overrides in (
+                {"target_id": "sangpushan", "pattern": "馆里好冷"},
+                {"match_type": "regex", "pattern": "^馆里好冷$"},
+                {"pattern": "馆里好冷\n真冷"},
+                {"pattern": "馆里好冷ａｂ＠ｘ．ｃｏｍ"},
+            ):
+                with self.assertRaises(ValueError):
+                    store.create_manual_learned_rule(**(create | overrides))
+            rule = store.create_manual_learned_rule(**create, pattern="馆里好冷！")
+            assert rule.source == "human_approved" and rule.updated_by == "reviewer"
+            matcher = LearnedRuleMatcher(store.list_active_learned_rules())
+            assert matcher.match_tier1("馆里好冷") == (rule, "learned_exact")
 
     def test_store_quorum_auto_promotion_conflict_and_feedback_auto_revoke(self) -> None:
         tmpdir = tempfile.TemporaryDirectory()
