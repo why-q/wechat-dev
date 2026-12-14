@@ -5174,6 +5174,10 @@ textarea.form-control {
   scroll-margin-top: 24px;
 }
 
+.history-maint-panel .confirm-label {
+  white-space: normal;
+}
+
 .history-maint-row {
   display: flex;
   flex-wrap: wrap;
