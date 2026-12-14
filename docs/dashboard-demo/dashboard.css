@@ -1904,6 +1904,27 @@ textarea.form-control {
   line-height: 1.4;
 }
 
+.case-history-trigger {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+:is(.queue-row, .urgent-banner):has(.case-history-trigger) > :is(.queue-row-head, .queue-preview, .urgent-banner-head) {
+  cursor: pointer;
+}
+
+.case-history-trigger:hover,
+.case-history-trigger:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .queue-title-line .badge.muted {
   padding: 0;
   border: 0;

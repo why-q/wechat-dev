@@ -897,6 +897,20 @@ def _details_summary_label(*, can_reply: bool, can_close: bool, is_open: bool) -
     return "展开留言详情"
 
 
+def _case_history_title(case: Mapping[str, Any], summary: str) -> str:
+    case_id = _safe_case_id(case.get("case_id", ""))
+    title = escape_html(summary)
+    if case_id:
+        title = f'<span class="queue-time">#{case_id}</span> {title}'
+    seq = _int(case.get("history_seq"))
+    if seq <= 0:
+        return title
+    return (
+        f'<button class="case-history-trigger" type="button" data-case-history="{seq}" '
+        f'aria-haspopup="dialog" title="查看聊天详情">{title}</button>'
+    )
+
+
 def _render_emergency_banners(
     open_emergency: Sequence[Mapping[str, Any]],
     *,
@@ -963,7 +977,7 @@ def _render_emergency_banners(
             '<div class="urgent-banner-main">'
             '<span class="urgent-dot" aria-hidden="true"></span>'
             '<span class="badge urgent">紧急</span>'
-            f'<h2 id="{heading_id}">{escape_html(summary)}</h2>'
+            f'<h2 id="{heading_id}">{_case_history_title(case, summary)}</h2>'
             f'{_case_campus_label(case)}'
             f'<span class="urgent-banner-desc">{escape_html(" · ".join(desc_parts))}</span>'
             "</div>"
@@ -1287,7 +1301,7 @@ def _render_open_todo_panel(
             f'<li{id_attr} class="queue-row">'
             '<div class="queue-row-head">'
             '<div class="queue-title-line">'
-            f"<h3>{escape_html(summary)}</h3>"
+            f"<h3>{_case_history_title(case, summary)}</h3>"
             f'<span class="badge muted">{escape_html(kind_label)}</span>'
             f'{_case_campus_label(case)}'
             f"{time_html}"

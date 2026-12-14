@@ -7945,6 +7945,7 @@ class SupportStore:
                 + [int(r["case_id"]) for r in open_todo_rows]
                 + [int(r["case_id"]) for r in closed_detail_rows]
             )
+            history_by_case: dict[int, int] = {}
             messages_by_case: dict[int, list[dict[str, Any]]] = {cid: [] for cid in msg_case_ids}
             transfers_by_case: dict[int, list[dict[str, Any]]] = {cid: [] for cid in msg_case_ids}
             if msg_case_ids:
@@ -7952,7 +7953,10 @@ class SupportStore:
                 msg_rows = self._conn.execute(
                     f"""
                     SELECT case_id, sender_role, content, operator_username, created_at_epoch,
-                           attachment_id, link_meta_json
+                           attachment_id, link_meta_json,
+                           COALESCE(event_seq, (SELECT bm.event_seq FROM batch_messages bm
+                               WHERE bm.batch_id = staff_case_messages.batch_id
+                               ORDER BY bm.received_at_epoch DESC, bm.event_seq DESC LIMIT 1)) AS history_seq
                     FROM staff_case_messages
                     WHERE case_id IN ({placeholders}) AND sender_role <> 'transfer'
                     ORDER BY item_id ASC
@@ -7976,6 +7980,8 @@ class SupportStore:
                 for mrow in msg_rows:
                     cid = int(mrow["case_id"])
                     if cid in messages_by_case:
+                        if mrow["sender_role"] == "reader" and mrow["history_seq"] is not None:
+                            history_by_case[cid] = int(mrow["history_seq"])
                         item_msg: dict[str, Any] = {
                             "sender_role": str(mrow["sender_role"]),
                             "content": str(mrow["content"]),
@@ -8023,6 +8029,7 @@ class SupportStore:
                     "created_at_utc8": created_dt.strftime("%Y-%m-%d %H:%M"),
                     "created_hm": created_dt.strftime("%H:%M"),
                     "wait_minutes": wait_minutes,
+                    "history_seq": history_by_case.get(cid),
                     "messages": messages_by_case.get(cid, []),
                     "reply_quota": _quota_for(str(row["account_id"]), str(row["reader_id"])),
                 }
