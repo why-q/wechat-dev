@@ -199,7 +199,9 @@ def build_staff_feedback_target_url(feedback_id: int) -> str:
     return f"/dashboard/staff-feedback#staff-feedback-{fid}"
 
 
-def render_notification_sidebar_control(*, open_count: int = 0, emergency_count: int = 0) -> str:
+def render_notification_sidebar_control(
+    *, open_count: int = 0, emergency_count: int = 0, feedback_only: bool = False, feedback_scope: str = ""
+) -> str:
     """Render the Reading Room sidebar notification toggle, test button, and 3-level filter."""
     safe_open = max(0, int(open_count))
     safe_emg = max(0, int(emergency_count))
@@ -211,7 +213,8 @@ def render_notification_sidebar_control(*, open_count: int = 0, emergency_count:
     )
     return (
         '<div class="notif-bar" id="dashboard-notif-bar" '
-        f'data-poll-url="{html.escape(NOTIFICATION_POLL_PATH, quote=True)}" '
+        f'data-poll-url="{"/dashboard/staff-feedback/updates" if feedback_only else NOTIFICATION_POLL_PATH}" '
+        f'data-feedback-scope="{html.escape(feedback_scope, quote=True)}" '
         f'data-icon-url="{html.escape(NOTIFICATION_ICON_PATH, quote=True)}" '
         f'data-initial-open="{safe_open}" data-initial-emergency="{safe_emg}" '
         f'data-level="{DEFAULT_NOTIFICATION_LEVEL}" '
@@ -654,6 +657,8 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var inbCursor=readInbCursor();"
     "var annCursor=readAnnCursor();"
     "var staffFbCursor=readStaffFbCursor();"
+    "var feedbackKey='library_feedback_update_'+bar.getAttribute('data-feedback-scope');"
+    "var feedbackRevision=null,refreshingFeedback=false;"
     "var level=readLevel();"
     "function isBrowserSupported(){"
     "return (typeof window!=='undefined'&&'Notification' in window&&typeof window.Notification==='function'&&window.isSecureContext!==false);"
@@ -930,6 +935,40 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "showToast({urgent:false,kind:hasPinned?'fallback':'inbound',badgeText:(hasPinned?'置顶公告':'新公告'),timeText:lead.published_hm||'',title:title,body:body,targetUrl:target,announcementId:lead.announcement_id,linkText:linkTxt});"
     "}"
     "}"
+    """
+    function checkMyFeedback(d){
+      const revision=d.staff_feedback_revision;
+      if(!Number.isSafeInteger(revision))return;
+      const unread=d.staff_feedback_unread_reply_count>0;
+      const last=readIntCursor(feedbackKey);
+      if(unread && revision>0 && (last===null || revision>last) && feedbackRevision!==revision){
+        writeStore(feedbackKey,revision);
+        const title='问题反馈有更新',body='管理员已回复或更新处理状态，请查看我的反馈记录。';
+        const target='/dashboard/staff-feedback';
+        fireNativeNotification(title,body,{tag:feedbackKey,targetUrl:target});
+        showToast({kind:'inbound',badgeText:'问题反馈',title:title,body:body,targetUrl:target,linkText:'查看反馈 →'});
+      }
+      const panel=document.querySelector('.sfb-list-panel');
+      if(!panel || (feedbackRevision===null && !unread)){
+        feedbackRevision=revision;
+        return;
+      }
+      if(document.hidden || refreshingFeedback || feedbackRevision===revision)return;
+      refreshingFeedback=true;
+      const url=location.href;
+      fetch(url,{credentials:'same-origin',cache:'no-store'}).then(r=>r.ok?r.text():null).then(text=>{
+        if(!text || url!==location.href || !panel.isConnected)return;
+        const next=new DOMParser().parseFromString(text,'text/html');
+        const list=next.querySelector('.sfb-list-panel');
+        const tabs=next.querySelector('nav[aria-label="反馈状态筛选"]');
+        if(!list || !tabs || !next.querySelector('.sfb-composer-panel'))return;
+        panel.replaceWith(list);
+        document.querySelector('nav[aria-label="反馈状态筛选"]').replaceWith(tabs);
+        feedbackRevision=revision;
+        updateStaffFeedbackBadge(0);
+      }).catch(()=>{}).finally(()=>{refreshingFeedback=false;});
+    }
+    """
     "function notifyStaffFeedbackItems(items){"
     "if(!Array.isArray(items)||!items.length)return;"
     "var catLabels={bug:'BUG 反馈',permission:'权限申请',suggestion:'功能建议',other:'其他事项'};"
@@ -1215,6 +1254,7 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "updateStaffFeedbackBadge(d.staff_feedback_open_count);"
     "}else if(typeof d.staff_feedback_unread_reply_count==='number'||typeof d.staff_feedback_unread_reply_count==='string'){"
     "updateStaffFeedbackBadge(d.staff_feedback_unread_reply_count);"
+    "checkMyFeedback(d);"
     "}"
     "if(typeof d.staff_feedback_latest_id==='number'||typeof d.staff_feedback_latest_id==='string'){"
     "var latestFb=parseInt(d.staff_feedback_latest_id,10);"

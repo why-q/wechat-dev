@@ -3218,7 +3218,8 @@ def _page_frame(
         f"<script>{_SOFT_NAV_SCRIPT}</script>",
         f"<script>{NOTICE_TOAST_SCRIPT}</script>",
     ]
-    if can_notify:
+    show_notifications = can_notify or active == "staff_feedback"
+    if show_notifications:
         script_parts.append(f"<script>{NOTIFICATION_SCRIPT}</script>")
     has_librarian_ann = not principal.is_admin
     if has_librarian_ann:
@@ -3241,8 +3242,11 @@ def _page_frame(
             script_parts.append(f"<script>{extra_script}</script>")
     script_tag = "".join(script_parts)
     notif_control_html = (
-        render_notification_sidebar_control(open_count=open_count, emergency_count=emergency_count)
-        if can_notify
+        render_notification_sidebar_control(
+            open_count=open_count, emergency_count=emergency_count, feedback_only=not can_notify,
+            feedback_scope=hashlib.sha256(principal.username.encode()).hexdigest()[:16],
+        )
+        if show_notifications
         else ""
     )
     notif_toasts_html = render_notification_toast_region()
@@ -6535,12 +6539,19 @@ def create_dashboard_router(
             payload["staff_feedback_items"] = sfb_payload["items"]
             payload["staff_feedback_open_count"] = sfb_payload["open_count"]
         else:
-            sfb_counts = await asyncio.to_thread(
-                store.count_staff_feedback,
-                submitter_username=principal.username,
-            )
-            payload["staff_feedback_unread_reply_count"] = sfb_counts["unread_reply"]
+            payload.update(await asyncio.to_thread(store.staff_feedback_updates, principal.username))
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
+
+    @router.get("/dashboard/staff-feedback/updates")
+    async def staff_feedback_updates(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        updates = await asyncio.to_thread(store.staff_feedback_updates, principal.username)
+        return JSONResponse(updates, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian")
     async def librarian_dashboard(request: Request) -> Response:

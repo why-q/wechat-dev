@@ -435,6 +435,17 @@ class StaffFeedbackRoutesTests(unittest.TestCase):
             "GET", "/dashboard/notifications/poll", headers=self.bob_headers
         )
         self.assertEqual(json.loads(bob_poll.text)["staff_feedback_unread_reply_count"], 1)
+        revision = json.loads(bob_poll.text)["staff_feedback_revision"]
+        self.assertGreater(revision, 0)
+        self.assertNotIn("已在账号权限页为您开通审核权限", bob_poll.text)
+        other = self.client.request("GET", "/dashboard/staff-feedback/updates", headers=self.zero_headers)
+        self.assertEqual(json.loads(other.text), {"staff_feedback_unread_reply_count": 0, "staff_feedback_revision": 0})
+        self.store.update_staff_feedback_admin(
+            bob_fid, status="closed", admin_reply="已在账号权限页为您开通审核权限。", operator_username="admin",
+        )
+        changed = self.client.request("GET", "/dashboard/staff-feedback/updates", headers=self.bob_headers)
+        self.assertGreater(json.loads(changed.text)["staff_feedback_revision"], revision)
+        self.assertEqual(json.loads(changed.text)["staff_feedback_unread_reply_count"], 1)
 
         # Bob visits /dashboard/staff-feedback -> sees 新回复 and reply text; subsequent poll has 0
         bob_view = self.client.request(

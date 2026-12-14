@@ -12561,6 +12561,8 @@ class SupportStore:
                 prev_status = str(existing["status"] or "")
                 prev_reply = str(existing["admin_reply"] or "")
                 submitter = str(existing["submitter_username"] or "")
+                if clean_status == prev_status and clean_reply == prev_reply:
+                    return self._hydrate_staff_feedback_rows_locked([existing])[0]
                 prev_unread = int(existing["submitter_unread_reply"] or 0)
                 changed_for_submitter = (clean_op != submitter) and (
                     (clean_reply != prev_reply and clean_reply != "")
@@ -12600,6 +12602,19 @@ class SupportStore:
                 ).fetchone()
                 assert updated is not None
                 return self._hydrate_staff_feedback_rows_locked([updated])[0]
+
+    def staff_feedback_updates(self, username: str) -> dict[str, int]:
+        """Return only the submitter's counters and last update, never reply text."""
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT SUM(submitter_unread_reply), MAX(handled_at_epoch)
+                   FROM staff_feedback_items WHERE submitter_username = ?""",
+                (username,),
+            ).fetchone()
+            return {
+                "staff_feedback_unread_reply_count": int(row[0] or 0),
+                "staff_feedback_revision": int((row[1] or 0) * 1_000_000),
+            }
 
     def mark_staff_feedback_replies_seen(self, submitter_username: str) -> int:
         """Clear unread admin reply flags when the submitting librarian opens the feedback page."""
