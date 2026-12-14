@@ -4388,7 +4388,6 @@ class SupportStore:
     def list_librarian_inbox(
         self,
         *,
-        department: str | None = None,
         before: int | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -4422,16 +4421,15 @@ class SupportStore:
                        ie.filter_category, ie.filter_reason, ie.link_meta_json,
                        ie.ignored_at_epoch, ie.ignored_by,
                        ie.batch_id, ie.staff_case_id, ie.feedback_id,
-                       ie.account_id, ie.reader_id, sc.status AS case_status
+                       ie.account_id, ie.reader_id, sc.status AS case_status, sc.department AS case_department
                 FROM inbound_events AS ie
                 LEFT JOIN staff_cases AS sc ON sc.case_id = ie.staff_case_id
                   AND sc.account_id = ie.account_id AND sc.reader_id = ie.reader_id
-                  AND (? IS NULL OR sc.department = ?)
                 WHERE {' AND '.join(clauses)}
                 ORDER BY ie.seq DESC
                 LIMIT ? OFFSET ?
                 """,
-                (department, department, *params),
+                tuple(params),
             ).fetchall()
             if not rows:
                 return []
@@ -4604,7 +4602,11 @@ class SupportStore:
                         "ignored": row["ignored_at_epoch"] is not None,
                         "ignored_by": str(row["ignored_by"] or ""),
                         "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
-                        "case_status": row["case_status"],
+                        "case_summary": {
+                            "case_id": row["staff_case_id"],
+                            "department": row["case_department"],
+                            "status": row["case_status"],
+                        } if row["case_status"] else None,
                         "feedback_id": int(row["feedback_id"]) if row["feedback_id"] is not None else None,
                     }
                 )
@@ -4969,6 +4971,7 @@ class SupportStore:
 
             # 2) Linked case metadata and case message thread (fallback for pruned reader events + notes)
             case_info: dict[str, Any] | None = None
+            case_summary = None
             case_rows_by_id: dict[int, dict[str, Any]] = {}
             case_msg_rows: list[sqlite3.Row] = []
             case_msg_att_by_id: dict[int, dict[str, Any]] = {}
@@ -5000,6 +5003,7 @@ class SupportStore:
                 )
                 if primary_cid is not None:
                     primary_case = case_rows_by_id[primary_cid]
+                    case_summary = {key: primary_case[key] for key in ("case_id", "department", "status")}
                     if department is None or primary_case["department"] == department:
                         case_info = {key: value for key, value in primary_case.items() if key != "department"}
 
@@ -5400,6 +5404,7 @@ class SupportStore:
                 "reader_message_count": reader_message_count,
                 "total_items": len(cleaned_items),
                 "case": case_info,
+                "case_summary": case_summary,
                 "reply_quota": reply_quota,
                 "items": cleaned_items,
             }

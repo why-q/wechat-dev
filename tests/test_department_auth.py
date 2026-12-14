@@ -82,14 +82,24 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("unassigned_user", "GET", "/dashboard/account/password")).status_code, 200)
         self.assertEqual((await self.request("unassigned_user", "GET", "/dashboard/staff-feedback")).status_code, 200)
 
-    async def test_inbox_shows_closed_ticket_only_to_owner_and_admin(self):
-        await self.transfer("circulation_user", self.department)
-        self.store.close_staff_case(self.case.case_id)
+    async def test_shared_inbox_status_keeps_closure_details_private(self):
+        await self.transfer("circulation_user", self.department, "private-transfer")
+        self.store.close_staff_case(self.case.case_id, resolution_note="private-note", closed_by="private-closer")
+        label = f"{DEPARTMENT_LABELS[self.department]} · 已结案"
         for username in ("admin", "department_user", "circulation_user", "unassigned_user"):
             page = await self.request(username, "GET", "/dashboard/librarian?view=inbox")
-            self.assertIn("private-reader-one", page.text)
-            self.assertNotIn('case-state">未结案', page.text)
-            self.assertEqual('case-state">已结案' in page.text, username in ("admin", "department_user"))
+            self.assertIn(label, page.text)
+            response = await self.request(username, "GET", f"/dashboard/librarian/inbox/{self.event.seq}/history")
+            history = response.json()
+            self.assertEqual(history["case_badge"], {"status_label": label, "status_tone": "muted"})
+            if username in ("admin", "department_user"):
+                self.assertEqual(history["case"]["resolution_note"], "private-note")
+            else:
+                self.assertIsNone(history["case"])
+                self.assertNotIn("工单 #", history["topic_label"])
+                for private in ("private-closer", "private-note", "private-transfer"):
+                    self.assertNotIn(private, response.text)
+                    self.assertNotIn(private, page.text)
 
     async def test_handoff_requires_owner_and_return_reason(self):
         initial = self.store.get_staff_case_target(self.case.case_id)["status"]

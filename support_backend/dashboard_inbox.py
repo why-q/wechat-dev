@@ -309,6 +309,17 @@ def _format_utc8_pair(raw_stamp: object) -> tuple[str, str]:
     return (local.strftime("%m-%d %H:%M"), local.strftime("%Y-%m-%d %H:%M"))
 
 
+def _case_badge(summary: object) -> dict[str, str] | None:
+    if not isinstance(summary, Mapping):
+        return None
+    state = _CASE_STATUS_LABELS.get(str(summary.get("status")))
+    if not state:
+        return None
+    label, tone = state
+    department = DEPARTMENT_LABELS.get(str(summary.get("department")), "未分配")
+    return {"status_label": f"{department} · {label}", "status_tone": tone}
+
+
 def format_inbox_history_payload(
     raw: Mapping[str, Any],
     *,
@@ -523,6 +534,7 @@ def format_inbox_history_payload(
         "total_items": total_items,
         "summary_text": summary_text,
         "case": case_out,
+        "case_badge": _case_badge(raw.get("case_summary")),
         "reply": reply_meta,
         "items": items_out,
     }
@@ -647,10 +659,9 @@ def _row_auto_reply_info(row: Mapping[str, object]) -> tuple[bool, list[str]]:
 def _render_inbox_state(row: Mapping[str, object]) -> str:
     if bool(row.get("ignored")):
         return '<span class="badge muted case-state">已忽略</span>'
-    case_state = _CASE_STATUS_LABELS.get(str(row.get("case_status") or ""))
-    if case_state:
-        label, tone = case_state
-        return f'<span class="badge {tone} case-state">{label}</span>'
+    badge = _case_badge(row.get("case_summary"))
+    if badge:
+        return f'<span class="badge {badge["status_tone"]} case-state">{escape_html(badge["status_label"])}</span>'
     is_auto_replied, sent_kinds = _row_auto_reply_info(row)
     if is_auto_replied:
         latest_kind = sent_kinds[-1] if sent_kinds else ""
@@ -1142,7 +1153,6 @@ def render_inbox(
     if before is not None:
         rows = store.list_librarian_inbox(
             before=before,
-            department=department,
             limit=safe_size + 1,
             inbox_filter=resolved_filter,
         )
@@ -1153,7 +1163,6 @@ def render_inbox(
         current_page = max(1, min(max(1, int(page)), total_pages))
         page_rows = store.list_librarian_inbox(
             limit=safe_size,
-            department=department,
             offset=(current_page - 1) * safe_size,
             inbox_filter=resolved_filter,
         )
@@ -1267,7 +1276,7 @@ def render_inbox(
             cases_page=cases_page,
             closed_page=closed_page,
         )
-        if has_sent_reply and not row.get("ignored") and not row.get("case_status"):
+        if has_sent_reply and not row.get("ignored") and not row.get("case_summary"):
             state_html = ""
         state_html += auto_replies_html
         reply_logs_html = _render_staff_replies(row)
