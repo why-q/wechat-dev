@@ -620,7 +620,6 @@ class Step3OrchestrationTests(unittest.TestCase):
                 preset_catalog=self.catalog,
                 decision_client=FakeDecisionClient(),
                 knowledge_responder=FakeKnowledge(),
-                case_relation_min_confidence=0.65,
             )
 
             def fake_send(to_user: str, content: str):
@@ -681,7 +680,7 @@ class Step3OrchestrationTests(unittest.TestCase):
                 next_decision["answers"] = {
                     "route": DecisionAnswer(choice="clarify", confidence=0.60),
                     "preset_id": DecisionAnswer(choice="none", confidence=0.90),
-                    "case_relation": DecisionAnswer(choice="same_case_followup", confidence=0.88),
+                    "case_relation": DecisionAnswer(choice="same_case_followup", confidence=0.5),
                 }
                 res2, p2 = self._run_question(pipeline, "rel_2", "o_rel", "那周末也能约吗？")
                 await pipeline.process_ingest_side_effects(res2, p2)

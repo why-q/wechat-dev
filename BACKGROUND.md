@@ -4,7 +4,7 @@
 
 本项目由汕头大学图书馆数字化建设方向主导，为微信服务号打造智能客服与馆员协同工作台，减少因读者不熟悉规章引发的重复咨询与投诉。
 
-前期梳理了近一个月脱敏私信样本 [data/Questions.md](data/Questions.md)（86 条）。当前系统已全面落地并进入白名单灰度真机运行，形成「微信云托管极简转发 + 自建服务器全栈处理」完整闭环：覆盖 Filter 分流与即时抢占调度、Tier 1 别名/自学习词库/多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、四态工单与 72h 语义续聊、RBAC 独立账号与多图直连回复、`1.*` 模板 AI 双审热重载、6 类动态 Markdown 资产与 9 页签「知识与规则」资产库、多提供商 `models.json` 与并发限流、三层评测工作台、内置依赖健康监控、四级脱敏日志、分级桌面通知、分流航图、公告板及馆员问题反馈页面。
+前期梳理了近一个月脱敏私信样本 [data/Questions.md](data/Questions.md)（86 条）。当前系统已全面落地并进入白名单灰度真机运行，形成「微信云托管极简转发 + 自建服务器全栈处理」完整闭环：覆盖 Filter 分流与默认防抖合批调度、Tier 1 别名/自学习词库/多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、四态工单与 72h 语义续聊、RBAC 独立账号与多图直连回复、`1.*` 模板 AI 双审热重载、6 类动态 Markdown 资产与 9 页签「知识与规则」资产库、多提供商 `models.json` 与并发限流、三层评测工作台、内置依赖健康监控、四级脱敏日志、分级桌面通知、分流航图、公告板及馆员问题反馈页面。
 
 | 渠道 | 现状 | 本项目范围 |
 |---|---|---|
@@ -62,3 +62,5 @@
 - [微信消息与事件推送介绍](https://developers.weixin.qq.com/doc/subscription/guide/dev/push/)
 - [微信接收事件推送](https://developers.weixin.qq.com/doc/subscription/guide/product/message/Receiving_event_pushes.html)
 - [微信发送客服消息 API](https://developers.weixin.qq.com/doc/service/api/customer/message/api_sendcustommessage)
+
+2026-12-15 起，普通提问默认静默 5 秒后合并分诊，首条起最多等待 15 秒。工单关联阈值降至 0.5，减少分开发送书名和问题时的上下文丢失。

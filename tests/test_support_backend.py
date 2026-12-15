@@ -217,6 +217,29 @@ class SupportStoreAndMergeTests(unittest.TestCase):
         self.assertFalse(other_acc.duplicate)
         self.assertNotEqual(other_acc.batch.batch_id, first.batch.batch_id)
 
+    def test_book_question_and_continuous_burst(self):
+        self.store.close()
+        self.store = SupportStore(self.db_path, clock=self.clock)
+        start = self.clock.now
+        self._msg("book", "《继述堂祖谱》")
+        self.clock.advance(4.72)
+        self._msg("ask", "请问有没有这一本书？")
+        self.clock.advance(4.99)
+        self.assertEqual(self.store.flush_due_batches(), [])
+        self.clock.now = start + 9.72
+        outcome, = self.store.flush_due_batches()
+        self.assertEqual(outcome.batch.merged_text, "《继述堂祖谱》\n请问有没有这一本书？")
+
+        start = self.clock.now
+        for i in range(4):
+            self.clock.now = start + 4 * i
+            self._msg(f"part{i}", f"第{i}册")
+        self.clock.now = start + 14.99
+        self.assertEqual(self.store.flush_due_batches(), [])
+        self.clock.now = start + 15
+        outcome, = self.store.flush_due_batches()
+        self.assertEqual(outcome.batch.merged_text, "第0册\n第1册\n第2册\n第3册")
+
     def test_quiet_3s_reset_and_10s_hard_cap(self):
         t0 = self.clock.now
         _, r1 = self._msg("q1", "你好，我借的书快到期了")

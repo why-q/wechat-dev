@@ -16,7 +16,7 @@ flowchart TD
     B -->|emergency| EMG[建 emergency 工单 + 热线回复]
     B -->|feedback| FB[写 feedback_records + 回执]
     B -->|显式人工请求| HR[直接登记 staff_todo，不进入 AI 分诊]
-    B -->|question| SCH[即时抢占 / 可选防抖合批]
+    B -->|question| SCH[防抖合批 / 可选即时抢占]
 
     SCH --> T1A{"Tier 1a：1.* 别名 / 自学习词库"}
     T1A -->|命中| M[直返固定答案]
@@ -71,8 +71,8 @@ flowchart TD
 ## 2. 调度合批与提交屏障（`pipeline.py`）
 
 - **去重**：按 `(account_id, MsgId)` 幂等去重；线上分诊受 `SUPPORT_MAX_CONCURRENT_TRIAGE`（默认 `4`）并发限流。
-- **即时抢占模式（默认，`SUPPORT_MERGE_ENABLED=false`）**：首条 `question` 立即启动分诊；提交前同读者连发消息且未超 `SUPPORT_IMMEDIATE_MAX_PREEMPTS`（默认 `2`，即单轮最多 3 条）与 `10s` 上限时，追加文本、递增 `generation` 并取消旧任务重跑；通过 `commit_batch_generation` 提交屏障防双发；超限后锁批并将后续消息排入 `queued` 接力。
-- **防抖合并模式（可选，`SUPPORT_MERGE_ENABLED=true`）**：`3s` 静默 / `10s` 上限统一到期冲刷。
+- **即时抢占模式（可选，`SUPPORT_MERGE_ENABLED=false`）**：首条 `question` 立即启动分诊；提交前同读者连发消息且未超 `SUPPORT_IMMEDIATE_MAX_PREEMPTS`（默认 `2`，即单轮最多 3 条）与 `15s` 上限时，追加文本、递增 `generation` 并取消旧任务重跑；通过 `commit_batch_generation` 提交屏障防双发；超限后锁批并将后续消息排入 `queued` 接力。
+- **防抖合并模式（默认，`SUPPORT_MERGE_ENABLED=true`）**：`3s` 静默 / `15s` 上限统一到期冲刷。
 - **停机与重启恢复**：优雅停机等待在途任务最多 10 秒；重启后自动恢复 `processing`/`queued` 及已 `flushed` 但缺失 `triage_runs` 的批次。
 - **显式转人工**：原子创建 `staff_todo`，将未完成的提问批次并入工单，取消可取消的在途任务并阻止过期提交；已启动的模型请求可能无法撤回。
 
@@ -80,7 +80,7 @@ flowchart TD
 
 ### 工单续接（`responder.py`）
 - **第 0 层**：短致谢正则自动结案；Tier 1a 精确别名直返，不被旧工单劫持。
-- **第 1 层（语义续接）**：读者存在 `open`、24h 内 `replied`（`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=86400`）或 72h 内 `closed`（`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=259200`）工单时，将工单摘要与最近 6 条对话并入同一次 Tier 1b 决策调用，由 `case_relation` 判定 `same_case_followup`（追加/重开）、`same_case_ack`（自动结案或忽略）或 `new_topic`（阈值 `SUPPORT_CASE_RELATION_MIN_CONFIDENCE=0.65`）。已忽略（`ignored`）工单与私信不参与 72h 续聊重开。
+- **第 1 层（语义续接）**：读者存在 `open`、24h 内 `replied`（`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=86400`）或 72h 内 `closed`（`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=259200`）工单时，将工单摘要与最近 6 条对话并入同一次 Tier 1b 决策调用，由 `case_relation` 判定 `same_case_followup`（追加/重开）、`same_case_ack`（自动结案或忽略）或 `new_topic`（阈值 `SUPPORT_CASE_RELATION_MIN_CONFIDENCE=0.5`）。已忽略（`ignored`）工单与私信不参与 72h 续聊重开。
 - **第 2 层（降级兜底）**：仅决策模型不可用时退回保守关键词/追问词匹配。
 
 ### 部门账号与读者数据范围
