@@ -266,3 +266,4 @@
 {"date":"2026-12-15","event":"case_close_label","change":"确认已通过其他渠道处理"}
 {"date":"2026-12-15","event":"compact_dashboard","change":"反馈、公告、模型、知识库、模板、评测、监控、日志与工作台列表使用单行摘要，点击后显示详情。新增和配置通过弹窗完成。移除管理员代录测试入口，保留馆员提交和历史记录。","environment":"本地独立工作树，临时 SQLite，HTTPS，Chromium，未部署","baseline":"原工作树可独立复现分流节点和转人工历史两项存储测试失败。"}
 {"date":"2026-12-15","event":"batch_test_setup","change":"分流航图和转人工历史两个测试显式选择即时处理，转人工前校验原批次提交成功。保留默认合批策略和全部业务断言。"}
+{"date":"2026-12-15","event":"release_gate","version":"6bb0ebe","main":{"tests":933,"failures":12,"errors":2},"rag":"35/35","deterministic":"68/68 filters, 62/62 aliases","baseline":"55b8619 reproduced all 14 failures/errors","deployment":"blocked; no restart"}
