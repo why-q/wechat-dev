@@ -394,11 +394,12 @@ class Step5EndToEndRouteTests(unittest.TestCase):
 
         # 3) Default librarian view hides replied/closed cases; ?show=all reveals it with 「已处理 · 等待读者」
         default_view = self.client.request("GET", "/dashboard/librarian?view=cases", headers={"cookie": bob_cookie})
-        self.assertNotIn(f"/dashboard/librarian/cases/{case.case_id}/reply", default_view.text)
+        self.assertNotIn(f'id="case-{case.case_id}"', default_view.text)
         all_view = self.client.request("GET", "/dashboard/librarian?view=cases&show=all", headers={"cookie": bob_cookie})
         self.assertIn("静音舱预约咨询", all_view.text)
         self.assertIn("已处理 · 等待读者", all_view.text)
-        self.assertIn(f"/dashboard/librarian/cases/{case.case_id}/reply", all_view.text)
+        self.assertIn(f'data-case-history="{ev.seq}"', all_view.text)
+        self.assertIn(f'data-inbox-history-seq="{ev.seq}"', all_view.text)
         self.assertNotIn("o_reader_live_1", all_view.text)
 
         # Follow-up reply on a `replied` case also succeeds within 48h window without duplicating active draft

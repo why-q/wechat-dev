@@ -870,113 +870,64 @@ def _render_staff_replies(row: Mapping[str, object]) -> str:
     return f'<div class="inbox-remediation-actions">{"".join(parts)}</div>'
 
 
-def _inbox_operation(
-    seq: int, action: str, label: str, body: str, *, quota: str = "", compact_quota: str = "", blocked: bool = False,
-) -> tuple[str, str]:
+def _inbox_operation(seq: int | str, action: str, label: str, body: str) -> tuple[str, str]:
     dialog_id = f"inbox-operation-{seq}-{action}"
-    quota_html = f'<span class="inbox-quota">{escape_html(quota)}</span>' if quota else ""
-    close_label = "关闭" if blocked else "取消"
-    trigger_class = "inbox-operation-trigger"
-    trigger_quota = ""
-    if compact_quota:
-        trigger_class += " button button--quiet button--xs"
-        trigger_quota = f'<span class="inbox-quota" title="{escape_html(quota)}">{escape_html(compact_quota)}</span>'
+    label_html = escape_html(label)
     trigger = (
-        f'<button class="{trigger_class}" type="button" aria-haspopup="dialog" '
-        f'aria-controls="{dialog_id}"><span>{label}</span>{trigger_quota}</button>'
+        '<button class="inbox-operation-trigger" type="button" aria-haspopup="dialog" '
+        f'aria-controls="{dialog_id}"><span>{label_html}</span></button>'
     )
     dialog = (
         f'<dialog class="inbox-operation-dialog" id="{dialog_id}" '
         f'data-inbox-operation="{action}" aria-labelledby="{dialog_id}-title">'
         '<header class="inbox-history-head">'
-        f'<div><h2 class="inbox-history-title" id="{dialog_id}-title">{label}</h2>'
-        f'{quota_html}</div><button type="button" class="button button--quiet button--xs" '
-        f'data-close-inbox-operation autofocus>{close_label}</button></header>'
+        f'<div><h2 class="inbox-history-title" id="{dialog_id}-title">{label_html}</h2></div>'
+        '<button type="button" class="button button--quiet button--xs" '
+        'data-close-inbox-operation autofocus>取消</button></header>'
         f'<div class="inbox-operation-body">{body}</div></dialog>'
     )
     return trigger, dialog
 
 
-def _render_inbox_reply_control(
-    row: Mapping[str, object],
-    *,
-    can_draft_preset: bool,
-    quick_templates: Sequence[tuple[str, str]] = (),
-    active_view: str,
-    show_closed: bool,
-    hide_auto_replied: bool = False,
-    inbox_filter: str | None = None,
-    page_size: int = PAGE_SIZE,
-    inbox_page: int = 1,
-    cases_page: int = 1,
-    closed_page: int = 1,
-) -> tuple[str, str]:
-    seq = _safe_int(row.get("seq"), 0)
-    raw_quota = row.get("reply_quota")
-    quota = raw_quota if isinstance(raw_quota, Mapping) else {}
-    quota_can_reply = bool(quota.get("can_reply", False))
-    sent = max(0, _safe_int(quota.get("sent_in_window"), 0))
-    limit = max(1, _safe_int(quota.get("quota_limit"), 5))
-    rem_sec = max(0, _safe_int(quota.get("window_remaining_seconds"), 0))
-    blocked_reason = str(quota.get("blocked_reason") or "").strip().lower()
-    window_open = bool(quota.get("window_open", False))
+def _row_actions(key: int | str, reply_trigger: str, actions: list[tuple[str, str]]) -> str:
+    if not reply_trigger and not actions:
+        return ""
+    operations_html = operation_dialogs = ""
+    if actions:
+        triggers, dialogs = zip(*actions)
+        menu_id = f"inbox-operations-{key}"
+        operations_html = (
+            '<button class="button button--quiet button--xs inbox-operations-toggle" type="button" '
+            f'popovertarget="{menu_id}">操作</button>'
+            f'<div class="inbox-operations-list" id="{menu_id}" popover>{"".join(triggers)}</div>'
+        )
+        operation_dialogs = "".join(dialogs)
+    return f'<div class="inbox-row-actions">{reply_trigger}{operations_html}</div>{operation_dialogs}'
 
-    if quota_can_reply:
+
+def _history_reply_trigger(seq: int, quota: Mapping[str, object] | None) -> str:
+    quota_html = ""
+    if quota is not None:
+        sent = max(0, _safe_int(quota.get("sent_in_window"), 0))
+        limit = max(1, _safe_int(quota.get("quota_limit"), 5))
         compact_quota = f"{sent}/{limit}"
         summary_text = f"已用 {compact_quota} 条"
-        if rem_sec > 0:
-            remaining_time = _format_remaining_short(rem_sec)
-            summary_text = f"剩 {remaining_time} · {summary_text}"
-            compact_quota = f"剩{remaining_time} · {compact_quota}"
-        remaining_quota = max(0, _safe_int(quota.get("remaining_quota"), max(0, limit - sent)))
-        state_inputs = _inbox_form_state_inputs(
-            active_view=active_view,
-            show_closed=show_closed,
-            hide_auto_replied=hide_auto_replied,
-            inbox_filter=inbox_filter,
-            page_size=page_size,
-            inbox_page=inbox_page,
-            cases_page=cases_page,
-            closed_page=closed_page,
-        )
-        hint_html = (
-            '<span class="panel-note">自动检测可整理为常用模板</span>'
-            if can_draft_preset
-            else ""
-        )
-        tpl_bar_html = ""
-        if quick_templates:
-            tpl_opts = ['<option value="">选择常用模板填入…</option>']
-            for tpl_label, tpl_body in quick_templates:
-                tpl_opts.append(
-                    f'<option value="{escape_html(tpl_body)}">{escape_html(tpl_label)}</option>'
-                )
-            tpl_bar_html = (
-                '<div class="inbox-template-bar">'
-                f'<select class="form-control" data-template-select="1" aria-label="快捷模板">{"".join(tpl_opts)}</select>'
-                '<button class="button button--quiet button--xs" type="button" data-fill-template="1">填入回复框</button>'
-                "</div>"
-            )
-        return _inbox_operation(
-            seq, "reply", "回复",
-            f'<form class="reply-form" method="post" action="/dashboard/librarian/inbox/{seq}/reply" '
-            f'enctype="multipart/form-data" data-remaining-quota="{remaining_quota}" '
-            'data-pending-immediate="1" data-pending-title="正在发送微信回复" '
-            'data-pending-desc="正在向微信服务器发送回复内容（含图片上传），请稍候…">'
-            f"{state_inputs}"
-            f"{tpl_bar_html}"
-            f"{render_reply_composer_html(placeholder='输入要直接发送给读者的微信回复（最多 600 字），也可直接粘贴截图', submit_label='发送微信回复', draft_hint_html=hint_html)}"
-            "</form>",
-            quota=summary_text, compact_quota=compact_quota,
-        )
-
-    exhausted = blocked_reason == "quota_exhausted" or (window_open and sent >= limit)
-    blocked_tag = "已达上限" if exhausted else "超48小时"
-    blocked_note = "已达微信 5 条回复上限" if exhausted else "已超过微信 48 小时回复时限"
-    return _inbox_operation(
-        seq, "reply", "回复",
-        f'<p class="panel-note">{blocked_note}，请前往微信公众号后台回复。</p>',
-        quota=f"{blocked_tag} · 已用 {sent}/{limit} 条", compact_quota=f"{blocked_tag} · {sent}/{limit}", blocked=True,
+        if quota.get("can_reply"):
+            rem_sec = _safe_int(quota.get("window_remaining_seconds"), 0)
+            if rem_sec > 0:
+                remaining_time = _format_remaining_short(rem_sec)
+                summary_text = f"剩 {remaining_time} · {summary_text}"
+                compact_quota = f"剩{remaining_time} · {compact_quota}"
+        else:
+            blocked_reason = str(quota.get("blocked_reason") or "").strip().lower()
+            exhausted = blocked_reason == "quota_exhausted" or (quota.get("window_open") and sent >= limit)
+            blocked_tag = "已达上限" if exhausted else "超48小时"
+            summary_text = f"{blocked_tag} · {summary_text}"
+            compact_quota = f"{blocked_tag} · {compact_quota}"
+        quota_html = f'<span class="inbox-quota" title="{escape_html(summary_text)}">{escape_html(compact_quota)}</span>'
+    return (
+        '<button class="button button--quiet button--xs" type="button" aria-haspopup="dialog" '
+        f'data-inbox-history-seq="{seq}" data-history-reply><span>回复</span>{quota_html}</button>'
     )
 
 
@@ -1103,23 +1054,6 @@ def _department_transfer_fields(
     )
 
 
-def render_department_transfer_form(
-    action: str, *, owner: str, department: str | None, can_manage: bool, transfer_version: int = 0,
-) -> str:
-    """Render the existing case workbench's inline transfer or return action."""
-    transfer = _department_transfer_fields(
-        owner=owner, department=department, can_manage=can_manage, transfer_version=transfer_version,
-    )
-    if transfer is None:
-        return ""
-    label, fields = transfer
-    return (
-        f'<details class="inbox-action-details"><summary class="button button--quiet button--xs">{label}</summary>'
-        f'<form method="post" action="{escape_html(action)}">{fields}'
-        f'<button class="button button--xs" type="submit">{label}</button></form></details>'
-    )
-
-
 def render_inbox(
     store: SupportStore,
     *,
@@ -1130,8 +1064,6 @@ def render_inbox(
     closed_page: int = 1,
     can_reply: bool = False,
     can_ignore: bool = False,
-    can_draft_preset: bool = False,
-    quick_templates: Sequence[tuple[str, str]] = (),
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
@@ -1285,11 +1217,6 @@ def render_inbox(
             active_view=view, show_closed=show_closed, inbox_filter=resolved_filter,
             page_size=safe_size, inbox_page=current_page, cases_page=cases_page, closed_page=closed_page,
         )
-        reply_trigger = reply_dialog = ""
-        if can_reply:
-            reply_trigger, reply_dialog = _render_inbox_reply_control(
-                row, can_draft_preset=can_draft_preset, quick_templates=quick_templates, **action_state,
-            )
         if row_can_manage:
             actions.append(_render_inbox_ignore_control(row, **action_state))
         is_text_eligible = (
@@ -1307,6 +1234,10 @@ def render_inbox(
         ))
 
         seq = _safe_int(row.get("seq"), 0)
+        reply_trigger = ""
+        if can_reply and seq > 0:
+            raw_quota = row.get("reply_quota")
+            reply_trigger = _history_reply_trigger(seq, raw_quota if isinstance(raw_quota, Mapping) else None)
         if row_can_manage and category != "gray_enroll":
             linked_id = _safe_int(row.get("staff_case_id"), 0)
             linked_case = store.get_staff_case_target(linked_id) if linked_id else None
@@ -1323,20 +1254,7 @@ def render_inbox(
                     f'{_inbox_form_state_inputs(**action_state)}{fields}'
                     f'<button class="button button--xs" type="submit">确认{label}</button></form>',
                 ))
-        operations_html = operation_dialogs = ""
-        if actions:
-            triggers, dialogs = zip(*actions)
-            menu_id = f"inbox-operations-{seq}"
-            operations_html = (
-                '<button class="button button--quiet button--xs inbox-operations-toggle" type="button" '
-                f'popovertarget="{menu_id}">操作</button>'
-                f'<div class="inbox-operations-list" id="{menu_id}" popover>{"".join(triggers)}</div>'
-            )
-            operation_dialogs = "".join(dialogs)
-        row_actions = (
-            f'<div class="inbox-row-actions">{reply_trigger}{operations_html}</div>{reply_dialog}{operation_dialogs}'
-            if reply_trigger or operations_html else ""
-        )
+        row_actions = _row_actions(seq, reply_trigger, actions)
         is_staff_replied = _row_has_staff_reply(row)
         is_ignored = bool(row.get("ignored"))
         auto_attr = "1" if is_auto_replied else "0"

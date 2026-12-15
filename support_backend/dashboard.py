@@ -553,32 +553,6 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(el.querySelector('input[type=\"checkbox\"]:checked'))return true;"
     "return false;"
     "}"
-    "function captureOpenCases(root){"
-    "var map=Object.create(null);"
-    "if(!root)return map;"
-    "root.querySelectorAll('[id^=\"case-\"]').forEach(function(el){"
-    "var cid=el.id;"
-    "var qd=el.querySelector('details.queue-details');"
-    "if(qd&&qd.open)map[cid+':q']=1;"
-    "var cd=el.querySelector('details.case-close-details');"
-    "if(cd&&cd.open)map[cid+':c']=1;"
-    "var idet=el.querySelector('details.case-ignore-details');"
-    "if(idet&&idet.open)map[cid+':i']=1;"
-    "});"
-    "return map;"
-    "}"
-    "function restoreOpenCases(root,map){"
-    "if(!root||!map)return;"
-    "root.querySelectorAll('[id^=\"case-\"]').forEach(function(el){"
-    "var cid=el.id;"
-    "var qd=el.querySelector('details.queue-details');"
-    "if(qd&&map[cid+':q'])qd.open=true;"
-    "var cd=el.querySelector('details.case-close-details');"
-    "if(cd&&map[cid+':c'])cd.open=true;"
-    "var idet=el.querySelector('details.case-ignore-details');"
-    "if(idet&&map[cid+':i'])idet.open=true;"
-    "});"
-    "}"
     "function captureOpenInbox(root){"
     "var map=Object.create(null);"
     "if(!root)return map;"
@@ -628,7 +602,6 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "function swapQueuePanel(html,silent){"
     "if(!q||!html)return false;"
-    "var openMap=silent?captureOpenCases(q):null;"
     "var doc=new DOMParser().parseFromString(html,'text/html');"
     "var node=doc.body&&doc.body.firstElementChild;"
     "if(!node)return false;"
@@ -636,7 +609,6 @@ _LIBRARIAN_TABS_SCRIPT = (
     "q.className=node.className;"
     "while(q.firstChild)q.removeChild(q.firstChild);"
     "while(node.firstChild)q.appendChild(node.firstChild);"
-    "if(openMap)restoreOpenCases(q,openMap);"
     "lastQueueHtml=html;"
     "q.hidden=wasHidden;"
     "q.classList.remove('is-loading');"
@@ -653,11 +625,9 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(!ubWrap||typeof html!=='string')return false;"
     "if(silent&&isPanelBusy(ubWrap))return false;"
     "if(silent&&lastUrgentHtml===html)return false;"
-    "var openMap=silent?captureOpenCases(ubWrap):null;"
     "var doc=new DOMParser().parseFromString(html,'text/html');"
     "while(ubWrap.firstChild)ubWrap.removeChild(ubWrap.firstChild);"
     "while(doc.body&&doc.body.firstChild)ubWrap.appendChild(doc.body.firstChild);"
-    "if(openMap)restoreOpenCases(ubWrap,openMap);"
     "lastUrgentHtml=html;"
     "var v=curSp().get('view')||'all';"
     "var sc=v==='all'||v==='cases';"
@@ -760,13 +730,26 @@ _LIBRARIAN_TABS_SCRIPT = (
     "e.preventDefault();"
     "loadLists({pageSize:a.getAttribute('data-page-size'),explicitSize:true,casesPage:1,closedPage:1});"
     "}"
-    "function onCaseHistoryClick(e){"
+    "function onCaseClick(e){"
     "var row=e.target.closest('.queue-row,.urgent-banner');"
-    "if(!row||e.target.closest('details,form,a,button:not(.case-history-trigger)'))return;"
-    "var trigger=row.querySelector('button[data-case-history]');"
-    "if(trigger)openInboxHistory(trigger.getAttribute('data-case-history'),trigger);"
+    "if(!row||handleOperation(e.target)||e.target.closest('dialog,form,a,[popover],button[popovertarget]'))return;"
+    "var btn=e.target.closest('button[data-inbox-history-seq]');"
+    "if(!btn&&window.getSelection&&String(window.getSelection()).trim())return;"
+    "var trigger=btn||row.querySelector('.case-history-trigger');"
+    "if(!trigger)return;"
+    "var seq=trigger.getAttribute('data-inbox-history-seq')||trigger.getAttribute('data-case-history');"
+    "if(seq)openInboxHistory(seq,trigger,{focusReply:!!btn,caseId:row.id.slice(5)});"
+    "else openInboxOperation(document.getElementById(trigger.getAttribute('aria-controls')),trigger);"
     "}"
-    "if(document.addEventListener)document.addEventListener('click',onCaseHistoryClick);"
+    "function openTargetCase(){"
+    "var hash=location.hash||'';"
+    "if(!/^#case-\\d+$/.test(hash))return;"
+    "var row=document.getElementById(hash.slice(1));"
+    "if(!row||row.closest('.view-swap-loading')||(histDlg&&histDlg.open))return;"
+    "var trigger=row.querySelector('.case-history-trigger');"
+    "if(trigger)trigger.click();"
+    "}"
+    "if(document.addEventListener)document.addEventListener('click',onCaseClick);"
     "function onGridClick(e){"
     "var tog=e.target&&e.target.closest?e.target.closest('.panel--queue-main .case-filter-toggle a[href]'):null;"
     "if(tog){"
@@ -1177,7 +1160,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(typeof resetFiles==='function')resetFiles();"
     "var okMsg=out.message||'微信回复已发送。';"
     "var stillOpen=!!(histDlg&&(histDlg.open||(typeof histDlg.hasAttribute==='function'&&histDlg.hasAttribute('open'))));"
-    "if(stillOpen){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'ok',text:okMsg}});}"
+    "if(stillOpen){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,caseId:histCaseId,feedback:{kind:'ok',text:okMsg}});}"
     "if(window.__dashboardFeedback)window.__dashboardFeedback.showSuccess('微信回复已发送',okMsg);"
     "if(typeof autoRefresh==='function')autoRefresh();"
     "return;"
@@ -1188,7 +1171,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(typeof resetFiles==='function')resetFiles();"
     "var partMsg=out.message||'部分回复已发出，其余图片发送失败。';"
     "var openPartial=!!(histDlg&&(histDlg.open||(typeof histDlg.hasAttribute==='function'&&histDlg.hasAttribute('open'))));"
-    "if(openPartial){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,feedback:{kind:'error',text:partMsg}});}"
+    "if(openPartial){openInboxHistory(seqNum,histTrigger,{keepOpen:true,scrollToBottom:true,caseId:histCaseId,feedback:{kind:'error',text:partMsg}});}"
     "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('部分图片发送失败',partMsg);"
     "if(typeof autoRefresh==='function')autoRefresh();"
     "return;"
@@ -1208,7 +1191,20 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('微信回复发送失败',netMsg);"
     "});"
     "}"
-    "function renderHistoryReply(data,feedback){"
+    "function addTemplatePicker(fm,ta,onInput){"
+    "var tpl=document.getElementById('reply-templates');"
+    "if(!tpl||fm.querySelector('.inbox-template-bar'))return;"
+    "var bar=tpl.content.firstElementChild.cloneNode(true);"
+    "var select=bar.querySelector('select');"
+    "var fill=bar.querySelector('button');"
+    "select.addEventListener('change',function(){fill.disabled=!select.value;});"
+    "fill.addEventListener('click',function(){"
+    "ta.value=select.value;onInput();ta.focus();"
+    "});"
+    "fm.insertBefore(bar,fm.firstChild);"
+    "}"
+    "function renderHistoryReply(data,opts){"
+    "var feedback=opts&&opts.feedback;"
     "if(!histReply)return;"
     "clearNode(histReply);"
     "var rep=(data&&data.reply&&typeof data.reply==='object')?data.reply:null;"
@@ -1228,7 +1224,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var remainingQuota=parseRemainingQuota(rep);"
     "var selectedFiles=[];"
     "var fm=mkEl('form','inbox-history-reply-form');"
-    "fm.method='post';fm.setAttribute('method','post');fm.setAttribute('action',rep.action);"
+    "var action=opts.caseId?'/dashboard/librarian/cases/'+opts.caseId+'/reply':rep.action;"
+    "fm.method='post';fm.setAttribute('method','post');fm.setAttribute('action',action);"
     "fm.setAttribute('enctype','multipart/form-data');"
     "fm.setAttribute('data-remaining-quota',String(remainingQuota));"
     "collectReplyStateParams().forEach(function(kv){appendHiddenField(fm,kv[0],kv[1]);});"
@@ -1326,7 +1323,10 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(ev&&typeof ev.preventDefault==='function')ev.preventDefault();"
     "submitHistoryReply(fm,ta,function(){return selectedFiles;},sendBtn,statusEl,seqNum,remainingQuota,clearSelectedFiles,syncQuota);"
     "});"
+    "addTemplatePicker(fm,ta,syncQuota);"
     "histReply.appendChild(fm);"
+    "if(opts.draft){ta.value=opts.draft;syncQuota();}"
+    "if(opts.focusReply)ta.focus();"
     "}else{"
     "if(feedback&&feedback.text){"
     "var fbEl=mkEl('p','inbox-history-reply-status');"
@@ -1425,7 +1425,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "try{curNode.scrollIntoView({block:'nearest'});}catch(err){}"
     "}"
     "}"
-    "renderHistoryReply(data,opts.feedback||null);"
+    "renderHistoryReply(data,opts);"
     "if(histFootNote){"
     "if(data.case&&data.case.case_id){"
     "histFootNote.textContent='关联工单 #'+data.case.case_id+' · '+(data.case.case_kind_label||'工单')+' · '+(data.case.status_label||'');"
@@ -1532,6 +1532,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "});"
     "}"
+    "var histCaseId='';"
     "function openInboxHistory(seq,triggerEl,opts){"
     "opts=opts||{};"
     "var seqNum=parseInt(String(seq||''),10);"
@@ -1539,6 +1540,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var dlg=ensureHistoryDialog();"
     "if(!dlg)return;"
     "histSeq=seqNum;"
+    "histCaseId=opts.caseId||'';"
     "if(!opts.keepOpen){"
     "histReplying=false;"
     "histTrigger=triggerEl||null;"
@@ -1574,7 +1576,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "box.appendChild(mkEl('p','inbox-history-state','历史记录加载失败，请稍后重试。'));"
     "var retry=mkEl('button','button button--quiet button--xs','重新加载');"
     "retry.type='button';"
-    "retry.addEventListener('click',function(){openInboxHistory(seqNum,histTrigger);});"
+    "retry.addEventListener('click',function(){openInboxHistory(seqNum,histTrigger,opts);});"
     "box.appendChild(retry);"
     "histBody.appendChild(box);"
     "});"
@@ -1588,40 +1590,35 @@ _LIBRARIAN_TABS_SCRIPT = (
     "dlg.addEventListener('close',function(){"
     "if(dlg.open)return;"
     "fm.reset();"
-    "if(fm.classList.contains('reply-form')){fm._replyImages=[];syncInlineReplyForm(fm);}"
+    "if(fm.classList.contains('reply-form')){"
+    "fm._replyImages=[];syncInlineReplyForm(fm);"
+    "var fill=fm.querySelector('[data-fill-template]');if(fill)fill.disabled=true;"
+    "}"
     "},{once:true});"
     "}"
     "var ta=dlg.querySelector('textarea[name=\"reply_text\"]');"
-    "if(ta)ta.focus();"
+    "if(ta){addTemplatePicker(fm,ta,function(){syncInlineReplyForm(fm);});ta.focus();}"
     "}"
-    "function onInboxClick(e){"
-    "if(!ib||!e.target||!e.target.closest)return;"
-    "var operation=e.target.closest('button.inbox-operation-trigger');"
+    "function handleOperation(target){"
+    "var operation=target.closest('button.inbox-operation-trigger');"
     "if(operation){"
     "var menu=operation.closest('.inbox-operations-list');"
     "if(menu)menu.hidePopover();"
     "openInboxOperation(document.getElementById(operation.getAttribute('aria-controls')),menu?menu.previousElementSibling:operation);"
-    "return;"
+    "return true;"
     "}"
-    "var closeOperation=e.target.closest('button[data-close-inbox-operation]');"
-    "if(closeOperation){closeOperation.closest('dialog.inbox-operation-dialog').close();return;}"
+    "var closeOperation=target.closest('button[data-close-inbox-operation]');"
+    "if(closeOperation)closeOperation.closest('dialog.inbox-operation-dialog').close();"
+    "return !!closeOperation;"
+    "}"
+    "function onInboxClick(e){"
+    "if(!ib||!e.target||!e.target.closest||handleOperation(e.target))return;"
     "var fillBtn=e.target.closest('button[data-fill-shadow]');"
     "if(fillBtn&&ib.contains(fillBtn)){"
     "var row=fillBtn.closest('li.case-row');"
     "var card=fillBtn.closest('.inbox-auto-reply');"
     "var body=card&&card.querySelector('.inbox-auto-reply-body');"
-    "var dlg=row&&row.querySelector('dialog[data-inbox-operation=\"reply\"]');"
-    "var ta=dlg&&dlg.querySelector('textarea[name=\"reply_text\"]');"
-    "if(ta&&body){openInboxOperation(dlg,fillBtn);ta.value=body.textContent||'';syncInlineReplyForm(ta.closest('form.reply-form'));}"
-    "return;"
-    "}"
-    "var tplBtn=e.target&&e.target.closest?e.target.closest('button[data-fill-template]'):null;"
-    "if(tplBtn&&ib.contains(tplBtn)){"
-    "var bar=tplBtn.closest('.inbox-template-bar');"
-    "var sel=bar&&bar.querySelector('select[data-template-select]');"
-    "var fm=tplBtn.closest('form.reply-form');"
-    "var ta2=fm&&fm.querySelector('textarea[name=\"reply_text\"]');"
-    "if(sel&&ta2&&sel.value){ta2.value=sel.value;syncInlineReplyForm(fm);ta2.focus();}"
+    "if(row&&body)openInboxHistory(row.getAttribute('data-inbox-seq'),fillBtn,{focusReply:true,draft:body.textContent});"
     "return;"
     "}"
     "var a=e.target&&e.target.closest?e.target.closest('a[data-inbox-filter],.inbox-paging a[href]'):null;"
@@ -1630,7 +1627,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(hBtn&&ib.contains(hBtn)){"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
     "e.preventDefault();"
-    "openInboxHistory(hBtn.getAttribute('data-inbox-history-seq'),hBtn);"
+    "openInboxHistory(hBtn.getAttribute('data-inbox-history-seq'),hBtn,{focusReply:hBtn.hasAttribute('data-history-reply')});"
     "return;"
     "}"
     "var hRow=e.target&&e.target.closest?e.target.closest('li.case-row--compact[data-inbox-seq]'):null;"
@@ -1805,6 +1802,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "ib._libBound=true;"
     "ib.addEventListener('click',onInboxClick);"
     "}"
+    "openTargetCase();"
     "scheduleAuto();"
     "}"
     "if(document.addEventListener)document.addEventListener('visibilitychange',function(){"
@@ -1816,6 +1814,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(!autoStopped&&!document.hidden)autoRefresh();"
     "});"
     "window.addEventListener('dashboard:content-swapped',bindDom);"
+    "window.addEventListener('hashchange',openTargetCase);"
     "}"
     "bindDom();"
     "})();"
@@ -3155,7 +3154,6 @@ def _page_frame(
     announcement_status: Mapping[str, int] | None = None,
     auto_open_announcements: bool = False,
     site_branding: SiteBrandingConfig | None = None,
-    quick_templates: Sequence[tuple[str, str]] = (),
 ) -> str:
     nav_items: list[tuple[str, str, str]] = []
     if principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -4619,8 +4617,6 @@ def _librarian_dashboard(
             closed_page=closed_page,
             can_reply=can_reply,
             can_ignore=can_close,
-            can_draft_preset=can_draft,
-            quick_templates=quick_templates,
             active_view=view,
             show_closed=show_closed,
             inbox_filter=resolved_filter,
@@ -4660,6 +4656,18 @@ def _librarian_dashboard(
         )
         + workbench
     )
+    if can_reply and quick_templates:
+        options = "".join(
+            f'<option value="{escape_html(body)}">{escape_html(label)}</option>'
+            for label, body in quick_templates
+        )
+        main += (
+            '<template id="reply-templates"><div class="inbox-template-bar">'
+            '<select class="form-control" data-template-select="1" aria-label="常用模板">'
+            f'<option value="">选择常用模板填入…</option>{options}</select>'
+            '<button class="button button--quiet button--xs" type="button" data-fill-template="1" disabled>填入回复框</button>'
+            '</div></template>'
+        )
     return _page_frame(
         principal=principal,
         active="librarian",
@@ -6315,7 +6323,6 @@ def create_dashboard_router(
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
-                quick_templates=_inbox_quick_templates(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )
@@ -6628,7 +6635,7 @@ def create_dashboard_router(
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
-                quick_templates=_inbox_quick_templates(request, store),
+                quick_templates=_inbox_quick_templates(request, store) if principal.has_permission(PERM_REPLY_READER) else (),
             ),
             headers=_LIBRARIAN_SECURITY_HEADERS,
         )
@@ -6722,7 +6729,6 @@ def create_dashboard_router(
         cases_page = _parse_positive_page(request.query_params.get("cases_page"))
         closed_page = _parse_positive_page(request.query_params.get("closed_page"))
         inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
-        quick_templates = _inbox_quick_templates(request, store)
         fragment = await asyncio.to_thread(
             render_inbox,
             store,
@@ -6733,8 +6739,6 @@ def create_dashboard_router(
             closed_page=closed_page,
             can_reply=principal.has_permission(PERM_REPLY_READER),
             can_ignore=principal.has_permission(PERM_CLOSE_CASE),
-            can_draft_preset=principal.has_permission(PERM_DRAFT_PRESET),
-            quick_templates=quick_templates,
             active_view=active_view,
             show_closed=show_closed,
             inbox_filter=inbox_filter,
@@ -6780,7 +6784,6 @@ def create_dashboard_router(
         can_reply = principal.has_permission(PERM_REPLY_READER)
         can_close = principal.has_permission(PERM_CLOSE_CASE)
         can_draft = principal.has_permission(PERM_DRAFT_PRESET)
-        quick_templates = _inbox_quick_templates(request, store) if only != "queue" else ()
         department = None if principal.is_admin else (principal.department or "")
 
         def _build_payload() -> dict[str, Any]:
@@ -6833,8 +6836,6 @@ def create_dashboard_router(
                     closed_page=closed_page,
                     can_reply=can_reply,
                     can_ignore=can_close,
-                    can_draft_preset=can_draft,
-                    quick_templates=quick_templates,
                     active_view=active_view,
                     show_closed=show_closed,
                     inbox_filter=inbox_filter,
@@ -8633,7 +8634,6 @@ def create_dashboard_router(
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
-                quick_templates=_inbox_quick_templates(request, store),
             ),
             headers=_FLOW_SECURITY_HEADERS,
         )
@@ -13015,7 +13015,6 @@ def create_dashboard_router(
                 announcement_status=ann_status,
                 auto_open_announcements=auto_open_ann,
                 site_branding=_site_branding_from_request(request, store),
-                quick_templates=_inbox_quick_templates(request, store),
             ),
             headers=_PAGE_SECURITY_HEADERS,
         )

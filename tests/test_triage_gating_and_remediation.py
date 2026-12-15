@@ -549,7 +549,11 @@ class RemediationAndEvalLoopTests(unittest.TestCase):
         # Template picker renders cleanly with valid CSP hash for inline script.
         lib_page = self.client.request("GET", "/dashboard/librarian?view=inbox", headers=self.full_lib_headers)
         self.assertEqual(lib_page.status_code, 200)
-        self.assertIn('data-template-select="1"', lib_page.text)
+        self.assertEqual(lib_page.text.count('data-template-select="1"'), 1)
+        cases_page = self.client.request("GET", "/dashboard/librarian?view=cases", headers=self.full_lib_headers)
+        self.assertIn(FEEDBACK_RECEIVED_REPLY, cases_page.text)
+        read_only = self.client.request("GET", "/dashboard/librarian?view=cases", headers=self.closer_headers)
+        self.assertNotIn(FEEDBACK_RECEIVED_REPLY, read_only.text)
         self.assertIn('data-fill-template="1"', lib_page.text)
         self.assertIn("填入回复框", lib_page.text)
         self.assertIn(f"/dashboard/librarian/inbox/{seq1}/to-feedback", lib_page.text)

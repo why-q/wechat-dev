@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from support_backend.dashboard_inbox import render_inbox
+from support_backend.dashboard_inbox import format_inbox_history_payload, render_inbox
 from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 
@@ -92,7 +92,7 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_can_reply_shows_eligible_form_staff_log_and_preset_checkbox(self):
+    def test_can_reply_opens_same_history_as_message_and_shows_quota_and_staff_log(self):
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:
             store = SupportStore(Path(temp) / "reply_inbox.db", clock=lambda: now[0])
@@ -126,41 +126,27 @@ class InboxProjectionTests(unittest.TestCase):
                 )
                 now[0] += 3600  # 1 hour elapsed -> 47h left, 1/5 sent
 
-                rendered = render_inbox(
-                    store,
-                    can_reply=True,
-                    can_draft_preset=True,
-                    active_view="inbox",
-                    show_closed=True,
-                )
+                rendered = render_inbox(store, can_reply=True, active_view="inbox")
                 self.assertIn('class="case-row case-row--compact"', rendered)
                 self.assertIn('class="inbox-reply-log"', rendered)
                 self.assertIn("已回复（alice&lt;b&gt;", rendered)
                 self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
                 row = _row_li(rendered, res.seq)
-                self.assertIn(f'aria-controls="inbox-operation-{res.seq}-reply"><span>回复</span>', row)
+                history_target = f'data-inbox-history-seq="{res.seq}"'
+                self.assertIn(f'class="inbox-text inbox-text--trigger" {history_target}', row)
+                self.assertIn(f'{history_target} data-history-reply><span>回复</span>', row)
                 self.assertIn('title="剩 47小时 · 已用 1/5 条">剩47小时 · 1/5</span>', row)
                 self.assertNotIn('popovertarget=', row)
-                self.assertIn(f'action="/dashboard/librarian/inbox/{res.seq}/reply"', rendered)
-                self.assertIn('<input type="hidden" name="view" value="inbox">', rendered)
-                self.assertIn('<input type="hidden" name="show" value="all">', rendered)
-                self.assertIn('name="reply_text"', rendered)
-                self.assertNotIn('name="save_preset_draft"', rendered)
-                self.assertIn("自动检测可整理为常用模板", rendered)
-                self.assertIn("发送微信回复", rendered)
+                self.assertNotIn(f'action="/dashboard/librarian/inbox/{res.seq}/reply"', row)
+                self.assertNotIn('name="reply_text"', row)
                 self.assertNotIn("文本消息", rendered)
                 self.assertNotIn(secret_reader, rendered)
                 self.assertNotIn("<script>", rendered)
                 self.assertIsNone(re.search(r"\bon[a-z]+\s*=", rendered, re.IGNORECASE))
-
-                no_draft = render_inbox(store, can_reply=True, can_draft_preset=False)
-                self.assertNotIn('name="save_preset_draft"', no_draft)
-                self.assertNotIn("自动检测可整理为常用模板", no_draft)
-                self.assertIn('<input type="hidden" name="show" value="open">', no_draft)
             finally:
                 store.close()
 
-    def test_can_reply_blocks_expired_window_and_exhausted_quota(self):
+    def test_reply_opens_readonly_history_for_expired_window_and_exhausted_quota(self):
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:
             store = SupportStore(Path(temp) / "blocked_inbox.db", clock=lambda: now[0])
@@ -210,18 +196,20 @@ class InboxProjectionTests(unittest.TestCase):
                     )
 
                 rendered = render_inbox(store, can_reply=True)
-                for event, compact_quota, quota, note in (
-                    (res_old, "超48小时 · 0/5", "超48小时 · 已用 0/5 条", "已超过微信 48 小时回复时限"),
-                    (res_full, "已达上限 · 5/5", "已达上限 · 已用 5/5 条", "已达微信 5 条回复上限"),
+                for event, compact_quota, quota in (
+                    (res_old, "超48小时 · 0/5", "超48小时 · 已用 0/5 条"),
+                    (res_full, "已达上限 · 5/5", "已达上限 · 已用 5/5 条"),
                 ):
-                    dialog_id = f"inbox-operation-{event.seq}-reply"
                     row = _row_li(rendered, event.seq)
-                    self.assertIn(f'aria-controls="{dialog_id}"><span>回复</span>', row)
+                    self.assertIn(f'data-inbox-history-seq="{event.seq}" data-history-reply', row)
                     self.assertIn(f'title="{quota}">{compact_quota}</span>', row)
-                    dialog = rendered.split(f'id="{dialog_id}"', 1)[1].split("</dialog>", 1)[0]
-                    self.assertIn(quota, dialog)
-                    self.assertIn(f"{note}，请前往微信公众号后台回复。", dialog)
-                    self.assertNotIn("<form", dialog)
+                    self.assertNotIn(f'id="inbox-operation-{event.seq}-reply"', row)
+                    history = store.get_inbox_message_history(event.seq)
+                    assert history is not None
+                    reply = format_inbox_history_payload(history, can_reply=True)["reply"]
+                    self.assertTrue(reply["permitted"])
+                    self.assertFalse(reply["can_reply"])
+                    self.assertIn("请前往微信公众号后台回复", reply["blocked_note"])
                 self.assertNotIn("o_secret_", rendered)
             finally:
                 store.close()
@@ -841,7 +829,7 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_readonly_shows_staff_replies_maxlength_600_malformed_timestamp_and_total_count_reuse(self):
+    def test_readonly_shows_history_and_staff_replies_and_handles_malformed_timestamp_and_total_count(self):
         from unittest import mock
 
         now = [1_800_000_000.0]
@@ -874,15 +862,11 @@ class InboxProjectionTests(unittest.TestCase):
                     now_epoch=now[0] + 60,
                 )
 
-                # can_reply=False still renders staff reply history; can_reply=True uses maxlength="600"
                 readonly_html = render_inbox(store, can_reply=False)
                 self.assertIn("已回复（alice", readonly_html)
                 self.assertIn("请携带证件到总服务台重置。", readonly_html)
-                self.assertNotIn('class="reply-form"', readonly_html)
-
-                writable_html = render_inbox(store, can_reply=True)
-                self.assertIn('maxlength="600"', writable_html)
-                self.assertNotIn('maxlength="900"', writable_html)
+                self.assertIn(f'class="inbox-text inbox-text--trigger" data-inbox-history-seq="{res.seq}"', readonly_html)
+                self.assertNotIn('data-history-reply', readonly_html)
 
                 # Passing total_count skips duplicate count_librarian_inbox() query
                 with mock.patch.object(
@@ -1232,20 +1216,19 @@ class InboxProjectionTests(unittest.TestCase):
                 row_actions = li_before.split('<div class="inbox-row-actions">', 1)[1]
                 triggers, menu = row_actions.split(f'<div class="inbox-operations-list" id="inbox-operations-{ev_direct.seq}" popover>', 1)
                 menu, dialogs = menu.split("</div>", 1)
-                reply_control = f'aria-controls="inbox-operation-{ev_direct.seq}-reply"'
+                reply_control = f'data-inbox-history-seq="{ev_direct.seq}" data-history-reply'
                 self.assertLess(triggers.index(reply_control), triggers.index(f'popovertarget="inbox-operations-{ev_direct.seq}"'))
                 self.assertNotIn(reply_control, menu)
                 self.assertNotIn("<form", menu)
                 self.assertNotIn('type="submit"', menu)
-                actions = ("reply", "ignore", "to-feedback", "to-staff", "transfer")
                 positions = []
-                for action in actions:
+                for action in ("ignore", "to-feedback", "to-staff", "transfer"):
                     dialog_id = f"inbox-operation-{ev_direct.seq}-{action}"
-                    if action != "reply":
-                        positions.append(menu.index(f'aria-controls="{dialog_id}"'))
+                    positions.append(menu.index(f'aria-controls="{dialog_id}"'))
                     dialog = dialogs.split(f'id="{dialog_id}"', 1)[1].split("</dialog>", 1)[0]
                     self.assertIn(f'action="/dashboard/librarian/inbox/{ev_direct.seq}/{action}"', dialog)
                     self.assertIn('type="submit"', dialog)
+                self.assertNotIn(f'id="inbox-operation-{ev_direct.seq}-reply"', dialogs)
                 self.assertEqual(positions, sorted(positions))
                 self.assertNotIn("影子", html_before)
 
@@ -3276,7 +3259,7 @@ function mkNode(tag) {
     querySelectorAll() { return []; },
     showModal() { el.open = true; },
     close() { el.open = false; el.dispatch('close', {}); },
-    focus() {},
+    focus() { document.activeElement = el; },
     scrollIntoView() {},
   };
   return el;
@@ -3291,7 +3274,9 @@ function mkTrig(seq) {
   return b;
 }
 const trigNoPerm = mkTrig(10);
+const trigMessage = mkTrig(42);
 const trigCanReply = mkTrig(42);
+trigCanReply.setAttribute('data-history-reply', '');
 const trigBlocked = mkTrig(99);
 global.location = { href: 'https://dashboard.example/dashboard/librarian?view=inbox', search: '?view=inbox', assign() {} };
 global.history = { replaceState() {} };
@@ -3388,11 +3373,17 @@ function clickTrig(t) {
   const noPermHidden = replyBox.hidden;
   const noPermHasForm = !!replyBox.querySelector('.inbox-history-reply-form');
 
-  // Case B: librarian with reply permission -> composer renders, failure preserves draft, success refreshes timeline
+  // Message preview and Reply open the same conversation. Reply focuses the composer.
+  clickTrig(trigMessage);
+  await flush();
+  const messageUrl = calls[calls.length - 1].url;
+  const messageAction = replyBox.querySelector('.inbox-history-reply-form').getAttribute('action');
   clickTrig(trigCanReply);
   await flush();
+  const replyUrl = calls[calls.length - 1].url;
   const form1 = replyBox.querySelector('.inbox-history-reply-form');
   const ta1 = replyBox.querySelector('.inbox-history-reply-textarea');
+  const replyFocused = document.activeElement === ta1;
   const placeholder = ta1 ? ta1.getAttribute('placeholder') : '';
   const formAction = form1 ? form1.getAttribute('action') : '';
 
@@ -3433,6 +3424,10 @@ function clickTrig(t) {
   console.log(JSON.stringify({
     noPermHidden,
     noPermHasForm,
+    messageUrl,
+    messageAction,
+    replyUrl,
+    replyFocused,
     placeholder,
     formAction,
     emptyDidPost,
@@ -3458,6 +3453,10 @@ function clickTrig(t) {
                     js_res = json.loads(out)
                     self.assertTrue(js_res["noPermHidden"])
                     self.assertFalse(js_res["noPermHasForm"])
+                    self.assertEqual(js_res["messageUrl"], "/dashboard/librarian/inbox/42/history")
+                    self.assertEqual(js_res["replyUrl"], js_res["messageUrl"])
+                    self.assertEqual(js_res["messageAction"], js_res["formAction"])
+                    self.assertTrue(js_res["replyFocused"])
                     self.assertIn("最多 600 字", js_res["placeholder"])
                     self.assertNotIn("字节", js_res["placeholder"])
                     self.assertEqual(js_res["formAction"], "/dashboard/librarian/inbox/42/reply")

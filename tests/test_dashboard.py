@@ -2658,15 +2658,8 @@ function runScenario(startView) {
       const autoCard = mkNode('div', { classes: ['inbox-auto-reply'] });
       autoCard.appendChild(mkNode('div', { classes: ['inbox-auto-reply-body'], textContent: '影子回复草稿内容' }));
       autoCard.appendChild(mkNode('button', { attrs: { 'data-fill-shadow': '1' }, textContent: '填入回复框' }));
-      const replyDialog = mkNode('dialog', { classes: ['inbox-operation-dialog'], attrs: { 'data-inbox-operation': 'reply' } });
-      const fm = mkNode('form', { classes: ['reply-form'] });
-      const ta = mkNode('textarea', { attrs: { name: 'reply_text' } });
-      fm.reset = () => { ta.value = ''; };
-      fm.appendChild(ta);
-      replyDialog.appendChild(fm);
       li.appendChild(histBtn);
       li.appendChild(autoCard);
-      li.appendChild(replyDialog);
       sec.appendChild(li);
       ib.appendChild(sec);
       grid.appendChild(ib);
@@ -2790,6 +2783,7 @@ function runScenario(startView) {
           summary_text: '共 1 条',
           case: null,
           items: [{ role: 'reader', role_label: '读者', content: 'Swapped inbox history ok', time_short: '12-05 21:00', is_current: true }],
+          reply: { permitted: true, can_reply: true, remaining_quota: 5, action: '/dashboard/librarian/inbox/42/reply' },
         }),
       });
     }
@@ -2887,16 +2881,16 @@ function runScenario(startView) {
       const historyDlgOpen = !!(histDlg && histDlg.open);
       const historyText = histBody ? histBody.textContent : '';
 
-      // 3) Click button[data-fill-shadow] on newly swapped #inbox
+      // 3) Filling a shadow draft reopens the same conversation after soft navigation.
+      histDlg.close();
       const fillBtn = rootMain.querySelector('#inbox button[data-fill-shadow]');
       dispatchBubbleClick(fillBtn);
-      const replyDialog = rootMain.querySelector('#inbox dialog[data-inbox-operation="reply"]');
-      const replyTa = rootMain.querySelector('#inbox textarea[name="reply_text"]');
-
+      await flush();
+      const replyTa = histDlg.querySelector('textarea[name="reply_text"]');
       const shadowVal = replyTa.value;
-      const shadowOpen = replyDialog.open;
+      const shadowOpen = histDlg.open;
       const shadowFocused = replyTa.focused;
-      replyDialog.close();
+      histDlg.close();
       // A dismissed shadow draft must not block later inbox refresh.
       global.window.dispatchEvent({ type: 'dashboard:new-messages' });
       await flush();

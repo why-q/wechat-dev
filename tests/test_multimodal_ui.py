@@ -186,7 +186,7 @@ class SharedMediaAndLinkHelperTests(unittest.TestCase):
 
 
 class InboxMultimodalTests(unittest.TestCase):
-    def test_render_inbox_stickers_links_images_staff_media_and_composer(self) -> None:
+    def test_render_inbox_stickers_links_images_staff_media_and_history_reply(self) -> None:
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:
             store = SupportStore(Path(temp) / "multimodal_inbox.db", clock=lambda: now[0])
@@ -318,7 +318,7 @@ class InboxMultimodalTests(unittest.TestCase):
                     client_ip="",
                 )
 
-                rendered = render_inbox(store, can_reply=True, can_draft_preset=True)
+                rendered = render_inbox(store, can_reply=True)
 
                 # Sticker placeholder friendly copy, zero raw placeholder leak
                 self.assertIn('class="inbox-placeholder-note"', rendered)
@@ -358,16 +358,12 @@ class InboxMultimodalTests(unittest.TestCase):
                 self.assertIn(f"/dashboard/media/{gif_att_id}", att_urls)
                 self.assertIn(f"/dashboard/media/{out_att_id}", att_urls)
 
-                # Composer form attributes: multipart, remaining quota, file input, quota cost, non-required textarea
-                self.assertIn('enctype="multipart/form-data"', rendered)
-                self.assertIn('data-remaining-quota="4"', rendered)  # reader_c used 1/5
-                self.assertIn('data-remaining-quota="5"', rendered)  # reader_a/b/d used 0/5
-                self.assertIn('name="reply_image"', rendered)
-                self.assertIn('class="reply-quota-cost"', rendered)
-                self.assertIn('class="reply-media-list"', rendered)
-                self.assertIn('multiple hidden', rendered)
-                for match in re.finditer(r"<textarea\b[^>]*name=\"reply_text\"[^>]*>", rendered):
-                    self.assertNotIn("required", match.group(0))
+                # The image reply opens history with its attachments and remaining quota.
+                self.assertIn(f'data-inbox-history-seq="{ev_img.seq}" data-history-reply', rendered)
+                self.assertIn('已用 1/5 条', rendered)
+                self.assertNotIn('name="reply_image"', rendered)
+                self.assertTrue(hist_img["reply"]["can_reply"])
+                self.assertEqual(hist_img["reply"]["remaining_quota"], 4)
 
                 # Valid HTML: never nest <a> or <button> inside <button>
                 checker = _ButtonNestingChecker()
@@ -828,7 +824,7 @@ class MultimodalStylesheetTests(unittest.TestCase):
 
 
 class LiveAnalyticsMultimodalIntegrationTests(unittest.TestCase):
-    def test_live_workbench_case_card_renders_thumbnails_links_and_sticker_notif(self) -> None:
+    def test_live_workbench_case_history_includes_images_links_and_sticker_notif(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base_ts = 1_765_000_000.0
             now_ref = [base_ts + 10.0]
@@ -906,7 +902,7 @@ class LiveAnalyticsMultimodalIntegrationTests(unittest.TestCase):
                 )
 
                 analytics = store.dashboard_librarian_analytics(include_closed=True)
-                inbox_html = render_inbox(store, can_reply=True, can_draft_preset=True)
+                inbox_html = render_inbox(store, can_reply=True)
                 html = render_librarian_workbench(
                     analytics,
                     inbox_html=inbox_html,
@@ -914,12 +910,15 @@ class LiveAnalyticsMultimodalIntegrationTests(unittest.TestCase):
                     can_close=True,
                     can_draft_preset=True,
                 )
-                self.assertIn(f'/dashboard/media/{img_res.pending_media_attachment_id}', html)
-                self.assertIn('class="media-thumb-btn"', html)
-                self.assertIn('class="msg-link-card"', html)
-                self.assertIn("https://mp.weixin.qq.com/s/live-rule", html)
-                self.assertIn("图书馆续借规则", html)
-                self.assertEqual(case.case_id, analytics["open_todo"][0]["case_id"])
+                row = analytics["open_todo"][0]
+                self.assertIn(f'data-case-history="{row["history_seq"]}"', html)
+                history = format_inbox_history_payload(store.get_inbox_message_history(row["history_seq"]))
+                self.assertEqual(history["case"]["case_id"], case.case_id)
+                images = [item["attachment"]["url"] for item in history["items"] if item["attachment"]]
+                links = [item["link_meta"] for item in history["items"] if item["link_meta"]]
+                self.assertEqual(images, [f'/dashboard/media/{img_res.pending_media_attachment_id}'])
+                self.assertEqual(links[0]["url"], "https://mp.weixin.qq.com/s/live-rule")
+                self.assertEqual(links[0]["title"], "图书馆续借规则")
 
                 # 2) Sticker placeholder notification gets friendly reason_label & preview.
                 store.ingest_event(

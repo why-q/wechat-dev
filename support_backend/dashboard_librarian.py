@@ -21,10 +21,13 @@ from .dashboard_inbox import (
     PAGE_SIZE,
     PAGE_SIZE_PRESETS,
     WECHAT_UNSUPPORTED_FRIENDLY_TEXT,
+    _department_transfer_fields,
     _format_operator_identity_label,
+    _history_reply_trigger,
+    _inbox_operation,
+    _row_actions,
     normalize_page_size,
     render_attachment_html,
-    render_department_transfer_form,
     render_link_card_html,
     render_reply_composer_html,
     render_reply_media_bar_html,
@@ -474,18 +477,7 @@ def _case_transfer_history(case: Mapping[str, Any]) -> str:
         if reason:
             detail += f" · 理由：{reason}"
         entries.append(f"<li>{escape_html(detail)}</li>")
-    return f'<details class="queue-details"><summary>内部流转记录</summary><ol>{"".join(entries)}</ol></details>' if entries else ""
-
-
-def _case_transfer_form(case: Mapping[str, Any], department: str | None, can_close: bool) -> str:
-    owner = str(case.get("department") or "circulation")
-    case_id = _safe_case_id(case.get("case_id", ""))
-    if not case_id:
-        return ""
-    return render_department_transfer_form(
-        f"/dashboard/librarian/cases/{case_id}/transfer", owner=owner,
-        department=department, can_manage=can_close, transfer_version=int(case.get("transfer_version") or 0),
-    )
+    return f'<ol>{"".join(entries)}</ol>' if entries else ""
 
 
 def _render_librarian_state_inputs(
@@ -518,23 +510,12 @@ def _render_librarian_state_inputs(
 
 
 def _render_reply_form(
-    case: Mapping[str, Any],
+    safe_id: str,
+    state_inputs: str,
+    quota: Mapping[str, Any] | None,
     *,
-    active_view: str,
-    show_closed: bool,
-    can_reply: bool,
     can_draft_preset: bool,
-    hide_auto_replied: bool = False,
-    inbox_filter: str | None = None,
-    page_size: int = PAGE_SIZE,
-    cases_page: int = 1,
-    closed_page: int = 1,
-    inbox_page: int = 1,
 ) -> str:
-    if not can_reply:
-        return ""
-    raw_quota = case.get("reply_quota")
-    quota = raw_quota if isinstance(raw_quota, Mapping) else None
     badge_html = _render_quota_badge(quota)
     badge_wrap = f'<div class="reply-quota-row">{badge_html}</div>' if badge_html else ""
 
@@ -555,17 +536,6 @@ def _render_reply_form(
     else:
         remaining_quota = 5
 
-    safe_id = _safe_case_id(case.get("case_id", ""))
-    state_inputs = _render_librarian_state_inputs(
-        active_view=active_view,
-        show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
-        inbox_filter=inbox_filter,
-        page_size=page_size,
-        cases_page=cases_page,
-        closed_page=closed_page,
-        inbox_page=inbox_page,
-    )
     hint_html = (
         '<span class="panel-note">自动检测可整理为常用模板</span>'
         if can_draft_preset
@@ -583,33 +553,9 @@ def _render_reply_form(
     )
 
 
-def _render_close_form(
-    case_id: object,
-    *,
-    active_view: str,
-    show_closed: bool = False,
-    hide_auto_replied: bool = False,
-    inbox_filter: str | None = None,
-    page_size: int = PAGE_SIZE,
-    cases_page: int = 1,
-    closed_page: int = 1,
-    inbox_page: int = 1,
-) -> str:
-    safe_id = _safe_case_id(case_id)
-    state_inputs = _render_librarian_state_inputs(
-        active_view=active_view,
-        show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
-        inbox_filter=inbox_filter,
-        page_size=page_size,
-        cases_page=cases_page,
-        closed_page=closed_page,
-        inbox_page=inbox_page,
-    )
+def _render_close_form(safe_id: str, state_inputs: str) -> str:
     return (
-        '<details class="case-close-details">'
-        "<summary>无回复直接结案…</summary>"
-        f'<form class="case-close-form" method="post" action="/dashboard/librarian/cases/{safe_id}/close">'
+        f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/cases/{safe_id}/close">'
         f"{state_inputs}"
         '<input type="text" name="resolution_note" class="form-control" maxlength="500" '
         'placeholder="填写处理结果或备注（选填）">'
@@ -617,149 +563,36 @@ def _render_close_form(
         "确认已在公众号后台回复/处置</label>"
         '<button class="button button--quiet button--xs" type="submit">标记结案</button>'
         "</form>"
-        "</details>"
     )
 
 
-def _render_ignore_form(
-    case_id: object,
-    *,
-    is_emergency: bool = False,
-    active_view: str,
-    show_closed: bool = False,
-    hide_auto_replied: bool = False,
-    inbox_filter: str | None = None,
-    page_size: int = PAGE_SIZE,
-    cases_page: int = 1,
-    closed_page: int = 1,
-    inbox_page: int = 1,
-) -> str:
-    safe_id = _safe_case_id(case_id)
-    state_inputs = _render_librarian_state_inputs(
-        active_view=active_view,
-        show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
-        inbox_filter=inbox_filter,
-        page_size=page_size,
-        cases_page=cases_page,
-        closed_page=closed_page,
-        inbox_page=inbox_page,
+def _render_ignore_form(safe_id: str, state_inputs: str, *, is_emergency: bool) -> str:
+    confirmation = (
+        '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
+        "确认非紧急求助，无需回复</label>"
+        if is_emergency
+        else '<p class="panel-note">无需回复，移出待办且不计入结案统计。</p>'
     )
-    if is_emergency:
-        return (
-            '<details class="case-ignore-details">'
-            "<summary>忽略误报…</summary>"
-            f'<form class="case-close-form case-ignore-confirm-form" method="post" action="/dashboard/librarian/cases/{safe_id}/ignore">'
-            f"{state_inputs}"
-            '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
-            "确认非紧急求助，无需回复</label>"
-            '<button class="button button--quiet button--xs" type="submit">确认忽略</button>'
-            "</form>"
-            "</details>"
-        )
     return (
-        f'<form class="case-ignore-form" method="post" action="/dashboard/librarian/cases/{safe_id}/ignore">'
-        f"{state_inputs}"
-        '<button class="button button--quiet button--xs" type="submit" title="无需回复，移出待办且不计入结案统计">忽略（无需回复）</button>'
+        f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/cases/{safe_id}/ignore">'
+        f"{state_inputs}{confirmation}"
+        '<button class="button button--quiet button--xs" type="submit">确认忽略</button>'
         "</form>"
     )
 
 
-def _render_restore_case_form(
-    case_id: object,
-    *,
-    active_view: str,
-    show_closed: bool = True,
-    hide_auto_replied: bool = False,
-    inbox_filter: str | None = None,
-    page_size: int = PAGE_SIZE,
-    cases_page: int = 1,
-    closed_page: int = 1,
-    inbox_page: int = 1,
-) -> str:
-    safe_id = _safe_case_id(case_id)
-    state_inputs = _render_librarian_state_inputs(
-        active_view=active_view,
-        show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
-        inbox_filter=inbox_filter,
-        page_size=page_size,
-        cases_page=cases_page,
-        closed_page=closed_page,
-        inbox_page=inbox_page,
-    )
+def _render_restore_case_form(safe_id: str, state_inputs: str) -> str:
     return (
-        f'<form class="case-restore-form" method="post" action="/dashboard/librarian/cases/{safe_id}/restore">'
+        f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/cases/{safe_id}/restore">'
         f"{state_inputs}"
         '<button class="button button--quiet button--xs" type="submit">恢复待办</button>'
         "</form>"
     )
 
 
-def _render_case_secondary_actions(
-    case_id: object,
-    *,
-    is_emergency: bool = False,
-    active_view: str,
-    show_closed: bool = False,
-    hide_auto_replied: bool = False,
-    inbox_filter: str | None = None,
-    page_size: int = PAGE_SIZE,
-    cases_page: int = 1,
-    closed_page: int = 1,
-    inbox_page: int = 1,
-) -> str:
-    close_html = _render_close_form(
-        case_id,
-        active_view=active_view,
-        show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
-        inbox_filter=inbox_filter,
-        page_size=page_size,
-        cases_page=cases_page,
-        closed_page=closed_page,
-        inbox_page=inbox_page,
-    )
-    ignore_html = _render_ignore_form(
-        case_id,
-        is_emergency=is_emergency,
-        active_view=active_view,
-        show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
-        inbox_filter=inbox_filter,
-        page_size=page_size,
-        cases_page=cases_page,
-        closed_page=closed_page,
-        inbox_page=inbox_page,
-    )
-    return f'<div class="case-secondary-actions">{close_html}{ignore_html}</div>'
-
-
-def _render_draft_preset_form(
-    case_id: object,
-    *,
-    active_view: str,
-    show_closed: bool = True,
-    hide_auto_replied: bool = False,
-    inbox_filter: str | None = None,
-    page_size: int = PAGE_SIZE,
-    cases_page: int = 1,
-    closed_page: int = 1,
-    inbox_page: int = 1,
-) -> str:
-    safe_id = _safe_case_id(case_id)
-    state_inputs = _render_librarian_state_inputs(
-        active_view=active_view,
-        show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
-        inbox_filter=inbox_filter,
-        page_size=page_size,
-        cases_page=cases_page,
-        closed_page=closed_page,
-        inbox_page=inbox_page,
-    )
+def _render_draft_preset_form(safe_id: str, state_inputs: str) -> str:
     return (
-        f'<form class="draft-preset-form" method="post" action="/dashboard/librarian/cases/{safe_id}/draft-preset" '
+        f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/cases/{safe_id}/draft-preset" '
         'data-pending-immediate="1" data-pending-title="正在调用 AI 生成模板草稿" '
         'data-pending-desc="正在分析对话记录并提炼触发别名、适用条件与标准答复，通常需要数秒，请稍候…">'
         f"{state_inputs}"
@@ -889,26 +722,78 @@ def _render_metric_strip(
     )
 
 
-def _details_summary_label(*, can_reply: bool, can_close: bool, is_open: bool) -> str:
-    if can_reply:
-        return "展开留言与回复"
-    if can_close and is_open:
-        return "展开留言与结案"
-    return "展开留言详情"
-
-
-def _case_history_title(case: Mapping[str, Any], summary: str) -> str:
-    case_id = _safe_case_id(case.get("case_id", ""))
-    title = escape_html(summary)
-    if case_id:
-        title = f'<span class="queue-time">#{case_id}</span> {title}'
+def _render_case_controls(
+    case: Mapping[str, Any],
+    summary: str,
+    *,
+    safe_id: str,
+    state_inputs: str,
+    can_reply: bool,
+    can_close: bool,
+    can_draft_preset: bool,
+    department: str | None,
+    is_emergency: bool = False,
+    closed_status: str | None = None,
+) -> tuple[str, str]:
+    key = f"case-{safe_id}"
+    title_text = escape_html(summary)
+    if safe_id:
+        title_text = f'<span class="queue-time">#{safe_id}</span> {title_text}'
     seq = _int(case.get("history_seq"))
-    if seq <= 0:
-        return title
-    return (
-        f'<button class="case-history-trigger" type="button" data-case-history="{seq}" '
-        f'aria-haspopup="dialog" title="查看聊天详情">{title}</button>'
+    raw_quota = case.get("reply_quota")
+    quota = raw_quota if isinstance(raw_quota, Mapping) and raw_quota else None
+    reply_dialog = ""
+    if seq > 0:
+        title_attrs = f'class="case-history-trigger" data-case-history="{seq}"'
+        reply_trigger = _history_reply_trigger(seq, quota) if can_reply else ""
+    else:
+        title_attrs = (
+            'class="case-history-trigger inbox-operation-trigger" '
+            f'aria-controls="inbox-operation-{key}-reply"'
+        )
+        body = _render_case_thread(case)
+        if can_reply:
+            body += _render_reply_form(safe_id, state_inputs, quota, can_draft_preset=can_draft_preset)
+        reply_trigger, reply_dialog = _inbox_operation(key, "reply", "回复" if can_reply else "留言详情", body)
+        if not can_reply:
+            reply_trigger = ""
+    title = f'<button {title_attrs} type="button" aria-haspopup="dialog" title="查看聊天详情">{title_text}</button>'
+
+    actions = []
+    if closed_status is None:
+        if can_close:
+            actions.append(_inbox_operation(key, "close", "无回复直接结案", _render_close_form(safe_id, state_inputs)))
+            ignore_label = "忽略误报" if is_emergency else "忽略（无需回复）"
+            ignore_form = _render_ignore_form(safe_id, state_inputs, is_emergency=is_emergency)
+            actions.append(_inbox_operation(key, "ignore", ignore_label, ignore_form))
+    elif closed_status == "ignored":
+        if can_close:
+            actions.append(_inbox_operation(key, "restore", "恢复待办", _render_restore_case_form(safe_id, state_inputs)))
+    elif can_draft_preset and _has_staff_reply_or_note(case):
+        actions.append(_inbox_operation(key, "draft-preset", "生成模板草稿", _render_draft_preset_form(safe_id, state_inputs)))
+
+    transfer = (
+        _department_transfer_fields(
+            owner=str(case.get("department") or "circulation"),
+            department=department,
+            can_manage=can_close,
+            transfer_version=int(case.get("transfer_version") or 0),
+        )
+        if safe_id
+        else None
     )
+    if transfer is not None:
+        label, fields = transfer
+        form = (
+            f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/cases/{safe_id}/transfer">'
+            f"{state_inputs}{fields}"
+            f'<button class="button button--xs" type="submit">{escape_html(label)}</button></form>'
+        )
+        actions.append(_inbox_operation(key, "transfer", label, form))
+    transfer_history = _case_transfer_history(case)
+    if transfer_history:
+        actions.append(_inbox_operation(key, "transfer-history", "内部流转记录", transfer_history))
+    return title, _row_actions(key, reply_trigger, actions) + reply_dialog
 
 
 def _render_emergency_banners(
@@ -928,7 +813,16 @@ def _render_emergency_banners(
     department: str | None = None,
 ) -> str:
     banners: list[str] = []
-    details_label = _details_summary_label(can_reply=can_reply, can_close=can_close, is_open=True)
+    state_inputs = _render_librarian_state_inputs(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
+        page_size=page_size,
+        cases_page=cases_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+    )
     for idx, case in enumerate(open_emergency):
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "紧急事项"), limit=60)
         created_hm = _extract_hm(case.get("created_hm") or case.get("created_at_utc8"))
@@ -938,55 +832,31 @@ def _render_emergency_banners(
             desc_parts.append(created_hm)
         desc_parts.append(f"已等待 {wait_min} 分")
         heading_id = f"priority-title-{idx + 1}" if idx > 0 else "priority-title"
-        thread_html = _render_case_thread(case)
-        reply_html = _render_reply_form(
-            case,
-            active_view=active_view,
-            show_closed=show_closed,
-            can_reply=can_reply,
-            can_draft_preset=can_draft_preset,
-            hide_auto_replied=hide_auto_replied,
-            inbox_filter=inbox_filter,
-            page_size=page_size,
-            cases_page=cases_page,
-            closed_page=closed_page,
-            inbox_page=inbox_page,
-        )
-        close_html = (
-            _render_case_secondary_actions(
-                case.get("case_id", ""),
-                is_emergency=True,
-                active_view=active_view,
-                show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
-                inbox_filter=inbox_filter,
-                page_size=page_size,
-                cases_page=cases_page,
-                closed_page=closed_page,
-                inbox_page=inbox_page,
-            )
-            if can_close
-            else ""
-        )
-        open_attr = " open" if idx == 0 else ""
         safe_id = _safe_case_id(case.get("case_id", ""))
         id_attr = f' id="case-{safe_id}"' if safe_id else ""
+        title_html, actions_html = _render_case_controls(
+            case,
+            summary,
+            safe_id=safe_id,
+            state_inputs=state_inputs,
+            can_reply=can_reply,
+            can_close=can_close,
+            can_draft_preset=can_draft_preset,
+            department=department,
+            is_emergency=True,
+        )
         banners.append(
             f'<section{id_attr} class="urgent-banner" aria-labelledby="{heading_id}">'
             '<div class="urgent-banner-head">'
             '<div class="urgent-banner-main">'
             '<span class="urgent-dot" aria-hidden="true"></span>'
             '<span class="badge urgent">紧急</span>'
-            f'<h2 id="{heading_id}">{_case_history_title(case, summary)}</h2>'
+            f'<h2 id="{heading_id}">{title_html}</h2>'
             f'{_case_campus_label(case)}'
             f'<span class="urgent-banner-desc">{escape_html(" · ".join(desc_parts))}</span>'
             "</div>"
-            '<div class="urgent-banner-meta"><span>已发紧急联系方式</span></div>'
+            f'<div class="urgent-banner-meta"><span>已发紧急联系方式</span>{actions_html}</div>'
             "</div>"
-            f'<details class="queue-details"{open_attr}>'
-            f"<summary>{details_label}</summary>"
-            f"{thread_html}{_case_transfer_history(case)}{reply_html}{close_html}{_case_transfer_form(case, department, can_close)}"
-            "</details>"
             "</section>"
         )
     return "".join(banners)
@@ -1031,7 +901,16 @@ def _render_closed_cases_section(
             "</div>"
         )
 
-    details_label = _details_summary_label(can_reply=can_reply, can_close=False, is_open=False)
+    state_inputs = _render_librarian_state_inputs(
+        active_view=active_view,
+        show_closed=True,
+        hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
+        page_size=safe_size,
+        cases_page=cases_page,
+        closed_page=current_page,
+        inbox_page=inbox_page,
+    )
     rows: list[str] = []
     for case in page_items:
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "已处理工单"), limit=48)
@@ -1066,68 +945,31 @@ def _render_closed_cases_section(
         meta_html = f'<p class="case-meta"><span>{escape_html(" · ".join(meta_parts))}</span></p>' if meta_parts else ""
         note_html = f'<p class="case-meta"><span>备注：{escape_html(resolution_note)}</span></p>' if resolution_note else ""
 
-        closed_case_payload = dict(case)
-        closed_case_payload["status"] = row_status
-        thread_html = _render_case_thread(closed_case_payload)
-        reply_html = _render_reply_form(
-            closed_case_payload,
-            active_view=active_view,
-            show_closed=True,
-            can_reply=can_reply,
-            can_draft_preset=can_draft_preset,
-            hide_auto_replied=hide_auto_replied,
-            inbox_filter=inbox_filter,
-            page_size=safe_size,
-            cases_page=cases_page,
-            closed_page=current_page,
-            inbox_page=inbox_page,
-        )
-        restore_form_html = (
-            _render_restore_case_form(
-                case.get("case_id", ""),
-                active_view=active_view,
-                show_closed=True,
-                hide_auto_replied=hide_auto_replied,
-                inbox_filter=inbox_filter,
-                page_size=safe_size,
-                cases_page=cases_page,
-                closed_page=current_page,
-                inbox_page=inbox_page,
-            )
-            if (is_ignored and can_close)
-            else ""
-        )
-        draft_form_html = (
-            _render_draft_preset_form(
-                case.get("case_id", ""),
-                active_view=active_view,
-                show_closed=True,
-                hide_auto_replied=hide_auto_replied,
-                inbox_filter=inbox_filter,
-                page_size=safe_size,
-                cases_page=cases_page,
-                closed_page=current_page,
-                inbox_page=inbox_page,
-            )
-            if (not is_ignored and can_draft_preset and _has_staff_reply_or_note(closed_case_payload))
-            else ""
-        )
         safe_id = _safe_case_id(case.get("case_id", ""))
         id_attr = f' id="case-{safe_id}"' if safe_id else ""
+        title_html, actions_html = _render_case_controls(
+            case,
+            summary,
+            safe_id=safe_id,
+            state_inputs=state_inputs,
+            can_reply=can_reply,
+            can_close=can_close,
+            can_draft_preset=can_draft_preset,
+            department=department,
+            closed_status=row_status,
+        )
         row_cls = "queue-row queue-row--closed queue-row--ignored" if is_ignored else "queue-row queue-row--closed"
         rows.append(
             f'<li{id_attr} class="{row_cls}">'
-            '<div class="queue-title-line">'
+            '<div class="queue-row-head"><div class="queue-title-line">'
             f"{status_badge}"
-            f"<h3>{escape_html(summary)}</h3>"
+            f"<h3>{title_html}</h3>"
             f'{_case_campus_label(case)}'
+            "</div>"
+            f'<div class="queue-row-meta">{actions_html}</div>'
             "</div>"
             f"{meta_html}"
             f"{note_html}"
-            '<details class="queue-details">'
-            f"<summary>{details_label}</summary>"
-            f"{thread_html}{_case_transfer_history(case)}{reply_html}{restore_form_html}{draft_form_html}{_case_transfer_form(case, department, can_close)}"
-            "</details>"
             "</li>"
         )
     paging_html = _render_list_paging(
@@ -1230,7 +1072,16 @@ def _render_open_todo_panel(
         )
 
     max_wait = max((max(0, _int(case.get("wait_minutes"))) for case in open_todo), default=0)
-    details_label = _details_summary_label(can_reply=can_reply, can_close=can_close, is_open=True)
+    state_inputs = _render_librarian_state_inputs(
+        active_view=active_view,
+        show_closed=show_closed,
+        hide_auto_replied=hide_auto_replied,
+        inbox_filter=inbox_filter,
+        page_size=safe_size,
+        cases_page=current_page,
+        closed_page=closed_page,
+        inbox_page=inbox_page,
+    )
     rows: list[str] = []
     for case in page_items:
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "未命名待办"), limit=48)
@@ -1265,43 +1116,24 @@ def _render_open_todo_panel(
             priority_badge = '<span class="badge muted queue-action">待跟进</span>'
 
         time_html = f'<span class="queue-time">{escape_html(created_hm)}</span>' if created_hm else ""
-        thread_html = _render_case_thread(case)
-        reply_html = _render_reply_form(
-            case,
-            active_view=active_view,
-            show_closed=show_closed,
-            can_reply=can_reply,
-            can_draft_preset=can_draft_preset,
-            hide_auto_replied=hide_auto_replied,
-            inbox_filter=inbox_filter,
-            page_size=safe_size,
-            cases_page=current_page,
-            closed_page=closed_page,
-            inbox_page=inbox_page,
-        )
-        close_html = (
-            _render_case_secondary_actions(
-                case.get("case_id", ""),
-                is_emergency=raw_kind == "emergency",
-                active_view=active_view,
-                show_closed=show_closed,
-                hide_auto_replied=hide_auto_replied,
-                inbox_filter=inbox_filter,
-                page_size=safe_size,
-                cases_page=current_page,
-                closed_page=closed_page,
-                inbox_page=inbox_page,
-            )
-            if can_close
-            else ""
-        )
         safe_id = _safe_case_id(case.get("case_id", ""))
         id_attr = f' id="case-{safe_id}"' if safe_id else ""
+        title_html, actions_html = _render_case_controls(
+            case,
+            summary,
+            safe_id=safe_id,
+            state_inputs=state_inputs,
+            can_reply=can_reply,
+            can_close=can_close,
+            can_draft_preset=can_draft_preset,
+            department=department,
+            is_emergency=raw_kind == "emergency",
+        )
         rows.append(
             f'<li{id_attr} class="queue-row">'
             '<div class="queue-row-head">'
             '<div class="queue-title-line">'
-            f"<h3>{_case_history_title(case, summary)}</h3>"
+            f"<h3>{title_html}</h3>"
             f'<span class="badge muted">{escape_html(kind_label)}</span>'
             f'{_case_campus_label(case)}'
             f"{time_html}"
@@ -1311,14 +1143,10 @@ def _render_open_todo_panel(
             f'<div class="{wait_cls}"><span>等待</span><strong>{wait_min}分</strong></div>'
             f'<span class="bar-track" aria-hidden="true"><span class="{bar_cls}" style="--bar-size: {bar_pct}%"></span></span>'
             "</div>"
-            f"{priority_badge}"
+            f"{priority_badge}{actions_html}"
             "</div>"
             "</div>"
             f"{preview_html}"
-            '<details class="queue-details">'
-            f"<summary>{details_label}</summary>"
-            f"{thread_html}{_case_transfer_history(case)}{reply_html}{close_html}{_case_transfer_form(case, department, can_close)}"
-            "</details>"
             "</li>"
         )
 

@@ -642,7 +642,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
             case_kind="emergency",
         )
 
-        # Page renders 1-click ignore for todo and confirm drawer for emergency
+        # Both actions are in the menu. Only false alarms require confirmation.
         page = self.client.request(
             "GET",
             "/dashboard/librarian?view=cases",
@@ -651,7 +651,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn(f"/dashboard/librarian/cases/{todo_case.case_id}/ignore", page.text)
         self.assertIn("忽略（无需回复）", page.text)
-        self.assertIn("忽略误报…", page.text)
+        self.assertIn("忽略误报", page.text)
 
         # Cross-origin blocked
         bad_origin = self.client.request(

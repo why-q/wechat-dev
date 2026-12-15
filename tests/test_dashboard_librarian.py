@@ -127,6 +127,13 @@ def _sample_analytics() -> dict:
 
 
 class LibrarianWorkbenchTests(unittest.TestCase):
+    def _case_dialog(self, html_out: str, case_id: int, action: str) -> str:
+        dialog_id = f"inbox-operation-case-{case_id}-{action}"
+        self.assertRegex(html_out, rf'<button\b[^>]*aria-controls="{dialog_id}"')
+        dialogs = re.findall(rf'<dialog\b[^>]*id="{dialog_id}"[^>]*>(.*?)</dialog>', html_out, re.DOTALL)
+        self.assertEqual(len(dialogs), 1, dialog_id)
+        return dialogs[0]
+
     def test_populated_render_all_sections_and_forms(self):
         inbox_html = (
             '<section class="panel queue-panel"><h2>私信按未结案展示</h2>'
@@ -176,8 +183,9 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn("c-ochre", html_out)
         self.assertIn("c-green", html_out)
         self.assertIn("优先", html_out)
-        self.assertIn("读者 14:19：", html_out)
-        self.assertIn("馆员 14:25：", html_out)
+        thread = self._case_dialog(html_out, 201, "reply")
+        self.assertIn("读者 14:19：", thread)
+        self.assertIn("馆员（账号未记录） 14:25：", thread)
         self.assertIn('action="/dashboard/librarian/cases/201/close"', html_out)
         self.assertIn('action="/dashboard/librarian/cases/202/close"', html_out)
         self.assertIn('action="/dashboard/librarian/cases/203/close"', html_out)
@@ -185,6 +193,7 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn('name="resolution_note"', html_out)
         self.assertIn('<input type="checkbox" name="confirm" value="yes" required>', html_out)
         self.assertEqual(html_out.count("标记结案"), 4)
+        self.assertNotRegex(html_out, r'<details\b[^>]*(?:queue-details|case-close-details|case-ignore-details|inbox-action-details)')
 
         # Right stack: donut + recent closed (capped at 6)
         self.assertIn("待办结构", html_out)
@@ -353,6 +362,7 @@ class LibrarianWorkbenchTests(unittest.TestCase):
                 "case_kind": "staff_todo",
                 "status": "replied",
                 "summary": "已处理工单-静音舱预约咨询",
+                "history_seq": 9400,
                 "closed_at_utc8": "2026-11-28 15:45",
                 "closed_by": "",
                 "resolution_note": "",
@@ -430,10 +440,15 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn('<span class="badge muted">已结案</span>', with_closed)
         self.assertIn("2026-11-28 15:40", with_closed)
         self.assertIn("zhangsan", with_closed)
-        self.assertIn("馆员 (zhangsan) 15:35：", with_closed)
-        self.assertIn("可回复 · 剩 12小时 · 1/5", with_closed)
-        self.assertIn('action="/dashboard/librarian/cases/401/reply"', with_closed)
-        self.assertIn('action="/dashboard/librarian/cases/401/draft-preset"', with_closed)
+        self.assertIn('data-case-history="9400"', with_closed)
+        self.assertIn('data-inbox-history-seq="9400" data-history-reply', with_closed)
+        self.assertNotIn('action="/dashboard/librarian/cases/400/reply"', with_closed)
+        thread = self._case_dialog(with_closed, 401, "reply")
+        self.assertIn("馆员（zhangsan） 15:35：", thread)
+        self.assertIn("可回复 · 剩 12小时 · 1/5", thread)
+        self.assertIn('action="/dashboard/librarian/cases/401/reply"', thread)
+        draft = self._case_dialog(with_closed, 401, "draft-preset")
+        self.assertIn('action="/dashboard/librarian/cases/401/draft-preset"', draft)
         self.assertIn("生成模板草稿", with_closed)
         self.assertIn('<input type="hidden" name="show" value="all">', with_closed)
         self.assertNotIn('name="save_preset_draft"', with_closed)
@@ -447,22 +462,106 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn(">发送回复</button>", with_closed)
         self.assertNotIn("o_secret_", with_closed)
 
+    def test_case_titles_and_replies_open_the_same_conversation(self):
+        analytics = _sample_analytics()
+        analytics["open_todo"][1].update(history_seq=9202, reply_quota={
+            "can_reply": True, "window_remaining_seconds": 3600,
+            "sent_in_window": 2, "quota_limit": 5,
+        })
+        analytics["open_emergency"][0]["history_seq"] = 9101
+        analytics["open_todo"][0]["history_seq"] = -1
+        analytics["closed_cases"] = [{
+            "case_id": 402, "status": "ignored", "summary": "重复咨询", "latest_message": "已找到图书。",
+        }]
+        html_out = render_librarian_workbench(analytics, inbox_html="", show_closed=True)
+
+        for case_id, seq in ((101, 9101), (202, 9202)):
+            with self.subTest(case_id=case_id):
+                self.assertRegex(html_out, rf'<button\b[^>]*data-case-history="{seq}"')
+                self.assertRegex(html_out, rf'<button\b[^>]*data-inbox-history-seq="{seq}" data-history-reply')
+                self.assertNotIn(f'id="inbox-operation-case-{case_id}-reply"', html_out)
+                self.assertNotIn(f'action="/dashboard/librarian/cases/{case_id}/reply"', html_out)
+        self.assertIn("剩1小时 · 2/5", html_out)
+
+        for case_id, title, message in (
+            (201, "预约书到馆后如何领取", "收到到馆通知后，可以请同事代取吗？"),
+            (402, "重复咨询", "已找到图书。"),
+        ):
+            with self.subTest(case_id=case_id):
+                dialog_id = f"inbox-operation-case-{case_id}-reply"
+                buttons = re.findall(rf'<button\b[^>]*aria-controls="{dialog_id}"[^>]*>(.*?)</button>', html_out)
+                self.assertEqual(len(buttons), 2)
+                self.assertIn(title, buttons[0])
+                self.assertIn("回复", buttons[1])
+                thread = self._case_dialog(html_out, case_id, "reply")
+                self.assertIn(message, thread)
+                action = f'action="/dashboard/librarian/cases/{case_id}/reply"'
+                self.assertIn(action, thread)
+                self.assertEqual(html_out.count(action), 1)
+
+    def test_operations_keep_confirmations_transfer_history_and_restore(self):
+        analytics = _sample_analytics()
+        analytics["open_todo"][0].update(transfer_version=7, transfers=[{
+            "from_department": "circulation", "actor": "馆员甲", "reason": "核对预约记录 <待核实>",
+        }])
+        analytics["closed_cases"] = [{
+            "case_id": 402, "status": "ignored", "summary": "重复咨询", "resolution_note": "已核对",
+        }]
+        html_out = render_librarian_workbench(analytics, inbox_html="", show_closed=True, can_draft_preset=True)
+
+        for case_id, action in ((101, "close"), (101, "ignore"), (201, "transfer"), (201, "transfer-history"), (402, "restore")):
+            with self.subTest(case_id=case_id, action=action):
+                menu_id = f"inbox-operations-case-{case_id}"
+                self.assertIn(f'popovertarget="{menu_id}"', html_out)
+                menu = re.search(rf'<div\b[^>]*id="{menu_id}"[^>]*popover[^>]*>(.*?)</div>', html_out)
+                self.assertIsNotNone(menu)
+                self.assertIn(f'aria-controls="inbox-operation-case-{case_id}-{action}"', menu.group(1))
+
+        close = self._case_dialog(html_out, 101, "close")
+        self.assertIn('name="resolution_note"', close)
+        self.assertIn('name="confirm" value="yes" required', close)
+        ignore = self._case_dialog(html_out, 101, "ignore")
+        self.assertIn('name="confirm" value="yes" required', ignore)
+        self.assertIn("确认非紧急求助，无需回复", ignore)
+        transfer = self._case_dialog(html_out, 201, "transfer")
+        self.assertIn('action="/dashboard/librarian/cases/201/transfer"', transfer)
+        self.assertIn('name="expected_version" value="7"', transfer)
+        self.assertIn('name="target_department" required', transfer)
+        self.assertIn("理由：核对预约记录 &lt;待核实&gt;", self._case_dialog(html_out, 201, "transfer-history"))
+        restore = self._case_dialog(html_out, 402, "restore")
+        self.assertIn('action="/dashboard/librarian/cases/402/restore"', restore)
+        self.assertNotIn('action="/dashboard/librarian/cases/402/draft-preset"', html_out)
+
     def test_permissions_hide_reply_close_and_draft_controls(self):
         analytics = _sample_analytics()
+        analytics["open_todo"][1]["history_seq"] = 9202
+        analytics["closed_cases"] = [
+            {"case_id": 401, "status": "closed", "summary": "借阅权限咨询", "resolution_note": "已回访"},
+            {"case_id": 402, "status": "ignored", "summary": "重复咨询"},
+        ]
 
         no_reply = render_librarian_workbench(analytics, inbox_html="", can_reply=False, can_close=True)
         self.assertNotIn('class="reply-form"', no_reply)
         self.assertNotIn('action="/dashboard/librarian/cases/201/reply"', no_reply)
         self.assertIn('action="/dashboard/librarian/cases/201/close"', no_reply)
+        self.assertIn('data-case-history="9202"', no_reply)
+        self.assertNotIn('data-inbox-history-seq="9202"', no_reply)
+        self.assertEqual(no_reply.count('aria-controls="inbox-operation-case-201-reply"'), 1)
+        self.assertIn("收到到馆通知后，可以请同事代取吗？", self._case_dialog(no_reply, 201, "reply"))
 
-        no_close = render_librarian_workbench(analytics, inbox_html="", can_reply=True, can_close=False)
+        no_close = render_librarian_workbench(analytics, inbox_html="", show_closed=True, can_close=False)
         self.assertIn('action="/dashboard/librarian/cases/201/reply"', no_close)
+        self.assertIn("已忽略", no_close)
         self.assertNotIn('action="/dashboard/librarian/cases/201/close"', no_close)
+        self.assertNotIn('action="/dashboard/librarian/cases/201/transfer"', no_close)
+        self.assertNotIn('action="/dashboard/librarian/cases/402/restore"', no_close)
+        self.assertNotIn('popovertarget="inbox-operations-case-201"', no_close)
         self.assertNotIn('value="reply_and_close"', no_close)
         self.assertNotIn("标记结案", no_close)
 
-        no_draft = render_librarian_workbench(analytics, inbox_html="", can_reply=True, can_draft_preset=False)
-        self.assertNotIn('name="save_preset_draft"', no_draft)
+        no_draft = render_librarian_workbench(analytics, inbox_html="", show_closed=True, can_draft_preset=False)
+        self.assertIn("借阅权限咨询", no_draft)
+        self.assertNotIn('action="/dashboard/librarian/cases/401/draft-preset"', no_draft)
 
     def test_blocked_quota_and_error_notice_and_xss_in_new_fields(self):
         xss = '<script>alert("x")</script><img src=x onerror=alert(2)>'
@@ -523,7 +622,9 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn('class="form-notice form-notice--error"', html_out)
         self.assertIn("已超48小时 · 2/5", html_out)
         self.assertIn("已达上限 · 5/5", html_out)
-        self.assertIn("已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。", html_out)
+        blocked = self._case_dialog(html_out, 201, "reply")
+        self.assertEqual(html_out.count('aria-controls="inbox-operation-case-201-reply"'), 2)
+        self.assertIn("已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。", blocked)
         self.assertNotIn('action="/dashboard/librarian/cases/201/reply"', html_out)
         self.assertNotIn('action="/dashboard/librarian/cases/202/reply"', html_out)
         # Case 203 has no reply_quota -> graceful fallback allows form
@@ -603,11 +704,7 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn('maxlength="600"', p1)
         self.assertNotIn('maxlength="900"', p1)
 
-    def test_case_forms_preserve_filter_and_pagination_hidden_inputs_and_clean_reply_sig(self):
-        import inspect
-        from support_backend.dashboard_librarian import _render_reply_form
-
-        self.assertNotIn("can_close", inspect.signature(_render_reply_form).parameters)
+    def test_case_forms_preserve_filter_and_pagination_hidden_inputs(self):
         analytics = _sample_analytics()
         analytics["closed_cases"] = [
             {
@@ -635,9 +732,12 @@ class LibrarianWorkbenchTests(unittest.TestCase):
             can_close=True,
             can_draft_preset=True,
         )
-        self.assertIn('<input type="hidden" name="inbox_filter" value="unreplied">', html_out)
-        self.assertIn('<input type="hidden" name="page_size" value="20">', html_out)
-        self.assertIn('<input type="hidden" name="inbox_page" value="2">', html_out)
+        for action in ("reply", "close", "ignore", "transfer"):
+            with self.subTest(action=action):
+                dialog = self._case_dialog(html_out, 201, action)
+                self.assertIn('<input type="hidden" name="inbox_filter" value="unreplied">', dialog)
+                self.assertIn('<input type="hidden" name="page_size" value="20">', dialog)
+                self.assertIn('<input type="hidden" name="inbox_page" value="2">', dialog)
 
         html_hide_replied = render_librarian_workbench(
             analytics,

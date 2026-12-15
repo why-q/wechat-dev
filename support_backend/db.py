@@ -8056,16 +8056,20 @@ class SupportStore:
                 placeholders = ",".join("?" for _ in msg_case_ids)
                 msg_rows = self._conn.execute(
                     f"""
-                    SELECT case_id, sender_role, content, operator_username, created_at_epoch,
-                           attachment_id, link_meta_json,
-                           COALESCE(event_seq, (SELECT bm.event_seq FROM batch_messages bm
-                               WHERE bm.batch_id = staff_case_messages.batch_id
-                               ORDER BY bm.received_at_epoch DESC, bm.event_seq DESC LIMIT 1)) AS history_seq
-                    FROM staff_case_messages
-                    WHERE case_id IN ({placeholders}) AND sender_role <> 'transfer'
-                    ORDER BY item_id ASC
+                    SELECT m.case_id, m.sender_role, m.content, m.operator_username, m.created_at_epoch,
+                           m.attachment_id, m.link_meta_json, e.seq AS history_seq
+                    FROM staff_case_messages m
+                    LEFT JOIN inbound_events e ON m.sender_role = 'reader'
+                        AND e.seq = COALESCE(m.event_seq, (SELECT bm.event_seq FROM batch_messages bm
+                            WHERE bm.batch_id = m.batch_id
+                            ORDER BY bm.received_at_epoch DESC, bm.event_seq DESC LIMIT 1))
+                        AND e.reader_id <> '' AND LOWER(e.msg_type) <> 'event' AND e.event = ''
+                        AND (e.expires_at_epoch IS NULL OR e.expires_at_epoch > ?)
+                        AND (? <= 0 OR e.received_at_epoch >= ?)
+                    WHERE m.case_id IN ({placeholders}) AND m.sender_role <> 'transfer'
+                    ORDER BY m.item_id ASC
                     """,
-                    msg_case_ids,
+                    (now_val, self.retention_seconds, now_val - self.retention_seconds, *msg_case_ids),
                 ).fetchall()
                 operator_profiles = self._operator_identity_profiles_locked(
                     str(mrow["operator_username"] or "").strip() for mrow in msg_rows
@@ -8323,6 +8327,7 @@ class SupportStore:
                 closed_cases.append(
                     {
                         "case_id": cid,
+                        "history_seq": history_by_case.get(cid),
                         "case_kind": str(row["case_kind"]),
                         "department": str(row["department"]),
                         "transfer_version": int(row["transfer_version"]),
