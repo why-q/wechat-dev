@@ -7669,6 +7669,7 @@ a.msg-link-card:focus-visible {
   position: relative;
 }
 
+.ann-list .compact-item > summary::before,
 .sfb-item .compact-item > summary::before {
   display: none;
 }
