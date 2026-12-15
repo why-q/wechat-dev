@@ -1294,14 +1294,14 @@ def render_admin_overview(
     kpi1_html = (
         '<article class="metric">'
         '<div class="metric-top">'
-        '<h2 class="metric-label">7日入站</h2>'
+        '<h2 class="metric-label">近 7 日入站</h2>'
         f'<span class="metric-delta">{kpi1_delta}</span>'
         "</div>"
         '<div class="metric-mid">'
         f'<p class="metric-value">{_fmt_count(inbound_7d_total)}<span class="metric-unit">条</span></p>'
         f"{render_sparkline(spark_values)}"
         "</div>"
-        f'<p class="metric-note">日均 {inbound_7d_avg:.1f} · 今日 {_fmt_count(inbound_today_total)} · 累计 {_fmt_count(inbound_all_total)}</p>'
+        f'<p class="metric-note"><span>日均 {inbound_7d_avg:.1f}</span> <span>累计 {_fmt_count(inbound_all_total)}</span></p>'
         "</article>"
     )
 
@@ -1320,7 +1320,7 @@ def render_admin_overview(
         f'<p class="metric-value">{_fmt_count(rt_total)}<span class="metric-unit">条</span></p>'
         "</div>"
         f'{render_micro_bar([("c-green", rt_sent), ("c-ochre", rt_shadow), ("c-rust", rt_failed)])}'
-        f'<p class="metric-note">实发{_fmt_count(rt_sent)} · 影子{_fmt_count(rt_shadow)} · 失败{_fmt_count(rt_failed)}</p>'
+        f'<p class="metric-note"><span>实发 {_fmt_count(rt_sent)}</span> <span>影子 {_fmt_count(rt_shadow)}</span> <span>失败 {_fmt_count(rt_failed)}</span></p>'
         "</article>"
     )
 
@@ -1336,7 +1336,7 @@ def render_admin_overview(
         f'<p class="metric-value">{_fmt_count(b_active)}<span class="metric-unit">批</span></p>'
         "</div>"
         f'{render_micro_bar([("c-teal", b_open), ("c-green", b_processing), ("c-ochre", b_queued)])}'
-        f'<p class="metric-note">待处理{_fmt_count(b_open)} · 处理中{_fmt_count(b_processing)} · 已排队{_fmt_count(b_queued)}</p>'
+        f'<p class="metric-note"><span>待处理 {_fmt_count(b_open)}</span> <span>处理中 {_fmt_count(b_processing)}</span> <span>已排队 {_fmt_count(b_queued)}</span></p>'
         "</article>"
     )
 
@@ -1355,7 +1355,7 @@ def render_admin_overview(
         f'<p class="metric-value">{_fmt_count(c_total)}<span class="metric-unit">项</span></p>'
         "</div>"
         f'{render_micro_bar([("c-rust", c_emergency), ("c-ink", c_todo)])}'
-        f'<p class="metric-note">普通待办 {_fmt_count(c_todo)} · 紧急事件 {_fmt_count(c_emergency)}</p>'
+        f'<p class="metric-note"><span>普通待办 {_fmt_count(c_todo)}</span> <span>紧急事件 {_fmt_count(c_emergency)}</span></p>'
         "</article>"
     )
 
@@ -1538,4 +1538,4 @@ def render_admin_overview(
         f"{panel_triage}"
         "</div>"
     )
-    return f"{metric_strip}{status_banner}{grid}"
+    return f'<div class="overview-summary">{metric_strip}{status_banner}</div>{grid}'

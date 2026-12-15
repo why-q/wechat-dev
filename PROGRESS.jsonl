@@ -284,3 +284,5 @@
 {"date":"2026-12-15","event":"staff_feedback_compact_summary","change":"馆员反馈的类型筛选与条数放在列表顶部。宽屏摘要补充类型、提交人和提交时间，窄屏优先显示状态和标题。展开显示完整标题和详情，处理操作与删除分开排列。","environment":"本地工作树，临时数据库和合成反馈。"}
 {"date":"2026-12-15","event":"staff_feedback_icons","change":"移除反馈行箭头和管理员页头说明。处理与回复、删除改为行末图标，弹窗注明反馈标题，删除仍需确认。","environment":"本地 Chromium，合成反馈。"}
 {"date":"2026-12-15","event":"announcement_arrow_removed","change":"公告板移除行首箭头，保留原地展开和收起。","environment":"本地 Chromium，测试公告。"}
+{"date":"2026-12-15","event":"service_overview_polish","change":"服务总览合并展示四项指标和回复状态，图表随内容区宽度排列为一至三列。窄屏完整显示指标明细、分诊摘要和白名单字段，避免移除确认被裁切。保留统计口径和操作确认流程。","environment":"独立工作树，本地 Chromium，临时 SQLite 和合成消息。"}
+{"date":"2026-12-15","event":"overview_row_spacing","change":"移除队列异常和最近分诊路由的行首箭头，加宽分诊标签内外间距，保留整行展开。","environment":"本地 Chromium，合成数据。"}

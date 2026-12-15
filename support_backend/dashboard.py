@@ -4549,7 +4549,7 @@ def _admin_dashboard(
     return _page_frame(
         principal=principal,
         active="admin",
-        main=main,
+        main=f'<div class="service-overview">{main}</div>',
         footer="管理员工作视图",
         script=_ADMIN_ALLOWLIST_SCRIPT,
         theme=theme,
