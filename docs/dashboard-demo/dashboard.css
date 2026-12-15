@@ -2288,7 +2288,8 @@ textarea.form-control {
 }
 
 .inbox-operations-list {
-  width: min(200px, calc(100vw - 24px));
+  width: max-content;
+  max-width: calc(100vw - 24px);
   max-height: min(45dvh, 360px);
   overflow: auto;
   padding: 4px 0;
