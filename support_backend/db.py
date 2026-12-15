@@ -5791,7 +5791,7 @@ class SupportStore:
                         preset_id,
                         source_url,
                         section_title,
-                        reply_preview[:160],
+                        reply_preview,
                         staff_case_id,
                         learned_rule_id,
                         now_val,
@@ -6331,6 +6331,34 @@ class SupportStore:
             ]
             return items, truncated
 
+    def _audit_reply_text(self, row: sqlite3.Row, feedback_id: int | None) -> str:
+        text = str(row["reply_preview"] or "")
+        # Older runs kept only the first 160 characters. Never guess between different replies.
+        if len(text) != 160:
+            return text
+        kinds = _FLOW_STAGE_PREFERRED_TRIGGER_KINDS.get(row["stage_path"])
+        if not kinds:
+            return text
+        if kinds == ("feedback",):
+            ref_id = feedback_id
+        elif kinds[0] in _AUTO_REPLY_CASE_TRIGGER_KINDS:
+            ref_id = row["staff_case_id"]
+        else:
+            ref_id = row["batch_id"]
+        if ref_id is None:
+            return text
+        matches = self._conn.execute(
+            f"""
+            SELECT DISTINCT content FROM outbound_replies
+            WHERE trigger_kind IN ({','.join('?' for _ in kinds)}) AND trigger_ref_id = ?
+              AND account_id = ? AND reader_id = ? AND created_at_epoch >= ?
+              AND msg_type = 'text' AND substr(content, 1, 160) = ?
+            LIMIT 2
+            """,
+            (*kinds, ref_id, row["account_id"], row["reader_id"], row["created_at_epoch"], text),
+        ).fetchall()
+        return matches[0]["content"] if len(matches) == 1 else text
+
     def dashboard_admin_analytics(
         self, *, now_epoch: float | None = None, include_triage_content: bool = False
     ) -> dict[str, Any]:
@@ -6666,7 +6694,7 @@ class SupportStore:
             }
             triage_rows = self._conn.execute(
                 """
-                SELECT run_id, batch_id, clarified_already, stage_path, decision_route,
+                SELECT run_id, batch_id, account_id, reader_id, clarified_already, stage_path, decision_route,
                        decision_preset_id, decision_confidence, decision_duration_ms,
                        preset_id, source_url, section_title, reply_preview,
                        staff_case_id, created_at_epoch
@@ -6798,7 +6826,7 @@ class SupportStore:
                     "audit_feedback": feedback_by_run.get(rid),
                 }
                 if include_triage_content:
-                    triage_item["reply_preview"] = str(row["reply_preview"] or "")
+                    triage_item["reply_preview"] = self._audit_reply_text(row, feedback_id_by_batch.get(bid))
                     triage_item["reader_text"] = reader_text_by_batch.get(bid, "")
                 recent_triage_runs.append(triage_item)
 
@@ -7090,7 +7118,7 @@ class SupportStore:
                     f"""
                     SELECT run_id, batch_id, clarified_already, stage_path, decision_route,
                            decision_preset_id, decision_confidence, decision_duration_ms,
-                           preset_id, source_url, section_title, reply_preview,
+                           preset_id, source_url, section_title, substr(reply_preview, 1, 160) AS reply_preview,
                            staff_case_id, learned_rule_id, created_at_epoch
                     FROM triage_runs
                     WHERE batch_id IN ({ph})

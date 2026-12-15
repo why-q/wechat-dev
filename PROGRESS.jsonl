@@ -286,3 +286,4 @@
 {"date":"2026-12-15","event":"announcement_arrow_removed","change":"公告板移除行首箭头，保留原地展开和收起。","environment":"本地 Chromium，测试公告。"}
 {"date":"2026-12-15","event":"service_overview_polish","change":"服务总览合并展示四项指标和回复状态，图表随内容区宽度排列为一至三列。窄屏完整显示指标明细、分诊摘要和白名单字段，避免移除确认被裁切。保留统计口径和操作确认流程。","environment":"独立工作树，本地 Chromium，临时 SQLite 和合成消息。"}
 {"date":"2026-12-15","event":"overview_row_spacing","change":"移除队列异常和最近分诊路由的行首箭头，加宽分诊标签内外间距，保留整行展开。","environment":"本地 Chromium，合成数据。"}
+{"date":"2026-12-15","event":"triage_audit_full_reply","change":"修复服务总览分诊审计把长回复截成前 160 个字符的问题。新分诊保留完整回复，历史预览只在出站正文唯一匹配时补全。分流图保留原有摘要长度。","environment":"本地 Chromium，临时 SQLite 和合成长回复。"}

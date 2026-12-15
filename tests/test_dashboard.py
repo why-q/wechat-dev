@@ -503,6 +503,32 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn("已在后台指引 &lt;挂失&gt;", after.text)
         self.assertNotIn("<挂失>", after.text)
 
+    def test_admin_triage_reply_shows_full_text_and_recovers_only_unambiguous_history(self):
+        prefix = "图书馆开馆时间。" * 20
+        self.assertEqual(len(prefix), 160)
+        run = dict(batch_id=1, account_id="official-account", reader_id="reader-0",
+                   generation=1, clarified_already=False, stage_path="tier2_long")
+        self.store.record_triage_run(**run, reply_preview=prefix + "\n新回复 <末段>")
+        self.store.record_triage_run(**run, reply_preview=prefix)
+        outbound = dict(account_id="official-account", reader_id="reader-0", trigger_kind="tier2_long",
+                        trigger_ref_id=1, delivery_mode="shadow", status="shadow")
+        for change in ({"reader_id": "reader-1"}, {"account_id": "other"}, {"trigger_ref_id": 2},
+                       {"trigger_kind": "staff_dashboard_reply"}, {"now_epoch": 1}):
+            self.store.record_outbound_reply(**(outbound | change), content=prefix + "无关回复")
+        self.store.record_outbound_reply(**outbound, content=prefix + "历史末段")
+        page = self.client.request(
+            "GET", "/dashboard/admin", headers=self._request_headers("admin", "admin-test-password")
+        )
+        self.assertIn(prefix + "\n新回复 &lt;末段&gt;", page.text)
+        self.assertIn(prefix + "历史末段", page.text)
+        self.assertNotIn("无关回复", page.text)
+        self.assertNotIn("reply_preview", self.store.dashboard_admin_analytics()["recent_triage_runs"][0])
+
+        self.store.record_outbound_reply(**outbound, content=prefix + "另一条回复")
+        runs = self.store.dashboard_admin_analytics(include_triage_content=True)["recent_triage_runs"]
+        self.assertEqual(runs[0]["reply_preview"], prefix)
+        self.assertEqual(runs[1]["reply_preview"], prefix + "\n新回复 <末段>")
+
     def test_admin_triage_feedback_and_draft_preset_flow(self) -> None:
         ing = self.store.ingest_event(
             {
