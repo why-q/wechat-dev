@@ -15,6 +15,7 @@ from .dashboard_charts import (
     render_sparkline,
     render_stack_hbar_list,
 )
+from .dashboard_controls import compact_item
 from .dashboard_inbox import (
     MAX_PAGE_SIZE,
     MIN_PAGE_SIZE,
@@ -1314,25 +1315,32 @@ def _render_recent_closed_panel(
     *,
     split: bool = False,
 ) -> str:
-    shown_closed = list(recent_closed[:6])
-    if not shown_closed:
+    if not recent_closed:
         closed_body = '<p class="panel-note">暂无已结工单</p>'
     else:
         items: list[str] = []
-        for item in shown_closed:
-            closed_hm = _extract_hm(item.get("closed_hm") or item.get("closed_at_utc8")) or "--:--"
-            summary = _truncate(str(item.get("summary") or "已结工单"), limit=32)
-            note = _truncate(str(item.get("resolution_note") or ""), limit=40)
+        for item in recent_closed[:6]:
+            closed_at = str(item.get("closed_at_utc8") or item.get("closed_hm") or "").strip()
+            closed_hm = _extract_hm(item.get("closed_hm") or closed_at) or "--:--"
+            summary = escape_html(str(item.get("summary") or "已结工单"))
+            note = str(item.get("resolution_note") or "").strip()
             dur = _float_or_none(item.get("duration_minutes"))
             dur_badge = f"{int(round(dur))}分" if dur is not None else "已结"
-            text = f"{summary} · {note}" if note else summary
-            items.append(
-                '<li class="alert-row">'
-                f"<time>{escape_html(closed_hm)}</time>"
-                f'<span class="badge good">{escape_html(dur_badge)}</span>'
-                f'<span class="alert-text">{escape_html(text)}</span>'
-                "</li>"
+            row = (
+                f"<time>{escape_html(closed_hm)}</time> "
+                f'<span class="badge good">{escape_html(dur_badge)}</span> {summary}'
             )
+            facts = []
+            if case_id := _int(item.get("case_id")):
+                facts.append(f"工单 #{case_id}")
+            if closed_at:
+                facts.append(f"结案于 {closed_at}")
+            if dur is not None:
+                facts.append(f"耗时 {_format_avg_minutes(dur)} 分")
+            meta = f'<p class="case-meta">{escape_html(" · ".join(facts))}</p>' if facts else ""
+            note_html = f'<p class="thread">结案备注：{escape_html(note)}</p>' if note else ""
+            body = f'{meta}<p class="thread">{summary}</p>{note_html}'
+            items.append(f"<li>{compact_item(row, body)}</li>")
         closed_body = f'<ul class="alert-list">{"".join(items)}</ul>'
 
     panel_cls = "panel panel--recent-closed" if split else "panel panel--span-12"
@@ -1456,18 +1464,20 @@ def _render_feedback_panel(
         raw_status = str(fb.get("status") or "open").strip().lower()
         status_label, badge_kind = _FEEDBACK_STATUS_LABELS.get(raw_status, ("已记录", "muted"))
         staff_note = str(fb.get("staff_note") or "").strip()
-        note_html = f'<p class="case-meta"><span>馆员备注：{escape_html(staff_note)}</span></p>' if staff_note else ""
-        meta_html = f'<p class="case-meta"><span>{escape_html(created_at)}</span></p>' if created_at else ""
-        rows.append(
-            '<li class="case-row">'
-            '<div class="case-main">'
-            f"{meta_html}"
-            f'<p class="thread">{escape_html(content)}</p>'
-            f"{note_html}"
-            "</div>"
-            f'<span class="badge {escape_html(badge_kind)} case-state">{escape_html(status_label)}</span>'
-            "</li>"
-        )
+        note_html = f'<p class="thread">馆员备注：{escape_html(staff_note)}</p>' if staff_note else ""
+        badge = f'<span class="badge {escape_html(badge_kind)}">{escape_html(status_label)}</span>'
+        created_hm = _extract_hm(created_at)
+        time_html = f"<time>{escape_html(created_hm)}</time> " if created_hm else ""
+        content_html = escape_html(content)
+        facts = []
+        if feedback_id := _int(fb.get("feedback_id")):
+            facts.append(f"反馈 #{feedback_id}")
+        if created_at:
+            facts.append(created_at)
+        meta = f'<p class="case-meta">{escape_html(" · ".join(facts))}</p>' if facts else ""
+        summary = f"{time_html}{badge} {content_html}"
+        body = f'{meta}<p class="thread">{content_html}</p>{note_html}'
+        rows.append(f"<li>{compact_item(summary, body)}</li>")
     return (
         f'<section id="feedback" class="{panel_cls}" aria-labelledby="feedback-title">'
         f'{header}<ul class="case-list">{"".join(rows)}</ul>'

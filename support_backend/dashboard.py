@@ -76,6 +76,7 @@ from .dashboard_announcements import (
     render_librarian_announcement_trigger,
 )
 from .dashboard_charts import render_admin_overview
+from .dashboard_controls import ACTION_DIALOG_SCRIPT, action_dialog
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_flow import (
     FLOW_EXTRA_CSS,
@@ -1854,16 +1855,21 @@ _EVAL_PROGRESS_SCRIPT = (
     "if(inf){var ic=Number(j.infra_errors||0);inf.textContent='infra_error '+ic;inf.className=ic>0?'badge urgent':'badge muted';}"
     "if(lst){lst.textContent=j.current_case_id?('最近完成：'+j.current_case_id+' · '+(j.current_question||'')+'（'+(j.last_stage_path||'完成')+'）'):'正在初始化模型客户端与隔离临时 SQLite…';}"
     "if(fd&&Array.isArray(j.recent_events)&&j.recent_events.length){"
+    "var expanded=new Set();"
+    "for(var li of fd.children){var item=li.firstChild;if(item&&item.open)expanded.add(item.id);}"
     "while(fd.firstChild)fd.removeChild(fd.firstChild);"
     "j.recent_events.slice(0,8).forEach(function(ev){"
-    "var li=mk('li','eval-progress-feed-item');"
-    "li.appendChild(mk('span',badgeCls(ev.status),badgeTxt(ev.status)));"
-    "li.appendChild(mk('code','eval-code',ev.case_id||''));"
-    "li.appendChild(mk('span','eval-progress-feed-q',ev.question||'（无文本）'));"
-    "li.appendChild(mk('code','eval-code',ev.stage_path||'—'));"
+    "var li=mk('li'),row=mk('details','compact-item'),head=mk('summary'),label=mk('span');"
+    "row.id='eval-recent-'+String(ev.case_id||'');row.open=expanded.has(row.id);"
+    "var q=ev.question||'（无文本）';"
+    "label.appendChild(mk('span',badgeCls(ev.status),badgeTxt(ev.status)));"
+    "label.appendChild(mk('span','',' '+(ev.case_id||'')+' · '+q));"
+    "head.appendChild(label);row.appendChild(head);"
+    "var body=mk('div','compact-body');"
+    "body.appendChild(mk('div','',q));"
     "var ms=(ev.duration_ms!==null&&ev.duration_ms!==undefined)?Math.round(Number(ev.duration_ms))+' ms':'—';"
-    "li.appendChild(mk('span','panel-note',ms));"
-    "fd.appendChild(li);"
+    "body.appendChild(mk('span','panel-note',(ev.stage_path||'—')+' · '+ms));"
+    "row.appendChild(body);li.appendChild(row);fd.appendChild(li);"
     "});"
     "}"
     "}"
@@ -1961,7 +1967,7 @@ _THEME_SWITCH_SCRIPT = (
 _THEME_SCRIPT_SHA256 = base64.b64encode(
     hashlib.sha256(_THEME_SWITCH_SCRIPT.encode("utf-8")).digest()
 ).decode("ascii")
-_SOFT_NAV_SCRIPT = (
+_SOFT_NAV_SCRIPT = ACTION_DIALOG_SCRIPT + (
     "(function(){"
     "if(!window.fetch||!window.DOMParser)return;"
     "var LINK_SEL='.view-tabs a[href],.rag-tabs a[href],.case-filter-toggle a[href],.logs-kpi-strip a[href],.logs-paging a[href],.logs-trace-banner a[href],.log-corr-chip[href],.eval-history-link[href],.eval-filter-bar a[href],.rag-search-form a[href],.inbox-paging a[href],a[data-soft-nav]';"
@@ -3444,31 +3450,32 @@ def _admin_allowlist_panel(store: SupportStore, pipeline: object, metrics: dict[
         "</tr></thead>"
         f"<tbody>{_dynamic_allowlist_rows(entries)}</tbody></table></div>"
     )
+    add = action_dialog(
+        "allowlist-add", "添加读者",
+        '<form class="allowlist-add-form" method="post" action="/dashboard/admin/allowlist/add">'
+        '<label>账户 ID<input class="form-control" name="account_id" value="default" maxlength="255" required autocomplete="off"></label>'
+        '<label>读者 OpenID<input class="form-control" name="reader_id" maxlength="255" required autocomplete="off"></label>'
+        '<button class="button" type="submit">加入名单</button>'
+        "</form>",
+    )
+    remove = action_dialog(
+        "allowlist-remove", "手动移除指定条目",
+        '<form class="allowlist-remove-known" method="post" action="/dashboard/admin/allowlist/remove">'
+        '<label>账户 ID<input class="form-control" name="account_id" value="default" maxlength="255" required autocomplete="off"></label>'
+        '<label>读者 OpenID<input class="form-control" name="reader_id" maxlength="255" required autocomplete="off"></label>'
+        '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> 确认移除该读者</label>'
+        '<button class="button button--danger-quiet" type="submit">移除条目</button>'
+        "</form>", danger=True,
+    )
     return (
         '<div class="dashboard-grid"><section class="panel panel--allowlist" aria-labelledby="allowlist-title">'
         '<div class="panel-head">'
         '<h2 id="allowlist-title">自动回复白名单</h2>'
         f'<span class="period-chip">动态 {_count(dynamic_total)} · 静态 {_count(static_total)}</span>'
         "</div>"
-        '<form class="allowlist-add-form" method="post" action="/dashboard/admin/allowlist/add">'
-        '<label>账户 ID<input class="form-control" name="account_id" value="default" maxlength="255" required autocomplete="off"></label>'
-        '<label>读者 OpenID<input class="form-control" name="reader_id" maxlength="255" required autocomplete="off"></label>'
-        '<button class="button" type="submit">加入名单</button>'
-        "</form>"
-        f"{batch_form}"
-        '<div class="allowlist-toolbar">'
+        f'{batch_form}<div class="allowlist-toolbar">'
         '<h3 class="subsection-title">动态名单条目</h3>'
-        f"{batch_controls}"
-        f"</div>{table}"
-        '<details class="manual-remove-details">'
-        "<summary>手动移除指定条目</summary>"
-        '<form class="allowlist-remove-known" method="post" action="/dashboard/admin/allowlist/remove">'
-        '<label>账户 ID<input class="form-control" name="account_id" value="default" maxlength="255" required autocomplete="off"></label>'
-        '<label>读者 OpenID<input class="form-control" name="reader_id" maxlength="255" required autocomplete="off"></label>'
-        '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> 确认移除该读者</label>'
-        '<button class="button button--danger-quiet" type="submit">移除条目</button>'
-        "</form>"
-        "</details>"
+        f"{add}{remove}{batch_controls}</div>{table}"
         "</section></div>"
     )
 
@@ -3480,20 +3487,9 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
     feedback_n = counts.get("feedback_records", 0)
     triage_n = counts.get("triage_runs", 0)
     phrase_escaped = escape_html(CLEAR_HISTORY_CONFIRM_PHRASE)
-    return (
-        '<div class="dashboard-grid">'
-        '<section id="history-maintenance" class="panel panel--span-12 history-maint-panel" '
-        'aria-labelledby="history-maintenance-title">'
-        '<div class="panel-head">'
-        '<h2 id="history-maintenance-title">历史数据维护</h2>'
-        f'<span class="period-chip">消息 {_count(inbound_n)} · 工单 {_count(cases_n)} · 反馈 {_count(feedback_n)} · 分诊 {_count(triage_n)}</span>'
-        "</div>"
-        '<div class="history-maint-row">'
-        '<div class="history-maint-copy">'
-        '<h3 class="subsection-title">备份与反馈导出</h3>'
-        '<p class="panel-note">一键备份默认打包完整 SQLite 数据库在线热备份、中继事件日志与计数清单（ZIP，仅管理员可下载），也可勾选下方选项同时打包本地图片附件；意见反馈支持单独导出脱敏文档或表格。</p>'
-        "</div>"
-        '<div class="history-maint-actions">'
+    backup = action_dialog(
+        "history-backup", "备份历史数据",
+        '<p class="panel-note">备份包含完整 SQLite 数据库、中继事件日志与计数清单（ZIP，仅管理员可下载）。</p>'
         '<form class="history-backup-form" method="post" action="/dashboard/admin/history/backup" '
         'data-download-submit="1" data-pending-immediate="1" '
         'data-pending-title="正在打包历史数据备份" '
@@ -3503,14 +3499,10 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         '<label class="confirm-label"><input type="checkbox" name="include_assets" value="yes"> 同时打包知识、规则与评测题库资产（0./1./9./模板/过滤/提示词/策略/评测题库）</label>'
         "</div>"
         '<button class="button" type="submit">一键备份全部数据</button>'
-        "</form>"
-        '<a class="button button--quiet" href="/dashboard/feedback/export?format=md" download>导出意见反馈 (.md)</a>'
-        '<a class="button button--quiet" href="/dashboard/feedback/export?format=csv" download>导出反馈表格 (.csv)</a>'
-        "</div>"
-        "</div>"
-        '<div class="history-restore-zone">'
-        '<details class="history-restore-details" id="history-restore-details">'
-        '<summary class="button button--quiet">从备份导入恢复…</summary>'
+        "</form>",
+    )
+    restore = action_dialog(
+        "history-restore-details", "从备份导入恢复",
         '<div class="history-restore-box">'
         '<p class="history-restore-title">导入历史数据备份（支持 ZIP 备份包或 SQLite 文件）</p>'
         '<p class="panel-note">上传由「一键备份全部数据」导出的 <code>.zip</code> 或单个 <code>.sqlite</code> 文件（上限 64 MB）。默认仅覆盖对话与分流业务历史及中继日志；账号、当前登录会话、运行日志与探活历史始终保留，且备份中未完成批次会自动归档，不会向读者重复发信。</p>'
@@ -3538,18 +3530,16 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         "</div>"
         "</form>"
         "</div>"
-        "</details>"
-        "</div>"
-        '<div class="history-danger-zone">'
-        '<details class="history-clear-details" id="history-clear-details">'
-        '<summary class="button button--danger-quiet">清空历史记录…</summary>'
+    )
+    clear = action_dialog(
+        "history-clear-details", "清空历史记录",
         '<div class="history-clear-box">'
         '<p class="history-clear-title">不可逆危险操作：一键清空全部历史记录</p>'
         '<ul class="history-clear-scope">'
         "<li><strong>将永久删除</strong>：全部入站私信、合批队列、分诊审计与纠偏标注、馆员工单与回复对话、出站回复记录、读者意见反馈、澄清上下文、按日入站统计及中继事件日志。</li>"
         "<li><strong>将完整保留</strong>：账号与登录会话、自动回复白名单、标准模板与自学习词库、RAG 知识库文档、模型配置、运行日志与服务探活历史。</li>"
         "</ul>"
-        '<p class="panel-note">操作不可恢复，建议先点击上方「一键备份全部数据」或「导出意见反馈」留档。</p>'
+        '<p class="panel-note">操作不可恢复，建议先备份历史数据或导出意见反馈留档。</p>'
         '<form class="history-clear-form" id="history-clear-form" method="post" action="/dashboard/admin/history/clear" '
         'data-pending-immediate="1" data-pending-title="正在清空历史记录" '
         'data-pending-desc="正在永久清空业务对话与分流历史记录，请稍候…">'
@@ -3569,12 +3559,20 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         '<button class="button button--danger" id="history-clear-submit" type="submit" disabled>永久清空全部历史记录</button>'
         '<span class="history-clear-hint" id="history-clear-hint" aria-live="polite">请先勾选确认项并完整输入确认语句</span>'
         "</div>"
-        "</form>"
-        "</div>"
-        "</details>"
-        "</div>"
-        "</section>"
-        "</div>"
+        "</form></div>", danger=True,
+    )
+    return (
+        '<div class="dashboard-grid">'
+        '<section id="history-maintenance" class="panel panel--span-12 history-maint-panel" '
+        'aria-labelledby="history-maintenance-title">'
+        '<div class="panel-head">'
+        '<h2 id="history-maintenance-title">历史数据维护</h2>'
+        f'<span class="period-chip">消息 {_count(inbound_n)} · 工单 {_count(cases_n)} · 反馈 {_count(feedback_n)} · 分诊 {_count(triage_n)}</span>'
+        '</div><div class="history-maint-actions">'
+        f'{backup}{restore}'
+        '<a class="button button--quiet" href="/dashboard/feedback/export?format=md" download>导出意见反馈 (.md)</a>'
+        '<a class="button button--quiet" href="/dashboard/feedback/export?format=csv" download>导出反馈表格 (.csv)</a>'
+        f"{clear}</div></section></div>"
     )
 
 
@@ -4799,8 +4797,14 @@ def _redirect_announcements(
     *,
     active_filter: str = "all",
     anchor_id: int | None = None,
+    edit_id: int = 0,
+    compose: bool = False,
 ) -> RedirectResponse:
     params: list[str] = []
+    if edit_id:
+        params.append(f"edit={edit_id}")
+    if compose:
+        params.append("compose=1")
     if active_filter == "pinned":
         params.append("filter=pinned")
     if result:
@@ -4932,8 +4936,8 @@ def _redirect_presets(
 ) -> RedirectResponse:
     safe_tab = tab if tab in _VALID_PRESET_TABS else "draft"
     url = f"/dashboard/presets?tab={safe_tab}&result={result}"
-    if draft_id is not None and int(draft_id) > 0:
-        url += f"&draft_id={int(draft_id)}"
+    if draft_id is not None and draft_id > 0:
+        url += f"&draft_id={draft_id}#preset-draft-{draft_id}"
     return RedirectResponse(
         url,
         status_code=303,
@@ -11838,8 +11842,11 @@ def create_dashboard_router(
                 store.count_announcements(),
             )
         )
+        result = request.query_params.get("result", "").strip().lower()
+        raw_edit_id = request.query_params.get("edit", "")
+        edit_id = int(raw_edit_id) if raw_edit_id.isascii() and raw_edit_id.isdigit() and len(raw_edit_id) <= 19 else 0
         notice, notice_kind = ANNOUNCEMENT_RESULT_NOTICES.get(
-            request.query_params.get("result", "").strip().lower(),
+            result,
             ("", "info"),
         )
         main = (
@@ -11854,6 +11861,8 @@ def create_dashboard_router(
                 active_filter=active_filter,
                 notice=notice,
                 notice_kind=notice_kind,
+                edit_id=edit_id if result == "invalid" else 0,
+                open_composer=result == "invalid" and request.query_params.get("compose") == "1",
             )
         )
         return _response(
@@ -11964,7 +11973,7 @@ def create_dashboard_router(
                 author_display_name=principal.display_name,
             )
         except ValueError:
-            return _redirect_announcements("invalid")
+            return _redirect_announcements("invalid", compose=True)
         log_info(
             "dashboard",
             "announcement.created",
@@ -11999,7 +12008,7 @@ def create_dashboard_router(
             return _redirect_announcements("not-found", active_filter=active_filter)
         submit_action = form.get("submit_action", "resend").strip().lower()
         if submit_action not in {"resend", "save"}:
-            return _redirect_announcements("invalid", active_filter=active_filter)
+            return _redirect_announcements("invalid", active_filter=active_filter, edit_id=announcement_id)
         resend = submit_action != "save"
         is_pinned = form.get("is_pinned", "").strip().lower() in {"1", "true", "on", "yes"}
         try:
@@ -12014,7 +12023,7 @@ def create_dashboard_router(
                 resend=resend,
             )
         except ValueError:
-            return _redirect_announcements("invalid", active_filter=active_filter)
+            return _redirect_announcements("invalid", active_filter=active_filter, edit_id=announcement_id)
         if updated is None:
             return _redirect_announcements("not-found", active_filter=active_filter)
         log_info(
@@ -12854,10 +12863,10 @@ def create_dashboard_router(
         }
         catalog = _active_preset_catalog(request)
         result_key = request.query_params.get("result", "").strip().lower()
-        notice, notice_kind = _PRESET_RESULT_NOTICES.get(
-            result_key,
-            _LEARNED_RESULT_NOTICES.get(result_key, ("", "info")),
-        )
+        if tab in ("active", "learned") and result_key in _LEARNED_RESULT_NOTICES:
+            notice, notice_kind = _LEARNED_RESULT_NOTICES[result_key]
+        else:
+            notice, notice_kind = _PRESET_RESULT_NOTICES.get(result_key, ("", "info"))
         notice_title = ""
         notice_details: list[str] = []
         if result_key == "published":
@@ -14028,8 +14037,10 @@ def create_dashboard_router(
             msg=f"共提取 {summary.get('exported_count', 0)} 条去重脱敏样本",
         )
 
-    def _redirect_models(result: str, *, msg: str = "") -> RedirectResponse:
+    def _redirect_models(result: str, *, msg: str = "", editor: tuple[str, str] | None = None) -> RedirectResponse:
         params = [f"result={quote(result, safe='-_')}"]
+        if editor:
+            params.append(f"{editor[0]}={quote(editor[1][:64], safe='')}")
         if msg:
             params.append(f"msg={quote(msg[:200], safe='')}")
         return RedirectResponse(
@@ -14076,6 +14087,7 @@ def create_dashboard_router(
             edit_model_id=edit_model,
             open_provider_editor=open_provider_editor,
             open_model_editor=open_model_editor,
+            open_slots_editor=request.query_params.get("edit_slots") == "1",
             notice=notice,
             notice_kind=notice_kind,
             current_username=principal.username,
@@ -14139,9 +14151,9 @@ def create_dashboard_router(
         try:
             await asyncio.to_thread(reg.update_slots, raw_slots)
         except ValueError as exc:
-            return _redirect_models("error", msg=str(exc))
+            return _redirect_models("error", msg=str(exc), editor=("edit_slots", "1"))
         except Exception:
-            return _redirect_models("error")
+            return _redirect_models("error", editor=("edit_slots", "1"))
         await _maybe_activate_tier2_knowledge(request, router_obj)
         log_info(
             "models",
@@ -14173,6 +14185,8 @@ def create_dashboard_router(
             vals = form.get(key)
             return vals[0] if vals else default
 
+        edit_id = _first("edit_id")
+        editor = ("edit_model", edit_id) if edit_id else ("new_model", "1")
         caps = [c.strip().lower() for c in form.get("cap", []) if c.strip()]
         enabled = _first("enabled", "") in ("1", "true", "on", "yes")
         provider_id = _first("provider_id")
@@ -14218,9 +14232,9 @@ def create_dashboard_router(
                     model_raw=raw_model,
                 )
             except ValueError as exc:
-                return _redirect_models("error", msg=str(exc))
+                return _redirect_models("error", msg=str(exc), editor=editor)
             except Exception:
-                return _redirect_models("error")
+                return _redirect_models("error", editor=editor)
             await _maybe_activate_tier2_knowledge(request, router_obj)
             saved_model = saved_cfg.models[-1] if saved_cfg.models else None
             saved_model_id = saved_model.id if saved_model else raw_model["id"]
@@ -14245,14 +14259,15 @@ def create_dashboard_router(
             return _redirect_models(
                 "error",
                 msg="若要使用自定义提供商，请将「所属提供商」切换为「+ 自定义新提供商」，或清空下方自定义提供商字段。",
+                editor=editor,
             )
 
         try:
             saved_cfg = await asyncio.to_thread(reg.upsert_model, raw_model)
         except ValueError as exc:
-            return _redirect_models("error", msg=str(exc))
+            return _redirect_models("error", msg=str(exc), editor=editor)
         except Exception:
-            return _redirect_models("error")
+            return _redirect_models("error", editor=editor)
         await _maybe_activate_tier2_knowledge(request, router_obj)
         saved_model_id = saved_cfg.models[-1].id if saved_cfg.models else raw_model["id"]
         log_info(
@@ -14301,6 +14316,8 @@ def create_dashboard_router(
             return _plain_error(400, "invalid form")
         reg, router_obj = _model_registry_and_router_from_request(request)
         provider_id_clean = form.get("id", "").strip()
+        edit_id = form.get("edit_id", "").strip()
+        editor = ("edit_provider", edit_id) if edit_id else ("new_provider", "1")
         protocol = form.get("protocol", "openai_chat").strip().lower()
         try:
             timeout_raw = form.get("default_timeout_seconds", "").strip()
@@ -14335,9 +14352,9 @@ def create_dashboard_router(
             err_msg = str(exc)
             if err_msg == "changing provider base_url or protocol requires re-entering api_key":
                 err_msg = "修改提供商的 Base URL 域名/端口或接入协议时，请重新填写 API Key（安全保护：防止原密钥发往新地址）。"
-            return _redirect_models("error", msg=err_msg)
+            return _redirect_models("error", msg=err_msg, editor=editor)
         except Exception:
-            return _redirect_models("error")
+            return _redirect_models("error", editor=editor)
         await _maybe_activate_tier2_knowledge(request, router_obj)
         saved_provider_id = (
             provider_id_clean

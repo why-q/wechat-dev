@@ -148,7 +148,7 @@ class TestDashboardEvalRoutes(unittest.TestCase):
             headers=self.admin_headers,
         )
         self.assertEqual(edit_page.status_code, 200)
-        self.assertIn('id="eval-case-editor" open', edit_page.text)
+        self.assertIn('id="eval-case-editor" aria-labelledby="eval-case-editor-title" data-auto-open', edit_page.text)
         edit_resp = self.client.post(
             "/dashboard/eval/cases/save",
             headers=self.admin_headers,

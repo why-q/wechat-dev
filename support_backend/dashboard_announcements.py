@@ -8,6 +8,7 @@ import hashlib
 from typing import Any, Final
 from urllib.parse import quote
 
+from .dashboard_controls import action_dialog, compact_item
 from .shared import escape_html, render_notice_html
 
 ANNOUNCEMENT_TITLE_MAX_LEN = 120
@@ -384,27 +385,33 @@ ANNOUNCEMENT_MODAL_SCRIPT: Final[str] = (
     "var isPinned=Boolean(it.is_pinned);"
     "var isUnread=Boolean(it.is_unread);"
     "var cls='ann-modal-item'+(isPinned?' ann-modal-item--pinned':'')+(isUnread?' ann-modal-item--unread':' ann-modal-item--read');"
-    "var li=mkEl('li',cls);"
-    "if(aid)li.setAttribute('data-ann-id',aid);"
-    "var iHead=mkEl('div','ann-modal-item-head');"
-    "var tGroup=mkEl('div','ann-modal-item-title-group');"
+    "var li=mkEl('li','');"
+    "var item=mkEl('details','compact-item '+cls);"
+    "if(aid)item.setAttribute('data-ann-id',aid);"
+    "var summary=mkEl('summary','');"
+    "var tGroup=mkEl('span','');"
     "if(isPinned)tGroup.appendChild(mkEl('span','badge ochre','置顶'));"
     "if(isUnread)tGroup.appendChild(mkEl('span','badge urgent ann-unread-badge','未读'));"
     "var titleTxt=String(it.title||'').trim()||'（无标题）';"
-    "tGroup.appendChild(mkEl('h3','ann-modal-item-title',titleTxt));"
+    "tGroup.appendChild(mkEl('span','ann-modal-item-title',titleTxt));"
     "var sender=String(it.sender_name||it.last_sent_by_display_name||it.last_sent_by||it.author_display_name||it.author_username||'').trim()||'管理员';"
     "var pub=String(it.published_at_utc8||it.created_at_utc8||it.published_hm||'').trim();"
     "var mParts=[sender];"
     "if(pub)mParts.push(pub);"
-    "iHead.appendChild(tGroup);"
-    "li.appendChild(iHead);"
-    "li.appendChild(mkEl('p','ann-modal-item-body',String(it.content||'')));"
-    "li.appendChild(mkEl('div','ann-modal-item-meta',mParts.join(' · ')));"
+    "summary.appendChild(tGroup);"
+    "item.appendChild(summary);"
+    "var content=mkEl('div','compact-body');"
+    "content.appendChild(mkEl('h3','ann-modal-item-title',titleTxt));"
+    "content.appendChild(mkEl('div','ann-modal-item-meta',mParts.join(' · ')));"
+    "content.appendChild(mkEl('p','ann-modal-item-body',String(it.content||'')));"
+    "item.appendChild(content);"
     "if(focusId&&aid&&aid===focusId){"
-    "if(li.classList&&typeof li.classList.add==='function')li.classList.add('is-focused');"
-    "else li.className+=' is-focused';"
-    "focusedNode=li;"
+    "item.open=true;"
+    "if(item.classList&&typeof item.classList.add==='function')item.classList.add('is-focused');"
+    "else item.className+=' is-focused';"
+    "focusedNode=item;"
     "}"
+    "li.appendChild(item);"
     "ol.appendChild(li);"
     "});"
     "bodyEl.appendChild(ol);"
@@ -618,14 +625,10 @@ def _render_filter_tabs(*, active_filter: str, total_count: int, pinned_count: i
     )
 
 
-def _render_composer_panel() -> str:
-    return (
-        '<section class="panel panel--span-12 ann-composer-panel" aria-labelledby="ann-compose-title">'
-        '<div class="panel-head">'
-        '<h2 id="ann-compose-title">发布新公告</h2>'
-        '<span class="period-chip">发布后全体馆员可见</span>'
-        "</div>"
-        '<form class="ann-form" method="post" action="/dashboard/admin/announcements/create">'
+def _render_composer_panel(*, opened: bool = False, notice: str = "", notice_kind: str = "info") -> str:
+    body = (
+        render_notice_html(notice, notice_kind)
+        + '<form class="ann-form" method="post" action="/dashboard/admin/announcements/create">'
         '<label class="ann-field"><span>公告标题</span>'
         f'<input class="form-control" name="title" maxlength="{ANNOUNCEMENT_TITLE_MAX_LEN}" '
         'required autocomplete="off" placeholder="例如：本周五 14:00 借阅系统维护通知">'
@@ -639,8 +642,8 @@ def _render_composer_panel() -> str:
         '<button class="button" type="submit">发布公告</button>'
         "</div>"
         "</form>"
-        "</section>"
     )
+    return action_dialog("announcement-create", "发布新公告", body, opened=opened)
 
 
 def _render_admin_actions(
@@ -650,6 +653,9 @@ def _render_admin_actions(
     content: str,
     is_pinned: bool,
     active_filter: str,
+    edit_open: bool = False,
+    notice: str = "",
+    notice_kind: str = "info",
 ) -> str:
     pin_value = "0" if is_pinned else "1"
     pin_label = "取消置顶" if is_pinned else "置顶公告"
@@ -663,9 +669,11 @@ def _render_admin_actions(
         f'<input type="hidden" name="filter" value="{safe_filter}">'
         f'<button class="button button--quiet button--xs" type="submit">{pin_label}</button>'
         "</form>"
-        '<details class="queue-details ann-edit-details">'
-        "<summary>编辑并重发</summary>"
-        f'<form class="ann-edit-form" method="post" action="/dashboard/admin/announcements/{aid}/edit">'
+        + action_dialog(
+            f"announcement-edit-{aid}",
+            "编辑并重发",
+            render_notice_html(notice, notice_kind)
+            + f'<form class="ann-edit-form" method="post" action="/dashboard/admin/announcements/{aid}/edit">'
         f'<input type="hidden" name="filter" value="{safe_filter}">'
         '<label class="ann-field"><span>公告标题</span>'
         f'<input class="form-control" name="title" value="{escape_html(title)}" '
@@ -685,18 +693,23 @@ def _render_admin_actions(
         '<button class="button button--quiet button--xs" type="submit" name="submit_action" value="save">仅保存修改</button>'
         "</div>"
         "</div>"
-        "</form>"
-        "</details>"
-        '<details class="trash-confirm ann-delete-details">'
-        '<summary class="button button--danger-quiet button--xs">删除</summary>'
-        f'<form class="trash-confirm-popover" method="post" action="/dashboard/admin/announcements/{aid}/delete">'
+        "</form>",
+            title=f"编辑公告：{title}",
+            opened=edit_open,
+        )
+        + action_dialog(
+            f"announcement-delete-{aid}",
+            "删除",
+            f'<form method="post" action="/dashboard/admin/announcements/{aid}/delete">'
         '<input type="hidden" name="confirm" value="yes">'
         f'<input type="hidden" name="filter" value="{safe_filter}">'
         '<span class="trash-confirm-label">确认删除此公告？</span>'
         '<button class="button button--danger button--xs" type="submit">确认删除</button>'
-        "</form>"
-        "</details>"
-        "</div>"
+        "</form>",
+            title=f"删除公告：{title}",
+            danger=True,
+        )
+        + "</div>"
     )
 
 
@@ -705,6 +718,9 @@ def _render_announcement_item(
     *,
     is_admin: bool,
     active_filter: str,
+    edit_open: bool = False,
+    notice: str = "",
+    notice_kind: str = "info",
 ) -> str:
     aid = escape_html(_safe_announcement_id(item.get("announcement_id", "")))
     title = str(item.get("title") or "").strip() or "（无标题）"
@@ -742,15 +758,17 @@ def _render_announcement_item(
             content=content,
             is_pinned=is_pinned,
             active_filter=active_filter,
+            edit_open=edit_open,
+            notice=notice,
+            notice_kind=notice_kind,
         )
         if is_admin and aid
         else ""
     )
-    item_cls = "ann-item ann-item--pinned" if is_pinned else "ann-item"
-    id_attr = f' id="announcement-{aid}"' if aid else ""
-
-    return (
-        f'<li class="{item_cls}"{id_attr}>'
+    summary = (
+        f"{pin_badge}{escape_html(title)}{resent_badge}{edited_badge}"
+    )
+    body = (
         '<div class="ann-item-head">'
         '<div class="ann-item-title-group">'
         f"{pin_badge}"
@@ -762,8 +780,9 @@ def _render_announcement_item(
         "</div>"
         f'<div class="ann-item-body">{escape_html(content)}</div>'
         f"{actions_html}"
-        "</li>"
     )
+    key = f"announcement-{aid}" if aid else ""
+    return f"<li>{compact_item(summary, body, key=key)}</li>"
 
 
 def render_announcements_page(
@@ -774,6 +793,8 @@ def render_announcements_page(
     active_filter: str = "all",
     notice: str = "",
     notice_kind: str = "info",
+    edit_id: int = 0,
+    open_composer: bool = False,
 ) -> str:
     """Render the server-rendered Bulletin Board (公告板) main content HTML."""
     filt = active_filter if active_filter in VALID_ANNOUNCEMENT_FILTERS else "all"
@@ -787,13 +808,30 @@ def render_announcements_page(
     total_count = max(0, _int(counts_map.get("total"), default=len(items)))
     pinned_count = max(0, _int(counts_map.get("pinned"), default=computed_pinned))
 
-    notice_html = render_notice_html(notice, notice_kind)
+    matching_edit = (
+        is_admin
+        and edit_id > 0
+        and any(_safe_announcement_id(item.get("announcement_id", "")) == str(edit_id) for item in items)
+    )
+    notice_html = (
+        ""
+        if notice and is_admin and (open_composer or matching_edit)
+        else render_notice_html(notice, notice_kind)
+    )
     tabs_html = _render_filter_tabs(
         active_filter=filt,
         total_count=total_count,
         pinned_count=pinned_count,
     )
-    composer_html = _render_composer_panel() if is_admin else ""
+    composer_html = (
+        _render_composer_panel(
+            opened=open_composer,
+            notice=notice if open_composer else "",
+            notice_kind=notice_kind,
+        )
+        if is_admin
+        else ""
+    )
 
     board_title = "置顶公告" if filt == "pinned" else "公告列表"
     if not items:
@@ -806,7 +844,14 @@ def render_announcements_page(
         board_body = f'<p class="panel-note ann-empty">{empty_msg}</p>'
     else:
         rendered_items = [
-            _render_announcement_item(item, is_admin=is_admin, active_filter=filt)
+            _render_announcement_item(
+                item,
+                is_admin=is_admin,
+                active_filter=filt,
+                edit_open=is_admin and _safe_announcement_id(item.get("announcement_id", "")) == str(edit_id),
+                notice=notice if is_admin and _safe_announcement_id(item.get("announcement_id", "")) == str(edit_id) else "",
+                notice_kind=notice_kind,
+            )
             for item in items
         ]
         board_body = f'<ol class="ann-list">{"".join(rendered_items)}</ol>'
@@ -815,10 +860,13 @@ def render_announcements_page(
         '<section class="panel panel--span-12 ann-board-panel" aria-labelledby="ann-board-title">'
         '<div class="panel-head">'
         f'<h2 id="ann-board-title">{board_title}</h2>'
+        '<div class="panel-head-actions">'
         f'<span class="period-chip">共 {len(items)} 条</span>'
+        f"{composer_html}"
+        "</div>"
         "</div>"
         f"{board_body}"
         "</section>"
     )
 
-    return f'{notice_html}{tabs_html}<div class="dashboard-grid">{composer_html}{board_html}</div>'
+    return f'{notice_html}{tabs_html}<div class="dashboard-grid">{board_html}</div>'

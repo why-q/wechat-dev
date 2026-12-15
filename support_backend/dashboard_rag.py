@@ -40,6 +40,7 @@ from .assets_migration import (
     resolve_active_corpus_dirs,
     resolve_active_presets_dirs,
 )
+from .dashboard_controls import action_dialog, compact_item
 from .eval_schema import DEFAULT_EVAL_CASES_PATH, load_eval_cases
 from .filter_rules import (
     FilterLoadError,
@@ -226,6 +227,36 @@ _SOLO_PANE_MD_PREVIEW_CHARS = 4000
 
 RAG_DRAWER_SCRIPT: str = (
     "(function(){"
+    """
+    document.addEventListener('toggle', async function(event) {
+        const dialog = event.target;
+        if (!dialog.matches('dialog.action-dialog[open]')) return;
+        const loader = dialog.querySelector('[data-rag-create-url]');
+        if (!loader || loader.getAttribute('aria-busy') === 'true') return;
+        const status = loader.querySelector('[role="status"]');
+        status.textContent = '正在加载编辑器…';
+        loader.setAttribute('aria-busy', 'true');
+        try {
+            const response = await fetch(loader.dataset.ragCreateUrl, {cache: 'no-store'});
+            if (!response.ok) throw new Error('Editor request failed');
+            const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+            const editor = page.querySelector('#main-content [data-rag-create-editor]');
+            if (!editor) throw new Error('Editor markup missing');
+            editor.setAttribute('data-rag-inline-editor', '');
+            loader.replaceWith(editor);
+        } catch (error) {
+            loader.removeAttribute('aria-busy');
+            status.textContent = '编辑器加载失败，请重新打开此弹窗或前往独立编辑页。';
+        }
+    }, true);
+    document.addEventListener('click', function(event) {
+        const back = event.target.closest('[data-rag-inline-editor] .rag-editor-back, [data-rag-inline-editor] .rag-editor-actions a');
+        if (back && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+            event.preventDefault();
+            back.closest('dialog').close();
+        }
+    });
+    """
     "document.addEventListener('click',function(e){"
     "var btn=e.target&&e.target.closest?e.target.closest('.rag-drawer-btn'):null;"
     "if(!btn)return;"
@@ -394,6 +425,8 @@ RAG_DOCS_EXTRA_CSS: str = """
 
 .rag-file-input {
   flex: 1 1 280px;
+  min-width: 0;
+  max-width: 100%;
   padding: 9px 12px;
   border: 1px dashed var(--rule-strong);
   border-radius: var(--radius-small);
@@ -467,13 +500,21 @@ RAG_DOCS_EXTRA_CSS: str = """
 }
 
 .rag-doc-row {
-  padding: 9px 0;
-  border-top: 1px solid var(--rule);
+  display: flex;
+  align-items: flex-start;
 }
 
-.rag-doc-row:first-child {
-  border-top: 0;
-  padding-top: 2px;
+.rag-doc-row > .compact-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.rag-row-checkbox {
+  display: grid;
+  place-items: center;
+  min-width: 40px;
+  min-height: 40px;
+  cursor: pointer;
 }
 
 .rag-doc-head {
@@ -519,6 +560,15 @@ RAG_DOCS_EXTRA_CSS: str = """
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
+}
+
+.rag-doc-title-group .rag-file-code,
+.rag-doc-title-group .rag-inline-meta,
+.rag-row-actions .rag-tab-count,
+.rag-md-pane-bar .rag-inline-meta {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .rag-tier-tag {
@@ -589,8 +639,8 @@ RAG_DOCS_EXTRA_CSS: str = """
 }
 
 .rag-layer-select {
-  min-width: 240px;
-  max-width: 420px;
+  min-width: 0;
+  max-width: min(420px, 100%);
   height: 36px;
   padding: 0 10px;
   border: 1px solid var(--rule-strong);
@@ -610,10 +660,6 @@ RAG_DOCS_EXTRA_CSS: str = """
   font-size: 13px;
   line-height: 1.55;
   color: var(--body-ink);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
   word-break: break-word;
 }
 
@@ -716,6 +762,8 @@ RAG_DOCS_EXTRA_CSS: str = """
 .rag-editor-field {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
   gap: 4px;
   font-size: 12.5px;
   font-weight: 550;
@@ -964,6 +1012,15 @@ RAG_DOCS_EXTRA_CSS: str = """
   box-sizing: border-box;
 }
 
+.action-dialog:has(.rag-editor-textarea) {
+  width: min(880px, calc(100% - 24px));
+}
+
+.action-dialog .rag-editor-textarea {
+  min-height: min(420px, 45dvh);
+  height: min(420px, 45dvh);
+}
+
 .rag-editor-textarea:focus {
   outline: 2px solid var(--green);
   outline-offset: 1px;
@@ -1031,6 +1088,11 @@ RAG_DOCS_EXTRA_CSS: str = """
   white-space: nowrap;
 }
 
+.rag-row-actions .action-dialog {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .rag-delete-confirm {
   display: inline-block;
   flex-shrink: 0;
@@ -1078,8 +1140,18 @@ RAG_DOCS_EXTRA_CSS: str = """
 
 .rag-delete-confirm[open] {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
+}
+
+.rag-delete-confirm[open] > form {
+  min-width: 0;
+}
+
+.rag-delete-confirm[open] > form > .button {
+  white-space: normal;
 }
 
 .rag-batch-bar {
@@ -1265,6 +1337,12 @@ RAG_DOCS_EXTRA_CSS: str = """
 @media (max-width: 720px) {
   .rag-doc-head {
     flex-wrap: wrap;
+  }
+  .rag-doc-title-group {
+    flex-basis: 100%;
+  }
+  .rag-row-actions {
+    max-width: 100%;
   }
 }
 """
@@ -3569,6 +3647,41 @@ def _render_source_link_icon(url: str) -> str:
 _render_notice = render_notice_html
 
 
+def _render_rag_row(title: str, identifier: str, body: str, *, checkbox: str = "") -> str:
+    summary = _esc(title)
+    if identifier and identifier != title:
+        summary += f' <span class="rag-inline-meta">· {_esc(identifier)}</span>'
+    select = f'<label class="rag-row-checkbox">{checkbox}</label>' if checkbox else ""
+    return f'<article class="rag-doc-row">{select}{compact_item(summary, body)}</article>'
+
+
+def _render_create_action(key: str, label: str, href: str) -> str:
+    safe_href = _esc(href)
+    return action_dialog(
+        f"rag-create-{key}",
+        f"+ {label}",
+        f'<div data-rag-create-url="{safe_href}">'
+        '<p class="panel-note" role="status">正在加载编辑器…</p>'
+        f'<a class="button button--quiet" href="{safe_href}">打开独立编辑页</a></div>',
+        title=label,
+    )
+
+
+def _render_rag_editor_page(body: str, *, title: str, back_href: str, create: bool = False) -> str:
+    create_attr = " data-rag-create-editor" if create else ""
+    return (
+        '<div class="rag-panel-actions">'
+        f'<a class="button button--quiet" href="{_esc(back_href)}">返回知识与规则库</a>'
+        + action_dialog(
+            "rag-markdown-editor", "打开编辑器",
+            f'<div class="dashboard-grid"{create_attr}>{body}</div>',
+            title=title,
+            opened=True,
+        )
+        + "</div>"
+    )
+
+
 def _excerpt_raw_markdown(
     raw_markdown: str,
     *,
@@ -3998,30 +4111,20 @@ def render_admin_rag_page(
     }
     export_scope = export_scope_by_tab.get(tab, "all")
 
-    pipeline_bar = (
-        f'<div class="{rebuild_bar_class}" role="status">'
-        f"<span>{_esc(rebuild_text)}</span>"
-        '<div class="rag-pipeline-actions">'
-        f'<a class="button button--quiet" href="/dashboard/admin/rag/export?scope={_esc(export_scope)}" download>导出资产 (.zip)</a>'
-        '<form method="post" action="/dashboard/admin/rag/index/rebuild" class="rag-inline-form" '
-        'data-pending-immediate="1" data-pending-title="正在重建向量索引" '
-        'data-pending-desc="正在切分 0.* 语料并调用向量模型构建索引，完成后将自动热重载，请耐心等待…">'
-        f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-        '<button class="button button--ghost" type="submit"'
-        + (" disabled" if rebuild_state == "running" else "")
-        + ">立即重建向量索引</button>"
-        "</form>"
-        "</div>"
-        "</div>"
+    rebuild_action = (
+        '<button class="button button--ghost" type="button" disabled>立即重建向量索引</button>'
+        if rebuild_state == "running"
+        else action_dialog(
+            "rag-rebuild-index", "立即重建向量索引",
+            '<form method="post" action="/dashboard/admin/rag/index/rebuild" class="rag-inline-form" '
+            'data-pending-immediate="1" data-pending-title="正在重建向量索引" '
+            'data-pending-desc="正在切分 0.* 语料并调用向量模型构建索引，完成后将自动热重载，请耐心等待…">'
+            f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+            '<button class="button" type="submit">确认重建</button></form>',
+        )
     )
-
-    upload_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="rag-upload-title">'
-        '<div class="panel-head">'
-        "<div>"
-        '<h2 id="rag-upload-title">上传或批量导入 Markdown 资产</h2>'
-        "</div>"
-        "</div>"
+    upload_action = action_dialog(
+        "rag-upload", "上传或导入资产",
         '<form class="rag-upload-form" method="post" action="/dashboard/admin/rag/upload" enctype="multipart/form-data" '
         'data-pending-immediate="1" data-pending-title="正在上传并校验 Markdown 资产" '
         'data-pending-desc="正在解析、校验上传的 Markdown 或 ZIP 资产包并写入目标目录，请稍候…">'
@@ -4047,8 +4150,16 @@ def render_admin_rag_page(
         "<span>暂存区自动清洗 Markdown 格式</span>"
         "</label>"
         "</div>"
-        "</form>"
-        "</section>"
+        "</form>",
+        title="上传或批量导入 Markdown 资产",
+    )
+    pipeline_bar = (
+        f'<div class="{rebuild_bar_class}">'
+        f'<span role="status">{_esc(rebuild_text)}</span>'
+        '<div class="rag-pipeline-actions">'
+        f"{upload_action}"
+        f'<a class="button button--quiet" href="/dashboard/admin/rag/export?scope={_esc(export_scope)}" download>导出资产 (.zip)</a>'
+        f"{rebuild_action}</div></div>"
     )
 
     def _tab_href(target_tab: str) -> str:
@@ -4137,11 +4248,9 @@ def render_admin_rag_page(
                 if writable
                 else ""
             )
-            rows.append(
-                '<article class="rag-doc-row">'
+            row_body = (
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
-                f"{dyn_check}"
                 '<span class="rag-tier-tag rag-tier-tag--tier2">0. 向量库</span>'
                 f"{dyn_pill}"
                 f"{err_badge}"
@@ -4173,8 +4282,8 @@ def render_admin_rag_page(
                         ),
                     )
                 )
-                + "</article>"
             )
+            rows.append(_render_rag_row(doc.title, doc.file_name, row_body, checkbox=dyn_check))
         tier2_batch_bar = (
             '<div class="rag-batch-bar">'
             '<label class="rag-check-label">'
@@ -4220,11 +4329,8 @@ def render_admin_rag_page(
             '<h2 id="rag-tier2-title">0. 向量检索文档</h2>'
             "</div>"
             '<div class="rag-panel-actions">'
-            f'<a class="button button--xs" href="/dashboard/admin/rag/corpus/edit?mode=create&prefix=0&tab={_esc(tab)}">+ 新建 0. 文档</a>'
-            "</div>"
-            "</div>"
-            f"{body_html}"
-            "</section>"
+            + _render_create_action("tier2", "新建 0. 文档", f"/dashboard/admin/rag/corpus/edit?mode=create&prefix=0&tab={tab}")
+            + f"</div></div>{body_html}</section>"
         )
 
     if tab in {"all", "presets"}:
@@ -4255,8 +4361,7 @@ def render_admin_rag_page(
             alias_chips = "".join(
                 f'<span class="rag-alias-chip">{_esc(alias)}</span>' for alias in card.aliases
             )
-            rows.append(
-                '<article class="rag-doc-row">'
+            row_body = (
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 '<span class="rag-tier-tag rag-tier-tag--preset">1. 固定卡片</span>'
@@ -4287,8 +4392,8 @@ def render_admin_rag_page(
                         ),
                     )
                 )
-                + "</article>"
             )
+            rows.append(_render_rag_row(card.title, card.preset_id, row_body))
         body_html = f'<div class="rag-doc-list">{"".join(rows)}</div>' if rows else '<p class="rag-empty">没有匹配的 1. 固定答案卡片。</p>'
         sections.append(
             '<section class="panel panel--span-12" aria-labelledby="rag-presets-title">'
@@ -4297,11 +4402,8 @@ def render_admin_rag_page(
             '<h2 id="rag-presets-title">1. 标准答案卡片</h2>'
             "</div>"
             '<div class="rag-panel-actions">'
-            f'<a class="button button--xs" href="/dashboard/admin/rag/presets/edit?mode=create&tab={_esc(tab)}">+ 新建 1. 卡片</a>'
-            "</div>"
-            "</div>"
-            f"{body_html}"
-            "</section>"
+            + _render_create_action("presets", "新建 1. 卡片", f"/dashboard/admin/rag/presets/edit?mode=create&tab={tab}")
+            + f"</div></div>{body_html}</section>"
         )
 
     if tab in {"all", "templates"}:
@@ -4324,12 +4426,15 @@ def render_admin_rag_page(
             )
             edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>'
             reset_form = (
-                '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/templates/edit">'
-                f'<input type="hidden" name="template_id" value="{_esc(doc.template_id)}">'
-                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<input type="hidden" name="action" value="reset">'
-                '<button class="button button--quiet button--xs" type="submit">恢复默认</button>'
-                "</form>"
+                action_dialog(
+                    f"rag-template-reset-{len(rows)}", "恢复默认",
+                    '<form method="post" action="/dashboard/admin/rag/templates/edit">'
+                    f'<input type="hidden" name="template_id" value="{_esc(doc.template_id)}">'
+                    f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                    '<button class="button" type="submit" name="action" value="reset">确认恢复默认</button>'
+                    "</form>",
+                    title=f"恢复默认模板：{doc.title}",
+                )
                 if (not doc.is_custom and doc.is_modified_from_default)
                 else ""
             )
@@ -4352,8 +4457,7 @@ def render_admin_rag_page(
                 if doc.description
                 else ""
             )
-            rows.append(
-                '<article class="rag-doc-row">'
+            row_body = (
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 f"{kind_tag}{mod_badge}{disabled_badge}"
@@ -4382,8 +4486,8 @@ def render_admin_rag_page(
                         ),
                     )
                 )
-                + "</article>"
             )
+            rows.append(_render_rag_row(doc.title, doc.template_id, row_body))
         body_html = (
             f'<div class="rag-doc-list">{"".join(rows)}</div>'
             if rows
@@ -4396,11 +4500,8 @@ def render_admin_rag_page(
             '<h2 id="rag-templates-title">固定回复模板</h2>'
             "</div>"
             '<div class="rag-panel-actions">'
-            f'<a class="button button--xs" href="/dashboard/admin/rag/templates/edit?mode=create&tab={_esc(tab)}">+ 新建自定义模板</a>'
-            "</div>"
-            "</div>"
-            f"{body_html}"
-            "</section>"
+            + _render_create_action("templates", "新建自定义模板", f"/dashboard/admin/rag/templates/edit?mode=create&tab={tab}")
+            + f"</div></div>{body_html}</section>"
         )
 
     if tab in {"all", "filters"}:
@@ -4417,23 +4518,19 @@ def render_admin_rag_page(
             )
             edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>'
             toggle_label = "停用" if doc.enabled else "启用"
-            toggle_form = (
-                '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/filters/edit">'
-                f'<input type="hidden" name="rule_id" value="{_esc(doc.rule_id)}">'
-                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<input type="hidden" name="action" value="toggle">'
-                f'<button class="button button--quiet button--xs" type="submit">{toggle_label}</button>'
-                "</form>"
-            )
-            reset_form = (
-                '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/filters/edit">'
-                f'<input type="hidden" name="rule_id" value="{_esc(doc.rule_id)}">'
-                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<input type="hidden" name="action" value="reset">'
-                '<button class="button button--quiet button--xs" type="submit">恢复默认</button>'
-                "</form>"
+            reset_button = (
+                '<button class="button button--quiet" type="submit" name="action" value="reset">恢复默认</button>'
                 if doc.rule_id in inventory.seed_filter_ids
                 else ""
+            )
+            config_action = action_dialog(
+                f"rag-filter-config-{len(rows)}", "配置",
+                '<form method="post" action="/dashboard/admin/rag/filters/edit" class="rag-panel-actions">'
+                f'<input type="hidden" name="rule_id" value="{_esc(doc.rule_id)}">'
+                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                f'<button class="button" type="submit" name="action" value="toggle">{toggle_label}</button>'
+                f"{reset_button}</form>",
+                title=f"配置过滤规则：{doc.title}",
             )
             delete_form = (
                 '<details class="rag-delete-confirm">'
@@ -4463,8 +4560,7 @@ def render_admin_rag_page(
                     clause_bits.append(f"强覆盖 {len(doc.override_patterns)}")
                 clause_summary = " · ".join(clause_bits) or "无匹配项"
             notes_html = f'<p class="rag-preview-text">{_esc(doc.notes)}</p>' if doc.notes else ""
-            rows.append(
-                '<article class="rag-doc-row">'
+            row_body = (
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 f'<span class="rag-tier-tag rag-tier-tag--filter">P{doc.priority}</span>'
@@ -4476,7 +4572,7 @@ def render_admin_rag_page(
                 "</div>"
                 '<div class="rag-row-actions">'
                 f'<span class="rag-tab-count">{_esc(clause_summary)}</span>'
-                f"{edit_btn}{toggle_form}{reset_form}{delete_form}"
+                f"{edit_btn}{config_action}{delete_form}"
                 "</div>"
                 "</div>"
                 f"{notes_html}"
@@ -4495,12 +4591,16 @@ def render_admin_rag_page(
                         ),
                     )
                 )
-                + "</article>"
             )
-        tester_html = _render_filter_tester_panel(
-            sample_text=filter_test_sample,
-            test_result=filter_test_result,
-            return_tab=tab,
+            rows.append(_render_rag_row(doc.title, doc.rule_id, row_body))
+        tester_action = action_dialog(
+            "rag-filter-test", "试测分流",
+            _render_filter_tester_panel(
+                sample_text=filter_test_sample,
+                test_result=filter_test_result,
+                return_tab=tab,
+            ),
+            opened=filter_test_result is not None,
         )
         list_html = (
             f'<div class="rag-doc-list">{"".join(rows)}</div>'
@@ -4514,11 +4614,9 @@ def render_admin_rag_page(
             '<h2 id="rag-filters-title">消息过滤与安全分流规则</h2>'
             "</div>"
             '<div class="rag-panel-actions">'
-            f'<a class="button button--xs" href="/dashboard/admin/rag/filters/edit?mode=create&tab={_esc(tab)}">+ 新建过滤规则</a>'
-            "</div>"
-            "</div>"
-            f"{tester_html}{list_html}"
-            "</section>"
+            f"{tester_action}"
+            + _render_create_action("filters", "新建过滤规则", f"/dashboard/admin/rag/filters/edit?mode=create&tab={tab}")
+            + f"</div></div>{list_html}</section>"
         )
 
     if tab in {"all", "prompts"}:
@@ -4541,12 +4639,15 @@ def render_admin_rag_page(
             )
             edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>'
             reset_form = (
-                '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/prompts/edit">'
-                f'<input type="hidden" name="prompt_id" value="{_esc(doc.prompt_id)}">'
-                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<input type="hidden" name="action" value="reset">'
-                '<button class="button button--quiet button--xs" type="submit">恢复默认</button>'
-                "</form>"
+                action_dialog(
+                    f"rag-prompt-reset-{len(rows)}", "恢复默认",
+                    '<form method="post" action="/dashboard/admin/rag/prompts/edit">'
+                    f'<input type="hidden" name="prompt_id" value="{_esc(doc.prompt_id)}">'
+                    f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                    '<button class="button" type="submit" name="action" value="reset">确认恢复默认</button>'
+                    "</form>",
+                    title=f"恢复默认提示词：{doc.title}",
+                )
                 if (not doc.is_custom and doc.is_modified_from_default)
                 else ""
             )
@@ -4569,8 +4670,7 @@ def render_admin_rag_page(
                 if doc.description
                 else ""
             )
-            rows.append(
-                '<article class="rag-doc-row">'
+            row_body = (
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 f"{kind_tag}{mod_badge}{disabled_badge}"
@@ -4599,8 +4699,8 @@ def render_admin_rag_page(
                         ),
                     )
                 )
-                + "</article>"
             )
+            rows.append(_render_rag_row(doc.title, doc.prompt_id, row_body))
         body_html = (
             f'<div class="rag-doc-list">{"".join(rows)}</div>'
             if rows
@@ -4613,11 +4713,8 @@ def render_admin_rag_page(
             '<h2 id="rag-prompts-title">LLM 提示词</h2>'
             "</div>"
             '<div class="rag-panel-actions">'
-            f'<a class="button button--xs" href="/dashboard/admin/rag/prompts/edit?mode=create&tab={_esc(tab)}">+ 新建提示词</a>'
-            "</div>"
-            "</div>"
-            f"{body_html}"
-            "</section>"
+            + _render_create_action("prompts", "新建提示词", f"/dashboard/admin/rag/prompts/edit?mode=create&tab={tab}")
+            + f"</div></div>{body_html}</section>"
         )
 
     if tab in {"all", "policies"}:
@@ -4640,12 +4737,15 @@ def render_admin_rag_page(
             )
             edit_btn = f'<a class="button button--xs" href="{edit_href}">编辑</a>'
             reset_form = (
-                '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/policies/edit">'
-                f'<input type="hidden" name="policy_id" value="{_esc(doc.policy_id)}">'
-                f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-                '<input type="hidden" name="action" value="reset">'
-                '<button class="button button--quiet button--xs" type="submit">恢复默认</button>'
-                "</form>"
+                action_dialog(
+                    f"rag-policy-reset-{len(rows)}", "恢复默认",
+                    '<form method="post" action="/dashboard/admin/rag/policies/edit">'
+                    f'<input type="hidden" name="policy_id" value="{_esc(doc.policy_id)}">'
+                    f'<input type="hidden" name="tab" value="{_esc(tab)}">'
+                    '<button class="button" type="submit" name="action" value="reset">确认恢复默认</button>'
+                    "</form>",
+                    title=f"恢复默认策略：{doc.title}",
+                )
                 if (not doc.is_custom and doc.is_modified_from_default)
                 else ""
             )
@@ -4668,8 +4768,7 @@ def render_admin_rag_page(
                 else ""
             )
             preview_text = " ".join((doc.notes or summary_text).split())
-            rows.append(
-                '<article class="rag-doc-row">'
+            row_body = (
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
                 f"{kind_tag}{mod_badge}{disabled_badge}"
@@ -4698,8 +4797,8 @@ def render_admin_rag_page(
                         ),
                     )
                 )
-                + "</article>"
             )
+            rows.append(_render_rag_row(doc.title, doc.policy_id, row_body))
         body_html = (
             f'<div class="rag-doc-list">{"".join(rows)}</div>'
             if rows
@@ -4712,11 +4811,8 @@ def render_admin_rag_page(
             '<h2 id="rag-policies-title">策略规则与站点品牌</h2>'
             "</div>"
             '<div class="rag-panel-actions">'
-            f'<a class="button button--xs" href="/dashboard/admin/rag/policies/edit?mode=create&tab={_esc(tab)}">+ 新建策略</a>'
-            "</div>"
-            "</div>"
-            f"{body_html}"
-            "</section>"
+            + _render_create_action("policies", "新建策略", f"/dashboard/admin/rag/policies/edit?mode=create&tab={tab}")
+            + f"</div></div>{body_html}</section>"
         )
 
     if tab in {"all", "background"}:
@@ -4763,11 +4859,9 @@ def render_admin_rag_page(
                 if writable
                 else ""
             )
-            rows.append(
-                '<article class="rag-doc-row">'
+            row_body = (
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
-                f"{dyn_check}"
                 '<span class="rag-tier-tag">9. 背景资料</span>'
                 f"{dyn_pill}"
                 f"{err_badge}"
@@ -4796,8 +4890,8 @@ def render_admin_rag_page(
                         ),
                     )
                 )
-                + "</article>"
             )
+            rows.append(_render_rag_row(doc.title, doc.file_name, row_body, checkbox=dyn_check))
         bg_batch_bar = (
             '<div class="rag-batch-bar">'
             '<label class="rag-check-label">'
@@ -4841,11 +4935,8 @@ def render_admin_rag_page(
             '<h2 id="rag-bg-title">9. 背景参考资料</h2>'
             "</div>"
             '<div class="rag-panel-actions">'
-            f'<a class="button button--xs" href="/dashboard/admin/rag/corpus/edit?mode=create&prefix=9&tab={_esc(tab)}">+ 新建 9. 背景</a>'
-            "</div>"
-            "</div>"
-            f"{body_html}"
-            "</section>"
+            + _render_create_action("background", "新建 9. 背景", f"/dashboard/admin/rag/corpus/edit?mode=create&prefix=9&tab={tab}")
+            + f"</div></div>{body_html}</section>"
         )
 
     if tab in {"all", "staged"}:
@@ -4895,11 +4986,13 @@ def render_admin_rag_page(
                 if (doc.raw_markdown or not doc.parse_error)
                 else ""
             )
-            rows.append(
-                '<article class="rag-doc-row">'
+            check = (
+                '<input class="rag-staged-check rag-batch-check" type="checkbox" form="rag-staged-batch-form" '
+                f'name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
+            )
+            row_body = (
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
-                f'<input class="rag-staged-check rag-batch-check" type="checkbox" form="rag-staged-batch-form" name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
                 '<span class="rag-tier-tag rag-tier-tag--staged">暂存文档</span>'
                 f"{err_badge}"
                 f'<h3 class="rag-doc-title">{_esc(doc.title)}</h3>'
@@ -4930,8 +5023,8 @@ def render_admin_rag_page(
                         ),
                     )
                 )
-                + "</article>"
             )
+            rows.append(_render_rag_row(doc.title, doc.file_name, row_body, checkbox=check))
         batch_bar = (
             '<div class="rag-batch-bar">'
             '<label class="rag-check-label">'
@@ -4973,7 +5066,7 @@ def render_admin_rag_page(
         body_html = (
             f'{batch_bar}<div class="rag-doc-list">{"".join(rows)}</div>'
             if rows
-            else '<p class="rag-empty">暂存区暂无文档，可通过上方表单上传 .md 文件。</p>'
+            else '<p class="rag-empty">暂存区暂无文档，可通过「上传或导入资产」添加 .md 文件。</p>'
         )
         sections.append(
             '<section class="panel panel--span-12" aria-labelledby="rag-staged-title" data-rag-batch-scope="staged">'
@@ -4992,7 +5085,6 @@ def render_admin_rag_page(
         + load_warn_banner
         + kpi_strip
         + pipeline_bar
-        + upload_panel
         + toolbar
         + f'<div class="dashboard-grid">{"".join(sections)}</div>'
     )
@@ -5098,14 +5190,13 @@ def render_staged_markdown_editor_page(
         )
 
     editor_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="rag-editor-title">'
+        '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
         f'<a class="rag-editor-back" href="{back_href}">← 返回 RAG 文档库</a>'
         f'<code class="rag-file-code" title="{_esc(filename)}">{_esc(filename)}</code>'
         "</div>"
         '<div class="panel-head">'
         "<div>"
-        '<h2 id="rag-editor-title">编辑暂存 Markdown</h2>'
         '<p class="panel-note">保存前强制校验：首行须为 YAML Frontmatter（<code>--- ... ---</code>）且含非空 <code>title</code>；<code>source</code> 若填写须为合法 http/https 链接；正文非空、代码块围栏闭合且总大小 ≤ 512 KiB。</p>'
         "</div>"
         "</div>"
@@ -5116,9 +5207,9 @@ def render_staged_markdown_editor_page(
         f'<textarea id="rag-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="Markdown 正文内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
-        "</section>"
+        "</div>"
     )
-    return f'<div class="dashboard-grid">{editor_panel}{preview_section}</div>'
+    return _render_rag_editor_page(editor_panel + preview_section, title="编辑暂存 Markdown", back_href=back_href)
 
 
 def render_preset_markdown_editor_page(
@@ -5232,7 +5323,7 @@ def render_preset_markdown_editor_page(
         else ""
     )
     editor_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="rag-preset-editor-title">'
+        '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
         f'<a class="rag-editor-back" href="{back_href}">← 返回固定答案卡片</a>'
         f"{id_badge}"
@@ -5241,7 +5332,6 @@ def render_preset_markdown_editor_page(
         "</div>"
         '<div class="panel-head">'
         "<div>"
-        f'<h2 id="rag-preset-editor-title">{_esc(heading_title)}</h2>'
         '<p class="panel-note">保存前强制校验：首行须为 YAML Frontmatter（<code>--- ... ---</code>），包含合法 <code>id</code>、单行 <code>title</code>、无冲突且非单字的 <code>aliases</code> 列表与清晰 <code>applicability</code>；保存时同步执行隐私脱敏（含一次性个案措辞）与 1800 UTF-8 字节上限检查。</p>'
         "</div>"
         "</div>"
@@ -5253,9 +5343,9 @@ def render_preset_markdown_editor_page(
         f'<textarea id="rag-preset-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="固定答案卡片 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
-        "</section>"
+        "</div>"
     )
-    return f'<div class="dashboard-grid">{editor_panel}</div>'
+    return _render_rag_editor_page(editor_panel, title=heading_title, back_href=back_href, create=is_create)
 
 
 def render_corpus_markdown_editor_page(
@@ -5386,15 +5476,15 @@ def render_corpus_markdown_editor_page(
         if is_create
         else f"编辑语料文档：{filename}"
     )
+    textarea_id = f"rag-corpus-md-editor-{norm_prefix}" if is_create else "rag-corpus-md-editor"
     editor_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="rag-corpus-editor-title">'
+        '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
         f'<a class="rag-editor-back" href="{back_href}">← 返回知识与规则库</a>'
         + (f'<code class="rag-file-code" title="{_esc(filename)}">{_esc(filename)}</code>' if filename else "")
         + "</div>"
         '<div class="panel-head">'
         "<div>"
-        f'<h2 id="rag-corpus-editor-title">{_esc(heading)}</h2>'
         '<p class="panel-note">首行须为 YAML Frontmatter（<code>--- ... ---</code>）且含非空 <code>title</code>；正文非空、禁止危险 HTML 标签；保存 <code>0.*</code> 文档后自动重建并热重载线上向量索引。</p>'
         "</div>"
         "</div>"
@@ -5403,12 +5493,12 @@ def render_corpus_markdown_editor_page(
         f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
         f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
         f"{create_fields_html}"
-        f'<textarea id="rag-corpus-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="语料 Markdown 内容">{_esc(markdown_content)}</textarea>'
+        f'<textarea id="{textarea_id}" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="语料 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
-        "</section>"
+        "</div>"
     )
-    return f'<div class="dashboard-grid">{editor_panel}{preview_section}</div>'
+    return _render_rag_editor_page(editor_panel + preview_section, title=heading, back_href=back_href, create=is_create)
 
 
 def render_template_markdown_editor_page(
@@ -5481,13 +5571,13 @@ def render_template_markdown_editor_page(
 
     reset_block = ""
     if is_system and template is not None and template.is_modified_from_default:
-        reset_block = (
-            '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/templates/edit">'
+        reset_block = action_dialog(
+            "rag-editor-template-reset", "恢复系统默认文案",
+            '<form method="post" action="/dashboard/admin/rag/templates/edit">'
             f'<input type="hidden" name="template_id" value="{_esc(tpl_id)}">'
             f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
-            '<input type="hidden" name="action" value="reset">'
-            '<button class="button button--quiet button--xs" type="submit">恢复系统默认文案</button>'
-            "</form>"
+            '<button class="button" type="submit" name="action" value="reset">确认恢复默认</button>'
+            "</form>",
         )
 
     role_badge = (
@@ -5497,7 +5587,7 @@ def render_template_markdown_editor_page(
     )
     heading = "新建自定义固定模板" if is_create else f"编辑固定模板：{template.title}"
     editor_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="rag-template-editor-title">'
+        '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
         f'<a class="rag-editor-back" href="{back_href}">← 返回固定回复模板</a>'
         f"{role_badge}"
@@ -5506,7 +5596,6 @@ def render_template_markdown_editor_page(
         + "</div>"
         '<div class="panel-head">'
         "<div>"
-        f'<h2 id="rag-template-editor-title">{_esc(heading)}</h2>'
         f'<p class="panel-note">首行须为 YAML Frontmatter（包含 <code>id</code>、<code>title</code>、<code>slot</code>、<code>enabled</code>）；正文须非空、禁止危险 HTML 标签且不超过 {body_limit} UTF-8 字节。</p>'
         "</div>"
         "</div>"
@@ -5518,9 +5607,9 @@ def render_template_markdown_editor_page(
         f'<textarea id="rag-template-md-editor" class="rag-editor-textarea" name="markdown_content" rows="20" spellcheck="false" required aria-label="固定模板 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
-        "</section>"
+        "</div>"
     )
-    return f'<div class="dashboard-grid">{editor_panel}</div>'
+    return _render_rag_editor_page(editor_panel, title=heading, back_href=back_href, create=is_create)
 
 
 def render_filter_rule_editor_page(
@@ -5619,12 +5708,14 @@ def render_filter_rule_editor_page(
     )
 
     reset_block = (
-        '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/filters/edit">'
-        f'<input type="hidden" name="rule_id" value="{_esc(rule_id_val)}">'
-        f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
-        '<input type="hidden" name="action" value="reset">'
-        '<button class="button button--quiet button--xs" type="submit">恢复默认规则</button>'
-        "</form>"
+        action_dialog(
+            "rag-editor-filter-reset", "恢复默认规则",
+            '<form method="post" action="/dashboard/admin/rag/filters/edit">'
+            f'<input type="hidden" name="rule_id" value="{_esc(rule_id_val)}">'
+            f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+            '<button class="button" type="submit" name="action" value="reset">确认恢复默认</button>'
+            "</form>",
+        )
         if (not is_create and is_seed_rule)
         else ""
     )
@@ -5639,7 +5730,7 @@ def render_filter_rule_editor_page(
     )
 
     editor_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="rag-filter-editor-title">'
+        '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
         f'<a class="rag-editor-back" href="{back_href}">← 返回消息过滤规则</a>'
         + (f'<code class="rag-file-code" title="{_esc(rule_id_val)}">{_esc(rule_id_val)}</code>' if rule_id_val else "")
@@ -5647,7 +5738,6 @@ def render_filter_rule_editor_page(
         + "</div>"
         '<div class="panel-head">'
         "<div>"
-        f'<h2 id="rag-filter-editor-title">{_esc(heading)}</h2>'
         '<p class="panel-note">支持分类：<code>emergency</code> / <code>feedback</code> / <code>greeting</code> / <code>invalid</code> / <code>closing_ack</code> / <code>wechat_placeholder</code> / <code>same_case_fallback</code>。严格禁用未限定通配符（<code>.*</code> / <code>.+</code>）与嵌套量词以防 ReDoS；高风险规则保存前自动执行 <code>评测题库</code> 回归校验。</p>'
         "</div>"
         "</div>"
@@ -5661,9 +5751,9 @@ def render_filter_rule_editor_page(
         f"{skip_reg_html}"
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
-        "</section>"
+        "</div>"
     )
-    return f'<div class="dashboard-grid">{editor_panel}</div>'
+    return _render_rag_editor_page(editor_panel, title=heading, back_href=back_href, create=is_create)
 
 
 def _render_asset_validation_box(
@@ -5757,13 +5847,13 @@ def render_prompt_markdown_editor_page(
 
     reset_block = ""
     if is_system and prompt is not None and prompt.is_modified_from_default:
-        reset_block = (
-            '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/prompts/edit">'
+        reset_block = action_dialog(
+            "rag-editor-prompt-reset", "恢复系统默认提示词",
+            '<form method="post" action="/dashboard/admin/rag/prompts/edit">'
             f'<input type="hidden" name="prompt_id" value="{_esc(prompt_id_val)}">'
             f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
-            '<input type="hidden" name="action" value="reset">'
-            '<button class="button button--quiet button--xs" type="submit">恢复系统默认提示词</button>'
-            "</form>"
+            '<button class="button" type="submit" name="action" value="reset">确认恢复默认</button>'
+            "</form>",
         )
 
     role_badge = (
@@ -5779,7 +5869,7 @@ def render_prompt_markdown_editor_page(
         placeholder_hint = f" 当前系统槽位必需保留占位符：{ph}。"
 
     editor_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="rag-prompt-editor-title">'
+        '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
         f'<a class="rag-editor-back" href="{back_href}">← 返回 LLM 提示词</a>'
         f"{role_badge}"
@@ -5788,7 +5878,6 @@ def render_prompt_markdown_editor_page(
         + "</div>"
         '<div class="panel-head">'
         "<div>"
-        f'<h2 id="rag-prompt-editor-title">{_esc(heading)}</h2>'
         f'<p class="panel-note">首行须为 YAML Frontmatter（含 <code>id</code>、<code>title</code>、<code>slot</code>、<code>enabled</code>）；正文非空（≤ {MAX_PROMPT_BODY_CHARS:,} 字）、禁止危险 HTML 标签；系统必需槽位会校验必需占位符与 <code>tier1_decision</code> 路由/工单键完整性。{placeholder_hint}</p>'
         "</div>"
         "</div>"
@@ -5800,9 +5889,9 @@ def render_prompt_markdown_editor_page(
         f'<textarea id="rag-prompt-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="LLM 提示词 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
-        "</section>"
+        "</div>"
     )
-    return f'<div class="dashboard-grid">{editor_panel}</div>'
+    return _render_rag_editor_page(editor_panel, title=heading, back_href=back_href, create=is_create)
 
 
 def render_policy_markdown_editor_page(
@@ -5857,13 +5946,13 @@ def render_policy_markdown_editor_page(
 
     reset_block = ""
     if is_system and policy is not None and policy.is_modified_from_default:
-        reset_block = (
-            '<form class="rag-inline-form" method="post" action="/dashboard/admin/rag/policies/edit">'
+        reset_block = action_dialog(
+            "rag-editor-policy-reset", "恢复系统默认策略",
+            '<form method="post" action="/dashboard/admin/rag/policies/edit">'
             f'<input type="hidden" name="policy_id" value="{_esc(policy_id_val)}">'
             f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
-            '<input type="hidden" name="action" value="reset">'
-            '<button class="button button--quiet button--xs" type="submit">恢复系统默认策略</button>'
-            "</form>"
+            '<button class="button" type="submit" name="action" value="reset">确认恢复默认</button>'
+            "</form>",
         )
 
     role_badge = (
@@ -5873,7 +5962,7 @@ def render_policy_markdown_editor_page(
     )
     heading = "新建自定义策略规则" if is_create else f"编辑策略规则：{policy.title}"
     editor_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="rag-policy-editor-title">'
+        '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
         f'<a class="rag-editor-back" href="{back_href}">← 返回策略规则</a>'
         f"{role_badge}"
@@ -5882,7 +5971,6 @@ def render_policy_markdown_editor_page(
         + "</div>"
         '<div class="panel-head">'
         "<div>"
-        f'<h2 id="rag-policy-editor-title">{_esc(heading)}</h2>'
         f'<p class="panel-note">首行须为 YAML Frontmatter（≤ {MAX_POLICY_FILE_BYTES // 1024} KiB）；系统策略自动校验数值边界、ReDoS 正则安全、合法邮箱/URL 及引用占位符（<code>{{source_url}}</code> / <code>{{section_title}}</code>）。</p>'
         "</div>"
         "</div>"
@@ -5894,6 +5982,6 @@ def render_policy_markdown_editor_page(
         f'<textarea id="rag-policy-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="策略规则 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
-        "</section>"
+        "</div>"
     )
-    return f'<div class="dashboard-grid">{editor_panel}</div>'
+    return _render_rag_editor_page(editor_panel, title=heading, back_href=back_href, create=is_create)

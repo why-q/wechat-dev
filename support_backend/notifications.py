@@ -962,6 +962,10 @@ NOTIFICATION_SCRIPT: Final[str] = (
         const list=next.querySelector('.sfb-list-panel');
         const tabs=next.querySelector('nav[aria-label="反馈状态筛选"]');
         if(!list || !tabs || !next.querySelector('.sfb-composer-panel'))return;
+        for(const item of panel.querySelectorAll('details.compact-item[open][id]')){
+          const refreshedItem=next.getElementById(item.id);
+          if(refreshedItem)refreshedItem.open=true;
+        }
         panel.replaceWith(list);
         document.querySelector('nav[aria-label="反馈状态筛选"]').replaceWith(tabs);
         feedbackRevision=revision;

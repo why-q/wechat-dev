@@ -12,6 +12,7 @@ from .auth import (
     DEPARTMENT_LABELS,
     PERMISSION_LABELS,
 )
+from .dashboard_controls import action_dialog, compact_item
 from .preset_workflow import MAX_REVISION_NOTE_CHARS, compute_preset_diff
 from .shared import escape_html, render_notice_html
 
@@ -375,14 +376,18 @@ def render_account_password_page(
     )
 
     if can_change_password:
-        body_html = (
+        retry = bool(notice and notice_kind == "error")
+        error_html = f'<div id="account-password-error">{notice_html}</div>' if retry else ""
+        retry_attrs = ' autofocus aria-describedby="account-password-error"' if retry else ""
+        form_html = (
+            f"{error_html}"
             '<p class="panel-note">密码需至少 6 位，不可全为空格且长度适中。修改成功后，当前账号在所有设备都将退出登录，需使用新密码重新登录。</p>'
             '<form class="account-pw-form" method="post" action="/dashboard/account/password">'
             f'<input type="text" name="username" value="{escape_html(clean_user)}" autocomplete="username" hidden aria-hidden="true" tabindex="-1">'
             '<div class="account-pw-fields">'
             "<label>当前密码"
             '<input class="form-control" type="password" name="current_password" required '
-            'autocomplete="current-password" placeholder="请输入当前密码">'
+            f'autocomplete="current-password" placeholder="请输入当前密码"{retry_attrs}>'
             "</label>"
             "<label>新密码（至少 6 位）"
             '<input class="form-control" type="password" name="new_password" minlength="6" required '
@@ -398,6 +403,10 @@ def render_account_password_page(
             "</div>"
             "</form>"
         )
+        dialog_html = action_dialog("account-password-edit", "修改密码", form_html, opened=retry)
+        body_html = f"<div>{dialog_html}</div>"
+        if retry:
+            notice_html = ""
     elif source == "env_admin" or is_admin:
         body_html = (
             '<p class="panel-note">'
@@ -536,7 +545,7 @@ def _render_active_presets_panel(active_presets: Sequence[Mapping[str, Any]]) ->
             "</section>"
         )
 
-    cards: list[str] = []
+    rows: list[str] = []
     for preset in active_presets:
         preset_id = str(preset["preset_id"])
         title = str(preset["title"] or preset_id or "未命名模板")
@@ -553,26 +562,19 @@ def _render_active_presets_panel(active_presets: Sequence[Mapping[str, Any]]) ->
             else ""
         )
         body = str(preset["body"] or "")
-        cards.append(
-            '<article class="draft-card preset-live-card">'
-            '<div class="draft-card-head">'
-            '<div class="draft-card-title-group">'
-            f"<h3>{escape_html(title)}</h3>"
-            f"<code>{escape_html(preset_id)}</code>"
-            f"{source_badge}"
-            "</div>"
-            "</div>"
-            f"{aliases_html}"
-            f"{app_html}"
-            '<details class="queue-details">'
-            "<summary>查看正文</summary>"
+        title_html = escape_html(title)
+        id_html = f"<code>{escape_html(preset_id)}</code>" if preset_id else ""
+        rows.append(compact_item(
+            f"<strong>{title_html}</strong> {id_html} {source_badge}",
+            '<div class="draft-card">'
+            f'<div class="draft-card-title-group"><h3>{title_html}</h3>{id_html}{source_badge}</div>'
+            f"{aliases_html}{app_html}"
             f'<pre class="preset-body-pre">{escape_html(body)}</pre>'
-            "</details>"
-            "</article>"
-        )
+            "</div>",
+        ))
     return (
         '<section class="panel panel--span-12" aria-labelledby="active-presets-title">'
-        f'{header}<div class="preset-list">{"".join(cards)}</div>'
+        f'{header}{"".join(rows)}'
         "</section>"
     )
 
@@ -667,8 +669,8 @@ def render_presets_review_page(
         )
         return f'{tabs_html}{notice_html}<div class="dashboard-grid">{empty_panel}</div>'
 
-    cards: list[str] = []
-    for draft in filtered:
+    rows: list[str] = []
+    for index, draft in enumerate(filtered):
         draft_id_raw = draft.get("draft_id", "")
         safe_did = escape_html(_safe_draft_id(draft_id_raw))
         title = str(draft.get("title") or "").strip()
@@ -711,12 +713,6 @@ def render_presets_review_page(
                 f'<div class="queue-thread"><strong>AI 生成说明：</strong>{escape_html(ai_note)}</div>'
             )
         source_body = "".join(source_parts) or '<p class="panel-note">无来源对话记录。</p>'
-        source_details = (
-            '<details class="queue-details">'
-            "<summary>查看来源问答与 AI 生成说明</summary>"
-            f"{source_body}"
-            "</details>"
-        )
 
         audit_html = _render_audit_box(ai_status, ai_reasons, ai_suggestion)
 
@@ -724,6 +720,7 @@ def render_presets_review_page(
         if mode == "merge" and target_preset_id and target_preset_id in active_by_id:
             diff_html = _render_merge_diff_box(active_by_id[target_preset_id], body)
 
+        edit_html = ""
         if tab == "draft":
             sel_create = " selected" if mode != "merge" else ""
             sel_merge = " selected" if mode == "merge" else ""
@@ -758,7 +755,7 @@ def render_presets_review_page(
                 )
 
             aliases_text = "\n".join(aliases)
-            body_section = (
+            form_html = (
                 f'<form class="draft-edit-form" method="post" action="/dashboard/presets/drafts/{safe_did}/save">'
                 '<div class="draft-form-grid">'
                 "<label>发布模式"
@@ -800,46 +797,51 @@ def render_presets_review_page(
                 "</div>"
                 "</form>"
             )
-        else:
-            meta_bits: list[str] = [f"模板编号：<code>{escape_html(preset_id)}</code>"]
-            if mode == "merge" and target_preset_id:
-                meta_bits.append(f"并入目标：<code>{escape_html(target_preset_id)}</code>")
-            if reviewed_by:
-                meta_bits.append(f"审核人：{escape_html(reviewed_by)}")
-            if published_at:
-                meta_bits.append(f"发布时间：{escape_html(published_at)}")
-            revision_note_html = (
-                f'<p class="preset-revision-note"><strong>修改补充说明：</strong>{escape_html(revision_note)}</p>'
-                if revision_note
-                else ""
-            )
-            body_section = (
-                '<div class="draft-readonly">'
-                f'<p class="panel-note">{" · ".join(meta_bits)}</p>'
-                f"{_render_alias_tags(aliases)}"
-                f'<p class="preset-applicability"><strong>适用条件：</strong>{escape_html(applicability)}</p>'
-                f"{revision_note_html}"
-                f'<pre class="preset-body-pre">{escape_html(body)}</pre>'
-                "</div>"
+            edit_html = action_dialog(
+                f"preset-draft-edit-{index}",
+                "编辑草稿",
+                form_html,
+                title=f"编辑草稿 · {title or '未命名草稿'}",
             )
 
-        cards.append(
-            '<article class="panel panel--span-12 draft-card">'
-            '<div class="draft-card-head">'
-            '<div class="draft-card-title-group">'
-            f'<span class="draft-id">#{escape_html(draft_id_raw)}</span>'
-            f'<h3>{escape_html(title or "未命名草稿")}</h3>'
-            f"{mode_badge}"
-            f"{ai_badge}"
+        meta_bits = [f"模板编号：<code>{escape_html(preset_id)}</code>"]
+        if mode == "merge" and target_preset_id:
+            meta_bits.append(f"并入目标：<code>{escape_html(target_preset_id)}</code>")
+        if reviewed_by:
+            meta_bits.append(f"审核人：{escape_html(reviewed_by)}")
+        if published_at:
+            meta_bits.append(f"发布时间：{escape_html(published_at)}")
+        revision_note_html = (
+            f'<p class="preset-revision-note"><strong>修改补充说明：</strong>{escape_html(revision_note)}</p>'
+            if revision_note
+            else ""
+        )
+        display_title = escape_html(title or "未命名草稿")
+        id_html = f'<span class="draft-id">#{escape_html(draft_id_raw)}</span>'
+        badges = f"{mode_badge} {ai_badge}"
+        rows.append(compact_item(
+            f"<strong>{display_title}</strong> {id_html} {badges}",
+            '<div class="draft-card">'
+            '<div class="draft-card-head"><div class="draft-card-title-group">'
+            f"{id_html}<h3>{display_title}</h3>{badges}"
             "</div>"
             f'<span class="queue-time">提交人：{escape_html(created_by)}'
             f'{f" · {escape_html(created_at)}" if created_at else ""}</span>'
             "</div>"
-            f"{source_details}"
-            f"{audit_html}"
-            f"{diff_html}"
-            f"{body_section}"
-            "</article>"
-        )
+            f"{f'<div>{edit_html}</div>' if edit_html else ''}"
+            f"{source_body}{audit_html}{diff_html}"
+            '<div class="draft-readonly">'
+            f'<p class="panel-note">{" · ".join(meta_bits)}</p>'
+            f"{_render_alias_tags(aliases)}"
+            f'<p class="preset-applicability"><strong>适用条件：</strong>{escape_html(applicability)}</p>'
+            f"{revision_note_html}"
+            f'<pre class="preset-body-pre">{escape_html(body)}</pre>'
+            "</div></div>",
+            key=f"preset-draft-{safe_did}" if safe_did else "",
+        ))
 
-    return f'{tabs_html}{notice_html}<div class="dashboard-grid">{"".join(cards)}</div>'
+    return (
+        f'{tabs_html}{notice_html}<div class="dashboard-grid">'
+        f'<section class="panel panel--span-12">{"".join(rows)}</section>'
+        "</div>"
+    )

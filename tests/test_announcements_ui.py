@@ -173,9 +173,9 @@ class AnnouncementsPageTests(unittest.TestCase):
         self.assertIn('href="/dashboard/announcements" aria-current="page">全部公告 <span class="view-tab-count">5</span></a>', html_out)
         self.assertIn('href="/dashboard/announcements?filter=pinned">置顶公告 <span class="view-tab-count">2</span></a>', html_out)
 
-        # Composer panel
-        self.assertIn('class="panel panel--span-12 ann-composer-panel"', html_out)
-        self.assertIn('<h2 id="ann-compose-title">发布新公告</h2>', html_out)
+        self.assertIn('aria-controls="announcement-create">发布新公告</button>', html_out)
+        self.assertRegex(html_out, r'<dialog [^>]*id="announcement-create"[^>]*>.*?action="/dashboard/admin/announcements/create"')
+        self.assertNotIn('data-auto-open', html_out)
         self.assertIn('action="/dashboard/admin/announcements/create"', html_out)
         self.assertIn('name="title" maxlength="120"', html_out)
         self.assertIn('name="content" rows="4" maxlength="4000"', html_out)
@@ -185,8 +185,8 @@ class AnnouncementsPageTests(unittest.TestCase):
         # Board panel & item states
         self.assertIn('<h2 id="ann-board-title">公告列表</h2>', html_out)
         self.assertIn("共 2 条", html_out)
-        self.assertIn('class="ann-item ann-item--pinned" id="announcement-10"', html_out)
-        self.assertIn('class="ann-item" id="announcement-11"', html_out)
+        for aid in (10, 11):
+            self.assertIn(f'id="announcement-{aid}"><summary>', html_out)
         self.assertIn('class="badge ochre ann-pin-badge"', html_out)
         self.assertIn('class="ann-pin-icon"', html_out)
         self.assertIn('<span class="badge teal">已修订重发 · 第 3 次发送</span>', html_out)
@@ -202,16 +202,14 @@ class AnnouncementsPageTests(unittest.TestCase):
         self.assertIn('<input type="hidden" name="is_pinned" value="1">', html_out)
         self.assertIn(">置顶公告</button>", html_out)
 
-        # Inline edit & resend drawer
-        self.assertIn('class="queue-details ann-edit-details"', html_out)
-        self.assertIn("<summary>编辑并重发</summary>", html_out)
+        self.assertIn('aria-controls="announcement-edit-10">编辑并重发</button>', html_out)
         self.assertIn('action="/dashboard/admin/announcements/10/edit"', html_out)
         self.assertIn('name="submit_action" value="resend">保存并重新发送</button>', html_out)
         self.assertIn('name="submit_action" value="save">仅保存修改</button>', html_out)
         self.assertIn('name="is_pinned" value="1" checked', html_out)
 
-        # Two-step delete popover
-        self.assertIn('class="trash-confirm ann-delete-details"', html_out)
+        # Two-step delete confirmation
+        self.assertIn('aria-controls="announcement-delete-10"', html_out)
         self.assertIn('action="/dashboard/admin/announcements/10/delete"', html_out)
         self.assertIn('<input type="hidden" name="confirm" value="yes">', html_out)
         self.assertIn("确认删除此公告？", html_out)
@@ -1667,7 +1665,7 @@ class AnnouncementsCssCraftTests(unittest.TestCase):
         self.assertNotIn("pinned-board-strip", css_text)
         self.assertIn("html.theme-switching .ann-bell-btn", css_text)
         self.assertIn("html.theme-switching .ann-modal-dialog", css_text)
-        self.assertIn("html.theme-switching .ann-item", css_text)
+        self.assertIn("html.theme-switching .compact-item", css_text)
 
         marker = "Bulletin Board (Announcements)"
         self.assertIn(marker, css_text)
@@ -1692,7 +1690,7 @@ class AnnouncementsCssCraftTests(unittest.TestCase):
         self.assertIn(".ann-item-title", ann_css)
         self.assertIn("font-family: var(--font-sans);", ann_css)
         # Target ring & responsive breakpoints present
-        self.assertIn(".ann-item:target", ann_css)
+        self.assertIn(".ann-list .compact-item:target", ann_css)
         self.assertIn("@media (min-width: 901px)", ann_css)
         self.assertIn("@media (max-width: 900px)", ann_css)
         self.assertIn("@media (max-width: 640px)", ann_css)

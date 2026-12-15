@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Sequence
 
+from .dashboard_controls import action_dialog, compact_item
 from .shared import escape_html
 
 
@@ -878,7 +879,7 @@ def _render_alert_rows(alerts: Sequence[Any]) -> str:
             or ""
         )
         time_hm = _extract_hm(raw_time) or "--:--"
-        iso_dt = str(raw.get("datetime") or raw.get("created_at_utc8") or raw.get("created_at") or "").strip()
+        iso_dt = str(raw.get("datetime") or raw.get("time_iso") or raw.get("created_at_utc8") or raw.get("created_at") or "").strip()
 
         kind = str(raw.get("kind") or raw.get("type") or "").strip().lower()
         default_label, default_cls = _ALERT_KIND_DEFAULTS.get(kind, ("异常", "muted"))
@@ -894,15 +895,14 @@ def _render_alert_rows(alerts: Sequence[Any]) -> str:
         else:
             badge_cls = default_cls
 
-        text = str(raw.get("text") or raw.get("summary") or raw.get("message") or raw.get("detail") or "")
-        dt_attr = f' datetime="{_escape(iso_dt)}"' if iso_dt else ""
-        rows.append(
-            '<li class="alert-row">'
-            f"<time{dt_attr}>{_escape(time_hm)}</time>"
-            f'<span class="badge {badge_cls}">{_escape(badge_label)}</span>'
-            f'<span class="alert-text">{_escape(text)}</span>'
-            "</li>"
-        )
+        text = _escape(str(raw.get("text") or raw.get("summary") or raw.get("message") or raw.get("detail") or ""))
+        badge = f'<span class="badge {badge_cls}">{_escape(badge_label)}</span>'
+        timestamp = f' datetime="{_escape(iso_dt)}"' if iso_dt else ""
+        summary = f"<time{timestamp}>{_escape(time_hm)}</time> {badge} {text}"
+        body = f'<p class="alert-text">{text}</p>'
+        if iso_dt:
+            body += f'<p class="case-meta"><time{timestamp}>{_escape(iso_dt)}</time></p>'
+        rows.append(f"<li>{compact_item(summary, body)}</li>")
     if not rows:
         return '<p class="panel-note">暂无记录</p>'
     return f'<ol class="alert-list">{"".join(rows)}</ol>'
@@ -964,7 +964,7 @@ def render_triage_audit_panel(
     *,
     learned_targets: Sequence[tuple[str, str]] = (),
 ) -> str:
-    """Render aligned triage routing audit table with inline diagnostic & correction drawers."""
+    """Render compact triage runs with expandable diagnostics and correction actions."""
     rows_clean = [row for row in recent_triage_runs if isinstance(row, Mapping)]
     if not rows_clean:
         header = (
@@ -980,17 +980,6 @@ def render_triage_audit_panel(
             f'{header}<p class="panel-note">暂无分诊记录。</p>'
             "</section>"
         )
-
-    table_head = (
-        '<div class="triage-head" aria-hidden="true">'
-        "<span>时间</span>"
-        "<span>分诊路径</span>"
-        "<span>读者问题 / 命中摘要</span>"
-        "<span>决策模型</span>"
-        "<span>耗时</span>"
-        "<span>工单 / 编号</span>"
-        "</div>"
-    )
 
     items: list[str] = []
     abnormal_count = 0
@@ -1029,19 +1018,10 @@ def render_triage_audit_panel(
         if not meta_parts and stage_path:
             meta_parts.append(stage_path)
 
-        decision_cell = "—"
-        decision_code = "—"
-        if decision_route:
-            route_label = _DECISION_ROUTE_LABELS.get(decision_route.lower(), decision_route)
-            conf = row.get("decision_confidence")
-            decision_cell = route_label
-            decision_code = decision_route
-            if conf is not None:
-                try:
-                    decision_cell = f"{route_label} · {float(conf):.2f}"
-                    decision_code = f"{decision_route} · {float(conf):.2f}"
-                except (TypeError, ValueError):
-                    pass
+        decision_label = _DECISION_ROUTE_LABELS.get(decision_route.lower(), decision_route)
+        conf = _safe_float(row.get("decision_confidence"), default=-1)
+        if conf >= 0:
+            decision_label = f"{decision_label} · {conf:.2f}"
 
         dur_ms = row.get("decision_duration_ms")
         dur_text = "—"
@@ -1065,16 +1045,20 @@ def render_triage_audit_panel(
         fb = row.get("audit_feedback") if isinstance(row.get("audit_feedback"), Mapping) else None
         fb_route = str(fb.get("expected_route") or "").strip() if fb else ""
         fb_note = str(fb.get("note") or "").strip() if fb else ""
-        fb_badge = (
-            f'<span class="badge good" title="已标注纠偏：{_escape(_TRIAGE_FEEDBACK_LABELS.get(fb_route, fb_route))}">已标注</span>'
-            if fb_route
-            else ""
-        )
+        fb_label = _escape(_TRIAGE_FEEDBACK_LABELS.get(fb_route, fb_route))
+        fb_badge = f'<span class="badge good" title="已标注纠偏：{fb_label}">已标注</span>' if fb_route else ""
 
-        # Expanded diagnostic details
-        diag_facts: list[str] = [f"<span>路径码：<code>{_escape(stage_path or '—')}</code></span>"]
+        diag_facts = [
+            f"<span>分诊 #{run_id}</span>",
+            f"<span>时间：{_escape(time_utc8)}</span>",
+            f"<span>分诊路径：{_escape(stage_label)} <code>{_escape(stage_path or '—')}</code></span>",
+        ]
         if decision_route:
-            diag_facts.append(f"<span>决策路由：<code>{_escape(decision_code)}</code></span>")
+            diag_facts.append(f"<span>决策路由：{_escape(decision_label)} <code>{_escape(decision_route)}</code></span>")
+        if dur_text != "—":
+            diag_facts.append(f"<span>耗时：{dur_text}</span>")
+        if case_html:
+            diag_facts.append(case_html)
         if decision_preset_id:
             diag_facts.append(f"<span>模型建议预设：<code>{_escape(decision_preset_id)}</code></span>")
         if preset_id:
@@ -1087,6 +1071,10 @@ def render_triage_audit_panel(
             diag_facts.append(f"<span>反馈看板：<code>#{int(fb_record_id)}</code></span>")
         if clarified:
             diag_facts.append("<span>状态：已使用过澄清额度</span>")
+        if fb_route:
+            diag_facts.append(f"<span>已标注纠偏：{fb_label}</span>")
+        if fb_note:
+            diag_facts.append(f"<span>纠偏备注：{_escape(fb_note)}</span>")
 
         opt_html = []
         for val, lbl in _TRIAGE_FEEDBACK_OPTIONS:
@@ -1094,17 +1082,23 @@ def render_triage_audit_panel(
             opt_html.append(f'<option value="{_escape(val)}"{sel}>{_escape(lbl)}</option>')
 
         to_feedback_btn = (
-            f'<form method="post" action="/dashboard/admin/triage/{run_id}/to-feedback">'
-            '<button class="button button--quiet button--xs" type="submit">转入意见反馈</button>'
-            "</form>"
-            if (reader_text and not has_fb_record)
+            action_dialog(
+                f"triage-{run_id}-to-feedback", "转入意见反馈",
+                f'<form method="post" action="/dashboard/admin/triage/{run_id}/to-feedback">'
+                '<button class="button button--xs" type="submit">确认转入意见反馈</button></form>',
+                title=f"分诊 #{run_id} · 转入意见反馈",
+            )
+            if reader_text and not has_fb_record
             else ""
         )
         to_staff_btn = (
-            f'<form method="post" action="/dashboard/admin/triage/{run_id}/to-staff">'
-            '<button class="button button--quiet button--xs" type="submit">补建人工工单</button>'
-            "</form>"
-            if (reader_text and not has_case)
+            action_dialog(
+                f"triage-{run_id}-to-staff", "补建人工工单",
+                f'<form method="post" action="/dashboard/admin/triage/{run_id}/to-staff">'
+                '<button class="button button--xs" type="submit">确认补建人工工单</button></form>',
+                title=f"分诊 #{run_id} · 补建人工工单",
+            )
+            if reader_text and not has_case
             else ""
         )
         inbox_link = (
@@ -1113,11 +1107,14 @@ def render_triage_audit_panel(
             else ""
         )
         draft_btn = (
-            f'<form method="post" action="/dashboard/admin/triage/{run_id}/draft-preset" '
-            'data-pending-immediate="1" data-pending-title="正在调用 AI 生成模板草稿" '
-            'data-pending-desc="正在分析分诊记录并自动提炼 1.* 标准模板草稿，通常需要数秒，请稍候…">'
-            '<button class="button button--quiet button--xs" type="submit">沉淀为 1. 标准模板草稿</button>'
-            "</form>"
+            action_dialog(
+                f"triage-{run_id}-draft-preset", "沉淀为 1. 标准模板草稿",
+                f'<form method="post" action="/dashboard/admin/triage/{run_id}/draft-preset" '
+                'data-pending-immediate="1" data-pending-title="正在调用 AI 生成模板草稿" '
+                'data-pending-desc="正在分析分诊记录并自动提炼 1.* 标准模板草稿，通常需要数秒，请稍候…">'
+                '<button class="button button--xs" type="submit">确认生成草稿</button></form>',
+                title=f"分诊 #{run_id} · 沉淀为 1. 标准模板草稿",
+            )
             if reader_text
             else ""
         )
@@ -1126,25 +1123,37 @@ def render_triage_audit_panel(
             if has_case
             else ""
         )
-        learn_drawer = ""
+        learn_button = ""
         if reader_text and learned_targets:
             target_opts = "".join(
                 f'<option value="{_escape(tk)}">{_escape(tl)}</option>'
                 for tk, tl in learned_targets
             )
             prefill_phrase = " ".join(reader_text.split())[:32]
-            learn_drawer = (
-                '<details class="triage-learn-details">'
-                '<summary class="button button--quiet button--xs">沉淀为快捷触发词</summary>'
-                f'<form class="triage-learn-form" method="post" action="/dashboard/admin/triage/{run_id}/learn-rule">'
+            learn_button = action_dialog(
+                f"triage-{run_id}-learn-rule", "沉淀为快捷触发词",
+                f'<form method="post" action="/dashboard/admin/triage/{run_id}/learn-rule">'
+                '<label>触发词原文 '
                 f'<input class="form-control" type="text" name="pattern" value="{_escape(prefill_phrase)}" '
-                'maxlength="40" required aria-label="触发词原文" placeholder="输入 2–18 字精确整句">'
-                f'<select class="form-control" name="target" aria-label="目标模板或路由">{target_opts}</select>'
-                '<button class="button button--xs" type="submit">确认沉淀</button>'
+                'maxlength="40" required placeholder="输入 2–18 字精确整句"></label>'
+                '<label>目标模板或路由 '
+                f'<select class="form-control" name="target">{target_opts}</select></label>'
                 '<p class="panel-note">限 2–18 字精确整句（过安全护栏后立即热生效）；长句/口语建议请通过评测集回归优化。</p>'
-                "</form>"
-                "</details>"
+                '<button class="button button--xs" type="submit">确认沉淀</button></form>',
+                title=f"分诊 #{run_id} · 沉淀为快捷触发词",
             )
+
+        correction_button = action_dialog(
+            f"triage-{run_id}-feedback", "纠偏标注",
+            f'<form method="post" action="/dashboard/admin/triage/{run_id}/feedback">'
+            '<label>期望路由 <select class="form-control" name="expected_route">'
+            f'{"".join(opt_html)}</select></label>'
+            '<label>备注（选填） '
+            f'<input class="form-control" type="text" name="note" value="{_escape(fb_note)}" maxlength="500" '
+            'placeholder="备注误判原因或期望改法（选填，入离线评测集）"></label>'
+            '<button class="button button--xs" type="submit">保存纠偏标注</button></form>',
+            title=f"分诊 #{run_id} · 纠偏标注",
+        )
 
         detail_body = (
             '<div class="triage-detail-body">'
@@ -1159,34 +1168,20 @@ def render_triage_audit_panel(
             "</div>"
             "</div>"
             f'<div class="triage-detail-facts">{"".join(diag_facts)}</div>'
-            '<div class="triage-correct-bar">'
-            f'<form class="triage-feedback-form" method="post" action="/dashboard/admin/triage/{run_id}/feedback">'
-            '<select class="form-control" name="expected_route" aria-label="期望路由">'
-            f'{"".join(opt_html)}'
-            "</select>"
-            f'<input class="form-control" type="text" name="note" value="{_escape(fb_note)}" maxlength="500" '
-            'placeholder="备注误判原因或期望改法（选填，入离线评测集）">'
-            '<button class="button button--xs" type="submit">保存纠偏标注</button>'
-            "</form>"
-            f'<div class="triage-quick-links">{to_feedback_btn}{to_staff_btn}{inbox_link}{draft_btn}{case_link}{learn_drawer}</div>'
+            '<div class="triage-correct-bar triage-quick-links">'
+            f"{correction_button}{to_feedback_btn}{to_staff_btn}{inbox_link}{draft_btn}{case_link}{learn_button}"
             "</div>"
             "</div>"
         )
 
+        summary = (
+            f'<time>{_escape(time_utc8)}</time> '
+            f'<span class="badge {severity}">{_escape(stage_label)}</span> '
+            f'{fb_badge}{fb_record_badge} #{run_id} · {_escape(" · ".join(meta_parts))}'
+        )
         items.append(
             f'<li class="triage-item" data-abnormal="{"1" if is_abnormal else "0"}">'
-            '<details class="triage-details">'
-            '<summary class="triage-row">'
-            f'<time class="triage-col-time">{_escape(time_utc8)}</time>'
-            f'<span class="triage-col-stage"><span class="badge {_escape(severity)}">{_escape(stage_label)}</span></span>'
-            f'<span class="triage-meta">{_escape(" · ".join(meta_parts))}</span>'
-            f'<span class="triage-col-decision">{_escape(decision_cell)}</span>'
-            f'<span class="triage-ms">{_escape(dur_text)}</span>'
-            f'<span class="triage-tail">{fb_badge}{fb_record_badge}{case_html}<span class="triage-id">#{run_id}</span></span>'
-            "</summary>"
-            f"{detail_body}"
-            "</details>"
-            "</li>"
+            f'{compact_item(summary, detail_body)}</li>'
         )
 
     filter_bar = (
@@ -1208,7 +1203,7 @@ def render_triage_audit_panel(
     )
     return (
         '<section class="panel panel--span-12" aria-labelledby="triage-audit-title">'
-        f'{header}{table_head}<ol class="triage-list">{"".join(items)}</ol>'
+        f'{header}<ol class="triage-list">{"".join(items)}</ol>'
         "</section>"
     )
 

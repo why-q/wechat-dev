@@ -592,6 +592,8 @@ class AnnouncementsRoutesTests(unittest.TestCase):
             auth_headers=self.admin_headers,
         )
         self.assertIn("result=invalid", bad_create.headers.get("location", ""))
+        retry = self.client.request("GET", bad_create.headers["location"], headers=self.admin_headers)
+        self.assertRegex(retry.text, r'<dialog [^>]*id="announcement-create"[^>]*data-auto-open')
 
         for bad in (
             "/dashboard/notifications/poll?after_announcement_seq=-1",

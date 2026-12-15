@@ -96,6 +96,13 @@ class StaffFeedbackUITests(unittest.TestCase):
             self.assertIn("<video class=\"sfb-video-player\"", out)
             self.assertIn('data-full-src="/dashboard/staff-feedback/attachments/12"', out)
 
+        for out in (lib_html, adm_html):
+            head = out.split('id="staff-feedback-7"><summary>', 1)[1].split('</summary>', 1)[0]
+            self.assertNotIn('正文', head)
+            self.assertNotIn('<form', head)
+        self.assertNotIn('action="/dashboard/staff-feedback/submit"', adm_html)
+        self.assertIn('aria-controls="sfb-compose"', lib_html)
+        self.assertIn('aria-controls="sfb-triage-7"', adm_html)
         self.assertIn('id="sfb-record-btn"', lib_html)
         self.assertIn("撤回反馈", lib_html)
         self.assertIn('action="/dashboard/admin/staff-feedback/7/update"', adm_html)

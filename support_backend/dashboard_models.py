@@ -14,6 +14,7 @@ import math
 from typing import Any
 from urllib.parse import quote
 
+from .dashboard_controls import action_dialog, compact_item
 from .model_config import (
     CANONICAL_SLOTS,
     ModelConfig,
@@ -223,25 +224,9 @@ MODELS_EXTRA_CSS: str = """
 }
 
 .models-slots-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  min-width: 0;
-}
-
-.models-slot-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border-radius: var(--radius-medium);
-  border: 1px solid var(--rule);
-  background: var(--surface-tint);
   min-width: 0;
-}
-
-.models-slot-card--warn {
-  border-color: var(--ochre-border);
 }
 
 .models-slot-head {
@@ -337,44 +322,7 @@ MODELS_EXTRA_CSS: str = """
   padding-top: 4px;
 }
 
-/* Tables (Model Pool & Provider Pool) */
-.models-table-wrap {
-  width: 100%;
-  max-width: 100%;
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
-}
 
-.models-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-  line-height: 1.45;
-}
-
-.models-table th,
-.models-table td {
-  padding: 10px 10px;
-  border-bottom: 1px solid var(--rule);
-  text-align: left;
-  vertical-align: top;
-}
-
-.models-table thead th {
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  background: var(--surface-tint);
-}
-
-.models-table tbody tr:last-child td {
-  border-bottom: 0;
-}
-
-.models-table tbody tr.models-row--editing {
-  background: var(--green-soft);
-}
 
 .models-cell-stack {
   display: flex;
@@ -418,13 +366,6 @@ MODELS_EXTRA_CSS: str = """
   text-decoration: underline;
 }
 
-.models-quick-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
 .models-inline-provider {
   display: flex;
   flex-direction: column;
@@ -456,22 +397,6 @@ MODELS_EXTRA_CSS: str = """
   margin: 0;
 }
 
-.models-confirm-details {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin: 0;
-}
-
-.models-confirm-details > summary {
-  list-style: none;
-  user-select: none;
-}
-
-.models-confirm-details > summary::-webkit-details-marker {
-  display: none;
-}
 
 .models-confirm-form {
   display: inline-flex;
@@ -480,55 +405,6 @@ MODELS_EXTRA_CSS: str = """
   margin: 0;
 }
 
-/* Collapsible Editors */
-.models-editor-details {
-  margin-top: 16px;
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-medium);
-  background: var(--surface-tint);
-  overflow: hidden;
-}
-
-.models-editor-details:target {
-  border-color: var(--green-border);
-  box-shadow: 0 0 0 2px var(--focus-ring);
-}
-
-.models-editor-details > summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding: 11px 16px;
-  cursor: pointer;
-  list-style: none;
-  color: var(--ink);
-  font-size: 14px;
-  font-weight: 600;
-  user-select: none;
-  transition: background-color 150ms var(--ease);
-}
-
-.models-editor-details > summary::-webkit-details-marker {
-  display: none;
-}
-
-.models-editor-details > summary::after {
-  content: "展开表单";
-  color: var(--green);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.models-editor-details[open] > summary {
-  border-bottom: 1px solid var(--rule);
-  background: var(--surface);
-}
-
-.models-editor-details[open] > summary::after {
-  content: "收起表单";
-}
 
 .models-editor-form {
   display: flex;
@@ -596,6 +472,37 @@ MODELS_EXTRA_CSS: str = """
   border-top: 1px solid var(--rule);
 }
 
+.models-entry-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.models-entry-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 12px 20px;
+  margin: 0;
+}
+
+.models-entry-grid > div {
+  min-width: 0;
+}
+
+.models-entry-grid dt {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 550;
+}
+
+.models-entry-grid dd {
+  min-width: 0;
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+  color: var(--body-ink);
+  font-size: 13px;
+}
+
 .models-empty-state {
   margin: 0;
   padding: 14px 16px;
@@ -607,9 +514,6 @@ MODELS_EXTRA_CSS: str = """
 }
 
 @media (max-width: 960px) {
-  .models-slots-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .models-slot-selects {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -623,51 +527,6 @@ MODELS_EXTRA_CSS: str = """
   .models-editor-grid,
   .models-editor-grid--wide {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .models-table thead {
-    display: none;
-  }
-  .models-table,
-  .models-table tbody,
-  .models-table tr,
-  .models-table td {
-    display: block;
-    width: 100%;
-  }
-  .models-table tbody {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .models-table tr {
-    padding: 10px 12px;
-    border: 1px solid var(--rule);
-    border-radius: var(--radius-medium);
-    background: var(--surface-tint);
-  }
-  .models-table td {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 4px 10px;
-    padding: 6px 0;
-    border-bottom: 1px dashed var(--rule);
-  }
-  .models-table td:last-child {
-    border-bottom: 0;
-    padding-bottom: 0;
-  }
-  .models-table td::before {
-    content: attr(data-label);
-    flex: 0 0 auto;
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 600;
-  }
-  .models-url,
-  .models-url-compact {
-    max-width: 100%;
   }
   .models-form-actions,
   .models-editor-footer {
@@ -772,11 +631,6 @@ def _render_page_header(
         "</div>"
         '<div class="page-meta models-meta-bar">'
         f'{"".join(meta_chips)}'
-        '<div class="models-quick-actions">'
-        f'<a class="button button--xs" href="{MODELS_BASE_PATH}?new_provider=1#provider-editor">新增提供商</a>'
-        f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}?new_model=1#model-editor">新增模型</a>'
-        '<a class="button button--quiet button--xs" href="#slots-section">模型路由</a>'
-        "</div>"
         "</div>"
         "</section>"
     )
@@ -894,8 +748,13 @@ def _render_slot_select(
 def _render_slots_section(
     config: ModelsConfig,
     provider_map: dict[str, ProviderConfig],
+    *,
+    open_editor: bool = False,
+    notice: str = "",
+    notice_kind: str = "info",
 ) -> str:
     slot_cards: list[str] = []
+    model_names = {model.id: model.name for model in config.models}
     for slot_name in CANONICAL_SLOTS:
         allowed_caps = SLOT_ALLOWED_CAPABILITIES[slot_name]
         compatible_models = [
@@ -910,7 +769,6 @@ def _render_slots_section(
 
         cap_badges = "".join(_capability_badge(cap) for cap in sorted(allowed_caps))
         note_html = ""
-        card_extra_cls = ""
         if slot_name == SLOT_TIER1_DECISION:
             note_html = (
                 '<p class="models-slot-note">'
@@ -918,7 +776,6 @@ def _render_slots_section(
                 "</p>"
             )
         elif slot_name == SLOT_RAG_EMBEDDING:
-            card_extra_cls = " models-slot-card--warn"
             note_html = (
                 '<p class="models-slot-note models-slot-note--warn">'
                 "更换不同 Embedding 模型名后必须重建 <code>rag-poc/index_v2</code>；"
@@ -955,34 +812,49 @@ def _render_slots_section(
             )
         )
 
+        slot_title = SLOT_LABELS.get(slot_name, slot_name)
+        primary_summary = model_names.get(primary_id, primary_id) or "未配置"
+        fallback_summary = "、".join(
+            model_names.get(model_id, model_id) for model_id in (fb1_id, fb2_id) if model_id
+        ) or "无"
         slot_cards.append(
-            f'<article class="models-slot-card{card_extra_cls}">'
-            '<div class="models-slot-head">'
-            '<div class="models-slot-title-group">'
-            f'<h3 class="models-slot-title">{_esc(SLOT_LABELS.get(slot_name, slot_name))}</h3>'
-            f'<code class="models-slot-key">{_esc(slot_name)}</code>'
-            "</div>"
-            f'<div class="models-slot-caps">{cap_badges}</div>'
-            "</div>"
-            f"{note_html}"
-            f'<div class="models-slot-selects">{selects_html}</div>'
-            "</article>"
+            compact_item(
+                f'<span>{_esc(slot_title)} · 主：{_esc(primary_summary)} · 回退：{_esc(fallback_summary)}</span>',
+                '<div class="models-slot-detail">'
+                '<div class="models-slot-head">'
+                '<div class="models-slot-title-group">'
+                f'<h3 class="models-slot-title">{_esc(slot_title)}</h3>'
+                f'<code class="models-slot-key">{_esc(slot_name)}</code>'
+                "</div>"
+                f'<div class="models-slot-caps">{cap_badges}</div>'
+                "</div>"
+                f"{note_html}"
+                f'<div class="models-slot-selects">{selects_html}</div>'
+                "</div>",
+                key=f"route-{slot_name}",
+            )
         )
 
+    form_body = (
+        render_notice_html(notice, notice_kind)
+        + f'<form class="models-slots-form" method="post" action="{MODELS_BASE_PATH}/slots">'
+        f'<div class="models-slots-grid">{"".join(slot_cards)}</div>'
+        '<div class="models-form-actions">'
+        '<button class="button" type="submit">保存槽位组合并热生效</button>'
+        "</div>"
+        "</form>"
+    )
     return (
         '<section class="panel panel--span-12 models-section" id="slots-section" aria-labelledby="models-slots-title">'
         '<div class="panel-head">'
         "<div>"
         '<h2 id="models-slots-title">业务模型路由</h2>'
         "</div>"
+        '<div class="panel-head-actions">'
         f'<span class="period-chip">共 {len(CANONICAL_SLOTS)} 个业务槽位</span>'
+        f'{action_dialog("slots-editor", "编辑业务路由", form_body, opened=open_editor)}'
         "</div>"
-        f'<form class="models-slots-form" method="post" action="{MODELS_BASE_PATH}/slots">'
-        f'<div class="models-slots-grid">{"".join(slot_cards)}</div>'
-        '<div class="models-form-actions">'
-        '<button class="button" type="submit">保存槽位组合并热生效</button>'
         "</div>"
-        "</form>"
         "</section>"
     )
 
@@ -992,9 +864,10 @@ def _render_model_editor(
     *,
     editing_model: ModelConfig | None,
     force_open: bool,
+    notice: str = "",
+    notice_kind: str = "info",
 ) -> str:
     is_editing = editing_model is not None
-    open_attr = " open" if (force_open or is_editing or not config.models) else ""
 
     mid = editing_model.id if is_editing else ""
     name = editing_model.name if is_editing else ""
@@ -1061,11 +934,11 @@ def _render_model_editor(
     )
     submit_label = "更新模型配置" if is_editing else "保存模型配置"
 
-    return (
-        f'<details class="models-editor-details" id="model-editor"{open_attr}>'
-        f"<summary>{_esc(summary_title)}</summary>"
-        f'<form class="models-editor-form" method="post" action="{MODELS_BASE_PATH}/model/save">'
-        '<div class="models-editor-grid">'
+    form_body = (
+        render_notice_html(notice, notice_kind)
+        + f'<form class="models-editor-form" method="post" action="{MODELS_BASE_PATH}/model/save">'
+        + (f'<input type="hidden" name="edit_id" value="{_esc(editing_model.id)}">' if is_editing else "")
+        + '<div class="models-editor-grid">'
         '<label class="models-field">显示名称'
         f'<input class="form-control" name="name" value="{_esc(name)}" required '
         'maxlength="120" autocomplete="off" placeholder="如 DeepSeek V3.2 主线路">'
@@ -1160,7 +1033,13 @@ def _render_model_editor(
         f'<button class="button" type="submit">{_esc(submit_label)}</button>'
         "</div>"
         "</form>"
-        "</details>"
+    )
+    return action_dialog(
+        "model-editor",
+        "编辑模型" if is_editing else "新增模型",
+        form_body,
+        title=summary_title,
+        opened=force_open or is_editing,
     )
 
 
@@ -1170,14 +1049,16 @@ def _render_models_section(
     *,
     edit_model_id: str,
     open_model_editor: bool = False,
+    notice: str = "",
+    notice_kind: str = "info",
 ) -> str:
     clean_edit_id = str(edit_model_id or "").strip()
     editing_model = config.model_map().get(clean_edit_id) if clean_edit_id else None
 
     if not config.models:
-        table_html = (
+        list_html = (
             '<p class="models-empty-state">'
-            "当前尚未配置任何模型。可在上方新增提供商，或直接在下方表单内选「+ 自定义新提供商」一步创建。"
+            "当前尚未配置任何模型。新增模型时，可同时创建自定义提供商。"
             "</p>"
         )
     else:
@@ -1205,24 +1086,10 @@ def _render_models_section(
                 f'<span class="models-field-hint"><code>{_esc(style_label)}</code></span>'
                 "</div>"
             )
-
             timeout_text = _format_number(model.timeout_seconds)
-            prov_timeout_text = (
-                _format_number(prov.default_timeout_seconds) if prov is not None else ""
-            )
-            if timeout_text:
-                timeout_str = f"{timeout_text}s"
-            elif prov_timeout_text:
-                timeout_str = f"继承 {prov_timeout_text}s"
-            else:
-                timeout_str = "—"
+            prov_timeout_text = _format_number(prov.default_timeout_seconds) if prov is not None else ""
+            timeout_str = f"{timeout_text}s" if timeout_text else (f"继承 {prov_timeout_text}s" if prov_timeout_text else "—")
             temp_text = _format_number(model.temperature)
-            temp_note = (
-                f'<span class="models-field-hint">temp={_esc(temp_text)}</span>'
-                if temp_text
-                else ""
-            )
-
             status_badges = [
                 '<span class="badge good">启用</span>'
                 if model.enabled
@@ -1231,7 +1098,6 @@ def _render_models_section(
             if prov is not None and not prov.enabled:
                 status_badges.append('<span class="badge ochre">提供商已停用</span>')
 
-            row_cls = ' class="models-row--editing"' if editing_model and model.id == editing_model.id else ""
             edit_href = f"{MODELS_BASE_PATH}?edit_model={_encode_query_value(model.id)}#model-editor"
             actions_html = (
                 '<div class="models-actions">'
@@ -1242,53 +1108,45 @@ def _render_models_section(
                 '<button class="button button--quiet button--xs" type="submit">连通测试</button>'
                 "</form>"
                 f'<a class="button button--quiet button--xs" href="{edit_href}">编辑</a>'
-                '<details class="models-confirm-details">'
-                '<summary class="button button--danger-quiet button--xs">删除</summary>'
-                f'<form class="models-confirm-form" method="post" action="{MODELS_BASE_PATH}/model/delete">'
-                f'<input type="hidden" name="model_id" value="{_esc(model.id)}">'
-                '<button class="button button--danger button--xs" type="submit">确认删除</button>'
-                "</form>"
-                "</details>"
-                "</div>"
+                + action_dialog(
+                    f"model-delete-{quote(model.id, safe='')}",
+                    "删除",
+                    f'<form class="models-confirm-form" method="post" action="{MODELS_BASE_PATH}/model/delete">'
+                    f'<input type="hidden" name="model_id" value="{_esc(model.id)}">'
+                    '<button class="button button--danger button--xs" type="submit">确认删除</button>'
+                    "</form>",
+                    title=f"删除模型：{model.name}",
+                    danger=True,
+                )
+                + "</div>"
             )
-
-            rows.append(
-                f"<tr{row_cls}>"
-                f'<td data-label="ID"><code>{_esc(model.id)}</code></td>'
-                f'<td data-label="显示名">{_esc(model.name)}</td>'
-                f'<td data-label="提供商">{prov_html}</td>'
-                f'<td data-label="model_name"><code>{_esc(model.model_name)}</code></td>'
-                f'<td data-label="能力"><div class="models-badge-row">{caps_html}</div></td>'
-                f'<td data-label="推理强度">{reasoning_html}</td>'
-                f'<td data-label="超时秒数"><div class="models-cell-stack"><span>{_esc(timeout_str)}</span>{temp_note}</div></td>'
-                f'<td data-label="状态"><div class="models-badge-row">{"".join(status_badges)}</div></td>'
-                f'<td data-label="操作">{actions_html}</td>'
-                "</tr>"
+            entry_details = (
+                '<dl class="models-entry-grid">'
+                f'<div><dt>ID</dt><dd><code>{_esc(model.id)}</code></dd></div>'
+                f'<div><dt>提供商</dt><dd>{prov_html}</dd></div>'
+                f'<div><dt>上游模型名</dt><dd><code>{_esc(model.model_name)}</code></dd></div>'
+                f'<div><dt>能力</dt><dd><div class="models-badge-row">{caps_html}</div></dd></div>'
+                f'<div><dt>推理配置</dt><dd>{reasoning_html}</dd></div>'
+                f'<div><dt>超时</dt><dd>{_esc(timeout_str)}</dd></div>'
+                f'<div><dt>采样温度</dt><dd>{_esc(temp_text or "默认")}</dd></div>'
+                f'<div><dt>状态</dt><dd><div class="models-badge-row">{"".join(status_badges)}</div></dd></div>'
+                f'<div><dt>操作</dt><dd>{actions_html}</dd></div>'
+                "</dl>"
             )
-
-        table_html = (
-            '<div class="models-table-wrap">'
-            '<table class="models-table">'
-            "<thead><tr>"
-            "<th>ID</th>"
-            "<th>显示名</th>"
-            "<th>提供商</th>"
-            "<th>model_name</th>"
-            "<th>能力</th>"
-            "<th>推理强度</th>"
-            "<th>超时秒数</th>"
-            "<th>状态</th>"
-            "<th>操作</th>"
-            "</tr></thead>"
-            f'<tbody>{"".join(rows)}</tbody>'
-            "</table>"
-            "</div>"
-        )
+            summary = (
+                f'<span><strong>{_esc(model.name)}</strong> · <code>{_esc(model.id)}</code> · '
+                f'<code>{_esc(model.model_name)}</code> {"".join(status_badges)}</span>'
+            )
+            model_key = f"model-{quote(model.id, safe='')}"
+            rows.append(f'<li>{compact_item(summary, entry_details, key=model_key)}</li>')
+        list_html = f'<ul class="models-entry-list">{"".join(rows)}</ul>'
 
     editor_html = _render_model_editor(
         config,
         editing_model=editing_model,
         force_open=bool(clean_edit_id or open_model_editor),
+        notice=notice if (clean_edit_id or open_model_editor) else "",
+        notice_kind=notice_kind,
     )
 
     return (
@@ -1299,11 +1157,10 @@ def _render_models_section(
         "</div>"
         '<div class="panel-head-actions">'
         f'<span class="period-chip">共 {len(config.models)} 个模型</span>'
-        f'<a class="button button--quiet button--xs" href="{MODELS_BASE_PATH}?new_model=1#model-editor">新增模型</a>'
-        "</div>"
-        "</div>"
-        f"{table_html}"
         f"{editor_html}"
+        "</div>"
+        "</div>"
+        f"{list_html}"
         "</section>"
     )
 
@@ -1313,10 +1170,10 @@ def _render_provider_editor(
     *,
     editing_provider: ProviderConfig | None,
     force_open: bool,
+    notice: str = "",
+    notice_kind: str = "info",
 ) -> str:
     is_editing = editing_provider is not None
-    is_env_fallback = str(config.source or "").strip().lower() != "file"
-    open_attr = " open" if (force_open or is_editing or not config.providers or is_env_fallback) else ""
 
     pid = editing_provider.id if is_editing else ""
     name = editing_provider.name if is_editing else ""
@@ -1359,11 +1216,11 @@ def _render_provider_editor(
     )
     submit_label = "更新提供商配置" if is_editing else "保存提供商配置"
 
-    return (
-        f'<details class="models-editor-details" id="provider-editor"{open_attr}>'
-        f"<summary>{_esc(summary_title)}</summary>"
-        f'<form class="models-editor-form" method="post" action="{MODELS_BASE_PATH}/provider/save">'
-        '<div class="models-editor-grid">'
+    form_body = (
+        render_notice_html(notice, notice_kind)
+        + f'<form class="models-editor-form" method="post" action="{MODELS_BASE_PATH}/provider/save">'
+        + (f'<input type="hidden" name="edit_id" value="{_esc(editing_provider.id)}">' if is_editing else "")
+        + '<div class="models-editor-grid">'
         '<label class="models-field">提供商名称'
         f'<input class="form-control" name="name" value="{_esc(name)}" required '
         'maxlength="120" autocomplete="off" placeholder="如 DeepSeek 官方 / OpenRouter / 硅基流动 / 自建网关">'
@@ -1417,7 +1274,13 @@ def _render_provider_editor(
         f'<button class="button" type="submit">{_esc(submit_label)}</button>'
         "</div>"
         "</form>"
-        "</details>"
+    )
+    return action_dialog(
+        "provider-editor",
+        "编辑提供商" if is_editing else "新增自定义提供商",
+        form_body,
+        title=summary_title,
+        opened=force_open or is_editing,
     )
 
 
@@ -1426,14 +1289,16 @@ def _render_providers_section(
     *,
     edit_provider_id: str,
     open_provider_editor: bool = False,
+    notice: str = "",
+    notice_kind: str = "info",
 ) -> str:
     clean_edit_id = str(edit_provider_id or "").strip()
     editing_provider = config.provider_map().get(clean_edit_id) if clean_edit_id else None
 
     if not config.providers:
-        table_html = (
+        list_html = (
             '<p class="models-empty-state">'
-            "当前尚未配置任何提供商。请直接在下方表单填写自定义提供商名称、Base URL 与 API Key。"
+            "当前尚未配置任何提供商。请使用「新增自定义提供商」按钮填写 Base URL 与 API Key。"
             "</p>"
         )
     else:
@@ -1445,62 +1310,50 @@ def _render_providers_section(
                 if prov.enabled
                 else '<span class="badge muted">已停用</span>'
             )
-            row_cls = (
-                ' class="models-row--editing"'
-                if editing_provider and prov.id == editing_provider.id
-                else ""
-            )
             edit_href = f"{MODELS_BASE_PATH}?edit_provider={_encode_query_value(prov.id)}#provider-editor"
+            prov_timeout_fmt = _format_number(prov.default_timeout_seconds)
+            prov_timeout_str = f"{prov_timeout_fmt}s" if prov_timeout_fmt else "—"
             actions_html = (
                 '<div class="models-actions">'
                 f'<a class="button button--quiet button--xs" href="{edit_href}">编辑</a>'
-                '<details class="models-confirm-details">'
-                '<summary class="button button--danger-quiet button--xs">删除</summary>'
-                f'<form class="models-confirm-form" method="post" action="{MODELS_BASE_PATH}/provider/delete">'
-                f'<input type="hidden" name="provider_id" value="{_esc(prov.id)}">'
-                '<button class="button button--danger button--xs" type="submit">确认删除</button>'
-                "</form>"
-                "</details>"
-                "</div>"
+                + action_dialog(
+                    f"provider-delete-{quote(prov.id, safe='')}",
+                    "删除",
+                    f'<form class="models-confirm-form" method="post" action="{MODELS_BASE_PATH}/provider/delete">'
+                    f'<input type="hidden" name="provider_id" value="{_esc(prov.id)}">'
+                    '<button class="button button--danger button--xs" type="submit">确认删除</button>'
+                    "</form>",
+                    title=f"删除提供商：{prov.name}",
+                    danger=True,
+                )
+                + "</div>"
             )
-            prov_timeout_fmt = _format_number(prov.default_timeout_seconds)
-            prov_timeout_str = f"{prov_timeout_fmt}s" if prov_timeout_fmt else "—"
-            prov_limit_str = f"{prov_timeout_str} · 并发 {prov.max_concurrency}"
-            rows.append(
-                f"<tr{row_cls}>"
-                f'<td data-label="ID"><code>{_esc(prov.id)}</code></td>'
-                f'<td data-label="名称">{_esc(prov.name)}</td>'
-                f'<td data-label="协议">{_protocol_badge(prov.protocol)}</td>'
-                f'<td data-label="Base URL"><code class="models-url">{_esc(prov.base_url)}</code></td>'
-                f'<td data-label="掩码密钥"><code>{_esc(masked_key)}</code></td>'
-                f'<td data-label="超时 / 并发">{_esc(prov_limit_str)}</td>'
-                f'<td data-label="状态">{status_badge}</td>'
-                f'<td data-label="操作">{actions_html}</td>'
-                "</tr>"
+            entry_details = (
+                '<dl class="models-entry-grid">'
+                f'<div><dt>ID</dt><dd><code>{_esc(prov.id)}</code></dd></div>'
+                f'<div><dt>接入协议</dt><dd>{_protocol_badge(prov.protocol)}</dd></div>'
+                f'<div><dt>Base URL</dt><dd><code class="models-url">{_esc(prov.base_url)}</code></dd></div>'
+                f'<div><dt>API Key</dt><dd><code>{_esc(masked_key)}</code></dd></div>'
+                f'<div><dt>默认超时</dt><dd>{_esc(prov_timeout_str)}</dd></div>'
+                f'<div><dt>最大并发</dt><dd>{prov.max_concurrency}</dd></div>'
+                f'<div><dt>状态</dt><dd>{status_badge}</dd></div>'
+                f'<div><dt>操作</dt><dd>{actions_html}</dd></div>'
+                "</dl>"
             )
-
-        table_html = (
-            '<div class="models-table-wrap">'
-            '<table class="models-table">'
-            "<thead><tr>"
-            "<th>ID</th>"
-            "<th>名称</th>"
-            "<th>协议</th>"
-            "<th>Base URL</th>"
-            "<th>掩码密钥</th>"
-            "<th>超时 / 并发</th>"
-            "<th>状态</th>"
-            "<th>操作</th>"
-            "</tr></thead>"
-            f'<tbody>{"".join(rows)}</tbody>'
-            "</table>"
-            "</div>"
-        )
+            summary = (
+                f'<span><strong>{_esc(prov.name)}</strong> · <code>{_esc(prov.id)}</code> · '
+                f'{_protocol_badge(prov.protocol)} {status_badge}</span>'
+            )
+            prov_key = f"provider-{quote(prov.id, safe='')}"
+            rows.append(f'<li>{compact_item(summary, entry_details, key=prov_key)}</li>')
+        list_html = f'<ul class="models-entry-list">{"".join(rows)}</ul>'
 
     editor_html = _render_provider_editor(
         config,
         editing_provider=editing_provider,
         force_open=bool(clean_edit_id or open_provider_editor),
+        notice=notice if (clean_edit_id or open_provider_editor) else "",
+        notice_kind=notice_kind,
     )
 
     return (
@@ -1511,11 +1364,10 @@ def _render_providers_section(
         "</div>"
         '<div class="panel-head-actions">'
         f'<span class="period-chip">共 {len(config.providers)} 个提供商</span>'
-        f'<a class="button button--xs" href="{MODELS_BASE_PATH}?new_provider=1#provider-editor">新增自定义提供商</a>'
-        "</div>"
-        "</div>"
-        f"{table_html}"
         f"{editor_html}"
+        "</div>"
+        "</div>"
+        f"{list_html}"
         "</section>"
     )
 
@@ -1528,6 +1380,7 @@ def render_models_config_page(
     edit_model_id: str = "",
     open_provider_editor: bool = False,
     open_model_editor: bool = False,
+    open_slots_editor: bool = False,
     notice: str = "",
     notice_kind: str = "info",
     current_username: str = "admin",
@@ -1539,20 +1392,37 @@ def render_models_config_page(
         config_path=config_path,
         current_username=current_username,
     )
-    notice_html = _render_notice(notice, notice_kind)
+    dialog_open = bool(
+        str(edit_provider_id or "").strip()
+        or str(edit_model_id or "").strip()
+        or open_provider_editor
+        or open_model_editor
+        or open_slots_editor
+    )
+    notice_html = "" if (notice and dialog_open) else _render_notice(notice, notice_kind)
     probe_html = _render_probe_result_card(probe_result)
     providers_html = _render_providers_section(
         config,
         edit_provider_id=edit_provider_id,
         open_provider_editor=open_provider_editor,
+        notice=notice if (edit_provider_id or open_provider_editor) else "",
+        notice_kind=notice_kind,
     )
     models_html = _render_models_section(
         config,
         provider_map,
         edit_model_id=edit_model_id,
         open_model_editor=open_model_editor,
+        notice=notice if (edit_model_id or open_model_editor) else "",
+        notice_kind=notice_kind,
     )
-    slots_html = _render_slots_section(config, provider_map)
+    slots_html = _render_slots_section(
+        config,
+        provider_map,
+        open_editor=open_slots_editor,
+        notice=notice if open_slots_editor else "",
+        notice_kind=notice_kind,
+    )
 
     return (
         '<div class="models-page">'

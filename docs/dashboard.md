@@ -61,7 +61,7 @@
 
 ## 6. 公告板（`dashboard_announcements.py`）
 
-- **管理员（`/dashboard/announcements`）**：支持发布、置顶/取消置顶、编辑后「保存并重新发送」（递增单调 `publish_seq` 与 `send_count` 并重亮红点）或「仅保存修改」（静默更新），以及两步删除；写操作校验 CSRF 并记入 `system_logs`。
+- **管理员（`/dashboard/announcements`）**：点击「发布新公告」打开表单；列表默认只显示摘要，展开后可置顶/取消置顶、打开编辑弹窗或两步删除。编辑可选「保存并重新发送」（递增 `publish_seq` 与 `send_count` 并重亮红点）或「仅保存修改」（静默更新）；写操作校验 CSRF 并记入 `system_logs`。
 - **馆员**：侧栏不设独立页面（直访跳转默认工作台并弹出 `?announcements=open`）；工作区右上角常驻公告图标与未读红点，登录及每日首次进入若存在公告默认弹出 `<dialog>` 滚动列表（置顶优先 + 日期倒序），打开后自动调用 `POST /dashboard/announcements/read` 标已读并跨标签消红点；在线新/重发公告经轮询实时弹窗定位。
 
 ## 7. 历史数据维护、备份与反馈导出
@@ -80,6 +80,7 @@
 
 - **全员可达与零权限落页**：所有已登录馆员均可见「问题反馈」入口，零细分权限账号登录后默认落地该页以便直接发起权限申请；管理员侧栏显示「馆员反馈」与待处理数角标。
 - **多模态反馈与网页录屏**：支持 `BUG 反馈` / `权限申请` / `功能建议` / `其他事项`，支持 `Ctrl+V` 贴图、拖拽/选择图片（PNG/JPEG/GIF/WebP ≤ 10MB）、视频（MP4/WebM/MOV/MKV ≤ 50MB）与 PDF/UTF-8 文本日志（`.txt`/`.log`/`.md`/`.csv`/`.json` ≤ 10MB），单次最多 6 个附件（最多 2 段视频，总计 ≤ 80MB），并内置 `getDisplayMedia` + `MediaRecorder` 网页录屏（最长 3 分钟 / 48MB）与 XHR 实时上传进度条。
+- **收起与展开**：馆员和管理员默认只看一行摘要，点击查看正文、附件与处理记录。馆员通过「提交反馈」弹窗填写，管理员通过「处理与回复」弹窗更新状态和回复。管理员不再提供「代录 / 测试提交」，历史记录保持不变。
 - **处理、流式播放与安全隔离**：本地附件由 `StaffFeedbackMediaStore`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`，`0700`/`0600`）托管；`GET /dashboard/staff-feedback/attachments/{id}` 严格校验提交者或管理员归属并支持视频 HTTP `206` Range 拖拽播放；专属 CSP 启用 `blob:` 媒体预览；提交含 5 分钟 10 次限流与失败删盘回滚，Nginx 对提交放宽至 `86m`/`120s`；馆员可撤回 `open` 反馈，管理员可筛选状态（`open`/`in_progress`/`resolved`/`closed`）、快捷跳转 `/dashboard/admin/users`、填写回复并两步删除，数据独立于读者业务历史保留。
 
 ## 10. 「阅览室」视觉规范与宋体子集

@@ -17,6 +17,7 @@ import re
 from typing import Any
 from urllib.parse import urlencode
 
+from .dashboard_controls import action_dialog, compact_item
 from .db import (
     DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
     DEFAULT_LOG_MAX_ROWS,
@@ -140,21 +141,31 @@ LOGS_SCRIPT: str = (
     "var li=mk('li','log-entry log-entry--'+lv+' log-entry--new');"
     "li.setAttribute('data-log-id',String(item.log_id||''));"
     "li.setAttribute('data-level',lv);"
+    "var details=mk('details','compact-item');"
+    "details.open=!!expandBtn&&expandBtn.getAttribute('aria-pressed')==='true';"
+    "var summary=mk('summary'),line=mk('span');"
+    "var body=mk('div','compact-body');"
     "var head=mk('div','log-entry-head');"
     "var tm=mk('time','log-time',item.time_utc8||item.created_at_utc||'—');"
     "if(item.created_at_utc){tm.setAttribute('datetime',String(item.created_at_utc));tm.setAttribute('title',String(item.created_at_utc));}"
-    "head.appendChild(tm);"
-    "head.appendChild(mk('span',badgeCls(lv),item.level_badge||lv.toUpperCase()));"
+    "var badge=mk('span',badgeCls(lv),item.level_badge||lv.toUpperCase());"
     "var comp=mk('span','log-comp-chip',item.component_label||item.component||'system');"
     "if(item.component)comp.setAttribute('title',String(item.component));"
+    "var message=item.summary||item.event||'';"
+    "line.appendChild(mk('span',badge.className,badge.textContent));"
+    "line.appendChild(mk('span','',' '+tm.textContent+' · '+comp.textContent+' · '+message));"
+    "summary.appendChild(line);"
+    "details.appendChild(summary);"
+    "head.appendChild(tm);"
+    "head.appendChild(badge);"
     "head.appendChild(comp);"
     "if(item.flow_stage){head.appendChild(mk('span','log-flow-pill',item.flow_stage));}"
     "if(item.duration_ms!==null&&item.duration_ms!==undefined){"
     "head.appendChild(mk('span','log-duration-chip',Number(item.duration_ms).toLocaleString()+' ms'));"
     "}"
     "if(item.event){head.appendChild(mk('code','log-event-code',item.event));}"
-    "li.appendChild(head);"
-    "li.appendChild(mk('p','log-summary',item.summary||item.event||''));"
+    "body.appendChild(head);"
+    "body.appendChild(mk('p','log-summary',message));"
     "var meta=mk('div','log-entry-meta');"
     "var autoTraces={};"
     "if(item.seq!==null&&item.seq!==undefined){meta.appendChild(buildCorrLink('seq',item.seq,'seq #'+item.seq));autoTraces['seq:'+item.seq]=1;}"
@@ -166,18 +177,17 @@ LOGS_SCRIPT: str = (
     "tr.className='log-corr-chip log-corr-chip--trace';"
     "meta.appendChild(tr);"
     "}"
-    "if(meta.childNodes.length){li.appendChild(meta);}"
+    "if(meta.childNodes.length){body.appendChild(meta);}"
     "if(item.detail_json){"
-    "var det=mk('details','log-detail-drawer');"
-    "if(expandBtn&&expandBtn.getAttribute('aria-pressed')==='true'){det.open=true;}"
-    "var sum=mk('summary','log-detail-summary');"
-    "sum.appendChild(mk('span','','展开详情 JSON'));"
+    "var json=mk('div','log-detail-drawer');"
+    "json.appendChild(mk('span','log-detail-label','详情 JSON'));"
     "var dc=Number(item.detail_count||0);"
-    "if(dc>0){sum.appendChild(mk('span','log-detail-count',dc+' 字段'));}"
-    "det.appendChild(sum);"
-    "det.appendChild(mk('pre','log-json',item.detail_json));"
-    "li.appendChild(det);"
+    "if(dc>0){json.appendChild(mk('span','log-detail-count',dc+' 字段'));}"
+    "json.appendChild(mk('pre','log-json',item.detail_json));"
+    "body.appendChild(json);"
     "}"
+    "details.appendChild(body);"
+    "li.appendChild(details);"
     "return li;"
     "}"
     "function updateCounts(counts,counts24){"
@@ -265,7 +275,7 @@ LOGS_SCRIPT: str = (
     "}"
     "})"
     ".catch(function(){"
-    "if(statusEl&&liveOn)statusEl.textContent='刷新失败，将在 5 秒后重试';"
+    "if(statusEl&&liveOn&&myGen===pollGen)statusEl.textContent='刷新失败，将在 5 秒后重试';"
     "})"
     ".finally(function(){"
     "if(myGen!==pollGen)return;"
@@ -285,7 +295,9 @@ LOGS_SCRIPT: str = (
     "orderMode=liveBtn&&liveBtn.getAttribute('data-order')==='asc'?'asc':'desc';"
     "if(liveBtn){"
     "liveBtn.addEventListener('click',function(){"
-    "if(liveOn){setLiveUi(false);clearTimer();}else{setLiveUi(true);poll();}"
+    "if(liveOn){"
+    "pollGen+=1;inFlight=false;setLiveUi(false);clearTimer();"
+    "}else{setLiveUi(true);poll();}"
     "});"
     "if(liveOn){setLiveUi(true);scheduleNext(500);}"
     "}"
@@ -294,7 +306,7 @@ LOGS_SCRIPT: str = (
     "var next=expandBtn.getAttribute('aria-pressed')!=='true';"
     "expandBtn.setAttribute('aria-pressed',next?'true':'false');"
     "expandBtn.textContent=next?'收起全部详情':'展开全部详情';"
-    "document.querySelectorAll('details.log-detail-drawer').forEach(function(d){d.open=next;});"
+    "document.querySelectorAll('#logs-list details.compact-item').forEach(function(d){d.open=next;});"
     "});"
     "}"
     "}"
@@ -621,35 +633,16 @@ LOGS_EXTRA_CSS: str = """
   background: var(--green);
 }
 
-/* Export & Purge Popovers */
-.logs-purge-menu > summary,
-.logs-export-menu > summary {
-  list-style: none;
-}
-
-.logs-purge-menu > summary::-webkit-details-marker,
-.logs-export-menu > summary::-webkit-details-marker {
-  display: none;
-}
-
-.logs-purge-popover,
-.logs-export-popover {
-  min-width: 256px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  border-color: var(--rule-strong);
-}
-
+/* Export & Purge Dialogs */
 .logs-export-links {
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 6px;
+  margin-top: 10px;
 }
 
 .logs-export-links .button {
   justify-content: flex-start;
-  width: 100%;
+  white-space: normal;
 }
 
 .logs-purge-option {
@@ -687,44 +680,23 @@ LOGS_EXTRA_CSS: str = """
   min-width: 0;
 }
 
+.logs-list[hidden],
+.logs-empty[hidden] {
+  display: none;
+}
+
 .log-entry {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px 10px 13px;
-  background: var(--canvas);
-  border: 1px solid var(--rule);
-  border-left: 3px solid var(--rule-strong);
-  border-radius: var(--radius-small);
   min-width: 0;
 }
 
-.log-entry--debug {
-  border-left-color: var(--slate);
-  background: var(--surface-tint);
-}
-
-.log-entry--info {
-  border-left-color: var(--teal);
-  background: var(--surface);
-}
-
-.log-entry--warning {
-  border-left-color: var(--ochre);
-  background: var(--ochre-soft);
-  border-color: var(--ochre-border);
-  border-left-color: var(--ochre);
-}
-
-.log-entry--error {
-  border-left-color: var(--rust);
-  background: var(--rust-soft);
-  border-color: var(--rust-border);
-  border-left-color: var(--rust);
-}
-
-.log-entry--new {
+.log-entry--new > .compact-item {
   box-shadow: var(--shadow-sm);
+}
+
+.log-entry .compact-body {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
 }
 
 .log-entry-head {
@@ -757,8 +729,6 @@ LOGS_EXTRA_CSS: str = """
 }
 
 .log-comp-chip {
-  display: inline-flex;
-  align-items: center;
   padding: 1px 7px;
   border-radius: 4px;
   background: var(--surface);
@@ -766,7 +736,8 @@ LOGS_EXTRA_CSS: str = """
   color: var(--ink);
   font-size: 11.5px;
   font-weight: 550;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .log-flow-pill {
@@ -827,6 +798,7 @@ LOGS_EXTRA_CSS: str = """
   font-size: 13.5px;
   font-weight: 500;
   line-height: 1.5;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
@@ -875,46 +847,24 @@ LOGS_EXTRA_CSS: str = """
 }
 
 .log-corr-chip--trace {
+  display: block;
+  max-width: 100%;
   border-color: var(--rule-strong);
   color: var(--body-ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-/* Expandable JSON Detail Drawer */
+/* JSON Detail */
 .log-detail-drawer {
-  margin-top: 2px;
   min-width: 0;
 }
 
-.log-detail-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 0;
+.log-detail-label {
+  margin-right: 6px;
   color: var(--green-ink);
   font-size: 12px;
   font-weight: 550;
-  cursor: pointer;
-  list-style: none;
-  user-select: none;
-}
-
-.log-detail-summary::-webkit-details-marker {
-  display: none;
-}
-
-.log-detail-summary::before {
-  content: "";
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  border-right: 1.5px solid currentColor;
-  border-bottom: 1.5px solid currentColor;
-  transform: rotate(-45deg);
-  transition: transform 150ms var(--ease);
-}
-
-.log-detail-drawer[open] > .log-detail-summary::before {
-  transform: rotate(45deg);
 }
 
 .log-detail-count {
@@ -1007,14 +957,6 @@ LOGS_EXTRA_CSS: str = """
 
   .logs-actions-group {
     width: 100%;
-  }
-
-  .logs-purge-popover,
-  .logs-export-popover {
-    right: 0;
-    left: auto;
-    min-width: 220px;
-    max-width: calc(100vw - 40px);
   }
 }
 """
@@ -1729,18 +1671,14 @@ def _render_controls_panel(
         extra_params=(("format", "txt"),),
     )
 
-    export_popover = (
-        '<details class="trash-confirm logs-export-menu">'
-        '<summary class="button button--xs button--quiet">导出日志</summary>'
-        '<div class="trash-confirm-popover logs-export-popover">'
+    export_dialog = action_dialog(
+        "logs-export", "导出日志",
         f'<p class="logs-purge-desc">按当前筛选结果导出（最多 {DEFAULT_LOG_EXPORT_LIMIT:,} 条，已默认脱敏）：</p>'
         '<div class="logs-export-links">'
         f'<a class="button button--xs button--quiet" href="{_escape(export_jsonl_url)}" download>导出 JSONL（结构化完整详情）</a>'
         f'<a class="button button--xs button--quiet" href="{_escape(export_csv_url)}" download>导出 CSV（Excel 表格）</a>'
         f'<a class="button button--xs button--quiet" href="{_escape(export_txt_url)}" download>导出 TXT（纯文本易读）</a>'
-        "</div>"
-        "</div>"
-        "</details>"
+        "</div>",
     )
 
     retention_label = _format_retention_duration(
@@ -1752,10 +1690,8 @@ def _render_controls_panel(
     parsed_max_rows = _safe_int(max_rows, DEFAULT_LOG_MAX_ROWS)
     clean_max_rows = max(100, DEFAULT_LOG_MAX_ROWS if parsed_max_rows is None else parsed_max_rows)
 
-    purge_popover = (
-        '<details class="trash-confirm logs-purge-menu">'
-        '<summary class="button button--xs button--danger-quiet">清理日志</summary>'
-        '<div class="trash-confirm-popover logs-purge-popover">'
+    purge_dialog = action_dialog(
+        "logs-purge", "清理日志",
         f'<form class="logs-purge-option" method="post" action="{LOGS_PURGE_PATH}">'
         '<input type="hidden" name="action" value="expired" />'
         f'<p class="logs-purge-desc">按留存策略清理超期记录（常规 {_escape(retention_label)} / DEBUG {_escape(debug_retention_label)}）及超过 {clean_max_rows:,} 条上限的旧日志。</p>'
@@ -1765,9 +1701,8 @@ def _render_controls_panel(
         '<input type="hidden" name="action" value="debug" />'
         '<p class="logs-purge-desc">立即清空全部 DEBUG 详细日志，保留 INFO、WARNING 与 ERROR。</p>'
         '<button type="submit" class="button button--xs button--danger">清空 DEBUG 日志</button>'
-        "</form>"
-        "</div>"
-        "</details>"
+        "</form>",
+        danger=True,
     )
 
     return (
@@ -1807,8 +1742,8 @@ def _render_controls_panel(
         "</button>"
         '<button type="button" class="button button--xs button--quiet" '
         'id="logs-expand-all" aria-pressed="false">展开全部详情</button>'
-        f"{export_popover}"
-        f"{purge_popover}"
+        f"{export_dialog}"
+        f"{purge_dialog}"
         "</div>"
         "</div>"
         "</section>"
@@ -1829,10 +1764,12 @@ def _render_log_entry(item: Mapping[str, Any]) -> str:
     time_utc8 = item["time_utc8"]
     created_at_utc = item["created_at_utc"]
 
+    badge = f'<span class="{badge_cls}">{_escape(level_badge)}</span>'
+    summary_text = _escape(summary)
     head_parts = [
         f'<time class="log-time" datetime="{_escape(created_at_utc)}" '
         f'title="{_escape(created_at_utc)}">{_escape(time_utc8)}</time>',
-        f'<span class="{badge_cls}">{_escape(level_badge)}</span>',
+        badge,
         f'<span class="log-comp-chip" title="{_escape(component)}">{_escape(component_label)}</span>',
     ]
     if flow_stage:
@@ -1887,25 +1824,24 @@ def _render_log_entry(item: Mapping[str, Any]) -> str:
     detail_count = int(item.get("detail_count") or 0)
     if detail_json:
         detail_html = (
-            '<details class="log-detail-drawer">'
-            '<summary class="log-detail-summary">'
-            "<span>展开详情 JSON</span>"
+            '<div class="log-detail-drawer">'
+            '<span class="log-detail-label">详情 JSON</span>'
             f'<span class="log-detail-count">{detail_count} 字段</span>'
-            "</summary>"
             f'<pre class="log-json">{_escape(detail_json)}</pre>'
-            "</details>"
+            "</div>"
         )
     else:
         detail_html = ""
 
+    line = f'{badge}<span> {_escape(time_utc8)} · {_escape(component_label)} · {summary_text}</span>'
+    body = (
+        f'<div class="log-entry-head">{"".join(head_parts)}</div>'
+        f'<p class="log-summary">{summary_text}</p>{meta_html}{detail_html}'
+    )
     return (
         f'<li class="log-entry log-entry--{_escape(level)}" '
         f'data-log-id="{log_id}" data-level="{_escape(level)}">'
-        f'<div class="log-entry-head">{"".join(head_parts)}</div>'
-        f'<p class="log-summary">{_escape(summary)}</p>'
-        f"{meta_html}"
-        f"{detail_html}"
-        "</li>"
+        f'{compact_item(line, body)}</li>'
     )
 
 

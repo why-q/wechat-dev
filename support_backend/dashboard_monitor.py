@@ -13,6 +13,7 @@ import json
 import math
 from typing import Any
 
+from .dashboard_controls import compact_item
 from .shared import escape_html, render_notice_html
 
 
@@ -56,6 +57,7 @@ _GROUP_META: tuple[tuple[str, str, str], ...] = (
 
 MONITOR_SCRIPT: str = (
     "(function(){"
+    "function bindDom(){"
     "var fb=document.getElementById('monitor-log-filter-bar');"
     "if(fb){"
     "var btns=[].slice.call(fb.querySelectorAll('[data-filter]'));"
@@ -88,13 +90,18 @@ MONITOR_SCRIPT: str = (
     "allBtns.forEach(function(b){b.disabled=true;});"
     "});"
     "});"
-    "if(typeof window!=='undefined'&&window.addEventListener){"
-    "window.addEventListener('pageshow',function(){"
-    "forms.forEach(function(form){form.removeAttribute('data-submitting');});"
-    "var allBtns=[].slice.call(document.querySelectorAll('form[data-probe-form] button[type=\"submit\"]'));"
-    "allBtns.forEach(function(b){b.disabled=false;});"
-    "});"
     "}"
+    "window.addEventListener('dashboard:content-swapped',bindDom);"
+    "window.addEventListener('pageshow',function(){"
+    "document.querySelectorAll('form[data-probe-form]').forEach(function(form){"
+    "if(!form.hasAttribute('data-submitting'))return;"
+    "form.removeAttribute('data-submitting');"
+    "var active=form.querySelector('button[type=\"submit\"]');"
+    "if(active)active.textContent=active.getAttribute('data-probe-label');"
+    "});"
+    "document.querySelectorAll('form[data-probe-form] button[type=\"submit\"]').forEach(function(b){b.disabled=false;});"
+    "});"
+    "bindDom();"
     "})();"
 )
 
@@ -333,51 +340,17 @@ MONITOR_EXTRA_CSS: str = """
   font-size: 12px;
 }
 
-.monitor-card-grid {
+.monitor-records {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  gap: 6px;
   min-width: 0;
 }
 
-.monitor-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  background: var(--surface);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-medium);
+.monitor-records .compact-body {
+  display: grid;
+  gap: 8px;
   min-width: 0;
-}
-
-.monitor-card--degraded {
-  border-left: 3px solid var(--ochre);
-}
-
-.monitor-card--down {
-  border-left: 3px solid var(--rust);
-}
-
-.monitor-card--unconfigured {
-  background: var(--surface-tint);
-}
-
-.monitor-card-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 10px;
-  min-width: 0;
-}
-
-.monitor-card-title-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
-  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .monitor-card-name {
@@ -388,13 +361,6 @@ MONITOR_EXTRA_CSS: str = """
   color: var(--ink);
   line-height: 1.3;
   overflow-wrap: anywhere;
-}
-
-.monitor-card-metrics {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
 }
 
 .monitor-latency {
@@ -430,7 +396,7 @@ MONITOR_EXTRA_CSS: str = """
 }
 
 .monitor-card-desc {
-  margin: -4px 0 0;
+  margin: 0;
   color: var(--muted);
   font-size: 12.5px;
   line-height: 1.45;
@@ -457,14 +423,9 @@ MONITOR_EXTRA_CSS: str = """
   padding: 1px 6px;
   border-radius: 3px;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .monitor-model-badge {
-  display: inline-flex;
-  align-items: center;
   padding: 1px 6px;
   border-radius: 3px;
   background: var(--teal-soft);
@@ -472,9 +433,6 @@ MONITOR_EXTRA_CSS: str = """
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .monitor-meta-stat {
@@ -622,18 +580,7 @@ MONITOR_EXTRA_CSS: str = """
   stroke-dasharray: 2.5 2.5;
 }
 
-/* Card Footer Actions & Diagnostics Details */
-.monitor-card-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding-top: 8px;
-  border-top: 1px solid var(--rule);
-  min-width: 0;
-}
-
+/* Service Actions & Diagnostics */
 .monitor-card-actions {
   display: inline-flex;
   flex-wrap: wrap;
@@ -641,45 +588,7 @@ MONITOR_EXTRA_CSS: str = """
   gap: 6px;
 }
 
-.monitor-diag {
-  flex: 1 1 140px;
-  min-width: 0;
-}
-
-.monitor-diag-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--green-ink);
-  font-size: 12.5px;
-  font-weight: 550;
-  cursor: pointer;
-  list-style: none;
-  padding: 4px 0;
-  user-select: none;
-}
-
-.monitor-diag-summary::-webkit-details-marker {
-  display: none;
-}
-
-.monitor-diag-summary::before {
-  content: "";
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  border-right: 1.5px solid currentColor;
-  border-bottom: 1.5px solid currentColor;
-  transform: rotate(-45deg);
-  transition: transform 150ms ease;
-}
-
-.monitor-diag[open] > .monitor-diag-summary::before {
-  transform: rotate(45deg);
-}
-
 .monitor-diag-body {
-  margin-top: 8px;
   padding: 10px 12px;
   border-radius: var(--radius-small);
   background: var(--surface-tint);
@@ -695,6 +604,7 @@ MONITOR_EXTRA_CSS: str = """
 .monitor-diag-line {
   margin: 0;
   line-height: 1.45;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
@@ -712,7 +622,7 @@ MONITOR_EXTRA_CSS: str = """
 
 .monitor-diag-dl {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
   gap: 4px 12px;
   margin: 2px 0 0;
   padding-top: 6px;
@@ -723,7 +633,7 @@ MONITOR_EXTRA_CSS: str = """
   color: var(--muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11.5px;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .monitor-diag-dl dd {
@@ -734,50 +644,6 @@ MONITOR_EXTRA_CSS: str = """
   overflow-wrap: anywhere;
 }
 
-/* Recent Check & Incident Table */
-.monitor-log-table {
-  min-width: 640px;
-}
-
-.monitor-log-table td {
-  color: var(--body-ink);
-}
-
-.monitor-log-time {
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
-}
-
-.monitor-log-svc {
-  font-weight: 550;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.monitor-log-lat {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.monitor-log-http {
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.monitor-log-summary {
-  max-width: 340px;
-  overflow-wrap: anywhere;
-  line-height: 1.4;
-}
-
-.monitor-log-empty-row td {
-  text-align: center;
-  color: var(--muted);
-  padding: 18px 10px;
-}
-
 .monitor-empty {
   padding: 12px 0 4px;
 }
@@ -786,10 +652,6 @@ MONITOR_EXTRA_CSS: str = """
 @media (max-width: 960px) {
   .kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .monitor-card-grid {
-    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1128,7 +990,8 @@ def _render_probe_form(
         f'<input type="hidden" name="service_key" value="{_escape(service_key)}" />'
         f'<input type="hidden" name="mode" value="{_escape(mode)}" />'
         f'<input type="hidden" name="filter" value="{_escape(clean_filter)}" />'
-        f'<button type="submit" class="{_escape(btn_class)}"{title_attr}>{_escape(label)}</button>'
+        f'<button type="submit" class="{_escape(btn_class)}" data-probe-label="{_escape(label)}"'
+        f'{title_attr}>{_escape(label)}</button>'
         "</form>"
     )
 
@@ -1291,7 +1154,7 @@ def _render_kpi_strip(payload: Mapping[str, Any], services: Sequence[Mapping[str
 
 def _render_service_diagnostics(latest: Mapping[str, Any] | None) -> str:
     if not isinstance(latest, Mapping):
-        body = '<p class="monitor-diag-line">尚无探活诊断记录，可点击「探活」立即检测。</p>'
+        body = '<p class="monitor-diag-line">尚无探活诊断记录。</p>'
     else:
         parts: list[str] = []
         summary = str(latest.get("summary") or "").strip()
@@ -1321,12 +1184,7 @@ def _render_service_diagnostics(latest: Mapping[str, Any] | None) -> str:
             parts.append('<p class="monitor-diag-line">暂无附加诊断信息。</p>')
         body = "".join(parts)
 
-    return (
-        '<details class="monitor-diag">'
-        '<summary class="monitor-diag-summary">诊断详情</summary>'
-        f'<div class="monitor-diag-body">{body}</div>'
-        "</details>"
-    )
+    return f'<div class="monitor-diag-body">{body}</div>'
 
 
 def _render_service_card(
@@ -1418,40 +1276,27 @@ def _render_service_card(
 
     desc_html = f'<p class="monitor-card-desc">{_escape(description)}</p>' if description else ""
 
-    actions_html = _render_probe_form(key, "light", "探活", filter_mode=filter_mode)
-    if supports_deep:
-        actions_html += _render_probe_form(
-            key,
-            "deep",
-            "深度验证",
-            title="发送最小真实校验请求验证可用性",
-            filter_mode=filter_mode,
-        )
+    actions_html = ""
+    if can_probe:
+        actions = _render_probe_form(key, "light", "探活", filter_mode=filter_mode)
+        if supports_deep:
+            actions += _render_probe_form(
+                key,
+                "deep",
+                "深度验证",
+                title="发送最小真实校验请求验证可用性",
+                filter_mode=filter_mode,
+            )
+        actions_html = f'<div class="monitor-card-actions">{actions}</div>'
 
     hb_html = render_heartbeat_strip(history, max_bars=36)
     spark_html = render_latency_sparkline_svg(history)
-    diag_html = _render_service_diagnostics(latest)
-
-    foot_parts = []
-    if can_probe and actions_html:
-        foot_parts.append(f'<div class="monitor-card-actions">{actions_html}</div>')
-    if diag_html:
-        foot_parts.append(diag_html)
-    foot_html = f'<div class="monitor-card-foot">{"".join(foot_parts)}</div>' if foot_parts else ""
-
-    return (
-        f'<article class="monitor-card monitor-card--{_escape(status)}" '
-        f'data-service-key="{_escape(key)}">'
-        '<div class="monitor-card-head">'
-        '<div class="monitor-card-title-group">'
+    status_badge = _render_status_badge(status)
+    summary = f'{status_badge} {_escape(name)} · {_escape(latency_str)}'
+    body = (
         f'<h3 class="monitor-card-name">{_escape(name)}</h3>'
-        f"{_render_status_badge(status)}"
-        "</div>"
-        '<div class="monitor-card-metrics">'
-        f'<span class="{lat_cls}">{_escape(latency_str)}</span>'
-        f"{mode_tag}"
-        "</div>"
-        "</div>"
+        f'<div class="monitor-card-meta">{status_badge} '
+        f'<span class="{lat_cls}">{_escape(latency_str)}</span>{mode_tag}</div>'
         f"{desc_html}"
         f'<div class="monitor-card-meta">{"".join(meta_parts)}</div>'
         '<div class="monitor-telemetry">'
@@ -1461,8 +1306,11 @@ def _render_service_card(
         "</div>"
         f'<div class="monitor-viz-row">{hb_html}{spark_html}</div>'
         "</div>"
-        f"{foot_html}"
-        "</article>"
+        f"{actions_html}{_render_service_diagnostics(latest)}"
+    )
+    return (
+        f'<article class="monitor-card monitor-card--{_escape(status)}" '
+        f'data-service-key="{_escape(key)}">{compact_item(summary, body)}</article>'
     )
 
 
@@ -1507,7 +1355,7 @@ def _render_service_groups(
             "</div>"
             f'<span class="period-chip">{ok_in_grp} / {len(items)} 正常</span>'
             "</div>"
-            f'<div class="monitor-card-grid">{cards_html}</div>'
+            f'<div class="monitor-records">{cards_html}</div>'
             "</section>"
         )
     return "".join(sections)
@@ -1601,27 +1449,22 @@ def _render_recent_logs_panel(
         mode_cls = "monitor-mode-tag monitor-mode-tag--deep" if mode_val == "deep" else "monitor-mode-tag"
         lat_str = _format_latency(row.get("latency_ms"))
 
-        http_status = _safe_int(row.get("http_status"), None)
-        http_parts: list[str] = []
-        if http_status is not None:
-            http_parts.append(f"HTTP {http_status}")
-        if err_code:
-            http_parts.append(f'<code class="monitor-diag-code">{_escape(err_code)}</code>')
-        http_cell = " ".join(http_parts) if http_parts else "—"
-
-        summary = str(row.get("summary") or "").strip() or "—"
+        status_badge = _render_status_badge(status)
+        time_html = f'<time class="monitor-time">{_escape(ts_str)}</time>'
+        summary = (
+            f'{status_badge} {time_html} · {_escape(svc_name)} · '
+            f'{_escape(row.get("summary") or err_code or "—")}'
+        )
+        body = (
+            f'<div class="monitor-card-meta"><span>{time_html} (UTC+8)</span><span>{_escape(svc_name)}</span>'
+            f'<span class="{mode_cls}">{_escape(_format_mode_label(mode_val))}</span>'
+            f'{status_badge}<span class="monitor-latency">{_escape(lat_str)}</span></div>'
+            f'{_render_service_diagnostics(row)}'
+        )
         hidden_attr = " hidden" if (mode_norm == "abnormal" and not is_abnormal) else ""
-
         row_html_parts.append(
-            f'<tr class="monitor-log-row" data-abnormal="{"1" if is_abnormal else "0"}"{hidden_attr}>'
-            f'<td class="monitor-log-time">{_escape(ts_str)}</td>'
-            f'<td class="monitor-log-svc">{_escape(svc_name)}</td>'
-            f'<td><span class="{mode_cls}">{_escape(_format_mode_label(mode_val))}</span></td>'
-            f"<td>{_render_status_badge(status)}</td>"
-            f'<td class="monitor-log-lat">{_escape(lat_str)}</td>'
-            f'<td class="monitor-log-http">{http_cell}</td>'
-            f'<td class="monitor-log-summary">{_escape(summary)}</td>'
-            "</tr>"
+            f'<article class="monitor-log-row" data-abnormal="{"1" if is_abnormal else "0"}"{hidden_attr}>'
+            f'{compact_item(summary, body)}</article>'
         )
 
     all_pressed = "true" if mode_norm == "all" else "false"
@@ -1644,25 +1487,9 @@ def _render_recent_logs_panel(
     else:
         empty_filter_hidden = "" if (mode_norm == "abnormal" and abnormal_count == 0) else " hidden"
         body_html = (
-            '<div class="table-wrap">'
-            '<table class="data-table monitor-log-table">'
-            "<thead><tr>"
-            "<th>时间 (UTC+8)</th>"
-            "<th>服务</th>"
-            "<th>模式</th>"
-            "<th>状态</th>"
-            '<th class="monitor-log-lat">耗时</th>'
-            "<th>HTTP / 错误码</th>"
-            "<th>摘要</th>"
-            "</tr></thead>"
-            "<tbody>"
-            f'{"".join(row_html_parts)}'
-            f'<tr id="monitor-log-empty-filter" class="monitor-log-empty-row"{empty_filter_hidden}>'
-            '<td colspan="7">当前筛选条件下暂无异常记录。</td>'
-            "</tr>"
-            "</tbody>"
-            "</table>"
-            "</div>"
+            f'<div class="monitor-records">{"".join(row_html_parts)}</div>'
+            f'<p id="monitor-log-empty-filter" class="panel-note monitor-empty"{empty_filter_hidden}>'
+            '当前筛选条件下暂无异常记录。</p>'
         )
 
     return (

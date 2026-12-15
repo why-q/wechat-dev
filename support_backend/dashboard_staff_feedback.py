@@ -8,6 +8,7 @@ import hashlib
 from typing import Any, Final
 from urllib.parse import quote
 
+from .dashboard_controls import action_dialog, compact_item
 from .media import (
     STAFF_FEEDBACK_MAX_ATTACHMENTS,
     STAFF_FEEDBACK_MAX_FILE_BYTES,
@@ -185,7 +186,7 @@ def _render_category_filters(*, active_status: str, active_category: str) -> str
     return f'<div class="sfb-cat-filters" role="navigation" aria-label="反馈类型筛选">{"".join(links)}</div>'
 
 
-def _render_composer_form(*, is_admin: bool) -> str:
+def _render_composer_form() -> str:
     cat_options: list[str] = []
     for idx, (cat_key, (cat_label, _tone, placeholder)) in enumerate(STAFF_FEEDBACK_CATEGORY_META.items()):
         checked = " checked" if idx == 0 else ""
@@ -202,7 +203,6 @@ def _render_composer_form(*, is_admin: bool) -> str:
         "video/mp4,video/webm,video/quicktime,video/x-matroska,"
         ".pdf,.txt,.log,.md,.csv,.json"
     )
-    submit_label = "保存反馈记录" if is_admin else "发送给管理员"
     return (
         '<form class="sfb-form" id="sfb-submit-form" method="post" '
         'action="/dashboard/staff-feedback/submit" enctype="multipart/form-data" data-no-pending="1">'
@@ -282,7 +282,7 @@ def _render_composer_form(*, is_admin: bool) -> str:
         "</div>"
         '<div class="sfb-form-footer">'
         '<span class="sfb-form-error" id="sfb-form-error" role="alert" aria-live="polite"></span>'
-        f'<button class="button" type="submit" id="sfb-submit-btn">{submit_label}</button>'
+        '<button class="button" type="submit" id="sfb-submit-btn">发送给管理员</button>'
         "</div>"
         "</form>"
     )
@@ -414,17 +414,13 @@ def _render_feedback_card(
             if cat == "permission"
             else ""
         )
-        actions_html = (
-            '<div class="sfb-item-actions">'
+        triage_form = (
             f'<form class="sfb-admin-triage-form" method="post" action="/dashboard/admin/staff-feedback/{fid}/update">'
             f'<input type="hidden" name="filter_status" value="{escape_html(active_status)}">'
             f'<input type="hidden" name="filter_category" value="{escape_html(active_category)}">'
-            '<div class="sfb-admin-triage-row">'
             '<label class="sfb-inline-field"><span>状态</span>'
             f'<select class="form-control" name="status">{status_opts}</select>'
             "</label>"
-            f"{perm_shortcut}"
-            "</div>"
             '<label class="sfb-field"><span>回复给馆员（选填）</span>'
             f'<textarea class="form-control sfb-reply-textarea" name="admin_reply" rows="2" '
             f'maxlength="{STAFF_FEEDBACK_REPLY_MAX_LEN}" placeholder="输入处理结果、修复进展或权限开通说明…">'
@@ -434,6 +430,11 @@ def _render_feedback_card(
             '<button class="button button--xs" type="submit">保存处理与回复</button>'
             "</div>"
             "</form>"
+        )
+        actions_html = (
+            '<div class="sfb-item-actions">'
+            f'{action_dialog(f"sfb-triage-{fid}", "处理与回复", triage_form)}'
+            f"{perm_shortcut}"
             '<details class="trash-confirm sfb-delete-details">'
             '<summary class="button button--danger-quiet button--xs">删除</summary>'
             f'<form class="trash-confirm-popover" method="post" action="/dashboard/admin/staff-feedback/{fid}/delete">'
@@ -460,26 +461,26 @@ def _render_feedback_card(
             "</div>"
         )
 
-    id_attr = f' id="staff-feedback-{fid}"' if fid else ""
-    cls = "sfb-item sfb-item--unread" if is_unread_reply else "sfb-item"
-    return (
-        f'<li class="{cls}"{id_attr}>'
-        '<div class="sfb-item-head">'
-        '<div class="sfb-item-title-group">'
+    safe_title = escape_html(title)
+    summary = (
+        f'<span class="badge {status_tone}">{escape_html(status_label)}</span> '
+        f"{unread_badge} {safe_title}"
+    )
+    body = (
+        f'<h3 class="sfb-item-title">{safe_title}</h3>'
+        '<div class="sfb-item-meta">'
         f'<span class="badge {cat_tone}">{escape_html(cat_label)}</span>'
-        f'<span class="badge {status_tone}">{escape_html(status_label)}</span>'
-        f"{unread_badge}"
-        f'<h3 class="sfb-item-title">{escape_html(title)}</h3>'
-        "</div>"
-        f'<div class="sfb-item-meta">{"".join(meta_parts)}</div>'
-        "</div>"
+        f'{"".join(meta_parts)}'
         f"{ctx_html}"
+        "</div>"
         f'<div class="sfb-item-body">{escape_html(content)}</div>'
         f"{att_html}"
         f"{reply_box}"
         f"{actions_html}"
-        "</li>"
     )
+    key = f"staff-feedback-{fid}" if fid else ""
+    cls = "sfb-item sfb-item--unread" if is_unread_reply else "sfb-item"
+    return f'<li class="{cls}">{compact_item(summary, body, key=key)}</li>'
 
 
 def render_staff_feedback_page(
@@ -518,24 +519,13 @@ def render_staff_feedback_page(
 
     composer_panel = ""
     if not is_admin:
-        composer_panel = (
-            '<section class="panel panel--span-12 sfb-composer-panel" aria-labelledby="sfb-compose-title">'
-            '<div class="panel-head">'
-            '<h2 id="sfb-compose-title">提交反馈给管理员</h2>'
-            '<span class="period-chip">仅您与管理员可见</span>'
-            "</div>"
-            f"{_render_composer_form(is_admin=False)}"
-            "</section>"
+        composer = action_dialog(
+            "sfb-compose",
+            "提交反馈",
+            '<p class="panel-note">仅您与管理员可见</p>' + _render_composer_form(),
+            title="提交反馈给管理员",
         )
-
-    admin_compose_drawer = ""
-    if is_admin:
-        admin_compose_drawer = (
-            '<details class="queue-details sfb-admin-compose-details">'
-            "<summary>代录 / 测试提交</summary>"
-            f'<div class="sfb-admin-compose-body">{_render_composer_form(is_admin=True)}</div>'
-            "</details>"
-        )
+        composer_panel = f'<div class="panel--span-12 sfb-composer-panel">{composer}</div>'
 
     if not rows:
         empty_msg = (
@@ -565,7 +555,6 @@ def render_staff_feedback_page(
         f'<h2 id="sfb-list-title">{list_title}</h2>'
         f'<span class="period-chip">{escape_html(list_badge)}</span>'
         "</div>"
-        f"{admin_compose_drawer}"
         f"{list_body}"
         "</section>"
     )
@@ -910,6 +899,8 @@ STAFF_FEEDBACK_SCRIPT: Final[str] = (
     "if(recBtn){recBtn.disabled=true;recBtn.title='当前浏览器或非 HTTPS 环境不支持网页录屏，请使用系统录屏后选择视频文件上传';}"
     "if(recAudioOpt)recAudioOpt.hidden=true;"
     "}else if(recBtn){"
+    "var composer=form.closest('dialog');"
+    "if(composer)composer.addEventListener('close',function(){finishRecording(false);});"
     "recBtn.addEventListener('click',function(){"
     "if(recState.active)return;"
     "var vidCnt=pendingEntries.filter(function(e){return e.kind==='video';}).length;"
@@ -919,6 +910,7 @@ STAFF_FEEDBACK_SCRIPT: Final[str] = (
     "var withAudio=Boolean(recAudioChk&&recAudioChk.checked);"
     "navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:15,max:30}},audio:withAudio})"
     ".then(function(stream){"
+    "if(composer&&(!composer.open||!composer.isConnected)){stopStreamTracks(stream);return;}"
     "var mime=pickRecorderMime();"
     "var opts=mime?{mimeType:mime,videoBitsPerSecond:1500000}:{videoBitsPerSecond:1500000};"
     "var rec;"

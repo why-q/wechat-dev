@@ -13,6 +13,7 @@ import re
 from typing import Any
 from urllib.parse import quote
 
+from .dashboard_controls import action_dialog, compact_item
 from .eval_schema import (
     VALID_ABSTAIN_REASONS,
     VALID_ACTIONS,
@@ -226,49 +227,6 @@ EVAL_EXTRA_CSS: str = """
   overflow-y: auto;
 }
 
-.eval-history-link {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 9px 11px;
-  border-radius: var(--radius-small);
-  border: 1px solid var(--rule);
-  background: var(--surface);
-  text-decoration: none;
-  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
-}
-
-.eval-history-link[aria-current="true"] {
-  border-color: var(--green-border);
-  background: var(--green-soft);
-}
-
-@media (hover: hover) {
-  .eval-history-link:hover:not([aria-current="true"]) {
-    background: var(--surface-tint);
-    border-color: var(--rule-strong);
-  }
-}
-
-.eval-history-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.eval-history-id {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  font-size: 12.5px;
-  color: var(--ink);
-  font-weight: 600;
-}
-
 .eval-history-sub {
   margin: 0;
   color: var(--muted);
@@ -295,92 +253,7 @@ EVAL_EXTRA_CSS: str = """
   border-bottom: 0;
 }
 
-.eval-diag-details > summary::-webkit-details-marker {
-  display: none;
-}
-
-.eval-diag-row {
-  display: grid;
-  grid-template-columns: 74px 92px minmax(0, 1fr) 172px 124px 62px;
-  align-items: center;
-  gap: 8px 10px;
-  padding: 10px 8px;
-  list-style: none;
-  cursor: pointer;
-  font-size: 12.5px;
-  transition: background-color 140ms var(--ease);
-}
-
-@media (hover: hover) {
-  .eval-diag-row:hover {
-    background: var(--surface-tint);
-  }
-}
-
-.eval-diag-details[open] > .eval-diag-row {
-  background: var(--surface-tint);
-}
-
-.eval-diag-head {
-  display: grid;
-  grid-template-columns: 74px 92px minmax(0, 1fr) 172px 124px 62px;
-  align-items: center;
-  gap: 8px 10px;
-  padding: 7px 8px;
-  border-bottom: 1px solid var(--rule-strong);
-  border-radius: var(--radius-small) var(--radius-small) 0 0;
-  background: var(--surface-tint);
-  color: var(--muted);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.eval-diag-id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  color: var(--ink);
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.eval-diag-q {
-  min-width: 0;
-  color: var(--ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.eval-diag-actions {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--body-ink);
-  min-width: 0;
-}
-
-.eval-diag-stage {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.eval-diag-ms {
-  text-align: right;
-  color: var(--muted);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
 .eval-diag-body {
-  padding: 12px 14px 14px;
-  background: var(--surface-tint);
-  border-top: 1px dashed var(--rule);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -502,26 +375,6 @@ EVAL_EXTRA_CSS: str = """
   gap: 6px;
 }
 
-.eval-gap-item {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding: 7px 10px;
-  border-radius: var(--radius-small);
-  background: var(--surface);
-  border: 1px solid var(--ochre-border);
-  font-size: 12.5px;
-  color: var(--ink);
-}
-
-.eval-gap-text {
-  flex: 1 1 240px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
 .eval-filter-bar {
   display: flex;
   flex-wrap: wrap;
@@ -546,51 +399,7 @@ EVAL_EXTRA_CSS: str = """
   margin-bottom: 4px;
 }
 
-.eval-editor-drawer {
-  grid-column: span 12;
-  background: var(--surface);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-medium);
-  overflow: hidden;
-}
-
-.eval-editor-drawer > summary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 13px 18px;
-  cursor: pointer;
-  list-style: none;
-  color: var(--ink);
-  font-family: var(--font-serif);
-  font-size: 15px;
-  font-weight: 600;
-  background: var(--surface-tint);
-}
-
-.eval-editor-drawer > summary::-webkit-details-marker {
-  display: none;
-}
-
-.eval-editor-drawer > summary::after {
-  content: "展开表单";
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--green);
-}
-
-.eval-editor-drawer[open] > summary {
-  border-bottom: 1px solid var(--rule);
-}
-
-.eval-editor-drawer[open] > summary::after {
-  content: "收起表单";
-}
-
 .eval-editor-body {
-  padding: 16px 18px 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -598,7 +407,7 @@ EVAL_EXTRA_CSS: str = """
 
 .eval-form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
   gap: 10px 12px;
 }
 
@@ -624,23 +433,6 @@ EVAL_EXTRA_CSS: str = """
   list-style: none;
   margin: 0;
   padding: 0;
-}
-
-.eval-case-row {
-  padding: 12px 0;
-  border-bottom: 1px solid var(--rule);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.eval-case-row:first-child {
-  padding-top: 2px;
-}
-
-.eval-case-row:last-child {
-  border-bottom: 0;
-  padding-bottom: 2px;
 }
 
 .eval-case-head {
@@ -794,33 +586,6 @@ EVAL_EXTRA_CSS: str = """
   border: 1px solid var(--rule-strong);
 }
 
-.eval-candidate-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 12px;
-}
-
-.eval-candidate-card {
-  padding: 14px 16px;
-  border-radius: var(--radius-medium);
-  border: 1px solid var(--rule);
-  background: var(--surface);
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 10px;
-  min-width: 0;
-}
-
-.eval-candidate-q {
-  margin: 0;
-  color: var(--ink);
-  font-size: 13.5px;
-  font-weight: 550;
-  line-height: 1.55;
-  overflow-wrap: anywhere;
-}
-
 .eval-candidate-tags {
   display: flex;
   flex-wrap: wrap;
@@ -859,19 +624,6 @@ EVAL_EXTRA_CSS: str = """
 }
 
 @media (max-width: 900px) {
-  .eval-diag-head {
-    display: none;
-  }
-  .eval-diag-row {
-    grid-template-columns: auto auto minmax(0, 1fr);
-    gap: 5px 8px;
-  }
-  .eval-diag-actions,
-  .eval-diag-stage,
-  .eval-diag-ms {
-    grid-column: 1 / -1;
-    text-align: left;
-  }
   .eval-detail-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -953,21 +705,6 @@ EVAL_EXTRA_CSS: str = """
   font-size: 12px;
 }
 
-.eval-progress-feed-item {
-  display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.eval-progress-feed-q {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--ink);
-}
-
 @media (max-width: 640px) {
   .eval-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -985,14 +722,8 @@ EVAL_EXTRA_CSS: str = """
     grid-template-columns: 92px minmax(0, 1fr) auto;
     gap: 6px;
   }
-  .eval-candidate-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .eval-bubble-row {
     max-width: 100%;
-  }
-  .eval-progress-feed-item {
-    grid-template-columns: auto auto minmax(0, 1fr);
   }
 }
 """
@@ -1794,8 +1525,10 @@ def _render_runs_tab(
     running_job: Mapping[str, Any] | None,
     status_filter: str,
     cases: Sequence[EvalCase] = (),
+    form_error: str = "",
 ) -> str:
     summary = _summarize_report(active_report, cases=cases)
+    clean_status = status_filter if status_filter in _VALID_STATUS_FILTERS else "all"
     is_running = (
         isinstance(running_job, Mapping)
         and bool(running_job)
@@ -1847,14 +1580,14 @@ def _render_runs_tab(
                 ev_q = str(ev.get("question") or "（无文本）").strip()
                 ev_stage = str(ev.get("stage_path") or "—").strip()
                 ev_ms = _fmt_ms(ev.get("duration_ms"))
+                feed_summary = f'{_status_badge_html(ev_st)} <code class="eval-code">{_esc(ev_cid)}</code> · {_esc(ev_q)}'
+                feed_detail = (
+                    f'<p class="eval-case-question">{_esc(ev_q)}</p>'
+                    f'<p class="panel-note"><code class="eval-code">{_esc(ev_stage)}</code> · {_esc(ev_ms)}</p>'
+                )
                 feed_lis.append(
-                    '<li class="eval-progress-feed-item">'
-                    f"{_status_badge_html(ev_st)}"
-                    f'<code class="eval-code">{_esc(ev_cid)}</code>'
-                    f'<span class="eval-progress-feed-q">{_esc(ev_q)}</span>'
-                    f'<code class="eval-code">{_esc(ev_stage)}</code>'
-                    f'<span class="panel-note">{_esc(ev_ms)}</span>'
-                    "</li>"
+                    f'<li class="eval-progress-feed-item">'
+                    f'{compact_item(feed_summary, feed_detail, key=f"eval-recent-{ev_cid}")}</li>'
                 )
         feed_html = (
             f'<ul class="eval-progress-feed" id="eval-prog-feed">{"".join(feed_lis)}</ul>'
@@ -1906,13 +1639,9 @@ def _render_runs_tab(
     holdout_count = sum(1 for c in cases if c.split == "holdout")
     total_case_count = len(cases)
 
-    action_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="eval-run-bar-title">'
-        '<div class="panel-head">'
-        '<div><h2 id="eval-run-bar-title">发起评测</h2></div>'
-        f'<span class="period-chip">{_esc(summary["created_at"] or "按需触发")}</span>'
-        "</div>"
-        '<form class="eval-run-form" method="post" action="/dashboard/eval/run" '
+    run_form = (
+        _render_notice(form_error, "error")
+        + '<form class="eval-run-form" method="post" action="/dashboard/eval/run" '
         'data-pending-immediate="1" data-pending-title="正在启动评测任务" '
         'data-pending-desc="正在加载评测集并准备隔离临时运行环境，请稍候…">'
         '<label class="eval-field">评测层级 (layer)'
@@ -1949,8 +1678,15 @@ def _render_runs_tab(
         "</button>"
         "</div>"
         "</form>"
-        f"{running_banner}"
-        "</section>"
+    )
+    run_dialog = action_dialog("eval-run-config", "配置评测", run_form, opened=bool(form_error))
+    action_panel = (
+        '<section class="panel panel--span-12" aria-labelledby="eval-run-bar-title">'
+        '<div class="panel-head">'
+        '<h2 id="eval-run-bar-title">发起评测</h2>'
+        '<div class="eval-run-actions">'
+        f'<span class="period-chip">{_esc(summary["created_at"] or "按需触发")}</span>'
+        f'{run_dialog}</div></div>{running_banner}</section>'
     )
 
     kpi_html = _render_kpi_strip(summary)
@@ -1986,7 +1722,7 @@ def _render_runs_tab(
     extra_notes: list[str] = []
     val_errors = summary["validation_errors"]
     if val_errors:
-        items_li = "".join(f"<li>{_esc(err)}</li>" for err in val_errors)
+        items_li = "".join(f'<li>{compact_item(_esc(err), f"<p>{_esc(err)}</p>")}</li>' for err in val_errors)
         extra_notes.append(
             '<div class="eval-reasons-box" style="margin-top:12px">'
             f"<strong>Schema / 语料锚点校验错误（{len(val_errors)}）</strong>"
@@ -1995,7 +1731,7 @@ def _render_runs_tab(
         )
     report_gap_warnings = summary["corpus_gap_warnings"]
     if report_gap_warnings:
-        items_li = "".join(f"<li>{_esc(w)}</li>" for w in report_gap_warnings)
+        items_li = "".join(f'<li>{compact_item(_esc(w), f"<p>{_esc(w)}</p>")}</li>' for w in report_gap_warnings)
         extra_notes.append(
             '<div class="form-notice form-notice--warn" style="margin-top:12px;margin-bottom:0">'
             f"<strong>语料缺口升级提示（{len(report_gap_warnings)}）</strong>"
@@ -2027,24 +1763,23 @@ def _render_runs_tab(
             h_passed = bool(h.get("passed", False))
             h_summary = str(h.get("summary_text") or "").strip()
             h_state = "INCOMPLETE" if h_incomplete else ("PASS" if h_passed else "FAIL")
-            current_attr = ' aria-current="true"' if (rid and rid == active_report_id) else ""
+            is_current = bool(rid and rid == active_report_id)
+            current_attr = ' aria-current="true"' if is_current else ""
+            current_badge = '<span class="badge good">当前报告</span> ' if is_current else ""
             href = f"/dashboard/eval?tab=runs&report_id={_url_q(rid)}"
-            h_lis.append(
-                "<li>"
-                f'<a class="eval-history-link" href="{_esc(href)}"{current_attr}>'
-                '<div class="eval-history-top">'
-                '<span class="eval-history-id">'
-                f"<span>{_esc(rid or 'report')}</span>"
-                f'<span class="badge muted">{_esc(h_layer or "eval")}</span>'
-                f'<span class="badge muted">{_esc(h_split or "all")}</span>'
-                "</span>"
-                f"{_gate_badge_html(h_state)}"
-                "</div>"
+            if clean_status != "all":
+                href += f"&status={_url_q(clean_status)}"
+            h_title = (
+                f'{current_badge}{_gate_badge_html(h_state)} {_esc(rid or "report")} · '
+                f'{_esc(h_layer or "eval")} · {_esc(h_split or "all")}'
+            )
+            h_body = (
+                f'<p class="eval-history-sub">{_esc(rid or "report")} · {_esc(h_layer or "eval")} · {_esc(h_split or "all")}</p>'
                 f'<p class="eval-history-sub">{_esc(h_summary or created or "点击查看该次评测明细")}</p>'
                 f'{f"<span class=\"queue-time\">{_esc(created)}</span>" if (created and h_summary) else ""}'
-                "</a>"
-                "</li>"
+                f'<a class="button button--quiet button--xs" href="{_esc(href)}"{current_attr}>查看报告</a>'
             )
+            h_lis.append(f'<li>{compact_item(h_title, h_body)}</li>')
         history_body = f'<ul class="eval-history-list">{"".join(h_lis)}</ul>'
     else:
         history_body = '<p class="panel-note">暂无历史评测报告记录。</p>'
@@ -2061,7 +1796,6 @@ def _render_runs_tab(
 
     # Bottom panel: Per-case diagnostic table
     all_rows = summary["rows"]
-    clean_status = status_filter if status_filter in _VALID_STATUS_FILTERS else "all"
     cnt_all = len(all_rows)
     cnt_fail = sum(1 for r in all_rows if r["status"] == "fail")
     cnt_infra = sum(1 for r in all_rows if r["status"] == "infra_error")
@@ -2097,7 +1831,7 @@ def _render_runs_tab(
     )
 
     if not summary["has_report"]:
-        diag_body = '<p class="panel-note">尚未加载评测报告。点击上方「开始运行评测」或从右侧选择历史报告。</p>'
+        diag_body = '<p class="panel-note">尚未加载评测报告。点击「配置评测」发起评测，或从历史报告中选择一份。</p>'
     elif not filtered_rows:
         diag_body = '<p class="panel-note">当前筛选条件下没有需要展示的题目记录。</p>'
     else:
@@ -2215,23 +1949,14 @@ def _render_runs_tab(
                 right_card_label = "系统回复预览"
                 reply_block = '<p class="panel-note">（无回复正文 / 已静默忽略）</p>'
 
-            diag_items.append(
-                '<li class="eval-diag-item">'
-                '<details class="eval-diag-details">'
-                '<summary class="eval-diag-row">'
-                f"<span>{status_badge}</span>"
-                f'<span class="eval-diag-id">{_esc(cid)}</span>'
-                f'<span class="eval-diag-q" title="{_esc(q_text)}">{_esc(q_text)}</span>'
-                '<span class="eval-diag-actions">'
-                f'<code class="eval-code">{_esc(exp_act)}</code> → <code class="eval-code">{_esc(act_act)}</code>'
-                f"{gap_badge}"
-                "</span>"
-                f'<span class="eval-diag-stage" title="{_esc(stage)}">{_esc(stage)}</span>'
-                f'<span class="eval-diag-ms">{_esc(ms_str)}</span>'
-                "</summary>"
+            diag_summary = f'{status_badge} <code class="eval-code">{_esc(cid)}</code> · {_esc(q_text)}'
+            diag_detail = (
                 '<div class="eval-diag-body">'
                 f"{reasons_html}"
                 '<div class="eval-kv-chips">'
+                f'<span>题号：<code class="eval-code">{_esc(cid)}</code></span>{status_badge}'
+                f'<span>预期 → 实际：<code class="eval-code">{_esc(exp_act)}</code> → <code class="eval-code">{_esc(act_act)}</code></span>'
+                f'{gap_badge}<span>耗时：{_esc(ms_str)}</span>'
                 f'<span>切分：<code class="eval-code">{_esc(row["split"] or "—")}</code></span>'
                 f'<span>类别：<code class="eval-code">{_esc(_CATEGORY_LABELS.get(row["category"], row["category"] or "—"))}</code></span>'
                 f'<span>阶段路径：<code class="eval-code">{_esc(stage)}</code></span>'
@@ -2251,17 +1976,10 @@ def _render_runs_tab(
                 "</div>"
                 f"{judge_html}"
                 "</div>"
-                "</details>"
-                "</li>"
             )
+            diag_items.append(f'<li class="eval-diag-item">{compact_item(diag_summary, diag_detail)}</li>')
 
-        diag_body = (
-            '<div class="eval-diag-head" aria-hidden="true">'
-            "<span>状态</span><span>题号</span><span>测试提问</span>"
-            "<span>预期 → 实际动作</span><span>阶段路径</span><span style=\"text-align:right\">耗时</span>"
-            "</div>"
-            f'<ul class="eval-diag-list">{"".join(diag_items)}</ul>'
-        )
+        diag_body = f'<ul class="eval-diag-list">{"".join(diag_items)}</ul>'
 
     diag_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-diag-title">'
@@ -2309,6 +2027,7 @@ def _render_cases_tab(
     split_filter: str,
     category_filter: str,
     query_filter: str,
+    form_error: str = "",
 ) -> str:
     # 1. Corpus gap upgrade banner
     gap_banner_html = ""
@@ -2323,12 +2042,11 @@ def _render_cases_tab(
                 if cid_hint
                 else "/dashboard/eval?tab=cases&prefill_action=answer#eval-case-editor"
             )
-            gap_items.append(
-                '<li class="eval-gap-item">'
-                f'<span class="eval-gap-text">{_esc(warn)}</span>'
+            gap_body = (
+                f'<p class="eval-case-question">{_esc(warn)}</p>'
                 f'<a class="button button--quiet button--xs" href="{_esc(upgrade_href)}">升级为可答题</a>'
-                "</li>"
             )
+            gap_items.append(f'<li>{compact_item(_esc(warn), gap_body)}</li>')
         gap_banner_html = (
             '<section class="eval-gap-banner" aria-labelledby="eval-gap-title">'
             '<div class="eval-gap-head">'
@@ -2416,14 +2134,12 @@ def _render_cases_tab(
         "</section>"
     )
 
-    # 3. Collapsible / open-on-prefill add/override form
+    # 3. Add/override form with optional prefill
     pf = prefill_case if isinstance(prefill_case, Mapping) else {}
     has_prefill = any(
         str(pf.get(k) or "").strip()
         for k in ("case_id", "question", "expected_action", "intent_group", "gap_topic")
     )
-    open_attr = " open" if has_prefill else ""
-
     pf_case_id = str(pf.get("case_id") or "").strip()
     pf_split = str(pf.get("split") or "dev").strip()
     if pf_split not in VALID_SPLITS:
@@ -2486,10 +2202,9 @@ def _render_cases_tab(
         for r in ("", "corpus_gap", "permanent_abstain")
     )
 
-    editor_drawer = (
-        f'<details class="eval-editor-drawer" id="eval-case-editor"{open_attr}>'
-        "<summary>新增 / 编辑评测题</summary>"
-        '<form class="eval-editor-body" method="post" action="/dashboard/eval/cases/save">'
+    editor_form = (
+        _render_notice(form_error, "error")
+        + '<form class="eval-editor-body" method="post" action="/dashboard/eval/cases/save">'
         '<div class="eval-form-grid">'
         '<label class="eval-field">题号 (case_id)*'
         f'<input class="form-control" name="case_id" value="{_esc(pf_case_id)}" required placeholder="如 eval_069 或 eval_043">'
@@ -2577,7 +2292,10 @@ def _render_cases_tab(
         '<button class="button" type="submit">保存评测题</button>'
         "</div>"
         "</form>"
-        "</details>"
+    )
+    editor_dialog = action_dialog(
+        "eval-case-editor", "新增评测题", editor_form,
+        title="新增 / 编辑评测题", opened=has_prefill or bool(form_error),
     )
 
     # 4. Compact cases list
@@ -2604,7 +2322,11 @@ def _render_cases_tab(
                 else ""
             )
 
-            edit_href = f"/dashboard/eval?tab=cases&prefill_case_id={_url_q(c.case_id)}#eval-case-editor"
+            edit_href = (
+                f"/dashboard/eval?tab=cases&split={_url_q(clean_split)}"
+                f"&category={_url_q(clean_cat)}&q={_url_q(clean_q)}"
+                f"&prefill_case_id={_url_q(c.case_id)}#eval-case-editor"
+            )
             delete_form = (
                 '<form method="post" action="/dashboard/eval/cases/delete">'
                 f'<input type="hidden" name="case_id" value="{_esc(c.case_id)}">'
@@ -2645,8 +2367,8 @@ def _render_cases_tab(
                     f"<span>工单夹具：[{_esc(c.fixture.case_status)}] {_esc(c.fixture.case_summary)}</span>"
                 )
 
-            rows_html.append(
-                '<li class="eval-case-row">'
+            case_summary = f'<code class="eval-code">{_esc(c.case_id)}</code> {split_badge} · {_esc(display_q)}'
+            case_body = (
                 '<div class="eval-case-head">'
                 '<div class="eval-case-badges">'
                 f'<code class="eval-code">{_esc(c.case_id)}</code>'
@@ -2659,31 +2381,28 @@ def _render_cases_tab(
                 "</div>"
                 "</div>"
                 f'<p class="eval-case-question">{_esc(display_q)}</p>'
-                '<details class="queue-details">'
-                "<summary>查看标注规则与夹具详情</summary>"
                 f'<div class="eval-kv-chips">{"".join(detail_bits)}</div>'
-                "</details>"
-                "</li>"
             )
+            rows_html.append(f'<li>{compact_item(case_summary, case_body)}</li>')
         list_body = f'<ul class="eval-case-list">{"".join(rows_html)}</ul>'
 
     list_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-cases-list-title">'
         '<div class="panel-head">'
         '<h2 id="eval-cases-list-title">基准评测题库列表</h2>'
+        '<div class="eval-run-actions">'
         f'<span class="period-chip">显示 {len(filtered_cases)} / {len(all_cases)} 题</span>'
-        "</div>"
-        f"{list_body}"
-        "</section>"
+        f'{editor_dialog}</div></div>{list_body}</section>'
     )
 
-    return f'{gap_banner_html}<div class="dashboard-grid">{filter_panel}{editor_drawer}{list_panel}</div>'
+    return f'{gap_banner_html}<div class="dashboard-grid">{filter_panel}{list_panel}</div>'
 
 
 def _render_sandbox_tab(
     *,
     sandbox_result: Mapping[str, Any] | None,
     sandbox_form_defaults: Mapping[str, str] | None,
+    form_error: str = "",
 ) -> str:
     defaults = sandbox_form_defaults if isinstance(sandbox_form_defaults, Mapping) else {}
     res = sandbox_result if isinstance(sandbox_result, Mapping) else {}
@@ -2700,13 +2419,9 @@ def _render_sandbox_tab(
 
     fixture_open = " open" if fkind_val != "none" else ""
 
-    form_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="eval-sandbox-title">'
-        '<div class="panel-head">'
-        '<div><h2 id="eval-sandbox-title">单题试跑</h2></div>'
-        '<span class="badge good">零写入 · 隔离执行</span>'
-        "</div>"
-        '<form class="eval-editor-body" style="padding:0" method="post" action="/dashboard/eval/sandbox" '
+    sandbox_form = (
+        _render_notice(form_error, "error")
+        + '<form class="eval-editor-body" method="post" action="/dashboard/eval/sandbox" '
         'data-pending-immediate="1" data-pending-title="正在执行沙盒全链路试跑" '
         'data-pending-desc="正在隔离临时库中模拟运行 Filter → Tier 1 → Tier 2 RAG 完整决策链路，通常需要数秒，请稍候…">'
         '<label class="eval-field">读者提问内容 (question)'
@@ -2756,7 +2471,18 @@ def _render_sandbox_tab(
         '<button class="button" type="submit">沙盒试跑（零写入、不发微信）</button>'
         "</div>"
         "</form>"
-        "</section>"
+    )
+    sandbox_dialog = action_dialog(
+        "eval-sandbox-config", "配置沙盒试跑", sandbox_form,
+        opened=bool(form_error or (q_val and not res)),
+    )
+    form_panel = (
+        '<section class="panel panel--span-12" aria-labelledby="eval-sandbox-title">'
+        '<div class="panel-head">'
+        '<h2 id="eval-sandbox-title">单题试跑</h2>'
+        '<div class="eval-run-actions">'
+        '<span class="badge good">零写入 · 隔离执行</span>'
+        f'{sandbox_dialog}</div></div></section>'
     )
 
     # Trace result panel
@@ -2764,7 +2490,7 @@ def _render_sandbox_tab(
         trace_panel = (
             '<section class="panel panel--span-12" aria-labelledby="eval-trace-title">'
             '<div class="panel-head"><h2 id="eval-trace-title">管线执行轨迹与回复预览</h2></div>'
-            '<p class="panel-note">提交上方表单后，此处将实时展示 4 阶段决策链路（Filter → Tier 1a → Tier 1b /v1/systemone → Tier 2 RAG）、置信度、耗时拆解、出处核对及完整回复气泡。</p>'
+            '<p class="panel-note">通过「配置沙盒试跑」提交后，此处将展示 4 阶段决策链路（Filter → Tier 1a → Tier 1b /v1/systemone → Tier 2 RAG）、置信度、耗时拆解、出处核对及完整回复气泡。</p>'
             "</section>"
         )
         return f'<div class="dashboard-grid">{form_panel}{trace_panel}</div>'
@@ -2907,14 +2633,10 @@ def _render_sandbox_tab(
     return f'<div class="dashboard-grid">{form_panel}{trace_panel}</div>'
 
 
-def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]]) -> str:
-    scan_panel = (
-        '<section class="panel panel--span-12" aria-labelledby="eval-cand-scan-title">'
-        '<div class="panel-head">'
-        '<div><h2 id="eval-cand-scan-title">异常样本扫描</h2></div>'
-        '<span class="badge good">SQLite ?mode=ro 只读</span>'
-        "</div>"
-        '<p class="status-note" role="status">'
+def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]], form_error: str = "") -> str:
+    scan_form = (
+        _render_notice(form_error, "error")
+        + '<p class="status-note" role="status">'
         "安全保护：扫描严格以只读 URI（<code>?mode=ro</code>）访问生产 SQLite，自动剥离读者 OpenID 与精确时间戳，"
         "并对手机号、邮箱、学号/证件号等敏感字段执行正则脱敏后再展示。"
         "</p>"
@@ -2939,14 +2661,22 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]]) -> str:
         '<button class="button" type="submit">只读扫描并脱敏提取</button>'
         "</div>"
         "</form>"
-        "</section>"
+    )
+    scan_dialog = action_dialog("eval-cand-scan", "配置样本扫描", scan_form, opened=bool(form_error))
+    scan_panel = (
+        '<section class="panel panel--span-12" aria-labelledby="eval-cand-scan-title">'
+        '<div class="panel-head">'
+        '<h2 id="eval-cand-scan-title">异常样本扫描</h2>'
+        '<div class="eval-run-actions">'
+        '<span class="badge good">SQLite ?mode=ro 只读</span>'
+        f'{scan_dialog}</div></div></section>'
     )
 
     cand_items = [c for c in candidates if isinstance(c, Mapping)]
     if not cand_items:
-        list_body = '<p class="panel-note">暂无待审核的脱敏失败样本。点击上方「只读扫描并脱敏提取」开始扫描。</p>'
+        list_body = '<p class="panel-note">暂无待审核的脱敏失败样本。点击「配置样本扫描」开始扫描。</p>'
     else:
-        cards: list[str] = []
+        rows: list[str] = []
         for idx, cand in enumerate(cand_items, start=1):
             question = str(
                 cand.get("question")
@@ -2979,9 +2709,8 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]]) -> str:
                 f"&prefill_action={_url_q(suggested)}#eval-case-editor"
             )
 
-            cards.append(
-                '<article class="eval-candidate-card">'
-                "<div>"
+            cand_summary = f'<span class="draft-id">#{idx}</span> {_esc(date_bucket)} · {_esc(question or "（空文本）")}'
+            cand_body = (
                 '<div class="eval-case-head" style="margin-bottom:8px">'
                 '<div class="eval-case-badges">'
                 f'<span class="draft-id">#{idx}</span>'
@@ -2990,9 +2719,7 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]]) -> str:
                 "</div>"
                 f'<span class="badge ochre">建议动作：{_esc(suggested)}</span>'
                 "</div>"
-                f'<p class="eval-candidate-q">{_esc(question or "（空文本）")}</p>'
-                "</div>"
-                "<div>"
+                f'<p class="eval-case-question">{_esc(question or "（空文本）")}</p>'
                 '<div class="eval-candidate-tags" style="margin-bottom:10px">'
                 f"{reason_badges}{redact_badges}"
                 "</div>"
@@ -3001,10 +2728,9 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]]) -> str:
                 f'<a class="button button--quiet button--xs" '
                 f'href="{_esc(convert_href)}">转为评测题</a>'
                 "</div>"
-                "</div>"
-                "</article>"
             )
-        list_body = f'<div class="eval-candidate-list">{"".join(cards)}</div>'
+            rows.append(f'<li>{compact_item(cand_summary, cand_body)}</li>')
+        list_body = f'<ul class="eval-case-list">{"".join(rows)}</ul>'
 
     list_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-cand-list-title">'
@@ -3079,7 +2805,8 @@ def render_eval_workbench(
         cnt_html = f' <span class="view-tab-count">{cnt}</span>' if cnt is not None else ""
         tab_links.append(f'<a href="{href}"{current_attr}>{_esc(label)}{cnt_html}</a>')
     tabs_html = f'<nav class="view-tabs" aria-label="评测工作台视图">{"".join(tab_links)}</nav>'
-    notice_html = _render_notice(notice, notice_kind)
+    form_error = notice if notice_kind == "error" else ""
+    notice_html = "" if form_error else _render_notice(notice, notice_kind)
 
     if tab == "cases":
         body_html = _render_cases_tab(
@@ -3089,6 +2816,7 @@ def render_eval_workbench(
             split_filter=split_filter,
             category_filter=category_filter,
             query_filter=query_filter,
+            form_error=form_error,
         )
     elif tab == "sandbox":
         effective_sandbox_defaults = sandbox_form_defaults
@@ -3097,9 +2825,10 @@ def render_eval_workbench(
         body_html = _render_sandbox_tab(
             sandbox_result=sandbox_result,
             sandbox_form_defaults=effective_sandbox_defaults,
+            form_error=form_error,
         )
     elif tab == "candidates":
-        body_html = _render_candidates_tab(candidates=candidates)
+        body_html = _render_candidates_tab(candidates=candidates, form_error=form_error)
     else:
         body_html = _render_runs_tab(
             active_report=active_report,
@@ -3107,6 +2836,7 @@ def render_eval_workbench(
             running_job=running_job,
             status_filter=status_filter,
             cases=cases,
+            form_error=form_error,
         )
 
     return f"{page_head}{tabs_html}{notice_html}{body_html}"

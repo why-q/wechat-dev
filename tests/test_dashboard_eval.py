@@ -384,7 +384,7 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         )
         self.assertIn("语料缺口升级提醒", html_out)
         self.assertIn("升级为可答题", html_out)
-        self.assertIn('id="eval-case-editor" open', html_out)
+        self.assertIn('id="eval-case-editor" aria-labelledby="eval-case-editor-title" data-auto-open', html_out)
         self.assertIn('action="/dashboard/eval/cases/save"', html_out)
         self.assertIn('action="/dashboard/eval/cases/delete"', html_out)
         self.assertIn("保存评测题", html_out)

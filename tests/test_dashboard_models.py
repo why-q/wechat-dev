@@ -264,9 +264,10 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertIn("openai_reasoning_effort", html_out)
         self.assertIn("继承 25s", html_out)
 
-        # Editors should be collapsed by default when items exist and no edit_*_id is set
-        self.assertIn('<details class="models-editor-details" id="model-editor">', html_out)
-        self.assertIn('<details class="models-editor-details" id="provider-editor">', html_out)
+        for editor in ("model-editor", "provider-editor", "slots-editor"):
+            self.assertIn(f'aria-controls="{editor}"', html_out)
+            self.assertRegex(html_out, f'<dialog [^>]*id="{editor}"')
+        self.assertNotIn('data-auto-open', html_out)
 
     def test_strict_api_key_non_leakage_in_list_and_edit_views(self) -> None:
         cfg = _sample_config(source="file")
@@ -300,9 +301,8 @@ class DashboardModelsRenderTests(unittest.TestCase):
             edit_model_id="m_ds_chat",
         )
 
-        # Both editors opened
-        self.assertIn('<details class="models-editor-details" id="model-editor" open>', html_out)
-        self.assertIn('<details class="models-editor-details" id="provider-editor" open>', html_out)
+        self.assertRegex(html_out, r'<dialog [^>]*id="model-editor"[^>]*data-auto-open')
+        self.assertRegex(html_out, r'<dialog [^>]*id="provider-editor"[^>]*data-auto-open')
 
         # Model editor prefills
         self.assertIn('name="id" value="m_ds_chat"', html_out)
@@ -399,9 +399,9 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertIn('class="form-notice form-notice--warn"', html_out)
         self.assertIn("当前尚未配置任何模型", html_out)
         self.assertIn("当前尚未配置任何提供商", html_out)
-        # Both editors open automatically when lists are empty
-        self.assertIn('<details class="models-editor-details" id="model-editor" open>', html_out)
-        self.assertIn('<details class="models-editor-details" id="provider-editor" open>', html_out)
+        self.assertNotIn('data-auto-open', html_out)
+        self.assertIn('aria-controls="provider-editor"', html_out)
+        self.assertIn('aria-controls="model-editor"', html_out)
 
         parser = _SecurityAndStructureParser()
         parser.feed(html_out)
@@ -571,9 +571,8 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertLess(pos_prov, pos_model)
         self.assertLess(pos_model, pos_slot)
 
-        # Action links open editors via query params (fixing pure-HTML <details> #hash limitation)
-        self.assertIn('href="/dashboard/admin/models?new_provider=1#provider-editor"', html_default)
-        self.assertIn('href="/dashboard/admin/models?new_model=1#model-editor"', html_default)
+        self.assertEqual(html_default.count('aria-controls="provider-editor"'), 1)
+        self.assertEqual(html_default.count('aria-controls="model-editor"'), 1)
         # Model table displays provider base_url and quick link to edit endpoint/key
         self.assertIn("https://api.deepseek.example.com/v1", html_default)
         self.assertIn("编辑端点/Key", html_default)
@@ -590,13 +589,12 @@ class DashboardModelsRenderTests(unittest.TestCase):
             open_provider_editor=True,
             open_model_editor=True,
         )
-        self.assertIn('<details class="models-editor-details" id="provider-editor" open>', html_open)
-        self.assertIn('<details class="models-editor-details" id="model-editor" open>', html_open)
+        self.assertRegex(html_open, r'<dialog [^>]*id="provider-editor"[^>]*data-auto-open')
+        self.assertRegex(html_open, r'<dialog [^>]*id="model-editor"[^>]*data-auto-open')
 
-        # env_fallback with existing env providers auto-opens provider editor for immediate customization
         env_cfg = _sample_config(source="env_fallback")
         html_env = render_models_config_page(env_cfg)
-        self.assertIn('<details class="models-editor-details" id="provider-editor" open>', html_env)
+        self.assertNotIn('data-auto-open', html_env)
 
         # Strict CSP/XSS audit & optional IDs / password-only inline API key
         parser = _SecurityAndStructureParser()

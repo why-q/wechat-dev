@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 import html
 from urllib.parse import quote
 
+from .dashboard_controls import action_dialog, compact_item
 from .learned_rules import LearnedRule, TargetTemplate
 from .shared import render_notice_html
 
@@ -125,15 +126,6 @@ LEARNED_EXTRA_CSS = """
   color: var(--ink);
   font-weight: 600;
 }
-.learned-template-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 14px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--rule);
-}
 .learned-template-title {
   display: flex;
   flex-wrap: wrap;
@@ -147,12 +139,12 @@ LEARNED_EXTRA_CSS = """
   font-weight: 600;
   color: var(--ink);
 }
-.learned-template-stats {
+.learned-template-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin-left: auto;
+  gap: 8px;
+  margin-top: 12px;
 }
 .learned-md-link {
   font-size: 12px;
@@ -172,26 +164,6 @@ LEARNED_EXTRA_CSS = """
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
   color: var(--muted);
-}
-.learned-reply-preview {
-  margin: 10px 0 8px;
-  font-size: 13px;
-  color: var(--body-ink);
-  line-height: 1.55;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.learned-reply-preview-label {
-  color: var(--muted);
-  font-weight: 550;
-  margin-right: 4px;
-}
-.learned-template-drawers {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
 }
 .learned-reply-body {
   margin-top: 8px;
@@ -244,7 +216,7 @@ LEARNED_EXTRA_CSS = """
 }
 .learned-template-edit-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap: 10px;
 }
 .learned-template-edit-form label {
@@ -286,20 +258,6 @@ LEARNED_EXTRA_CSS = """
 .panel > .learned-rule-list:first-child {
   margin-top: 0;
   border-top: none;
-}
-.learned-rule-row {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 11px 0;
-  border-bottom: 1px solid var(--rule);
-}
-.panel > .learned-rule-list:first-child > .learned-rule-row:first-child {
-  padding-top: 2px;
-}
-.learned-rule-row:last-child {
-  border-bottom: none;
-  padding-bottom: 2px;
 }
 .learned-rule-top {
   display: flex;
@@ -345,13 +303,11 @@ LEARNED_EXTRA_CSS = """
   justify-content: flex-end;
   gap: 6px;
   margin-left: auto;
+  max-width: 100%;
   flex-shrink: 0;
 }
 .learned-rule-actions form {
   margin: 0;
-}
-.learned-edit-box {
-  margin-top: 2px;
 }
 .learned-inline-form {
   display: flex;
@@ -398,12 +354,6 @@ LEARNED_EXTRA_CSS = """
 .learned-add-bar:focus-within {
   border-color: var(--green);
 }
-.learned-add-bar-label {
-  font-size: 12px;
-  font-weight: 550;
-  color: var(--muted);
-  white-space: nowrap;
-}
 .learned-add-bar select.form-control {
   width: auto;
   min-width: 112px;
@@ -447,9 +397,6 @@ LEARNED_EXTRA_CSS = """
     flex: 1 1 110px;
     max-width: none;
     min-width: 0;
-  }
-  .learned-template-stats {
-    margin-left: 0;
   }
   .learned-rule-actions {
     margin-left: 0;
@@ -575,13 +522,8 @@ def _render_rule_row(
     meta_html = "".join(f"<span>{html.escape(part)}</span>" for part in meta_parts)
 
     hidden_ret = f'<input type="hidden" name="return_query" value="{html.escape(return_query)}">'
-    target_options = _render_target_options(templates, selected_key=tpl_key)
-    regex_option = "" if rule.target_kind == "onsite" else (
-        f'<option value="regex"{" selected" if rule.match_type == "regex" else ""}>锚定正则 ^...$</option>'
-    )
-
     actions: list[str] = []
-    edit_drawer_html = ""
+    save_label = ""
     if rule.status in ("candidate", "revoked"):
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve">'
@@ -595,21 +537,7 @@ def _render_rule_row(
             '<button type="submit" class="button button--danger-quiet button--xs">拉黑</button>'
             "</form>"
         )
-        edit_drawer_html = (
-            '<details class="queue-details learned-edit-box">'
-            "<summary>编辑 / 换模板</summary>"
-            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" class="learned-inline-form">'
-            f"{hidden_ret}"
-            f'<select name="target_key" class="form-control" aria-label="目标模板">{target_options}</select>'
-            '<select name="match_type" class="form-control" aria-label="匹配模式">'
-            f'<option value="exact"{" selected" if rule.match_type == "exact" else ""}>精确整句</option>'
-            f"{regex_option}"
-            "</select>"
-            f'<input type="text" name="normalized_pattern" class="form-control" value="{html.escape(rule.normalized_pattern)}" required>'
-            '<button type="submit" class="button button--xs">保存并生效</button>'
-            "</form>"
-            "</details>"
-        )
+        save_label = "保存并生效"
     elif rule.status == "active":
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/revoke">'
@@ -617,21 +545,7 @@ def _render_rule_row(
             '<button type="submit" class="button button--danger-quiet button--xs">停用</button>'
             "</form>"
         )
-        edit_drawer_html = (
-            '<details class="queue-details learned-edit-box">'
-            "<summary>编辑 / 换模板</summary>"
-            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" class="learned-inline-form">'
-            f"{hidden_ret}"
-            f'<select name="target_key" class="form-control" aria-label="目标模板">{target_options}</select>'
-            '<select name="match_type" class="form-control" aria-label="匹配模式">'
-            f'<option value="exact"{" selected" if rule.match_type == "exact" else ""}>精确整句</option>'
-            f"{regex_option}"
-            "</select>"
-            f'<input type="text" name="normalized_pattern" class="form-control" value="{html.escape(rule.normalized_pattern)}" required>'
-            '<button type="submit" class="button button--xs">保存并更新</button>'
-            "</form>"
-            "</details>"
-        )
+        save_label = "保存并更新"
     elif rule.status == "denylisted":
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve">'
@@ -640,28 +554,48 @@ def _render_rule_row(
             "</form>"
         )
 
-    return (
-        '<div class="learned-rule-row">'
+    pattern_html = html.escape(rule.normalized_pattern)
+    if save_label:
+        target_options = _render_target_options(templates, selected_key=tpl_key)
+        regex_option = "" if rule.target_kind == "onsite" else (
+            f'<option value="regex"{" selected" if rule.match_type == "regex" else ""}>锚定正则 ^...$</option>'
+        )
+        form_html = (
+            f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve" class="learned-inline-form">'
+            f"{hidden_ret}"
+            f'<select name="target_key" class="form-control" aria-label="目标模板">{target_options}</select>'
+            '<select name="match_type" class="form-control" aria-label="匹配模式">'
+            f'<option value="exact"{" selected" if rule.match_type == "exact" else ""}>精确整句</option>'
+            f"{regex_option}"
+            "</select>"
+            f'<input type="text" name="normalized_pattern" class="form-control" aria-label="词条表达" value="{pattern_html}" required>'
+            f'<button type="submit" class="button button--xs">{save_label}</button>'
+            "</form>"
+        )
+        actions.append(action_dialog(
+            f"learned-rule-edit-{rule.rule_id}", "编辑 / 换模板", form_html, title=f"编辑词条 #{rule.rule_id}",
+        ))
+
+    badges = (
+        f'<span class="badge {st_cls}">{html.escape(st_label)}</span> '
+        f'<span class="badge {type_cls}">{type_label}</span> {tpl_badge}{orphan_badge}'
+    )
+    return compact_item(
+        f"<code>{pattern_html}</code> {badges}",
         '<div class="learned-rule-top">'
         '<div class="learned-rule-main">'
-        '<div class="learned-rule-pattern">'
-        f'<code class="learned-pattern-code">{html.escape(rule.normalized_pattern)}</code>'
-        f'<span class="badge {st_cls}">{html.escape(st_label)}</span>'
-        f'<span class="badge {type_cls}">{html.escape(type_label)}</span>'
-        f"{tpl_badge}{orphan_badge}"
-        "</div>"
+        f'<div class="learned-rule-pattern"><code class="learned-pattern-code">{pattern_html}</code>{badges}</div>'
         f'<div class="learned-rule-meta">{meta_html}</div>'
         "</div>"
         f'<div class="learned-rule-actions">{"".join(actions)}</div>'
-        "</div>"
-        f"{edit_drawer_html}"
-        "</div>"
+        "</div>",
     )
 
 
-def _render_template_card(
+def _render_template_row(
     tpl: TargetTemplate,
     *,
+    index: int,
     rules: Sequence[LearnedRule],
     all_templates: Sequence[TargetTemplate],
     template_map: Mapping[str, TargetTemplate],
@@ -699,26 +633,16 @@ def _render_template_card(
     )
     hidden_ret = f'<input type="hidden" name="return_query" value="{html.escape(return_query)}">'
 
-    preview_flat = " ".join((tpl.reply_preview or "").split())
     baseline_html = ""
     if tpl.static_tokens:
-        chips = "".join(
-            f'<span class="learned-chip">{html.escape(tok)}</span>'
-            for tok in tpl.static_tokens[:24]
-        )
-        more = (
-            f'<span class="learned-chip">+{len(tpl.static_tokens) - 24}</span>'
-            if len(tpl.static_tokens) > 24
-            else ""
-        )
+        chips = "".join(f'<span class="learned-chip">{html.escape(tok)}</span>' for tok in tpl.static_tokens)
         baseline_html = (
             '<div class="learned-baseline-chips">'
-            '<span class="learned-chip-label">基线词：</span>'
-            f"{chips}{more}"
+            f'<span class="learned-chip-label">基线词：</span>{chips}'
             "</div>"
         )
 
-    edit_drawer = ""
+    edit_html = ""
     if tpl.editable:
         if tpl.target_kind == "preset":
             aliases_text = "\n".join(tpl.static_tokens)
@@ -745,9 +669,7 @@ def _render_template_card(
                 if tpl.is_overridden
                 else ""
             )
-        edit_drawer = (
-            '<details class="queue-details">'
-            "<summary>编辑模板正文与配置</summary>"
+        form_html = (
             '<div class="learned-template-edit-form">'
             '<form method="post" action="/dashboard/admin/learned-rules/templates/edit">'
             f"{hidden_ret}"
@@ -760,23 +682,10 @@ def _render_template_card(
             "</form>"
             f"{reset_html}"
             "</div>"
-            "</details>"
         )
-
-    reply_details = (
-        '<p class="learned-reply-preview">'
-        '<span class="learned-reply-preview-label">回复预览：</span>'
-        f"{html.escape(preview_flat)}"
-        "</p>"
-        '<div class="learned-template-drawers">'
-        '<details class="queue-details">'
-        "<summary>展开完整模板正文与基线词库</summary>"
-        f'<div class="learned-reply-body">{html.escape(tpl.reply_preview)}</div>'
-        f"{baseline_html}"
-        "</details>"
-        f"{edit_drawer}"
-        "</div>"
-    )
+        edit_html = action_dialog(
+            f"learned-template-edit-{index}", "编辑模板正文与配置", form_html, title=f"编辑模板 · {tpl.title}",
+        )
 
     if rules:
         rows_html = "".join(
@@ -791,7 +700,7 @@ def _render_template_card(
         )
         list_html = f'<div class="learned-rule-list">{rows_html}</div>'
     else:
-        list_html = '<p class="learned-empty-inline">该模板当前筛选下暂无自学习词条，可直接在下方添加触发词或正则。</p>'
+        list_html = '<p class="learned-empty-inline">该模板当前筛选下暂无自学习词条。</p>'
 
     if tpl.target_kind == "onsite":
         regex_option = ""
@@ -801,18 +710,20 @@ def _render_template_card(
     else:
         regex_option = '<option value="regex">锚定正则 ^...$</option>'
         placeholder = f"输入绑定到「{html.escape(tpl.title)}」的词条或 ^...$ 正则"
-    add_bar = (
+    add_form = (
         '<form method="post" action="/dashboard/admin/learned-rules/create" class="learned-add-bar">'
         f"{hidden_ret}"
         f'<input type="hidden" name="target_key" value="{html.escape(tpl.target_key)}">'
-        '<span class="learned-add-bar-label">添加触发词</span>'
         '<select name="match_type" class="form-control" aria-label="匹配模式">'
         '<option value="exact" selected>精确整句</option>'
         f"{regex_option}"
         "</select>"
-        f'<input type="text" name="pattern" class="form-control" placeholder="{placeholder}" required>'
-        '<button type="submit" class="button button--xs">+ 添加生效</button>'
+        f'<input type="text" name="pattern" class="form-control" aria-label="触发词" placeholder="{placeholder}" required>'
+        '<button type="submit" class="button button--xs">添加生效</button>'
         "</form>"
+    )
+    add_html = action_dialog(
+        f"learned-rule-add-{index}", "添加触发词", add_form, title=f"添加触发词 · {tpl.title}",
     )
 
     md_edit_link = ""
@@ -824,18 +735,20 @@ def _render_template_card(
             md_href = f'/dashboard/admin/rag/templates/edit?template_id={quote(tpl.target_id, safe="")}&tab=templates'
             md_edit_link = f'<a class="learned-md-link" href="{md_href}">Markdown 原文编辑</a>'
 
-    return (
-        '<section class="panel panel--span-12">'
-        '<div class="learned-template-head">'
-        '<div class="learned-template-title">'
-        f"{kind_badge}<h2>{html.escape(tpl.title)}</h2>{id_span}{override_badge}"
-        "</div>"
-        f'<div class="learned-template-stats">{"".join(count_badges)}{md_edit_link}</div>'
-        "</div>"
-        f"{reply_details}"
-        f"{list_html}"
-        f"{add_bar}"
-        "</section>"
+    title_html = html.escape(tpl.title)
+    badges = f"{kind_badge} {override_badge} {' '.join(count_badges)}"
+    applicability_html = (
+        f'<p class="preset-applicability"><strong>适用条件：</strong>{html.escape(tpl.applicability)}</p>'
+        if tpl.applicability else ""
+    )
+    return compact_item(
+        f"<strong>{title_html}</strong> {id_span} {badges}",
+        f'<div class="learned-template-title"><h2>{title_html}</h2>{id_span}{badges}</div>'
+        f"{applicability_html}"
+        f'<div class="learned-reply-body">{html.escape(tpl.reply_preview)}</div>'
+        f"{baseline_html}"
+        f'<div class="learned-template-actions">{add_html}{edit_html}{md_edit_link}</div>'
+        f"{list_html}",
     )
 
 
@@ -1033,17 +946,20 @@ def render_learned_rules_page(
                 f'<div class="learned-rule-list">{orphan_rows}</div>'
                 "</section>"
             )
-        for tpl in visible_templates:
-            cards.append(
-                _render_template_card(
+        if visible_templates:
+            template_rows = "".join(
+                _render_template_row(
                     tpl,
+                    index=index,
                     rules=rules_by_key.get(tpl.target_key, ()),
                     all_templates=templates,
                     template_map=template_map,
                     return_query=return_query,
                     show_markdown_edit_links=show_markdown_edit_links,
                 )
+                for index, tpl in enumerate(visible_templates)
             )
+            cards.append(f'<section class="panel panel--span-12">{template_rows}</section>')
         body_html = f'<div class="dashboard-grid">{"".join(cards)}</div>'
     else:
         if not rules:
@@ -1070,6 +986,5 @@ def render_learned_rules_page(
                 f'<div class="learned-rule-list">{rows_html}</div>'
                 "</section></div>"
             )
-
 
     return f"{notice_html}{metric_html}{toolbar_html}{body_html}"

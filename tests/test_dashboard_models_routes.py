@@ -224,7 +224,10 @@ class TestDashboardModelsRoutes(unittest.TestCase):
                 follow_redirects=False,
             )
         self.assertEqual(r_err.status_code, 303)
-        self.assertEqual(r_err.headers["location"], "/dashboard/admin/models?result=error")
+        self.assertEqual(r_err.headers["location"], "/dashboard/admin/models?result=error&edit_slots=1")
+        retry = self.client.get(r_err.headers["location"], headers=self.admin_headers)
+        self.assertRegex(retry.text, r'<dialog [^>]*id="slots-editor"[^>]*data-auto-open')
+        self.assertNotIn("/var/lib/secret", retry.text)
 
         # ValueError validation detail IS still surfaced
         with mock.patch.object(
@@ -453,13 +456,13 @@ class TestDashboardModelsRoutes(unittest.TestCase):
 
         page_new_p = self.client.get("/dashboard/admin/models?new_provider=1", headers=self.admin_headers)
         self.assertEqual(page_new_p.status_code, 200)
-        self.assertIn('<details class="models-editor-details" id="provider-editor" open>', page_new_p.text)
+        self.assertRegex(page_new_p.text, r'<dialog [^>]*id="provider-editor"[^>]*data-auto-open')
         self.assertNotIn("sk-sf-direct-secret-9999", page_new_p.text)
         self.assertIn("sk-s••••9999", page_new_p.text)
 
         page_new_m = self.client.get("/dashboard/admin/models?new_model=1", headers=self.admin_headers)
         self.assertEqual(page_new_m.status_code, 200)
-        self.assertIn('<details class="models-editor-details" id="model-editor" open>', page_new_m.text)
+        self.assertRegex(page_new_m.text, r'<dialog [^>]*id="model-editor"[^>]*data-auto-open')
 
         # 2. Changing base_url origin without re-entering API key returns friendly Chinese error
         r_origin_err = self.client.post(
@@ -609,7 +612,8 @@ class TestDashboardModelsRoutes(unittest.TestCase):
         )
         self.assertEqual(page.status_code, 200)
         self.assertIn('name="max_concurrency" value="1"', page.text)
-        self.assertIn("15s · 并发 1", page.text)
+        self.assertIn("<dt>默认超时</dt><dd>15s</dd>", page.text)
+        self.assertIn("<dt>最大并发</dt><dd>1</dd>", page.text)
         self.assertIn('name="custom_provider_max_concurrency"', page.text)
 
         # Inline custom provider creation inside model form also persists per-provider max_concurrency

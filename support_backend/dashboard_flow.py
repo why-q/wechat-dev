@@ -1251,16 +1251,18 @@ def _render_flight_strip_rows(flights: Sequence[Mapping[str, Any]]) -> str:
 
         rows.append(
             f'<li class="{" ".join(cls_parts)}" data-seq="{seq}" data-gate="{_escape(gate_id)}">'
-            f'<button type="button" class="flow-strip-row" data-replay-seq="{seq}">'
+            f'<details class="compact-item flow-strip-disclosure">'
+            f'<summary class="flow-strip-row" data-replay-seq="{seq}">'
             f'<time class="flow-strip-time">{_escape(time_hms)}</time>'
-            '<span class="flow-strip-body">'
             f'<span class="flow-strip-msg">{_escape(excerpt)}</span>'
-            f'<span class="flow-strip-sub">{_escape(sub_line)}</span>'
-            "</span>"
-            f'<span class="flow-strip-dur">{_escape(dur_text)}</span>'
             f'<span class="flow-strip-stage"><span class="badge {_escape(severity)}">{_escape(stage_label)}</span></span>'
-            f'<span class="flow-strip-out"><span class="badge {_escape(out_cls)}">{_escape(out_label)}</span></span>'
-            "</button>"
+            "</summary>"
+            '<div class="compact-body flow-strip-detail">'
+            f'<p class="flow-strip-full-message">{_escape(str(item.get("message_text") or excerpt))}</p>'
+            f'<p class="flow-strip-sub">分流路径：{_escape(route_text or "—")}</p>'
+            f'<p class="panel-note">{_escape(sub_line or "—")} · 耗时 {_escape(dur_text)} · 出站 {_escape(out_label)}</p>'
+            "</div>"
+            "</details>"
             "</li>"
         )
     return "".join(rows)
@@ -1345,9 +1347,6 @@ def render_flow_radar_panel(flow_payload: Mapping[str, Any]) -> str:
         "</span>"
         f'<span class="period-chip" id="flow-strip-summary">在途 {active_total} · 统计口径近 7 日</span>'
         "</div>"
-        "</div>"
-        '<div class="flow-strip-head" aria-hidden="true">'
-        "<span>时间</span><span>读者消息与分流路径</span><span>耗时</span><span>分流方法</span><span>出站</span>"
         "</div>"
         f'<ol class="flow-strip-list" id="flow-strip-list"{list_hidden}>{rows_html}</ol>'
         f'<p class="panel-note flow-empty-note" id="flow-empty-note"{empty_hidden}>'
@@ -2047,16 +2046,6 @@ FLOW_EXTRA_CSS: Final[str] = """
   padding: 0 2px;
 }
 
-.flow-strip-head {
-  display: grid;
-  grid-template-columns: 72px minmax(260px, 1fr) 62px 124px 76px;
-  gap: 10px;
-  padding: 5px 10px;
-  font-size: 11px;
-  color: var(--muted);
-  border-bottom: 1px solid var(--rule);
-}
-
 .flow-strip-list {
   list-style: none;
   margin: 0;
@@ -2070,7 +2059,18 @@ FLOW_EXTRA_CSS: Final[str] = """
 .flow-strip-item { border-bottom: 1px solid var(--rule); }
 .flow-strip-item:last-child { border-bottom: none; }
 
-.flow-strip-row {
+.flow-strip-disclosure { border-bottom: 0; }
+@media (hover: hover) {
+  .flow-strip-item:not(.is-active) .flow-strip-row:hover { background: var(--surface-hover); }
+}
+
+.flow-strip-item.is-active .flow-strip-row,
+.flow-strip-disclosure[open] > .flow-strip-row {
+  background: var(--teal-soft);
+}
+
+
+.flow-strip-disclosure > .flow-strip-row {
   appearance: none;
   width: 100%;
   border: none;
@@ -2078,14 +2078,20 @@ FLOW_EXTRA_CSS: Final[str] = """
   text-align: left;
   cursor: pointer;
   display: grid;
-  grid-template-columns: 72px minmax(260px, 1fr) 62px 124px 76px;
-  gap: 10px;
+  grid-template-columns: 8px 62px minmax(0, 1fr) minmax(65px, auto);
+  gap: 8px;
   align-items: center;
-  padding: 9px 10px;
+  padding: 7px 10px 7px 4px;
   font-family: var(--font-sans);
   font-size: 12.5px;
   color: var(--body-ink);
   transition: background-color 140ms var(--ease);
+}
+
+.flow-strip-disclosure > .flow-strip-row::before {
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: center;
 }
 
 .flow-strip-row:focus-visible {
@@ -2093,28 +2099,22 @@ FLOW_EXTRA_CSS: Final[str] = """
   outline-offset: -2px;
 }
 
-@media (hover: hover) {
-  .flow-strip-row:hover { background: var(--surface-hover); }
-}
-
-.flow-strip-item.is-active .flow-strip-row { background: var(--teal-soft); }
-
-.flow-strip-time,
-.flow-strip-dur {
+.flow-strip-time {
+  grid-column: 2;
   font-size: 11.5px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.flow-strip-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.flow-strip-disclosure > .flow-strip-row .flow-strip-stage {
+  grid-column: 4;
   min-width: 0;
+  white-space: nowrap;
 }
 
 .flow-strip-msg {
+  grid-column: 3;
   color: var(--ink);
   font-weight: 500;
   line-height: 1.45;
@@ -2127,9 +2127,16 @@ FLOW_EXTRA_CSS: Final[str] = """
   font-size: 11.5px;
   color: var(--muted);
   line-height: 1.4;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+.flow-strip-full-message {
+  margin: 0 0 6px;
+  color: var(--ink);
+  font-weight: 550;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .flow-strip-stage,
@@ -2137,6 +2144,8 @@ FLOW_EXTRA_CSS: Final[str] = """
   display: inline-flex;
   align-items: center;
 }
+.flow-strip-stage > .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.flow-strip-detail .flow-strip-sub { white-space: normal; }
 
 .flow-empty-note { margin: 6px 0 2px; }
 
@@ -2150,18 +2159,14 @@ FLOW_EXTRA_CSS: Final[str] = """
   .flow-detail-grid {
     grid-template-columns: 1fr;
   }
-  .flow-strip-head { display: none; }
-  .flow-strip-row {
-    grid-template-columns: auto 1fr auto;
-    gap: 5px 8px;
-    padding: 9px 6px;
+  .flow-strip-disclosure > .flow-strip-row {
+    grid-template-columns: 8px 54px minmax(0, 1fr) minmax(58px, auto);
+    gap: 5px 7px;
+    padding: 6px 6px 6px 4px;
+    font-size: 12px;
   }
-  .flow-strip-body {
-    grid-column: 1 / -1;
-  }
-  .flow-strip-msg,
-  .flow-strip-sub {
-    white-space: normal;
+  .flow-strip-disclosure > .flow-strip-row .flow-strip-stage {
+    max-width: 76px;
   }
 }
 
@@ -2598,6 +2603,10 @@ FLOW_SCRIPT: Final[str] = (
     "function ensureLoop(){if(!rafId){lastTickNow=0;rafId=requestAnimationFrame(tick);}}"
     "function renderStrip(){"
     "if(!stripList)return;"
+    "var expandedSeq=Object.create(null);"
+    "[].slice.call(stripList.querySelectorAll('.flow-strip-disclosure')).forEach(function(row){if(row.open)expandedSeq[String(row.parentNode.getAttribute('data-seq'))]=1;});"
+    "var focusedSeq='';var focused=document.activeElement;"
+    "if(focused&&focused.getAttribute)focusedSeq=focused.getAttribute('data-replay-seq')||'';"
     "var visible=[];"
     "for(var i=0;i<flightOrder.length&&visible.length<12;i++){"
     "var it=flightsBySeq[String(flightOrder[i])];"
@@ -2613,24 +2622,26 @@ FLOW_SCRIPT: Final[str] = (
     "}"
     "stripList.hidden=false;if(emptyNote)emptyNote.hidden=true;"
     "visible.forEach(function(it){"
+    "var seq=String(it.seq);"
     "var li=mk('li','flow-strip-item'+(it.status==='in_flight'?' is-in-flight':'')+(selectedSeq===it.seq?' is-active':''));"
-    "li.setAttribute('data-seq',String(it.seq));"
-    "var btn=mk('button','flow-strip-row');btn.type='button';btn.setAttribute('data-replay-seq',String(it.seq));"
-    "btn.appendChild(mk('time','flow-strip-time',it.time_hms||'--:--:--'));"
-    "var body=mk('span','flow-strip-body');"
-    "body.appendChild(mk('span','flow-strip-msg',it.excerpt||it.message_text||''));"
+    "li.setAttribute('data-seq',seq);li.setAttribute('data-gate',it.gate_id||'');"
+    "var disclosure=mk('details','compact-item flow-strip-disclosure');disclosure.open=!!expandedSeq[seq];"
+    "var summary=mk('summary','flow-strip-row');summary.setAttribute('data-replay-seq',seq);"
+    "summary.appendChild(mk('time','flow-strip-time',it.time_hms||'--:--:--'));"
+    "summary.appendChild(mk('span','flow-strip-msg',it.excerpt||it.message_text||''));"
     "var routeStr=(it.waypoint_labels||[]).join(' → ');"
-    "var subStr=it.detail_summary?(routeStr+' · '+it.detail_summary):routeStr;"
-    "body.appendChild(mk('span','flow-strip-sub',subStr));"
-    "btn.appendChild(body);"
-    "btn.appendChild(mk('span','flow-strip-dur',it.duration_ms!==null&&it.duration_ms!==undefined?(Number(it.duration_ms)+'ms'):'—'));"
-    "var stWrap=mk('span','flow-strip-stage');var sev=it.severity||'muted';if(sev!=='good'&&sev!=='ochre'&&sev!=='urgent')sev='muted';"
-    "stWrap.appendChild(mk('span','badge '+sev,it.stage_label||''));btn.appendChild(stWrap);"
-    "var outWrap=mk('span','flow-strip-out');var ocls=it.outbound_cls||'muted';if(ocls!=='good'&&ocls!=='ochre'&&ocls!=='urgent')ocls='muted';"
-    "outWrap.appendChild(mk('span','badge '+ocls,it.outbound_label||'—'));btn.appendChild(outWrap);"
-    "btn.addEventListener('click',function(){focusAndReplay(it);});"
-    "li.appendChild(btn);stripList.appendChild(li);"
+    "var sev=it.severity||'muted';if(sev!=='good'&&sev!=='ochre'&&sev!=='urgent')sev='muted';"
+    "var stWrap=mk('span','flow-strip-stage');stWrap.appendChild(mk('span','badge '+sev,it.stage_label||''));summary.appendChild(stWrap);"
+    "summary.addEventListener('click',function(e){e.preventDefault();disclosure.open=!disclosure.open;focusAndReplay(it);});"
+    "var body=mk('div','compact-body flow-strip-detail');"
+    "body.appendChild(mk('p','flow-strip-full-message',it.message_text||it.excerpt||'（空文本）'));"
+    "body.appendChild(mk('p','flow-strip-sub','分流路径：'+(routeStr||'—')));"
+    "var ocls=it.outbound_cls||'muted';if(ocls!=='good'&&ocls!=='ochre'&&ocls!=='urgent')ocls='muted';"
+    "body.appendChild(mk('p','panel-note',(it.detail_summary||'—')+' · 耗时 '+(it.duration_ms!==null&&it.duration_ms!==undefined?(Number(it.duration_ms)+'ms'):'—')+' · 出站 '+(it.outbound_label||'—')));"
+    "var facts=mk('div','flow-strip-out');facts.appendChild(mk('span','badge '+ocls,it.outbound_label||'—'));body.appendChild(facts);"
+    "disclosure.appendChild(summary);disclosure.appendChild(body);li.appendChild(disclosure);stripList.appendChild(li);"
     "});"
+    "if(focusedSeq){[].slice.call(stripList.querySelectorAll('.flow-strip-row')).some(function(row){if(row.getAttribute('data-replay-seq')===focusedSeq&&typeof row.focus==='function'){row.focus();return true;}return false;});}"
     "}"
     "function replayRecent(){"
     "if(focusTimer){clearTimeout(focusTimer);focusTimer=0;}"

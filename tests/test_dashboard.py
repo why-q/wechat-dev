@@ -1501,7 +1501,10 @@ function runEval(statusCode, payload) {
   return (async () => {
     for (let i = 0; i < 10; i++) await Promise.resolve();
     feed.children.forEach((li) => {
-      if (li.children[0]) feedItems.push({ cls: li.children[0].className, txt: li.children[0].textContent });
+      const disclosure = li.firstChild;
+      if (disclosure.tag !== 'details' || disclosure.open) throw Error('expected collapsed progress row');
+      const badge = disclosure.firstChild.firstChild.firstChild;
+      feedItems.push({ cls: badge.className, txt: badge.textContent });
     });
     return { scheduled, feedItems };
   })();
