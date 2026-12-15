@@ -173,7 +173,8 @@ class AnnouncementsPageTests(unittest.TestCase):
         self.assertIn('href="/dashboard/announcements" aria-current="page">全部公告 <span class="view-tab-count">5</span></a>', html_out)
         self.assertIn('href="/dashboard/announcements?filter=pinned">置顶公告 <span class="view-tab-count">2</span></a>', html_out)
 
-        self.assertIn('aria-controls="announcement-create">发布新公告</button>', html_out)
+        self.assertIn('aria-label="发布新公告"', html_out)
+        self.assertIn('aria-controls="announcement-create"><svg', html_out)
         self.assertRegex(html_out, r'<dialog [^>]*id="announcement-create"[^>]*>.*?action="/dashboard/admin/announcements/create"')
         self.assertNotIn('data-auto-open', html_out)
         self.assertIn('action="/dashboard/admin/announcements/create"', html_out)
@@ -197,12 +198,14 @@ class AnnouncementsPageTests(unittest.TestCase):
         # Admin pin/unpin controls
         self.assertIn('action="/dashboard/admin/announcements/10/pin"', html_out)
         self.assertIn('<input type="hidden" name="is_pinned" value="0">', html_out)
-        self.assertIn(">取消置顶</button>", html_out)
+        self.assertIn('aria-label="取消置顶"', html_out)
         self.assertIn('action="/dashboard/admin/announcements/11/pin"', html_out)
         self.assertIn('<input type="hidden" name="is_pinned" value="1">', html_out)
-        self.assertIn(">置顶公告</button>", html_out)
+        self.assertIn('aria-label="置顶公告"', html_out)
 
-        self.assertIn('aria-controls="announcement-edit-10">编辑并重发</button>', html_out)
+        self.assertIn('aria-label="编辑并重发"', html_out)
+        self.assertIn('aria-controls="announcement-edit-10"><svg', html_out)
+        self.assertEqual(html_out.count('class="badge ochre ann-pin-badge"'), sum(bool(item.get("is_pinned")) for item in items))
         self.assertIn('action="/dashboard/admin/announcements/10/edit"', html_out)
         self.assertIn('name="submit_action" value="resend">保存并重新发送</button>', html_out)
         self.assertIn('name="submit_action" value="save">仅保存修改</button>', html_out)

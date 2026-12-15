@@ -5804,15 +5804,69 @@ textarea.form-control {
 }
 
 .ann-list .compact-item:target {
-  border-color: var(--green);
+  border-bottom: 1px solid var(--green);
 }
 
-.ann-pin-badge {
-  gap: 4px;
+.ann-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0 8px;
+  border-bottom: 1px solid var(--rule);
 }
 
-.ann-pin-icon {
-  flex-shrink: 0;
+.ann-list .compact-item {
+  flex: 1 1 12rem;
+  border-bottom: 0;
+}
+
+.ann-list .compact-item > summary > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ann-summary-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ann-list .badge {
+  box-sizing: border-box;
+  min-height: 0;
+  height: 16px;
+  padding: 0 4px;
+  gap: 2px;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.ann-pin-badge .ann-pin-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.ann-board-panel .panel-head-actions > .button svg {
+  width: 12.5px;
+  height: 12.5px;
+}
+
+.ann-board-panel .panel-head-actions > .button,
+.ann-item-actions > .button,
+.ann-item-actions > form > .button {
+  width: 32px;
+  height: 32px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+}
+
+.ann-board-panel .panel-head-actions > .button:not(:hover),
+.ann-item-actions > .button:not(:hover),
+.ann-item-actions > form > .button:not(:hover) {
+  background: transparent;
 }
 
 .ann-item-title {
@@ -5826,6 +5880,7 @@ textarea.form-control {
 }
 
 .ann-item-meta {
+  margin: 6px 0 10px;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.4;
@@ -5835,8 +5890,8 @@ textarea.form-control {
 .ann-item-body {
   color: var(--body-ink);
   font-family: var(--font-sans);
-  font-size: 13.5px;
-  line-height: 1.65;
+  font-size: 14px;
+  line-height: 1.85;
   white-space: pre-wrap;
   word-break: break-word;
   max-width: 72ch;
@@ -5846,8 +5901,9 @@ textarea.form-control {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  padding-top: 6px;
+  gap: 2px;
+  margin-left: auto;
+  padding: 3px 4px;
 }
 
 .ann-item-actions > form {

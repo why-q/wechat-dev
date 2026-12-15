@@ -32,11 +32,18 @@ _PIN_ICON_PATHS = (
     '<path d="M5.85 10.15 2.5 13.5"/>'
 )
 
-_PIN_ICON_SVG = (
-    '<svg class="ann-pin-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" '
-    'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" '
-    f'aria-hidden="true">{_PIN_ICON_PATHS}</svg>'
-)
+def _icon(paths: str, cls: str = "") -> str:
+    return (
+        f'<svg class="{cls}" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+        'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" '
+        f'aria-hidden="true">{paths}</svg>'
+    )
+
+
+_PIN_ICON_SVG = _icon(_PIN_ICON_PATHS, "ann-pin-icon")
+_UNPIN_ICON = _icon(_PIN_ICON_PATHS + '<path d="M2 2l12 12"/>')
+_EDIT_ICON = _icon('<path d="M2 14l.8-3.6L11.5 1.7l2.8 2.8-8.7 8.7zM9.5 3.7l2.8 2.8"/>')
+_DELETE_ICON = _icon('<path d="M2 4h12M6 4V2h4v2M3.5 4l.8 10h7.4l.8-10M6.5 7v4M9.5 7v4"/>')
 
 _ANNOUNCEMENT_ICON_SVG = (
     '<svg class="ann-bell-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" '
@@ -643,7 +650,10 @@ def _render_composer_panel(*, opened: bool = False, notice: str = "", notice_kin
         "</div>"
         "</form>"
     )
-    return action_dialog("announcement-create", "发布新公告", body, opened=opened)
+    return action_dialog(
+        "announcement-create", "发布新公告", body, opened=opened,
+        icon_svg=_icon('<path d="M8 1v14M1 8h14"/>'),
+    )
 
 
 def _render_admin_actions(
@@ -667,7 +677,8 @@ def _render_admin_actions(
         f'<form method="post" action="/dashboard/admin/announcements/{aid}/pin">'
         f'<input type="hidden" name="is_pinned" value="{pin_value}">'
         f'<input type="hidden" name="filter" value="{safe_filter}">'
-        f'<button class="button button--quiet button--xs" type="submit">{pin_label}</button>'
+        f'<button class="button button--quiet" type="submit" aria-label="{pin_label}" title="{pin_label}">'
+        f'{_UNPIN_ICON if is_pinned else _PIN_ICON_SVG}</button>'
         "</form>"
         + action_dialog(
             f"announcement-edit-{aid}",
@@ -695,6 +706,7 @@ def _render_admin_actions(
         "</div>"
         "</form>",
             title=f"编辑公告：{title}",
+            icon_svg=_EDIT_ICON,
             opened=edit_open,
         )
         + action_dialog(
@@ -707,6 +719,7 @@ def _render_admin_actions(
         '<button class="button button--danger button--xs" type="submit">确认删除</button>'
         "</form>",
             title=f"删除公告：{title}",
+            icon_svg=_DELETE_ICON,
             danger=True,
         )
         + "</div>"
@@ -766,23 +779,18 @@ def _render_announcement_item(
         else ""
     )
     summary = (
-        f"{pin_badge}{escape_html(title)}{resent_badge}{edited_badge}"
+        f'<span class="ann-summary-title">{escape_html(title)}</span>'
+        f"{pin_badge}{resent_badge}{edited_badge}"
     )
     body = (
         '<div class="ann-item-head">'
-        '<div class="ann-item-title-group">'
-        f"{pin_badge}"
         f'<h3 class="ann-item-title">{escape_html(title)}</h3>'
-        f"{resent_badge}"
-        f"{edited_badge}"
-        "</div>"
         f'<div class="ann-item-meta">{escape_html(" · ".join(meta_parts))}</div>'
         "</div>"
         f'<div class="ann-item-body">{escape_html(content)}</div>'
-        f"{actions_html}"
     )
     key = f"announcement-{aid}" if aid else ""
-    return f"<li>{compact_item(summary, body, key=key)}</li>"
+    return f"<li>{compact_item(summary, body, key=key)}{actions_html}</li>"
 
 
 def render_announcements_page(

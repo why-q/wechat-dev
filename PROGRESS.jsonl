@@ -276,3 +276,6 @@
 {"date":"2026-12-15","event":"librarian_reply_link","change":"回复改为黑字下划线，移除边框、底色和额度分隔线，深色主题使用正文色。","environment":"本地 Chromium，测试库。"}
 {"date":"2026-12-15","event":"recent_closed_time_gap","change":"补齐结案时间与耗时标签之间的留白，标签左右外边距均为 8px。","environment":"本地 Chromium，测试工单。"}
 {"date":"2026-12-15","event":"feedback_status_gap","change":"意见反馈与最近已结工单共用标签左右各 8px 的外边距。","environment":"本地 Chromium，测试反馈。"}
+{"date":"2026-12-15","event":"announcement_spacing","change":"公告标题与标签间隔 8px，正文 14px、1.85 倍行高，管理按钮移至折叠条目末尾，与标签同高 26px。","environment":"本地公告板，测试公告。"}
+{"date":"2026-12-15","event":"announcement_icons","change":"标签缩至 16px，仅在摘要显示。管理操作使用无边框图标，保留文字提示和无障碍名称。","environment":"本地 Chromium，测试公告。"}
+{"date":"2026-12-15","event":"announcement_create_icon","change":"发布新公告入口使用 12.5px 无边框加号，与公告计数字号一致，保留 32px 点击区域。","environment":"本地 Chromium，测试公告板。"}
