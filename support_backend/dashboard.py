@@ -11850,10 +11850,7 @@ def create_dashboard_router(
             ("", "info"),
         )
         main = (
-            _compact_page_head(
-                title="公告板",
-                subtitle="发布与置顶馆内工作通知，支持编辑后重新发送",
-            )
+            _compact_page_head(title="公告板")
             + render_announcements_page(
                 announcements,
                 counts=counts,
