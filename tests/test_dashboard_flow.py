@@ -756,10 +756,10 @@ async function runAll() {
     });
     const rows = env.stripList.querySelectorAll('.flow-strip-row');
     assert.strictEqual(rows.length, 2);
-    assert.strictEqual(rows[1].parentNode.open, false, 'arrival details start collapsed');
+    assert.strictEqual(rows[1].tagName, 'BUTTON');
     assert.strictEqual(env.panel.scrollCalls.length, 0);
     rows[1].click();
-    assert.strictEqual(env.stripList.querySelectorAll('.flow-strip-row')[1].parentNode.open, true, 'click expands details');
+    assert.strictEqual(env.stripList.querySelectorAll('details').length, 0, 'no inline disclosure after replay');
     assert.deepStrictEqual(env.panel.scrollCalls, [{ behavior: 'smooth', block: 'start' }]);
     assert(env.detailCard.textContent.includes('第二条：图书馆周末几点开门'));
     assert(env.detailCard.textContent.includes('周末 8:00 至 22:00 开放。'));

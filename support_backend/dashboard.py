@@ -8604,7 +8604,6 @@ def create_dashboard_router(
         main = (
             _compact_page_head(
                 title="实时消息分流航图",
-                subtitle="动态航路可视化 · 原地详情检视",
                 snapshot=snapshot,
             )
             + '<div class="flow-page">'
