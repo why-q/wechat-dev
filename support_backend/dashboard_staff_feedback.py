@@ -81,6 +81,13 @@ STAFF_FEEDBACK_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "storage-unavailable": ("附件存储目录暂不可用，请联系管理员检查服务器配置。", "error"),
 }
 
+_ICON_START = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+    'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+)
+_REPLY_ICON = _ICON_START + '<path d="M2 2.5h12v9H7L3 14v-2.5H2zM5 6h6M5 8.5h3"/></svg>'
+_DELETE_ICON = _ICON_START + '<path d="M2 4h12M6 4V2h4v2M3.5 4l.8 10h7.4l.8-10M6.5 7v4M9.5 7v4"/></svg>'
+
 _ATTACHMENT_PICK_ICON_SVG = (
     '<svg class="sfb-tool-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" '
     'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -402,6 +409,8 @@ def _render_feedback_card(
             "</div>"
         )
 
+    safe_title = escape_html(title)
+    row_actions = ""
     actions_html = ""
     if is_admin and fid:
         status_opts = "".join(
@@ -409,8 +418,8 @@ def _render_feedback_card(
             f"{escape_html(sl)}</option>"
             for sk, (sl, _st) in STAFF_FEEDBACK_STATUS_META.items()
         )
-        perm_shortcut = (
-            '<a class="button button--quiet button--xs" href="/dashboard/admin/users">前往账号权限 →</a>'
+        actions_html = (
+            '<div><a class="button button--quiet button--xs" href="/dashboard/admin/users">前往账号权限</a></div>'
             if cat == "permission"
             else ""
         )
@@ -431,25 +440,25 @@ def _render_feedback_card(
             "</div>"
             "</form>"
         )
-        actions_html = (
-            '<div class="sfb-item-actions">'
-            f'{action_dialog(f"sfb-triage-{fid}", "处理与回复", triage_form)}'
-            f"{perm_shortcut}"
-            '<details class="trash-confirm sfb-delete-details">'
-            '<summary class="button button--danger-quiet button--xs">删除</summary>'
-            f'<form class="trash-confirm-popover" method="post" action="/dashboard/admin/staff-feedback/{fid}/delete">'
+        delete_form = (
+            f'<form method="post" action="/dashboard/admin/staff-feedback/{fid}/delete">'
             '<input type="hidden" name="confirm" value="yes">'
             f'<input type="hidden" name="filter_status" value="{escape_html(active_status)}">'
             f'<input type="hidden" name="filter_category" value="{escape_html(active_category)}">'
             '<span class="trash-confirm-label">确认删除该反馈及全部附件？</span>'
             '<button class="button button--danger button--xs" type="submit">确认删除</button>'
             "</form>"
-            "</details>"
-            "</div>"
+        )
+        context = f'<p class="sfb-item-body">{safe_title}</p>'
+        row_actions = (
+            '<div class="sfb-row-actions">'
+            + action_dialog(f"sfb-triage-{fid}", "处理与回复", context + triage_form, icon_svg=_REPLY_ICON)
+            + action_dialog(f"sfb-delete-{fid}", "删除", context + delete_form, danger=True, icon_svg=_DELETE_ICON)
+            + '</div>'
         )
     elif not is_admin and status == "open" and fid:
         actions_html = (
-            '<div class="sfb-item-actions sfb-item-actions--librarian">'
+            '<div class="sfb-item-actions">'
             '<details class="trash-confirm sfb-delete-details">'
             '<summary class="button button--danger-quiet button--xs">撤回反馈</summary>'
             f'<form class="trash-confirm-popover" method="post" action="/dashboard/staff-feedback/{fid}/delete">'
@@ -461,13 +470,19 @@ def _render_feedback_card(
             "</div>"
         )
 
-    safe_title = escape_html(title)
     summary = (
         f'<span class="badge {status_tone}">{escape_html(status_label)}</span> '
-        f"{unread_badge} {safe_title}"
+        f'{unread_badge} <span class="sfb-summary-title">{safe_title}</span>'
     )
+    if is_admin:
+        summary += (
+            '<span class="sfb-summary-meta">'
+            f'<span>{escape_html(cat_label)}</span>'
+            f'<span class="sfb-summary-author">{escape_html(submitter_display)}</span>'
+            f'<span>{escape_html(created_at)}</span>'
+            '</span>'
+        )
     body = (
-        f'<h3 class="sfb-item-title">{safe_title}</h3>'
         '<div class="sfb-item-meta">'
         f'<span class="badge {cat_tone}">{escape_html(cat_label)}</span>'
         f'{"".join(meta_parts)}'
@@ -480,7 +495,7 @@ def _render_feedback_card(
     )
     key = f"staff-feedback-{fid}" if fid else ""
     cls = "sfb-item sfb-item--unread" if is_unread_reply else "sfb-item"
-    return f'<li class="{cls}">{compact_item(summary, body, key=key)}</li>'
+    return f'<li class="{cls}">{compact_item(summary, body, key=key)}{row_actions}</li>'
 
 
 def render_staff_feedback_page(
@@ -548,11 +563,12 @@ def render_staff_feedback_page(
         list_body = f'<ol class="sfb-list">{"".join(cards)}</ol>'
 
     list_title = "馆员反馈列表" if is_admin else "我的反馈记录"
+    list_head = cat_filters_html or f'<h2>{list_title}</h2>'
     list_badge = f"当前显示 {len(rows)} 条"
     list_panel = (
-        '<section class="panel panel--span-12 sfb-list-panel" aria-labelledby="sfb-list-title">'
+        f'<section class="panel panel--span-12 sfb-list-panel" aria-label="{list_title}">'
         '<div class="panel-head">'
-        f'<h2 id="sfb-list-title">{list_title}</h2>'
+        f"{list_head}"
         f'<span class="period-chip">{escape_html(list_badge)}</span>'
         "</div>"
         f"{list_body}"
@@ -562,7 +578,6 @@ def render_staff_feedback_page(
     return (
         f"{notice_html}"
         f"{tabs_html}"
-        f"{cat_filters_html}"
         '<div class="dashboard-grid">'
         f"{composer_panel}"
         f"{list_panel}"

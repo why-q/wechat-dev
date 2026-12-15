@@ -12185,8 +12185,7 @@ def create_dashboard_router(
         )
         page_title = "馆员反馈" if principal.is_admin else "问题反馈"
         page_subtitle = (
-            "集中查看馆员提交的 BUG、权限申请与改进建议，支持录屏回放与状态答复"
-            if principal.is_admin
+            "" if principal.is_admin
             else "向管理员反馈 BUG（支持录屏演示流程）、申请工作权限或提出改进建议"
         )
         main = (

@@ -100,6 +100,11 @@ class StaffFeedbackUITests(unittest.TestCase):
             head = out.split('id="staff-feedback-7"><summary>', 1)[1].split('</summary>', 1)[0]
             self.assertNotIn('正文', head)
             self.assertNotIn('<form', head)
+        admin_summary = adm_html.split('<summary>', 1)[1].split('</summary>', 1)[0]
+        self.assertIn('BUG 反馈', admin_summary)
+        self.assertIn('&lt;b&gt;张馆员&lt;/b&gt;', admin_summary)
+        self.assertIn('2026-12-09 09:30', admin_summary)
+        self.assertNotIn('张馆员', lib_html)
         self.assertNotIn('action="/dashboard/staff-feedback/submit"', adm_html)
         self.assertIn('aria-controls="sfb-compose"', lib_html)
         self.assertIn('aria-controls="sfb-triage-7"', adm_html)

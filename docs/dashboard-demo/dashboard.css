@@ -5833,7 +5833,8 @@ textarea.form-control {
   text-overflow: ellipsis;
 }
 
-.ann-list .badge {
+.ann-list .badge,
+.sfb-item .badge {
   box-sizing: border-box;
   min-height: 0;
   height: 16px;
@@ -5855,6 +5856,7 @@ textarea.form-control {
 
 .ann-board-panel .panel-head-actions > .button,
 .ann-item-actions > .button,
+.sfb-row-actions > .button,
 .ann-item-actions > form > .button {
   width: 32px;
   height: 32px;
@@ -5866,6 +5868,7 @@ textarea.form-control {
 
 .ann-board-panel .panel-head-actions > .button:not(:hover),
 .ann-item-actions > .button:not(:hover),
+.sfb-row-actions > .button:not(:hover),
 .ann-item-actions > form > .button:not(:hover) {
   background: transparent;
 }
@@ -7229,12 +7232,19 @@ a.msg-link-card:focus-visible {
    Staff Feedback (馆员问题反馈 / 馆员反馈)
    ================================================================ */
 
+.sfb-list-panel {
+  container-type: inline-size;
+}
+
+.sfb-list-panel .panel-head {
+  margin-bottom: 0;
+}
+
 .sfb-cat-filters {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin: 0 0 14px;
 }
 
 .sfb-cat-chip {
@@ -7655,6 +7665,26 @@ a.msg-link-card:focus-visible {
   padding: 0;
 }
 
+.sfb-item {
+  position: relative;
+}
+
+.sfb-item .compact-item > summary::before {
+  display: none;
+}
+
+.sfb-item:has(.sfb-row-actions) > .compact-item > summary {
+  padding-right: 78px;
+}
+
+.sfb-row-actions {
+  position: absolute;
+  top: 3px;
+  right: 0;
+  display: flex;
+  gap: 2px;
+}
+
 .sfb-item .compact-body {
   display: flex;
   flex-direction: column;
@@ -7670,14 +7700,61 @@ a.msg-link-card:focus-visible {
   border-color: var(--green);
 }
 
-.sfb-item-title {
-  margin: 0;
+.sfb-item .compact-item > summary > span {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sfb-item .badge {
+  flex: none;
+}
+
+.sfb-summary-title,
+.sfb-summary-author {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sfb-summary-title {
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 15.5px;
+}
+
+.sfb-summary-meta {
+  display: grid;
+  grid-template-columns: 5em 7em auto;
+  flex: none;
+  gap: 16px;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sfb-item .compact-item[open] .sfb-summary-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
   font-weight: 600;
-  line-height: 1.4;
-  word-break: break-word;
+}
+
+.sfb-item .compact-item[open] .sfb-summary-meta {
+  display: none;
+}
+
+@container (max-width: 600px) {
+  .sfb-row-actions {
+    top: 6px;
+  }
+
+  .sfb-summary-meta {
+    display: none;
+  }
+
+  .sfb-item .compact-item > summary {
+    min-height: 44px;
+  }
 }
 
 .sfb-item-meta {
@@ -7887,15 +7964,11 @@ a.msg-link-card:focus-visible {
 
 .sfb-item-actions {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--rule);
-}
-
-.sfb-item-actions--librarian {
-  flex-direction: row;
-  justify-content: flex-end;
 }
 
 .sfb-admin-triage-form {
@@ -7927,7 +8000,7 @@ a.msg-link-card:focus-visible {
 }
 
 .sfb-delete-details {
-  align-self: flex-end;
+  margin-left: auto;
 }
 
 @media (max-width: 720px) {
