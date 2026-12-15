@@ -7114,11 +7114,14 @@ class SupportStore:
                         if brow["staff_case_id"] is not None
                         else None,
                     }
+                feedback_by_batch = {
+                    r["batch_id"]: r["feedback_id"] for r in event_rows if r["feedback_id"] is not None
+                }
                 for trow in self._conn.execute(
                     f"""
-                    SELECT run_id, batch_id, clarified_already, stage_path, decision_route,
+                    SELECT run_id, batch_id, account_id, reader_id, clarified_already, stage_path, decision_route,
                            decision_preset_id, decision_confidence, decision_duration_ms,
-                           preset_id, source_url, section_title, substr(reply_preview, 1, 160) AS reply_preview,
+                           preset_id, source_url, section_title, reply_preview,
                            staff_case_id, learned_rule_id, created_at_epoch
                     FROM triage_runs
                     WHERE batch_id IN ({ph})
@@ -7142,7 +7145,8 @@ class SupportStore:
                         "preset_id": str(trow["preset_id"] or ""),
                         "source_url": str(trow["source_url"] or ""),
                         "section_title": str(trow["section_title"] or ""),
-                        "reply_preview": str(trow["reply_preview"] or ""),
+                        "reply_preview": self._audit_reply_text(trow, feedback_by_batch.get(trow["batch_id"]))
+                        if include_content else str(trow["reply_preview"] or ""),
                         "staff_case_id": int(trow["staff_case_id"])
                         if trow["staff_case_id"] is not None
                         else None,
@@ -7384,13 +7388,12 @@ class SupportStore:
                 if include_content:
                     message_text = truncate_notification_text(raw_content, limit=400)
                     excerpt = truncate_notification_text(raw_content, limit=64)
-                    raw_reply = (
+                    reply_text = (
                         t_info["reply_preview"]
                         if (t_info is not None and t_info["reply_preview"])
                         else out_info.get("content", "")
                     )
-                    reply_text = truncate_notification_text(raw_reply, limit=480) if raw_reply else ""
-                    reply_excerpt = truncate_notification_text(raw_reply, limit=96) if raw_reply else ""
+                    reply_excerpt = truncate_notification_text(reply_text, limit=96)
                 else:
                     message_text = ""
                     excerpt = ""

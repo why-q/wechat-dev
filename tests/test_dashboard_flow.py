@@ -969,7 +969,9 @@ runAll().catch((err) => {
 class DashboardFlowStoreAndRouteTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.store = SupportStore(Path(self._tmp.name) / "flow.sqlite")
+        self.addCleanup(self.store.close)
         self.pipeline = SupportPipeline(self.store)
         self.app = FastAPI()
         self.app.include_router(
@@ -992,8 +994,32 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
         self.admin_hdr = {"authorization": _basic_auth("admin", "admin-secret-pw")}
         self.lib_hdr = {"authorization": _basic_auth("circulation_librarian", "lib-secret-pw")}
 
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
+    def test_flow_reply_keeps_full_paragraphs_and_recovers_legacy_preview(self) -> None:
+        result = self.store.ingest_event(
+            {"to_user": "gh_acc", "from_user": "reader", "msg_type": "text", "msg_id": "long", "content": "如何预约？"},
+            FilterDecision(category="question", reason="valid_text", normalized_text="如何预约？"),
+        )
+        assert result.batch is not None
+        batch_id = result.batch.batch_id
+        reply = "研讨室预约规则。" * 64 + "\n\n末段 <说明>"
+        for saved in (reply, reply[:160]):
+            self.store.record_triage_run(
+                batch_id=batch_id, account_id="gh_acc", reader_id="reader", generation=1,
+                clarified_already=False, stage_path="tier2_long", reply_preview=saved,
+            )
+            if saved != reply:
+                self.store.record_outbound_reply(
+                    account_id="gh_acc", reader_id="reader", trigger_kind="tier2_long",
+                    trigger_ref_id=batch_id, content=reply, delivery_mode="shadow", status="shadow",
+                )
+            feed = self.client.request("GET", FLOW_FEED_PATH, headers=self.admin_hdr)
+            item = json.loads(feed.text)["items"][0]
+            self.assertEqual(item["reply_text"], reply)
+            self.assertEqual(item["reply_excerpt"], reply[:95] + "…")
+            page = self.client.request("GET", FLOW_PAGE_PATH, headers=self.admin_hdr)
+            self.assertIn("\n\n末段 &lt;说明&gt;", page.text)
+            hidden = self.store.list_flow_events(include_content=False)["items"][0]
+            self.assertEqual((hidden["reply_text"], hidden["reply_excerpt"]), ("", ""))
 
     def test_store_flow_events_rich_details_privacy_and_incremental_polling(self) -> None:
         self.store.merge_enabled = False

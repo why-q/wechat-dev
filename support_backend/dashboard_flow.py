@@ -1962,6 +1962,7 @@ FLOW_EXTRA_CSS: Final[str] = """
 
 .flow-detail-reply {
   color: var(--body-ink);
+  white-space: pre-wrap;
 }
 
 .flow-detail-facts {
