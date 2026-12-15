@@ -1188,6 +1188,9 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                     )
                 )
 
+                store.create_dashboard_user(
+                    username="librarian", password="lib-pass-strong-456", department="circulation"
+                )
                 # Seed colliding IDs:
                 # - Reader C owns case #1 (linked to ev_c, seq=3)
                 # - Reader A owns case #2 (collides with Reader B's unlinked ev_b, seq=2!)
@@ -1343,13 +1346,16 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                     [x.log_id for x in c_case_logs],
                 )
 
-                # Reader D's case_d logs contain ONLY Reader D's open-case inbox reply — never Reader C's seq=3 replies!
-                d_case_logs = store.query_system_logs(case_id=case_d.case_id, component="outbound")["items"]
-                self.assertEqual(len(d_case_logs), 1)
-                self.assertEqual(d_case_logs[0].seq, ev_d_open_fallback.seq)
-                self.assertEqual(d_case_logs[0].case_id, case_d.case_id)
-                self.assertEqual(d_case_logs[0].trace_id, f"seq:{ev_d_open_fallback.seq}")
-                self.assertEqual(d_case_logs[0].detail["reader_hash"], mask_reader_id("o_reader_d_secret"))
+                # An open case alone does not link D's message, nor does C's matching sequence number.
+                self.assertEqual(store.query_system_logs(case_id=case_d.case_id, component="outbound")["items"], [])
+                d_logs = store.query_system_logs(seq=ev_d_open_fallback.seq, component="outbound")["items"]
+                self.assertEqual(len(d_logs), 1)
+                self.assertEqual(d_logs[0].event, "outbound.sent")
+                self.assertEqual(d_logs[0].seq, ev_d_open_fallback.seq)
+                self.assertIsNone(d_logs[0].case_id)
+                self.assertEqual(d_logs[0].trace_id, f"seq:{ev_d_open_fallback.seq}")
+                self.assertEqual(d_logs[0].detail["reader_hash"], mask_reader_id("o_reader_d_secret"))
+                self.assertEqual(store.get_staff_case_target(case_d.case_id)["status"], "open")
 
                 # Privacy: no raw OpenIDs or reply content leaked in any log row.
                 dumped = _dump_all_logs_text(store.query_system_logs(limit=200)["items"])

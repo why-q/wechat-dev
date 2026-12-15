@@ -328,11 +328,7 @@ class IgnoreStoreTests(unittest.TestCase):
         )
         assert ing.batch is not None
         batch_id = ing.batch.batch_id
-        outcome, _ = self.store.commit_batch_generation(
-            batch_id,
-            ing.batch.generation,
-            route_stage="ready_for_triage",
-        )
+        outcome = self.store.flush_batch(batch_id)
         assert outcome is not None
         case_id: int | None = None
         if with_case:

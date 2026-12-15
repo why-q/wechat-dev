@@ -356,6 +356,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             username="bob_staff",
             password="bob-password-123",
             display_name="鲍勃",
+            department="circulation",
             role="librarian",
             permissions=("view_workbench", "reply_reader", "close_case", "draft_preset"),
         )
@@ -1615,6 +1616,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         )
         self.store.create_dashboard_user(
             username="reply_only_staff",
+            department="circulation",
             password="reply-only-password",
             display_name="仅回复馆员",
             role="librarian",
@@ -2192,7 +2194,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
 
     def test_concurrent_staff_replies_serialized_per_reader_against_quota(self):
         import threading
-        from support_backend.dashboard import _ReaderReplyLockPool
+        from support_backend.pipeline import _ReaderReplyLockPool
 
         # Seed reader A with an inbox message, an open staff case, and 4 prior sent replies (1 slot left of 5)
         ev_a = self.store.ingest_event(
@@ -3102,6 +3104,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         # 1) DB librarian with full librarian permissions (including preset review)
         self.store.create_dashboard_user(
             username="lib_jargon",
+            department="circulation",
             password="LibJargon#2026",
             display_name="王馆员",
             role="librarian",
@@ -3148,6 +3151,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         self.store.create_dashboard_user(
             username="lib_drafter",
             password="LibDrafter#2026",
+            department="circulation",
             display_name="李馆员",
             role="librarian",
             permissions=(PERM_VIEW_WORKBENCH, PERM_DRAFT_PRESET),

@@ -202,7 +202,9 @@ class Tier1FeedbackAndGatingTests(unittest.TestCase):
                 knowledge_responder=_FakeTier2("unsupported"),
             )
             res = self._ingest_question(store, colloquial_msg, "fb1")
-            outcome = FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage")
+            outcome = store.flush_batch(res.batch.batch_id)
+            self.assertIsNotNone(outcome)
+            self.assertEqual(outcome.batch.merged_text, colloquial_msg)
             plan = asyncio.run(responder.triage(outcome))
             self.assertEqual(plan.stage_path, "decision_feedback")
             self.assertEqual(plan.trigger_kind, "feedback")
@@ -388,12 +390,14 @@ class RemediationAndEvalLoopTests(unittest.TestCase):
         self.store.create_dashboard_user(
             username="lib_closer",
             password="close-only-password",
+            department="circulation",
             role="librarian",
             permissions=[PERM_VIEW_WORKBENCH, PERM_CLOSE_CASE],
         )
         self.store.create_dashboard_user(
             username="lib_full",
             password="full-lib-password",
+            department="circulation",
             role="librarian",
             permissions=[PERM_VIEW_WORKBENCH, PERM_CLOSE_CASE, PERM_REPLY_READER],
         )
@@ -438,6 +442,9 @@ class RemediationAndEvalLoopTests(unittest.TestCase):
             },
             classify_message("text", text),
         )
+        outcome = self.store.flush_batch(res.batch.batch_id)
+        self.assertIsNotNone(outcome)
+        self.assertEqual(outcome.batch.merged_text, text)
         run_id = self.store.record_triage_run(
             batch_id=res.batch.batch_id,
             account_id="gh_lib",

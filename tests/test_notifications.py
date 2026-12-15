@@ -319,6 +319,7 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
         self.assertEqual(fu_item["reason_label"], "读者追问")
 
     def test_responder_tier2_fallback_produces_notification(self):
+        self.store.merge_enabled = False
         boot = self.store.poll_manual_reply_notifications(after_id=None)
         cursor = boot["latest_id"]
 
@@ -352,7 +353,7 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
                     }
                 )
                 await pipeline.process_ingest_side_effects(res, {"to_user": "acct-live", "from_user": "openid-reader-99"})
-                await asyncio.sleep(0.05)
+                await pipeline.wait_for_idle()
             finally:
                 await pipeline.stop()
 

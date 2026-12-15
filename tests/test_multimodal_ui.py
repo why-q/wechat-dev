@@ -518,7 +518,8 @@ class InboxMultimodalTests(unittest.TestCase):
         self.assertEqual(items[2]["badge_tone"], "special")
 
         # Gray enroll item redacted completely
-        self.assertEqual(items[4]["badge_tone"], "muted")
+        self.assertEqual(items[4]["badge_tone"], "special")
+        self.assertIsNone(items[4]["attachment"])
         self.assertIsNone(items[4]["link_meta"])
         self.assertNotIn("SECRET_TOKEN", items[4]["content"])
 

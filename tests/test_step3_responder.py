@@ -2343,13 +2343,13 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertNotEqual(to_open[0]["case_id"], case_timeout)
             self.assertIn("研习室座位", to_open[0]["latest_message"])
 
-            # 2) Turn-2 clarification + low-confidence new_topic (0.55 < 0.65) on clarify_limit_fallback:
+            # 2) Turn-2 clarification + low-confidence new_topic on clarify_limit_fallback:
             #    must match on reader's actual text ("研习室座位"), NOT synthetic "补充说明", so closed case stays untouched.
             mode["kind"] = "ok"
             mode["answers"] = {
                 "route": DecisionAnswer(choice="clarify", confidence=0.80),
                 "preset_id": DecisionAnswer(choice="none", confidence=0.95),
-                "case_relation": DecisionAnswer(choice="new_topic", confidence=0.55),
+                "case_relation": DecisionAnswer(choice="new_topic", confidence=0.45),
             }
             res2 = store.ingest_event(
                 {"to_user": "gh_lib", "from_user": "o_t2_lc_new", "msg_type": "text", "msg_id": "t2_lc_1", "content": "研习室座位"},
@@ -2373,7 +2373,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             mode["answers"] = {
                 "route": DecisionAnswer(choice="staff_action", confidence=0.88),
                 "preset_id": DecisionAnswer(choice="none", confidence=0.95),
-                "case_relation": DecisionAnswer(choice="new_topic", confidence=0.55),
+                "case_relation": DecisionAnswer(choice="new_topic", confidence=0.45),
             }
             res3 = store.ingest_event(
                 {"to_user": "gh_lib", "from_user": "o_t2_lc_real", "msg_type": "text", "msg_id": "t2_lc_2", "content": "借阅证刷闸机还是失败"},
