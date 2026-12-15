@@ -1356,6 +1356,11 @@ textarea:focus-visible {
   padding-inline-end: 6px;
 }
 
+#feedback summary .badge,
+[aria-labelledby="closed-title"] summary .badge {
+  margin-inline: 8px;
+}
+
 .dashboard-grid--workbench #feedback .case-list,
 .dashboard-grid--workbench .panel--recent-closed .alert-list {
   max-height: 260px;
@@ -1545,7 +1550,8 @@ textarea:focus-visible {
 /* ============================================================
    Badges & Semantic Color Swatches
    ============================================================ */
-.badge {
+.badge,
+.inbox-row-actions > button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1603,7 +1609,8 @@ textarea:focus-visible {
 /* ============================================================
    Buttons & Form Controls (Unified Vocabulary)
    ============================================================ */
-.button {
+.button,
+:where(.inbox-row-actions) > .inbox-operation-trigger {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2164,7 +2171,7 @@ textarea.form-control {
 
 .case-row--compact {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: 1fr auto;
   align-items: center;
   gap: 4px 10px;
   padding: 9px 0;
@@ -2204,7 +2211,7 @@ textarea.form-control {
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 4px 8px;
-  min-width: 0;
+  min-width: min-content;
 }
 
 .case-row--compact > .inbox-remediation-actions {
@@ -2223,30 +2230,61 @@ textarea.form-control {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 4px;
+  gap: 6px;
 }
 
-.inbox-row-actions > .button {
-  padding-inline: 6px;
+.inbox-row-actions > button[aria-haspopup="dialog"],
+.inbox-row-actions > button[aria-haspopup="dialog"]:hover {
+  border: 0;
+  padding-block: 2px;
+  background: transparent;
+  color: light-dark(black, var(--ink));
+}
+
+.inbox-row-actions > button[aria-haspopup="dialog"] > span:first-child {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .inbox-row-actions .inbox-quota {
-  color: var(--muted);
   font-size: 11px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.inbox-row-actions > .inbox-operations-toggle {
+  border-color: var(--rule);
+}
+
+.inbox-row-actions > button {
+  position: relative;
+  min-height: 0;
+  background: var(--surface-tint);
+}
+
+.inbox-row-actions > button::before {
+  content: "";
+  position: absolute;
+  inset: -3px;
 }
 
 .inbox-operations-toggle::after {
   content: "";
-  width: 5px;
-  height: 5px;
-  border-right: 1px solid currentColor;
-  border-bottom: 1px solid currentColor;
-  transform: rotate(45deg);
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.inbox-row-actions > .inbox-operations-toggle:has(+ :popover-open) {
+  background: var(--surface-hover);
+  border-color: var(--muted);
+  color: var(--ink);
 }
 
 .inbox-operations-toggle:has(+ :popover-open)::after {
-  transform: rotate(225deg);
+  transform: translateY(1px) rotate(225deg);
 }
 
 .inbox-operations-list {

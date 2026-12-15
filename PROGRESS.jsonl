@@ -269,3 +269,10 @@
 {"date":"2026-12-15","event":"release_gate","version":"6bb0ebe","main":{"tests":933,"failures":12,"errors":2},"rag":"35/35","deterministic":"68/68 filters, 62/62 aliases","baseline":"55b8619 reproduced all 14 failures/errors","deployment":"blocked; no restart"}
 {"date":"2026-12-15","event":"compact_dashboard_production","version":"cfc38d6","change":"14 项用例适配合批、部门归属、未关联私信日志、工单判断阈值、特殊标记及共享锁。仅修改测试。","tests":{"main":933,"rag":35,"failures":0,"filter":"68/68","alias":"62/62"},"backup":"/var/backups/wechat-relay/pre-cfc38d6-20261215-103926","checks":"Verified backup integrity and hashes. Runtime matches tested checkout. Login 502 during restart, recovered to 200. Nine authenticated dashboard pages returned 200 with expected markers. SQLite quick_check OK. All 3408 prior event IDs and 3 attachment IDs retained. No test messages sent to readers."}
 {"date":"2026-12-15","event":"ui_preferences_draft","file":"docs/ui-preferences.md","change":"暂存后台界面偏好，区分明确要求、设计取向和未定事项。"}
+{"date":"2026-12-15","event":"librarian_row_buttons","change":"统一读者私信与工单的回复按钮，使用浅绿底并分隔额度。操作按钮使用中性色，菜单展开时加深边框并翻转箭头。增大触屏点按高度，窄屏为状态标签保留空间。","environment":"本地 Chromium，临时测试库与合成消息，未部署。"}
+{"date":"2026-12-15","event":"librarian_compact_buttons","change":"回复、操作与状态标签同高对齐，桌面和手机保持相同视觉尺寸，额外点击范围不占行高。","environment":"本地 Chromium，测试库。"}
+{"date":"2026-12-15","event":"librarian_button_background","change":"回复与操作使用相同的默认和悬停底色，保留紧凑尺寸。","environment":"本地 Chromium，测试库。"}
+{"date":"2026-12-15","event":"recent_closed_spacing","change":"最近已结工单的耗时标签与摘要之间增加 8px 间距。","environment":"本地 Chromium，测试工单。"}
+{"date":"2026-12-15","event":"librarian_reply_link","change":"回复改为黑字下划线，移除边框、底色和额度分隔线，深色主题使用正文色。","environment":"本地 Chromium，测试库。"}
+{"date":"2026-12-15","event":"recent_closed_time_gap","change":"补齐结案时间与耗时标签之间的留白，标签左右外边距均为 8px。","environment":"本地 Chromium，测试工单。"}
+{"date":"2026-12-15","event":"feedback_status_gap","change":"意见反馈与最近已结工单共用标签左右各 8px 的外边距。","environment":"本地 Chromium，测试反馈。"}
