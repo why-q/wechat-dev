@@ -11,6 +11,25 @@ from .dashboard_controls import action_dialog, compact_item
 from .learned_rules import LearnedRule, TargetTemplate
 from .shared import render_notice_html
 
+
+def _icon(path: str) -> str:
+    return (
+        '<svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'
+        f'<path d="{path}"/></svg>'
+    )
+
+
+_EDIT_ICON = _icon("M4 16L17 3l4 4L8 20l-5 1z M14 6l4 4 M13 21h8")
+
+
+def _action_row(summary: str, body: str, actions: str) -> str:
+    return (
+        f'<div class="learned-row">{compact_item(summary, body)}'
+        f'<div class="learned-actions">{actions}</div></div>'
+    )
+
+
 _STATUS_META: dict[str, tuple[str, str]] = {
     "candidate": ("待审核", "ochre"),
     "active": ("已生效", "good"),
@@ -126,39 +145,26 @@ LEARNED_EXTRA_CSS = """
   color: var(--ink);
   font-weight: 600;
 }
-.learned-template-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
+.learned-row {
+  position: relative;
 }
-.learned-template-title h2 {
+.learned-row > .compact-item > summary {
+  min-height: 48px;
+  padding-right: 122px;
+  box-sizing: border-box;
+}
+.learned-actions {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  display: flex;
+  gap: 2px;
+}
+.learned-actions > form {
   margin: 0;
-  font-size: 15.5px;
-  font-weight: 600;
-  color: var(--ink);
 }
-.learned-template-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-}
-.learned-md-link {
-  font-size: 12px;
-  font-weight: 550;
+.learned-actions > form > .learned-approve:not(:hover) {
   color: var(--green);
-  text-decoration: none;
-  padding: 2px 8px;
-  border-radius: var(--radius-small, 5px);
-  border: 1px solid var(--green-border);
-  background: var(--green-soft);
-  white-space: nowrap;
-}
-.learned-md-link:hover {
-  text-decoration: underline;
 }
 .learned-template-id {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -259,33 +265,6 @@ LEARNED_EXTRA_CSS = """
   margin-top: 0;
   border-top: none;
 }
-.learned-rule-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px 14px;
-}
-.learned-rule-main {
-  flex: 1 1 320px;
-  min-width: 0;
-}
-.learned-rule-pattern {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 7px;
-}
-.learned-pattern-code {
-  padding: 2px 8px;
-  border-radius: var(--radius-small, 5px);
-  border: 1px solid var(--rule);
-  background: var(--surface-tint);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 13px;
-  color: var(--ink);
-  word-break: break-all;
-}
 .learned-rule-meta {
   display: flex;
   flex-wrap: wrap;
@@ -295,19 +274,6 @@ LEARNED_EXTRA_CSS = """
   font-size: 12px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-}
-.learned-rule-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  margin-left: auto;
-  max-width: 100%;
-  flex-shrink: 0;
-}
-.learned-rule-actions form {
-  margin: 0;
 }
 .learned-inline-form {
   display: flex;
@@ -397,10 +363,6 @@ LEARNED_EXTRA_CSS = """
     flex: 1 1 110px;
     max-width: none;
     min-width: 0;
-  }
-  .learned-rule-actions {
-    margin-left: 0;
-    justify-content: flex-start;
   }
   .learned-inline-form select.form-control,
   .learned-inline-form input[type="text"].form-control {
@@ -528,13 +490,15 @@ def _render_rule_row(
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve">'
             f"{hidden_ret}"
-            '<button type="submit" class="button button--xs">批准生效</button>'
+            '<button type="submit" class="button learned-approve" aria-label="批准生效" title="批准生效">'
+            f'{_icon("M4 12l5 5L20 6")}</button>'
             "</form>"
         )
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/reject">'
             f"{hidden_ret}"
-            '<button type="submit" class="button button--danger-quiet button--xs">拉黑</button>'
+            '<button type="submit" class="button button--danger-quiet" aria-label="拉黑" title="拉黑">'
+            f'{_icon("M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M6 6l12 12")}</button>'
             "</form>"
         )
         save_label = "保存并生效"
@@ -542,7 +506,8 @@ def _render_rule_row(
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/revoke">'
             f"{hidden_ret}"
-            '<button type="submit" class="button button--danger-quiet button--xs">停用</button>'
+            '<button type="submit" class="button button--danger-quiet" aria-label="停用" title="停用">'
+            f'{_icon("M8 5v14 M16 5v14")}</button>'
             "</form>"
         )
         save_label = "保存并更新"
@@ -550,7 +515,8 @@ def _render_rule_row(
         actions.append(
             f'<form method="post" action="/dashboard/admin/learned-rules/{rule.rule_id}/approve">'
             f"{hidden_ret}"
-            '<button type="submit" class="button button--quiet button--xs">重新启用</button>'
+            '<button type="submit" class="button button--quiet" aria-label="重新启用" title="重新启用">'
+            f'{_icon("M6 4l14 8-14 8z")}</button>'
             "</form>"
         )
 
@@ -574,21 +540,17 @@ def _render_rule_row(
         )
         actions.append(action_dialog(
             f"learned-rule-edit-{rule.rule_id}", "编辑 / 换模板", form_html, title=f"编辑词条 #{rule.rule_id}",
+            icon_svg=_EDIT_ICON,
         ))
 
     badges = (
         f'<span class="badge {st_cls}">{html.escape(st_label)}</span> '
         f'<span class="badge {type_cls}">{type_label}</span> {tpl_badge}{orphan_badge}'
     )
-    return compact_item(
+    return _action_row(
         f"<code>{pattern_html}</code> {badges}",
-        '<div class="learned-rule-top">'
-        '<div class="learned-rule-main">'
-        f'<div class="learned-rule-pattern"><code class="learned-pattern-code">{pattern_html}</code>{badges}</div>'
-        f'<div class="learned-rule-meta">{meta_html}</div>'
-        "</div>"
-        f'<div class="learned-rule-actions">{"".join(actions)}</div>'
-        "</div>",
+        f'<div class="learned-rule-meta">{meta_html}</div>',
+        "".join(actions),
     )
 
 
@@ -685,6 +647,7 @@ def _render_template_row(
         )
         edit_html = action_dialog(
             f"learned-template-edit-{index}", "编辑模板正文与配置", form_html, title=f"编辑模板 · {tpl.title}",
+            icon_svg=_EDIT_ICON,
         )
 
     if rules:
@@ -724,31 +687,34 @@ def _render_template_row(
     )
     add_html = action_dialog(
         f"learned-rule-add-{index}", "添加触发词", add_form, title=f"添加触发词 · {tpl.title}",
+        icon_svg=_icon("M5 12h14 M12 5v14"),
     )
 
-    md_edit_link = ""
+    md_href = ""
     if show_markdown_edit_links and tpl.editable:
         if tpl.target_kind == "preset":
             md_href = f'/dashboard/admin/rag/presets/edit?preset_id={quote(tpl.target_id, safe="")}&tab=presets'
-            md_edit_link = f'<a class="learned-md-link" href="{md_href}">Markdown 原文编辑</a>'
         elif tpl.is_builtin:
             md_href = f'/dashboard/admin/rag/templates/edit?template_id={quote(tpl.target_id, safe="")}&tab=templates'
-            md_edit_link = f'<a class="learned-md-link" href="{md_href}">Markdown 原文编辑</a>'
 
+    md_edit_link = (
+        f'<a class="button button--quiet" href="{md_href}" aria-label="Markdown 原文编辑" title="Markdown 原文编辑">'
+        f'{_icon("M7 7l-5 5 5 5 M17 7l5 5-5 5 M14 4l-4 16")}</a>'
+        if md_href else ""
+    )
     title_html = html.escape(tpl.title)
     badges = f"{kind_badge} {override_badge} {' '.join(count_badges)}"
     applicability_html = (
         f'<p class="preset-applicability"><strong>适用条件：</strong>{html.escape(tpl.applicability)}</p>'
         if tpl.applicability else ""
     )
-    return compact_item(
+    return _action_row(
         f"<strong>{title_html}</strong> {id_span} {badges}",
-        f'<div class="learned-template-title"><h2>{title_html}</h2>{id_span}{badges}</div>'
         f"{applicability_html}"
         f'<div class="learned-reply-body">{html.escape(tpl.reply_preview)}</div>'
         f"{baseline_html}"
-        f'<div class="learned-template-actions">{add_html}{edit_html}{md_edit_link}</div>'
         f"{list_html}",
+        f"{add_html}{edit_html}{md_edit_link}",
     )
 
 

@@ -6080,6 +6080,8 @@ textarea.form-control {
 .ann-item-actions > .button,
 .sfb-row-actions > .button,
 .triage-quick-links > .button,
+.learned-actions > .button,
+.learned-actions > form > .button,
 .ann-item-actions > form > .button {
   width: 32px;
   height: 32px;
@@ -6093,6 +6095,8 @@ textarea.form-control {
 .ann-item-actions > .button:not(:hover),
 .sfb-row-actions > .button:not(:hover),
 .triage-quick-links > .button:not(:hover),
+.learned-actions > .button:not(:hover),
+.learned-actions > form > .button:not(:hover),
 .ann-item-actions > form > .button:not(:hover) {
   background: transparent;
 }

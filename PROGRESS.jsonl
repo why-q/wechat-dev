@@ -294,3 +294,7 @@
 {"date":"2026-12-15","event":"workbench_row_arrows_removed","change":"馆员工作台的最近已结工单和意见反馈移除行首箭头，保留展开与收起。","environment":"本地 Chromium，合成工单和反馈。"}
 {"date":"2026-12-15","event":"flow_strip_cleanup","change":"移除分流航图副标题、消息行首箭头及详情中重复的出站标签，保留出站文字。","environment":"本地合成消息"}
 {"date":"2026-12-15","event":"flow_jump","change":"取消进港消息行内展开，点击回到航图重放，统一在上方消息详情查看处理信息。","environment":"本地合成消息"}
+{"date":"2026-12-15","event":"learned_actions","change":"标准模板与词库各组操作按钮等宽，Markdown 原文编辑复用普通按钮样式，标题和标签只在摘要显示。","environment":"本地合成词条"}
+{"date":"2026-12-15","event":"learned_icons","change":"标准模板和词条操作改为摘要右侧图标，折叠时即可使用，保留悬停提示和无障碍名称。","environment":"本地合成词条"}
+{"date":"2026-12-15","event":"compact_learned_icons","change":"模板与词库复用服务总览无边框按钮和公告栏小图标尺寸，保留点击范围。","environment":"本地合成词条"}
+{"date":"2026-12-15","event":"learned_triage_icons","change":"按最近分诊路由审计调整模板与词库图标，尺寸 17px、描边 1.7、间距 2px。","environment":"本地合成词条"}
