@@ -996,6 +996,7 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_store_flow_events_rich_details_privacy_and_incremental_polling(self) -> None:
+        self.store.merge_enabled = False
         secret_openid = "oSecretOpenID_DoNotExpose_999"
         # Menu event excluded
         self.store.ingest_event(

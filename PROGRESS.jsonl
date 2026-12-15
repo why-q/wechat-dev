@@ -265,3 +265,4 @@
 {"date": "2026-12-15", "event": "production_queue_retention", "version": "d00c5ea", "includes": "e36094b", "backup": "/var/backups/wechat-relay/pre-d00c5ea-20261215-094458", "checks": "SQLite integrity, SHA256, 7 runtime files and public CSS matched. All 3378 preexisting events and 3 attachments retained. 3380 events and 3 attachments had zero deadlines. Authenticated HTTPS queue, inbox, oldest text history and 3 images passed. Login returned 502 during restart then 200. No reader sends."}
 {"date":"2026-12-15","event":"case_close_label","change":"确认已通过其他渠道处理"}
 {"date":"2026-12-15","event":"compact_dashboard","change":"反馈、公告、模型、知识库、模板、评测、监控、日志与工作台列表使用单行摘要，点击后显示详情。新增和配置通过弹窗完成。移除管理员代录测试入口，保留馆员提交和历史记录。","environment":"本地独立工作树，临时 SQLite，HTTPS，Chromium，未部署","baseline":"原工作树可独立复现分流节点和转人工历史两项存储测试失败。"}
+{"date":"2026-12-15","event":"batch_test_setup","change":"分流航图和转人工历史两个测试显式选择即时处理，转人工前校验原批次提交成功。保留默认合批策略和全部业务断言。"}

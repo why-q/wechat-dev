@@ -1696,7 +1696,7 @@ class InboxProjectionTests(unittest.TestCase):
 
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:
-            store = SupportStore(Path(temp) / "handoff_history.db", clock=lambda: now[0])
+            store = SupportStore(Path(temp) / "handoff_history.db", clock=lambda: now[0], merge_enabled=False)
             try:
                 def ingest(text, msg_id, reader="reader", account="library"):
                     return store.ingest_event(
@@ -1709,10 +1709,11 @@ class InboxProjectionTests(unittest.TestCase):
                 old = ingest("你好", "old")
                 now[0] += 172801
                 question = ingest("续借为什么失败？", "question")
-                store.commit_batch_generation(
+                committed, _ = store.commit_batch_generation(
                     question.batch.batch_id, question.batch.generation,
                     route_stage="ready_for_triage", now_epoch=now[0] + 1,
                 )
+                self.assertIsNotNone(committed)
                 store.record_triage_run(
                     batch_id=question.batch.batch_id, account_id="library", reader_id="reader",
                     generation=question.batch.generation, clarified_already=False, stage_path="tier2_short",
