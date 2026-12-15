@@ -279,3 +279,4 @@
 {"date":"2026-12-15","event":"announcement_spacing","change":"公告标题与标签间隔 8px，正文 14px、1.85 倍行高，管理按钮移至折叠条目末尾，与标签同高 26px。","environment":"本地公告板，测试公告。"}
 {"date":"2026-12-15","event":"announcement_icons","change":"标签缩至 16px，仅在摘要显示。管理操作使用无边框图标，保留文字提示和无障碍名称。","environment":"本地 Chromium，测试公告。"}
 {"date":"2026-12-15","event":"announcement_create_icon","change":"发布新公告入口使用 12.5px 无边框加号，与公告计数字号一致，保留 32px 点击区域。","environment":"本地 Chromium，测试公告板。"}
+{"date":"2026-12-15","event":"announcement_subtitle_removed","change":"删除公告板页头的功能说明，保留标题。","environment":"本地公告板。"}
