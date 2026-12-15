@@ -1367,6 +1367,7 @@ textarea:focus-visible {
   display: none;
 }
 
+.dashboard-grid--admin .alert-list summary .badge,
 .triage-item summary .badge {
   margin-inline: 8px;
   padding-inline: 10px;
@@ -1433,7 +1434,9 @@ textarea:focus-visible {
     grid-template-columns: minmax(0, 1fr);
   }
   .triage-item .triage-quick-links {
-    justify-content: flex-start;
+    float: none;
+    justify-content: flex-end;
+    min-height: 36px;
   }
   .dashboard-grid--admin .triage-filter-btn {
     min-height: 36px;
@@ -3830,25 +3833,16 @@ textarea.form-control {
   border: 1px solid var(--rule);
 }
 
-.triage-correct-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--rule);
-}
-
 .triage-quick-links {
-  display: inline-flex;
-  flex-wrap: wrap;
+  float: right;
+  display: flex;
+  gap: 2px;
   align-items: center;
-  gap: 8px;
+  min-height: 38px;
 }
 
-.triage-quick-links form {
-  margin: 0;
+.triage-item .compact-body {
+  clear: both;
 }
 
 /* ============================================================
@@ -4050,10 +4044,6 @@ textarea.form-control {
   margin-bottom: 8px;
   font-size: 12px;
   color: var(--body-ink);
-}
-
-.allowlist-remove-known {
-  margin-top: 8px;
 }
 
 /* ============================================================
@@ -6089,6 +6079,7 @@ textarea.form-control {
 .ann-board-panel .panel-head-actions > .button,
 .ann-item-actions > .button,
 .sfb-row-actions > .button,
+.triage-quick-links > .button,
 .ann-item-actions > form > .button {
   width: 32px;
   height: 32px;
@@ -6101,6 +6092,7 @@ textarea.form-control {
 .ann-board-panel .panel-head-actions > .button:not(:hover),
 .ann-item-actions > .button:not(:hover),
 .sfb-row-actions > .button:not(:hover),
+.triage-quick-links > .button:not(:hover),
 .ann-item-actions > form > .button:not(:hover) {
   background: transparent;
 }

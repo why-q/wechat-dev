@@ -288,3 +288,6 @@
 {"date":"2026-12-15","event":"overview_row_spacing","change":"移除队列异常和最近分诊路由的行首箭头，加宽分诊标签内外间距，保留整行展开。","environment":"本地 Chromium，合成数据。"}
 {"date":"2026-12-15","event":"triage_audit_full_reply","change":"修复服务总览分诊审计把长回复截成前 160 个字符的问题。新分诊保留完整回复，历史预览只在出站正文唯一匹配时补全。分流图保留原有摘要长度。","environment":"本地 Chromium，临时 SQLite 和合成长回复。"}
 {"date":"2026-12-15","event":"flow_full_reply_and_cleanup","change":"分流航图详情和实时接口保留完整系统回复及换行，历史预览沿用分诊审计的唯一匹配条件，列表仍使用短摘要。航图测试在删除临时目录前关闭数据库。","environment":"本地 Chromium，临时 SQLite 和合成长回复。"}
+{"date":"2026-12-15","event":"triage_row_icons","change":"分诊审计操作改为条目右侧图标，收起时可直接操作，保留原有确认弹窗。","environment":"本地 Chromium，合成分诊。"}
+{"date":"2026-12-15","event":"allowlist_remove_dialog_removed","change":"自动回复白名单移除手动填写账户 ID 和 OpenID 的删除入口，保留行内移除和批量删除确认。","environment":"本地 Chromium，合成名单。"}
+{"date":"2026-12-15","event":"overview_alert_spacing","change":"最近异常的标签与分诊标签共用左右间距。","environment":"本地 Chromium，合成异常。"}

@@ -959,6 +959,14 @@ def _localize_stage(stage_label: str, stage_path: str, severity: str) -> tuple[s
     return "其他处理", "muted"
 
 
+def _triage_icon(path: str) -> str:
+    return (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        f'<path d="{path}"/></svg>'
+    )
+
+
 def render_triage_audit_panel(
     recent_triage_runs: Sequence[Mapping[str, Any]],
     *,
@@ -1087,6 +1095,7 @@ def render_triage_audit_panel(
                 f'<form method="post" action="/dashboard/admin/triage/{run_id}/to-feedback">'
                 '<button class="button button--xs" type="submit">确认转入意见反馈</button></form>',
                 title=f"分诊 #{run_id} · 转入意见反馈",
+                icon_svg=_triage_icon("M4 4h16v13H9l-5 4z M8 9h8 M8 13h5"),
             )
             if reader_text and not has_fb_record
             else ""
@@ -1097,12 +1106,15 @@ def render_triage_audit_panel(
                 f'<form method="post" action="/dashboard/admin/triage/{run_id}/to-staff">'
                 '<button class="button button--xs" type="submit">确认补建人工工单</button></form>',
                 title=f"分诊 #{run_id} · 补建人工工单",
+                icon_svg=_triage_icon("M15 8a5 5 0 1 1-10 0 5 5 0 0 1 10 0 M2 21a8 7 0 0 1 12-6 M18 14v7 M14.5 17.5h7"),
             )
             if reader_text and not has_case
             else ""
         )
         inbox_link = (
-            f'<a class="button button--quiet button--xs" href="/dashboard/librarian?view=inbox#inbox-{source_seq}">前往私信回复</a>'
+            f'<a class="button button--quiet" href="/dashboard/librarian?view=inbox#inbox-{source_seq}" '
+            'aria-label="前往私信回复" title="前往私信回复">'
+            + _triage_icon("M10 5l-7 7 7 7v-4c6 0 9 1 11 5 0-8-4-11-11-11z") + '</a>'
             if source_seq > 0
             else ""
         )
@@ -1114,12 +1126,15 @@ def render_triage_audit_panel(
                 'data-pending-desc="正在分析分诊记录并自动提炼 1.* 标准模板草稿，通常需要数秒，请稍候…">'
                 '<button class="button button--xs" type="submit">确认生成草稿</button></form>',
                 title=f"分诊 #{run_id} · 沉淀为 1. 标准模板草稿",
+                icon_svg=_triage_icon("M14 2H5v20h14V7z M14 2v6h5 M9 12h6 M9 16h4"),
             )
             if reader_text
             else ""
         )
         case_link = (
-            '<a class="button button--quiet button--xs" href="/dashboard/librarian?view=cases">前往工单队列</a>'
+            '<a class="button button--quiet" href="/dashboard/librarian?view=cases" '
+            'aria-label="前往工单队列" title="前往工单队列">'
+            + _triage_icon("M9 6h12 M9 12h12 M9 18h12 M3 6h1 M3 12h1 M3 18h1") + '</a>'
             if has_case
             else ""
         )
@@ -1141,6 +1156,7 @@ def render_triage_audit_panel(
                 '<p class="panel-note">限 2–18 字精确整句（过安全护栏后立即热生效）；长句/口语建议请通过评测集回归优化。</p>'
                 '<button class="button button--xs" type="submit">确认沉淀</button></form>',
                 title=f"分诊 #{run_id} · 沉淀为快捷触发词",
+                icon_svg=_triage_icon("M3 3h9l10 10-9 9L3 12z M9 8a1 1 0 1 1-2 0 1 1 0 0 1 2 0"),
             )
 
         correction_button = action_dialog(
@@ -1153,6 +1169,7 @@ def render_triage_audit_panel(
             'placeholder="备注误判原因或期望改法（选填，入离线评测集）"></label>'
             '<button class="button button--xs" type="submit">保存纠偏标注</button></form>',
             title=f"分诊 #{run_id} · 纠偏标注",
+            icon_svg=_triage_icon("M4 16L17 3l4 4L8 20l-5 1z M14 6l4 4 M13 21h8"),
         )
 
         detail_body = (
@@ -1168,9 +1185,6 @@ def render_triage_audit_panel(
             "</div>"
             "</div>"
             f'<div class="triage-detail-facts">{"".join(diag_facts)}</div>'
-            '<div class="triage-correct-bar triage-quick-links">'
-            f"{correction_button}{to_feedback_btn}{to_staff_btn}{inbox_link}{draft_btn}{case_link}{learn_button}"
-            "</div>"
             "</div>"
         )
 
@@ -1181,7 +1195,9 @@ def render_triage_audit_panel(
         )
         items.append(
             f'<li class="triage-item" data-abnormal="{"1" if is_abnormal else "0"}">'
-            f'{compact_item(summary, detail_body)}</li>'
+            f'<div class="triage-quick-links" role="group" aria-label="分诊 #{run_id} 操作">'
+            f"{correction_button}{to_feedback_btn}{to_staff_btn}{inbox_link}{draft_btn}{case_link}{learn_button}"
+            f'</div>{compact_item(summary, detail_body)}</li>'
         )
 
     filter_bar = (

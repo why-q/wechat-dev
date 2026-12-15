@@ -3458,15 +3458,6 @@ def _admin_allowlist_panel(store: SupportStore, pipeline: object, metrics: dict[
         '<button class="button" type="submit">加入名单</button>'
         "</form>",
     )
-    remove = action_dialog(
-        "allowlist-remove", "手动移除指定条目",
-        '<form class="allowlist-remove-known" method="post" action="/dashboard/admin/allowlist/remove">'
-        '<label>账户 ID<input class="form-control" name="account_id" value="default" maxlength="255" required autocomplete="off"></label>'
-        '<label>读者 OpenID<input class="form-control" name="reader_id" maxlength="255" required autocomplete="off"></label>'
-        '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> 确认移除该读者</label>'
-        '<button class="button button--danger-quiet" type="submit">移除条目</button>'
-        "</form>", danger=True,
-    )
     return (
         '<div class="dashboard-grid"><section class="panel panel--allowlist" aria-labelledby="allowlist-title">'
         '<div class="panel-head">'
@@ -3475,7 +3466,7 @@ def _admin_allowlist_panel(store: SupportStore, pipeline: object, metrics: dict[
         "</div>"
         f'{batch_form}<div class="allowlist-toolbar">'
         '<h3 class="subsection-title">动态名单条目</h3>'
-        f"{add}{remove}{batch_controls}</div>{table}"
+        f"{add}{batch_controls}</div>{table}"
         "</section></div>"
     )
 
