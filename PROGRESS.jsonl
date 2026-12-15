@@ -298,3 +298,8 @@
 {"date":"2026-12-15","event":"learned_icons","change":"标准模板和词条操作改为摘要右侧图标，折叠时即可使用，保留悬停提示和无障碍名称。","environment":"本地合成词条"}
 {"date":"2026-12-15","event":"compact_learned_icons","change":"模板与词库复用服务总览无边框按钮和公告栏小图标尺寸，保留点击范围。","environment":"本地合成词条"}
 {"date":"2026-12-15","event":"learned_triage_icons","change":"按最近分诊路由审计调整模板与词库图标，尺寸 17px、描边 1.7、间距 2px。","environment":"本地合成词条"}
+{"date":"2026-12-15","event":"rag_list_ui","change":"移除知识与规则统计卡片、折叠箭头，统一收起行标签和复选框对齐，行操作使用图标，分块与 Markdown 使用独立弹窗。","environment":"本地测试数据"}
+{"date":"2026-12-16","event":"rag_detail_icons","change":"知识与规则详情的原文、预览和管理操作统一在首行右侧，使用 17px 无边框图标。","environment":"本地合成数据"}
+{"date":"2026-12-16","event":"rag_align","change":"知识详情右侧图标与标题第一行垂直居中，窄屏辅助信息排在下方。","environment":"本地合成数据"}
+{"date":"2026-12-16","event":"rag_full_markdown","change":"原始 Markdown 弹窗显示全文，标题栏右侧并排显示编辑和关闭图标，保留编辑权限限制。","environment":"本地合成长文"}
+{"date":"2026-12-16","event":"rag_inline_edit","change":"从知识列表和 Markdown 预览打开弹窗编辑，原地校验和保存，保留列表筛选。","environment":"本地测试应用及合成文档"}

@@ -324,8 +324,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
         self.assertIn("broken_policy.md", all_page.text)
         self.assertIn("+ 新建提示词", all_page.text)
         self.assertIn("+ 新建策略", all_page.text)
-        # Responsive 4-col KPI strip in CSS (minified in inline <style>).
-        self.assertRegex(all_page.text, r"\.rag-kpi-strip\{[^}]*repeat\(4,\s*minmax\(0,\s*1fr\)\)")
+        self.assertNotIn("rag-kpi-strip", all_page.text)
 
         # Search works in prompts & policies tabs.
         p_search = self.client.https_request(

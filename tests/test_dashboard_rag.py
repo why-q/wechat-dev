@@ -225,10 +225,9 @@ class DashboardRagTests(unittest.TestCase):
         self.assertIn('href="/dashboard/admin/rag"', html_text)
         self.assertIn('class="rag-source-link" href="https://www.lib.stu.edu.cn/faq"', html_text)
         self.assertNotIn(">https://www.lib.stu.edu.cn/faq</a>", html_text)
-        self.assertIn('data-rag-target="chunks"', html_text)
-        self.assertIn('data-rag-target="md"', html_text)
-        self.assertIn('data-rag-pane="chunks" hidden', html_text)
-        self.assertIn('data-rag-pane="md" hidden', html_text)
+        for key in ("chunks", "md"):
+            self.assertIn(f'aria-controls="rag-tier2-0-{key}"', html_text)
+            self.assertIn(f'<dialog class="action-dialog" id="rag-tier2-0-{key}"', html_text)
         self.assertIn("script-src 'sha256-", ok.headers["content-security-policy"])
 
     def test_upload_markdown_with_obsidian_cleaning_and_delete_staged_file(self):
@@ -463,12 +462,12 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual(outcome["saved"], 1)
         filename = outcome["files"][0]
 
-        # 1) Staged list shows edit button inside raw Markdown drawer pane
+        # 1) Staged list shows edit button inside raw Markdown dialog
         list_page = self.client.https_request(
             "GET", "/dashboard/admin/rag", query="tab=staged", headers=self.admin_auth
         )
         self.assertEqual(list_page.status_code, 200)
-        self.assertIn("进入编辑页面", list_page.text)
+        self.assertIn('aria-label="编辑此文档"', list_page.text)
         self.assertIn(f"/dashboard/admin/rag/staged/edit?filename={quote(filename, safe='')}&tab=staged", list_page.text)
 
         # 2) Access control & traversal checks
@@ -1256,7 +1255,7 @@ class DashboardRagTests(unittest.TestCase):
         self.assertNotIn(".rag-doc-meta", RAG_DOCS_EXTRA_CSS)
         self.assertNotIn(".rag-applicability", RAG_DOCS_EXTRA_CSS)
 
-    def test_long_docs_bound_raw_markdown_drawer_without_duplicating_full_text(self):
+    def test_raw_markdown_dialog_includes_full_text_with_and_without_chunks(self):
         long_tier2_body = (
             "## 第一节 借阅指南\n\n"
             + ("桑浦山与东海岸馆区借阅规定详情说明。" * 45)
@@ -1289,15 +1288,11 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         html_text = page.text
 
-        # Tier 2 and Staged tail markers appear exactly once (in chunk cards), not duplicated in raw MD drawer.
-        self.assertEqual(html_text.count("TIER2_TAIL_MARKER_9876"), 1)
-        self.assertEqual(html_text.count("STAGED_TAIL_MARKER_5432"), 1)
-        self.assertIn("仅预览前段，已省略", html_text)
-        self.assertIn("进入编辑页面", html_text)
-        # Solo-pane huge background doc is also bounded.
-        self.assertNotIn("BG_TAIL_MARKER_1111", html_text)
+        raw_panes = [part.split("</pre>", 1)[0] for part in html_text.split('<pre class="rag-md-pre">')[1:]]
+        for body in (long_tier2_body, long_bg_body, "STAGED_TAIL_MARKER_5432"):
+            self.assertTrue(any(body.rstrip() in pane for pane in raw_panes))
+        self.assertNotIn("仅预览前段，已省略", html_text)
 
-        # Server-side full-text search still matches tail content beyond the bounded preview.
         searched = self.client.https_request(
             "GET",
             "/dashboard/admin/rag",
@@ -1307,7 +1302,7 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual(searched.status_code, 200)
         self.assertIn("长篇制度汇编", searched.text)
         self.assertNotIn("0. 常见问题.md", searched.text)
-        self.assertNotIn(
+        self.assertIn(
             "TIER2_TAIL_MARKER_9876",
             "".join(
                 seg.split("</pre>", 1)[0]
@@ -1412,13 +1407,9 @@ class DashboardRagTests(unittest.TestCase):
         self.assertIn("manifest.json", notice_page.text)
         self.assertIn("损坏", notice_page.text)
 
-    def test_crlf_frontmatter_excerpt_and_alias_conflict_error_card_raw_markdown(self):
-        from support_backend.dashboard_rag import (
-            _clear_empty_content_frontmatter,
-            _excerpt_raw_markdown,
-        )
+    def test_crlf_frontmatter_and_alias_conflict_error_card_raw_markdown(self):
+        from support_backend.dashboard_rag import _clear_empty_content_frontmatter
 
-        # 1) CRLF frontmatter is preserved intact in dual-pane excerpt and empty_content clearing
         crlf_md = (
             "---\r\n"
             'title: "Windows CRLF 制度文档"\r\n'
@@ -1428,12 +1419,6 @@ class DashboardRagTests(unittest.TestCase):
             + ("这是 Windows 换行符正文内容。" * 40)
             + "\r\nCRLF_TAIL_MARKER\r\n"
         )
-        preview, omitted = _excerpt_raw_markdown(crlf_md, has_chunks_drawer=True)
-        self.assertIn('source: "https://www.lib.stu.edu.cn/crlf"', preview)
-        self.assertIn("---\r\n\r\n这是 Windows", preview)
-        self.assertGreater(omitted, 0)
-        self.assertNotIn("CRLF_TAIL_MARKER", preview)
-
         cleared_md, changed = _clear_empty_content_frontmatter(crlf_md, title="Windows CRLF 制度文档")
         self.assertTrue(changed)
         self.assertIn("empty_content: false", cleared_md)
@@ -1550,11 +1535,11 @@ class DashboardRagTests(unittest.TestCase):
         )
         self.assertEqual(page.status_code, 200)
         self.assertIn('data-rag-batch-scope="staged"', page.text)
-        self.assertIn("<summary>移除</summary>", page.text)
+        self.assertIn("<summary aria-label=\"移除\"", page.text)
         self.assertIn("<summary>批量移除<span", page.text)
         # Remove button is the rightmost element inside .rag-row-actions (after promote menu).
         promote_pos = page.text.index('class="rag-promote-menu"')
-        row_remove_pos = page.text.index("<summary>移除</summary>")
+        row_remove_pos = page.text.index("<summary aria-label=\"移除\"")
         self.assertLess(promote_pos, row_remove_pos)
         # CSS pins .rag-row-actions to the far right and styles remove trigger as red-bordered xs button.
         self.assertIn("margin-left: auto;", RAG_DOCS_EXTRA_CSS)

@@ -15,9 +15,11 @@ def compact_item(summary: str, body: str, *, key: str = "", opened: bool = False
 
 def action_dialog(
     key: str, label: str, body: str, *, title: str | None = None, opened: bool = False,
-    danger: bool = False, icon_svg: str = "",
+    danger: bool = False, icon_svg: str = "", header_controls: str = "",
 ) -> str:
-    """Render a named button and its dialog. Body and icon_svg are trusted markup."""
+    """Render a named button and its dialog. Body, icon_svg and header_controls are trusted markup."""
+    if not header_controls:
+        header_controls = '<button type="button" class="button button--quiet" data-action-close>关闭</button>'
     name = escape_html(label)
     attrs = f'aria-label="{name}" title="{name}" ' if icon_svg else ""
     key = escape_html(key)
@@ -29,7 +31,7 @@ def action_dialog(
         f'{" data-auto-open" if opened else ""}>'
         '<div class="action-dialog-head">'
         f'<h2 id="{key}-title">{escape_html(title or label)}</h2>'
-        '<button type="button" class="button button--quiet" data-action-close>关闭</button>'
+        f'{header_controls}'
         f'</div>{body}</dialog>'
     )
 
