@@ -1597,17 +1597,21 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
 
         asyncio.run(run_manual())
 
-    def test_http_purge_expired_endpoint(self):
+    def test_http_purge_expired_preserves_messages_and_prunes_sessions_and_logs(self):
         token = "purge-http-token"
         auth = {"authorization": f"Bearer {token}"}
 
         async def run_http():
             with (
                 patch.object(relay_receiver, "_AUTH_TOKEN", token),
+                patch.object(relay_receiver, "_INGEST_TOKEN", ""),
+                patch.object(relay_receiver, "_ADMIN_TOKEN", ""),
                 patch.object(relay_receiver, "_LOG_PATH", self.log_path),
                 patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(self.db_path)),
                 patch.object(relay_receiver, "_SUPPORT_MERGE_ENABLED", False),
                 patch.object(relay_receiver, "_SUPPORT_AUTO_REPLY_ENABLED", False),
+                patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+                patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", False),
             ):
                 async with relay_receiver._lifespan(relay_receiver.app):
                     unauth_code, _ = await _async_asgi_request(
@@ -1615,8 +1619,10 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                     )
                     self.assertEqual(unauth_code, 401)
 
-                    store = relay_receiver.app.state.support_pipeline.store
-                    old_epoch = store.now() - (8 * 24 * 3600)
+                    pipeline = relay_receiver.app.state.support_pipeline
+                    store = pipeline.store
+                    now = store.now()
+                    old_epoch = now - (8 * 24 * 3600)
                     store.ingest_event(
                         {"to_user": "gh_lib", "from_user": "o_old", "msg_type": "text", "msg_id": "hp1", "content": "你好"},
                         classify_message("text", "你好"),
@@ -1626,6 +1632,19 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                         {"to_user": "gh_lib", "from_user": "o_new", "msg_type": "text", "msg_id": "hp2", "content": "你好"},
                         classify_message("text", "你好"),
                     )
+                    expired_session = store.create_dashboard_session(
+                        "old-admin", "admin", now_epoch=old_epoch
+                    )
+                    active_session = store.create_dashboard_session("active-admin", "admin")
+                    store.record_system_log(
+                        level="info", component="system", event="test.retention.old",
+                        summary="retention-probe old",
+                        created_at_epoch=old_epoch - pipeline.log_retention_seconds,
+                    )
+                    fresh_log = store.record_system_log(
+                        level="info", component="system", event="test.retention.fresh",
+                        summary="retention-probe fresh", created_at_epoch=now,
+                    )
 
                     code, body = await _async_asgi_request(
                         relay_receiver.app,
@@ -1634,16 +1653,12 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                         headers=auth,
                     )
                     self.assertEqual(code, 200)
-                    self.assertEqual(json.loads(body), {"ok": True, "purged_events": 1})
-
-                    code2, body2 = await _async_asgi_request(
-                        relay_receiver.app,
-                        "POST",
-                        "/relay/support/purge-expired",
-                        headers=auth,
-                    )
-                    self.assertEqual(code2, 200)
-                    self.assertEqual(json.loads(body2), {"ok": True, "purged_events": 0})
+                    self.assertEqual(json.loads(body), {"ok": True, "purged_events": 0})
+                    self.assertEqual({event["msg_id"] for event in store.list_events()}, {"hp1", "hp2"})
+                    self.assertIsNone(store.get_dashboard_session(expired_session, now_epoch=old_epoch))
+                    self.assertIsNotNone(store.get_dashboard_session(active_session))
+                    logs = store.query_system_logs(q="retention-probe")["items"]
+                    self.assertEqual([entry.log_id for entry in logs], [fresh_log.log_id])
 
         asyncio.run(run_http())
 

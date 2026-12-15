@@ -1547,6 +1547,40 @@ class ImageSchemeAAndRetentionTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_inbox_and_images_survive_upgrade_restore_and_maintenance_until_admin_clear(self) -> None:
+        db = self.root / "history.sqlite"
+        backup = self.root / "legacy.sqlite"
+        with SupportStore(db, clock=self.clock, retention_seconds=7 * 86400) as legacy:
+            pipeline = SupportPipeline(legacy, fetch_media_fn=lambda _m, _u: _PNG_BYTES)
+            payload = _image_payload(msg_id="legacy-image", reader="image-reader")
+            image = pipeline.ingest_sync(payload)
+            asyncio.run(pipeline.process_ingest_side_effects(image, payload))
+            name = legacy.get_media_attachment(image.pending_media_attachment_id)["storage_name"]
+            legacy.export_sqlite_backup(backup)
+
+        self.clock.advance(365 * 86400)
+        with SupportStore(db, clock=self.clock) as store:
+            for source in ("upgrade", "restore"):
+                with self.subTest(source=source):
+                    if source == "restore":
+                        store.restore_from_sqlite(backup, sync_media=True, media_files={name: _PNG_BYTES})
+                    pipeline = SupportPipeline(store, fetch_media_fn=lambda _m, _u: _PNG_BYTES)
+                    text = pipeline.ingest_sync(_text_payload("续借咨询", msg_id="new-text"))
+                    payload = _image_payload(msg_id="new-image", reader="new-reader")
+                    new_image = pipeline.ingest_sync(payload)
+                    asyncio.run(pipeline.process_ingest_side_effects(new_image, payload))
+                    self.clock.advance(365 * 86400)
+                    asyncio.run(pipeline.purge_expired_now())
+                    self.assertEqual({row["seq"] for row in store.list_librarian_inbox()}, {image.seq, text.seq, new_image.seq})
+                    for event in (image, new_image):
+                        history = store.get_inbox_message_history(event.seq)
+                        self.assertFalse(history["reply_quota"]["can_reply"])
+                        attachment = store.get_media_attachment(event.pending_media_attachment_id)
+                        self.assertEqual(store.media_store.read_bytes(attachment["storage_name"]), _PNG_BYTES)
+                    store.clear_operational_history()
+                    self.assertEqual(store.list_librarian_inbox(), [])
+                    self.assertEqual(store.media_store.list_existing_files(), [])
+
     def test_purge_expired_events_and_clear_history_delete_disk_files(self) -> None:
         store = SupportStore(
             self.root / "purge_media.sqlite",

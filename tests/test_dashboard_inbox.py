@@ -52,7 +52,11 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertNotIn("更早私信", older)
                 self.assertIn("返回最新", older)
                 now[0] += 8 * 24 * 3600
-                self.assertIn("当前没有保留中的读者私信", render_inbox(store))
+                self.assertEqual(_inbox_row_count(render_inbox(store, before=seqs[2])), 2)
+                history = store.get_inbox_message_history(seqs[0])
+                self.assertIsNotNone(history)
+                formatted = format_inbox_history_payload(history)
+                self.assertEqual([item["seq"] for item in formatted["items"] if item["is_current"]], [seqs[0]])
             finally:
                 store.close()
 
@@ -2431,7 +2435,7 @@ class InboxProjectionTests(unittest.TestCase):
         secret_kw = "SECRET_BETA_KW_88"
         secret_reader = "o_secret_route_reader"
         with tempfile.TemporaryDirectory() as temp:
-            store = SupportStore(Path(temp) / "history_route.db", clock=lambda: now[0])
+            store = SupportStore(Path(temp) / "history_route.db", clock=lambda: now[0], retention_seconds=7 * 86400)
             try:
                 pipeline = SupportPipeline(
                     store,

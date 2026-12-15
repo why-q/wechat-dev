@@ -86,7 +86,7 @@ DEFAULT_QUIET_SECONDS = 5.0
 DEFAULT_MAX_WAIT_SECONDS = 15.0
 DEFAULT_MERGE_ENABLED = True
 DEFAULT_MAX_PREEMPTS = 2
-DEFAULT_RETENTION_SECONDS = 7 * 24 * 3600
+DEFAULT_RETENTION_SECONDS = 0
 DEFAULT_CLARIFICATION_TTL_SECONDS = 1800.0
 DEFAULT_AUTO_CLOSE_REPLIED_SECONDS = 24 * 3600.0
 DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS = 72 * 3600.0
@@ -515,6 +515,8 @@ class SupportStore:
         self._conn = self._open_connection()
         try:
             self._init_schema()
+            with self._conn:
+                self._apply_history_retention()
             self._enforce_permissions()
         except BaseException:
             self._conn.close()
@@ -567,6 +569,14 @@ class SupportStore:
         except BaseException:
             conn.close()
             raise
+
+    def _apply_history_retention(self) -> None:
+        """Remove legacy deadlines before the first read or purge, including after restore."""
+        if self.retention_seconds <= 0:
+            for table in ("inbound_events", "media_attachments"):
+                self._conn.execute(
+                    f"UPDATE {table} SET expires_at_epoch = NULL WHERE expires_at_epoch IS NOT NULL"
+                )
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -5893,6 +5903,8 @@ class SupportStore:
 
     def purge_expired_events(self, *, now_epoch: float | None = None) -> int:
         """Delete expired inbound_events & media_attachments not referenced by active batches, cleaning local files."""
+        if self.retention_seconds <= 0:
+            return 0
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             rows = self._conn.execute(
@@ -6168,6 +6180,8 @@ class SupportStore:
                             self._conn.executemany(insert_sql, [tuple(row) for row in batch])
                             tbl_count += len(batch)
                         restored_counts[tbl] = tbl_count
+
+                    self._apply_history_retention()
 
                     # Neutralize active or uncommitted flushed batches from backup so recovery/media binding never re-triggers them.
                     self._conn.execute(

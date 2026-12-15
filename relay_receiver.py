@@ -763,9 +763,9 @@ class RelayEventStore:
     def purge_expired(
         self, retention_seconds: float, *, now_epoch: float | None = None
     ) -> int:
-        """Atomically compact the JSONL log, removing events older than `retention_seconds`."""
-        if retention_seconds < 0:
-            raise ValueError("retention_seconds must be non-negative")
+        """Atomically remove expired JSONL events when retention is positive."""
+        if retention_seconds <= 0:
+            return 0
         now_val = time.time() if now_epoch is None else float(now_epoch)
         cutoff = now_val - float(retention_seconds)
         with self._lock:

@@ -371,8 +371,9 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
         self.assertEqual(init["items"], [])
         self.assertFalse(init["has_more"])
 
-        # Seed historical reader message + menu VIEW event before client connects
-        self.store.ingest_event(
+        # An old reader message still sets the bootstrap cursor after a week of inactivity.
+        historical_epoch = 1_700_000_000.0
+        historical = self.store.ingest_event(
             {
                 "to_user": "acct-1",
                 "from_user": "secret-openid-hist",
@@ -381,6 +382,7 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
                 "content": "历史消息",
             },
             FilterDecision(category="question", reason="normal", normalized_text="历史消息"),
+            received_at_epoch=historical_epoch,
         )
         self.store.ingest_event(
             {
@@ -392,8 +394,8 @@ class NotificationStoreAndResponderTests(unittest.TestCase):
             },
             FilterDecision(category="event", reason="event_push", normalized_text=""),
         )
-        boot = self.store.poll_inbound_message_notifications(after_seq=None)
-        self.assertGreater(boot["latest_seq"], 0)
+        boot = self.store.poll_inbound_message_notifications(after_seq=None, now_epoch=historical_epoch + 8 * 86400)
+        self.assertEqual(boot["latest_seq"], historical.seq)
         self.assertEqual(boot["items"], [])
         cursor = boot["latest_seq"]
 

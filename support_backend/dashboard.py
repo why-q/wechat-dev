@@ -1557,7 +1557,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(histCtrl)fetchOpts.signal=histCtrl.signal;"
     "fetch('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/history',fetchOpts)"
     ".then(function(res){"
-    "if(res.status===404){return {__err:'未找到该消息的历史记录（可能已超过 7 天留存期）。'};}"
+    "if(res.status===404){return {__err:'未找到该消息的历史记录，请刷新列表后重试。'};}"
     "if(res.status===401||res.status===403){return {__err:'登录状态已过期，请刷新页面后重试。'};}"
     "if(!res.ok)throw new Error('http '+res.status);"
     "return res.json();"

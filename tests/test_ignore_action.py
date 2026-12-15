@@ -512,6 +512,7 @@ class IgnoreStoreTests(unittest.TestCase):
     def test_eval_export_keeps_expired_non_ignored_batches_and_excludes_expired_ignored_case(
         self,
     ) -> None:
+        self.store.retention_seconds = 7 * 86400
         # 1) Non-ignored clarify batch (no staff case) -> should survive inbound_events expiry
         self._ingest_flushed_triage(
             reader_id="reader_legit_old",

@@ -56,18 +56,21 @@ class DepartmentUITests(unittest.TestCase):
         self.assertIn(f"/inbox/{event.seq}/to-feedback", html)
 
     def test_retained_case_keeps_its_messages_after_inbox_history_expires(self):
-        event = self.store.ingest_event(
-            {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "25", "content": "书架在哪里"},
-            FilterDecision(category="question", reason="question", normalized_text="书架在哪里"),
-        )
-        self.store.create_staff_case(
-            account_id="library", reader_id="reader", summary="找书", latest_message="书架在哪里", source_event_seq=event.seq,
-        )
-        active = self.store.dashboard_librarian_analytics()
-        self.assertEqual(active["open_todo"][0]["history_seq"], event.seq)
-        expired = self.store.dashboard_librarian_analytics(now_epoch=1800000000.0 + self.store.retention_seconds + 1)
-        self.assertIsNone(expired["open_todo"][0]["history_seq"])
-        self.assertIn("书架在哪里", render_librarian_queue_panel(expired))
+        now = 1_800_000_000.0
+        retention = 7 * 86400
+        with SupportStore(Path(self.tmp.name) / "expiring.db", clock=lambda: now, retention_seconds=retention) as store:
+            event = store.ingest_event(
+                {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "25", "content": "书架在哪里"},
+                FilterDecision(category="question", reason="question", normalized_text="书架在哪里"),
+            )
+            store.create_staff_case(
+                account_id="library", reader_id="reader", summary="找书", latest_message="书架在哪里", source_event_seq=event.seq,
+            )
+            active = store.dashboard_librarian_analytics()
+            self.assertEqual(active["open_todo"][0]["history_seq"], event.seq)
+            expired = store.dashboard_librarian_analytics(now_epoch=now + retention + 1)
+            self.assertIsNone(expired["open_todo"][0]["history_seq"])
+            self.assertIn("书架在哪里", render_librarian_queue_panel(expired))
 
     def test_admin_can_assign_any_fixed_department(self):
         html = render_admin_users_page([{"username": "alice", "department": "technology"}], current_username="admin")

@@ -124,9 +124,9 @@ flowchart TD
 
 | 分组 / 留存策略 | 表名 | 职责 |
 |---|---|---|
-| **读者业务历史**（`OPERATIONAL_HISTORY_TABLES`，共 13 张；随 7 天过期与一键清空删除，支持备份还原） | `inbound_events` | 全量入站审计、去重、`link_meta_json`、上下文消费标记、忽略标记与 7 天过期基准 |
-| | `media_attachments` | 读者入站/出站图片附件元数据与 7 天同步删盘基准 |
-| | `daily_inbound_stats` | 按日聚合统计，避免 7 天清理导致历史趋势失真 |
+| **读者业务历史**（`OPERATIONAL_HISTORY_TABLES`，共 13 张，支持管理员手动清空及备份还原） | `inbound_events` | 全量入站审计、去重、`link_meta_json`、上下文消费标记与忽略标记。私信永久保存 |
+| | `media_attachments` | 收发图片的元数据和本地文件随私信永久保存 |
+| | `daily_inbound_stats` | 按日聚合统计 |
 | | `merge_batches` / `batch_messages` | 活动/排队/已冲刷批次与构成文本 |
 | | `staff_cases` / `staff_case_messages` | 紧急与待办工单（`open`/`replied`/`closed`/`ignored`）、承办部门、可选校区与图文/链接时间线 |
 | | `staff_case_transfers` | 部门转派与退回记录，含前后部门、操作人、内部理由和时间 |

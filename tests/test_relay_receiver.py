@@ -452,6 +452,24 @@ class RelayReceiverTests(unittest.TestCase):
                 401,
             )
 
+    def test_relay_purge_with_disabled_retention_preserves_jsonl(self):
+        old_record = {
+            "seq": 1,
+            "relay_received_at_utc": "2020-01-01T00:00:00+00:00",
+            "msg_type": "image",
+            "msg_id": "old-image",
+        }
+        original = (json.dumps(old_record) + "\n").encode("utf-8")
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_path.write_bytes(original)
+        store = relay_receiver.RelayEventStore(self.log_path)
+
+        for retention_seconds in (0.0, -1.0):
+            with self.subTest(retention_seconds=retention_seconds):
+                self.assertEqual(store.purge_expired(retention_seconds, now_epoch=1768089600.0), 0)
+                self.assertEqual(self.log_path.read_bytes(), original)
+                self.assertEqual(store.recent_events(), [old_record])
+
     def test_relay_event_store_purge_expired_and_seq_safety(self):
         store = relay_receiver.RelayEventStore(self.log_path)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -500,20 +518,20 @@ class RelayReceiverTests(unittest.TestCase):
                 )
         self.assertEqual(store._next_seq, 3)
 
-    def test_http_purge_expired_compacts_relay_log_and_close_case_guards_int64(self):
+    def test_startup_periodic_and_http_purge_preserve_relay_log(self):
         token = "admin-purge-token"
-        auth = {"authorization": f"Bearer {token}"}
         db_path = Path(self.tmpdir.name) / "relay" / "support.db"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        expired_record = {
+        old_record = {
             "seq": 1,
             "relay_received_at_utc": "2020-01-01T00:00:00+00:00",
             "msg_type": "text",
             "msg_id": "ancient-1",
             "from_user": "reader-ancient",
-            "content": "should be compacted",
+            "content": "old private message",
         }
-        self.log_path.write_text(json.dumps(expired_record) + "\n", encoding="utf-8")
+        original = (json.dumps(old_record) + "\n").encode("utf-8")
+        self.log_path.write_bytes(original)
 
         async def run_checks():
             with (
@@ -526,12 +544,24 @@ class RelayReceiverTests(unittest.TestCase):
                 patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
             ):
                 async with relay_receiver._lifespan(relay_receiver.app):
-                    # Startup purge already compacted expired relay-events.jsonl!
-                    self.assertEqual(self.log_path.read_text(encoding="utf-8").strip(), "")
+                    self.assertEqual(self.log_path.read_bytes(), original)
 
-                    # Append another expired event directly and verify manual POST compacts it too.
-                    self.log_path.write_text(json.dumps(expired_record) + "\n", encoding="utf-8")
-                    relay_receiver.app.state.relay_store = relay_receiver.RelayEventStore(self.log_path)
+                    pipeline = relay_receiver.app.state.support_pipeline
+                    compact_relay_log = pipeline.on_purge
+                    periodic_purge_finished = asyncio.Event()
+
+                    async def observe_periodic_purge():
+                        await compact_relay_log()
+                        periodic_purge_finished.set()
+
+                    next_purge_epoch = pipeline.store.now() + pipeline.purge_interval_seconds + 1
+                    with (
+                        patch.object(pipeline.store, "now", return_value=next_purge_epoch),
+                        patch.object(pipeline, "on_purge", new=observe_periodic_purge),
+                    ):
+                        pipeline.notify_scheduler()
+                        await asyncio.wait_for(periodic_purge_finished.wait(), timeout=5)
+                    self.assertEqual(self.log_path.read_bytes(), original)
 
                     scope = {
                         "type": "http",
@@ -561,7 +591,7 @@ class RelayReceiverTests(unittest.TestCase):
 
                     await relay_receiver.app(scope, receive, send)
                     self.assertEqual(responses[0]["status"], 200)
-                    self.assertEqual(self.log_path.read_text(encoding="utf-8").strip(), "")
+                    self.assertEqual(self.log_path.read_bytes(), original)
 
                     # case_id > 2**63 - 1 and case_id = 0 must return 404, not 500 OverflowError.
                     for bad_case_id in (0, 2**63, 10**30):

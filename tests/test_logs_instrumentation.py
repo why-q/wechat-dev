@@ -939,7 +939,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
 
             # Simulate 3 historical events purged after a 7-day quiet period:
             # SQLite AUTOINCREMENT continues at seq=4 while empty JSONL restarts relay_seq at 1.
-            seed_store = SupportStore(db_path)
+            seed_store = SupportStore(db_path, retention_seconds=7 * 86400)
             try:
                 old_epoch = 1_700_000_000.0
                 for idx in range(1, 4):
