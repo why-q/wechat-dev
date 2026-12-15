@@ -560,7 +560,7 @@ def _render_close_form(safe_id: str, state_inputs: str) -> str:
         '<input type="text" name="resolution_note" class="form-control" maxlength="500" '
         'placeholder="填写处理结果或备注（选填）">'
         '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
-        "确认已在公众号后台回复/处置</label>"
+        "确认已通过其他渠道处理</label>"
         '<button class="button button--quiet button--xs" type="submit">标记结案</button>'
         "</form>"
     )
