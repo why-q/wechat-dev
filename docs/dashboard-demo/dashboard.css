@@ -4,7 +4,7 @@
    Rebuild with docs/dashboard-demo/fonts/build_font_subset.py after adding title copy. */
 @font-face {
   font-family: "Dashboard Serif";
-  src: url("/dashboard/static/fonts/noto-serif-sc-600-subset.woff2") format("woff2");
+  src: url("/dashboard/static/fonts/noto-serif-sc-600-subset-64a5043e7dbe0870d9a7ccf652a27210ae695e4e0cebfd511c4d0727f306746d.woff2") format("woff2");
   font-weight: 500 700;
   font-style: normal;
   font-display: swap;

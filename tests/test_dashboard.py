@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -381,33 +383,72 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertFalse(self.store.is_allowlisted("account-b", "openid-b"))
         self.assertTrue(self.store.is_allowlisted("account-c", "openid-c"))
 
+    def test_fixed_font_url_revalidates_after_rebuild(self):
+        font_name = "noto-serif-sc-600-subset.woff2"
+        first_bytes = b"wOF2-v1"
+        rebuilt_bytes = b"wOF2-v2"
+        font_path = Path(self.tempdir.name) / font_name
+        font_path.write_bytes(first_bytes)
+
+        with mock.patch.object(
+            dashboard_module, "_font_candidates", lambda name: (font_path,)
+        ):
+            first = self.client.request("GET", f"/dashboard/static/fonts/{font_name}")
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.headers["cache-control"], "public, no-cache")
+
+            first_stat = font_path.stat()
+            font_path.write_bytes(rebuilt_bytes)
+            os.utime(
+                font_path,
+                ns=(first_stat.st_atime_ns, first_stat.st_mtime_ns + 1_000_000_000),
+            )
+            rebuilt = self.client.request("GET", f"/dashboard/static/fonts/{font_name}")
+            self.assertEqual(rebuilt.content, rebuilt_bytes)
+
     def test_self_hosted_font_route_and_preload(self):
         font_name = "noto-serif-sc-600-subset.woff2"
         font_bytes = b"wOF2\x00\x01\x00\x00fake-font-bytes"
+        versioned_name = (
+            f"noto-serif-sc-600-subset-{hashlib.sha256(font_bytes).hexdigest()}.woff2"
+        )
         font_dir = Path(self.tempdir.name) / "fonts"
         font_dir.mkdir()
         (font_dir / font_name).write_bytes(font_bytes)
+        (font_dir / versioned_name).write_bytes(font_bytes)
+        stylesheet = Path(self.tempdir.name) / "dashboard.css"
+        stylesheet.write_text(
+            f'@font-face{{src:url("/dashboard/static/fonts/{versioned_name}")}}',
+            encoding="utf-8",
+        )
 
         def fake_candidates(name: str) -> tuple[Path, ...]:
             return (font_dir / name,)
 
-        with mock.patch.object(dashboard_module, "_font_candidates", fake_candidates):
-            font = self.client.request("GET", f"/dashboard/static/fonts/{font_name}")
+        with (
+            mock.patch.object(dashboard_module, "_font_candidates", fake_candidates),
+            mock.patch.object(dashboard_module, "_find_stylesheet_path", return_value=stylesheet),
+        ):
+            font = self.client.request("GET", f"/dashboard/static/fonts/{versioned_name}")
             self.assertEqual(font.status_code, 200)
             self.assertEqual(font.content, font_bytes)
             self.assertEqual(font.headers["content-type"], "font/woff2")
             self.assertEqual(font.headers["cache-control"], "public, max-age=2592000, immutable")
             self.assertEqual(font.headers["x-content-type-options"], "nosniff")
+            legacy = self.client.request("GET", f"/dashboard/static/fonts/{font_name}")
+            self.assertEqual(legacy.headers["cache-control"], "public, no-cache")
 
             # Plain HTTP / wrong origin stays gated like the stylesheet route.
-            insecure = self.client.request("GET", f"/dashboard/static/fonts/{font_name}", scheme="http")
+            insecure = self.client.request(
+                "GET", f"/dashboard/static/fonts/{versioned_name}", scheme="http"
+            )
             self.assertEqual(insecure.status_code, 404)
 
             for bad in (
                 "/dashboard/static/fonts/other.woff2",
                 "/dashboard/static/fonts/..%2Fdashboard.css",
                 "/dashboard/static/fonts/..%2F..%2Fsupport_backend%2Fdashboard.py",
-                f"/dashboard/static/fonts/{font_name}.bak",
+                f"/dashboard/static/fonts/{versioned_name}.bak",
                 "/dashboard/static/fonts/../dashboard.css",
             ):
                 response = self.client.request("GET", bad)
@@ -415,7 +456,7 @@ class DashboardRouteTests(unittest.TestCase):
                 self.assertNotIn("immutable", response.headers.get("cache-control", ""), bad)
 
             preload = (
-                f'<link rel="preload" href="/dashboard/static/fonts/{font_name}" '
+                f'<link rel="preload" href="/dashboard/static/fonts/{versioned_name}" '
                 'as="font" type="font/woff2" crossorigin>'
             )
             login = self.client.request("GET", "/dashboard/login")
@@ -433,10 +474,15 @@ class DashboardRouteTests(unittest.TestCase):
             self.assertIn(preload, head)
 
         missing_dir = Path(self.tempdir.name) / "no-fonts"
-        with mock.patch.object(
-            dashboard_module, "_font_candidates", lambda name: (missing_dir / name,)
+        with (
+            mock.patch.object(
+                dashboard_module, "_font_candidates", lambda name: (missing_dir / name,)
+            ),
+            mock.patch.object(
+                dashboard_module, "_find_stylesheet_path", return_value=stylesheet
+            ),
         ):
-            missing = self.client.request("GET", f"/dashboard/static/fonts/{font_name}")
+            missing = self.client.request("GET", f"/dashboard/static/fonts/{versioned_name}")
             self.assertEqual(missing.status_code, 404)
             login = self.client.request("GET", "/dashboard/login")
             self.assertNotIn('rel="preload"', login.text)

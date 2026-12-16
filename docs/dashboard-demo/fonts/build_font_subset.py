@@ -6,7 +6,9 @@ punctuation. Only static UI strings are set in this face; dynamic reader text
 (urgent case summaries, preset titles) stays in the system sans stack, so a
 missing glyph can never produce a mixed serif/sans heading.
 
-Rebuild after adding new Chinese UI copy to titles:
+Rebuild after adding new Chinese UI copy to titles. The build writes a SHA-256
+versioned font, updates dashboard.css to reference it, and keeps prior versions
+so already-open pages can still fetch their immutable asset:
 
     curl -fsSL -o .tmp/fontsrc/NotoSerifSC-SemiBold.otf \
       https://github.com/notofonts/noto-cjk/raw/main/Serif/SubsetOTF/SC/NotoSerifSC-SemiBold.otf
@@ -18,6 +20,8 @@ Font: Noto Serif SC SemiBold (SIL Open Font License 1.1, see OFL.txt).
 from __future__ import annotations
 
 import glob
+import hashlib
+import io
 import re
 import sys
 from pathlib import Path
@@ -27,6 +31,10 @@ from fontTools import subset
 ROOT = Path(__file__).resolve().parents[3]
 SRC = ROOT / ".tmp" / "fontsrc" / "NotoSerifSC-SemiBold.otf"
 OUT = Path(__file__).with_name("noto-serif-sc-600-subset.woff2")
+CSS = OUT.parent.parent / "dashboard.css"
+CSS_FONT_URL = re.compile(
+    r'url\("/dashboard/static/fonts/noto-serif-sc-600-subset(?:-[0-9a-f]{64})?\.woff2"\)'
+)
 CJK = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef\u2010-\u206f]")
 
 
@@ -52,8 +60,21 @@ def main() -> None:
     subsetter = subset.Subsetter(options)
     subsetter.populate(text=text)
     subsetter.subset(font)
-    subset.save_font(font, str(OUT), options)
-    print(f"{len(text)} chars -> {OUT.name} {OUT.stat().st_size / 1024:.1f} KiB")
+    output = io.BytesIO()
+    subset.save_font(font, output, options)
+    font_bytes = output.getvalue()
+    versioned_name = f"{OUT.stem}-{hashlib.sha256(font_bytes).hexdigest()}{OUT.suffix}"
+    css = CSS.read_text(encoding="utf-8")
+    updated_css, replacements = CSS_FONT_URL.subn(
+        f'url("/dashboard/static/fonts/{versioned_name}")', css, count=1
+    )
+    if replacements != 1:
+        sys.exit(f"expected one dashboard font URL in {CSS}")
+    versioned_out = OUT.with_name(versioned_name)
+    versioned_out.write_bytes(font_bytes)
+    OUT.write_bytes(font_bytes)
+    CSS.write_text(updated_css, encoding="utf-8")
+    print(f"{len(text)} chars -> {versioned_out.name} {len(font_bytes) / 1024:.1f} KiB")
 
 
 if __name__ == "__main__":

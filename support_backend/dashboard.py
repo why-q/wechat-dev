@@ -2321,6 +2321,8 @@ def _inline_css_tag(*, extra_css: str = "") -> str:
 
 
 _DASHBOARD_SERIF_FONT = "noto-serif-sc-600-subset.woff2"
+_DASHBOARD_VERSIONED_SERIF_FONT = re.compile(r"noto-serif-sc-600-subset-[0-9a-f]{64}\.woff2\Z")
+_DASHBOARD_FONT_URL = re.compile(r'url\("/dashboard/static/fonts/([^"]+)"\)')
 # Exact-filename whitelist for /dashboard/static/fonts/{name} -> media type.
 _DASHBOARD_FONT_FILES: dict[str, str] = {_DASHBOARD_SERIF_FONT: "font/woff2"}
 # Exact-filename whitelist for /dashboard/static/assets/{name} -> media type.
@@ -2331,6 +2333,10 @@ _DASHBOARD_ASSET_FILES: dict[str, str] = {
 _FONT_HEADERS = {
     "Cache-Control": "public, max-age=2592000, immutable",
     "X-Content-Type-Options": "nosniff",
+}
+_FONT_REVALIDATE_HEADERS = {
+    **_FONT_HEADERS,
+    "Cache-Control": "public, no-cache",
 }
 
 
@@ -2438,7 +2444,10 @@ def _font_candidates(name: str) -> tuple[Path, ...]:
 
 
 def _find_font_path(name: str) -> Path | None:
-    if name not in _DASHBOARD_FONT_FILES:
+    if (
+        name not in _DASHBOARD_FONT_FILES
+        and not _DASHBOARD_VERSIONED_SERIF_FONT.fullmatch(name)
+    ):
         return None
     for candidate in _font_candidates(name):
         try:
@@ -2456,10 +2465,22 @@ def _load_font_cached(path_str: str, mtime_ns: int, size: int) -> bytes:
 
 
 def _font_preload_tag() -> str:
-    if _find_font_path(_DASHBOARD_SERIF_FONT) is None:
+    font_name = _DASHBOARD_SERIF_FONT
+    stylesheet = _find_stylesheet_path()
+    if stylesheet is not None:
+        try:
+            stat = stylesheet.stat()
+            css = _load_inline_css_cached(str(stylesheet), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return ""
+        match = _DASHBOARD_FONT_URL.search(css)
+        if match is None:
+            return ""
+        font_name = match.group(1)
+    if _find_font_path(font_name) is None:
         return ""
     return (
-        f'<link rel="preload" href="/dashboard/static/fonts/{_DASHBOARD_SERIF_FONT}" '
+        f'<link rel="preload" href="/dashboard/static/fonts/{font_name}" '
         'as="font" type="font/woff2" crossorigin>'
     )
 
@@ -6004,8 +6025,11 @@ def create_dashboard_router(
         if not _secure_public_request(request, settings):
             return _plain_error(404, "not found")
         media_type = _DASHBOARD_FONT_FILES.get(name)
-        if media_type is None:
+        versioned = _DASHBOARD_VERSIONED_SERIF_FONT.fullmatch(name) is not None
+        if media_type is None and not versioned:
             return _plain_error(404, "not found")
+        if versioned:
+            media_type = "font/woff2"
         font_path = _find_font_path(name)
         if font_path is None:
             return _plain_error(404, "not found")
@@ -6014,7 +6038,8 @@ def create_dashboard_router(
             content = _load_font_cached(str(font_path), stat.st_mtime_ns, stat.st_size)
         except OSError:
             return _plain_error(404, "not found")
-        return Response(content=content, media_type=media_type, headers=_FONT_HEADERS)
+        headers = _FONT_HEADERS if versioned else _FONT_REVALIDATE_HEADERS
+        return Response(content=content, media_type=media_type, headers=headers)
 
     @router.get("/dashboard/static/assets/{name}")
     async def dashboard_asset(request: Request, name: str) -> Response:
