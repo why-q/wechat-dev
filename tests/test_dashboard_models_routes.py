@@ -233,6 +233,61 @@ class TestDashboardModelsRoutes(unittest.TestCase):
                 )
                 self.assertEqual(resp.status_code, 400)
 
+    def test_slot_save_preserves_fallbacks_beyond_visible_fields(self) -> None:
+        self.registry.upsert_provider(
+            provider_id="p_chat",
+            name="Chat provider",
+            protocol="openai_chat",
+            base_url="https://models.example.com/v1",
+            api_key="test-key",
+        )
+        for model_id in ("m_primary", "m_fallback1", "m_fallback2", "m_fallback3"):
+            self.registry.upsert_model(
+                {
+                    "id": model_id,
+                    "name": model_id,
+                    "provider_id": "p_chat",
+                    "model_name": model_id,
+                    "capabilities": ["chat"],
+                }
+            )
+        self.registry.update_slots(
+            {
+                SLOT_TIER2_RAG_CHAT: {
+                    "primary": "m_primary",
+                    "fallbacks": ["m_fallback1", "m_fallback2", "m_fallback3"],
+                }
+            }
+        )
+
+        page = self.client.get("/dashboard/admin/models", headers=self.admin_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('name="slot_tier2_rag_chat_fallback1"', page.text)
+        self.assertIn('value="m_fallback1" selected', page.text)
+        self.assertIn('name="slot_tier2_rag_chat_fallback2"', page.text)
+        self.assertIn('value="m_fallback2" selected', page.text)
+        self.assertNotIn('name="slot_tier2_rag_chat_fallback3"', page.text)
+
+        saved = self.client.post(
+            "/dashboard/admin/models/slots",
+            headers=self.admin_headers,
+            data={
+                "slot_tier2_rag_chat_primary": "m_primary",
+                "slot_tier2_rag_chat_fallback1": "m_fallback1",
+                "slot_tier2_rag_chat_fallback2": "m_fallback2",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(saved.status_code, 303)
+        self.assertEqual(
+            ModelRegistry(self.cfg_path, env={}).get_config().slots[SLOT_TIER2_RAG_CHAT],
+            SlotConfig("m_primary", ("m_fallback1", "m_fallback2", "m_fallback3")),
+        )
+        self.assertEqual(
+            [model.id for model in self.registry.resolve_slot(SLOT_TIER2_RAG_CHAT)],
+            ["m_primary", "m_fallback1", "m_fallback2", "m_fallback3"],
+        )
+
     def test_unexpected_exception_sanitized_and_get_msg_truncated(self) -> None:
         from unittest import mock
 

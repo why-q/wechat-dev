@@ -14390,6 +14390,11 @@ def create_dashboard_router(
         if not raw_slots:
             return _plain_error(400, "invalid form")
         reg, router_obj = _model_registry_and_router_from_request(request)
+        current_slots = (await asyncio.to_thread(reg.get_config)).slots
+        for slot_name, raw_slot in raw_slots.items():
+            current_slot = current_slots.get(slot_name)
+            if current_slot is not None:
+                raw_slot["fallbacks"].extend(current_slot.fallbacks[2:])
         try:
             await asyncio.to_thread(reg.update_slots, raw_slots)
         except Exception as exc:
