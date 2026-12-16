@@ -218,6 +218,12 @@ Read more
                 (in_dir / f"clip-{index}.md").write_text(frontmatter + body, encoding="utf-8")
 
             clean_obsidian_path(in_dir, out_dir)
+            for clip in in_dir.glob("*.md"):
+                text = clip.read_text(encoding="utf-8")
+                clip.write_text(text.replace("title:", "source: https://example.org/news\ntitle:"), encoding="utf-8")
+            clean_obsidian_path(in_dir, out_dir)
+            clean_obsidian_path(in_dir, out_dir)
+            self.assertEqual(len(list(out_dir.glob("*.md"))), 4)
 
             archived_bodies = {
                 _split_fm(path.read_text(encoding="utf-8"))[1].strip()

@@ -578,7 +578,11 @@ def clean_obsidian_path(
             fallback_title=md_file.stem,
             policy_catalog=policy_catalog,
         )
-        out_name = md_file.name if keep_name else safe_obsidian_output_filename(cleaned)
+        if keep_name:
+            out_name = md_file.name
+        else:
+            stem = Path(safe_obsidian_output_filename(cleaned)).stem
+            out_name = f"{stem}_{cleaned.content_sha256[:16]}.md"
         out_path = Path(output_dir) / out_name
         if not dry_run:
             atomic_write_text(out_path, cleaned.markdown_text, mode=0o644, dir_mode=0o755)

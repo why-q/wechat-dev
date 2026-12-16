@@ -395,6 +395,29 @@ class FallbackHardeningTests(unittest.TestCase):
                 elif not was_loaded:
                     sys.modules.pop("app", None)
 
+    def test_forward_receipts_release_capacity_without_evicting_inflight_requests(self):
+        from collections import OrderedDict
+        with patch.dict(os.environ, {"WECHAT_TOKEN": "test-only-token"}):
+            import app as cloud
+        with (
+            patch.object(cloud, "_FORWARD_FAIL_COUNTS", OrderedDict()),
+            patch.object(cloud.time, "monotonic", return_value=1000.0) as clock,
+        ):
+            self.assertTrue(cloud._begin_forward_attempt("in-flight"))
+            for i in range(cloud._FORWARD_FAIL_TRACKER_MAX_SIZE - 1):
+                key = f"message-{i}"
+                self.assertTrue(cloud._begin_forward_attempt(key))
+                cloud._finish_forward_attempt(key, "accepted")
+            self.assertIsNone(cloud._begin_forward_attempt("new"))
+            self.assertIs(cloud._begin_forward_attempt("message-1"), False)
+            clock.return_value += cloud._FORWARD_RECEIPT_TTL_SECONDS
+            for expected in (None, None, 3):
+                self.assertTrue(cloud._begin_forward_attempt("new"))
+                result = cloud._finish_forward_attempt("new", "rejected", can_send_maintenance=True)
+                self.assertEqual(result, expected)
+            cloud._finish_forward_attempt("in-flight", "accepted")
+            self.assertIs(cloud._begin_forward_attempt("in-flight"), False)
+
     def test_cloud_forward_maintenance_depends_on_all_receipts_for_message(self):
         relay = "https://relay.example.com/relay/wechat"
         rejected = HTTPError(relay, 403, "Forbidden", None, None)

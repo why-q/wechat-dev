@@ -1486,6 +1486,7 @@ async def verify_callback(request: Request) -> PlainTextResponse:
 
 _FORWARD_FALLBACK_MAX_RETRIES = 3
 _FORWARD_FAIL_TRACKER_MAX_SIZE = 500
+_FORWARD_RECEIPT_TTL_SECONDS = 300
 _FORWARD_FAIL_TRACKER_LOCK = threading.Lock()
 
 
@@ -1496,6 +1497,7 @@ class _ForwardAttemptState:
     unknown: bool = False
     accepted: bool = False
     maintenance_sent: bool = False
+    finished_at: float = 0.0
 
 
 _FORWARD_FAIL_COUNTS: OrderedDict[str, _ForwardAttemptState] = OrderedDict()
@@ -1525,13 +1527,12 @@ def _begin_forward_attempt(message_id: str | None) -> bool | None:
             state.in_flight += 1
             return True
         if len(_FORWARD_FAIL_COUNTS) >= _FORWARD_FAIL_TRACKER_MAX_SIZE:
+            cutoff = time.monotonic() - _FORWARD_RECEIPT_TTL_SECONDS
             for old_key, old_state in _FORWARD_FAIL_COUNTS.items():
-                if (
-                    not old_state.in_flight
-                    and not old_state.unknown
-                    and not old_state.accepted
-                    and not old_state.maintenance_sent
-                ):
+                if old_state.in_flight:
+                    continue
+                protected = old_state.unknown or old_state.accepted or old_state.maintenance_sent
+                if not protected or old_state.finished_at <= cutoff:
                     del _FORWARD_FAIL_COUNTS[old_key]
                     break
             else:
@@ -1554,6 +1555,7 @@ def _finish_forward_attempt(
         if state is None:
             return None
         state.in_flight -= 1
+        state.finished_at = time.monotonic()
         _FORWARD_FAIL_COUNTS.move_to_end(key)
         if outcome == "accepted":
             state.accepted = True
@@ -1646,7 +1648,12 @@ async def receive_callback(
             cloud_push=cloud_push,
             request=request,
         )
-        forwarded, forward_response = await asyncio.to_thread(_forward_callback, envelope)
+        try:
+            forwarded, forward_response = await asyncio.to_thread(_forward_callback, envelope)
+        except BaseException:
+            if tracked_attempt:
+                _finish_forward_attempt(message_id, "unknown")
+            raise
         if forwarded is True:
             if tracked_attempt:
                 _finish_forward_attempt(message_id, "accepted")

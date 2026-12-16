@@ -2649,6 +2649,8 @@ def _is_path_allowed_for_principal(path: str, principal: DashboardPrincipal) -> 
     clean_path = urlsplit(path).path
     if clean_path in ("/dashboard/login", "/dashboard/logout"):
         return False
+    if clean_path == "/dashboard/admin/monitor":
+        return principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH)
     if clean_path == "/dashboard/admin" or clean_path.startswith("/dashboard/admin/"):
         return principal.is_admin
     if clean_path == "/dashboard/announcements":

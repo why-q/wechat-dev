@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import hashlib
 import json
 import logging
 import os
@@ -436,7 +437,7 @@ class ServiceMonitor:
         self.responder = responder
         self.model_registry = model_registry
         self.index_dir = Path(index_dir) if index_dir is not None else None
-        self._docstore_counts_cache: tuple[tuple[Path, int, int, int, int, int], tuple[int, int]] | None = None
+        self._docstore_counts_cache: tuple[bytes, tuple[int, int]] | None = None
         self.relay_log_path = Path(relay_log_path) if relay_log_path is not None else None
         self._wechat_token_getter = wechat_token_getter
         self.interval_seconds = float(interval_seconds)
@@ -2449,14 +2450,16 @@ class ServiceMonitor:
         )
 
     def _read_docstore_counts(self, path: Path) -> tuple[int, int] | None:
-        # Open even on a cache hit so a stale count cannot mask lost read access.
-        with path.open(encoding="utf-8") as docstore:
+        # In-place updates can preserve both size and timestamps within one filesystem tick.
+        with path.open("rb") as docstore:
             signature = self._docstore_signature(path, os.fstat(docstore.fileno()))
+            digest = hashlib.file_digest(docstore, "sha256").digest()
             if self._docstore_signature(path, path.stat()) != signature:
                 raise OSError("docstore.json changed while opening")
             cached = self._docstore_counts_cache
-            if cached is not None and cached[0] == signature:
+            if cached is not None and cached[0] == digest:
                 return cached[1]
+            docstore.seek(0)
             raw_docstore = json.load(docstore)
             if self._docstore_signature(path, path.stat()) != signature:
                 raise OSError("docstore.json changed while reading")
@@ -2482,7 +2485,7 @@ class ServiceMonitor:
         ref_info = raw_docstore.get("docstore/ref_doc_info")
         doc_count = len(doc_names) if doc_names else (len(ref_info) if isinstance(ref_info, dict) else 0)
         counts = (doc_count, chunk_count)
-        self._docstore_counts_cache = (signature, counts)
+        self._docstore_counts_cache = (digest, counts)
         return counts
 
     def _probe_rag_index(self, mode: str) -> dict[str, Any]:

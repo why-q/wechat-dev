@@ -674,6 +674,14 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         self.assertEqual(bad_old.status_code, 401)
         carol_new_cookie = self._login("carol_lib", "new-password-456")
 
+        monitor_page = "/dashboard/admin/monitor?filter=abnormal"
+        monitor_login = self.client.request(
+            "GET", "/dashboard/login?" + urlencode({"next": monitor_page}),
+            headers={"cookie": carol_new_cookie},
+        )
+        self.assertEqual(monitor_login.status_code, 303)
+        self.assertEqual(monitor_login.headers["location"], monitor_page)
+
         # 4) Non-admin next=/dashboard/eval is clamped to /dashboard/librarian on POST & GET login
         eval_login = self.client.request(
             "POST",
