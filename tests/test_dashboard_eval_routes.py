@@ -3,16 +3,30 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import replace
+import io
 from pathlib import Path
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+import zipfile
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from support_backend.eval_schema import DEFAULT_EVAL_CASES_PATH, load_eval_cases
+from support_backend import dashboard as dashboard_module
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
+from support_backend.eval_schema import (
+    DEFAULT_EVAL_CASES_PATH,
+    EvalCase,
+    EvidenceRef,
+    load_eval_cases,
+    serialize_eval_cases_jsonl,
+)
 from support_backend.eval_workspace import EvalWorkspace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -191,6 +205,130 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         self.assertIn("attachment; filename=\"eval-cases-", admin_export.headers.get("content-disposition", ""))
         self.assertIn("eval_002", admin_export.text)
         self.assertNotIn('"case_id": "eval_001"', admin_export.text)
+
+    def test_edit_case_preserves_other_expected_citations(self) -> None:
+        case = next(item for item in self.workspace.load_cases() if item.case_id == "eval_018")
+        first, *remaining = case.evidence_refs
+        for replacement in (
+            first,
+            EvidenceRef(remaining[0].file_name, first.section_title),
+            EvidenceRef(first.file_name, "书刊借阅 (15)"),
+            None,
+        ):
+            with self.subTest(replacement=replacement):
+                self.workspace.save_case(case)
+                response = self.client.post(
+                    "/dashboard/eval/cases/save",
+                    headers=self.admin_headers,
+                    data={
+                        "case_id": case.case_id,
+                        "split": case.split,
+                        "category": case.category,
+                        "intent_group": case.intent_group,
+                        "question": case.question,
+                        "expected_action": case.expected_action,
+                        "evidence_file": replacement.file_name if replacement is not None else "",
+                        "evidence_section": replacement.section_title if replacement is not None else "",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(response.status_code, 303)
+                self.assertIn("result=saved", response.headers["location"])
+                saved = next(item for item in self.workspace.load_cases() if item.case_id == case.case_id)
+                expected = (replacement, *remaining) if replacement is not None else tuple(remaining)
+                self.assertEqual(saved.evidence_refs, expected)
+
+    def test_case_write_waits_for_history_restore_and_rollback(self) -> None:
+        self.client.app.state.support_pipeline = SimpleNamespace(store=self.store)
+        self.client.app.state.eval_dir = self.workspace.runtime_dir
+        live = EvalCase(
+            case_id="history_eval", split="dev", category="staff", intent_group="history_eval",
+            question="请联系馆员。", expected_action="staff", notes="live",
+        )
+        backup = replace(live, notes="backup")
+        sqlite_backup = self.db_path.with_name("backup.sqlite")
+        self.store.export_sqlite_backup(sqlite_backup)
+        with io.BytesIO() as buffer:
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.write(sqlite_backup, "support.sqlite")
+                archive.writestr("assets/eval/cases.jsonl", serialize_eval_cases_jsonl([backup]))
+            backup_zip = buffer.getvalue()
+        self.workspace.runtime_dir.mkdir()
+        new_question = "可以帮我联系馆员吗？"
+        write_assets = dashboard_module._write_validated_backup_assets
+        restore_snapshot = dashboard_module._restore_backup_asset_targets
+
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback):
+                self.workspace.cases_path.write_text(serialize_eval_cases_jsonl([live]), encoding="utf-8")
+                restore_waiting = threading.Event()
+                resume_restore = threading.Event()
+                edit_started = threading.Event()
+
+                def pause_restore() -> None:
+                    restore_waiting.set()
+                    self.assertTrue(resume_restore.wait(5))
+
+                def write_backup(*args, **kwargs):
+                    if not rollback:
+                        pause_restore()
+                    result = write_assets(*args, **kwargs)
+                    if rollback:
+                        raise OSError("injected failure after asset replacement")
+                    return result
+
+                def rollback_backup(snapshot):
+                    if rollback:
+                        pause_restore()
+                    restore_snapshot(snapshot)
+
+                def edit_case():
+                    edit_started.set()
+                    return self.client.post(
+                        "/dashboard/eval/cases/save",
+                        headers=self.admin_headers,
+                        data={
+                            "case_id": live.case_id, "category": live.category,
+                            "intent_group": live.intent_group, "expected_action": live.expected_action,
+                            "question": new_question,
+                        },
+                        follow_redirects=False,
+                    )
+
+                with (
+                    self.client,
+                    patch.object(dashboard_module, "_write_validated_backup_assets", side_effect=write_backup),
+                    patch.object(dashboard_module, "_restore_backup_asset_targets", side_effect=rollback_backup),
+                    ThreadPoolExecutor(max_workers=2) as pool,
+                ):
+                    restored = pool.submit(
+                        self.client.post,
+                        "/dashboard/admin/history/restore",
+                        headers=self.admin_headers,
+                        data={"confirm": "yes", "restore_assets": "yes"},
+                        files={"backup_file": ("backup.zip", backup_zip, "application/zip")},
+                        follow_redirects=False,
+                    )
+                    try:
+                        self.assertTrue(restore_waiting.wait(5))
+                        case_lock_available = self.workspace.case_bank_lock.acquire(blocking=False)
+                        if case_lock_available:
+                            self.workspace.case_bank_lock.release()
+                        self.assertFalse(case_lock_available)
+                        edited = pool.submit(edit_case)
+                        self.assertTrue(edit_started.wait(5))
+                        wait([edited], timeout=0.25)
+                    finally:
+                        resume_restore.set()
+                    restore_response = restored.result(timeout=5)
+                    edit_response = edited.result(timeout=5)
+
+                self.assertEqual(restore_response.status_code, 303)
+                expected_result = "history-restore-failed" if rollback else "history-restored"
+                self.assertIn(f"result={expected_result}", restore_response.headers["location"])
+                self.assertEqual(edit_response.status_code, 303)
+                self.assertIn("result=saved", edit_response.headers["location"])
+                self.assertEqual(self.workspace.load_cases(), [replace(live if rollback else backup, question=new_question)])
 
     def test_sandbox_probe_renders_exact_alias_trace(self) -> None:
         resp = self.client.post(

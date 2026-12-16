@@ -211,9 +211,10 @@ from .eval_schema import (
     parse_eval_cases_jsonl,
     validate_eval_cases,
 )
-from .eval_workspace import EvalWorkspace
+from .eval_workspace import EvalWorkspace, eval_case_bank_lock
 from .filters import FEEDBACK_RECEIVED_REPLY
 from .filter_rules import (
+    REQUIRED_SYSTEM_FILTER_RULE_IDS,
     FilterRuleCatalog,
     delete_filter_rule_file,
     reset_filter_rule_to_default,
@@ -5543,6 +5544,8 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "过滤规则已恢复为默认配置并热重载生效。", "success"
     if result == "filter-deleted":
         return "已移除该过滤规则并热重载生效。", "success"
+    if result == "filter-protected":
+        return "内置过滤规则不能移除。可编辑、启停或恢复默认。", "error"
     if result == "filter-regression-blocked":
         return "该高风险过滤规则变更触发了评测题库回归拦截，操作已中止；请进入规则编辑页查看具体冲突用例。", "error"
     if result == "prompt-saved":
@@ -8194,7 +8197,7 @@ def create_dashboard_router(
                         prev_relay_bytes = await asyncio.to_thread(snap_relay_fn)
                         has_relay_snapshot = True
 
-                async def _reload_responder_cats(
+                def _reload_responder_cats(
                     responder_obj: Any, cats: set[str], *, ignore_errors: bool = False
                 ) -> None:
                     if responder_obj is None:
@@ -8209,7 +8212,7 @@ def create_dashboard_router(
                     for cat, method_name in reload_map:
                         if cat in cats and hasattr(responder_obj, method_name):
                             try:
-                                await asyncio.to_thread(getattr(responder_obj, method_name))
+                                getattr(responder_obj, method_name)()
                             except Exception:
                                 if not ignore_errors:
                                     raise
@@ -8285,50 +8288,39 @@ def create_dashboard_router(
                             filters_dir=filters_dir,
                             eval_dir=eval_dir,
                         )
-                        async with preset_publish_lock:
-                            async with templates_lock:
-                                async with filters_lock:
-                                    async with prompts_lock:
-                                        async with policies_lock:
-                                            asset_snapshot = await asyncio.to_thread(
-                                                _snapshot_backup_asset_targets,
-                                                by_category.keys(),
-                                                target_dirs,
-                                                eff_root,
-                                            )
-                                            responder = _responder_from_request(request)
-                                            try:
-                                                assets_restored, restored_cats, has_tier2 = (
-                                                    await asyncio.to_thread(
-                                                        _write_validated_backup_assets,
-                                                        by_category,
-                                                        seed_state_text,
-                                                        dynamic_corpus_dir=dynamic_corpus_dir,
-                                                        dynamic_presets_dir=dynamic_presets_dir,
-                                                        templates_dir=templates_dir,
-                                                        filters_dir=filters_dir,
-                                                        prompts_dir=prompts_dir,
-                                                        policies_dir=policies_dir,
-                                                        eval_dir=eval_dir,
-                                                        runtime_root=runtime_root,
-                                                    )
-                                                )
-                                                await _reload_responder_cats(responder, restored_cats)
-                                            except Exception:
-                                                await asyncio.to_thread(
-                                                    _restore_backup_asset_targets, asset_snapshot
-                                                )
-                                                await _reload_responder_cats(
-                                                    responder,
-                                                    set(by_category.keys()),
-                                                    ignore_errors=True,
-                                                )
-                                                raise
-                                            if has_tier2:
-                                                manager = _rag_promotion_manager_from_request(request, store)
-                                                manager.trigger_index_rebuild(
-                                                    reason=f"history_restore:{principal.username}"
-                                                )
+                        responder = _responder_from_request(request)
+
+                        def _restore_assets() -> tuple[int, bool]:
+                            # Keep the case bank locked through reload: a failed reload also rolls back files.
+                            with eval_case_bank_lock(eval_dir):
+                                asset_snapshot = _snapshot_backup_asset_targets(
+                                    by_category.keys(), target_dirs, eff_root
+                                )
+                                try:
+                                    count, restored_cats, has_tier2 = _write_validated_backup_assets(
+                                        by_category,
+                                        seed_state_text,
+                                        dynamic_corpus_dir=dynamic_corpus_dir,
+                                        dynamic_presets_dir=dynamic_presets_dir,
+                                        templates_dir=templates_dir,
+                                        filters_dir=filters_dir,
+                                        prompts_dir=prompts_dir,
+                                        policies_dir=policies_dir,
+                                        eval_dir=eval_dir,
+                                        runtime_root=runtime_root,
+                                    )
+                                    _reload_responder_cats(responder, restored_cats)
+                                except Exception:
+                                    _restore_backup_asset_targets(asset_snapshot)
+                                    _reload_responder_cats(responder, set(by_category), ignore_errors=True)
+                                    raise
+                                return count, has_tier2
+
+                        async with preset_publish_lock, templates_lock, filters_lock, prompts_lock, policies_lock:
+                            assets_restored, has_tier2 = await asyncio.to_thread(_restore_assets)
+                            if has_tier2:
+                                manager = _rag_promotion_manager_from_request(request, store)
+                                manager.trigger_index_rebuild(reason=f"history_restore:{principal.username}")
                 except Exception:
                     if relay_committed and has_relay_snapshot:
                         if prev_relay_bytes is not None:
@@ -10218,7 +10210,7 @@ def create_dashboard_router(
                 d.rule_id for d in FilterRuleCatalog.from_dir(seed_assets_dir / "filters").rules
             )
             if seed_assets_dir is not None and (seed_assets_dir / "filters").is_dir()
-            else frozenset(d.rule_id for d in FilterRuleCatalog.default().rules)
+            else REQUIRED_SYSTEM_FILTER_RULE_IDS
         )
         main = _compact_page_head(title="编辑消息过滤规则") + render_filter_rule_editor_page(
             rule=rule_doc,
@@ -10348,6 +10340,8 @@ def create_dashboard_router(
             return _redirect_rag("filter-reset", tab=safe_tab)
 
         if action == "delete":
+            if rule_id in REQUIRED_SYSTEM_FILTER_RULE_IDS:
+                return _redirect_rag("filter-protected", tab=safe_tab)
             async with filters_lock:
                 await asyncio.to_thread(
                     ensure_filters_dir_initialized,
@@ -10380,7 +10374,7 @@ def create_dashboard_router(
                 d.rule_id for d in FilterRuleCatalog.from_dir(seed_assets_dir / "filters").rules
             )
             if seed_assets_dir is not None and (seed_assets_dir / "filters").is_dir()
-            else frozenset(d.rule_id for d in FilterRuleCatalog.default().rules)
+            else REQUIRED_SYSTEM_FILTER_RULE_IDS
         )
         attempted_save = action in {"save", "create"}
 
@@ -11832,6 +11826,8 @@ def create_dashboard_router(
         )
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
+    announcement_page_size = 100
+
     @router.get("/dashboard/announcements/feed")
     async def announcements_feed(request: Request) -> Response:
         principal, error = await _auth(request)
@@ -11840,11 +11836,41 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        payload = await asyncio.to_thread(
-            store.list_announcements_for_user,
-            principal.username,
-            limit=100,
-        )
+        raw_cursor = request.query_params.get("cursor")
+        raw_focus = request.query_params.get("focus_id")
+        cursor = None
+        focus_id = None
+        try:
+            if raw_cursor is not None:
+                if len(raw_cursor) > 160 or raw_focus is not None:
+                    raise ValueError
+                revision, snapshot, direction, pin, pin_time, published, aid = raw_cursor.split(":")
+                cursor = (int(revision), int(snapshot), direction, int(pin), float(pin_time), float(published), int(aid))
+                if (
+                    not 0 <= cursor[0] <= _MAX_SQLITE_INTEGER
+                    or not 0 <= cursor[1] <= _MAX_SQLITE_INTEGER
+                    or direction not in {"prev", "next"}
+                    or cursor[3] not in {0, 1}
+                    or not math.isfinite(cursor[4]) or not math.isfinite(cursor[5])
+                    or not 1 <= cursor[6] <= _MAX_SQLITE_INTEGER
+                ):
+                    raise ValueError
+            elif raw_focus is not None:
+                focus_id = int(raw_focus)
+                if not 1 <= focus_id <= _MAX_SQLITE_INTEGER:
+                    raise ValueError
+        except ValueError:
+            return _plain_error(400, "invalid announcement page")
+        try:
+            payload = await asyncio.to_thread(
+                store.list_announcements_for_user,
+                principal.username,
+                limit=announcement_page_size,
+                cursor=cursor,
+                focus_id=focus_id,
+            )
+        except ValueError:
+            return _plain_error(409, "announcement order changed")
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @router.post("/dashboard/announcements/read")
@@ -11854,36 +11880,40 @@ def create_dashboard_router(
             return error or _plain_error(401, "authentication required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=1024, max_fields=4)
-        if form is None:
+        form = await _read_form(request, max_bytes=4096, max_fields=1)
+        if not form:
             return _plain_error(400, "invalid form")
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_seq = form.get("up_to_seq", "").strip()
-        up_to_seq: int | None = None
-        if raw_seq:
-            try:
-                up_to_seq = int(raw_seq)
-            except ValueError:
-                return _plain_error(400, "invalid announcement cursor")
-            if up_to_seq < 0 or up_to_seq > _MAX_SQLITE_INTEGER:
-                return _plain_error(400, "invalid announcement cursor")
-
-        def _mark_and_read_status() -> dict[str, int]:
-            store.mark_announcements_read(principal.username, up_to_seq=up_to_seq)
-            return store.get_announcement_unread_status(principal.username)
-
-        status = await asyncio.to_thread(_mark_and_read_status)
-        return JSONResponse(
-            {
-                "ok": True,
-                "last_read_seq": status["last_read_seq"],
-                "unread_count": status["unread_count"],
-                "latest_seq": status["latest_seq"],
-            },
-            headers=_SECURITY_HEADERS,
-        )
+        try:
+            if "publish_seqs" in form:
+                versions = form["publish_seqs"].split(",")
+                if len(versions) > announcement_page_size or not all(
+                    version.isascii() and version.isdecimal() and len(version) <= 19 for version in versions
+                ):
+                    raise ValueError
+                publish_seqs = [int(version) for version in versions]
+                if not all(1 <= seq <= _MAX_SQLITE_INTEGER for seq in publish_seqs):
+                    raise ValueError
+                status = await asyncio.to_thread(
+                    store.mark_displayed_announcements_read, principal.username, publish_seqs,
+                )
+            elif "up_to_seq" in form:
+                up_to_seq = int(form["up_to_seq"])
+                if not 0 <= up_to_seq <= _MAX_SQLITE_INTEGER:
+                    raise ValueError
+                # Old clients can use a prefix only when that many versions could all fit on a page.
+                await asyncio.to_thread(
+                    store.mark_announcements_read, principal.username,
+                    up_to_seq=up_to_seq, max_prefix=announcement_page_size,
+                )
+                status = await asyncio.to_thread(store.get_announcement_status_summary, principal.username)
+            else:
+                raise ValueError
+        except ValueError:
+            return _plain_error(400, "invalid announcement read receipt")
+        return JSONResponse({"ok": True, **status}, headers=_SECURITY_HEADERS)
 
     @router.post("/dashboard/admin/announcements/create")
     async def admin_create_announcement(request: Request) -> Response:
@@ -13744,19 +13774,8 @@ def create_dashboard_router(
             return _redirect_eval(code, tab="runs", report_id=report_id)
         return _redirect_eval("started", tab="runs")
 
-    @router.post("/dashboard/eval/cases/save")
-    async def eval_save_case_action(request: Request) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
-        if not _csrf_valid(request, settings):
-            return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=32)
-        if form is None:
-            return _plain_error(400, "invalid form")
-        ws = _eval_workspace_from_request(request)
-
-        try:
+    def _save_eval_case_from_form(ws: EvalWorkspace, form: Mapping[str, str]) -> None:
+        with ws.case_bank_lock:
             case_id = form.get("case_id", "").strip()
             split = form.get("split", "dev").strip().lower()
             category = form.get("category", "answer").strip().lower()
@@ -13764,26 +13783,22 @@ def create_dashboard_router(
             question = form.get("question", "").strip()
             expected_action = form.get("expected_action", "answer").strip().lower()
 
-            existing_cases = await asyncio.to_thread(ws.load_cases, split="all")
-            existing_case = next((item for item in existing_cases if item.case_id == case_id), None)
+            existing_case = next((item for item in ws.load_cases(split="all") if item.case_id == case_id), None)
 
             preset_ids = tuple(
                 p.strip() for p in re.split(r"[,，\n]+", form.get("expected_preset_ids", "")) if p.strip()
             )
             ev_file = form.get("evidence_file", "").strip()
             ev_sec = form.get("evidence_section", "").strip()
-            if ev_file and ev_sec:
-                if (
-                    existing_case is not None
-                    and existing_case.evidence_refs
-                    and existing_case.evidence_refs[0].file_name == ev_file
-                    and existing_case.evidence_refs[0].section_title == ev_sec
-                ):
-                    evidence_refs = existing_case.evidence_refs
-                else:
-                    evidence_refs = (EvidenceRef(file_name=ev_file, section_title=ev_sec),)
-            else:
-                evidence_refs = ()
+            evidence_refs = existing_case.evidence_refs if existing_case is not None else ()
+            if not ev_file or not ev_sec:
+                evidence_refs = evidence_refs[1:]
+            elif (
+                not evidence_refs
+                or evidence_refs[0].file_name != ev_file
+                or evidence_refs[0].section_title != ev_sec
+            ):
+                evidence_refs = (EvidenceRef(file_name=ev_file, section_title=ev_sec), *evidence_refs[1:])
             must_include: list[tuple[str, ...]] = []
             for raw_line in form.get("must_include_any", "").splitlines():
                 tokens = tuple(t.strip() for t in re.split(r"[|｜,，]+", raw_line) if t.strip())
@@ -13833,7 +13848,22 @@ def create_dashboard_router(
             )
             if not case.case_id or not case.intent_group or (case.msg_type == "text" and not case.question):
                 raise ValueError("case_id、intent_group 与问题内容均为必填项")
-            await asyncio.to_thread(ws.save_case, case)
+            ws.save_case(case)
+
+    @router.post("/dashboard/eval/cases/save")
+    async def eval_save_case_action(request: Request) -> Response:
+        _, error = await _auth(request, require_admin=True)
+        if error is not None:
+            return error
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=32)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        ws = _eval_workspace_from_request(request)
+
+        try:
+            await asyncio.to_thread(_save_eval_case_from_form, ws, form)
         except ValueError as exc:
             return _redirect_eval("error", tab="cases", msg=str(exc))
         except Exception:

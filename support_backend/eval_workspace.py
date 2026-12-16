@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from _thread import RLock
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Mapping
+from weakref import WeakValueDictionary
 
 from .assets_migration import (
     EVAL_CASES_FILENAME,
@@ -53,6 +55,18 @@ _UTC8 = timezone(timedelta(hours=8))
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
 _REPORT_SUFFIX_RE = re.compile(r"^(.*)-(\d+)$")
 DEFAULT_MAX_REPORTS = 100
+_CASE_BANK_LOCKS: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
+_CASE_BANK_LOCKS_GUARD = threading.Lock()
+
+
+def eval_case_bank_lock(eval_dir: Path) -> RLock:
+    """Share a runtime case bank's lock across workspaces and backup restores."""
+    key = eval_dir.resolve()
+    with _CASE_BANK_LOCKS_GUARD:
+        lock = _CASE_BANK_LOCKS.get(key)
+        if lock is None:
+            lock = _CASE_BANK_LOCKS[key] = RLock()
+        return lock
 
 
 def _report_sort_key(path: Path) -> tuple[str, int]:
@@ -108,6 +122,7 @@ class EvalWorkspace:
         self._env_override = dict(env_map) if env_map is not None else None
         self.model_router = model_router
         self.max_reports = max(1, int(max_reports))
+        self.case_bank_lock = eval_case_bank_lock(self.runtime_dir)
         self._lock = threading.RLock()
         self._running_job: dict[str, Any] | None = None
         self._last_finished_report_id: str = ""
@@ -162,23 +177,20 @@ class EvalWorkspace:
 
     def load_cases(self, *, split: str = "all") -> list[EvalCase]:
         """Load unified runtime cases (falling back to read-only seed only before seeded)."""
-        with self._lock:
+        with self.case_bank_lock:
             path = self.active_cases_path()
             return load_eval_cases(path, split=split) if path.is_file() else []
 
     def save_case(self, case: EvalCase) -> None:
         """Validate and atomically persist an added or updated EvalCase to unified cases.jsonl."""
-        with self._lock:
+        with self.case_bank_lock:
             self._ensure_dirs()
-            current = self.load_cases(split="all")
-            updated = list(current)
-            replaced = False
+            updated = self.load_cases(split="all")
             for idx, item in enumerate(updated):
                 if item.case_id == case.case_id:
                     updated[idx] = case
-                    replaced = True
                     break
-            if not replaced:
+            else:
                 updated.append(case)
 
             validation = validate_eval_cases(
@@ -202,7 +214,7 @@ class EvalWorkspace:
         clean_id = (case_id or "").strip()
         if not clean_id:
             return False
-        with self._lock:
+        with self.case_bank_lock:
             current = self.load_cases(split="all")
             kept = [item for item in current if item.case_id != clean_id]
             if len(kept) == len(current):
@@ -218,8 +230,7 @@ class EvalWorkspace:
 
     def export_cases_jsonl(self) -> str:
         """Return canonical JSONL serialization of the active case bank."""
-        with self._lock:
-            return serialize_eval_cases_jsonl(self.load_cases(split="all"))
+        return serialize_eval_cases_jsonl(self.load_cases(split="all"))
 
     def list_reports(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """List saved JSON evaluation reports newest-first."""

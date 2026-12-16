@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import tempfile
+from threading import Lock
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -25,7 +27,12 @@ from support_backend.eval_schema import (
     load_eval_cases,
     run_deterministic_eval,
 )
-from support_backend.knowledge import KnowledgeError, Tier2Result, format_grounded_answer
+from support_backend.knowledge import (
+    KnowledgeError,
+    Tier2KnowledgeResponder,
+    Tier2Result,
+    format_grounded_answer,
+)
 from support_backend.policies import PolicyCatalog, write_policy_file
 from support_backend.responder import SupportResponder
 
@@ -351,6 +358,92 @@ class TestE2EEval(unittest.TestCase):
         self.assertTrue(report["passed"], report["cases"])
         self.assertEqual(report["emergency_passed"], 1)
         self.assertTrue(report["cases"][0]["create_staff_todo"])
+
+    def test_e2e_rejects_citation_from_different_file_with_same_heading(self) -> None:
+        expected_file, cited_file = "0. 问答.md", "0. 服务.md"
+        heading = "复印、打印及扫描"
+        source_url = "https://example.org/printing"
+        answer = "可以在自助设备打印。"
+        wrong_case = EvalCase(
+            case_id="wrong_file",
+            split="dev",
+            category="answer",
+            intent_group="printing",
+            question="图书馆哪里可以打印？",
+            expected_action="answer",
+            evidence_refs=(EvidenceRef(expected_file, heading),),
+            must_include_any=(("自助设备",),),
+        )
+        right_case = replace(
+            wrong_case,
+            case_id="right_file",
+            evidence_refs=(EvidenceRef(cited_file, heading),),
+        )
+        missing_case = replace(
+            right_case,
+            case_id="missing_file",
+            question="自习区哪里可以打印？",
+            evidence_refs=(EvidenceRef(cited_file, heading, source_url),),
+        )
+
+        def item(score: float, **file_metadata: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                node=SimpleNamespace(
+                    metadata={"section_title": heading, "source": source_url, **file_metadata},
+                    get_content=lambda: answer,
+                ),
+                score=score,
+            )
+
+        first = item(0.9, file_name=expected_file)
+        second = item(0.8, file_name=cited_file)
+        no_file = item(0.8)
+        knowledge = Tier2KnowledgeResponder.__new__(Tier2KnowledgeResponder)
+        knowledge._lock = Lock()
+        knowledge._retriever = _StubRetriever(
+            lambda query: [first, no_file if "自习区" in query else second]
+        )
+        knowledge._llm = None
+        knowledge.top_k = 2
+        knowledge.min_score = 0.2
+        knowledge.long_threshold = 100
+        knowledge._model_router = SimpleNamespace(
+            chat_json=lambda *args, **kwargs: (
+                {"outcome": "answered", "source_index": 2, "answer": answer},
+                None,
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = run_e2e_eval(
+                [wrong_case, right_case, missing_case],
+                corpus_dir=root,
+                index_dir=root / "index",
+                env={},
+                decision_client=_StubDecisionClient(lambda _state, _questions: (
+                    {
+                        "route": DecisionAnswer(choice="public_qa", confidence=0.9),
+                        "preset_id": DecisionAnswer(choice="none", confidence=0.9),
+                    },
+                    0,
+                )),
+                knowledge_responder=knowledge,
+            )
+
+        wrong, right, missing = report["cases"]
+        self.assertEqual(
+            [wrong["status"], right["status"], missing["status"]],
+            ["fail", "pass", "fail"],
+            report["cases"],
+        )
+        self.assertFalse(report["passed"])
+        self.assertTrue(wrong["matched_facts"])
+        self.assertFalse(wrong["matched_citation"])
+        self.assertTrue(right["matched_citation"])
+        self.assertEqual(wrong["source_file_name"], cited_file)
+        self.assertTrue(missing["matched_facts"])
+        self.assertFalse(missing["matched_citation"])
+        self.assertEqual(missing["source_url"], source_url)
 
     def test_e2e_accepts_configured_long_citation_footer(self) -> None:
         source_url = "https://example.org/borrowing"

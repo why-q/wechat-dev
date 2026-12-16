@@ -737,6 +737,7 @@ def grade_case_outcome(
     stage_path: str = "",
     decision_route: str = "",
     preset_id: str = "",
+    source_file_name: str | None = None,
     source_url: str = "",
     section_title: str = "",
     reply_text: str = "",
@@ -822,15 +823,22 @@ def grade_case_outcome(
             if _RAW_URL_RE.search(body_for_url_check):
                 reasons.append("tier2 reply body leaked raw URL outside verified footer")
             norm_actual_sec = normalize_section_title(section_title)
+            # Legacy callers that omit the file name need an explicit URL match.
             matched_citation = any(
-                normalize_section_title(ref.section_title) == norm_actual_sec
+                (
+                    ref.file_name == source_file_name
+                    or (source_file_name is None and bool(ref.source_url))
+                )
+                and normalize_section_title(ref.section_title) == norm_actual_sec
                 and (not ref.source_url or ref.source_url == source_url)
                 for ref in case.evidence_refs
             )
             if not case.evidence_refs:
                 reasons.append(f"answered via Tier 2 but expected preset_ids {list(case.expected_preset_ids)}")
             elif not matched_citation:
-                reasons.append(f"citation mismatch: actual=({source_url}, '{section_title}')")
+                reasons.append(
+                    f"citation mismatch: actual=({source_file_name!r}, {source_url!r}, {section_title!r})"
+                )
 
         # Gate 3: Deterministic fact rubric
         norm_reply = normalize_match_text(reply_text)

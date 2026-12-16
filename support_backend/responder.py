@@ -43,7 +43,7 @@ from .learned_rules import (
     validate_exact_candidate,
 )
 from .llm_client import UnifiedModelRouter
-from .model_config import SLOT_PRESET_WORKFLOW, SLOT_TIER1_DECISION
+from .model_config import PROTOCOL_SYSTEMONE, SLOT_PRESET_WORKFLOW, SLOT_TIER1_DECISION
 from .policies import PolicyCatalog
 from .preset_workflow import make_preset_llm_fn, maybe_scan_preset_draft
 from .presets import PresetCatalog, normalize_alias_text
@@ -158,6 +158,8 @@ class TriagePlan:
     decision_has_active_case: bool = False
     campus_issue: bool = False
     campus: str | None = None
+    decision_protocol: str = ""
+    source_file_name: str | None = None
 
 
 class SupportResponder:
@@ -551,6 +553,7 @@ class SupportResponder:
         learned_rule_id: int | None = None,
         route_confidence: float | None = None,
         decision_has_active_case: bool = False,
+        decision_protocol: str = "",
     ) -> TriagePlan:
         effective_reply = (
             reply_text
@@ -582,6 +585,7 @@ class SupportResponder:
             learned_rule_id=learned_rule_id,
             route_confidence=route_confidence,
             decision_has_active_case=decision_has_active_case,
+            decision_protocol=decision_protocol,
         )
 
     async def triage(self, outcome: FlushOutcome) -> TriagePlan:
@@ -704,9 +708,9 @@ class SupportResponder:
             if learned_plan is not None:
                 return learned_plan
 
-        # Tier 1b: `/v1/systemone` multi-question `Choice` decision (default 3.0s bounded).
+        # Tier 1b: candidate-specific timeout for each upstream request.
         # When the reader has an active (`open`, recent `replied`, or recently `closed`) staff case,
-        # we fold `case_relation` into the exact same single `/v1/systemone` request (zero extra RTT).
+        # include `case_relation` in the same decision request.
         active_case: dict[str, Any] | None = None
         if reader_id:
             active_case = await asyncio.to_thread(
@@ -747,6 +751,7 @@ class SupportResponder:
             return self._onsite_plan(merged_text, campus=None, learned_rule_id=learned_hit.rule_id)
         decision_route = "unconfigured"
         decision_error_code = ""
+        decision_protocol = ""
         decision_preset_id = ""
         decision_confidence: float | None = None
         route_confidence: float | None = None
@@ -777,6 +782,7 @@ class SupportResponder:
                 )
                 decision_duration_ms = duration_ms
                 route_ans = answers.get("route")
+                decision_protocol = route_ans.protocol if route_ans else ""
                 preset_ans = answers.get("preset_id")
                 case_rel_ans = answers.get("case_relation")
                 raw_route = (route_ans.choice or "").strip() if route_ans and isinstance(route_ans.choice, str) else ""
@@ -1008,7 +1014,7 @@ class SupportResponder:
             campus = campus_from_text(merged_text) if campus_choice == "onsite_unknown" else campus_choice.removeprefix("onsite_")
             return self._onsite_plan(
                 merged_text, campus=campus, clarified=clarified_already, has_active_case=active_case is not None,
-                confidence=campus_confidence, duration_ms=decision_duration_ms,
+                confidence=campus_confidence, duration_ms=decision_duration_ms, decision_protocol=decision_protocol,
             )
         if decision_route in ("public_qa", "clarify"):
             if campus_choice in ("desk_sangpushan", "desk_east_coast"):
@@ -1237,6 +1243,7 @@ class SupportResponder:
                     reply_text=self.get_builtin_reply("greeting") or GREETING_REPLY,
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
+                    decision_protocol=decision_protocol,
                 )
             log_warning(
                 "responder",
@@ -1279,6 +1286,7 @@ class SupportResponder:
                     reply_text=self.get_builtin_reply("vague_complaint") or VAGUE_COMPLAINT_REPLY,
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
+                    decision_protocol=decision_protocol,
                 )
             log_warning(
                 "responder",
@@ -1321,6 +1329,7 @@ class SupportResponder:
                     reply_text=self.get_builtin_reply("unknown") or UNKNOWN_SCOPE_TEMPLATE_REPLY,
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
+                    decision_protocol=decision_protocol,
                 )
             log_warning(
                 "responder",
@@ -1490,6 +1499,7 @@ class SupportResponder:
                     consume_clarification=clarified_already,
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
+                    decision_protocol=decision_protocol,
                 )
 
         # Tier 2: Public `0.` corpus RAG (also catches Tier 1 timeout/error/none).
@@ -1516,6 +1526,7 @@ class SupportResponder:
     def _onsite_plan(
         text: str, *, campus: str | None, clarified: bool = False, has_active_case: bool = False,
         confidence: float | None = None, duration_ms: int | None = None, learned_rule_id: int | None = None,
+        decision_protocol: str = "",
     ) -> TriagePlan:
         return TriagePlan(
             stage_path="campus_staff", clarified_already=clarified, combined_question=text,
@@ -1525,6 +1536,7 @@ class SupportResponder:
             decision_confidence=confidence, decision_duration_ms=duration_ms,
             decision_has_active_case=has_active_case, learned_rule_id=learned_rule_id,
             campus_issue=True, campus=campus,
+            decision_protocol=decision_protocol,
         )
 
     def _call_decision_model(
@@ -1818,6 +1830,7 @@ class SupportResponder:
                 source_url=result.source_url,
                 section_title=result.section_title,
                 consume_clarification=clarified_already,
+                source_file_name=result.source_file_name,
             )
 
         if result.outcome == "need_clarify" and allow_clarify and result.clarify_question:
@@ -2190,7 +2203,7 @@ class SupportResponder:
                 await asyncio.to_thread(self.store.record_learned_rule_hit, plan.learned_rule_id)
             except Exception:
                 pass
-        elif self.auto_learn_enabled:
+        elif self.auto_learn_enabled and plan.decision_protocol == PROTOCOL_SYSTEMONE:
             try:
                 await asyncio.to_thread(self._maybe_capture_learned_rule, outcome, plan, source_event_seq)
             except Exception as exc:

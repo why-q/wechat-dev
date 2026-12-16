@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import socket
@@ -161,6 +162,18 @@ class ArticleCleanerTests(unittest.TestCase):
         self.assertNotIn("扫码查看图书详情", cleaned)
         self.assertNotIn("扫描二维码", cleaned)
         self.assertNotIn("END", cleaned)
+
+    def test_promotes_bold_heading_only_when_followed_by_cleaned_content(self):
+        html = """
+        <p><strong>开放时间</strong></p>
+        <p>周一至周五。</p>
+        <p><strong>温馨提示</strong></p>
+        <p>END</p>
+        """
+        self.assertEqual(
+            clean_wechat_html_to_markdown(html),
+            "## 开放时间\n\n周一至周五。\n\n**温馨提示**",
+        )
 
     def test_unwraps_global_bold_template_and_drops_two_line_duplicate_title(self):
         html = """
@@ -364,6 +377,104 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
         # Audit log should have 3 lines.
         runs = (self.articles_dir / "sync-runs.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(runs), 3)
+
+    def test_manifest_write_failure_preserves_same_filename_update(self):
+        article = {"article_id": "same", "title": "入馆须知", "content": "<p>原正文</p>"}
+        original = self.store.ingest_payload({"articles": [article]})
+        filename = original.processed[0]["filename"]
+        path = self.articles_dir / filename
+        manifest_before = self.store.manifest_path.read_bytes()
+        article_before = path.read_bytes()
+        article["content"] = "<p>新版正文</p>"
+
+        real_replace = os.replace
+
+        def fail_manifest_replace(source, target):
+            if target == self.store.manifest_path:
+                raise OSError("manifest replace failed")
+            return real_replace(source, target)
+
+        with patch("support_backend.shared.os.replace", side_effect=fail_manifest_replace):
+            with self.assertRaisesRegex(OSError, "manifest replace failed"):
+                self.store.ingest_payload({"articles": [article]})
+
+        self.assertEqual(self.store.manifest_path.read_bytes(), manifest_before)
+        self.assertEqual(path.read_bytes(), article_before)
+        self.assertEqual({p.name for p in self.articles_dir.iterdir()}, {filename, "manifest.json", "sync-runs.jsonl"})
+
+    def test_manifest_write_failure_preserves_archive_without_hard_links(self):
+        article = {"article_id": "same", "title": "入馆须知", "content": "<p>原正文</p>"}
+        batch = {"articles": [article]}
+        self.store.ingest_payload(batch)
+        before = {p.name: p.read_bytes() for p in self.articles_dir.iterdir()}
+        article["content"] = "<p>新版正文</p>"
+
+        with patch("support_backend.articles.os.link", side_effect=OSError(errno.ENOTSUP, "hard links unsupported")):
+            with patch.object(self.store, "_save_manifest_unlocked", side_effect=OSError("manifest write failed")):
+                with self.assertRaisesRegex(OSError, "manifest write failed"):
+                    self.store.ingest_payload(batch)
+
+        self.assertEqual({p.name: p.read_bytes() for p in self.articles_dir.iterdir()}, before)
+
+    def test_manifest_write_failure_rolls_back_renames_and_batch(self):
+        same = {"article_id": "same", "title": "入馆须知", "content": "<p>旧须知</p>"}
+        renamed = {"article_id": "renamed", "title": "借阅通知", "content": "<p>旧通知</p>"}
+        original = self.store.ingest_payload({"articles": [same, renamed]})
+        same_filename, old_filename = (row["filename"] for row in original.processed)
+        before = {p.name: p.read_bytes() for p in self.articles_dir.iterdir()}
+        same["content"] = "<p>新须知</p>"
+        renamed.update(title="借阅须知", content="<p>新通知</p>")
+        new_article = {"article_id": "new", "title": "开放时间", "content": "<p>新文章</p>"}
+        duplicate = {**same, "title": "重复须知", "content": "<p>重复正文</p>"}
+        batch = {"articles": [same, renamed, new_article, duplicate]}
+        real_replace = os.replace
+
+        def fail_batch_replace(source, target):
+            if target == self.store.manifest_path:
+                raise OSError("manifest replace failed")
+            return real_replace(source, target)
+
+        with patch("support_backend.shared.os.replace", side_effect=fail_batch_replace):
+            with self.assertRaisesRegex(OSError, "manifest replace failed"):
+                self.store.ingest_payload(batch)
+
+        self.assertEqual({p.name: p.read_bytes() for p in self.articles_dir.iterdir()}, before)
+
+        result = self.store.ingest_payload(batch)
+        self.assertEqual((result.created, result.updated, result.skipped), (1, 2, 1))
+        manifest = self.store.load_manifest()
+        self.assertEqual(manifest["freepublish:same:0"]["filename"], same_filename)
+        self.assertEqual(manifest["freepublish:renamed:0"]["title"], "借阅须知")
+        self.assertFalse((self.articles_dir / old_filename).exists())
+        for article_id, content in (("same", "新须知"), ("renamed", "新通知"), ("new", "新文章")):
+            filename = manifest[f"freepublish:{article_id}:0"]["filename"]
+            self.assertIn(content, (self.articles_dir / filename).read_text(encoding="utf-8"))
+        self.assertEqual(
+            {p.name for p in self.articles_dir.iterdir()},
+            {"manifest.json", "sync-runs.jsonl"} | {entry["filename"] for entry in manifest.values()},
+        )
+
+    def test_article_write_failure_rolls_back_earlier_batch_updates(self):
+        first = {"article_id": "first", "title": "入馆须知", "content": "<p>旧须知</p>"}
+        second = {"article_id": "second", "title": "借阅通知", "content": "<p>旧通知</p>"}
+        batch = {"articles": [first, second]}
+        original = self.store.ingest_payload(batch)
+        second_path = self.articles_dir / original.processed[1]["filename"]
+        before = {p.name: p.read_bytes() for p in self.articles_dir.iterdir()}
+        first["content"] = "<p>新须知</p>"
+        second["content"] = "<p>新通知</p>"
+        real_replace = os.replace
+
+        def fail_article_replace(source, target):
+            if target == second_path:
+                raise OSError("second article replace failed")
+            return real_replace(source, target)
+
+        with patch("support_backend.shared.os.replace", side_effect=fail_article_replace):
+            with self.assertRaisesRegex(OSError, "second article replace failed"):
+                self.store.ingest_payload(batch)
+
+        self.assertEqual({p.name: p.read_bytes() for p in self.articles_dir.iterdir()}, before)
 
     def test_relay_articles_endpoints_require_auth_and_ingest_and_list(self):
         payload = json.dumps(

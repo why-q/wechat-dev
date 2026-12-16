@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -15,6 +17,7 @@ from support_backend.db import SupportStore
 from support_backend.decision_client import DecisionAnswer
 from support_backend.eval_schema import DEFAULT_EVAL_CASES_PATH, EvalCase, EvalFixture, EvidenceRef
 from support_backend.eval_workspace import EvalWorkspace
+from support_backend.shared import atomic_write_text
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
@@ -85,6 +88,58 @@ class TestEvalWorkspace(unittest.TestCase):
             cases4 = ws.load_cases(split="all")
             self.assertEqual(len(cases4), initial_count - 1)
             self.assertNotIn("eval_001", {c.case_id for c in cases4})
+
+    def test_workspaces_serialize_writes_to_same_case_bank(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            writer = EvalWorkspace(
+                static_cases_path=root / "seed.jsonl",
+                runtime_dir=root / "eval",
+                corpus_dir=CORPUS_DIR,
+                index_dir=root / "index",
+            )
+            original = EvalCase(
+                case_id="original", split="dev", category="staff", intent_group="staff_test",
+                question="能帮我联系馆员吗？", expected_action="staff",
+            )
+            writer.save_case(original)
+            another = EvalWorkspace(
+                static_cases_path=writer.static_cases_path,
+                runtime_dir=writer.runtime_dir / ".." / "eval",
+                corpus_dir=CORPUS_DIR,
+                index_dir=root / "index",
+            )
+            added = replace(original, case_id="added", question="请人工协助处理。")
+            ready_to_write = threading.Event()
+            resume_write = threading.Event()
+            delete_started = threading.Event()
+
+            def pause_first_write(path, text, **kwargs):
+                if '"case_id": "added"' in text and not ready_to_write.is_set():
+                    ready_to_write.set()
+                    self.assertTrue(resume_write.wait(5))
+                return atomic_write_text(path, text, **kwargs)
+
+            def delete_original() -> bool:
+                delete_started.set()
+                return another.delete_case(original.case_id)
+
+            with (
+                patch("support_backend.eval_workspace.atomic_write_text", side_effect=pause_first_write),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                saved = pool.submit(writer.save_case, added)
+                try:
+                    self.assertTrue(ready_to_write.wait(5))
+                    deleted = pool.submit(delete_original)
+                    self.assertTrue(delete_started.wait(5))
+                    wait([deleted], timeout=0.25)
+                finally:
+                    resume_write.set()
+                saved.result(timeout=5)
+                self.assertTrue(deleted.result(timeout=5))
+
+            self.assertEqual(writer.load_cases(), [added])
 
     def test_case_bank_roundtrips_unicode_line_separators(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

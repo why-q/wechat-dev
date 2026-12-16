@@ -265,6 +265,40 @@ class TestEvalSchemaM1(unittest.TestCase):
         self.assertEqual(bad_phrase.status, "fail")
         self.assertFalse(bad_phrase.matched_facts)
 
+    def test_grade_tier2_citation_requires_one_matching_file_title_and_url(self) -> None:
+        first = EvidenceRef("0. 问答.md", "复印、打印及扫描 (15)", "https://example.org/faq")
+        second = EvidenceRef("0. 服务.md", "复印、打印及扫描", "https://example.org/services")
+        case = EvalCase(
+            case_id="print_sources",
+            split="dev",
+            category="answer",
+            intent_group="printing",
+            question="图书馆哪里可以打印？",
+            expected_action="answer",
+            evidence_refs=(first, second),
+        )
+        heading = "复印、打印及扫描 (18)"
+        for source_file_name, source_url, section_title, matches in (
+            (first.file_name, first.source_url, heading, True),
+            (second.file_name, second.source_url, heading, True),
+            (first.file_name, second.source_url, heading, False),
+            (first.file_name, first.source_url, "开放时间", False),
+            (first.file_name, "", heading, False),
+            ("", first.source_url, heading, False),
+        ):
+            with self.subTest(file=source_file_name, url=source_url, title=section_title):
+                result = grade_case_outcome(
+                    case,
+                    filter_category="question",
+                    stage_path="tier2_short",
+                    source_file_name=source_file_name,
+                    source_url=source_url,
+                    section_title=section_title,
+                    reply_text="可以在自助设备打印。",
+                )
+                self.assertEqual(result.status, "pass" if matches else "fail", result.reasons)
+                self.assertIs(result.matched_citation, matches)
+
     def test_grade_rejects_tier2_answer_for_preset_only_case(self) -> None:
         case = EvalCase(
             case_id="preset_only",

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import logging
@@ -368,18 +368,16 @@ class RuntimeLogHub:
         self._mem_seq = 0
         self._local = threading.local()
 
-    def attach_store(self, store: Any, *, flush_buffer: bool = False) -> None:
+    def attach_store(self, store: Any | None, *, flush_buffer: bool = False) -> None:
         """Bind the active SupportStore for durable SQLite log persistence."""
-        pending: list[SystemLogSnapshot] = []
         with self._lock:
             self._store = store
-            if flush_buffer and self._buffer:
-                pending = list(self._buffer)
-                self._buffer.clear()
-        if pending and store is not None:
-            for item in pending:
+            if not flush_buffer or store is None:
+                return
+            while self._buffer:
+                item = self._buffer[0]
                 try:
-                    store.record_system_log(
+                    snapshot = store.record_system_log(
                         level=item.level,
                         component=item.component,
                         event=item.event,
@@ -396,6 +394,9 @@ class RuntimeLogHub:
                     )
                 except Exception:
                     break
+                if snapshot is None:
+                    break
+                self._buffer.popleft()
 
     def detach_store(self, store: Any | None = None) -> None:
         """Detach the bound SupportStore (only if matching when `store` is supplied)."""
@@ -466,62 +467,47 @@ class RuntimeLogHub:
 
             override = _LOG_STORE_OVERRIDE.get()
             has_override = override is not _LOG_STORE_OVERRIDE_UNSET
-            if store is not None:
-                target_store = store
-            elif has_override:
-                target_store = override
-            else:
-                target_store = self._store
-            snapshot: SystemLogSnapshot | None = None
-            if target_store is not None and hasattr(target_store, "record_system_log"):
-                try:
-                    snapshot = target_store.record_system_log(
-                        level=clean_level,
-                        component=clean_component,
-                        event=clean_event,
-                        flow_stage=clean_flow,
-                        summary=clean_summary,
-                        detail=clean_detail,
-                        seq=safe_seq,
-                        batch_id=safe_batch,
-                        case_id=safe_case,
-                        reply_id=safe_reply,
-                        trace_id=clean_trace,
-                        duration_ms=safe_duration,
-                        created_at_epoch=created_at_epoch,
-                    )
-                except sqlite3.ProgrammingError:
-                    # Handle closed database gracefully during teardown/test switches.
-                    if store is None and not has_override:
-                        self.detach_store(target_store)
-                except Exception:
-                    snapshot = None
-
-            if snapshot is None:
-                now_val = float(time.time() if created_at_epoch is None else created_at_epoch)
-                if has_override:
-                    snapshot = SystemLogSnapshot(
-                        log_id=0,
-                        level=clean_level,
-                        component=clean_component,
-                        event=clean_event,
-                        flow_stage=clean_flow,
-                        summary=clean_summary,
-                        detail=clean_detail,
-                        seq=safe_seq,
-                        batch_id=safe_batch,
-                        case_id=safe_case,
-                        reply_id=safe_reply,
-                        trace_id=clean_trace,
-                        duration_ms=safe_duration,
-                        created_at_epoch=now_val,
-                        created_at_utc=utc_iso(now_val),
-                    )
+            uses_attached_store = store is None and not has_override
+            # Keep attached-store writes and their fallback in order with a buffer flush.
+            with self._lock if uses_attached_store else nullcontext():
+                if store is not None:
+                    target_store = store
+                elif has_override:
+                    target_store = override
                 else:
-                    with self._lock:
-                        self._mem_seq += 1
+                    target_store = self._store
+                snapshot: SystemLogSnapshot | None = None
+                if target_store is not None and hasattr(target_store, "record_system_log"):
+                    try:
+                        snapshot = target_store.record_system_log(
+                            level=clean_level,
+                            component=clean_component,
+                            event=clean_event,
+                            flow_stage=clean_flow,
+                            summary=clean_summary,
+                            detail=clean_detail,
+                            seq=safe_seq,
+                            batch_id=safe_batch,
+                            case_id=safe_case,
+                            reply_id=safe_reply,
+                            trace_id=clean_trace,
+                            duration_ms=safe_duration,
+                            created_at_epoch=created_at_epoch,
+                        )
+                    except sqlite3.ProgrammingError:
+                        # Handle closed database gracefully during teardown/test switches.
+                        if uses_attached_store:
+                            self.detach_store(target_store)
+                    except Exception:
+                        snapshot = None
+
+                if snapshot is None:
+                    now_val = float(time.time() if created_at_epoch is None else created_at_epoch)
+                    with nullcontext() if has_override or uses_attached_store else self._lock:
+                        if not has_override:
+                            self._mem_seq += 1
                         snapshot = SystemLogSnapshot(
-                            log_id=-self._mem_seq,
+                            log_id=0 if has_override else -self._mem_seq,
                             level=clean_level,
                             component=clean_component,
                             event=clean_event,
@@ -537,7 +523,8 @@ class RuntimeLogHub:
                             created_at_epoch=now_val,
                             created_at_utc=utc_iso(now_val),
                         )
-                        self._buffer.append(snapshot)
+                        if not has_override:
+                            self._buffer.append(snapshot)
 
             if also_stdlib:
                 self._forward_to_stdlib(snapshot)

@@ -8,17 +8,20 @@ frontmatter in an isolated directory for future RAG ingestion.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 from typing import Any
+from uuid import uuid4
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from html_to_markdown import ConversionOptions, InlineDataMedia, convert as html_to_md_convert
@@ -622,12 +625,15 @@ def clean_wechat_html_to_markdown(
     whole_bold_count = sum(1 for line in non_empty_lines if _extract_whole_line_bold(line) is not None)
     global_bold = len(non_empty_lines) >= 6 and (whole_bold_count / len(non_empty_lines)) >= 0.65
 
+    last_content_idx = len(cleaned_lines) - 1
+    while last_content_idx >= 0 and not cleaned_lines[last_content_idx].strip():
+        last_content_idx -= 1
+
     final_lines: list[str] = []
     for idx, line in enumerate(cleaned_lines):
         inner = _extract_whole_line_bold(line)
         if inner is not None:
-            has_following_content = any(l.strip() for l in cleaned_lines[idx + 1 :])
-            if has_following_content and _is_promotable_pseudo_heading(
+            if idx < last_content_idx and _is_promotable_pseudo_heading(
                 inner,
                 global_bold=global_bold,
                 excluded_pseudo_headings=excluded_headings,
@@ -754,6 +760,36 @@ def _active_manifest_count(entries: dict[str, dict[str, Any]]) -> int:
         for item in entries.values()
         if str(item.get("state") or MANIFEST_STATE_STAGED).strip().lower() not in _TOMBSTONE_STATES
     )
+
+
+def _remove_archive_file(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        _LOGGER.warning("Failed to clean up archive file at %s", path, exc_info=True)
+
+
+def _backup_archive_file(path: Path) -> Path:
+    backup_path = path.with_name(f".ingest-{uuid4().hex}.bak")
+    try:
+        # The atomic replace leaves the old inode available for rollback without copying it.
+        os.link(path, backup_path, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        try:
+            shutil.copy2(path, backup_path, follow_symlinks=False)
+        except BaseException:
+            _remove_archive_file(backup_path)
+            raise
+    return backup_path
+
+
+def _restore_archive_file(backup_path: Path, target_path: Path) -> None:
+    try:
+        backup_path.replace(target_path)
+    except OSError:
+        _LOGGER.exception("Failed to restore archive file at %s (backup: %s)", target_path, backup_path)
 
 
 class ArticleArchiveStore:
@@ -984,7 +1020,7 @@ class ArticleArchiveStore:
     ) -> ArticleIngestSummary:
         """Clean and atomically persist articles with manifest deduplication."""
         fetched_at = _now_utc8_iso()
-        with self._lock:
+        with self._lock, ExitStack() as rollback:
             self._ensure_dir()
             manifest = self._load_manifest_unlocked()
 
@@ -994,6 +1030,8 @@ class ArticleArchiveStore:
             skipped = 0
             processed: list[dict[str, Any]] = []
             seen_in_batch: set[str] = set()
+            cleanup_paths: list[Path] = []
+            obsolete_filenames: set[str] = set()
 
             for raw_article in articles:
                 if raw_article.is_deleted:
@@ -1082,20 +1120,24 @@ class ArticleArchiveStore:
                     )
                     continue
 
-                atomic_write_text(target_path, cleaned.markdown_text, mode=0o600)
+                backup_path = None
+                if target_path.exists() or target_path.is_symlink():
+                    backup_path = _backup_archive_file(target_path)
+                try:
+                    atomic_write_text(target_path, cleaned.markdown_text, mode=0o600)
+                except BaseException:
+                    if backup_path is not None:
+                        _remove_archive_file(backup_path)
+                    raise
+                if backup_path is None:
+                    rollback.callback(_remove_archive_file, target_path)
+                else:
+                    rollback.callback(_restore_archive_file, backup_path, target_path)
+                    cleanup_paths.append(backup_path)
                 if existing is not None:
                     old_filename = existing.get("filename")
-                    if (
-                        isinstance(old_filename, str)
-                        and old_filename
-                        and old_filename != filename
-                    ):
-                        old_path = self.root_dir / Path(old_filename).name
-                        if old_path.is_file():
-                            try:
-                                old_path.unlink()
-                            except OSError:
-                                pass
+                    if isinstance(old_filename, str) and old_filename and old_filename != filename:
+                        obsolete_filenames.add(Path(old_filename).name)
                     updated += 1
                     status = "updated"
                 else:
@@ -1133,6 +1175,16 @@ class ArticleArchiveStore:
 
             if created or updated or not self.manifest_path.is_file():
                 self._save_manifest_unlocked(manifest)
+            rollback.pop_all()
+
+            if obsolete_filenames:
+                obsolete_filenames.difference_update(
+                    Path(name).name for entry in manifest.values()
+                    if isinstance(name := entry.get("filename"), str)
+                )
+                cleanup_paths.extend(self.root_dir / name for name in obsolete_filenames)
+            for path in cleanup_paths:
+                _remove_archive_file(path)
 
             active_total = _active_manifest_count(manifest)
             self._append_run_log_unlocked(

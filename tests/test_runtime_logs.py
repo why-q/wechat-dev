@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import Barrier, Event
 import unittest
+from unittest.mock import patch
 
 from support_backend.db import SupportStore
 from support_backend.runtime_logs import (
@@ -370,6 +373,136 @@ class RuntimeLogHubAndRedactionTest(unittest.TestCase):
             finally:
                 hub.detach_store(store)
                 store.close()
+
+    def test_attach_none_keeps_bounded_buffer_until_store_is_available(self) -> None:
+        hub = RuntimeLogHub(max_buffer=10)
+        for i in range(12):
+            hub.emit("info", "system", "test.buffered", str(i), also_stdlib=False)
+
+        hub.attach_store(None, flush_buffer=True)
+        self.assertEqual([log.summary for log in hub.buffered_logs()], [str(i) for i in range(11, 1, -1)])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "logs.db")
+            try:
+                hub.attach_store(store, flush_buffer=True)
+                self.assertEqual(
+                    [log.summary for log in store.query_system_logs(order="asc")["items"]],
+                    [str(i) for i in range(2, 12)],
+                )
+                self.assertEqual(hub.buffered_logs(), [])
+            finally:
+                store.close()
+
+    def test_flush_retries_only_unwritten_entries_in_order(self) -> None:
+        for fail_at, raises in (("first", True), ("second", True), ("second", False)):
+            with self.subTest(fail_at=fail_at, raises=raises), tempfile.TemporaryDirectory() as tmpdir:
+                hub = RuntimeLogHub()
+                entries = ["first", "second", "third"]
+                for entry in entries:
+                    hub.emit("info", "system", "test.buffered", entry, also_stdlib=False)
+                store = SupportStore(Path(tmpdir) / "logs.db")
+                try:
+                    record = store.record_system_log
+
+                    def fail_record(**kwargs):
+                        if kwargs["summary"] == fail_at:
+                            if raises:
+                                raise sqlite3.OperationalError("injected write failure")
+                            return None
+                        return record(**kwargs)
+
+                    with patch.object(store, "record_system_log", side_effect=fail_record):
+                        hub.attach_store(store, flush_buffer=True)
+                    failed_index = entries.index(fail_at)
+                    self.assertEqual(
+                        [log.summary for log in store.query_system_logs(order="asc")["items"]],
+                        entries[:failed_index],
+                    )
+                    self.assertEqual([log.summary for log in hub.buffered_logs()], entries[failed_index:][::-1])
+
+                    hub.attach_store(store, flush_buffer=True)
+                    self.assertEqual([log.summary for log in store.query_system_logs(order="asc")["items"]], entries)
+                    self.assertEqual(hub.buffered_logs(), [])
+                finally:
+                    store.close()
+
+    def test_concurrent_emit_during_failed_flush_preserves_bounded_fifo(self) -> None:
+        hub = RuntimeLogHub(max_buffer=10)
+        for i in range(10):
+            hub.emit("info", "system", "test.buffered", str(i), also_stdlib=False)
+
+        flushing = Event()
+        overlap = Barrier(2, timeout=5)
+
+        def fail_record(**kwargs):
+            if kwargs["summary"] == "0":
+                flushing.set()
+                overlap.wait()
+            raise sqlite3.OperationalError("injected write failure")
+
+        def emit_new_log() -> None:
+            overlap.wait()
+            hub.emit("info", "system", "test.buffered", "10", also_stdlib=False)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SupportStore(Path(tmpdir) / "logs.db")
+            try:
+                with patch.object(store, "record_system_log", side_effect=fail_record), ThreadPoolExecutor(2) as pool:
+                    flush = pool.submit(hub.attach_store, store, flush_buffer=True)
+                    self.assertTrue(flushing.wait(timeout=5))
+                    emitted = pool.submit(emit_new_log)
+                    flush.result(timeout=5)
+                    emitted.result(timeout=5)
+                hub.attach_store(store, flush_buffer=True)
+                self.assertEqual(
+                    [log.summary for log in store.query_system_logs(order="asc")["items"]],
+                    [str(i) for i in range(1, 11)],
+                )
+                self.assertEqual(hub.buffered_logs(), [])
+            finally:
+                store.close()
+
+    def test_concurrent_flush_retries_only_unwritten_entries_on_second_store(self) -> None:
+        hub = RuntimeLogHub()
+        for entry in ("first", "second", "third"):
+            hub.emit("info", "system", "test.buffered", entry, also_stdlib=False)
+
+        flushing = Event()
+        overlap = Barrier(2, timeout=5)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            first_store = SupportStore(Path(tmpdir) / "first.db")
+            second_store = SupportStore(Path(tmpdir) / "second.db")
+            record = first_store.record_system_log
+
+            def fail_second_write(**kwargs):
+                if kwargs["summary"] == "second":
+                    flushing.set()
+                    overlap.wait()
+                    raise sqlite3.OperationalError("injected write failure")
+                return record(**kwargs)
+
+            def retry_on_second_store() -> None:
+                overlap.wait()
+                hub.attach_store(second_store, flush_buffer=True)
+
+            try:
+                with patch.object(first_store, "record_system_log", side_effect=fail_second_write), ThreadPoolExecutor(2) as pool:
+                    flush = pool.submit(hub.attach_store, first_store, flush_buffer=True)
+                    self.assertTrue(flushing.wait(timeout=5))
+                    retry = pool.submit(retry_on_second_store)
+                    flush.result(timeout=5)
+                    retry.result(timeout=5)
+
+                self.assertEqual([log.summary for log in first_store.query_system_logs(order="asc")["items"]], ["first"])
+                self.assertEqual(
+                    [log.summary for log in second_store.query_system_logs(order="asc")["items"]],
+                    ["second", "third"],
+                )
+                self.assertEqual(hub.buffered_logs(), [])
+            finally:
+                first_store.close()
+                second_store.close()
 
     def test_hub_and_stdlib_bridge_without_duplication(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

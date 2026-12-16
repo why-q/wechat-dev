@@ -100,6 +100,7 @@ class Tier2Result:
     header_path: str = ""
     clarify_question: str = ""
     staff_reason: str = ""
+    source_file_name: str | None = None
 
 
 _CONTACT_QUESTION_RE = re.compile(
@@ -1438,6 +1439,7 @@ class Tier2KnowledgeResponder:
                 source_url=source_url,
                 section_title=section_title,
                 header_path=header_path,
+                source_file_name=str(chosen_meta.get("file_name") or "").strip(),
             )
         )
 
