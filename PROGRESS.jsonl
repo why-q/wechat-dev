@@ -380,3 +380,4 @@
 {"date":"2026-12-16","event":"audit_keyboard_export","change":"馆员反馈导出明确说明范围及读者标识，超限时提示截断。键盘切页后聚焦标题，保留用户主动切换的焦点。","environment":"本地 Python 3.13、合成数据及回环 Chromium。","checks":"工作台 27 项、路由 23 项、历史维护 48 项通过。浏览器验证反馈导出提示和备注、键盘切页、前进后退、新消息刷新、锚点和历史弹窗。"}
 {"date":"2026-12-16","event":"audit_backup_asset_generation","change":"备份与恢复共用历史锁，先读取知识文件内容，再释放锁压缩。避免旧数据库与压缩期间恢复的新模板混在一起。","environment":"本地 Python 3.13、ad114f4 独立工作树、临时 SQLite 与模板。","checks":"ad114f4 主服务 1327 项、离线工具 40 项、确定性基线 68 题通过。压缩时替换模板的新回归在旧版失败，修复后备份容量、动态资产和历史维护合计 76 项通过。"}
 {"date":"2026-12-16","event":"audit_backup_test_connection","change":"容量回归读取备份后显式关闭连接。","environment":"本地 Python 3.13、临时 SQLite。","checks":"备份容量 2 项通过，强制回收后的 ResourceWarning 为 0。"}
+{"date":"2026-12-16","event":"audit_env_example","change":"工单重开、图文关联窗口的说明与数值分行，避免系统服务把行尾注释一并读入。注明馆员可只读查看监控。","environment":"本地 Python 3.13、仓库示例和临时测试服务。","checks":"两个时间参数默认值和改写值共四项解析断言通过。监控页面和状态读取、探测权限回归通过。"}
