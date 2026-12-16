@@ -263,21 +263,22 @@ def main() -> None:
         )
         app.state.support_pipeline = SupportPipeline(store)
         client = _Client(app)
+        librarian = _basic("librarian", "l-pw")
         admin = _basic("admin", "a-pw")
         pages = {
-            "librarian": "/dashboard/librarian",
-            "librarian-cases": "/dashboard/librarian?view=cases",
-            "librarian-inbox": "/dashboard/librarian?view=inbox",
-            "admin": "/dashboard/admin",
-            "logs": "/dashboard/admin/logs",
-            "users": "/dashboard/admin/users",
-            "presets": "/dashboard/presets",
-            "login": "/dashboard/login",
+            "librarian": ("/dashboard/librarian", librarian),
+            "librarian-cases": ("/dashboard/librarian?view=cases", librarian),
+            "librarian-inbox": ("/dashboard/librarian?view=inbox", librarian),
+            "admin": ("/dashboard/admin", admin),
+            "logs": ("/dashboard/admin/logs", admin),
+            "users": ("/dashboard/admin/users", admin),
+            "presets": ("/dashboard/presets", librarian),
+            "login": ("/dashboard/login", admin),
         }
-        for name, target in pages.items():
+        for name, (target, auth) in pages.items():
             snapshot = out / f"{name}.html"
             snapshot.unlink(missing_ok=True)
-            html = client.get(target, admin)
+            html = client.get(target, auth)
             # file:// snapshots cannot reach server routes; point fonts & assets at repo copies.
             html = html.replace(
                 "/dashboard/static/fonts/",

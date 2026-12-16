@@ -14,6 +14,34 @@ DEMO = Path(__file__).resolve().parents[1] / "docs" / "dashboard-demo"
 
 
 class DashboardDemoTests(unittest.TestCase):
+    def test_render_uses_role_credentials_for_each_page(self) -> None:
+        script = DEMO / "render_snapshots.py"
+        spec = importlib.util.spec_from_file_location("render_snapshots", script)
+        render = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(render)
+        credentials: dict[str, str] = {}
+        get = render._Client.get
+
+        def recording_get(client, target: str, auth: str) -> str:
+            credentials[target] = auth
+            return get(client, target, auth)
+
+        with TemporaryDirectory() as tmp, patch.object(render._Client, "get", recording_get), patch.object(
+            sys, "argv", [str(script), tmp]
+        ):
+            render.main()
+
+        librarian = render._basic("librarian", "l-pw")
+        admin = render._basic("admin", "a-pw")
+        self.assertEqual(credentials["/dashboard/librarian"], librarian)
+        self.assertEqual(credentials["/dashboard/librarian?view=cases"], librarian)
+        self.assertEqual(credentials["/dashboard/librarian?view=inbox"], librarian)
+        self.assertEqual(credentials["/dashboard/admin"], admin)
+        self.assertEqual(credentials["/dashboard/admin/logs"], admin)
+        self.assertEqual(credentials["/dashboard/admin/users"], admin)
+        self.assertEqual(credentials["/dashboard/presets"], librarian)
+        self.assertEqual(credentials["/dashboard/login"], admin)
+
     def test_render_rejects_error_responses_before_writing_html(self) -> None:
         script = DEMO / "render_snapshots.py"
         spec = importlib.util.spec_from_file_location("render_snapshots", script)
