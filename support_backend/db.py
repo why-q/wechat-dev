@@ -4571,6 +4571,16 @@ class SupportStore:
             ).fetchall()
             return [str(r["storage_name"]) for r in rows]
 
+    def _shared_feedback_media_names_locked(self) -> set[str]:
+        """Return feedback attachments sharing the reader media directory."""
+        if self.media_store is None or self.staff_feedback_media_store is None:
+            return set()
+        if os.path.realpath(self.media_store.root_dir) != os.path.realpath(
+            self.staff_feedback_media_store.root_dir
+        ):
+            return set()
+        return set(self.list_staff_feedback_media_storage_names())
+
     def _reconcile_media_attachments_with_files_locked(
         self,
         present_storage_names: Iterable[str],
@@ -6727,7 +6737,9 @@ class SupportStore:
             try:
                 if self.media_store is not None:
                     media_stage_attempted = True
-                    self.media_store.stage_history_clear(next_epoch)
+                    self.media_store.stage_history_clear(
+                        next_epoch, keep=self._shared_feedback_media_names_locked(),
+                    )
                     media_staged = self.media_store.has_staged_history_clear(next_epoch)
                 if relay_store is not None:
                     relay_methods = (
@@ -6913,6 +6925,7 @@ class SupportStore:
             with self._lock:
                 live_media_names = (
                     {name.strip() for name in self.list_retained_media_storage_names()}
+                    | self._shared_feedback_media_names_locked()
                     if self.media_store is not None and media_files
                     else set()
                 )
@@ -7087,6 +7100,7 @@ class SupportStore:
                 self._maintenance_epoch = next_epoch
                 if should_sync_media and self.media_store is not None:
                     committed_media_names = set(self.list_retained_media_storage_names())
+                    cleanup_media_names = committed_media_names | self._shared_feedback_media_names_locked()
                     if staged_restore_dir is not None:
                         try:
                             self.media_store.publish_staged_restore_files(
@@ -7105,7 +7119,7 @@ class SupportStore:
                     media_restored = max(0, media_restored - media_pending)
                     if not defer_media_cleanup:
                         try:
-                            self.media_store.clear_all_files(keep=committed_media_names)
+                            self.media_store.clear_all_files(keep=cleanup_media_names)
                         except OSError as exc:
                             log_warning(
                                 "storage", "history.restore_media_cleanup_failed",
@@ -7147,24 +7161,24 @@ class SupportStore:
         if self.media_store is None:
             return
         with self._lock:
-            keep = set(self.list_retained_media_storage_names())
-        if retry_staged:
+            keep = set(self.list_retained_media_storage_names()) | self._shared_feedback_media_names_locked()
+            if retry_staged:
+                try:
+                    self.media_store.recover_staged_restore_files(keep)
+                except OSError as exc:
+                    log_warning(
+                        "storage", "history.restore_media_recovery_failed",
+                        "恢复图片暂存清理失败，将在下次启动重试",
+                        detail={"errno": exc.errno}, store=self,
+                    )
             try:
-                self.media_store.recover_staged_restore_files(keep)
+                self.media_store.clear_all_files(keep=keep)
             except OSError as exc:
                 log_warning(
-                    "storage", "history.restore_media_recovery_failed",
-                    "恢复图片暂存清理失败，将在下次启动重试",
+                    "storage", "history.restore_media_cleanup_failed",
+                    "备份已恢复，但旧图片文件清理失败",
                     detail={"errno": exc.errno}, store=self,
                 )
-        try:
-            self.media_store.clear_all_files(keep=keep)
-        except OSError as exc:
-            log_warning(
-                "storage", "history.restore_media_cleanup_failed",
-                "备份已恢复，但旧图片文件清理失败",
-                detail={"errno": exc.errno}, store=self,
-            )
 
     def export_feedbacks(
         self,

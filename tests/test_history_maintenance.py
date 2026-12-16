@@ -1239,12 +1239,12 @@ with SupportStore(sys.argv[1]) as store:
                 out["att_id"] = att_id
                 out["storage_name"] = saved.storage_name
 
-        def _hooked_clear(epoch: int) -> int:
+        def _hooked_clear(epoch: int, **kwargs: Any) -> int:
             t = threading.Thread(target=_spawn_live_image_save, args=(png_live_clear, live_clear_result))
             live_clear_thread.append(t)
             t.start()
             time.sleep(0.05)
-            return orig_clear(epoch)
+            return orig_clear(epoch, **kwargs)
 
         with patch.object(self.store.media_store, "stage_history_clear", side_effect=_hooked_clear):
             self.store.clear_operational_history()

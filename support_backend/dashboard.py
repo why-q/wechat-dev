@@ -12383,44 +12383,45 @@ def create_dashboard_router(
             return _submit_error("storage-unavailable", 503)
 
         def _persist_submission() -> dict[str, Any]:
-            saved_records: list[dict[str, Any]] = []
-            saved_storage_names: list[str] = []
-            video_count = 0
-            try:
-                for orig_name, data in uploads:
-                    assert fb_media_store is not None
-                    stored = fb_media_store.save_bytes(data, original_filename=orig_name, pending=True)
-                    saved_storage_names.append(stored.storage_name)
-                    if stored.kind == "video":
-                        video_count += 1
-                        if video_count > STAFF_FEEDBACK_MAX_VIDEOS:
-                            raise MediaValidationError("too_many_videos")
-                    saved_records.append(
-                        {
-                            "kind": stored.kind,
-                            "original_filename": stored.original_filename,
-                            "mime_type": stored.mime_type,
-                            "byte_size": stored.byte_size,
-                            "storage_name": stored.storage_name,
-                            "sha256": stored.sha256,
-                        }
+            with store._lock:
+                saved_records: list[dict[str, Any]] = []
+                saved_storage_names: list[str] = []
+                video_count = 0
+                try:
+                    for orig_name, data in uploads:
+                        assert fb_media_store is not None
+                        stored = fb_media_store.save_bytes(data, original_filename=orig_name, pending=True)
+                        saved_storage_names.append(stored.storage_name)
+                        if stored.kind == "video":
+                            video_count += 1
+                            if video_count > STAFF_FEEDBACK_MAX_VIDEOS:
+                                raise MediaValidationError("too_many_videos")
+                        saved_records.append(
+                            {
+                                "kind": stored.kind,
+                                "original_filename": stored.original_filename,
+                                "mime_type": stored.mime_type,
+                                "byte_size": stored.byte_size,
+                                "storage_name": stored.storage_name,
+                                "sha256": stored.sha256,
+                            }
+                        )
+                    feedback = store.create_staff_feedback(
+                        category=category,
+                        title=title,
+                        content=content,
+                        page_context=page_context,
+                        submitter_username=principal.username,
+                        submitter_display_name=principal.display_name,
+                        attachments=saved_records,
                     )
-                feedback = store.create_staff_feedback(
-                    category=category,
-                    title=title,
-                    content=content,
-                    page_context=page_context,
-                    submitter_username=principal.username,
-                    submitter_display_name=principal.display_name,
-                    attachments=saved_records,
-                )
-            except Exception:
+                except Exception:
+                    if fb_media_store is not None and saved_storage_names:
+                        finish_pending_uploads(fb_media_store.root_dir, saved_storage_names, committed=False)
+                    raise
                 if fb_media_store is not None and saved_storage_names:
-                    finish_pending_uploads(fb_media_store.root_dir, saved_storage_names, committed=False)
-                raise
-            if fb_media_store is not None and saved_storage_names:
-                finish_pending_uploads(fb_media_store.root_dir, saved_storage_names, committed=True)
-            return feedback
+                    finish_pending_uploads(fb_media_store.root_dir, saved_storage_names, committed=True)
+                return feedback
 
         try:
             created = await asyncio.to_thread(_persist_submission)

@@ -705,8 +705,8 @@ class MediaStore:
             raise ValueError("invalid_history_clear_epoch")
         return self.root_dir / f".history-clear-{epoch}"
 
-    def stage_history_clear(self, epoch: int) -> int:
-        """Move managed files out of the live media directory before the database clear."""
+    def stage_history_clear(self, epoch: int, *, keep: Collection[str] = ()) -> int:
+        """Move unreferenced managed files out of the live directory before history clear."""
         try:
             root_stat = self.root_dir.lstat()
         except FileNotFoundError:
@@ -721,7 +721,9 @@ class MediaStore:
         moved = 0
         try:
             for entry in self.root_dir.iterdir():
-                if not (is_safe_storage_name(entry.name) or _TEMP_STORAGE_NAME_RE.fullmatch(entry.name)):
+                if entry.name in keep or not (
+                    is_safe_storage_name(entry.name) or _TEMP_STORAGE_NAME_RE.fullmatch(entry.name)
+                ):
                     continue
                 if not stat.S_ISREG(entry.lstat().st_mode):
                     continue
