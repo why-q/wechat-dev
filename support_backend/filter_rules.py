@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+from re import _parser as _regex_parser
 from typing import Any
 
 from .filters import (
@@ -312,6 +313,38 @@ def _scan_regex_safety(pattern: str) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _has_excessive_alternation(nodes: _regex_parser.SubPattern, repeats: int = 1) -> bool:
+    for op, arg in nodes:
+        if op is _regex_parser.BRANCH:
+            if repeats > _NESTED_OUTER_BOUNDED_LIMIT:
+                return True
+            for branch in arg[1]:
+                if _has_excessive_alternation(branch, repeats):
+                    return True
+        elif op in (_regex_parser.MAX_REPEAT, _regex_parser.MIN_REPEAT, _regex_parser.POSSESSIVE_REPEAT):
+            _, max_repeats, child = arg
+            if max_repeats and _has_excessive_alternation(child, repeats * max_repeats):
+                return True
+        elif op in (_regex_parser.SUBPATTERN, _regex_parser.ASSERT, _regex_parser.ASSERT_NOT):
+            if _has_excessive_alternation(arg[-1], repeats):
+                return True
+        elif op is _regex_parser.ATOMIC_GROUP:
+            if _has_excessive_alternation(arg, repeats):
+                return True
+        elif op is _regex_parser.GROUPREF_EXISTS:
+            for branch in arg[1:]:
+                if branch is not None and _has_excessive_alternation(branch, repeats):
+                    return True
+    return False
+
+
+def _validate_repeated_alternation(pattern: str) -> tuple[bool, str]:
+    # Use the engine's parsed branches so escapes, character classes, and verbose flags are respected.
+    if "|" in pattern and _has_excessive_alternation(_regex_parser.parse(pattern, 0)):
+        return False, "repeated_alternation_forbidden"
+    return True, "ok"
+
+
 def validate_filter_regex(pattern: str) -> tuple[bool, str]:
     """Validate one filter regex pattern for syntax, length, and ReDoS safety."""
     if not isinstance(pattern, str):
@@ -324,9 +357,10 @@ def validate_filter_regex(pattern: str) -> tuple[bool, str]:
         return False, "pattern_too_long"
     try:
         re.compile(pattern)
+        ok, reason = _scan_regex_safety(pattern)
+        return _validate_repeated_alternation(pattern) if ok else (ok, reason)
     except (re.error, OverflowError, RecursionError) as exc:
         return False, f"invalid_regex:{exc}"
-    return _scan_regex_safety(pattern)
 
 
 def _strip_yaml_scalar(value: str) -> Any:

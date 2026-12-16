@@ -10,6 +10,7 @@ import unicodedata
 from typing import Any
 
 from .campus import _CAMPUS_RE
+from .filter_rules import _validate_repeated_alternation
 from .filters import (
     GREETING_REPLY,
     _GREETING_EXACT_TOKENS,
@@ -266,9 +267,9 @@ def validate_regex_pattern(pattern: str, *, policy_catalog: Any = None) -> tuple
         return False, "nested_quantifier_forbidden"
     try:
         re.compile(raw, re.IGNORECASE)
-    except re.error as exc:
+        return _validate_repeated_alternation(raw)
+    except (re.error, OverflowError, RecursionError) as exc:
         return False, f"invalid_regex:{exc}"
-    return True, "ok"
 
 
 class LearnedRuleMatcher:
