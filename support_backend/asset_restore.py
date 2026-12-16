@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -170,6 +172,70 @@ def _journal_paths(db_path: Path) -> tuple[Path, Path, Path]:
     return stage, stage.with_name(f"{stage.name}.pending"), _rollback_path(stage)
 
 
+def _corpus_rebuild_request_path(db_path: Path) -> Path:
+    return db_path.with_name(f".{db_path.name}.corpus-index-request")
+
+
+@contextmanager
+def _lock_corpus_rebuild_request(db_path: Path) -> Iterator[None]:
+    lock_path = _corpus_rebuild_request_path(db_path).with_suffix(".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _read_corpus_rebuild_request(db_path: Path) -> int | None:
+    path = _corpus_rebuild_request_path(db_path)
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError("invalid_corpus_index_request")
+        generation = int(path.read_text(encoding="ascii"))
+    except FileNotFoundError:
+        return None
+    except (UnicodeError, ValueError):
+        raise OSError("invalid_corpus_index_request") from None
+    if generation < 1:
+        raise OSError("invalid_corpus_index_request")
+    return generation
+
+
+def pending_corpus_index_rebuild(db_path: Path) -> int | None:
+    try:
+        _corpus_rebuild_request_path(db_path).lstat()
+    except FileNotFoundError:
+        return None
+    with _lock_corpus_rebuild_request(db_path):
+        return _read_corpus_rebuild_request(db_path)
+
+
+def request_corpus_index_rebuild(db_path: Path, generation: int) -> None:
+    if type(generation) is not int or generation < 1:
+        raise ValueError("invalid_corpus_index_generation")
+    with _lock_corpus_rebuild_request(db_path):
+        current = _read_corpus_rebuild_request(db_path)
+        if current is None or generation > current:
+            path = _corpus_rebuild_request_path(db_path)
+            atomic_write_text(path, f"{generation}\n")
+            fsync_asset_directory(path.parent)
+
+
+def acknowledge_corpus_index_rebuild(db_path: Path, generation: int) -> bool:
+    try:
+        _corpus_rebuild_request_path(db_path).lstat()
+    except FileNotFoundError:
+        return False
+    with _lock_corpus_rebuild_request(db_path):
+        if _read_corpus_rebuild_request(db_path) != generation:
+            return False
+        _corpus_rebuild_request_path(db_path).unlink()
+        fsync_asset_directory(db_path.parent)
+        return True
+
+
 def _selected_paths(categories: Iterable[str], target_dirs: Mapping[str, Path | None]) -> dict[str, str | None]:
     return {
         cat: str(path.resolve()) if (path := target_dirs.get(cat)) is not None else None
@@ -300,5 +366,7 @@ def recover_asset_restore(
                     previous, db_path.parent / SEED_STATE_FILENAME, _read_seed(archive, "previous"),
                 ))
                 rebuild_corpus = "corpus" in previous
+    if rebuild_corpus:
+        request_corpus_index_rebuild(db_path, committed_epoch)
     finish_asset_restore(stage)
     return rebuild_corpus

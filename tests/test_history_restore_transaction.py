@@ -1,0 +1,269 @@
+"""Fault cases for dashboard history restore and staged images."""
+
+import asyncio
+from contextlib import closing
+import io
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+from zipfile import ZipFile
+
+from fastapi import FastAPI
+
+from relay_receiver import RelayEventStore
+from support_backend import SupportPipeline, SupportStore
+from support_backend import dashboard as dashboard_module
+from support_backend.dashboard import create_dashboard_router
+from support_backend.filters import FilterDecision
+from tests.test_dashboard import _ASGIClient, _basic_auth
+
+
+_PNG = b"\x89PNG\r\n\x1a\n"
+_LIVE_NAME = "a" * 32 + ".png"
+_SECOND_NAME = "b" * 32 + ".png"
+
+
+class HistoryRestoreTransactionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store = SupportStore(self.root / "live" / "support.sqlite")
+        self.addCleanup(self.store.close)
+        self.media = self.store.media_store
+        assert self.media is not None
+        self.relay = RelayEventStore(self.root / "relay.jsonl")
+        self.relay.record_event({"msg_id": "live-relay"}, client_ip="127.0.0.1")
+        self.live_log = self.relay.log_path.read_bytes()
+
+        app = FastAPI()
+        app.include_router(create_dashboard_router(
+            admin_password="admin-test-password", public_origin="https://dashboard.example",
+        ))
+        app.state.support_pipeline = SupportPipeline(self.store)
+        app.state.relay_store = self.relay
+        self.client = _ASGIClient(app)
+        self.headers = {
+            "authorization": _basic_auth("admin", "admin-test-password"),
+            "origin": "https://dashboard.example", "sec-fetch-site": "same-origin",
+        }
+
+        self.epoch = self.store.maintenance_epoch
+        greeting = self._ingest("greeting", "greeting")
+        self.greeting_seq = greeting.seq
+        batch = self._ingest("question", "question").batch
+        assert batch is not None
+        self.batch_id = batch.batch_id
+        inbound_image = self._ingest("pending-image", "image")
+        self.pending_image_id = inbound_image.pending_media_attachment_id
+        assert self.pending_image_id is not None
+        self.reply_id = self.store.record_outbound_reply(
+            account_id="library", reader_id="reader", trigger_kind="tier1_preset",
+            trigger_ref_id=self.batch_id, content="unsent", delivery_mode="direct_https",
+            status="pending", expected_maintenance_epoch=self.epoch,
+        )
+        self.live_image_id = self._save_image(self.store, _LIVE_NAME, _PNG + b"live bytes")
+
+    def _ingest(self, msg_id: str, category: str):
+        return self.store.ingest_event(
+            {"to_user": "library", "from_user": "reader", "msg_id": msg_id,
+             "msg_type": "image" if category == "image" else "text",
+             "raw_body": '{"MediaId":"test-media"}', "content": msg_id},
+            FilterDecision(category=category, reason="test", normalized_text=msg_id),
+        )
+
+    @staticmethod
+    def _save_image(store: SupportStore, name: str, data: bytes) -> int:
+        assert store.media_store is not None
+        saved = store.media_store.save_bytes(data, storage_name=name)
+        return store.create_outbound_image_attachment(
+            account_id="library", reader_id="reader", mime_type=saved.mime_type,
+            byte_size=saved.byte_size, storage_name=saved.storage_name, sha256=saved.sha256,
+        )
+
+    def _archive(self, *, with_log: bool = False) -> tuple[bytes, tuple[int, int]]:
+        db = self.root / "archive" / "support.sqlite"
+        with SupportStore(db) as source:
+            ids = tuple(self._save_image(source, name, _PNG + data) for name, data in (
+                (_LIVE_NAME, b"archived bytes"), (_SECOND_NAME, b"second image"),
+            ))
+            source.export_sqlite_backup(db)
+        archive = io.BytesIO()
+        with ZipFile(archive, "w") as backup:
+            backup.write(db, "support.sqlite")
+            for name in (_LIVE_NAME, _SECOND_NAME):
+                backup.write(db.parent / "media" / name, f"media/{name}")
+            if with_log:
+                backup.writestr("relay-events.jsonl", '{"msg_id":"archived-relay"}\n')
+        return archive.getvalue(), ids
+
+    def _restore(self, filename: str, data: bytes) -> dict[str, str]:
+        boundary = "restore-fault-test"
+        body = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="confirm"\r\n\r\nyes\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="backup_file"; filename="{filename}"\r\n\r\n'
+        ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        response = self.client.request("POST", "/dashboard/admin/history/restore", body=body, headers={
+            **self.headers, "content-type": f"multipart/form-data; boundary={boundary}",
+        })
+        self.assertEqual(response.status_code, 303, response.text)
+        return {key: values[0] for key, values in parse_qs(urlsplit(response.headers["location"]).query).items()}
+
+    def _assert_live_work(self, epoch: int) -> None:
+        actual_epoch, pending = self.store.pending_inbound_replies()
+        self.assertEqual(actual_epoch, epoch)
+        self.assertEqual([(row["event_seq"], row["reply_kind"]) for row in pending], [
+            (self.greeting_seq, "greeting"),
+        ])
+        self.assertEqual(self.store.get_batch(self.batch_id).status, "open")
+        self.assertEqual(self.store.get_media_attachment(self.pending_image_id)["fetch_status"], "pending")
+        image = self.store.claim_pending_inbound_image(epoch)
+        self.assertIsNotNone(image)
+        self.assertEqual(image["attachment_id"], self.pending_image_id)
+        with closing(sqlite3.connect(self.store.db_path)) as connection:
+            reply = connection.execute(
+                "SELECT status, outbox_epoch FROM outbound_replies WHERE reply_id = ?", (self.reply_id,),
+            ).fetchone()
+        self.assertEqual(reply, ("pending", epoch))
+        response = self.client.request("GET", f"/dashboard/media/{self.live_image_id}", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, _PNG + b"live bytes")
+        self.assertEqual(self.relay.log_path.read_bytes(), self.live_log)
+
+    def test_invalid_sqlite_preserves_live_pending_work(self) -> None:
+        shell = self.root / "shell.sqlite"
+        with closing(sqlite3.connect(shell)) as connection:
+            connection.execute("CREATE TABLE unrelated (id INTEGER)")
+        result = self._restore(shell.name, shell.read_bytes())
+        self.assertEqual(result["result"], "history-restore-corrupt")
+        self._assert_live_work(self.epoch)
+
+    def test_refused_commit_preserves_live_pending_work_and_images(self) -> None:
+        archive, _ = self._archive()
+        refused = False
+
+        def refuse_first_commit(action: int, operation: str, *_: object) -> int:
+            nonlocal refused
+            if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT" and not refused:
+                refused = True
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.store._conn.set_authorizer(refuse_first_commit)
+        try:
+            result = self._restore("archive.zip", archive)
+        finally:
+            self.store._conn.set_authorizer(None)
+        self.assertTrue(refused)
+        self.assertEqual(result["result"], "history-restore-corrupt")
+        self._assert_live_work(self.epoch)
+        self.assertCountEqual(self.media.list_existing_files(), [_LIVE_NAME])
+
+    def test_relay_publish_failure_restores_live_work_and_original_image(self) -> None:
+        archive, _ = self._archive(with_log=True)
+        publish = self.relay.publish_history_restore
+
+        def fail_after_publish(epoch: int) -> None:
+            publish(epoch)
+            raise OSError("relay publication interrupted")
+
+        path = self.media.root_dir / _LIVE_NAME
+        with path.open("rb") as original, patch.object(
+            self.relay, "publish_history_restore", side_effect=fail_after_publish,
+        ):
+            result = self._restore("archive.zip", archive)
+            self.assertEqual(result["result"], "history-restore-failed")
+            self._assert_live_work(self.epoch + 2)
+            self.assertTrue(os.path.samestat(os.fstat(original.fileno()), path.stat()))
+        self.assertCountEqual(self.media.list_existing_files(), [_LIVE_NAME])
+
+    def test_restore_quarantines_sending_and_cancels_pending_replies_before_dispatch(self) -> None:
+        backup = self.root / "outbox-source" / "support.sqlite"
+        with SupportStore(backup) as source:
+            for number, status in enumerate(("sending", "pending")):
+                inbound = source.ingest_event(
+                    {"to_user": "library", "from_user": "reader", "msg_id": f"outbox-{number}",
+                     "msg_type": "text", "content": "图书馆几点开门？"},
+                    FilterDecision(category="question", reason="normal", normalized_text="图书馆几点开门？"),
+                )
+                assert inbound.batch is not None
+                outcome = source.flush_batch(inbound.batch.batch_id)
+                batch = outcome.batch
+                assert batch is not None
+                run_id = source.record_triage_run(
+                    batch_id=batch.batch_id, account_id=batch.account_id, reader_id=batch.reader_id,
+                    generation=batch.generation, clarified_already=False, stage_path="tier2_short",
+                    reply_preview=f"回信 {number}",
+                    outbound=("tier2_short", batch.batch_id, inbound.seq),
+                )
+                if status == "sending":
+                    with source._lock, source._conn:
+                        source._conn.execute(
+                            "UPDATE outbound_replies SET status = 'sending' WHERE outbox_run_id = ?", (run_id,),
+                        )
+            source.export_sqlite_backup(backup)
+
+        self.store.restore_from_sqlite(backup)
+        statuses = {
+            row["content"]: row["status"] for row in self.store.list_outbound_replies()
+        }
+        self.assertEqual(statuses, {"回信 0": "unknown", "回信 1": "cancelled"})
+        _, pending = self.store.recover_pending_outbound_replies()
+        self.assertEqual(pending, [])
+
+        sent: list[str] = []
+        pipeline = SupportPipeline(self.store, auto_reply_enabled=True, send_text_fn=lambda _r, text: sent.append(text))
+
+        async def dispatch_after_restore() -> None:
+            try:
+                await pipeline.start()
+                await pipeline.wait_for_idle()
+            finally:
+                await pipeline.stop()
+
+        asyncio.run(dispatch_after_restore())
+        self.assertEqual(sent, [])
+        statuses = {row["content"]: row["status"] for row in self.store.list_outbound_replies()}
+        self.assertEqual(statuses, {"回信 0": "unknown", "回信 1": "cancelled"})
+
+    def test_partial_image_publication_reports_pending_and_keeps_images_readable(self) -> None:
+        archive, (first, second) = self._archive()
+        link = os.link
+        publish_attempts = 0
+        failed_name: str | None = None
+
+        def fail_image_link(src, dst, *args, **kwargs):
+            nonlocal failed_name, publish_attempts
+            target = Path(dst)
+            if target.parent == self.media.root_dir and target.name != _LIVE_NAME:
+                publish_attempts += 1
+                if publish_attempts == 2:
+                    failed_name = target.name
+                    raise PermissionError("image publication interrupted")
+            return link(src, dst, *args, **kwargs)
+
+        with patch.object(os, "link", fail_image_link):
+            result = self._restore("archive.zip", archive)
+            self.assertEqual(result["result"], "history-restore-media-pending")
+            self.assertEqual(result["media"], "1")
+            self.assertEqual(result["media_pending"], "1")
+            notice, level = dashboard_module._admin_notice_from_params(
+                result["result"], {"media": result["media"], "media_pending": result["media_pending"]},
+            )
+            self.assertEqual(level, "warn")
+            self.assertIn("仍有 1 张在内部暂存且可读取", notice)
+            for attachment, data in ((first, b"archived bytes"), (second, b"second image")):
+                response = self.client.request("GET", f"/dashboard/media/{attachment}", headers=self.headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.content, _PNG + data)
+            self.assertIsNotNone(failed_name)
+            self.assertFalse((self.media.root_dir / failed_name).exists())
+
+        for _ in range(2):
+            with SupportStore(self.store.db_path) as reopened:
+                self.assertEqual(reopened.maintenance_epoch, self.epoch + 1)
+                self.assertEqual(reopened.media_store.read_bytes(_SECOND_NAME), _PNG + b"second image")

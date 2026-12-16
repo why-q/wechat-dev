@@ -45,7 +45,9 @@ from fastapi.responses import (
 
 from .articles import ArticleArchiveError
 from .asset_restore import (
+    acknowledge_corpus_index_rebuild,
     finish_asset_restore,
+    request_corpus_index_rebuild,
     is_backup_asset_file as _is_backup_asset_file,
     mark_asset_restore_rollback,
     restore_backup_asset_targets as _restore_backup_asset_targets,
@@ -3862,7 +3864,7 @@ def _build_history_backup_zip(
                         with store._lock:
                             if store.maintenance_epoch != media_epoch:
                                 break
-                            raw = media_store.read_bytes(storage_name)
+                            raw = media_store.read_bytes(storage_name, retained_names=(storage_name,))
                         if raw is None or len(raw) > min(remaining_zip_budget, remaining_media_budget):
                             continue
                         zf.writestr(
@@ -4214,6 +4216,7 @@ _ADMIN_RESULT_NOTICES = {
     "history-restore-too-large": "导入失败：备份文件超出大小限制（单文件上限 64 MB，解压上限 256 MB）。",
     "history-restore-corrupt": "导入失败：备份文件格式无效、损坏或数据结构不兼容，现有数据未受影响。",
     "history-restore-failed": "导入备份时发生异常，现有数据已回滚保留，请检查运行日志。",
+    "history-restore-media-pending": "数据库恢复已完成，但部分图片仍在内部暂存。已发布图片可用，暂存图片仍可读取，并会在下次启动重试。",
 }
 _ADMIN_ERROR_RESULTS = frozenset(
     {
@@ -4265,6 +4268,14 @@ def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | Non
         return (
             f"已永久清空全部对话与分流历史记录（删除数据库记录 {deleted:,} 条{relay_part}）；账号、白名单、模板与词库、RAG 及模型配置均已保留。",
             "info",
+        )
+    if clean == "history-restore-media-pending":
+        restored = _parse_non_negative_notice_int(query_params.get("restored") if query_params else None, default=0)
+        media_n = _parse_non_negative_notice_int(query_params.get("media") if query_params else None, default=0)
+        pending_n = _parse_non_negative_notice_int(query_params.get("media_pending") if query_params else None, default=0)
+        return (
+            f"数据库恢复已完成（恢复 {restored:,} 行）；本地图片已发布 {media_n:,} 张，仍有 {pending_n:,} 张在内部暂存且可读取，下次启动会重试。",
+            "warn",
         )
     if clean == "history-restored":
         restored = _parse_non_negative_notice_int(query_params.get("restored") if query_params else None, default=0)
@@ -4639,6 +4650,7 @@ def _redirect_admin(
     restored: int | None = None,
     relay: int | None = None,
     media: int | None = None,
+    media_pending: int | None = None,
     assets: int | None = None,
     reason: str = "",
 ) -> RedirectResponse:
@@ -4651,6 +4663,8 @@ def _redirect_admin(
         params.append(f"relay={int(relay)}")
     if media is not None and int(media) > 0:
         params.append(f"media={int(media)}")
+    if media_pending is not None and int(media_pending) > 0:
+        params.append(f"media_pending={int(media_pending)}")
     if assets is not None and int(assets) > 0:
         params.append(f"assets={int(assets)}")
     if reason:
@@ -5177,6 +5191,8 @@ def _rag_promotion_manager_from_request(
 ) -> RagPromotionManager:
     existing = getattr(request.app.state, "rag_promotion_manager", None)
     if isinstance(existing, RagPromotionManager):
+        if existing.db_path is None and store is not None:
+            existing.db_path = store.db_path
         return existing
     corpus_dir, dynamic_corpus_dir, _, _, runtime_index_dir, staged_dir = _rag_paths_from_request(
         request, store
@@ -5194,6 +5210,7 @@ def _rag_promotion_manager_from_request(
         runtime_index_dir=runtime_index_dir,
         staged_dir=staged_dir,
         reload_index_fn=reload_fn,
+        db_path=store.db_path if store is not None else None,
         **extra_mgr_kwargs,
     )
     request.app.state.rag_promotion_manager = manager
@@ -6858,7 +6875,9 @@ def create_dashboard_router(
         media_store = getattr(store, "media_store", None)
         if media_store is None or not hasattr(media_store, "read_bytes"):
             return _plain_error(404, "not found")
-        raw = await asyncio.to_thread(media_store.read_bytes, storage_name)
+        raw = await asyncio.to_thread(
+            media_store.read_bytes, storage_name, retained_names=(storage_name,),
+        )
         if raw is None:
             return _plain_error(404, "not found")
         detected = detect_image_mime(raw)
@@ -8144,19 +8163,15 @@ def create_dashboard_router(
                                 if not ignore_errors:
                                     raise
 
+                rebuild_tier2_after_restore = False
+
                 def _restore_history() -> tuple[dict[str, int], int, int]:
+                    nonlocal rebuild_tier2_after_restore
                     eval_dir = target_dirs.get("eval")
                     eval_guard = eval_case_bank_lock(eval_dir) if eval_dir is not None else nullcontext()
                     with _relay_history_guard(relay_store), eval_guard:
                         prev_sqlite_path = tmp_root / "pre-restore.sqlite"
                         store.export_sqlite_backup(prev_sqlite_path)
-                        prev_media_dir = tmp_root / "pre-media"
-                        if media_store is not None:
-                            prev_media_dir.mkdir()
-                            for name in media_store.list_existing_files():
-                                raw = media_store.read_bytes(name)
-                                if raw is not None:
-                                    (prev_media_dir / name).write_bytes(raw)
 
                         restore_log = relay_bytes is not None and callable(getattr(relay_store, "restore_bytes", None))
                         restore_epoch = store.maintenance_epoch + 1
@@ -8165,14 +8180,16 @@ def create_dashboard_router(
                         mark_rollback = getattr(relay_store, "mark_history_restore_rollback", None)
                         resolve_restore = getattr(relay_store, "restore_history_restore", None)
                         finish_restore = getattr(relay_store, "finish_history_restore", None)
-                        if restore_log and not all(callable(method) for method in (
-                            stage_restore, publish_restore, mark_rollback, resolve_restore, finish_restore,
-                        )):
+                        restore_journal = all(callable(method) for method in (
+                            stage_restore, mark_rollback, resolve_restore, finish_restore,
+                        ))
+                        if restore_log and (not restore_journal or not callable(publish_restore)):
                             raise RuntimeError("relay_history_restore_not_recoverable")
 
                         asset_stage = None
                         asset_snapshot = None
                         asset_write_started = assets_committed = assets_undone = False
+                        rebuild_request_recorded = False
                         if validated_assets is not None:
                             by_category, seed_state_text = validated_assets
                             asset_snapshot = snapshot_backup_asset_targets(by_category, target_dirs, store.db_path.parent)
@@ -8180,12 +8197,12 @@ def create_dashboard_router(
                                 store.db_path, restore_epoch, by_category, seed_state_text, target_dirs, asset_snapshot,
                             )
                         try:
-                            if restore_log:
-                                stage_restore(restore_epoch, relay_bytes)
+                            if restore_journal:
+                                stage_restore(restore_epoch, relay_bytes if restore_log else None)
                             try:
                                 restored = store.restore_from_sqlite(
                                     sqlite_path, include_config=include_config, media_files=media_files,
-                                    sync_media=True, media_stats=media_stats,
+                                    sync_media=True, media_stats=media_stats, defer_media_cleanup=True,
                                 )
                                 if include_config and callable(reload_config):
                                     reload_config()
@@ -8200,17 +8217,19 @@ def create_dashboard_router(
                                     )
                                     _reload_responder_cats(responder, restored_cats)
                                     if has_tier2:
-                                        manager = _rag_promotion_manager_from_request(request, store)
-                                        manager.trigger_index_rebuild(reason=f"history_restore:{principal.username}")
-                                if restore_log:
+                                        request_corpus_index_rebuild(store.db_path, restore_epoch)
+                                        rebuild_request_recorded = True
+                                        rebuild_tier2_after_restore = True
+                                if restore_journal:
                                     finish_restore(restore_epoch)
+                                store.cleanup_restored_media(retry_staged=False)
                                 assets_committed = True
                                 return restored, restored_log, assets_restored
                             except Exception:
                                 committed_epoch = store.maintenance_epoch
-                                if asset_stage is not None and committed_epoch < restore_epoch:
-                                    # SQLite rolled back itself. Reimporting old data would commit the staged epoch.
-                                    if restore_log:
+                                if committed_epoch < restore_epoch:
+                                    acknowledge_corpus_index_rebuild(store.db_path, restore_epoch)
+                                    if restore_journal:
                                         resolve_restore(committed_epoch)
                                     raise
                                 if asset_write_started:
@@ -8222,27 +8241,38 @@ def create_dashboard_router(
                                     assets_undone = True
                                 finally:
                                     try:
-                                        if restore_log:
-                                            rollback_epoch = restore_epoch + (committed_epoch >= restore_epoch)
+                                        rollback_epoch = restore_epoch + (committed_epoch >= restore_epoch)
+                                        if restore_journal:
                                             mark_rollback(restore_epoch, rollback_epoch)
                                     finally:
                                         try:
                                             store.restore_from_sqlite(
                                                 prev_sqlite_path,
                                                 include_config=include_config,
-                                                media_files={p.name: p.read_bytes() for p in prev_media_dir.glob("*")},
-                                                sync_media=True,
+                                                preserve_pending_work=True,
+                                                defer_media_cleanup=True,
                                             )
+                                            store.cleanup_restored_media(retry_staged=True)
+                                            if asset_write_started and "corpus" in by_category:
+                                                rebuild_request_recorded = False
+                                                request_corpus_index_rebuild(store.db_path, rollback_epoch)
+                                                rebuild_request_recorded = True
                                         finally:
-                                            if restore_log:
+                                            if restore_journal:
                                                 resolve_restore(store.maintenance_epoch)
                                             if include_config and callable(reload_config):
                                                 reload_config()
+                                if rebuild_request_recorded:
+                                    _rag_promotion_manager_from_request(request, store).trigger_index_rebuild(
+                                        reason=f"history_restore_rollback:{principal.username}"
+                                    )
                                 raise
                         finally:
                             if asset_stage is not None and (
                                 assets_committed or store.maintenance_epoch < restore_epoch
                                 or (assets_undone and store.maintenance_epoch > restore_epoch)
+                            ) and (
+                                not asset_write_started or "corpus" not in by_category or rebuild_request_recorded
                             ):
                                 finish_asset_restore(asset_stage)
 
@@ -8252,15 +8282,22 @@ def create_dashboard_router(
                         restored_counts, relay_restored, assets_restored = await run_maintenance(_restore_history)
                 else:
                     restored_counts, relay_restored, assets_restored = await run_maintenance(_restore_history)
+                if rebuild_tier2_after_restore:
+                    _rag_promotion_manager_from_request(request, store).trigger_index_rebuild(
+                        reason=f"history_restore:{principal.username}"
+                    )
                 media_restored = int(media_stats.get("media_restored", 0))
                 media_expired = int(media_stats.get("media_expired", 0))
+                media_pending = int(media_stats.get("media_pending", 0))
             total_restored = sum(int(v) for v in restored_counts.values())
-            media_summary = f"，本地图片 {media_restored} 张" if media_restored > 0 else ""
+            restore_result = "history-restore-media-pending" if media_pending else "history-restored"
+            media_summary = f"，本地图片已发布 {media_restored} 张" if media_restored > 0 else ""
+            pending_summary = f"，另有 {media_pending} 张仍在暂存待重试" if media_pending else ""
             assets_summary = f"，Markdown 资产 {assets_restored} 个" if assets_restored > 0 else ""
-            log_info(
+            (log_warning if media_pending else log_info)(
                 "dashboard",
-                "history.restored",
-                f"管理员导入备份恢复历史数据（数据库 {total_restored} 行，中继日志 {relay_restored} 条{media_summary}{assets_summary}）",
+                "history.restore_media_pending" if media_pending else "history.restored",
+                f"管理员导入备份恢复历史数据（数据库 {total_restored} 行，中继日志 {relay_restored} 条{media_summary}{pending_summary}{assets_summary}）",
                 flow_stage="服务总览 → 导入备份恢复",
                 detail={
                     "restored_total": total_restored,
@@ -8268,6 +8305,7 @@ def create_dashboard_router(
                     "relay_restored": relay_restored,
                     "media_restored": media_restored,
                     "media_expired": media_expired,
+                    "media_pending": media_pending,
                     "assets_restored": assets_restored,
                     "restore_assets": restore_assets,
                     "include_config": include_config,
@@ -8276,10 +8314,11 @@ def create_dashboard_router(
                 store=store,
             )
             return _redirect_admin(
-                "history-restored",
+                restore_result,
                 restored=total_restored,
                 relay=relay_restored,
                 media=media_restored,
+                media_pending=media_pending,
                 assets=assets_restored,
             )
         except ValueError as exc:

@@ -609,22 +609,66 @@ class MediaStore:
             if not pending:
                 tmp_path.unlink(missing_ok=True)
 
-    def read_bytes(self, storage_name: str) -> bytes | None:
-        """Read validated local image bytes, returning None if missing or unsafe."""
+    def read_bytes(
+        self, storage_name: str, *, retained_names: Collection[str] = (),
+    ) -> bytes | None:
+        """Read a published image or a stage file explicitly retained by restored history."""
+        if not is_safe_storage_name(storage_name):
+            return None
         path = self._safe_path(storage_name, require_existing_dir=True)
-        if path is None or path.is_symlink() or not path.is_file():
+        if path is not None and not path.is_symlink() and path.is_file():
+            try:
+                size = path.stat().st_size
+                if 0 < size <= self.max_bytes:
+                    return path.read_bytes()
+            except OSError:
+                pass
+        if storage_name not in retained_names:
+            return None
+        staged = self._find_staged_restore_file(storage_name)
+        if staged is None:
             return None
         try:
-            size = path.stat().st_size
-            if size <= 0 or size > self.max_bytes:
-                return None
-            return path.read_bytes()
+            size = staged.stat().st_size
+            return staged.read_bytes() if 0 < size <= self.max_bytes else None
         except OSError:
             return None
 
     def exists(self, storage_name: str) -> bool:
         path = self._safe_path(storage_name, require_existing_dir=True)
         return path is not None and not path.is_symlink() and path.is_file()
+
+    def _find_staged_restore_file(self, storage_name: str) -> Path | None:
+        if not is_safe_storage_name(storage_name) or self.root_dir.is_symlink():
+            return None
+        try:
+            stages = self.root_dir.iterdir()
+            for stage in stages:
+                if not _RESTORE_STAGE_NAME_RE.fullmatch(stage.name) or not self._restore_stage_is_owned(stage):
+                    continue
+                candidate = stage / storage_name
+                try:
+                    if stat.S_ISREG(candidate.lstat().st_mode):
+                        return candidate
+                except FileNotFoundError:
+                    continue
+        except OSError:
+            return None
+        return None
+
+    def count_staged_restore_files(self, stage: Path, live_names: Collection[str]) -> int:
+        """Count committed image names still present in an owned restore stage."""
+        if not self._restore_stage_is_owned(stage):
+            return 0
+        keep = {name for name in live_names if is_safe_storage_name(name)}
+        try:
+            return sum(
+                1 for entry in stage.iterdir()
+                if entry.name in keep and is_safe_storage_name(entry.name)
+                and stat.S_ISREG(entry.lstat().st_mode)
+            )
+        except OSError:
+            return sum(1 for name in keep if (stage / name).is_file())
 
     def delete_files(self, storage_names: Iterable[str]) -> int:
         """Delete specified managed regular files, raising on failures other than missing files."""
@@ -948,6 +992,7 @@ class MediaStore:
         removed = 0
         changed_root = False
         invalid_content = False
+        failure: OSError | None = None
         for entry in stage.iterdir():
             if entry.name == _RESTORE_STAGE_MARKER:
                 continue
@@ -957,8 +1002,11 @@ class MediaStore:
                 continue
             if _TEMP_STORAGE_NAME_RE.fullmatch(entry.name):
                 if stat.S_ISREG(mode):
-                    entry.unlink()
-                    removed += 1
+                    try:
+                        entry.unlink()
+                        removed += 1
+                    except OSError as exc:
+                        failure = failure or exc
                 else:
                     invalid_content = True
                 continue
@@ -969,19 +1017,39 @@ class MediaStore:
                 target = self.root_dir / entry.name
                 try:
                     os.link(entry, target)
-                    self._fsync_directory(self.root_dir)
                     changed_root = True
                 except FileExistsError:
-                    if self.read_bytes(entry.name) != entry.read_bytes():
-                        raise FileExistsError("restore_media_target_changed")
-                entry.unlink()
-                removed += 1
+                    try:
+                        matches = self.read_bytes(entry.name) == entry.read_bytes()
+                    except OSError as exc:
+                        failure = failure or exc
+                        continue
+                    if not matches:
+                        failure = failure or FileExistsError("restore_media_target_changed")
+                        continue
+                except OSError as exc:
+                    failure = failure or exc
+                    continue
+                try:
+                    self._fsync_directory(self.root_dir)
+                    entry.unlink()
+                    removed += 1
+                except OSError as exc:
+                    failure = failure or exc
             else:
-                entry.unlink()
-                removed += 1
-        self._fsync_directory(stage)
-        if changed_root:
-            self._fsync_directory(self.root_dir)
+                try:
+                    entry.unlink()
+                    removed += 1
+                except OSError as exc:
+                    failure = failure or exc
+        try:
+            self._fsync_directory(stage)
+            if changed_root:
+                self._fsync_directory(self.root_dir)
+        except OSError as exc:
+            failure = failure or exc
+        if failure is not None:
+            raise failure
         if invalid_content:
             return 0
         marker = stage / _RESTORE_STAGE_MARKER

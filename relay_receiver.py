@@ -1667,7 +1667,7 @@ async def _lifespan(application: FastAPI):
             if eval_dir_raw
             else (db_path.parent / "eval")
         )
-        rebuild_restored_corpus = await asyncio.to_thread(
+        await asyncio.to_thread(
             recover_asset_restore, db_path, support_store.maintenance_epoch, {
                 "corpus": dynamic_corpus_dir,
                 "presets": dynamic_presets_dir,
@@ -1892,9 +1892,10 @@ async def _lifespan(application: FastAPI):
             runtime_index_dir=runtime_index_dir,
             staged_dir=articles_dir,
             reload_index_fn=responder.reload_knowledge_index,
+            db_path=db_path,
         )
-        if rebuild_restored_corpus and _SUPPORT_TIER2_ENABLED:
-            application.state.rag_promotion_manager.trigger_index_rebuild(reason="history_restore_recovery")
+        if _SUPPORT_TIER2_ENABLED:
+            application.state.rag_promotion_manager.resume_pending_index_rebuild()
         application.state.eval_dir = eval_dir
         service_monitor = ServiceMonitor(
             support_store,

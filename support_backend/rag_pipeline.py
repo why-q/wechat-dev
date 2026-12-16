@@ -38,6 +38,11 @@ from .articles import (
     _SAFE_SLUG_STRIP_RE,
     _normalize_article_url,
 )
+from .asset_restore import (
+    acknowledge_corpus_index_rebuild,
+    fsync_asset_directory,
+    pending_corpus_index_rebuild,
+)
 from .assets_migration import resolve_active_corpus_dirs
 from .dashboard_rag import (
     MarkdownEditConflictError,
@@ -47,7 +52,14 @@ from .dashboard_rag import (
     read_corpus_markdown_file,
 )
 from .db import SupportStore
-from .knowledge import KnowledgeError, _open_corpus_directory, _open_corpus_file, build_tier2_index
+from .knowledge import (
+    KnowledgeError,
+    _INDEX_RESTORE_GENERATION_FILE,
+    _open_corpus_directory,
+    _open_corpus_file,
+    build_tier2_index,
+    tier2_index_restore_generation,
+)
 from .preset_workflow import generate_preset_proposal
 from .presets import PresetCatalog, split_frontmatter
 from .runtime_logs import format_exception_detail, log_error, log_info
@@ -303,6 +315,7 @@ class RagPromotionManager:
         build_index_fn: BuildIndexFn | None = None,
         reload_index_fn: ReloadIndexFn | None = None,
         model_router: Any = None,
+        db_path: Path | None = None,
     ) -> None:
         self.corpus_dir = Path(corpus_dir)
         self.dynamic_corpus_dir = Path(dynamic_corpus_dir)
@@ -312,6 +325,7 @@ class RagPromotionManager:
         self._uses_default_builder = build_index_fn is None
         self._reload_index_fn = reload_index_fn
         self._model_router = model_router
+        self.db_path = Path(db_path) if db_path is not None else None
         self._lock = threading.Lock()
         self._status = IndexRebuildStatus()
         self._running = False
@@ -374,16 +388,28 @@ class RagPromotionManager:
                         "index_dir": self.runtime_index_dir,
                         "dynamic_corpus_dir": eff_dynamic_dir,
                     }
+                    restore_generation = (
+                        pending_corpus_index_rebuild(self.db_path) if self.db_path is not None else None
+                    )
+                    try:
+                        sig = inspect.signature(self._build_index_fn)
+                    except (TypeError, ValueError):
+                        sig = None
+                    accepts_kwargs = sig is not None and any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                    accepts_restore_generation = self._uses_default_builder or (
+                        sig is not None and (
+                            "restore_generation" in sig.parameters or accepts_kwargs
+                        )
+                    )
+                    if restore_generation is not None and accepts_restore_generation:
+                        build_kwargs["restore_generation"] = restore_generation
                     router = self._resolve_model_router()
-                    if router is not None:
-                        try:
-                            sig = inspect.signature(self._build_index_fn)
-                            if "model_router" in sig.parameters or any(
-                                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                            ):
-                                build_kwargs["model_router"] = router
-                        except (TypeError, ValueError):
-                            pass
+                    if router is not None and sig is not None and (
+                        "model_router" in sig.parameters or accepts_kwargs
+                    ):
+                        build_kwargs["model_router"] = router
                     if self._uses_default_builder:
                         build_kwargs["reload_index_fn"] = self._reload_index_fn
                     doc_count, chunk_count = self._build_index_fn(**build_kwargs)
@@ -394,6 +420,19 @@ class RagPromotionManager:
                                 "index_reload_failed",
                                 "向量索引已重建，但热加载到在线检索器失败，请检查索引目录与 Embedding 配置",
                             )
+                        if restore_generation is not None:
+                            atomic_write_text(
+                                self.runtime_index_dir / _INDEX_RESTORE_GENERATION_FILE,
+                                f"{restore_generation}\n",
+                            )
+                            fsync_asset_directory(self.runtime_index_dir)
+                    if (
+                        restore_generation is not None
+                        and self.db_path is not None
+                        and self._reload_index_fn is not None
+                        and tier2_index_restore_generation(self.runtime_index_dir) == restore_generation
+                    ):
+                        acknowledge_corpus_index_rebuild(self.db_path, restore_generation)
                     duration_ms = round((time.monotonic() - started_mono) * 1000)
                     finished_iso = _now_utc8_iso()
                     log_info(
@@ -495,6 +534,32 @@ class RagPromotionManager:
                             error_message="后台索引重建任务异常中断",
                             pending_rerun=False,
                         )
+
+    def resume_pending_index_rebuild(
+        self, *, reason: str = "history_restore_recovery",
+    ) -> IndexRebuildStatus | None:
+        """Acknowledge a matching published index or retry its durable rebuild request."""
+        if self.db_path is None:
+            return None
+        generation = pending_corpus_index_rebuild(self.db_path)
+        if generation is None:
+            return None
+        if (
+            tier2_index_restore_generation(self.runtime_index_dir) == generation
+            and self._reload_index_fn is not None
+        ):
+            try:
+                if self._reload_index_fn(self.runtime_index_dir) is not False:
+                    if acknowledge_corpus_index_rebuild(self.db_path, generation):
+                        with self._lock:
+                            self._status = IndexRebuildStatus(
+                                state="succeeded", finished_at=_now_utc8_iso(),
+                                trigger_reason=reason,
+                            )
+                        return self.get_rebuild_status()
+            except Exception:
+                pass
+        return self.trigger_index_rebuild(reason=reason)
 
     def trigger_index_rebuild(
         self,

@@ -20,13 +20,14 @@ import threading
 import unicodedata
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from .asset_restore import fsync_asset_directory
 from .assets_migration import resolve_active_corpus_dirs
 from .campus import campus_from_text
 from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
 from .model_config import CHAT_COMPATIBLE_PROTOCOLS, ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .presets import split_frontmatter
 from .runtime_logs import log_debug, log_warning
-from .shared import build_ssrf_safe_httpx_client, extract_json_object, load_env_map, validate_http_base_url
+from .shared import atomic_write_text, build_ssrf_safe_httpx_client, extract_json_object, load_env_map, validate_http_base_url
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -784,6 +785,7 @@ def _configure_nltk_if_present() -> None:
 _INDEX_SWAP_LOCK = threading.RLock()
 _INDEX_LOCK_STATE = threading.local()
 _LEGACY_INDEX_BACKUP = re.compile(r"\.index-prev-\d+-\d+")
+_INDEX_RESTORE_GENERATION_FILE = ".corpus-restore-generation"
 
 
 @contextmanager
@@ -851,6 +853,14 @@ def recover_tier2_index(index_dir: Path, *, allow_legacy_backup: bool = False) -
             _recover_tier2_index(index_dir, allow_legacy_backup=allow_legacy_backup)
 
 
+def tier2_index_restore_generation(index_dir: Path) -> int | None:
+    try:
+        generation = int((Path(index_dir) / _INDEX_RESTORE_GENERATION_FILE).read_text(encoding="ascii"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    return generation if generation >= 1 else None
+
+
 @contextmanager
 def _read_tier2_index(index_dir: Path) -> Iterator[None]:
     with _lock_index_parent(index_dir) as locked:
@@ -871,6 +881,7 @@ def build_tier2_index(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
     reload_index_fn: Callable[[Path], bool] | None = None,
+    restore_generation: int | None = None,
 ) -> tuple[int, int]:
     """Build and persist the `0.`-only vector index using section + paragraph chunks."""
     index_path = Path(index_dir)
@@ -929,6 +940,11 @@ def build_tier2_index(
             show_progress=False,
         )
         index.storage_context.persist(persist_dir=str(stage_dir))
+        if restore_generation is not None:
+            if type(restore_generation) is not int or restore_generation < 1:
+                raise ValueError("invalid_corpus_index_generation")
+            atomic_write_text(stage_dir / _INDEX_RESTORE_GENERATION_FILE, f"{restore_generation}\n")
+            fsync_asset_directory(stage_dir)
         with _lock_index_parent(index_path) as locked:
             if not locked:
                 raise FileNotFoundError(index_path.parent)

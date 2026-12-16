@@ -6837,6 +6837,8 @@ class SupportStore:
         media_files: Mapping[str, bytes] | None = None,
         sync_media: bool = False,
         media_stats: dict[str, int] | None = None,
+        preserve_pending_work: bool = False,
+        defer_media_cleanup: bool = False,
     ) -> dict[str, int]:
         """Validate and atomically restore operational history (and optional config/media) from a SQLite backup."""
         src_file = Path(source_path)
@@ -6905,6 +6907,8 @@ class SupportStore:
             restored_counts: dict[str, int] = {tbl: 0 for tbl in insert_order}
             media_restored = 0
             media_expired = 0
+            media_pending = 0
+            pending_expired = 0
             restored_media_names: dict[str, str] = {}
             with self._lock:
                 live_media_names = (
@@ -6960,49 +6964,67 @@ class SupportStore:
                         "SELECT COUNT(*) FROM daily_inbound_stats"
                     ).fetchone()[0]
 
-                    # Backup requests may have been sent after the snapshot was taken.
-                    self._conn.execute(
-                        "UPDATE outbound_replies SET status = 'cancelled', errmsg = 'restored_from_backup' "
-                        "WHERE status = 'pending'"
-                    )
+                    if preserve_pending_work and "pending_inbound_work" in src_tables:
+                        pending_cursor = src_conn.execute(
+                            "SELECT event_seq, reply_kind, reply_ref_id, attachment_id FROM pending_inbound_work"
+                        )
+                        while True:
+                            pending_rows = pending_cursor.fetchmany(_PURGE_CHUNK_SIZE)
+                            if not pending_rows:
+                                break
+                            self._conn.executemany(
+                                "INSERT INTO pending_inbound_work(event_seq, reply_kind, reply_ref_id, attachment_id) "
+                                "VALUES (?, ?, ?, ?)",
+                                [tuple(row) for row in pending_rows],
+                            )
 
-                    # Neutralize active or uncommitted flushed batches from backup so recovery/media binding never re-triggers them.
-                    self._conn.execute(
-                        """
-                        UPDATE merge_batches
-                        SET status = 'flushed',
-                            route_stage = CASE
-                                WHEN route_stage IN ('', 'pending', 'ready_for_triage') THEN 'restored_from_backup'
-                                ELSE route_stage
-                            END
-                        WHERE status IN ('open', 'processing', 'queued')
-                        """
-                    )
-                    self._conn.execute(
-                        """
-                        UPDATE merge_batches
-                        SET route_stage = 'restored_from_backup'
-                        WHERE status = 'flushed'
-                          AND route_stage = 'ready_for_triage'
-                          AND staff_case_id IS NULL
-                          AND NOT EXISTS (
-                              SELECT 1 FROM triage_runs AS tr
-                              WHERE tr.batch_id = merge_batches.batch_id
-                          )
-                        """
-                    )
+                    if not preserve_pending_work:
+                        # Pending replies belong to pre-restore work; sending delivery has unknown outcome.
+                        self._conn.execute(
+                            "UPDATE outbound_replies SET status = 'cancelled', errmsg = 'restored_from_backup' "
+                            "WHERE status = 'pending'"
+                        )
+                        self._conn.execute(
+                            "UPDATE outbound_replies SET status = 'unknown', errmsg = 'delivery_unconfirmed' "
+                            "WHERE status = 'sending'"
+                        )
 
-                    # Neutralize historical pending attachments captured mid-download so they never remain stuck in 'pending'.
-                    pending_cursor = self._conn.execute(
-                        """
-                        UPDATE media_attachments
-                        SET fetch_status = 'expired',
-                            storage_name = '',
-                            fetch_error = 'not_in_backup'
-                        WHERE fetch_status = 'pending'
-                        """
-                    )
-                    pending_expired = max(0, int(pending_cursor.rowcount or 0))
+                        # Neutralize active batches and pending downloads in ordinary restores.
+                        self._conn.execute(
+                            """
+                            UPDATE merge_batches
+                            SET status = 'flushed',
+                                route_stage = CASE
+                                    WHEN route_stage IN ('', 'pending', 'ready_for_triage') THEN 'restored_from_backup'
+                                    ELSE route_stage
+                                END
+                            WHERE status IN ('open', 'processing', 'queued')
+                            """
+                        )
+                        self._conn.execute(
+                            """
+                            UPDATE merge_batches
+                            SET route_stage = 'restored_from_backup'
+                            WHERE status = 'flushed'
+                              AND route_stage = 'ready_for_triage'
+                              AND staff_case_id IS NULL
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM triage_runs AS tr
+                                  WHERE tr.batch_id = merge_batches.batch_id
+                              )
+                            """
+                        )
+
+                        pending_cursor = self._conn.execute(
+                            """
+                            UPDATE media_attachments
+                            SET fetch_status = 'expired',
+                                storage_name = '',
+                                fetch_error = 'not_in_backup'
+                            WHERE fetch_status = 'pending'
+                            """
+                        )
+                        pending_expired = max(0, int(pending_cursor.rowcount or 0))
 
                     # Keep AUTOINCREMENT sequences monotonic so active browser cursors never stall.
                     if prev_seq:
@@ -7056,6 +7078,11 @@ class SupportStore:
                     else:
                         media_expired = pending_expired
                     next_epoch = self._write_next_maintenance_epoch_locked()
+                    if preserve_pending_work:
+                        self._conn.execute(
+                            "UPDATE outbound_replies SET outbox_epoch = ? WHERE status = 'pending'",
+                            (next_epoch,),
+                        )
 
                 self._maintenance_epoch = next_epoch
                 if should_sync_media and self.media_store is not None:
@@ -7067,22 +7094,31 @@ class SupportStore:
                             )
                             staged_restore_dir = None
                         except OSError as exc:
+                            media_pending = self.media_store.count_staged_restore_files(
+                                staged_restore_dir, committed_media_names,
+                            )
                             log_warning(
                                 "storage", "history.restore_media_publish_failed",
-                                "备份已恢复，图片暂存将在下次启动重试",
+                                "备份已恢复，图片仍在内部暂存并可读取，将在下次启动重试",
+                                detail={"errno": exc.errno, "pending": media_pending}, store=self,
+                            )
+                    media_restored = max(0, media_restored - media_pending)
+                    if not defer_media_cleanup:
+                        try:
+                            self.media_store.clear_all_files(keep=committed_media_names)
+                        except OSError as exc:
+                            log_warning(
+                                "storage", "history.restore_media_cleanup_failed",
+                                "备份已恢复，但旧图片文件清理失败",
                                 detail={"errno": exc.errno}, store=self,
                             )
-                    try:
-                        self.media_store.clear_all_files(keep=committed_media_names)
-                    except OSError as exc:
-                        log_warning(
-                            "storage", "history.restore_media_cleanup_failed",
-                            "备份已恢复，但旧图片文件清理失败",
-                            detail={"errno": exc.errno}, store=self,
-                        )
                 if media_stats is not None:
                     media_stats["media_restored"] = media_restored
                     media_stats["media_expired"] = media_expired
+                    if media_pending:
+                        media_stats["media_pending"] = media_pending
+                    else:
+                        media_stats.pop("media_pending", None)
             return restored_counts
         except BaseException as exc:
             if staged_restore_dir is not None and self.media_store is not None:
@@ -7105,6 +7141,30 @@ class SupportStore:
             raise
         finally:
             src_conn.close()
+
+    def cleanup_restored_media(self, *, retry_staged: bool = True) -> None:
+        """Remove unreferenced files after restore commits; optionally retry owned stages."""
+        if self.media_store is None:
+            return
+        with self._lock:
+            keep = set(self.list_retained_media_storage_names())
+        if retry_staged:
+            try:
+                self.media_store.recover_staged_restore_files(keep)
+            except OSError as exc:
+                log_warning(
+                    "storage", "history.restore_media_recovery_failed",
+                    "恢复图片暂存清理失败，将在下次启动重试",
+                    detail={"errno": exc.errno}, store=self,
+                )
+        try:
+            self.media_store.clear_all_files(keep=keep)
+        except OSError as exc:
+            log_warning(
+                "storage", "history.restore_media_cleanup_failed",
+                "备份已恢复，但旧图片文件清理失败",
+                detail={"errno": exc.errno}, store=self,
+            )
 
     def export_feedbacks(
         self,
