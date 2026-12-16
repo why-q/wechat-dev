@@ -21,9 +21,11 @@
 - **协议支持**：
   - `openai_chat` / `openai_responses`：基于官方 `openai` Python SDK 调用；自动规范化结尾路径，遇 `400/422` 不支持推理参数或 `temperature` 时渐进剥离降级重试一次。
   - `systemone`：对接 `/v1/systemone` 多题 `Choice` 协议。超时或报错时回退至槽位中的 `openai_chat` / `openai_responses` 候选，以结构化 JSON 完成分诊。自学习候选只从成功的 SystemOne 决策采集。
-- **单次请求超时**：各候选优先使用模型的 `timeout_seconds`，未设置时使用提供商的 `default_timeout_seconds`。旧环境变量派生的 SystemOne 默认 3 秒，可通过 `SUPPORT_DECISION_TIMEOUT_SECONDS` 配置，派生的 Chat 候选为 25 秒。该值不限制整条分诊链，并发闸门排队没有单独的超时上限；分诊总耗时还包括调用备用模型、兼容性重试和退避等待。
+- **单次请求超时**：各候选优先使用模型的 `timeout_seconds`，未设置时使用提供商的 `default_timeout_seconds`。旧环境变量派生的 SystemOne 默认 3 秒，可通过 `SUPPORT_DECISION_TIMEOUT_SECONDS` 配置，派生的 Chat 候选为 25 秒。分诊总耗时还包括排队、备用模型调用、兼容性重试和退避等待。
 - **并发闸门与退避重试**：
-  - 按 `(origin, api_key_hash)` 共享 `_DynamicConcurrencyGate`（上限取提供商 `max_concurrency`，环境变量 `SUPPORT_LLM_MAX_CONCURRENCY` 兜底），线上客服、评测与模板工作流共享限流。
+  - 同一在线实例内，线上客服、后台评测、模板工作流和连通测试按 `(origin, api_key_hash)` 共用并发额度。并发上限取共用额度的已启用提供商中最小的 `max_concurrency`，环境变量 `SUPPORT_LLM_MAX_CONCURRENCY` 为旧配置兜底。
+  - 每组额度最多积压 8 个等待请求，按先来先服务的顺序放行。每个候选最多排队 2 秒，若候选请求超时更短，则按较短时间等待。队满或排队超时分别记录 `provider_queue_full` 和 `provider_queue_timeout`。路由直接尝试备用模型，全部候选失败后走业务原有的降级逻辑。
+  - 独立运行的 CLI 建库和评测进程各自限流，不与线上实例共享额度。离线任务若使用同一上游及密钥，建议避开线上高峰。
   - 多候选槽位优先切换备用候选。全部候选失败后，对遇到 `429`、`502`、`503` 或 `504` 的候选在锁外退避重试。`Retry-After` 支持秒数和 HTTP 日期，仍受退避上限约束。
   - 单候选槽位遇 `timeout` / 传输异常增加 1 次短退避重试（决策 `0.5s`、对话与向量 `1.0s`）。
 - **精准错误码透出**：全链路保留上游原因码（`DecisionClientError.reason_code`、`KnowledgeError.full_code`、`TriagePlan.*_error_code`），供日志与评测诊断区分真实业务兜底与上游异常。

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -36,6 +36,8 @@ RETRYABLE_TRANSIENT_CODES = frozenset({"http_429", "http_502", "http_503", "http
 DEFAULT_TRANSIENT_RETRIES = 1
 DEFAULT_BACKOFF_BASE_SECONDS = 1.5
 DEFAULT_BACKOFF_MAX_SECONDS = 6.0
+_PROVIDER_QUEUE_TIMEOUT_SECONDS = 2.0
+_PROVIDER_MAX_WAITERS = 8
 
 
 def _is_network_retryable_code(code: str) -> bool:
@@ -76,6 +78,12 @@ def _endpoint_concurrency_key(resolved: ResolvedModel) -> str:
     return _provider_concurrency_key(resolved.provider)
 
 
+class _ProviderQueueError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
 class _DynamicConcurrencyGate:
     """Thread-safe FIFO per-endpoint concurrency gate that respects hot-reloaded provider caps."""
 
@@ -86,36 +94,44 @@ class _DynamicConcurrencyGate:
         self._waiters: dict[str, deque[object]] = {}
 
     @contextmanager
-    def slot(self, key: str, limit: int) -> Iterator[None]:
+    def slot(self, key: str, limit: int, *, wait_seconds: float = _PROVIDER_QUEUE_TIMEOUT_SECONDS) -> Iterator[None]:
         cap = max(1, int(limit or DEFAULT_PROVIDER_MAX_CONCURRENCY))
-        token = object()
         with self._cond:
             prev_cap = self._limits.get(key)
             self._limits[key] = cap
             if prev_cap is not None and cap > prev_cap:
                 self._cond.notify_all()
-            queue = self._waiters.setdefault(key, deque())
-            queue.append(token)
-            try:
-                while queue[0] is not token or self._in_flight.get(key, 0) >= self._limits.get(key, cap):
-                    self._cond.wait()
-                queue.popleft()
-                if not queue and self._waiters.get(key) is queue:
-                    self._waiters.pop(key, None)
-                self._in_flight[key] = self._in_flight.get(key, 0) + 1
-                if queue and self._in_flight[key] < self._limits.get(key, cap):
-                    self._cond.notify_all()
-            except BaseException:
+            queue = self._waiters.get(key)
+            if queue or self._in_flight.get(key, 0) >= cap:
+                if queue is None:
+                    queue = self._waiters[key] = deque()
+                elif len(queue) >= _PROVIDER_MAX_WAITERS:
+                    raise _ProviderQueueError("provider_queue_full")
+                deadline = time.monotonic() + wait_seconds
+                token = object()
+                queue.append(token)
                 try:
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise _ProviderQueueError("provider_queue_timeout")
+                        if queue[0] is token and self._in_flight.get(key, 0) < self._limits[key]:
+                            break
+                        self._cond.wait(remaining)
+                except BaseException:
                     queue.remove(token)
-                except ValueError:
-                    pass
-                if not queue and self._waiters.get(key) is queue:
-                    self._waiters.pop(key, None)
-                    if self._in_flight.get(key, 0) <= 0:
-                        self._limits.pop(key, None)
+                    if not queue:
+                        del self._waiters[key]
+                        if key not in self._in_flight:
+                            del self._limits[key]
+                    self._cond.notify_all()
+                    raise
+                queue.popleft()
+                if not queue:
+                    del self._waiters[key]
+            self._in_flight[key] = self._in_flight.get(key, 0) + 1
+            if queue and self._in_flight[key] < self._limits[key]:
                 self._cond.notify_all()
-                raise
         try:
             yield
         finally:
@@ -223,6 +239,8 @@ def _is_param_compatibility_error(exc: BaseException) -> bool:
 
 
 def _safe_exc_code(exc: BaseException) -> str:
+    if isinstance(exc, _ProviderQueueError):
+        return exc.code
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         return f"http_{status}"
@@ -729,6 +747,12 @@ class UnifiedModelRouter:
             return key, fallback_cap
         return key, min(sibling_caps)
 
+    def _provider_slot(self, resolved: ResolvedModel) -> AbstractContextManager[None]:
+        return self._concurrency_gate.slot(
+            *self._effective_concurrency_limit(resolved),
+            wait_seconds=min(_PROVIDER_QUEUE_TIMEOUT_SECONDS, resolved.effective_timeout_seconds),
+        )
+
     def _sleep_backoff(
         self,
         *,
@@ -806,7 +830,7 @@ class UnifiedModelRouter:
             for idx, resolved in pending:
                 t0 = time.monotonic()
                 try:
-                    with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+                    with self._provider_slot(resolved):
                         content = self._chat_caller(
                             resolved,
                             messages,
@@ -1030,7 +1054,7 @@ class UnifiedModelRouter:
             for idx, resolved in pending:
                 t0 = time.monotonic()
                 try:
-                    with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+                    with self._provider_slot(resolved):
                         raw_vectors = self._embedding_caller(
                             resolved,
                             text_list,
@@ -1218,7 +1242,7 @@ class UnifiedModelRouter:
                 t0 = time.monotonic()
                 try:
                     if resolved.protocol == "systemone":
-                        with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+                        with self._provider_slot(resolved):
                             answers, duration_ms = self._systemone_caller(
                                 resolved,
                                 state=state,
@@ -1273,7 +1297,7 @@ class UnifiedModelRouter:
                         questions=questions,
                         chat_wrapper_template=effective_wrapper,
                     )
-                    with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+                    with self._provider_slot(resolved):
                         raw = self._chat_caller(
                             resolved,
                             [
@@ -1491,7 +1515,7 @@ class UnifiedModelRouter:
         t0 = time.monotonic()
         try:
             if resolved.protocol == "systemone":
-                with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+                with self._provider_slot(resolved):
                     answers, dur = self._systemone_caller(
                         resolved,
                         state={"question": "图书馆几点开门？"},
@@ -1518,7 +1542,7 @@ class UnifiedModelRouter:
                 }
 
             if "embedding" in resolved.model.capabilities and "chat" not in resolved.model.capabilities:
-                with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+                with self._provider_slot(resolved):
                     raw_vectors = self._embedding_caller(
                         resolved,
                         ["图书馆开馆时间测试"],
@@ -1539,7 +1563,7 @@ class UnifiedModelRouter:
                     "preview": f"dim={dim}",
                 }
 
-            with self._concurrency_gate.slot(*self._effective_concurrency_limit(resolved)):
+            with self._provider_slot(resolved):
                 reply = self._chat_caller(
                     resolved,
                     [{"role": "user", "content": "Reply with one word: ok"}],

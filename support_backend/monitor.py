@@ -436,6 +436,7 @@ class ServiceMonitor:
         self.responder = responder
         self.model_registry = model_registry
         self.index_dir = Path(index_dir) if index_dir is not None else None
+        self._docstore_counts_cache: tuple[tuple[Path, int, int, int, int, int], tuple[int, int]] | None = None
         self.relay_log_path = Path(relay_log_path) if relay_log_path is not None else None
         self._wechat_token_getter = wechat_token_getter
         self.interval_seconds = float(interval_seconds)
@@ -2434,6 +2435,56 @@ class ServiceMonitor:
             detail=detail,
         )
 
+    @staticmethod
+    def _docstore_signature(
+        path: Path, metadata: os.stat_result
+    ) -> tuple[Path, int, int, int, int, int]:
+        return (
+            path,
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
+
+    def _read_docstore_counts(self, path: Path) -> tuple[int, int] | None:
+        # Open even on a cache hit so a stale count cannot mask lost read access.
+        with path.open(encoding="utf-8") as docstore:
+            signature = self._docstore_signature(path, os.fstat(docstore.fileno()))
+            if self._docstore_signature(path, path.stat()) != signature:
+                raise OSError("docstore.json changed while opening")
+            cached = self._docstore_counts_cache
+            if cached is not None and cached[0] == signature:
+                return cached[1]
+            raw_docstore = json.load(docstore)
+            if self._docstore_signature(path, path.stat()) != signature:
+                raise OSError("docstore.json changed while reading")
+
+        nodes_map = raw_docstore.get("docstore/data") if isinstance(raw_docstore, dict) else None
+        if not isinstance(nodes_map, dict):
+            return None
+
+        chunk_count = 0
+        doc_names: set[str] = set()
+        for entry in nodes_map.values():
+            if not isinstance(entry, dict):
+                continue
+            chunk_count += 1
+            inner = entry.get("__data__")
+            if isinstance(inner, dict):
+                meta = inner.get("metadata")
+                if isinstance(meta, dict):
+                    fname = str(meta.get("file_name") or meta.get("doc_title") or "").strip()
+                    if fname:
+                        doc_names.add(fname)
+
+        ref_info = raw_docstore.get("docstore/ref_doc_info")
+        doc_count = len(doc_names) if doc_names else (len(ref_info) if isinstance(ref_info, dict) else 0)
+        counts = (doc_count, chunk_count)
+        self._docstore_counts_cache = (signature, counts)
+        return counts
+
     def _probe_rag_index(self, mode: str) -> dict[str, Any]:
         started = time.monotonic()
         resolved_dir = self._resolve_index_dir()
@@ -2504,6 +2555,7 @@ class ServiceMonitor:
                     pass
 
         if resolved_dir is None or not resolved_dir.is_dir():
+            self._docstore_counts_cache = None
             return self._make_result(
                 service_key="rag_index",
                 probe_mode="light",
@@ -2524,86 +2576,46 @@ class ServiceMonitor:
 
         docstore_path = resolved_dir / "docstore.json"
         vector_path = resolved_dir / "default__vector_store.json"
-        docstore_exists = docstore_path.is_file()
         vector_exists = vector_path.is_file()
 
-        if not docstore_exists:
-            return self._make_result(
-                service_key="rag_index",
-                probe_mode="light",
-                status="down",
-                latency_ms=round((time.monotonic() - started) * 1000),
-                error_code="docstore_missing",
-                summary="索引目录缺少 docstore.json",
-                detail={
-                    "index_dir_exists": True,
-                    "docstore_exists": False,
-                    "vector_store_exists": vector_exists,
-                    "doc_count": 0,
-                    "chunk_count": 0,
-                    "tier2_ready": tier2_ready,
-                    "preset_count": preset_count,
-                },
-            )
-
+        error_code = ""
+        summary = ""
+        doc_count = chunk_count = 0
         try:
-            raw_docstore = json.loads(docstore_path.read_text(encoding="utf-8"))
+            counts = self._read_docstore_counts(docstore_path)
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            error_code = "docstore_missing"
+            summary = "索引目录缺少 docstore.json"
         except (OSError, ValueError):
-            return self._make_result(
-                service_key="rag_index",
-                probe_mode="light",
-                status="down",
-                latency_ms=round((time.monotonic() - started) * 1000),
-                error_code="docstore_corrupt",
-                summary="docstore.json 解析失败或文件损坏",
-                detail={
-                    "index_dir_exists": True,
-                    "docstore_exists": True,
-                    "vector_store_exists": vector_exists,
-                    "doc_count": 0,
-                    "chunk_count": 0,
-                    "tier2_ready": tier2_ready,
-                    "preset_count": preset_count,
-                },
-            )
+            error_code = "docstore_corrupt"
+            summary = "docstore.json 解析失败或文件损坏"
+        else:
+            if counts is None:
+                error_code = "docstore_corrupt"
+                summary = "docstore.json 缺少有效的 docstore/data 结构"
+            else:
+                doc_count, chunk_count = counts
 
-        nodes_map = raw_docstore.get("docstore/data") if isinstance(raw_docstore, dict) else None
-        if not isinstance(nodes_map, dict):
-            return self._make_result(
-                service_key="rag_index",
-                probe_mode="light",
-                status="down",
-                latency_ms=round((time.monotonic() - started) * 1000),
-                error_code="docstore_corrupt",
-                summary="docstore.json 缺少有效的 docstore/data 结构",
-                detail={
-                    "index_dir_exists": True,
-                    "docstore_exists": True,
-                    "vector_store_exists": vector_exists,
-                    "doc_count": 0,
-                    "chunk_count": 0,
-                    "tier2_ready": tier2_ready,
-                    "preset_count": preset_count,
-                },
-            )
-
-        chunk_count = 0
-        doc_names: set[str] = set()
-        for entry in nodes_map.values():
-            if not isinstance(entry, dict):
-                continue
-            chunk_count += 1
-            inner = entry.get("__data__")
-            if isinstance(inner, dict):
-                meta = inner.get("metadata")
-                if isinstance(meta, dict):
-                    fname = str(meta.get("file_name") or meta.get("doc_title") or "").strip()
-                    if fname:
-                        doc_names.add(fname)
-
-        ref_info = raw_docstore.get("docstore/ref_doc_info")
-        doc_count = len(doc_names) if doc_names else (len(ref_info) if isinstance(ref_info, dict) else 0)
         latency_ms = round((time.monotonic() - started) * 1000)
+        if error_code:
+            self._docstore_counts_cache = None
+            return self._make_result(
+                service_key="rag_index",
+                probe_mode="light",
+                status="down",
+                latency_ms=latency_ms,
+                error_code=error_code,
+                summary=summary,
+                detail={
+                    "index_dir_exists": True,
+                    "docstore_exists": error_code != "docstore_missing",
+                    "vector_store_exists": vector_exists,
+                    "doc_count": 0,
+                    "chunk_count": 0,
+                    "tier2_ready": tier2_ready,
+                    "preset_count": preset_count,
+                },
+            )
 
         vector_size_bytes = vector_path.stat().st_size if vector_exists else 0
         detail: dict[str, Any] = {

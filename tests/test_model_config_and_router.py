@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
@@ -2071,6 +2073,100 @@ class TestUnifiedModelRouter(unittest.TestCase):
                         any(isinstance(e, SSRFBlockedError) for e in chain2),
                         msg=f"expected SSRFBlockedError for metadata IP, got {chain2!r}",
                     )
+
+    def test_concurrency_queue_rejects_excess_and_preserves_waiter(self) -> None:
+        gate = _DynamicConcurrencyGate()
+        queued = threading.Event()
+        wait = gate._cond.wait
+
+        def signal_wait(timeout):
+            queued.set()
+            return wait(timeout)
+
+        def call(key: str) -> str:
+            with gate.slot(key, 1):
+                return key
+
+        with (
+            patch("support_backend.llm_client._PROVIDER_MAX_WAITERS", 1, create=True),
+            patch.object(gate._cond, "wait", side_effect=signal_wait),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            with gate.slot("busy", 1):
+                waiting = pool.submit(call, "busy")
+                self.assertTrue(queued.wait(timeout=1))
+                with self.assertRaisesRegex(RuntimeError, "^provider_queue_full$"):
+                    pool.submit(call, "busy").result(timeout=1)
+                self.assertEqual(pool.submit(call, "other").result(timeout=1), "other")
+            self.assertEqual(waiting.result(timeout=1), "busy")
+
+    def test_concurrency_queue_timeout_uses_slot_fallbacks_and_degradation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = self._make_registry(tmp)
+            for model_id, provider_id in (("embed_primary", "primary_gw"), ("embed_backup", "backup_gw")):
+                reg.upsert_model({
+                    "id": model_id,
+                    "provider_id": provider_id,
+                    "model_name": "bge-m3",
+                    "capabilities": ["embedding"],
+                })
+            reg.update_slots({SLOT_RAG_EMBEDDING: {"primary": "embed_primary", "fallbacks": ["embed_backup"]}})
+            sleeps: list[float] = []
+            caller = MagicMock(return_value=({"route": DecisionAnswer(choice="other")}, 1))
+            router = UnifiedModelRouter(
+                reg,
+                chat_caller=lambda resolved, *_a, **_kw: (
+                    '{"route": {"choice": "public_qa"}}' if resolved.id == "m_chat_2" else "primary"
+                ),
+                embedding_caller=lambda resolved, *_a, **_kw: [[1.0 if resolved.id == "embed_backup" else 0.0]],
+                systemone_caller=caller,
+                sleep_fn=sleeps.append,
+            )
+            messages = [{"role": "user", "content": "hi"}]
+
+            def decide():
+                return router.evaluate_decision(
+                    state={"question": "hi"},
+                    questions={"route": {"type": "choice", "criteria": {"public_qa": "qa", "other": "other"}}},
+                )
+
+            with (
+                patch("support_backend.llm_client._PROVIDER_QUEUE_TIMEOUT_SECONDS", 0.01, create=True),
+                ThreadPoolExecutor(max_workers=1) as pool,
+                ExitStack() as occupied,
+            ):
+                for model_id in ("m_chat_1", "m_sys1"):
+                    resolved = reg.resolve_model(model_id)
+                    assert resolved is not None
+                    key, cap = router._effective_concurrency_limit(resolved)
+                    for _ in range(cap):
+                        occupied.enter_context(router._concurrency_gate.slot(key, cap))
+
+                chat = pool.submit(router.chat_text, SLOT_TIER2_RAG_CHAT, messages).result(timeout=1)
+                self.assertEqual(chat.model_id, "m_chat_2")
+                self.assertEqual(chat.attempts[0]["error"], "provider_queue_timeout")
+                answers, _ = pool.submit(decide).result(timeout=1)
+                self.assertEqual(answers["route"].choice, "public_qa")
+                vectors = pool.submit(router.embed_texts, SLOT_RAG_EMBEDDING, ["hi"]).result(timeout=1)
+                self.assertEqual(vectors, [[1.0]])
+                probe = pool.submit(router.probe_model, "m_chat_1").result(timeout=1)
+                self.assertFalse(probe["ok"])
+                self.assertEqual(probe["code"], "provider_queue_timeout")
+
+                reg.update_slots({
+                    SLOT_TIER2_RAG_CHAT: {"primary": "m_chat_1", "fallbacks": []},
+                    SLOT_TIER1_DECISION: {"primary": "m_sys1", "fallbacks": []},
+                })
+                with self.assertRaises(ModelRouterError) as chat_error:
+                    pool.submit(router.chat_text, SLOT_TIER2_RAG_CHAT, messages).result(timeout=1)
+                self.assertEqual(chat_error.exception.code, "provider_queue_timeout")
+                with self.assertRaises(DecisionClientError) as decision_error:
+                    pool.submit(decide).result(timeout=1)
+                self.assertEqual(decision_error.exception.reason_code, "provider_queue_timeout")
+                caller.assert_not_called()
+                self.assertEqual(sleeps, [])
+
+            self.assertEqual(router.chat_text(SLOT_TIER2_RAG_CHAT, messages).content, "primary")
 
     def test_dynamic_concurrency_gate_fifo_dynamic_increase_abort_and_shared_min_cap(self) -> None:
         import time as _time
