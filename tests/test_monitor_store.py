@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -137,6 +139,29 @@ class ServiceHealthStoreTest(unittest.TestCase):
                 self.assertEqual(len(snap_after["recent_checks"]), 5)
             finally:
                 store.close()
+
+    def test_quick_health_check_rolls_back_without_leaving_a_write_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with SupportStore(Path(tmpdir) / "support.db") as store:
+                query = "SELECT key, value FROM schema_meta ORDER BY key"
+                before = store._conn.execute(query).fetchall()
+                for deep in (False, True):
+                    with self.subTest(deep=deep):
+                        self.assertTrue(store.quick_health_check(deep=deep)["ok"])
+                        self.assertEqual(store._conn.execute(query).fetchall(), before)
+                        with closing(sqlite3.connect(store.db_path, timeout=0)) as writer:
+                            writer.execute("BEGIN IMMEDIATE")
+                            writer.rollback()
+
+    def test_quick_health_check_cannot_pass_while_another_writer_holds_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with SupportStore(Path(tmpdir) / "support.db") as store:
+                store._conn.execute("PRAGMA busy_timeout = 0")
+                with closing(sqlite3.connect(store.db_path)) as writer:
+                    writer.execute("BEGIN IMMEDIATE")
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                        store.quick_health_check()
+                self.assertTrue(store.quick_health_check()["ok"])
 
     def test_validation_rejects_invalid_status_or_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

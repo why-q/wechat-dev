@@ -41,6 +41,7 @@ _OVERALL_HEADINGS: dict[str, str] = {
     "ok": "全部核心服务运行正常",
     "down": "存在异常依赖，请尽快排查",
     "degraded": "部分服务响应降级",
+    "unconfigured": "暂无已配置服务",
     "unknown": "等待首次检测数据",
 }
 
@@ -1007,7 +1008,13 @@ def _render_hero(
 ) -> str:
     overall = _normalize_status(payload.get("overall_status"))
     hero_mod = overall if overall in ("ok", "degraded", "down") else "unknown"
-    heading = _OVERALL_HEADINGS.get(hero_mod, _OVERALL_HEADINGS["unknown"])
+    heading = _OVERALL_HEADINGS[overall]
+    counts = payload.get("summary_counts")
+    if overall == "unknown" and isinstance(counts, Mapping):
+        if _safe_int(counts.get("configured"), None) == 0:
+            heading = _OVERALL_HEADINGS["unconfigured"]
+        elif _safe_int(counts.get("ok"), 0):
+            heading = "部分已配置服务尚未检测"
 
     cadence = _format_poll_cadence(payload.get("poll_interval_seconds"))
     retention_days = _safe_int(payload.get("retention_days"), 14)

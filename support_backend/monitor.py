@@ -1110,7 +1110,7 @@ class ServiceMonitor:
             overall_status = "down"
         elif degraded_count > 0:
             overall_status = "degraded"
-        elif ok_count > 0:
+        elif ok_count > 0 and unknown_count == 0:
             overall_status = "ok"
         else:
             overall_status = "unknown"
@@ -2423,9 +2423,9 @@ class ServiceMonitor:
             return warning
 
         summary = (
-            f"SQLite WAL 正常，quick_check 通过（schema v{detail['schema_version']}）"
+            f"SQLite WAL 读写正常，quick_check 通过（schema v{detail['schema_version']}）"
             if deep
-            else f"SQLite WAL 连接正常（schema v{detail['schema_version']}）"
+            else f"SQLite WAL 读写正常（schema v{detail['schema_version']}）"
         )
         return self._make_result(
             service_key="sqlite_store",

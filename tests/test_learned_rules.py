@@ -375,6 +375,93 @@ class LearnedRulesTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_mixed_confidence_quorum_preserves_review_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, SupportStore(Path(tmp) / "support.db") as store:
+            capture = dict(
+                target_kind="preset", target_id="preset_opening_hours",
+                normalized_pattern="几点开馆", raw_example="几点开馆", auto_min_readers=2,
+            )
+            for index, (reader, eligible) in enumerate(
+                (("low", False), ("high", True), ("high", True), ("", True))
+            ):
+                result = store.record_learned_rule_candidate(
+                    **capture, reader_hash=reader, confidence=0.95 if eligible else 0.70,
+                    auto_eligible=eligible,
+                )
+                assert result["promoted"] is False
+                assert result["rule"].status == "candidate"
+                assert result["rule"].capture_count == index + 1
+                assert result["rule"].distinct_readers_count == min(index + 1, 2)
+            reviewed = store.list_learned_rules(status="candidate")[0].to_dict()
+            assert reviewed["capture_count"] == 4
+            assert reviewed["distinct_readers_count"] == 2
+            result = store.record_learned_rule_candidate(
+                **capture, reader_hash="low", confidence=0.95, auto_eligible=True,
+            )
+            assert result["promoted"] is True
+            assert result["rule"].status == "active"
+            assert result["rule"].capture_count == 5
+            assert result["rule"].distinct_readers_count == 2
+
+    def test_qualified_readers_can_promote_after_review_hash_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, SupportStore(Path(tmp) / "support.db") as store:
+            capture = dict(
+                target_kind="preset", target_id="preset_opening_hours",
+                normalized_pattern="几点开馆", raw_example="几点开馆",
+            )
+            for i in range(10):
+                store.record_learned_rule_candidate(
+                    **capture, reader_hash=f"low{i}", confidence=0.70, auto_eligible=False,
+                )
+            for reader, expected in (("high1", False), ("high1", False), ("high2", True)):
+                result = store.record_learned_rule_candidate(
+                    **capture, reader_hash=reader, confidence=0.95, auto_eligible=True,
+                )
+                assert result["promoted"] is expected
+                assert result["rule"].distinct_readers_count == 10
+
+    def test_legacy_upgrade_and_backup_restore_require_new_qualified_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            capture = dict(
+                target_kind="preset", target_id="preset_opening_hours",
+                normalized_pattern="几点开馆", raw_example="几点开馆",
+                confidence=0.95, auto_eligible=True, auto_min_readers=3,
+            )
+            with SupportStore(db_path) as store:
+                for reader in ("old1", "old2"):
+                    result = store.record_learned_rule_candidate(**capture, reader_hash=reader)
+                rule_id = result["rule"].rule_id
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(learned_routing_rules)")}
+                if "eligible_reader_hashes_json" in columns:
+                    conn.execute("ALTER TABLE learned_routing_rules DROP COLUMN eligible_reader_hashes_json")
+                conn.execute("UPDATE schema_meta SET value = '18' WHERE key = 'schema_version'")
+            legacy_backup = Path(tmp) / "legacy-backup.db"
+            with closing(sqlite3.connect(db_path)) as source, closing(sqlite3.connect(legacy_backup)) as dest:
+                source.backup(dest)
+            for path, restore_legacy in ((db_path, False), (Path(tmp) / "restored.db", True)):
+                with self.subTest(restore_legacy=restore_legacy), SupportStore(path) as store:
+                    if restore_legacy:
+                        store.restore_from_sqlite(legacy_backup, include_config=True)
+                    candidate = store.get_learned_rule(rule_id)
+                    assert candidate.capture_count == 2
+                    assert candidate.distinct_readers_count == 2
+                    assert candidate.status == "candidate"
+                    for reader in ("old1", "old2"):
+                        result = store.record_learned_rule_candidate(**capture, reader_hash=reader)
+                        assert result["promoted"] is False
+                        assert result["rule"].distinct_readers_count == 2
+                    backup = Path(tmp) / f"qualified-{restore_legacy}.db"
+                    store.export_sqlite_backup(backup)
+                    store.restore_from_sqlite(backup, include_config=True)
+                    repeated = store.record_learned_rule_candidate(**capture, reader_hash="old1")
+                    assert repeated["promoted"] is False
+                    promoted = store.record_learned_rule_candidate(**capture, reader_hash="new3")
+                    assert promoted["promoted"] is True
+                    assert promoted["rule"].distinct_readers_count == 3
+                    assert promoted["rule"].capture_count == 6
+
     def test_reader_hash_cap_preserves_quorum_and_capture_count(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "support.db"

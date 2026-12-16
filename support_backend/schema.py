@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -805,6 +805,7 @@ CREATE TABLE IF NOT EXISTS learned_routing_rules (
     capture_count INTEGER NOT NULL DEFAULT 1,
     distinct_readers_count INTEGER NOT NULL DEFAULT 1,
     reader_hashes_json TEXT NOT NULL DEFAULT '[]',
+    eligible_reader_hashes_json TEXT NOT NULL DEFAULT '[]',
     hit_count INTEGER NOT NULL DEFAULT 0,
     last_hit_at_epoch REAL,
     created_at_epoch REAL NOT NULL,

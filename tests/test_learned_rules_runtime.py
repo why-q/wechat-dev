@@ -115,6 +115,48 @@ class LearnedRulesRuntimeTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_mixed_preset_route_confidence_requires_qualified_readers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with SupportStore(tmp_path / "support.db", merge_enabled=True) as store:
+                stub = _StubDecisionClient({})
+                responder = SupportResponder(
+                    store=store, preset_catalog=_make_catalog(tmp_path), decision_client=stub,
+                    auto_learn_enabled=True, learn_auto_min_readers=2,
+                )
+
+                async def deliver(**kwargs):
+                    return 1
+
+                async def ask(reader: str, msg_id: str, route_confidence: float):
+                    stub.answers = {
+                        "route": DecisionAnswer(choice="public_qa", confidence=route_confidence),
+                        "preset_id": DecisionAnswer(choice="preset_opening_hours", confidence=0.95),
+                    }
+                    text = "啥时候开馆"
+                    store.ingest_event(
+                        {"to_user": "acc1", "from_user": reader, "msg_id": msg_id,
+                         "msg_type": "text", "content": text},
+                        classify_message("text", text),
+                    )
+                    outcome = store.flush_due_batches(now_epoch=store.now() + 30.0)[0]
+                    plan = await responder.triage(outcome)
+                    await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=deliver)
+                    return plan
+
+                for index, (reader, route_confidence) in enumerate(
+                    (("low", 0.85), ("high", 0.96), ("high", 0.96), ("low", 0.96))
+                ):
+                    plan = asyncio.run(ask(reader, f"mixed-{index}", route_confidence))
+                    assert plan.stage_path == "decision_preset"
+                    rule = store.list_learned_rules()[0]
+                    assert rule.status == ("active" if index == 3 else "candidate")
+                    assert rule.capture_count == index + 1
+                    assert rule.distinct_readers_count == min(index + 1, 2)
+                plan = asyncio.run(ask("third", "mixed-4", 0.96))
+                assert plan.stage_path == "learned_exact"
+                assert stub.calls == 4
+
     def test_chat_fallback_routes_without_learning_from_distinct_readers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

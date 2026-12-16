@@ -692,7 +692,17 @@ class SupportStore:
                 str(row["name"])
                 for row in self._conn.execute("PRAGMA table_info(preset_drafts)").fetchall()
             }
+            learned_rule_cols = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(learned_routing_rules)").fetchall()
+            }
             with self._conn:
+                if "eligible_reader_hashes_json" not in learned_rule_cols:
+                    # Legacy aggregate confidence cannot prove which readers qualified.
+                    self._conn.execute(
+                        "ALTER TABLE learned_routing_rules ADD COLUMN "
+                        "eligible_reader_hashes_json TEXT NOT NULL DEFAULT '[]'"
+                    )
                 if "generation" not in existing_cols:
                     self._conn.execute(
                         "ALTER TABLE merge_batches ADD COLUMN generation INTEGER NOT NULL DEFAULT 1"
@@ -10865,7 +10875,7 @@ class SupportStore:
                 return int(cur.rowcount or 0)
 
     def quick_health_check(self, *, deep: bool = False) -> dict[str, Any]:
-        """Verify SQLite WAL responsiveness, file sizes, and optional PRAGMA quick_check."""
+        """Verify SQLite read/write access, file sizes, and optional PRAGMA quick_check."""
         started = time.monotonic()
         with self._lock:
             one = self._conn.execute("SELECT 1").fetchone()
@@ -10878,6 +10888,14 @@ class SupportStore:
                 "SELECT value FROM schema_meta WHERE key = 'schema_version'"
             ).fetchone()
             schema_ver = str(schema_ver_row["value"]) if schema_ver_row is not None else str(SCHEMA_VERSION)
+            self._conn.execute("SAVEPOINT monitor_write_probe")
+            try:
+                self._conn.execute("INSERT INTO main.schema_meta VALUES ('_monitor_write_probe', '')")
+            finally:
+                # SQLite may already roll back the transaction on a write error.
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK TO monitor_write_probe")
+                    self._conn.execute("RELEASE monitor_write_probe")
         duration_ms = round((time.monotonic() - started) * 1000)
         db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
         wal_path = Path(f"{self.db_path}-wal")
@@ -12085,8 +12103,9 @@ class SupportStore:
 
             if existing is None:
                 hashes = [clean_hash] if clean_hash else []
+                eligible_hashes = hashes if auto_eligible else []
                 distinct_cnt = len(hashes)
-                should_promote = bool(auto_eligible) and distinct_cnt >= quorum
+                should_promote = len(eligible_hashes) >= quorum
                 status = "active" if should_promote else "candidate"
                 source = "auto_promoted" if should_promote else "captured"
                 promoted_epoch = now_val if should_promote else None
@@ -12099,10 +12118,10 @@ class SupportStore:
                             target_kind, target_id, match_type, normalized_pattern, raw_example,
                             status, source, min_confidence, max_confidence,
                             capture_count, distinct_readers_count, reader_hashes_json,
-                            hit_count, created_at_epoch, created_at_utc,
+                            eligible_reader_hashes_json, hit_count, created_at_epoch, created_at_utc,
                             promoted_at_epoch, promoted_at_utc,
                             updated_at_epoch, updated_at_utc, updated_by
-                        ) VALUES (?, ?, 'exact', ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, 'exact', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_kind,
@@ -12115,6 +12134,7 @@ class SupportStore:
                             conf_val,
                             distinct_cnt,
                             json.dumps(hashes, ensure_ascii=False),
+                            json.dumps(eligible_hashes, ensure_ascii=False),
                             now_val,
                             now_utc,
                             promoted_epoch,
@@ -12186,8 +12206,24 @@ class SupportStore:
                 stored_hashes = []
             stored_hashes = list(dict.fromkeys(h for h in stored_hashes if isinstance(h, str) and h))
             del stored_hashes[MAX_STORED_READER_HASHES:]
-            if clean_hash and len(stored_hashes) < MAX_STORED_READER_HASHES and clean_hash not in stored_hashes:
-                stored_hashes.append(clean_hash)
+            try:
+                eligible_hashes = json.loads(str(existing["eligible_reader_hashes_json"] or "[]"))
+                if not isinstance(eligible_hashes, list):
+                    eligible_hashes = []
+            except ValueError:
+                eligible_hashes = []
+            eligible_hashes = list(dict.fromkeys(
+                h for h in eligible_hashes if isinstance(h, str) and h in stored_hashes
+            ))
+            if clean_hash and clean_hash not in stored_hashes:
+                if len(stored_hashes) < MAX_STORED_READER_HASHES:
+                    stored_hashes.append(clean_hash)
+                elif auto_eligible and len(eligible_hashes) < MAX_STORED_READER_HASHES:
+                    # Keep the shared privacy cap while retaining verifiable promotion evidence.
+                    replace_hash = next(h for h in stored_hashes if h not in eligible_hashes)
+                    stored_hashes[stored_hashes.index(replace_hash)] = clean_hash
+            if auto_eligible and clean_hash in stored_hashes and clean_hash not in eligible_hashes:
+                eligible_hashes.append(clean_hash)
             # Older captures can overcount readers whose hashes were not retained.
             distinct_cnt = len(stored_hashes)
 
@@ -12201,7 +12237,7 @@ class SupportStore:
                 cur_status == "candidate"
                 and str(existing["match_type"] or "exact") == "exact"
                 and bool(auto_eligible)
-                and distinct_cnt >= quorum
+                and len(eligible_hashes) >= quorum
             )
             new_status = "active" if should_promote else cur_status
             new_source = "auto_promoted" if should_promote else str(existing["source"] or "captured")
@@ -12220,6 +12256,7 @@ class SupportStore:
                         capture_count = ?,
                         distinct_readers_count = ?,
                         reader_hashes_json = ?,
+                        eligible_reader_hashes_json = ?,
                         promoted_at_epoch = ?,
                         promoted_at_utc = ?,
                         updated_at_epoch = ?,
@@ -12235,6 +12272,7 @@ class SupportStore:
                         capture_cnt,
                         distinct_cnt,
                         json.dumps(stored_hashes, ensure_ascii=False),
+                        json.dumps(eligible_hashes, ensure_ascii=False),
                         promoted_epoch,
                         promoted_utc,
                         now_val,

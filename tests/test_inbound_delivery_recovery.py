@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from test_support_backend import _async_asgi_request, relay_receiver
-from support_backend import SupportPipeline, SupportStore
+from support_backend import SCHEMA_VERSION, SupportPipeline, SupportStore
 from support_backend.filters import (
     EMERGENCY_CONTACT_REPLY,
     FEEDBACK_RECEIVED_REPLY,
@@ -309,4 +309,4 @@ class InboundDeliveryRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.fetched, [("wx-legacy-image", _PIC_URL), ("wx-after-upgrade-image", _PIC_URL)])
         with closing(sqlite3.connect(self.db_path)) as conn:
             version, = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
-            self.assertEqual(version, "18")
+            self.assertEqual(version, str(SCHEMA_VERSION))

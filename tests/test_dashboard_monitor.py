@@ -479,6 +479,19 @@ class DashboardMonitorRenderTests(unittest.TestCase):
         self.assertIn("暂无探活记录", html_out)
         self.assertNotIn("<table", html_out)
 
+    def test_hero_distinguishes_partial_probe_coverage_from_unconfigured(self) -> None:
+        partial = render_admin_monitor_page({
+            "overall_status": "unknown",
+            "summary_counts": {"configured": 3, "ok": 1, "unknown": 2, "unconfigured": 5},
+        })
+        self.assertIn('class="monitor-hero-title">部分已配置服务尚未检测</h2>', partial)
+
+        unconfigured = render_admin_monitor_page({
+            "overall_status": "unknown",
+            "summary_counts": {"configured": 0, "unknown": 0, "unconfigured": 8},
+        })
+        self.assertIn('class="monitor-hero-title">暂无已配置服务</h2>', unconfigured)
+
     def test_deep_probe_buttons_only_on_supports_deep_services_and_forms_target_probe(self) -> None:
         payload = _sample_rich_payload()
         html_out = render_admin_monitor_page(payload)

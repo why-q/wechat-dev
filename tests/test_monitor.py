@@ -492,6 +492,18 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 store.close()
 
+    def test_sqlite_probe_reports_read_only_as_down(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with SupportStore(Path(tmpdir) / "support.db") as store:
+                store._conn.execute("PRAGMA query_only = ON")
+                monitor = ServiceMonitor(store, env={})
+
+                for mode in ("light", "deep"):
+                    with self.subTest(mode=mode):
+                        result = monitor._run_single_probe("sqlite_store", mode)
+                        self.assertEqual(result["status"], "down")
+                        self.assertEqual(result["error_code"], "sqlite_OperationalError")
+
     async def test_local_runtime_probes_sqlite_rag_index_and_relay_pipeline(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
@@ -883,6 +895,18 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(len(wx_after["history"]), 2)
             finally:
                 store.close()
+
+    async def test_overall_status_stays_unknown_after_one_successful_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with SupportStore(Path(tmpdir) / "support.db") as store:
+                monitor = ServiceMonitor(store, env={})
+                self.assertEqual(monitor.get_dashboard_payload()["overall_status"], "unknown")
+                self.assertEqual((await monitor.probe_one("sqlite_store"))["status"], "ok")
+
+                payload = monitor.get_dashboard_payload()
+                self.assertEqual(payload["overall_status"], "unknown")
+                counts = payload["summary_counts"]
+                self.assertEqual((counts["ok"], counts["unknown"], counts["unconfigured"]), (1, 2, 5))
 
     async def test_overall_status_degraded_down_and_ai_subset_deep_probe(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

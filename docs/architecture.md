@@ -114,7 +114,7 @@ flowchart TD
 ### 自学习词库闭环（`learned_rules.py`）
 - **覆盖目标**：覆盖无工单固定分流目标 `preset`、`greeting`、`vague_complaint`、`unknown` 与 `invalid`。紧急事件和普通人工核查不自动学习。
 - **现场处置**：只匹配审核通过的整句精确词。没有匹配时由 AI 判断，不再按冷热、设备和场所词语的组合判定。AI 可提交未指定校区的短句作为候选，必须人工批准，不按读者数量自动生效。校区补充和正在续接的工单不作为新词来源。
-- **捕获与晋升**：仅单条消息、非澄清轮、无活跃工单且决策来自 `systemone` 时捕获（候选下限 `0.65`）。开启 `SUPPORT_AUTO_LEARN_ENABLED`（默认 `true`）后，精确词达高置信度（`SUPPORT_LEARN_AUTO_MIN_CONFIDENCE=0.92`，预设路由 `>=0.90`）且累计 `>= SUPPORT_LEARN_AUTO_MIN_READERS`（默认 `2`）位独立读者（按加盐哈希去重）自动晋升生效并热加载；低置信度或单次命中入后台候选池人工审批。
+- **捕获与晋升**：仅单条消息、非澄清轮、无活跃工单且决策来自 `systemone` 时捕获（候选下限 `0.65`）。开启 `SUPPORT_AUTO_LEARN_ENABLED`（默认 `true`）后，精确词需要至少 `SUPPORT_LEARN_AUTO_MIN_READERS`（默认 `2`）位独立读者各自达到高置信度（`SUPPORT_LEARN_AUTO_MIN_CONFIDENCE=0.92`，预设路由 `>=0.90`）才能自动生效。读者按加盐哈希去重。低置信度样本和旧库中无法核实置信度的样本仍计入人工审核统计，不计入自动晋升人数。
 - **安全护栏与熔断**：精确词要求归一化后 `2–18` 字，拦截换行、URL、`《》`、`>=5` 位数字、邮箱及策略定义的个人/安全/报错词，并检查别名与 `denylisted`/`revoked` 冲突；锚定正则（`^...$`、`<=120` 字、防 ReDoS/未受保护通配符）仅限人工批准且需通过确定性评测回归门控。在后台分诊审计对自学习命中标误判时，自动置为 `revoked` + `denylisted` 并立即热卸载。
 
 ## 4. Fallback 加固、多模态边界与出站灰度
@@ -130,7 +130,7 @@ flowchart TD
 - **灰度控制与额度**：`SUPPORT_AUTO_REPLY_ENABLED=true` 且 `SUPPORT_AUTO_REPLY_ALLOWLIST` 或 `SUPPORT_GRAY_ENROLL_KEYWORD` 任一非空时，仅白名单（静态 + 动态入组）实发 `custom/send`，其余读者记为 `outbound_replies(status='shadow')`。微信服务号 48h 内 `custom/send` 限 5 条，单条上限 1800 UTF-8 字节。
   - 自动回复与馆员回复共用最近一次读者消息开启的额度。额度耗尽或窗口关闭时，新的自动回复只保留为参考草稿。
 
-## 5. SQLite 存储与留存（`SCHEMA_VERSION = 18`）
+## 5. SQLite 存储与留存（`SCHEMA_VERSION = 19`）
 
 默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；媒体附件分存同级 `media/`（`SUPPORT_MEDIA_DIR`）与 `staff-feedback-media/`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`），目录 `0700`、文件 `0600`。`staff_cases` 保存承办部门、可选校区及待确认状态；部门归属不由校区推断：
 
