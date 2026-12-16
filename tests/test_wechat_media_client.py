@@ -10,7 +10,7 @@ import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 os.environ.setdefault("WECHAT_TOKEN", "test-only-token")
 
@@ -199,6 +199,52 @@ class WeChatDirectMediaDownloadTests(unittest.TestCase):
         self.assertEqual(opened_pic_requests[0][0], pic_url)
         self.assertEqual(opened_pic_requests[0][1].get("User-agent"), "WeChatRelay/1.0")
         self.assertEqual(opened_pic_requests[0][2], 10)
+
+    def test_pic_url_retries_once_without_repeating_media_get(self):
+        pic_url = "https://mmbiz.qpic.cn/mmbiz_png/retry/0"
+        rejected = _FakeHTTPResponse(b'{"errcode":40007}')
+        with (
+            patch.object(self.client, "_get_access_token", return_value="test-token"),
+            patch.object(relay_receiver, "urlopen", return_value=rejected) as media_open,
+            patch.object(relay_receiver, "build_ssrf_safe_opener") as opener_builder,
+        ):
+            pic_open = opener_builder.return_value.open
+            pic_open.side_effect = [URLError(TimeoutError()), _FakeHTTPResponse(_SAMPLE_PNG)]
+            self.assertEqual(self.client.download_media("expired-media-id", pic_url), _SAMPLE_PNG)
+
+        media_open.assert_called_once()
+        self.assertEqual([call.args[0].full_url for call in pic_open.call_args_list], [pic_url, pic_url])
+        opener_builder.assert_called_once_with(allow_private=False)
+
+    def test_pic_url_shares_retry_budget_with_media_get(self):
+        rejected = _FakeHTTPResponse(b'{"errcode":40007}')
+        with (
+            patch.object(self.client, "_get_access_token", return_value="test-token"),
+            patch.object(relay_receiver, "urlopen", side_effect=[ConnectionResetError(), rejected]) as media_open,
+            patch.object(relay_receiver, "build_ssrf_safe_opener") as opener_builder,
+        ):
+            pic_open = opener_builder.return_value.open
+            pic_open.side_effect = [TimeoutError(), _FakeHTTPResponse(_SAMPLE_PNG)]
+            with self.assertRaisesRegex(relay_receiver.WeChatTransportError, "^pic_url_TimeoutError$"):
+                self.client.download_media("expired-media-id", "https://mmbiz.qpic.cn/mmbiz_png/retry/0")
+
+        self.assertEqual(media_open.call_count, 2)
+        pic_open.assert_called_once()
+
+    def test_pic_url_retry_is_bounded_and_keeps_validation(self):
+        pic_url = "https://mmbiz.qpic.cn/mmbiz_png/retry/0"
+        cases = (
+            ([HTTPError(pic_url, 404, "missing", None, None)], "HTTPError", 1),
+            ([TimeoutError(), TimeoutError()], "TimeoutError", 2),
+            ([TimeoutError(), _FakeHTTPResponse(_SAMPLE_SVG)], "unsupported_image_format", 2),
+        )
+        for responses, error, count in cases:
+            with self.subTest(error=error), patch.object(relay_receiver, "build_ssrf_safe_opener") as opener_builder:
+                pic_open = opener_builder.return_value.open
+                pic_open.side_effect = [*responses, _FakeHTTPResponse(_SAMPLE_PNG)]
+                with self.assertRaisesRegex(relay_receiver.WeChatTransportError, f"^pic_url_{error}$"):
+                    self.client.download_media("", pic_url)
+                self.assertEqual(pic_open.call_count, count)
 
     def test_download_media_rejects_disallowed_pic_url_domain_without_fetching(self):
         evil_url = "https://evil.example.com/secret-pic.png?token=xyz"

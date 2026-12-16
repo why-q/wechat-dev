@@ -1945,11 +1945,31 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                     ("11:10", "staff_fallback", "馆员兜底", "muted", "自动问答转人工待办处理"),
                 ],
             )
-            # Confirm emergency alert format when within top 5 (e.g. if a newer emergency arrives).
-            store.ingest_event(
+            # An unconfirmed emergency reply still shows only the incident registration.
+            unconfirmed_epoch = self._epoch_utc8(2026, 11, 28, 14, 29)
+            unconfirmed_emergency = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_secret_emerg_unknown", "msg_type": "text", "msg_id": "t_em_unknown", "content": "有人晕倒了"},
+                classify_message("text", "有人晕倒了"),
+                received_at_epoch=unconfirmed_epoch,
+            )
+            store.record_outbound_reply(
+                account_id="gh_lib", reader_id="o_secret_emerg_unknown", trigger_kind="emergency",
+                trigger_ref_id=unconfirmed_emergency.staff_case_id, content="紧急联系方式", delivery_mode="direct_https",
+                status="unknown", now_epoch=unconfirmed_epoch,
+            )
+            unconfirmed = store.dashboard_admin_analytics(now_epoch=now_ep)["recent_alerts"]
+            self.assertEqual(next(alert for alert in unconfirmed if alert["kind"] == "emergency")["text"], "收到紧急情况登记")
+
+            # A newer emergency with a confirmed reply retains the existing alert wording.
+            emergency = store.ingest_event(
                 {"to_user": "gh_lib", "from_user": "o_secret_emerg2", "msg_type": "text", "msg_id": "t_em2", "content": "三楼有人晕倒了"},
                 classify_message("text", "三楼有人晕倒了"),
                 received_at_epoch=self._epoch_utc8(2026, 11, 28, 14, 30),
+            )
+            store.record_outbound_reply(
+                account_id="gh_lib", reader_id="o_secret_emerg2", trigger_kind="emergency",
+                trigger_ref_id=emergency.staff_case_id, content="紧急联系方式", delivery_mode="direct_https",
+                status="sent", now_epoch=self._epoch_utc8(2026, 11, 28, 14, 30),
             )
             data2 = store.dashboard_admin_analytics(now_epoch=now_ep)
             self.assertEqual(data2["recent_alerts"][0]["kind"], "emergency")

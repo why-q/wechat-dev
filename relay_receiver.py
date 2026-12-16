@@ -10,12 +10,13 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import traceback
 import uuid
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ from support_backend import (
     DEFAULT_ROUTE_FEEDBACK_MIN_CONFIDENCE,
     DEFAULT_ROUTE_PRESET_MIN_CONFIDENCE,
     DEFAULT_TOP_K,
+    IngestResult,
     PresetCatalog,
     ServiceMonitor,
     SupportPipeline,
@@ -337,6 +339,7 @@ class _WeChatDirectClient:
         pic_url: str,
         *,
         max_bytes: int = MAX_IMAGE_BYTES,
+        retry_transient: bool = True,
     ) -> bytes:
         clean_url = pic_url.strip() if isinstance(pic_url, str) else ""
         if (
@@ -351,13 +354,18 @@ class _WeChatDirectClient:
             method="GET",
         )
         opener = build_ssrf_safe_opener(allow_private=False)
-        try:
-            with opener.open(req, timeout=_PIC_URL_HTTP_TIMEOUT_SECONDS) as response:
-                raw = response.read(max_bytes + 1)
-        except (TimeoutError, URLError, OSError, http.client.HTTPException) as exc:
-            raise WeChatTransportError(f"pic_url_{type(exc).__name__}") from None
-        except Exception as exc:
-            raise WeChatTransportError(f"pic_url_{type(exc).__name__}") from None
+        while True:
+            try:
+                with opener.open(req, timeout=_PIC_URL_HTTP_TIMEOUT_SECONDS) as response:
+                    raw = response.read(max_bytes + 1)
+                break
+            except Exception as exc:
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                if not retry_transient or not isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead)):
+                    raise WeChatTransportError(f"pic_url_{type(exc).__name__}") from None
+                retry_transient = False
+                if self._TRANSIENT_SEND_RETRY_DELAY_SECONDS > 0:
+                    time.sleep(self._TRANSIENT_SEND_RETRY_DELAY_SECONDS)
         if len(raw) > max_bytes:
             raise WeChatTransportError("pic_url_image_too_large")
         try:
@@ -371,9 +379,11 @@ class _WeChatDirectClient:
         clean_pic_url = pic_url.strip() if isinstance(pic_url, str) else ""
         last_error = ""
         creds_missing = False
+        retry_pic_url = True
 
         if clean_media_id:
             for attempt in range(2):
+                retry_pic_url = attempt == 0
                 try:
                     token = self._get_access_token()
                 except WeChatCredentialsMissingError:
@@ -449,7 +459,7 @@ class _WeChatDirectClient:
 
         if clean_pic_url:
             if is_allowed_wechat_pic_url(clean_pic_url):
-                return self._download_wechat_pic_url(clean_pic_url, max_bytes=MAX_IMAGE_BYTES)
+                return self._download_wechat_pic_url(clean_pic_url, retry_transient=retry_pic_url)
             if not last_error:
                 last_error = "disallowed_pic_url"
 
@@ -624,38 +634,149 @@ def _record_timestamp_epoch(item: dict[str, Any]) -> float | None:
 
 
 class RelayEventStore:
-    """Thread-safe JSONL store with MsgId deduplication for forwarded WeChat callbacks."""
+    """Append-only callback log with a private disk index and pending SQLite imports."""
 
     def __init__(self, log_path: Path, *, max_recent: int = _MAX_RECENT_EVENTS) -> None:
         self.log_path = log_path
+        self._index_path = log_path.with_name(f".{log_path.name}.sqlite3")
         self._max_recent = max_recent
         self._lock = threading.Lock()
         self._next_seq = 0
-        self._seen_msg_ids: dict[str, int] = {}
         self._recent: deque[dict[str, Any]] = deque(maxlen=max_recent)
-        self._load_existing()
+        self._ensure_secure_parent()
+        fd = os.open(self._index_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        with closing(self._open_index()) as index:
+            index.executescript("""
+                CREATE TABLE IF NOT EXISTS log_checkpoint (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    device INTEGER NOT NULL,
+                    inode INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    high_seq TEXT NOT NULL,
+                    discard_on_replace INTEGER NOT NULL
+                );
+                INSERT OR IGNORE INTO log_checkpoint VALUES (1, 0, 0, 0, '0', 1);
+                CREATE TABLE IF NOT EXISTS log_entries (
+                    offset INTEGER PRIMARY KEY,
+                    seq TEXT,
+                    msg_id BLOB
+                );
+                CREATE INDEX IF NOT EXISTS log_entries_msg_id ON log_entries(msg_id);
+                CREATE INDEX IF NOT EXISTS log_entries_seq ON log_entries(seq);
+                CREATE TABLE IF NOT EXISTS pending_ingest (
+                    seq TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    client_ip TEXT NOT NULL,
+                    received_at_epoch REAL NOT NULL,
+                    maintenance_epoch INTEGER NOT NULL,
+                    relay_id TEXT NOT NULL
+                );
+            """)
+            if not self._refresh_index(index):
+                self._load_recent(index)
 
-    def _load_existing(self) -> None:
-        if not self.log_path.exists():
-            return
-        with self.log_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    item = json.loads(stripped)
-                except ValueError:
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                seq = item.get("seq")
-                if type(seq) is int and seq > self._next_seq:
-                    self._next_seq = seq
-                msg_id = item.get("msg_id")
-                if isinstance(msg_id, str) and msg_id and type(seq) is int:
-                    self._seen_msg_ids.setdefault(msg_id, seq)
-                self._recent.append(item)
+    def _open_index(self) -> sqlite3.Connection:
+        index = sqlite3.connect(self._index_path)
+        index.row_factory = sqlite3.Row
+        index.execute("PRAGMA secure_delete = ON")
+        return index
+
+    @staticmethod
+    def _parse_line(line: bytes) -> dict[str, Any] | None:
+        try:
+            item = json.loads(line.decode("utf-8").strip())
+        except ValueError:
+            return None
+        return item if isinstance(item, dict) else None
+
+    def _load_recent(self, index: sqlite3.Connection) -> None:
+        offsets = index.execute(
+            "SELECT offset FROM log_entries ORDER BY offset DESC LIMIT ?", (self._max_recent,)
+        ).fetchall()
+        self._recent.clear()
+        if offsets:
+            with self.log_path.open("rb") as handle:
+                for (offset,) in reversed(offsets):
+                    handle.seek(offset)
+                    item = self._parse_line(handle.readline())
+                    if item is not None:
+                        self._recent.append(item)
+
+    @staticmethod
+    def _write_checkpoint(
+        index: sqlite3.Connection, device: int, inode: int, size: int, high_seq: int
+    ) -> None:
+        index.execute(
+            "UPDATE log_checkpoint SET device=?, inode=?, size=?, high_seq=?, discard_on_replace=1",
+            (device, inode, size, str(high_seq)),
+        )
+
+    def _refresh_index(self, index: sqlite3.Connection) -> bool:
+        old_dev, old_inode, old_size, stored_seq, discard = index.execute(
+            "SELECT device, inode, size, high_seq, discard_on_replace FROM log_checkpoint"
+        ).fetchone()
+        high_seq = int(stored_seq)
+        self._next_seq = max(self._next_seq, high_seq)
+        try:
+            stat = self.log_path.stat()
+        except FileNotFoundError:
+            device = inode = size = 0
+        else:
+            device, inode, size = stat.st_dev, stat.st_ino, stat.st_size
+        if (device, inode, size) == (old_dev, old_inode, old_size):
+            if not discard:
+                # An interrupted compaction never replaced this file.
+                with index:
+                    self._write_checkpoint(index, device, inode, size, high_seq)
+            return False
+
+        replaced = (device, inode) != (old_dev, old_inode)
+        truncated = not replaced and size < old_size
+        start = 0 if replaced or truncated else old_size
+        with index:
+            if replaced or truncated:
+                index.execute("DELETE FROM log_entries")
+            if truncated or (replaced and discard):
+                index.execute("DELETE FROM pending_ingest")
+            if inode:
+                with self.log_path.open("rb") as handle:
+                    handle.seek(start)
+                    while (offset := handle.tell()) < size:
+                        line = handle.readline()
+                        item = self._parse_line(line)
+                        if item is None:
+                            if not line.endswith(b"\n"):
+                                # Drop a torn append so later callbacks and backups stay readable.
+                                os.truncate(self.log_path, offset)
+                                size = offset
+                            continue
+                        seq = item.get("seq")
+                        msg_id = item.get("msg_id")
+                        if type(seq) is int:
+                            high_seq = max(high_seq, seq)
+                            seq_text = str(seq)
+                        else:
+                            seq_text = None
+                        msg_key = (
+                            msg_id.encode("utf-8", "surrogatepass")
+                            if seq_text is not None and isinstance(msg_id, str) and msg_id else None
+                        )
+                        index.execute("INSERT INTO log_entries VALUES (?, ?, ?)", (offset, seq_text, msg_key))
+            self._write_checkpoint(index, device, inode, size, high_seq)
+            index.execute(
+                """
+                DELETE FROM pending_ingest WHERE NOT EXISTS (
+                    SELECT 1 FROM log_entries WHERE log_entries.seq = pending_ingest.seq
+                )
+                """
+            )
+        self._next_seq = max(self._next_seq, high_seq)
+        self._load_recent(index)
+        return True
 
     def _ensure_secure_parent(self) -> None:
         parent = self.log_path.parent
@@ -663,8 +784,22 @@ class RelayEventStore:
             parent.mkdir(parents=True, exist_ok=True)
             os.chmod(parent, 0o700)
 
+    def _fsync_log_parent(self) -> None:
+        fd = os.open(self.log_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     def record_event(self, payload: dict[str, Any], *, client_ip: str) -> tuple[bool, int]:
         """Persist a forwarded callback once per non-empty MsgId and return (duplicate, seq)."""
+        with self._lock, closing(self._open_index()) as index:
+            return self._record_event(index, payload, client_ip, None)
+
+    def _record_event(
+        self, index: sqlite3.Connection, payload: dict[str, Any], client_ip: str, maintenance_epoch: int | None
+    ) -> tuple[bool, int]:
+        self._refresh_index(index)
         raw_msg_id = payload.get("msg_id")
         if isinstance(raw_msg_id, str):
             msg_id = raw_msg_id
@@ -672,54 +807,124 @@ class RelayEventStore:
             msg_id = str(raw_msg_id)
         else:
             msg_id = ""
-        with self._lock:
-            if msg_id and msg_id in self._seen_msg_ids:
-                return True, self._seen_msg_ids[msg_id]
+        msg_key = msg_id.encode("utf-8", "surrogatepass") if msg_id else None
+        if msg_key:
+            duplicate = index.execute(
+                "SELECT seq FROM log_entries WHERE msg_id=? ORDER BY offset LIMIT 1", (msg_key,)
+            ).fetchone()
+            if duplicate is not None:
+                return True, int(duplicate[0])
 
-            seq = self._next_seq + 1
-            record = {
-                "seq": seq,
-                "relay_received_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "client_ip": client_ip,
-                "schema_version": payload.get("schema_version"),
-                "transport": payload.get("transport") if isinstance(payload.get("transport"), str) else "",
-                "received_at_utc": (
-                    payload.get("received_at_utc") if isinstance(payload.get("received_at_utc"), str) else ""
-                ),
-                "content_type": (
-                    payload.get("content_type") if isinstance(payload.get("content_type"), str) else ""
-                ),
-                "msg_type": payload.get("msg_type") if isinstance(payload.get("msg_type"), str) else "",
-                "msg_id": msg_id or None,
-                "from_user": payload.get("from_user") if isinstance(payload.get("from_user"), str) else "",
-                "to_user": payload.get("to_user") if isinstance(payload.get("to_user"), str) else "",
-                "create_time": (
-                    payload.get("create_time") if isinstance(payload.get("create_time"), str) else ""
-                ),
-                "content": payload.get("content") if isinstance(payload.get("content"), str) else "",
-                "event": payload.get("event") if isinstance(payload.get("event"), str) else "",
-                "wx_headers": payload.get("wx_headers") if isinstance(payload.get("wx_headers"), dict) else {},
-                "raw_body": payload.get("raw_body") if isinstance(payload.get("raw_body"), str) else "",
-            }
-
-            self._ensure_secure_parent()
-            fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        seq = self._next_seq + 1
+        seq_text = str(seq)
+        received = datetime.now(timezone.utc)
+        record = {
+            "seq": seq,
+            "relay_received_at_utc": received.isoformat(timespec="seconds"),
+            "client_ip": client_ip,
+            "schema_version": payload.get("schema_version"),
+            "transport": payload.get("transport") if isinstance(payload.get("transport"), str) else "",
+            "received_at_utc": (
+                payload.get("received_at_utc") if isinstance(payload.get("received_at_utc"), str) else ""
+            ),
+            "content_type": (
+                payload.get("content_type") if isinstance(payload.get("content_type"), str) else ""
+            ),
+            "msg_type": payload.get("msg_type") if isinstance(payload.get("msg_type"), str) else "",
+            "msg_id": msg_id or None,
+            "from_user": payload.get("from_user") if isinstance(payload.get("from_user"), str) else "",
+            "to_user": payload.get("to_user") if isinstance(payload.get("to_user"), str) else "",
+            "create_time": payload.get("create_time") if isinstance(payload.get("create_time"), str) else "",
+            "content": payload.get("content") if isinstance(payload.get("content"), str) else "",
+            "event": payload.get("event") if isinstance(payload.get("event"), str) else "",
+            "wx_headers": payload.get("wx_headers") if isinstance(payload.get("wx_headers"), dict) else {},
+            "raw_body": payload.get("raw_body") if isinstance(payload.get("raw_body"), str) else "",
+        }
+        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        fd = os.open(self.log_path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            stat = os.fstat(fd)
+            size = stat.st_size
+            if maintenance_epoch is not None:
+                # Persist the source identity and full callback before appending to the log.
+                with index:
+                    if not size:
+                        self._write_checkpoint(index, stat.st_dev, stat.st_ino, size, self._next_seq)
+                    index.execute(
+                        "INSERT OR REPLACE INTO pending_ingest VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            seq_text, json.dumps(payload, separators=(",", ":")), client_ip,
+                            received.timestamp(), maintenance_epoch, uuid.uuid4().hex,
+                        ),
+                    )
+            prefix = b"\n" if size and os.pread(fd, 1, size - 1) != b"\n" else b""
             try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "a", encoding="utf-8") as handle:
-                    fd = -1
-                    handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            finally:
-                if fd >= 0:
-                    os.close(fd)
+                if os.write(fd, prefix + line) != len(prefix) + len(line):
+                    raise OSError("incomplete relay log write")
+                os.fsync(fd)
+                if not size:
+                    self._fsync_log_parent()
+            except OSError:
+                os.ftruncate(fd, size)
+                raise
+        finally:
+            os.close(fd)
 
-            self._next_seq = seq
-            if msg_id:
-                self._seen_msg_ids[msg_id] = seq
-            self._recent.append(record)
-            return False, seq
+        with index:
+            offset = size + len(prefix)
+            index.execute("INSERT INTO log_entries VALUES (?, ?, ?)", (offset, seq_text, msg_key))
+            self._write_checkpoint(index, stat.st_dev, stat.st_ino, offset + len(line), seq)
+            if maintenance_epoch is None:
+                index.execute("DELETE FROM pending_ingest WHERE seq=?", (seq_text,))
+        self._next_seq = seq
+        self._recent.append(record)
+        return False, seq
+
+    def record_and_ingest(
+        self, pipeline: SupportPipeline, payload: dict[str, Any], *, client_ip: str
+    ) -> tuple[bool, int, IngestResult | None, dict[str, Any]]:
+        with self._lock, closing(self._open_index()) as index:
+            duplicate, seq = self._record_event(index, payload, client_ip, pipeline.store.maintenance_epoch)
+            pending = index.execute("SELECT * FROM pending_ingest WHERE seq=?", (str(seq),)).fetchone()
+            if pending is None:
+                return duplicate, seq, None, payload
+            original = json.loads(pending["payload"]) if duplicate else payload
+            result = self._ingest_pending(index, pipeline, pending, original)
+            return duplicate, seq, result, original
+
+    @staticmethod
+    def _ingest_pending(
+        index: sqlite3.Connection, pipeline: SupportPipeline, pending: sqlite3.Row, payload: dict[str, Any]
+    ) -> IngestResult | None:
+        store = pipeline.store
+        # Check the generation under the same lock as the business write.
+        with store._lock:
+            result = None
+            if pending["maintenance_epoch"] == store.maintenance_epoch:
+                result = pipeline.ingest_sync(
+                    payload, client_ip=pending["client_ip"], received_at_epoch=pending["received_at_epoch"],
+                    relay_id=pending["relay_id"],
+                )
+        with index:
+            index.execute("DELETE FROM pending_ingest WHERE seq=?", (pending["seq"],))
+        return result
+
+    def recover_pending(self, pipeline: SupportPipeline) -> None:
+        """Import only committed JSONL records from the current history generation."""
+        with self._lock, closing(self._open_index()) as index:
+            with index:
+                index.execute(
+                    """
+                    DELETE FROM pending_ingest
+                    WHERE maintenance_epoch != ? OR NOT EXISTS (
+                        SELECT 1 FROM log_entries WHERE log_entries.seq = pending_ingest.seq
+                    )
+                    """,
+                    (pipeline.store.maintenance_epoch,),
+                )
+            while pending := index.execute("SELECT * FROM pending_ingest ORDER BY rowid LIMIT 1").fetchone():
+                self._ingest_pending(index, pipeline, pending, json.loads(pending["payload"]))
 
     def recent_events(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """Return up to `limit` newest stored events."""
@@ -730,29 +935,17 @@ class RelayEventStore:
         return items[:bounded]
 
     def get_event(self, seq: int) -> dict[str, Any] | None:
-        """Return the stored event matching `seq`, scanning disk if evicted from cache."""
-        with self._lock:
-            for item in self._recent:
-                if item.get("seq") == seq:
-                    return dict(item)
-            log_path = self.log_path
-        if not log_path.exists():
-            return None
-        try:
-            with log_path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    try:
-                        item = json.loads(stripped)
-                    except ValueError:
-                        continue
-                    if isinstance(item, dict) and item.get("seq") == seq:
-                        return item
-        except FileNotFoundError:
-            return None
-        return None
+        """Read the record at its indexed offset under the same lock as clear and restore."""
+        with self._lock, closing(self._open_index()) as index:
+            self._refresh_index(index)
+            row = index.execute(
+                "SELECT offset FROM log_entries WHERE seq=? ORDER BY offset LIMIT 1", (str(seq),)
+            ).fetchone()
+            if row is None:
+                return None
+            with self.log_path.open("rb") as handle:
+                handle.seek(row["offset"])
+                return self._parse_line(handle.readline())
 
     def purge_expired(
         self, retention_seconds: float, *, now_epoch: float | None = None
@@ -762,51 +955,24 @@ class RelayEventStore:
             return 0
         now_val = time.time() if now_epoch is None else float(now_epoch)
         cutoff = now_val - float(retention_seconds)
-        with self._lock:
+        with self._lock, closing(self._open_index()) as index:
+            self._refresh_index(index)
             if not self.log_path.exists():
                 return 0
-            kept_items: list[dict[str, Any]] = []
             kept_lines: list[str] = []
             purged = 0
-            with self.log_path.open("r", encoding="utf-8") as handle:
+            with self.log_path.open("rb") as handle:
                 for line in handle:
-                    stripped = line.strip()
-                    if not stripped:
+                    item = self._parse_line(line)
+                    if item is None:
                         continue
-                    try:
-                        item = json.loads(stripped)
-                    except ValueError:
-                        continue
-                    if not isinstance(item, dict):
-                        continue
-                    seq = item.get("seq")
-                    if type(seq) is int and seq > self._next_seq:
-                        self._next_seq = seq
                     ts = _record_timestamp_epoch(item)
                     if ts is not None and ts < cutoff:
                         purged += 1
                         continue
-                    kept_items.append(item)
-                    kept_lines.append(stripped)
-
-            if purged == 0:
-                return 0
-
-            _atomic_write_text(
-                self.log_path,
-                "".join(f"{kept_line}\n" for kept_line in kept_lines),
-                mode=0o600,
-                dir_mode=0o700,
-            )
-
-            new_seen: dict[str, int] = {}
-            for item in kept_items:
-                seq = item.get("seq")
-                msg_id = item.get("msg_id")
-                if isinstance(msg_id, str) and msg_id and type(seq) is int:
-                    new_seen.setdefault(msg_id, seq)
-            self._seen_msg_ids = new_seen
-            self._recent = deque(kept_items, maxlen=self._max_recent)
+                    kept_lines.append(line.decode("utf-8").strip() + "\n")
+            if purged:
+                self._replace_log(index, "".join(kept_lines), discard_pending=False)
             return purged
 
     def snapshot_bytes(self) -> bytes | None:
@@ -816,42 +982,36 @@ class RelayEventStore:
                 return None
             return self.log_path.read_bytes()
 
+    def _replace_log(self, index: sqlite3.Connection, text: str, *, discard_pending: bool) -> None:
+        # Only an intentional compaction may carry pending entries onto a replacement file.
+        with index:
+            index.execute("UPDATE log_checkpoint SET discard_on_replace=?", (discard_pending,))
+        try:
+            _atomic_write_text(self.log_path, text, mode=0o600, dir_mode=0o700)
+        except OSError:
+            if not discard_pending:
+                with index:
+                    index.execute("UPDATE log_checkpoint SET discard_on_replace=1")
+            raise
+        self._fsync_log_parent()
+        self._refresh_index(index)
+
     def clear_all(self) -> int:
-        """Atomically empty the JSONL relay log and in-memory dedup cache while keeping seq monotonic."""
-        with self._lock:
-            cleared = 0
+        """Atomically empty the JSONL relay log and pending imports while keeping seq monotonic."""
+        with self._lock, closing(self._open_index()) as index:
+            self._refresh_index(index)
+            cleared = index.execute("SELECT COUNT(*) FROM log_entries").fetchone()[0]
             if self.log_path.exists():
-                with self.log_path.open("r", encoding="utf-8") as handle:
-                    for line in handle:
-                        stripped = line.strip()
-                        if not stripped:
-                            continue
-                        try:
-                            item = json.loads(stripped)
-                        except ValueError:
-                            continue
-                        if not isinstance(item, dict):
-                            continue
-                        seq = item.get("seq")
-                        if type(seq) is int and seq > self._next_seq:
-                            self._next_seq = seq
-                        cleared += 1
-                _atomic_write_text(self.log_path, "", mode=0o600, dir_mode=0o700)
-            else:
-                cleared = len(self._recent)
-            self._seen_msg_ids.clear()
-            self._recent.clear()
+                self._replace_log(index, "", discard_pending=True)
             return cleared
 
     def restore_bytes(self, raw_bytes: bytes) -> int:
-        """Atomically replace relay JSONL log from backup bytes while keeping seq monotonic."""
+        """Replace the relay log with archived history without queueing it for import."""
         try:
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("invalid_relay_log_encoding") from exc
-        restored_items: list[dict[str, Any]] = []
         restored_lines: list[str] = []
-        max_seq = 0
         for line in text.split("\n"):
             stripped = line.strip()
             if not stripped:
@@ -862,30 +1022,12 @@ class RelayEventStore:
                 raise ValueError("invalid_relay_log_json") from exc
             if not isinstance(item, dict):
                 raise ValueError("invalid_relay_log_json")
-            seq = item.get("seq")
-            if type(seq) is int and seq > max_seq:
-                max_seq = seq
-            restored_items.append(item)
-            restored_lines.append(stripped)
+            restored_lines.append(stripped + "\n")
 
-        with self._lock:
-            _atomic_write_text(
-                self.log_path,
-                "".join(f"{line}\n" for line in restored_lines),
-                mode=0o600,
-                dir_mode=0o700,
-            )
-            if max_seq > self._next_seq:
-                self._next_seq = max_seq
-            new_seen: dict[str, int] = {}
-            for item in restored_items:
-                seq = item.get("seq")
-                msg_id = item.get("msg_id")
-                if isinstance(msg_id, str) and msg_id and type(seq) is int:
-                    new_seen.setdefault(msg_id, seq)
-            self._seen_msg_ids = new_seen
-            self._recent = deque(restored_items, maxlen=self._max_recent)
-            return len(restored_items)
+        with self._lock, closing(self._open_index()) as index:
+            self._refresh_index(index)
+            self._replace_log(index, "".join(restored_lines), discard_pending=True)
+            return len(restored_lines)
 
 
 def _effective_ingest_token() -> str:
@@ -1095,7 +1237,8 @@ async def _lifespan(application: FastAPI):
     pipeline: SupportPipeline | None = None
     service_monitor: ServiceMonitor | None = None
     try:
-        application.state.relay_store = RelayEventStore(_LOG_PATH)
+        relay_store = await asyncio.to_thread(RelayEventStore, _LOG_PATH)
+        application.state.relay_store = relay_store
         db_path = (
             Path(_SUPPORT_DB_PATH_RAW)
             if _SUPPORT_DB_PATH_RAW
@@ -1388,6 +1531,7 @@ async def _lifespan(application: FastAPI):
             enabled=_SUPPORT_MONITOR_ENABLED,
         )
         application.state.service_monitor = service_monitor
+        await asyncio.to_thread(relay_store.recover_pending, pipeline)
         await pipeline.start()
         await service_monitor.start()
         effective_allowlist_count = len(
@@ -1588,14 +1732,31 @@ async def receive_forwarded_wechat(
 
     client_ip = request.client.host if request.client else ""
     store = _get_store(request.app)
-    duplicate, relay_seq = await asyncio.to_thread(store.record_event, payload, client_ip=client_ip)
     pipeline = _get_support_pipeline(request.app)
     support_store_ref = pipeline.store if pipeline is not None else None
-    ingest_result = None
-    if pipeline is not None:
-        ingest_result = await asyncio.to_thread(pipeline.ingest_sync, payload, client_ip=client_ip)
-        background_tasks.add_task(pipeline.process_ingest_side_effects, ingest_result, payload)
-    log_seq = ingest_result.seq if ingest_result is not None else relay_seq
+    if pipeline is None:
+        duplicate, relay_seq = await asyncio.to_thread(store.record_event, payload, client_ip=client_ip)
+        log_seq = relay_seq
+    else:
+        duplicate, relay_seq, ingest_result, original = await asyncio.to_thread(
+            store.record_and_ingest, pipeline, payload, client_ip=client_ip
+        )
+        log_seq = relay_seq
+        if ingest_result is not None:
+            log_seq = ingest_result.seq
+            background_tasks.add_task(pipeline.process_ingest_side_effects, ingest_result, original)
+        elif duplicate:
+            existing = await asyncio.to_thread(pipeline.store.find_inbound_message, payload)
+            if existing is not None:
+                log_seq = existing["seq"]
+                log_debug(
+                    "filter", "filter.duplicate", f"检测到重复消息并跳过处理（seq={log_seq}）",
+                    flow_stage="入站 → 重复消息去重", seq=log_seq,
+                    batch_id=existing["batch_id"], case_id=existing["staff_case_id"],
+                    detail={"category": existing["filter_category"], "reason": existing["filter_reason"],
+                            "reader_hash": mask_reader_id(existing["reader_id"])},
+                    store=support_store_ref,
+                )
 
     wx_headers = payload.get("wx_headers")
     wx_source = ""

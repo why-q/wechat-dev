@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -175,6 +175,7 @@ class IngestResult:
     pending_media_wechat_id: str = ""
     pending_media_pic_url: str = ""
     maintenance_epoch: int = 0
+    pending_direct_reply: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -520,7 +521,15 @@ CREATE TABLE IF NOT EXISTS outbound_replies (
     created_at_epoch REAL NOT NULL,
     created_at_utc TEXT NOT NULL,
     msg_type TEXT NOT NULL DEFAULT 'text',
-    attachment_id INTEGER
+    attachment_id INTEGER,
+    outbox_run_id INTEGER,
+    outbox_event_seq INTEGER,
+    outbox_epoch INTEGER,
+    outbox_case_context TEXT NOT NULL DEFAULT '',
+    outbox_case_id INTEGER,
+    outbox_expected_department TEXT,
+    outbox_operator TEXT NOT NULL DEFAULT '',
+    outbox_clear_ignored_seq INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS media_attachments (
@@ -545,8 +554,19 @@ CREATE TABLE IF NOT EXISTS media_attachments (
     expires_at_epoch REAL
 );
 
+CREATE TABLE IF NOT EXISTS pending_inbound_work (
+    event_seq INTEGER PRIMARY KEY REFERENCES inbound_events(seq) ON DELETE CASCADE,
+    reply_kind TEXT NOT NULL,
+    reply_ref_id INTEGER,
+    attachment_id INTEGER REFERENCES media_attachments(attachment_id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_media_attachments_event_seq
     ON media_attachments(event_seq);
+
+CREATE INDEX IF NOT EXISTS idx_media_attachments_pending_inbound
+    ON media_attachments(event_seq)
+    WHERE direction = 'inbound' AND fetch_status = 'pending';
 
 CREATE INDEX IF NOT EXISTS idx_media_attachments_batch_id
     ON media_attachments(batch_id);

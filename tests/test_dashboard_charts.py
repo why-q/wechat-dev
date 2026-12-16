@@ -368,6 +368,20 @@ class DashboardChartsTests(unittest.TestCase):
         self.assertIn("暂无记录", empty_out)
         _assert_no_bad_numbers(self, empty_out)
 
+    def test_reply_outcomes_show_unconfirmed_and_use_only_confirmed_rates(self):
+        counts = {"sent": 3, "failed": 1, "unknown": 2, "shadow": 4, "pending": 5, "sending": 6, "cancelled": 7}
+        html_out = render_admin_overview({"replies_today": counts}, reply_mode_text="")
+        self.assertIn("实发 3 条", html_out)
+        self.assertIn("发送成功率 75.0% · 失败率 25.0%", html_out)
+        self.assertIn("今日28条回复记录", html_out)
+        for label in ("发送结果未确认2条", "待发送5条", "发送中6条", "已取消7条"):
+            self.assertIn(label, html_out)
+
+        unconfirmed = render_admin_overview({"replies_today": {"unknown": 2}}, reply_mode_text="")
+        self.assertIn("实发 0 条", unconfirmed)
+        self.assertIn("暂无已确认的发送结果", unconfirmed)
+        self.assertNotIn("发送成功率", unconfirmed)
+
     def test_xss_escaping_across_all_chart_primitives(self):
         payload = '"><script>alert(1)</script>'
         donut_out = render_donut(

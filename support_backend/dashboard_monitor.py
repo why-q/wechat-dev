@@ -1105,13 +1105,14 @@ def _render_kpi_strip(payload: Mapping[str, Any], services: Sequence[Mapping[str
     rt = payload.get("runtime_errors_24h")
     rt_map = rt if isinstance(rt, Mapping) else {}
     outbound_failed = max(0, _safe_int(rt_map.get("outbound_failed_24h"), 0) or 0)
+    outbound_unknown = max(0, _safe_int(rt_map.get("outbound_unknown_24h"), 0) or 0)
     triage_fallback = max(0, _safe_int(rt_map.get("triage_infra_fallback_24h"), 0) or 0)
     decision_errors = max(0, _safe_int(rt_map.get("decision_errors_24h"), 0) or 0)
     total_rt_errors = max(
         0,
         _safe_int(
             rt_map.get("total_runtime_errors_24h"),
-            outbound_failed + triage_fallback + decision_errors,
+            outbound_failed + outbound_unknown + triage_fallback + decision_errors,
         )
         or 0,
     )
@@ -1127,6 +1128,8 @@ def _render_kpi_strip(payload: Mapping[str, Any], services: Sequence[Mapping[str
             rt_val_cls += " kpi-value--warn"
 
     rt_sub = f"出站失败 {outbound_failed} · 路由降级 {triage_fallback} · 决策报错 {decision_errors}"
+    if outbound_unknown:
+        rt_sub += f" · 出站未确认 {outbound_unknown}（请核对微信端）"
 
     return (
         '<section class="kpi-strip" aria-label="关键运行指标">'

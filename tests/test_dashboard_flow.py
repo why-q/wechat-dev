@@ -565,7 +565,7 @@ function createEnv(opts) {
 
   const panel = reg('section', 'flow-radar-panel', 'panel flow-panel');
   panel.setAttribute('data-feed-url', '/dashboard/flow/feed');
-  panel.setAttribute('data-seed', JSON.stringify(SEED));
+  panel.setAttribute('data-seed', JSON.stringify(opts.seed || SEED));
   panel._rect = opts.panelRect || { top: -360, bottom: 260, height: 620 };
 
   const stageWrap = reg('div', 'flow-stage-wrap', 'flow-stage-wrap');
@@ -718,7 +718,7 @@ function createEnv(opts) {
       return Promise.resolve({
         ok: true,
         status: 200,
-        json() { return Promise.resolve(POLL_DATA); },
+        json() { return Promise.resolve(opts.pollData || POLL_DATA); },
       });
     },
   };
@@ -948,6 +948,24 @@ async function runAll() {
     env.filterClear.click();
     assert.strictEqual(env.panel.scrollCalls.length, 0);
   }
+
+  // An in-place delivery update must refresh the selected detail without a new flight.
+  {
+    const sending = {...SEED.items[0], outbound_status: 'sending', outbound_label: '发送中', outbound_cls: 'ochre'};
+    const unknown = {...sending, outbound_status: 'unknown', outbound_label: '发送结果未确认'};
+    const env = createEnv({
+      panelRect: { top: 20, bottom: 640, height: 620 },
+      stageRect: { top: 80, bottom: 500, height: 420 },
+      viewportHeight: 900,
+      seed: {...SEED, items: [sending]},
+      pollData: {...SEED, items: [unknown]},
+    });
+    assert(env.detailCard.textContent.includes('发送中'));
+    env.intervals[0].fn();
+    await new Promise((r) => setImmediate(r));
+    assert(env.stripList.textContent.includes('发送结果未确认'));
+    assert(env.detailCard.textContent.includes('发送结果未确认'));
+  }
 }
 
 runAll().catch((err) => {
@@ -1127,6 +1145,50 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
             )
         )
         self.assertEqual(empty_delta["items"], [])
+
+    def test_explicit_handoff_shows_its_unconfirmed_ack_without_assigning_it_to_followup(self) -> None:
+        first = self.store.ingest_event(
+            {"to_user": "gh_acc", "from_user": "o_reader", "msg_type": "text", "msg_id": "ask-staff", "content": "人工"},
+            classify_message("text", "人工"),
+        )
+        followup = self.store.ingest_event(
+            {"to_user": "gh_acc", "from_user": "o_reader", "msg_type": "text", "msg_id": "add-detail", "content": "借阅记录有误"},
+            classify_message("text", "借阅记录有误"),
+        )
+        self.store.record_outbound_reply(
+            account_id="gh_acc", reader_id="o_reader", trigger_kind="fallback_staff",
+            trigger_ref_id=first.staff_case_id, content="已转人工", delivery_mode="direct_https", status="unknown",
+        )
+        flights = build_flow_feed_payload(self.store.list_flow_events())["items"]
+        by_seq = {item["seq"]: item for item in flights}
+        self.assertEqual(by_seq[first.seq]["gate_id"], "gate_staff")
+        self.assertEqual(by_seq[first.seq]["outbound_label"], "发送结果未确认")
+        self.assertEqual(by_seq[followup.seq]["gate_id"], "gate_staff")
+        self.assertEqual(by_seq[followup.seq]["outbound_status"], "")
+
+    def test_flow_uses_linked_outbound_status_for_the_current_triage_run(self) -> None:
+        event = self.store.ingest_event(
+            {"to_user": "gh_acc", "from_user": "o_reader", "msg_type": "text", "msg_id": "outbox-1", "content": "怎样预约研讨室"},
+            FilterDecision(category="question", reason="valid_text", normalized_text="怎样预约研讨室"),
+        )
+        assert event.batch is not None
+        batch_id = event.batch.batch_id
+        self.store.flush_batch(batch_id)
+        self.store.record_triage_run(
+            batch_id=batch_id, account_id="gh_acc", reader_id="o_reader", generation=1,
+            clarified_already=False, stage_path="tier2_short", reply_preview="可在线预约",
+            outbound=("tier2_short", batch_id, event.seq),
+        )
+        # A legacy row sharing the trigger must not replace this run's own delivery status.
+        self.store.record_outbound_reply(
+            account_id="gh_acc", reader_id="o_reader", trigger_kind="tier2_short", trigger_ref_id=batch_id,
+            content="旧回复", delivery_mode="direct_https", status="sent",
+        )
+
+        initial = build_flow_feed_payload(self.store.list_flow_events())["items"][0]
+        self.assertEqual(initial["outbound_status"], "pending")
+        self.assertEqual(initial["outbound_label"], "待发送")
+        self.assertEqual(initial["reply_text"], "可在线预约")
 
     def test_standalone_flow_tab_accessible_to_both_librarian_and_admin(self) -> None:
         self.store.ingest_event(

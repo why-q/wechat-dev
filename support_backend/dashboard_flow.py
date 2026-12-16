@@ -617,6 +617,10 @@ _OUTBOUND_STATUS_ZH: Final[dict[str, tuple[str, str]]] = {
     "sent": ("微信实发", "good"),
     "shadow": ("影子留存", "ochre"),
     "failed": ("发送失败", "urgent"),
+    "pending": ("待发送", "ochre"),
+    "sending": ("发送中", "ochre"),
+    "unknown": ("发送结果未确认", "ochre"),
+    "cancelled": ("已取消", "muted"),
 }
 
 _CASE_KIND_ZH: Final[dict[str, str]] = {
@@ -1233,6 +1237,8 @@ def _render_flight_strip_rows(flights: Sequence[Mapping[str, Any]]) -> str:
         severity = str(item.get("severity") or "muted")
         if severity not in ("good", "ochre", "urgent", "muted"):
             severity = "muted"
+        if item.get("outbound_status") in ("failed", "unknown"):
+            stage_label, severity = _OUTBOUND_STATUS_ZH[str(item["outbound_status"])]
         gate_id = str(item.get("gate_id") or "")
         status = str(item.get("status") or "landed")
         cls_parts = ["flow-strip-item"]
@@ -2203,6 +2209,7 @@ FLOW_SCRIPT: Final[str] = (
     "var activeFlights=[];"
     "var pulses=[];"
     "var liveOn=true,inFlightPoll=false,selectedNode='',selectedSeq=null,currentDetailItem=null;"
+    "var polls=0;"
     "var speedMult=readSavedSpeed(),lastTickNow=0;"
     "var pathCache=Object.create(null),nodePos=Object.create(null),edgeMeta=Object.create(null);"
     "[].slice.call(svg.querySelectorAll('.flow-corridor')).forEach(function(g){"
@@ -2584,7 +2591,9 @@ FLOW_SCRIPT: Final[str] = (
     "summary.appendChild(mk('time','flow-strip-time',it.time_hms||'--:--:--'));"
     "summary.appendChild(mk('span','flow-strip-msg',it.excerpt||it.message_text||''));"
     "var sev=it.severity||'muted';if(sev!=='good'&&sev!=='ochre'&&sev!=='urgent')sev='muted';"
-    "var stWrap=mk('span','flow-strip-stage');stWrap.appendChild(mk('span','badge '+sev,it.stage_label||''));summary.appendChild(stWrap);"
+    "var stageLabel=it.stage_label||'';"
+    "if(it.outbound_status==='failed'||it.outbound_status==='unknown'){sev=it.outbound_cls;stageLabel=it.outbound_label;}"
+    "var stWrap=mk('span','flow-strip-stage');stWrap.appendChild(mk('span','badge '+sev,stageLabel));summary.appendChild(stWrap);"
     "summary.addEventListener('click',function(){focusAndReplay(it);});"
     "li.appendChild(summary);stripList.appendChild(li);"
     "});"
@@ -2612,7 +2621,13 @@ FLOW_SCRIPT: Final[str] = (
     "function pollFeed(){"
     "if(!liveOn||inFlightPoll||document.hidden||!document.getElementById('flow-radar-panel'))return;"
     "inFlightPoll=true;"
-    "var url=feedUrl+'?after_seq='+encodeURIComponent(String(latestSeq))+'&after_run_id='+encodeURIComponent(String(latestRunId))+'&limit=20';"
+    # Outbound rows can change without advancing either feed cursor.
+    "var refreshOutbound=++polls%4===0||flightOrder.some(function(seq,idx){"
+    "if(idx>=20)return false;"
+    "var status=flightsBySeq[String(seq)].outbound_status;return status==='pending'||status==='sending';"
+    "});"
+    "var url=feedUrl+'?limit=20';"
+    "if(!refreshOutbound)url+='&after_seq='+encodeURIComponent(String(latestSeq))+'&after_run_id='+encodeURIComponent(String(latestRunId));"
     "fetch(url,{credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}})"
     ".then(function(r){if(!r.ok)throw new Error('http '+r.status);return r.json();})"
     ".then(function(data){"
@@ -2622,6 +2637,19 @@ FLOW_SCRIPT: Final[str] = (
     "if(Number(data.latest_run_id||0)>latestRunId)latestRunId=Number(data.latest_run_id);"
     "updateCountsUI(data.counts,data.active_batches);"
     "var arrived=data.items||[];"
+    "if(refreshOutbound&&arrived.length){"
+    "var outboundChanged=false;"
+    "arrived=arrived.reverse().filter(function(it){"
+    "var prev=flightsBySeq[String(it.seq)];"
+    "if(!prev||prev.run_id!==it.run_id||prev.stage_label!==it.stage_label||prev.gate_id!==it.gate_id)return true;"
+    "if(prev.outbound_status!==it.outbound_status){"
+    "upsertFlight(it);outboundChanged=true;"
+    "if(currentDetailItem&&currentDetailItem.seq===it.seq)renderDetail(it);"
+    "}"
+    "return false;"
+    "});"
+    "if(outboundChanged&&!arrived.length)renderStrip();"
+    "}"
     "if(arrived.length){"
     "var gap=Math.max(160,Math.round(380/speedMult));"
     "arrived.forEach(function(it,idx){"

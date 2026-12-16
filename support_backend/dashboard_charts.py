@@ -17,6 +17,7 @@ from .shared import escape_html
 _SAFE_BADGE_CLASSES = frozenset({"good", "muted", "ochre", "urgent"})
 _ALERT_KIND_DEFAULTS: dict[str, tuple[str, str]] = {
     "reply_failed": ("发信失败", "urgent"),
+    "reply_unknown": ("发送结果未确认", "ochre"),
     "send_failed": ("发信失败", "urgent"),
     "failed": ("发信失败", "urgent"),
     "emergency": ("紧急事件", "urgent"),
@@ -24,6 +25,16 @@ _ALERT_KIND_DEFAULTS: dict[str, tuple[str, str]] = {
     "fallback": ("馆员兜底", "muted"),
     "shadow": ("影子模式", "ochre"),
 }
+
+_REPLY_OUTCOMES = (
+    ("sent", "实际发送", "green"),
+    ("shadow", "影子模式", "slate"),
+    ("failed", "发送失败", "rust"),
+    ("unknown", "发送结果未确认", "ochre"),
+    ("pending", "待发送", "muted"),
+    ("sending", "发送中", "teal"),
+    ("cancelled", "已取消", "ink"),
+)
 
 _escape = escape_html
 
@@ -1245,16 +1256,8 @@ def render_admin_overview(
     inbound_all_total = _nonneg_int(data.get("inbound_all_total", 0))
 
     replies_today = _dict(data, "replies_today")
-    rt_sent = _nonneg_int(replies_today.get("sent", 0))
-    rt_shadow = _nonneg_int(replies_today.get("shadow", 0))
-    rt_failed = _nonneg_int(replies_today.get("failed", 0))
-    rt_total = _nonneg_int(replies_today.get("total", rt_sent + rt_shadow + rt_failed))
-
-    replies_all = _dict(data, "replies_all")
-    ra_sent = _nonneg_int(replies_all.get("sent", 0))
-    ra_shadow = _nonneg_int(replies_all.get("shadow", 0))
-    ra_failed = _nonneg_int(replies_all.get("failed", 0))
-    ra_total = _nonneg_int(replies_all.get("total", ra_sent + ra_shadow + ra_failed))
+    today_counts = {key: _nonneg_int(replies_today.get(key, 0)) for key, _, _ in _REPLY_OUTCOMES}
+    today_total = _nonneg_int(replies_today.get("total", sum(today_counts.values())))
 
     filter_7d = _dict(data, "filter_7d")
     f_question = _nonneg_int(filter_7d.get("question", 0))
@@ -1322,22 +1325,20 @@ def render_admin_overview(
         "</article>"
     )
 
-    # KPI 2: Today replies + micro-bar
-    if rt_total > 0:
-        kpi2_delta = f"{_fmt_pct(float(rt_sent), float(rt_total))} 实发"
-    else:
-        kpi2_delta = f"累计 {_fmt_count(ra_total)}"
+    # KPI 2: Today reply records + micro-bar
+    today_bar = render_micro_bar([(f"c-{color}", today_counts[key]) for key, _, color in _REPLY_OUTCOMES])
     kpi2_html = (
         '<article class="metric">'
         '<div class="metric-top">'
-        '<h2 class="metric-label">今日回复</h2>'
-        f'<span class="metric-delta">{kpi2_delta}</span>'
+        '<h2 class="metric-label">今日回复记录</h2>'
+        f'<span class="metric-delta">实发 {_fmt_count(today_counts["sent"])} 条</span>'
         "</div>"
         '<div class="metric-mid">'
-        f'<p class="metric-value">{_fmt_count(rt_total)}<span class="metric-unit">条</span></p>'
+        f'<p class="metric-value">{_fmt_count(today_total)}<span class="metric-unit">条</span></p>'
         "</div>"
-        f'{render_micro_bar([("c-green", rt_sent), ("c-ochre", rt_shadow), ("c-rust", rt_failed)])}'
-        f'<p class="metric-note"><span>实发 {_fmt_count(rt_sent)}</span> <span>影子 {_fmt_count(rt_shadow)}</span> <span>失败 {_fmt_count(rt_failed)}</span></p>'
+        f"{today_bar}"
+        f'<p class="metric-note"><span>失败 {_fmt_count(today_counts["failed"])}</span> '
+        f'<span>未确认 {_fmt_count(today_counts["unknown"])}</span></p>'
         "</article>"
     )
 
@@ -1413,37 +1414,35 @@ def render_admin_overview(
         "</section>"
     )
 
-    # Row 1 Panel 3: Reply outcomes donut (today if > 0, else all-time fallback with "累计" chip)
-    if rt_total > 0:
+    # Row 1 Panel 3: Reply outcomes donut (today, or all-time when today is empty)
+    if today_total > 0:
         outcome_title = "今日回复结果"
-        outcome_chip = f"{_fmt_count(rt_total)} 条"
-        d_sent, d_shadow, d_failed, d_total = rt_sent, rt_shadow, rt_failed, rt_total
-        d_sub = "今日回复"
-        d_scope = "今日"
+        outcome_chip = f"{_fmt_count(today_total)} 条"
+        outcome_counts, outcome_total = today_counts, today_total
+        d_sub, d_scope = "今日回复", "今日"
     else:
         outcome_title = "回复结果"
         outcome_chip = "累计"
-        d_sent, d_shadow, d_failed, d_total = ra_sent, ra_shadow, ra_failed, ra_total
-        d_sub = "累计回复" if d_total > 0 else "暂无记录"
-        d_scope = "累计"
+        replies_all = _dict(data, "replies_all")
+        outcome_counts = {key: _nonneg_int(replies_all.get(key, 0)) for key, _, _ in _REPLY_OUTCOMES}
+        outcome_total = _nonneg_int(replies_all.get("total", sum(outcome_counts.values())))
+        d_sub, d_scope = ("累计回复" if outcome_total > 0 else "暂无记录"), "累计"
 
-    donut_aria = (
-        f"{d_scope}{_fmt_count(d_total)}条回复结果："
-        f"实际发送{_fmt_count(d_sent)}条占{_fmt_pct(float(d_sent), float(d_total))}，"
-        f"影子模式{_fmt_count(d_shadow)}条占{_fmt_pct(float(d_shadow), float(d_total))}，"
-        f"发送失败{_fmt_count(d_failed)}条占{_fmt_pct(float(d_failed), float(d_total))}"
+    donut_aria = f"{d_scope}{_fmt_count(outcome_total)}条回复记录：" + "，".join(
+        f"{label}{_fmt_count(outcome_counts[key])}条" for key, label, _ in _REPLY_OUTCOMES
     )
     reply_donut = render_donut(
-        [
-            ("实际发送", "c-green", "var(--green)", d_sent),
-            ("影子模式", "c-ochre", "var(--ochre)", d_shadow),
-            ("发送失败", "c-rust", "var(--rust)", d_failed),
-        ],
-        center_num=_fmt_count(d_total),
+        [(label, f"c-{color}", f"var(--{color})", outcome_counts[key]) for key, label, color in _REPLY_OUTCOMES],
+        center_num=_fmt_count(outcome_total),
         center_sub=d_sub,
         aria_label=donut_aria,
-        small=False,
         stack=True,
+    )
+    confirmed = outcome_counts["sent"] + outcome_counts["failed"]
+    outcome_rates = (
+        f'发送成功率 {_fmt_pct(outcome_counts["sent"], confirmed)} · '
+        f'失败率 {_fmt_pct(outcome_counts["failed"], confirmed)}（仅计已确认结果）'
+        if confirmed else "暂无已确认的发送结果"
     )
     panel_outcomes = (
         '<section class="panel panel--span-3" aria-labelledby="outcomes-title">'
@@ -1452,6 +1451,7 @@ def render_admin_overview(
         f'<span class="period-chip">{outcome_chip}</span>'
         "</div>"
         f"{reply_donut}"
+        f'<p class="panel-footnote">{outcome_rates}</p>'
         "</section>"
     )
 

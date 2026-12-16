@@ -519,7 +519,7 @@ class RelayReceiverTests(unittest.TestCase):
         remaining = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([item["seq"] for item in remaining], [2])
         self.assertEqual(store.recent_events(limit=10), [new_rec])
-        self.assertEqual(store._seen_msg_ids, {"new-msg-2": 2})
+        self.assertEqual(store.record_event(new_rec, client_ip="127.0.0.1"), (True, 2))
 
         # Next recorded event advances seq monotonically and can reuse purged msg_id.
         dup, seq = store.record_event(

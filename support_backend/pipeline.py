@@ -442,7 +442,7 @@ class SupportPipeline:
         for batch in pending_immediate:
             self._spawn_immediate_task(batch)
 
-        epoch, pending_inbound = await asyncio.to_thread(self.store.pending_inbound_work)
+        epoch, pending_inbound = await asyncio.to_thread(self.store.recover_pending_inbound_work)
         if pending_inbound:
             recovery = self._loop.create_task(
                 self._recover_pending_inbound_work(pending_inbound, epoch),
@@ -551,7 +551,11 @@ class SupportPipeline:
         return fallback_const
 
     def ingest_sync(
-        self, payload: dict[str, Any], *, client_ip: str = "", received_at_epoch: float | None = None,
+        self,
+        payload: dict[str, Any],
+        *,
+        client_ip: str = "",
+        received_at_epoch: float | None = None,
         relay_id: str = "",
     ) -> IngestResult:
         """Synchronously classify and commit one inbound payload to SQLite."""
@@ -582,8 +586,12 @@ class SupportPipeline:
             rule_catalog=rule_catalog,
         )
         result = self.store.ingest_event(
-            payload, decision, client_ip=client_ip, received_at_epoch=received_at_epoch, relay_id=relay_id,
+            payload,
+            decision,
+            client_ip=client_ip,
+            received_at_epoch=received_at_epoch,
             static_member=reader_id.strip() in self.auto_reply_allowlist,
+            relay_id=relay_id,
         )
         if (
             not result.duplicate

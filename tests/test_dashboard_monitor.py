@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
+import tempfile
 import unittest
 from typing import Any
 
+from support_backend import SupportStore
 from support_backend.dashboard_monitor import (
     MONITOR_EXTRA_CSS,
     MONITOR_SCRIPT,
@@ -421,6 +424,43 @@ class DashboardMonitorRenderTests(unittest.TestCase):
         self.assertIn('class="monitor-log-row" data-abnormal="0"', html_out)
         self.assertIn("HTTP 502", html_out)
         self.assertIn("HTTP_502", html_out)
+
+    def test_unconfirmed_delivery_is_reported_as_an_anomaly_separate_from_failures(self) -> None:
+        now = 1_800_000_000
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SupportStore(Path(temp_dir) / "monitor.sqlite")
+            try:
+                for status, at in (
+                    ("unknown", now), ("failed", now - 86_401), ("unknown", now + 86_400),
+                    ("sent", now), ("shadow", now), ("pending", now), ("sending", now), ("cancelled", now),
+                ):
+                    store.record_outbound_reply(
+                        account_id="gh_acc", reader_id="o_test", trigger_kind="greeting", trigger_ref_id=None,
+                        content="测试回复", delivery_mode="direct_https", status=status, now_epoch=at,
+                    )
+
+                payload = store.dashboard_service_monitor_snapshot([], now_epoch=now)
+                analytics = store.dashboard_admin_analytics(now_epoch=now)
+            finally:
+                store.close()
+
+        self.assertEqual(payload["runtime_errors_24h"]["outbound_failed_24h"], 0)
+        self.assertEqual(payload["runtime_errors_24h"]["outbound_unknown_24h"], 1)
+        self.assertEqual(payload["runtime_errors_24h"]["total_runtime_errors_24h"], 1)
+        self.assertEqual(analytics["replies_today"], {
+            "total": 6, "sent": 1, "failed": 0, "unknown": 1, "shadow": 1,
+            "pending": 1, "sending": 1, "cancelled": 1,
+        })
+        self.assertEqual(analytics["replies_all"]["total"], 8)
+        self.assertEqual(analytics["replies_all"]["unknown"], 2)
+
+        self.assertIn("reply_failed", {alert["kind"] for alert in analytics["recent_alerts"]})
+        unknown_alert = next(alert for alert in analytics["recent_alerts"] if alert["kind"] == "reply_unknown")
+        self.assertEqual(unknown_alert["badge"], "发送结果未确认")
+        html_out = render_admin_monitor_page(payload)
+        self.assertIn('class="kpi-value kpi-value--warn">1</p>', html_out)
+        self.assertIn("出站未确认 1（请核对微信端）", html_out)
+        self.assertIn("出站失败 0", html_out)
 
     def test_empty_payload_and_no_checks_yet(self) -> None:
         html_out = render_admin_monitor_page(

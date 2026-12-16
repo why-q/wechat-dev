@@ -512,10 +512,13 @@ class SupportStore:
         self._campus_reply_parser: Callable[[str, str | None, str], str | None] | None = None
         self._lock = threading.RLock()
         self._wal_perms_checked = False
-        self._maintenance_epoch: int = 0
         self._conn = self._open_connection()
         try:
             self._init_schema()
+            epoch_row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'maintenance_epoch'"
+            ).fetchone()
+            self._maintenance_epoch = int(epoch_row[0]) if epoch_row is not None else 0
             with self._conn:
                 self._apply_history_retention()
             self._enforce_permissions()
@@ -688,6 +691,22 @@ class SupportStore:
                     self._conn.execute(
                         "ALTER TABLE outbound_replies ADD COLUMN attachment_id INTEGER"
                     )
+                for column, definition in (
+                    ("outbox_run_id", "INTEGER"),
+                    ("outbox_event_seq", "INTEGER"),
+                    ("outbox_epoch", "INTEGER"),
+                    ("outbox_case_context", "TEXT NOT NULL DEFAULT ''"),
+                    ("outbox_case_id", "INTEGER"),
+                    ("outbox_expected_department", "TEXT"),
+                    ("outbox_operator", "TEXT NOT NULL DEFAULT ''"),
+                    ("outbox_clear_ignored_seq", "INTEGER"),
+                ):
+                    if column not in outbound_cols:
+                        self._conn.execute(f"ALTER TABLE outbound_replies ADD COLUMN {column} {definition}")
+                self._conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_run_id "
+                    "ON outbound_replies(outbox_run_id) WHERE outbox_run_id IS NOT NULL"
+                )
                 if "learned_rule_id" not in triage_cols:
                     self._conn.execute(
                         "ALTER TABLE triage_runs ADD COLUMN learned_rule_id INTEGER"
@@ -741,29 +760,23 @@ class SupportStore:
                     "SELECT value FROM schema_meta WHERE key = 'daily_inbound_stats_backfilled'"
                 ).fetchone()
                 if backfill_row is None or str(backfill_row["value"]).strip() != "1":
-                    day_totals: dict[str, int] = {}
-                    for erow in self._conn.execute(
-                        """
-                        SELECT received_at_epoch
-                        FROM inbound_events
-                        WHERE LOWER(msg_type) <> 'event' AND event = ''
-                        """
-                    ).fetchall():
-                        day_key = _epoch_to_utc8(float(erow["received_at_epoch"])).strftime("%Y-%m-%d")
-                        day_totals[day_key] = day_totals.get(day_key, 0) + 1
-                    for day_key, cnt in day_totals.items():
-                        self._conn.execute(
-                            """
-                            INSERT INTO daily_inbound_stats(day_utc8, total_count)
-                            VALUES (?, ?)
-                            ON CONFLICT(day_utc8) DO UPDATE SET
-                                total_count = MAX(total_count, excluded.total_count)
-                            """,
-                            (day_key, cnt),
-                        )
+                    self._backfill_daily_inbound_stats()
                     self._conn.execute(
                         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('daily_inbound_stats_backfilled', '1')"
                     )
+
+    def _backfill_daily_inbound_stats(self) -> None:
+        # Older backups can lack daily totals or retain higher counts after a purge.
+        self._conn.execute(
+            """
+            INSERT INTO daily_inbound_stats(day_utc8, total_count)
+            SELECT date(CAST(received_at_epoch AS INTEGER), 'unixepoch', '+8 hours'), COUNT(*)
+            FROM inbound_events
+            WHERE LOWER(msg_type) <> 'event' AND event = ''
+            GROUP BY 1
+            ON CONFLICT(day_utc8) DO UPDATE SET total_count = MAX(total_count, excluded.total_count)
+            """
+        )
 
     def _enforce_permissions(self) -> None:
         wal_seen = True
@@ -837,6 +850,21 @@ class SupportStore:
             transfer_version=int(row["transfer_version"]),
         )
 
+    def find_inbound_message(self, payload: dict[str, Any]) -> sqlite3.Row | None:
+        """Look up an existing WeChat callback for duplicate request tracing."""
+        msg_id = _coerce_msg_id(payload.get("msg_id"))
+        if not msg_id:
+            return None
+        account_id = _coerce_str(payload.get("to_user")).strip() or "default"
+        with self._lock:
+            return self._conn.execute(
+                """
+                SELECT seq, filter_category, filter_reason, batch_id, staff_case_id, reader_id
+                FROM inbound_events WHERE dedup_key = ?
+                """,
+                (f"msg:{account_id}:{msg_id}",),
+            ).fetchone()
+
     def ingest_event(
         self,
         payload: dict[str, Any],
@@ -845,14 +873,15 @@ class SupportStore:
         client_ip: str = "",
         received_at_epoch: float | None = None,
         static_member: bool = False,
+        relay_id: str = "",
     ) -> IngestResult:
-        """Persist an inbound event atomically, deduplicate by (account, MsgId), and route by Filter."""
+        """Persist an inbound event atomically, deduplicate, and route by Filter."""
         account_id = _coerce_str(payload.get("to_user")).strip() or "default"
         reader_id = _coerce_str(payload.get("from_user")).strip()
         msg_type = _coerce_str(payload.get("msg_type")).strip().lower()
         event_name = _coerce_str(payload.get("event")).strip()
         msg_id = _coerce_msg_id(payload.get("msg_id"))
-        dedup_key = f"msg:{account_id}:{msg_id}" if msg_id else None
+        dedup_key = f"msg:{account_id}:{msg_id}" if msg_id else (f"relay:{relay_id}" if relay_id else None)
 
         with self._lock:
             now_epoch = float(self._clock() if received_at_epoch is None else received_at_epoch)
@@ -1401,6 +1430,27 @@ class SupportStore:
                             now_epoch=now_epoch, now_utc=now_utc,
                         )
 
+                reply_kind = ""
+                reply_ref_id = None
+                if reader_id and pending_media_attachment_id is None:
+                    category = effective_decision.category
+                    if category == "human_request" and effective_decision.reason == "explicit_human_request":
+                        reply_kind, reply_ref_id = "fallback_staff", staff_case_id
+                    elif category == "emergency":
+                        reply_kind, reply_ref_id = category, staff_case_id
+                    elif category == "feedback":
+                        reply_kind, reply_ref_id = category, feedback_id
+                    elif category == "greeting":
+                        reply_kind, reply_ref_id = category, seq
+                    elif category == "gray_enroll":
+                        reply_kind = "gray_enroll_added" if allowlist_enrolled else "gray_enroll_removed"
+                        reply_ref_id = seq
+                if reply_kind or pending_media_attachment_id is not None:
+                    self._conn.execute(
+                        "INSERT INTO pending_inbound_work VALUES (?, ?, ?, ?)",
+                        (seq, reply_kind, reply_ref_id, pending_media_attachment_id),
+                    )
+
             if not self._wal_perms_checked:
                 self._enforce_permissions()
             return IngestResult(
@@ -1419,7 +1469,58 @@ class SupportStore:
                 pending_media_attachment_id=pending_media_attachment_id,
                 pending_media_wechat_id=pending_media_wechat_id,
                 pending_media_pic_url=pending_media_pic_url,
+                pending_direct_reply=bool(reply_kind),
             )
+
+    def recover_pending_inbound_work(self) -> tuple[int, list[sqlite3.Row]]:
+        """Requeue unfinished downloads on startup, including previously claimed images."""
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO pending_inbound_work(event_seq, reply_kind, attachment_id)
+                    SELECT event.seq, '', media.attachment_id
+                    FROM media_attachments AS media
+                    JOIN inbound_events AS event ON event.seq = media.event_seq
+                    WHERE media.direction = 'inbound' AND media.fetch_status = 'pending'
+                    """
+                )
+            return self.pending_inbound_work()
+
+    def pending_inbound_work(self, event_seq: int | None = None) -> tuple[int, list[sqlite3.Row]]:
+        """Return work that has not begun, together with its maintenance epoch."""
+        where = "" if event_seq is None else "WHERE work.event_seq = ?"
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT work.*, event.account_id, event.reader_id, media.wechat_media_id, media.source_url
+                FROM pending_inbound_work AS work
+                JOIN inbound_events AS event ON event.seq = work.event_seq
+                LEFT JOIN media_attachments AS media ON media.attachment_id = work.attachment_id
+                {where}
+                ORDER BY work.event_seq
+                """,
+                () if event_seq is None else (event_seq,),
+            ).fetchall()
+            return self._maintenance_epoch, rows
+
+    def claim_pending_inbound_work(
+        self, event_seq: int, expected_epoch: int, *, attachment_id: int | None = None,
+    ) -> bool:
+        """Consume the marker before an attempt whose result may never be recorded."""
+        with self._lock, self._conn:
+            if self._maintenance_epoch != expected_epoch:
+                return False
+            claim = self._conn.execute("DELETE FROM pending_inbound_work WHERE event_seq = ?", (event_seq,))
+            if claim.rowcount != 1:
+                return False
+            return attachment_id is None or self._conn.execute(
+                """
+                SELECT 1 FROM media_attachments
+                WHERE attachment_id = ? AND event_seq = ? AND direction = 'inbound' AND fetch_status = 'pending'
+                """,
+                (attachment_id, event_seq),
+            ).fetchone() is not None
 
     def _find_active_staff_case_with_ts_for_media_locked(
         self,
@@ -4097,20 +4198,35 @@ class SupportStore:
         now_epoch: float | None = None,
         msg_type: str = "text",
         attachment_id: int | None = None,
+        expected_maintenance_epoch: int | None = None,
+        consume_inbound_event_seq: int | None = None,
+        outbox_event_seq: int | None = None,
+        outbox_case_id: int | None = None,
+        outbox_expected_department: str | None = None,
+        outbox_operator: str = "",
+        outbox_clear_ignored_seq: int | None = None,
     ) -> int:
         clean_msg_type = (msg_type or "text").strip().lower() or "text"
         with self._lock:
+            if expected_maintenance_epoch is not None and self._maintenance_epoch != expected_maintenance_epoch:
+                return 0
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             with self._conn:
+                if consume_inbound_event_seq is not None and self._conn.execute(
+                    "DELETE FROM pending_inbound_work WHERE event_seq = ?", (consume_inbound_event_seq,),
+                ).rowcount != 1:
+                    return 0
                 cursor = self._conn.execute(
                     """
                     INSERT INTO outbound_replies(
                         account_id, reader_id, trigger_kind, trigger_ref_id,
                         content, delivery_mode, status, errcode, errmsg, duration_ms,
                         operator_username, created_at_epoch, created_at_utc,
-                        msg_type, attachment_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        msg_type, attachment_id, outbox_event_seq, outbox_epoch,
+                        outbox_case_context, outbox_case_id, outbox_expected_department,
+                        outbox_operator, outbox_clear_ignored_seq
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         account_id or "default",
@@ -4128,6 +4244,13 @@ class SupportStore:
                         now_utc,
                         clean_msg_type,
                         attachment_id,
+                        outbox_event_seq,
+                        self._maintenance_epoch if any(value is not None for value in (outbox_event_seq, outbox_case_id, outbox_clear_ignored_seq)) else None,
+                        json.dumps(tuple(case)) if (case := self._outbound_current_case_locked(account_id, reader_id)) is not None else "",
+                        outbox_case_id,
+                        outbox_expected_department,
+                        operator_username.strip(),
+                        outbox_clear_ignored_seq,
                     ),
                 )
                 reply_id = int(cursor.lastrowid)
@@ -5766,8 +5889,12 @@ class SupportStore:
         staff_case_id: int | None = None,
         learned_rule_id: int | None = None,
         now_epoch: float | None = None,
+        outbound: tuple[str, int | None, int | None] | None = None,
+        expected_maintenance_epoch: int | None = None,
     ) -> int:
         with self._lock:
+            if expected_maintenance_epoch is not None and self._maintenance_epoch != expected_maintenance_epoch:
+                return 0
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             with self._conn:
@@ -5801,7 +5928,33 @@ class SupportStore:
                         now_utc,
                     ),
                 )
-                return int(cursor.lastrowid)
+                run_id = int(cursor.lastrowid)
+                if outbound is not None:
+                    batch = self._conn.execute(
+                        """
+                        SELECT account_id, reader_id, status, generation FROM merge_batches
+                        WHERE batch_id = ?
+                        """, (batch_id,),
+                    ).fetchone()
+                    if (batch is None or batch["account_id"] != (account_id or "default")
+                        or batch["reader_id"] != reader_id or batch["status"] != "flushed"
+                        or int(batch["generation"]) != int(generation)):
+                        raise ValueError("stale_triage_generation")
+                    trigger_kind, trigger_ref_id, event_seq = outbound
+                    case = self._outbound_current_case_locked(account_id, reader_id)
+                    self._conn.execute(
+                        """
+                        INSERT INTO outbound_replies(
+                            account_id, reader_id, trigger_kind, trigger_ref_id, content,
+                            delivery_mode, status, created_at_epoch, created_at_utc,
+                            outbox_run_id, outbox_event_seq, outbox_epoch, outbox_case_context
+                        ) VALUES (?, ?, ?, ?, ?, 'direct_https', 'pending', ?, ?, ?, ?, ?, ?)
+                        """,
+                        (account_id or "default", reader_id, trigger_kind, trigger_ref_id, reply_preview,
+                         now_val, now_utc, run_id, event_seq, self._maintenance_epoch,
+                         json.dumps(tuple(case)) if case is not None else ""),
+                    )
+                return run_id
 
     def list_triage_runs(self, *, limit: int = 20) -> list[dict[str, Any]]:
         bounded = max(1, min(limit, 200))
@@ -5819,6 +5972,244 @@ class SupportStore:
                 (bounded,),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def _outbound_current_case_locked(self, account_id: str, reader_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            """
+            SELECT case_id, status, updated_at_epoch, transfer_version, campus, campus_asked_at_epoch,
+                   department, (SELECT MAX(item_id) FROM staff_case_messages WHERE case_id = c.case_id)
+            FROM staff_cases AS c
+            WHERE account_id = ? AND reader_id = ? AND status IN ('open', 'replied')
+            ORDER BY updated_at_epoch DESC, case_id DESC LIMIT 1
+            """,
+            (account_id or "default", reader_id),
+        ).fetchone()
+
+    def pending_outbound_replies(self) -> tuple[int, list[sqlite3.Row]]:
+        with self._lock:
+            return self._maintenance_epoch, self._conn.execute(
+                """
+                SELECT o.account_id, o.reader_id, o.trigger_kind, o.trigger_ref_id, o.content,
+                       o.outbox_run_id, o.outbox_event_seq, tr.batch_id, tr.staff_case_id
+                FROM outbound_replies AS o JOIN triage_runs AS tr ON tr.run_id = o.outbox_run_id
+                WHERE o.status = 'pending'
+                ORDER BY o.reply_id
+                """
+            ).fetchall()
+
+    def claim_triage_reply(
+        self, run_id: int, expected_epoch: int, *, recovering: bool, shadow: bool,
+    ) -> int:
+        """Check the committed context and cross the no-automatic-retry boundary once."""
+        with self._lock, self._conn:
+            if self._maintenance_epoch != expected_epoch:
+                return 0
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                """
+                    SELECT o.reply_id, o.account_id, o.reader_id, o.trigger_kind, o.outbox_epoch,
+                       o.outbox_event_seq, o.outbox_case_context, tr.staff_case_id, tr.generation,
+                       mb.status AS batch_status, mb.generation AS batch_generation, mb.route_stage,
+                       mb.staff_case_id AS batch_case_id, mb.last_received_at_epoch,
+                       ie.seq AS live_event_seq, ie.ignored_at_epoch, ie.expires_at_epoch
+                FROM outbound_replies AS o
+                JOIN triage_runs AS tr ON tr.run_id = o.outbox_run_id
+                JOIN merge_batches AS mb ON mb.batch_id = tr.batch_id
+                LEFT JOIN inbound_events AS ie ON ie.seq = o.outbox_event_seq AND ie.batch_id = mb.batch_id
+                WHERE o.outbox_run_id = ? AND o.status = 'pending'
+                  AND mb.account_id = o.account_id AND mb.reader_id = o.reader_id
+                """, (run_id,),
+            ).fetchone()
+            if row is None:
+                return 0
+            now = self._clock()
+            account_id, reader_id, case_id = row["account_id"], row["reader_id"], row["staff_case_id"]
+            stale = (
+                row["outbox_epoch"] != expected_epoch
+                or row["generation"] != row["batch_generation"]
+                or (row["route_stage"] == "staff_case_appended"
+                    and not (row["trigger_kind"] == "staff_case_reopened" and row["batch_case_id"] == case_id))
+                or self.has_open_explicit_handoff(account_id, reader_id)
+            )
+            if not stale and recovering:
+                current_case = self._outbound_current_case_locked(account_id, reader_id)
+                stale = (
+                    row["batch_status"] != "flushed"
+                    or now - row["last_received_at_epoch"] >= WECHAT_INTERACTION_WINDOW_SECONDS
+                    or (row["outbox_event_seq"] is not None and row["live_event_seq"] is None)
+                    or row["ignored_at_epoch"] is not None
+                    or (row["expires_at_epoch"] is not None and row["expires_at_epoch"] <= now)
+                    or row["outbox_case_context"] != (json.dumps(tuple(current_case)) if current_case is not None else "")
+                    or (case_id is not None and (current_case is None or current_case["case_id"] != case_id))
+                )
+            if not stale and row["trigger_kind"] == "campus_clarify" and case_id is not None:
+                campus = self._recent_campus_case_locked(account_id, reader_id, now, 1800)
+                stale = (campus is None or campus["case_id"] != case_id or campus["campus"] is not None
+                         or campus["campus_asked_at_epoch"] is not None)
+            status, errmsg = (
+                ("cancelled", "stale_reply_context") if stale else
+                ("shadow", "") if shadow else
+                ("sending", "")
+            )
+            self._conn.execute(
+                "UPDATE outbound_replies SET status = ?, errmsg = ?, delivery_mode = ? WHERE reply_id = ?",
+                (status, errmsg, "shadow" if status == "shadow" else "direct_https", row["reply_id"]),
+            )
+            return 0 if stale else int(row["reply_id"])
+
+    def claim_outbound_reply(self, reply_id: int, expected_epoch: int, *, recovering: bool = False) -> bool:
+        with self._lock, self._conn:
+            if self._maintenance_epoch != expected_epoch:
+                return False
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                """
+                SELECT * FROM outbound_replies WHERE reply_id = ? AND outbox_run_id IS NULL AND status = 'pending'
+                """, (reply_id,),
+            ).fetchone()
+            if row is None or row["outbox_epoch"] != expected_epoch:
+                return False
+            if row["outbox_case_id"] is not None:
+                case = self._conn.execute(
+                    "SELECT account_id, reader_id, status, department FROM staff_cases WHERE case_id = ?",
+                    (row["outbox_case_id"],),
+                ).fetchone()
+                if (case is None or case["account_id"] != row["account_id"] or case["reader_id"] != row["reader_id"]
+                    or case["status"] not in ("open", "replied")
+                    or (row["outbox_expected_department"] is not None
+                        and case["department"] != row["outbox_expected_department"])):
+                    self._conn.execute(
+                        "UPDATE outbound_replies SET status = 'cancelled', errmsg = 'stale_reply_context' WHERE reply_id = ?",
+                        (reply_id,),
+                    )
+                    return False
+            if recovering:
+                latest = self._conn.execute(
+                    """
+                    SELECT seq, received_at_epoch, expires_at_epoch, ignored_at_epoch
+                    FROM inbound_events WHERE account_id = ? AND reader_id = ?
+                    ORDER BY seq DESC LIMIT 1
+                    """, (row["account_id"], row["reader_id"]),
+                ).fetchone()
+                if (latest is None or (row["outbox_event_seq"] is not None and latest["seq"] != row["outbox_event_seq"])
+                    or latest["ignored_at_epoch"] is not None
+                    or (latest["expires_at_epoch"] is not None and latest["expires_at_epoch"] <= self._clock())
+                    or self._clock() - latest["received_at_epoch"] >= WECHAT_INTERACTION_WINDOW_SECONDS
+                    or not self._reader_reply_quota_locked(row["account_id"], row["reader_id"], now_epoch=self._clock())["can_reply"]):
+                    self._conn.execute(
+                        "UPDATE outbound_replies SET status = 'cancelled', errmsg = 'stale_reply_context' WHERE reply_id = ?",
+                        (reply_id,),
+                    )
+                    return False
+            current_case = self._outbound_current_case_locked(row["account_id"], row["reader_id"])
+            if row["outbox_case_context"] != (json.dumps(tuple(current_case)) if current_case is not None else ""):
+                self._conn.execute(
+                    "UPDATE outbound_replies SET status = 'cancelled', errmsg = 'stale_reply_context' WHERE reply_id = ?",
+                    (reply_id,),
+                )
+                return False
+            return self._conn.execute(
+                "UPDATE outbound_replies SET status = 'sending' WHERE reply_id = ? AND status = 'pending'",
+                (reply_id,),
+            ).rowcount == 1
+
+    def recover_pending_outbound_replies(self) -> tuple[int, list[sqlite3.Row]]:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE outbound_replies SET status = 'unknown', errmsg = 'delivery_unconfirmed' "
+                "WHERE status = 'sending'"
+            )
+            rows = self._conn.execute(
+                """
+                SELECT reply_id, account_id, reader_id, trigger_kind, trigger_ref_id, content,
+                       operator_username, msg_type, attachment_id, outbox_run_id, outbox_event_seq,
+                       outbox_case_id, outbox_expected_department, outbox_operator,
+                       outbox_clear_ignored_seq, outbox_epoch
+                FROM outbound_replies WHERE status = 'pending'
+                ORDER BY reply_id
+                """
+            ).fetchall()
+            return self._maintenance_epoch, rows
+
+    def finish_outbound_reply(
+        self, reply_id: int, *, status: str, errcode: int | None = None, errmsg: str = "",
+        duration_ms: int | None = None, delivery_mode: str = "direct_https",
+        attachment_id: int | None = None, expected_epoch: int | None = None,
+    ) -> bool:
+        if status not in {"sent", "failed", "unknown", "shadow"}:
+            raise ValueError("invalid outbound result status")
+        with self._lock, self._conn:
+            if expected_epoch is not None and self._maintenance_epoch != expected_epoch:
+                return False
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT * FROM outbound_replies WHERE reply_id = ?", (reply_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            was_sent = row["status"] == "sent"
+            self._conn.execute(
+                """
+                UPDATE outbound_replies
+                SET status = ?, errcode = ?, errmsg = ?, duration_ms = ?, delivery_mode = ?,
+                    attachment_id = COALESCE(?, attachment_id)
+                WHERE reply_id = ?
+                """,
+                (status, errcode, errmsg, duration_ms, delivery_mode, attachment_id, reply_id),
+            )
+            if attachment_id is not None:
+                self._conn.execute(
+                    "UPDATE media_attachments SET reply_id = ? WHERE attachment_id = ?",
+                    (reply_id, attachment_id),
+                )
+            if status == "sent" and not was_sent:
+                case_id = row["outbox_case_id"]
+                if case_id is not None and (
+                    row["outbox_expected_department"] is None
+                    or self.can_access_case(int(case_id), row["outbox_expected_department"])
+                ):
+                    case = self._conn.execute(
+                        "SELECT status, needs_campus, campus FROM staff_cases WHERE case_id = ?",
+                        (case_id,),
+                    ).fetchone()
+                    if case is not None:
+                        now_val = float(self._clock())
+                        now_utc = _utc_iso(now_val)
+                        self._conn.execute(
+                            """
+                            INSERT INTO staff_case_messages(
+                                case_id, sender_role, content, operator_username, attachment_id,
+                                created_at_epoch, created_at_utc
+                            ) VALUES (?, 'staff', ?, ?, ?, ?, ?)
+                            """,
+                            (case_id, row["content"], row["outbox_operator"], attachment_id,
+                             now_val, now_utc),
+                        )
+                        next_status = (
+                            "closed" if case["status"] == "closed"
+                            else "open" if case["needs_campus"] and case["campus"] is None
+                            else "replied"
+                        )
+                        self._conn.execute(
+                            """
+                            UPDATE staff_cases SET status = ?, closed_at_utc = NULL, closed_by = '',
+                                resolution_note = '', updated_at_epoch = ?, updated_at_utc = ?
+                            WHERE case_id = ?
+                            """, (next_status, now_val, now_utc, case_id),
+                        )
+                        if case["status"] == "ignored":
+                            self._set_case_events_ignored_locked(case_id, ignored_at_epoch=None, ignored_by="")
+                        if attachment_id is not None:
+                            self._conn.execute(
+                                "UPDATE media_attachments SET case_id = ? WHERE attachment_id = ?",
+                                (case_id, attachment_id),
+                            )
+                if row["outbox_clear_ignored_seq"] is not None:
+                    self._conn.execute(
+                        "UPDATE inbound_events SET ignored_at_epoch = NULL, ignored_by = '' WHERE seq = ?",
+                        (row["outbox_clear_ignored_seq"],),
+                    )
+            return True
 
     def list_outbound_replies(self, *, limit: int = 20) -> list[dict[str, Any]]:
         bounded = max(1, min(limit, 200))
@@ -6046,6 +6437,16 @@ class SupportStore:
         with self._lock:
             return self._history_table_counts_locked()
 
+    def _write_next_maintenance_epoch_locked(self) -> int:
+        row = self._conn.execute(
+            """
+            INSERT INTO schema_meta(key, value) VALUES ('maintenance_epoch', '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(schema_meta.value AS INTEGER) + 1
+            RETURNING value
+            """
+        ).fetchone()
+        return int(row[0])
+
     def clear_operational_history(self) -> dict[str, int]:
         """Atomically delete all operational history tables while keeping config, accounts, rules, logs, and sequences."""
         with self._lock:
@@ -6053,7 +6454,8 @@ class SupportStore:
                 counts = self._history_table_counts_locked()
                 for table in OPERATIONAL_HISTORY_TABLES:
                     self._conn.execute(f"DELETE FROM {table}")
-            self._maintenance_epoch += 1
+                next_epoch = self._write_next_maintenance_epoch_locked()
+            self._maintenance_epoch = next_epoch
             if self.media_store is not None:
                 self.media_store.clear_all_files()
         return counts
@@ -6131,6 +6533,7 @@ class SupportStore:
                         except ValueError:
                             src_announcement_publish_seq = 0
 
+            # Pending inbound work cascades away with live history and must not be imported.
             delete_order: list[str] = list(OPERATIONAL_HISTORY_TABLES)
             insert_order: list[str] = list(reversed(OPERATIONAL_HISTORY_TABLES))
             if include_config:
@@ -6185,6 +6588,16 @@ class SupportStore:
                         restored_counts[tbl] = tbl_count
 
                     self._apply_history_retention()
+                    self._backfill_daily_inbound_stats()
+                    restored_counts["daily_inbound_stats"] = self._conn.execute(
+                        "SELECT COUNT(*) FROM daily_inbound_stats"
+                    ).fetchone()[0]
+
+                    # Backup requests may have been sent after the snapshot was taken.
+                    self._conn.execute(
+                        "UPDATE outbound_replies SET status = 'cancelled', errmsg = 'restored_from_backup' "
+                        "WHERE status = 'pending'"
+                    )
 
                     # Neutralize active or uncommitted flushed batches from backup so recovery/media binding never re-triggers them.
                     self._conn.execute(
@@ -6286,8 +6699,9 @@ class SupportStore:
                         media_expired = pending_expired + ready_expired
                     else:
                         media_expired = pending_expired
+                    next_epoch = self._write_next_maintenance_epoch_locked()
 
-                self._maintenance_epoch += 1
+                self._maintenance_epoch = next_epoch
                 if media_stats is not None:
                     media_stats["media_restored"] = media_restored
                     media_stats["media_expired"] = media_expired
@@ -6390,6 +6804,7 @@ class SupportStore:
                 "invalid": 0,
                 "unsupported": 0,
                 "emergency": 0,
+                "human_request": 0,
                 "gray_enroll": 0,
             }
             total_non_gray = 0
@@ -6447,26 +6862,22 @@ class SupportStore:
             inbound_7d_avg = round(inbound_7d_total / 7.0, 1)
             inbound_today_total = daily_inbound[-1]["count"]
 
-            live_by_day: dict[str, int] = {}
-            for erow in self._conn.execute(
+            # Reconcile the two comparison windows without loading the entire message history.
+            for row in self._conn.execute(
                 """
-                SELECT received_at_epoch
+                SELECT date(CAST(received_at_epoch AS INTEGER), 'unixepoch', '+8 hours') AS day, COUNT(*) AS cnt
                 FROM inbound_events
-                WHERE LOWER(msg_type) <> 'event' AND event = ''
-                """
-            ).fetchall():
-                dk = _epoch_to_utc8(float(erow["received_at_epoch"])).strftime("%Y-%m-%d")
-                live_by_day[dk] = live_by_day.get(dk, 0) + 1
-
-            all_days = set(live_by_day) | set(stats_by_day)
-            inbound_all_total = sum(
-                max(live_by_day.get(d, 0), stats_by_day.get(d, 0))
-                for d in all_days
-            )
+                WHERE received_at_epoch >= ? AND received_at_epoch < ?
+                  AND LOWER(msg_type) <> 'event' AND event = ''
+                GROUP BY 1
+                """,
+                (prior_7d_start_dt.timestamp(), day0_epoch),
+            ):
+                stats_by_day[row["day"]] = max(stats_by_day.get(row["day"], 0), row["cnt"])
+            stats_by_day.update(day_counts)
+            inbound_all_total = sum(stats_by_day.values())
             prior_7d_total = sum(
-                max(live_by_day.get(d, 0), stats_by_day.get(d, 0))
-                for d in all_days
-                if prior_start_day <= d <= prior_end_day
+                count for day, count in stats_by_day.items() if prior_start_day <= day <= prior_end_day
             )
             inbound_delta_pct = (
                 round((inbound_7d_total - prior_7d_total) / prior_7d_total * 100.0, 1)
@@ -6486,6 +6897,7 @@ class SupportStore:
             ]
             hourly_range_label = f"{start_h:02d}–{end_h:02d}h"
 
+            reply_statuses = {"sent", "shadow", "failed", "pending", "sending", "unknown", "cancelled"}
             replies_today = {"sent": 0, "shadow": 0, "failed": 0, "total": 0}
             for row in self._conn.execute(
                 """
@@ -6499,8 +6911,8 @@ class SupportStore:
                 cnt = int(row["cnt"])
                 status = str(row["status"])
                 replies_today["total"] += cnt
-                if status in ("sent", "shadow", "failed"):
-                    replies_today[status] += cnt
+                if status in reply_statuses:
+                    replies_today[status] = cnt
 
             replies_all = {"sent": 0, "shadow": 0, "failed": 0, "total": 0}
             for row in self._conn.execute(
@@ -6509,8 +6921,8 @@ class SupportStore:
                 cnt = int(row["cnt"])
                 status = str(row["status"])
                 replies_all["total"] += cnt
-                if status in ("sent", "shadow", "failed"):
-                    replies_all[status] += cnt
+                if status in reply_statuses:
+                    replies_all[status] = cnt
 
             filter_7d = {**filter_counts, "total_non_gray": total_non_gray}
 
@@ -6593,9 +7005,9 @@ class SupportStore:
             alert_candidates: list[tuple[float, int, dict[str, str]]] = []
             for row in self._conn.execute(
                 """
-                SELECT reply_id, errcode, created_at_epoch, created_at_utc
+                SELECT reply_id, status, errcode, created_at_epoch, created_at_utc
                 FROM outbound_replies
-                WHERE status = 'failed'
+                WHERE status IN ('failed', 'unknown')
                 ORDER BY created_at_epoch DESC, reply_id DESC
                 LIMIT 5
                 """
@@ -6603,6 +7015,7 @@ class SupportStore:
                 ep = float(row["created_at_epoch"])
                 errcode = row["errcode"]
                 err_suffix = f" ({int(errcode)})" if errcode else ""
+                unconfirmed = row["status"] == "unknown"
                 alert_candidates.append(
                     (
                         ep,
@@ -6610,19 +7023,25 @@ class SupportStore:
                         {
                             "time_hm": _epoch_to_utc8(ep).strftime("%H:%M"),
                             "time_iso": str(row["created_at_utc"]),
-                            "kind": "reply_failed",
-                            "badge": "发信失败",
-                            "severity": "urgent",
-                            "text": f"微信客服接口请求失败{err_suffix}",
+                            "kind": "reply_unknown" if unconfirmed else "reply_failed",
+                            "badge": "发送结果未确认" if unconfirmed else "发信失败",
+                            "severity": "ochre" if unconfirmed else "urgent",
+                            "text": "请先核对微信端是否已发出" if unconfirmed else f"微信客服接口请求失败{err_suffix}",
                         },
                     )
                 )
             for row in self._conn.execute(
                 """
-                SELECT case_id, created_at_epoch, created_at_utc
-                FROM staff_cases
-                WHERE case_kind = 'emergency'
-                ORDER BY created_at_epoch DESC, case_id DESC
+                SELECT sc.case_id, sc.created_at_epoch, sc.created_at_utc,
+                       EXISTS (
+                           SELECT 1 FROM outbound_replies AS o
+                           WHERE o.trigger_kind = 'emergency' AND o.trigger_ref_id = sc.case_id
+                             AND o.account_id = sc.account_id AND o.reader_id = sc.reader_id
+                             AND o.status = 'sent'
+                       ) AS contact_sent
+                FROM staff_cases AS sc
+                WHERE sc.case_kind = 'emergency'
+                ORDER BY sc.created_at_epoch DESC, sc.case_id DESC
                 LIMIT 5
                 """
             ).fetchall():
@@ -6637,7 +7056,7 @@ class SupportStore:
                             "kind": "emergency",
                             "badge": "紧急事件",
                             "severity": "urgent",
-                            "text": "收到紧急情况登记，已回复联系方式",
+                            "text": "收到紧急情况登记，已回复联系方式" if row["contact_sent"] else "收到紧急情况登记",
                         },
                     )
                 )
@@ -7021,6 +7440,7 @@ class SupportStore:
                 "invalid": 0,
                 "unsupported": 0,
                 "emergency": 0,
+                "human_request": 0,
                 "gray_enroll": 0,
             }
             for frow in self._conn.execute(
@@ -7122,13 +7542,16 @@ class SupportStore:
                 }
                 for trow in self._conn.execute(
                     f"""
-                    SELECT run_id, batch_id, account_id, reader_id, clarified_already, stage_path, decision_route,
-                           decision_preset_id, decision_confidence, decision_duration_ms,
-                           preset_id, source_url, section_title, reply_preview,
-                           staff_case_id, learned_rule_id, created_at_epoch
-                    FROM triage_runs
-                    WHERE batch_id IN ({ph})
-                    ORDER BY run_id ASC
+                    SELECT t.run_id, t.batch_id, t.account_id, t.reader_id, t.clarified_already, t.stage_path,
+                           t.decision_route, t.decision_preset_id, t.decision_confidence, t.decision_duration_ms,
+                           t.preset_id, t.source_url, t.section_title, t.reply_preview,
+                           t.staff_case_id, t.learned_rule_id, t.created_at_epoch,
+                           o.status AS outbound_status, o.delivery_mode AS outbound_mode, o.content AS outbound_content
+                    FROM triage_runs AS t
+                    LEFT JOIN outbound_replies AS o ON o.outbox_run_id = t.run_id
+                        AND o.account_id = t.account_id AND o.reader_id = t.reader_id
+                    WHERE t.batch_id IN ({ph})
+                    ORDER BY t.run_id ASC
                     """,
                     batch_ids,
                 ).fetchall():
@@ -7150,6 +7573,11 @@ class SupportStore:
                         "section_title": str(trow["section_title"] or ""),
                         "reply_preview": self._audit_reply_text(trow, feedback_by_batch.get(trow["batch_id"]))
                         if include_content else str(trow["reply_preview"] or ""),
+                        "outbound": {
+                            "status": trow["outbound_status"],
+                            "delivery_mode": trow["outbound_mode"],
+                            "content": trow["outbound_content"],
+                        } if trow["outbound_status"] is not None else None,
                         "staff_case_id": int(trow["staff_case_id"])
                         if trow["staff_case_id"] is not None
                         else None,
@@ -7190,6 +7618,7 @@ class SupportStore:
                     WHERE account_id IN ({aph})
                       AND reader_id IN ({uph})
                       AND trigger_ref_id IN ({rph})
+                      AND outbox_run_id IS NULL
                       AND trigger_kind NOT IN ('staff_dashboard_reply', 'staff_case_reply')
                     ORDER BY reply_id ASC
                     """,
@@ -7268,6 +7697,7 @@ class SupportStore:
                 seq_val: int,
                 rec_ep: float,
                 filter_cat: str,
+                filter_reason: str,
                 batch_val: int | None,
                 case_val: int | None,
                 fb_val: int | None,
@@ -7323,6 +7753,8 @@ class SupportStore:
                     return _pick(("feedback",), fb_val) or empty
                 if filter_cat == "emergency":
                     return _pick(("emergency",), case_val, min_epoch=rec_ep, prefer_latest=False) or empty
+                if filter_cat == "human_request" and filter_reason == "explicit_human_request":
+                    return _pick(("fallback_staff",), case_val, min_epoch=rec_ep, prefer_latest=False) or empty
                 if filter_cat == "question":
                     if stage_path in ("learned_invalid", "staff_case_appended"):
                         return empty
@@ -7369,12 +7801,13 @@ class SupportStore:
                         else (int(row["staff_case_id"]) if row["staff_case_id"] is not None else None)
                     )
                 )
-                out_info = _lookup_outbound(
+                out_info = (t_info["outbound"] if t_info is not None else None) or _lookup_outbound(
                     account_id=acct_id,
                     reader_id=rdr_id,
                     seq_val=seq_val,
                     rec_ep=rec_ep,
                     filter_cat=fcat,
+                    filter_reason=freason,
                     batch_val=bid,
                     case_val=case_id,
                     fb_val=fb_id,
@@ -10218,15 +10651,19 @@ class SupportStore:
             ).fetchall()
             recent_incidents = [self._row_to_health_check(r).to_dict() for r in incident_rows]
 
-            outbound_failed_24h = int(
-                self._conn.execute(
+            outbound_anomalies = {
+                row["status"]: int(row["cnt"])
+                for row in self._conn.execute(
                     """
-                    SELECT COUNT(*) FROM outbound_replies
-                    WHERE status = 'failed' AND created_at_epoch >= ?
+                    SELECT status, COUNT(*) AS cnt FROM outbound_replies
+                    WHERE status IN ('failed', 'unknown') AND created_at_epoch BETWEEN ? AND ?
+                    GROUP BY status
                     """,
-                    (cutoff,),
-                ).fetchone()[0]
-            )
+                    (cutoff, now_val),
+                )
+            }
+            outbound_failed_24h = outbound_anomalies.get("failed", 0)
+            outbound_unknown_24h = outbound_anomalies.get("unknown", 0)
             placeholders = ",".join("?" for _ in _RUNTIME_INFRA_STAGE_PATHS)
             triage_err_row = self._conn.execute(
                 f"""
@@ -10267,9 +10704,10 @@ class SupportStore:
             "recent_incidents": recent_incidents,
             "runtime_errors_24h": {
                 "outbound_failed_24h": outbound_failed_24h,
+                "outbound_unknown_24h": outbound_unknown_24h,
                 "triage_infra_fallback_24h": triage_infra_24h,
                 "decision_errors_24h": decision_error_24h,
-                "total_runtime_errors_24h": outbound_failed_24h + triage_combined_24h,
+                "total_runtime_errors_24h": outbound_failed_24h + outbound_unknown_24h + triage_combined_24h,
             },
         }
 
