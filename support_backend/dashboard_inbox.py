@@ -1033,7 +1033,7 @@ def _render_inbox_remediation_controls(
         closed_page=closed_page,
     )
     parts: list[tuple[str, str]] = []
-    if fb_id <= 0:
+    if fb_id <= 0 and case_id <= 0:
         raw_quota = row.get("reply_quota")
         quota = raw_quota if isinstance(raw_quota, Mapping) else {}
         receipt_html = (

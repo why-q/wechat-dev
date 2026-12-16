@@ -2078,7 +2078,11 @@ class SupportPipeline:
                     type(exc).__name__,
                     extra={"_runtime_log_recorded": True},
                 )
-        async with self.reader_reply_locks.acquire(outcome.batch.account_id, outcome.batch.reader_id):
+        async with self.staff_reply_context(
+            outcome.batch.account_id, outcome.batch.reader_id, epoch,
+        ) as admitted_epoch:
+            if admitted_epoch is None:
+                return False
             if not handoff_won:
                 current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
                 handoff_won = current_batch is not None and current_batch.route_stage == "staff_case_appended"
@@ -2258,6 +2262,15 @@ class SupportPipeline:
                     completion.set_result(None)
 
             worker.add_done_callback(finish)
+            raise
+        except BaseException:
+            with self._staff_send_guard:
+                if active is not None:
+                    self._pending_staff_sends[completion] = None
+                else:
+                    self._pending_staff_sends.pop(completion, None)
+                    if not completion.done():
+                        completion.set_result(None)
             raise
         else:
             with self._staff_send_guard:
@@ -3188,6 +3201,7 @@ class SupportPipeline:
         outbox_run_id: int | None = None,
         recovery_epoch: int | None = None,
     ) -> int:
+        consume_inbound_event_seq = seq if inbound_epoch is not None else None
         epoch = inbound_epoch if inbound_epoch is not None else self.staff_reply_epoch()
         if recovery_epoch is not None:
             epoch = recovery_epoch
@@ -3204,6 +3218,7 @@ class SupportPipeline:
                 case_id=case_id,
                 seq=seq,
                 inbound_epoch=admitted_epoch,
+                consume_inbound_event_seq=consume_inbound_event_seq,
                 outbox_run_id=outbox_run_id,
                 recovery_epoch=recovery_epoch,
             )
@@ -3220,6 +3235,7 @@ class SupportPipeline:
         case_id: int | None = None,
         seq: int | None = None,
         inbound_epoch: int | None = None,
+        consume_inbound_event_seq: int | None = None,
         outbox_run_id: int | None = None,
         recovery_epoch: int | None = None,
     ) -> int:
@@ -3294,7 +3310,7 @@ class SupportPipeline:
             return self.store.record_outbound_reply(
                 account_id=account_id, reader_id=reader_id, trigger_kind=trigger_kind,
                 trigger_ref_id=trigger_ref_id, content=content, expected_maintenance_epoch=epoch,
-                consume_inbound_event_seq=seq if inbound_epoch is not None else None,
+                consume_inbound_event_seq=consume_inbound_event_seq,
                 delivery_mode="shadow" if shadow_reason else "direct_https",
                 status="shadow" if shadow_reason else "sending", should_shadow=recheck,
             )

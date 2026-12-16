@@ -39,8 +39,11 @@ from .articles import (
     _normalize_article_url,
 )
 from .asset_restore import (
+    acknowledge_corpus_index_mutation,
     acknowledge_corpus_index_rebuild,
+    corpus_index_mutation_request,
     fsync_asset_directory,
+    pending_corpus_index_mutation,
     pending_corpus_index_rebuild,
 )
 from .assets_migration import resolve_active_corpus_dirs
@@ -84,10 +87,16 @@ def _now_utc8_iso() -> str:
 
 
 @contextmanager
-def _lock_corpus_writes(root: Path) -> Iterator[None]:
+def _lock_corpus_writes(
+    root: Path, *, db_path: Path | None = None, index_mutation: bool = False,
+) -> Iterator[None]:
     with _open_corpus_directory(root) as directory_fd:
         fcntl.flock(directory_fd, fcntl.LOCK_EX)
-        yield
+        if index_mutation and db_path is not None:
+            with corpus_index_mutation_request(db_path):
+                yield
+        else:
+            yield
 
 
 def _append_audit_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -391,6 +400,9 @@ class RagPromotionManager:
                     restore_generation = (
                         pending_corpus_index_rebuild(self.db_path) if self.db_path is not None else None
                     )
+                    mutation_request = (
+                        pending_corpus_index_mutation(self.db_path) if self.db_path is not None else None
+                    )
                     try:
                         sig = inspect.signature(self._build_index_fn)
                     except (TypeError, ValueError):
@@ -426,13 +438,14 @@ class RagPromotionManager:
                                 f"{restore_generation}\n",
                             )
                             fsync_asset_directory(self.runtime_index_dir)
-                    if (
-                        restore_generation is not None
-                        and self.db_path is not None
-                        and self._reload_index_fn is not None
-                        and tier2_index_restore_generation(self.runtime_index_dir) == restore_generation
-                    ):
-                        acknowledge_corpus_index_rebuild(self.db_path, restore_generation)
+                    if self.db_path is not None and self._reload_index_fn is not None:
+                        if (
+                            restore_generation is not None
+                            and tier2_index_restore_generation(self.runtime_index_dir) == restore_generation
+                        ):
+                            acknowledge_corpus_index_rebuild(self.db_path, restore_generation)
+                        if mutation_request is not None:
+                            acknowledge_corpus_index_mutation(self.db_path, mutation_request)
                     duration_ms = round((time.monotonic() - started_mono) * 1000)
                     finished_iso = _now_utc8_iso()
                     log_info(
@@ -542,10 +555,13 @@ class RagPromotionManager:
         if self.db_path is None:
             return None
         generation = pending_corpus_index_rebuild(self.db_path)
-        if generation is None:
+        mutation_request = pending_corpus_index_mutation(self.db_path)
+        if generation is None and mutation_request is None:
             return None
         if (
-            tier2_index_restore_generation(self.runtime_index_dir) == generation
+            mutation_request is None
+            and generation is not None
+            and tier2_index_restore_generation(self.runtime_index_dir) == generation
             and self._reload_index_fn is not None
         ):
             try:
@@ -676,10 +692,11 @@ class RagPromotionManager:
                 errors=("数据库未就绪，无法创建 1. 固定答案草稿",),
             )
 
+        archive_store = ArticleArchiveStore(self.staged_dir)
         manifest_path = self.staged_dir / "manifest.json"
         if manifest_path.is_file():
             try:
-                ArticleArchiveStore(self.staged_dir).load_manifest()
+                archive_store.load_manifest()
             except ArticleArchiveError as exc:
                 log_error(
                     "rag",
@@ -707,6 +724,7 @@ class RagPromotionManager:
                 )
 
         promoted_staged_names: list[str] = []
+        promoted_snapshots: dict[str, str] = {}
         target_files: list[str] = []
         draft_ids: list[int] = []
         errors: list[str] = []
@@ -747,7 +765,9 @@ class RagPromotionManager:
 
             if clean_target in {"tier2", "background"}:
                 prefix = "0." if clean_target == "tier2" else "9."
+                body_digest = hashlib.sha256(clean_body.encode("utf-8")).hexdigest()
                 dest_name = safe_promoted_filename(prefix, title, seed=source_url or clean_name)
+                dest_name = f"{dest_name[:-3]}-{body_digest}.md"
                 dest_path = self.dynamic_corpus_dir / dest_name
                 try:
                     rendered = _render_promoted_markdown(
@@ -760,13 +780,18 @@ class RagPromotionManager:
                         promoted_from=clean_name,
                     )
                     dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    with _lock_corpus_writes(dest_path.parent.resolve()):
-                        atomic_write_text(dest_path, rendered, mode=0o600, dir_mode=0o700)
+                    with _lock_corpus_writes(
+                        dest_path.parent.resolve(),
+                        db_path=self.db_path,
+                        index_mutation=clean_target == "tier2",
+                    ):
+                        _atomic_create_new_text(dest_path, rendered, mode=0o600, dir_mode=0o700)
                 except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
                     errors.append(f"写入目标目录失败：{clean_name}（{type(exc).__name__}）")
                     continue
                 target_files.append(dest_name)
                 promoted_staged_names.append(clean_name)
+                promoted_snapshots[clean_name] = markdown_edit_revision(raw_text)
                 try:
                     _append_audit_jsonl(
                         audit_path,
@@ -812,6 +837,7 @@ class RagPromotionManager:
                 draft_id = int(created.get("draft_id") or created.get("id") or 0)
                 draft_ids.append(draft_id)
                 promoted_staged_names.append(clean_name)
+                promoted_snapshots[clean_name] = markdown_edit_revision(raw_text)
                 try:
                     _append_audit_jsonl(
                         audit_path,
@@ -829,7 +855,24 @@ class RagPromotionManager:
                     _LOGGER.warning("Promotion audit append failed: draft_id=%d reason=%s", draft_id, type(exc).__name__)
 
         if promoted_staged_names:
-            mark_staged_files_promoted(self.staged_dir, promoted_staged_names)
+            unchanged_names: list[str] = []
+            with archive_store.locked():
+                for name in promoted_staged_names:
+                    current_file = self._validate_staged_file(name)
+                    if current_file is None:
+                        errors.append(f"暂存文件已变化，保留现状：{name}")
+                        continue
+                    try:
+                        current_text = current_file.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        errors.append(f"暂存文件无法复核，保留现状：{name}")
+                        continue
+                    if markdown_edit_revision(current_text) != promoted_snapshots[name]:
+                        errors.append(f"暂存文件已更新，保留新版待分流：{name}")
+                        continue
+                    unchanged_names.append(name)
+                if unchanged_names:
+                    mark_staged_files_promoted(self.staged_dir, unchanged_names)
 
         rebuild_triggered = False
         if clean_target == "tier2" and promoted_staged_names:
@@ -899,7 +942,11 @@ class RagPromotionManager:
         _, overlay = resolve_active_corpus_dirs(self.corpus_dir, self.dynamic_corpus_dir)
         static_corpus_active = overlay is not None
         targets = [(name, root / name, content) for name, content in prepared]
-        with _lock_corpus_writes(root):
+        with _lock_corpus_writes(
+            root,
+            db_path=self.db_path,
+            index_mutation=any(name.startswith("0.") for name, _, _ in targets),
+        ):
             for name, target, _ in targets:
                 if target.is_symlink() or target.exists():
                     raise FileExistsError(f"语料文档已存在：{name}")
@@ -949,7 +996,7 @@ class RagPromotionManager:
 
         root = self.dynamic_corpus_dir.resolve()
         target = root / clean_name
-        with _lock_corpus_writes(root):
+        with _lock_corpus_writes(root, db_path=self.db_path, index_mutation=clean_name.startswith("0.")):
             if target.is_symlink():
                 raise ValueError(f"禁止写入符号链接文件：{clean_name}")
             if target.resolve().parent != root:
@@ -1028,7 +1075,7 @@ class RagPromotionManager:
 
         root = self.dynamic_corpus_dir.resolve()
         target = root / clean_name
-        with _lock_corpus_writes(root):
+        with _lock_corpus_writes(root, db_path=self.db_path, index_mutation=clean_name.startswith("0.")):
             if target.is_symlink() or target.exists():
                 raise FileExistsError(f"语料文档已存在：{clean_name}")
             if target.resolve().parent != root:
@@ -1113,7 +1160,11 @@ class RagPromotionManager:
             if target.parent != root or not target.is_file():
                 continue
             try:
-                with _lock_corpus_writes(root):
+                with _lock_corpus_writes(
+                    root,
+                    db_path=self.db_path,
+                    index_mutation=clean_name.startswith("0."),
+                ):
                     target.unlink()
             except OSError:
                 continue
@@ -1283,7 +1334,11 @@ class RagPromotionManager:
                     errors.append(f"文档内容未通过校验，无法转入向量检索：{clean_name}（{exc}）")
                     continue
 
-            with _lock_corpus_writes(root):
+            with _lock_corpus_writes(
+                root,
+                db_path=self.db_path,
+                index_mutation=src_prefix == "0." or dest_prefix == "0.",
+            ):
                 try:
                     os.link(src_path, raw_dest)
                 except FileExistsError:

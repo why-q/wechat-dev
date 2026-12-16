@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import fcntl
 import hashlib
+import inspect
 import io
 import json
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -1569,6 +1572,182 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertFalse((self.dynamic_presets_dir / "1. 座位说明.md").exists())
         self.assertFalse((self.dynamic_presets_dir / "1. 预约流程.md").exists())
         self.assertEqual(self.responder.preset_reloads, 0)
+
+    def test_backup_keeps_template_version_from_before_compression(self) -> None:
+        greeting = self.templates_dir / "greeting.md"
+        original = greeting.read_bytes()
+        write = zipfile.ZipFile.write
+
+        def replace_after_snapshot(archive, *args, **kwargs):
+            write(archive, *args, **kwargs)
+            greeting.write_bytes(original + b"\nupdated during compression\n")
+
+        with patch.object(zipfile.ZipFile, "write", replace_after_snapshot):
+            response = self.client.https_request(
+                "POST", "/dashboard/admin/history/backup", body=b"include_assets=yes",
+                headers=self.admin_post_headers,
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotEqual(greeting.read_bytes(), original)
+        with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
+            self.assertEqual(archive.read("assets/templates/greeting.md"), original)
+
+    def test_history_backup_keeps_database_and_assets_consistent_during_restore(self) -> None:
+        greeting = self.templates_dir / "greeting.md"
+        asset_before_restore = render_template_markdown(
+            template_id="greeting", title="读者问候", slot="greeting",
+            required=True, enabled=True, body="restore-version",
+        ).encode("utf-8")
+        greeting.write_bytes(asset_before_restore)
+        self.store.ingest_event(
+            {
+                "to_user": "official-acct",
+                "from_user": "reader-restore-version",
+                "msg_type": "text",
+                "msg_id": "restore-version-message",
+                "content": "restore-version",
+            },
+            FilterDecision(category="question", reason="normal", normalized_text="restore-version"),
+        )
+
+        route = next(
+            route
+            for candidate in self.app.routes
+            for route in getattr(getattr(candidate, "original_router", candidate), "routes", (candidate,))
+            if getattr(route, "path", None) == "/dashboard/admin/history/backup"
+        )
+        closure = inspect.getclosurevars(route.endpoint).nonlocals
+        shared_locks = tuple(
+            closure[name]
+            for name in ("preset_publish_lock", "templates_lock", "filters_lock", "prompts_lock", "policies_lock")
+        )
+
+        async def exercise_backup_and_restore() -> None:
+            auth_headers = {**self.admin_auth, "origin": _PUBLIC_ORIGIN}
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.app), base_url=_PUBLIC_ORIGIN,
+            ) as client:
+                restore_source = await client.post(
+                    "/dashboard/admin/history/backup",
+                    content=b"include_assets=yes",
+                    headers={**auth_headers, "content-type": "application/x-www-form-urlencoded"},
+                )
+                self.assertEqual(restore_source.status_code, 200)
+
+                self.store.ingest_event(
+                    {
+                        "to_user": "official-acct",
+                        "from_user": "reader-snapshot-version",
+                        "msg_type": "text",
+                        "msg_id": "snapshot-version-message",
+                        "content": "snapshot-version",
+                    },
+                    FilterDecision(category="question", reason="normal", normalized_text="snapshot-version"),
+                )
+                asset_during_backup = render_template_markdown(
+                    template_id="greeting", title="读者问候", slot="greeting",
+                    required=True, enabled=True, body="snapshot-version",
+                ).encode("utf-8")
+                greeting.write_bytes(asset_during_backup)
+
+                compression_started = threading.Event()
+                resume_compression = threading.Event()
+                restore_waiting_for_lock = asyncio.Event()
+                request_role = contextvars.ContextVar("backup_restore_role", default="")
+                original_write = zipfile.ZipFile.write
+                original_acquire = asyncio.Lock.acquire
+
+                def pause_compression(archive, *args, **kwargs):
+                    if kwargs.get("arcname") == "support.sqlite":
+                        compression_started.set()
+                        if not resume_compression.wait(5):
+                            raise TimeoutError("backup compression was not released")
+                    return original_write(archive, *args, **kwargs)
+
+                async def observe_lock_acquire(lock):
+                    if (
+                        lock in shared_locks and request_role.get() == "restore" and lock.locked()
+                    ):
+                        restore_waiting_for_lock.set()
+                    return await original_acquire(lock)
+
+                async def create_snapshot():
+                    token = request_role.set("backup")
+                    try:
+                        return await client.post(
+                            "/dashboard/admin/history/backup",
+                            content=b"include_assets=yes",
+                            headers={**auth_headers, "content-type": "application/x-www-form-urlencoded"},
+                        )
+                    finally:
+                        request_role.reset(token)
+
+                async def restore_snapshot():
+                    token = request_role.set("restore")
+                    try:
+                        return await client.post(
+                            "/dashboard/admin/history/restore",
+                            data={"confirm": "yes", "restore_assets": "yes"},
+                            files={"backup_file": ("restore.zip", restore_source.content, "application/zip")},
+                            headers=auth_headers,
+                        )
+                    finally:
+                        request_role.reset(token)
+
+                backup_task = restore_task = None
+                try:
+                    with (
+                        patch.object(zipfile.ZipFile, "write", pause_compression),
+                        patch.object(asyncio.Lock, "acquire", observe_lock_acquire),
+                    ):
+                        backup_task = asyncio.create_task(create_snapshot(), name="history-backup")
+                        self.assertTrue(
+                            await asyncio.to_thread(compression_started.wait, 5),
+                            "backup did not reach compression after taking its snapshot",
+                        )
+                        restore_task = asyncio.create_task(restore_snapshot(), name="history-restore")
+                        await asyncio.wait_for(restore_waiting_for_lock.wait(), timeout=5)
+                        self.assertFalse(restore_task.done(), "restore must wait for backup compression")
+                finally:
+                    resume_compression.set()
+                    tasks = [task for task in (backup_task, restore_task) if task is not None]
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+
+                self.assertIsNotNone(backup_task)
+                self.assertIsNotNone(restore_task)
+                backup_response = backup_task.result()
+                restore_response = restore_task.result()
+                self.assertEqual(backup_response.status_code, 200)
+                self.assertEqual(restore_response.status_code, 303)
+                self.assertIn("result=history-restored", restore_response.headers["location"])
+
+                snapshot_db = self.root / "snapshot.sqlite"
+                with zipfile.ZipFile(io.BytesIO(backup_response.content)) as archive:
+                    self.assertEqual(
+                        archive.read("assets/templates/greeting.md"), asset_during_backup,
+                    )
+                    snapshot_db.write_bytes(archive.read("support.sqlite"))
+                with sqlite3.connect(snapshot_db) as snapshot:
+                    snapshot_message = snapshot.execute(
+                        "SELECT content FROM inbound_events WHERE msg_id = ?",
+                        ("snapshot-version-message",),
+                    ).fetchone()
+                self.assertEqual(snapshot_message[0], "snapshot-version")
+
+        asyncio.run(exercise_backup_and_restore())
+        with self.store._lock:
+            restore_message = self.store._conn.execute(
+                "SELECT content FROM inbound_events WHERE msg_id = ?",
+                ("restore-version-message",),
+            ).fetchone()
+            snapshot_message = self.store._conn.execute(
+                "SELECT content FROM inbound_events WHERE msg_id = ?",
+                ("snapshot-version-message",),
+            ).fetchone()
+        self.assertEqual(restore_message[0], "restore-version")
+        self.assertIsNone(snapshot_message)
+        self.assertEqual(greeting.read_bytes(), asset_before_restore)
 
     def test_history_backup_rejects_unrestorable_sizes(self) -> None:
         for setting in ("MAX_BACKUP_SQLITE_BYTES", "_MAX_BACKUP_UPLOAD_BYTES",

@@ -1331,15 +1331,31 @@ def _int_counter(mapping: dict[str, object], key: str) -> int:
     return value if type(value) is int and value >= 0 else 0
 
 
-def _count_news_items(items: list[object]) -> int:
+def _validate_and_count_news_items(items: list[object], *, offset: int) -> int:
     total = 0
-    for entry in items:
+    for index, entry in enumerate(items):
         if not isinstance(entry, dict):
-            continue
+            raise _WeChatArticleSyncError(
+                f"WeChat article API returned a non-object item[{index}]",
+                code="wechat_api_invalid_response",
+                next_offset=offset,
+            )
         content = entry.get("content")
-        news_items = content.get("news_item") if isinstance(content, dict) else entry.get("news_item")
-        if isinstance(news_items, list):
-            total += len(news_items)
+        news_items = content.get("news_item") if isinstance(content, dict) else None
+        if not isinstance(news_items, list) or not news_items:
+            raise _WeChatArticleSyncError(
+                f"WeChat article API returned an invalid item[{index}].content.news_item list",
+                code="wechat_api_invalid_response",
+                next_offset=offset,
+            )
+        for news_index, news in enumerate(news_items):
+            if not isinstance(news, dict):
+                raise _WeChatArticleSyncError(
+                    f"WeChat article API returned a non-object item[{index}].content.news_item[{news_index}]",
+                    code="wechat_api_invalid_response",
+                    next_offset=offset,
+                )
+        total += len(news_items)
     return total
 
 
@@ -1404,23 +1420,23 @@ def _sync_wechat_articles(
             count=page_size,
             use_open_api=open_api_mode,
         )
-        raw_items = page.get("item")
-        if not isinstance(raw_items, list):
+        items = page.get("item")
+        if not isinstance(items, list):
             raise _WeChatArticleSyncError(
                 "WeChat article API returned an invalid item list",
                 code="wechat_api_invalid_response",
-                status_code=502,
+                next_offset=offset,
             )
         pages_fetched += 1
         raw_total = page.get("total_count")
         if type(raw_total) is int and raw_total >= 0:
             total_count = raw_total
-        items = raw_items
         if not items:
             break
 
+        # Validate the whole page before the first batch can reach the archive.
+        articles_fetched += _validate_and_count_news_items(items, offset=offset)
         items_fetched += len(items)
-        articles_fetched += _count_news_items(items)
 
         item_sizes = [len(_encode_article_json(item)) for item in items]
         chunk_end = 0

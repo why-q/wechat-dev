@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import uuid
 from zipfile import ZipFile
 
 from .assets_migration import (
@@ -176,6 +177,10 @@ def _corpus_rebuild_request_path(db_path: Path) -> Path:
     return db_path.with_name(f".{db_path.name}.corpus-index-request")
 
 
+def _corpus_index_mutation_path(db_path: Path) -> Path:
+    return db_path.with_name(f".{db_path.name}.corpus-index-dirty")
+
+
 @contextmanager
 def _lock_corpus_rebuild_request(db_path: Path) -> Iterator[None]:
     lock_path = _corpus_rebuild_request_path(db_path).with_suffix(".lock")
@@ -232,6 +237,68 @@ def acknowledge_corpus_index_rebuild(db_path: Path, generation: int) -> bool:
         if _read_corpus_rebuild_request(db_path) != generation:
             return False
         _corpus_rebuild_request_path(db_path).unlink()
+        fsync_asset_directory(db_path.parent)
+        return True
+
+
+def _read_corpus_index_mutation(db_path: Path) -> str | None:
+    path = _corpus_index_mutation_path(db_path)
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError("invalid_corpus_index_mutation_request")
+        request = path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return None
+    except (UnicodeError, ValueError):
+        raise OSError("invalid_corpus_index_mutation_request") from None
+    token = request[1:] if request.startswith("!") else request
+    if len(token) != 32 or any(char not in "0123456789abcdef" for char in token):
+        raise OSError("invalid_corpus_index_mutation_request")
+    return request
+
+
+def pending_corpus_index_mutation(db_path: Path) -> str | None:
+    try:
+        _corpus_index_mutation_path(db_path).lstat()
+    except FileNotFoundError:
+        return None
+    with _lock_corpus_rebuild_request(db_path):
+        request = _read_corpus_index_mutation(db_path)
+        if request is not None and request.startswith("!"):
+            request = uuid.uuid4().hex
+            path = _corpus_index_mutation_path(db_path)
+            atomic_write_text(path, f"{request}\n", mode=0o600, dir_mode=0o700)
+            fsync_asset_directory(path.parent)
+        return request
+
+
+@contextmanager
+def corpus_index_mutation_request(db_path: Path) -> Iterator[None]:
+    """Persist an unacknowledgeable request until a corpus mutation finishes."""
+    with _lock_corpus_rebuild_request(db_path):
+        path = _corpus_index_mutation_path(db_path)
+        atomic_write_text(path, f"!{uuid.uuid4().hex}\n", mode=0o600, dir_mode=0o700)
+        fsync_asset_directory(path.parent)
+        try:
+            yield
+        except BaseException:
+            raise
+        else:
+            atomic_write_text(path, f"{uuid.uuid4().hex}\n", mode=0o600, dir_mode=0o700)
+            fsync_asset_directory(path.parent)
+
+
+def acknowledge_corpus_index_mutation(db_path: Path, request: str) -> bool:
+    if request.startswith("!"):
+        return False
+    try:
+        _corpus_index_mutation_path(db_path).lstat()
+    except FileNotFoundError:
+        return False
+    with _lock_corpus_rebuild_request(db_path):
+        if _read_corpus_index_mutation(db_path) != request:
+            return False
+        _corpus_index_mutation_path(db_path).unlink()
         fsync_asset_directory(db_path.parent)
         return True
 

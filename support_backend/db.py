@@ -649,7 +649,7 @@ class SupportStore:
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA synchronous=FULL;")
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.execute("PRAGMA busy_timeout=5000;")
             return conn
@@ -8960,6 +8960,8 @@ class SupportStore:
                     (int(seq),),
                 ).fetchone()
                 if row is None:
+                    return None
+                if row["feedback_id"] is None and self._event_case_ids_locked(int(seq)):
                     return None
                 content = str(row["content"] or "").strip()
                 if str(row["filter_category"] or "").strip().lower() == "gray_enroll" or not content:

@@ -1655,7 +1655,9 @@ class CallbackDashboardTests(unittest.TestCase):
         with (
             patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-tok"),
             patch.object(wechat_app, "_ARTICLE_INGEST_URL", "http://127.0.0.1:8000/relay/articles/ingest"),
-            patch.object(wechat_app, "_fetch_wechat_articles_page", return_value={"item": [{}]}),
+            patch.object(wechat_app, "_fetch_wechat_articles_page", return_value={
+                "item": [{"content": {"news_item": [{"title": "测试通知"}]}}],
+            }),
             patch.object(wechat_app, "_forward_article_batch", side_effect=forward_batch),
         ):
             # asyncio.run joins the cancelled request's worker before the retry.
@@ -1709,7 +1711,10 @@ class CallbackDashboardTests(unittest.TestCase):
             patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
             patch.object(
                 wechat_app, "_request_json",
-                return_value={"total_count": 1, "item": [{"article_id": "article-1"}]},
+                return_value={
+                    "total_count": 1,
+                    "item": [{"article_id": "article-1", "content": {"news_item": [{"title": "测试通知"}]}}],
+                },
             ),
             patch.object(wechat_app, "_forward_urlopen", return_value=receipt),
         ):

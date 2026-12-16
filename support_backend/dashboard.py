@@ -309,7 +309,7 @@ from .prompts import (
     save_prompt_markdown,
     validate_prompt_markdown,
 )
-from .rag_pipeline import RagPromotionManager, VALID_CORPUS_MOVE_TARGETS, VALID_PROMOTE_TARGETS
+from .rag_pipeline import RagPromotionManager, VALID_CORPUS_MOVE_TARGETS, VALID_PROMOTE_TARGETS, _lock_corpus_writes
 from .responder import UNKNOWN_SCOPE_TEMPLATE_REPLY, VAGUE_COMPLAINT_REPLY
 from .runtime_logs import VALID_LOG_LEVELS, log_info, log_warning, normalize_component
 from .shared import atomic_write_text, escape_html, render_notice_html
@@ -3839,16 +3839,21 @@ def _build_history_backup_zip(
                 media_names = store.list_retained_media_storage_names() if include_media else ()
             # Pin the bounded asset contents before a restore can replace them during compression.
             if include_assets and asset_dirs:
-                asset_entries, empty_categories = _collect_backup_asset_entries(asset_dirs)
-                for arcname, path in asset_entries.items():
-                    limit = 64 * 1024 if path.name == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
-                    limit = min(limit, _MAX_BACKUP_ASSETS_TOTAL_BYTES - asset_bytes_total)
-                    with path.open("rb") as source:
-                        raw_asset = source.read(limit + 1)
-                    if len(raw_asset) > limit:
-                        raise ValueError("backup_too_large")
-                    asset_snapshot[arcname] = raw_asset
-                    asset_bytes_total += len(raw_asset)
+                eval_dir = asset_dirs.get("eval")
+                eval_guard = eval_case_bank_lock(eval_dir) if eval_dir is not None else nullcontext()
+                corpus_dir = asset_dirs.get("corpus")
+                corpus_guard = _lock_corpus_writes(corpus_dir) if corpus_dir is not None else nullcontext()
+                with eval_guard, corpus_guard:
+                    asset_entries, empty_categories = _collect_backup_asset_entries(asset_dirs)
+                    for arcname, path in asset_entries.items():
+                        limit = 64 * 1024 if path.name == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
+                        limit = min(limit, _MAX_BACKUP_ASSETS_TOTAL_BYTES - asset_bytes_total)
+                        with path.open("rb") as source:
+                            raw_asset = source.read(limit + 1)
+                        if len(raw_asset) > limit:
+                            raise ValueError("backup_too_large")
+                        asset_snapshot[arcname] = raw_asset
+                        asset_bytes_total += len(raw_asset)
         asset_count = len(asset_snapshot)
         if sqlite_path.stat().st_size > MAX_BACKUP_SQLITE_BYTES:
             raise ValueError("backup_too_large")
@@ -7142,13 +7147,13 @@ def create_dashboard_router(
             )
         return _redirect_librarian("draft-created", **redir_kw)
 
-    def _triage_epoch(request: Request) -> int | None:
+    def _request_history_epoch(request: Request) -> int | None:
         pipeline = getattr(request.app.state, "support_pipeline", None)
         return pipeline.staff_reply_epoch() if pipeline is not None else None
 
     @router.post("/dashboard/admin/triage/{run_id}/feedback")
     async def save_triage_feedback(request: Request, run_id: int) -> Response:
-        epoch = _triage_epoch(request)
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7183,7 +7188,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/triage/{run_id}/draft-preset")
     async def draft_preset_from_triage(request: Request, run_id: int) -> Response:
-        epoch = _triage_epoch(request)
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7239,7 +7244,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/triage/{run_id}/to-feedback")
     async def convert_triage_to_feedback(request: Request, run_id: int) -> Response:
-        epoch = _triage_epoch(request)
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7267,7 +7272,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/triage/{run_id}/to-staff")
     async def escalate_triage_to_staff(request: Request, run_id: int) -> Response:
-        epoch = _triage_epoch(request)
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7295,7 +7300,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/triage/{run_id}/learn-rule")
     async def learn_rule_from_triage(request: Request, run_id: int) -> Response:
-        epoch = _triage_epoch(request)
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7679,6 +7684,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/librarian/cases/{case_id}/close")
     async def close_case_from_dashboard(request: Request, case_id: int) -> Response:
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(
             request,
             required_permission=PERM_CLOSE_CASE,
@@ -7706,8 +7712,8 @@ def create_dashboard_router(
         target = store.get_staff_case_target(case_id)
         if target is None or target.get("status") not in ("open", "replied") or (not principal.is_admin and not store.can_access_case(case_id, principal.department or "")):
             return _redirect_librarian("not-found", **redir_kw)
-        closed = store.close_staff_case(
-            case_id,
+        closed = store.apply_to_history(
+            epoch, store.close_staff_case, case_id,
             resolution_note=resolution_note,
             closed_by=principal.username,
             expected_department=None if principal.is_admin else (principal.department or ""),
@@ -7727,6 +7733,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/librarian/cases/{case_id}/ignore")
     async def ignore_case_from_dashboard(request: Request, case_id: int) -> Response:
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(
             request,
             required_permission=PERM_CLOSE_CASE,
@@ -7755,8 +7762,8 @@ def create_dashboard_router(
         if str(target.get("case_kind") or "").strip().lower() == "emergency" and form.get("confirm") != "yes":
             return _redirect_librarian("invalid", **redir_kw)
 
-        ignored = store.ignore_staff_case(
-            case_id,
+        ignored = store.apply_to_history(
+            epoch, store.ignore_staff_case, case_id,
             reason=reason,
             ignored_by=principal.username,
             expected_department=None if principal.is_admin else (principal.department or ""),
@@ -7780,6 +7787,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/librarian/cases/{case_id}/restore")
     async def restore_case_from_dashboard(request: Request, case_id: int) -> Response:
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(
             request,
             required_permission=PERM_CLOSE_CASE,
@@ -7802,7 +7810,10 @@ def create_dashboard_router(
         target = store.get_staff_case_target(case_id)
         if target is None or target.get("status") != "ignored" or (not principal.is_admin and not store.can_access_case(case_id, principal.department or "")):
             return _redirect_librarian("not-found", **redir_kw)
-        restored = store.restore_ignored_staff_case(case_id, expected_department=None if principal.is_admin else (principal.department or ""))
+        restored = store.apply_to_history(
+            epoch, store.restore_ignored_staff_case, case_id,
+            expected_department=None if principal.is_admin else (principal.department or ""),
+        )
         if restored is None or restored.status != "open":
             return _redirect_librarian("not-found", **redir_kw)
         log_info(
@@ -7818,6 +7829,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/ignore")
     async def ignore_inbox_from_dashboard(request: Request, event_seq: int) -> Response:
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(
             request,
             required_permission=PERM_CLOSE_CASE,
@@ -7839,8 +7851,8 @@ def create_dashboard_router(
         if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
             return _plain_error(404, "not found")
 
-        result = store.ignore_inbox_event(
-            event_seq,
+        result = store.apply_to_history(
+            epoch, store.ignore_inbox_event, event_seq,
             ignored_by=principal.username,
             expected_department=None if principal.is_admin else (principal.department or ""),
         )
@@ -7864,6 +7876,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/restore")
     async def restore_inbox_from_dashboard(request: Request, event_seq: int) -> Response:
+        epoch = _request_history_epoch(request)
         principal, error = await _auth(
             request,
             required_permission=PERM_CLOSE_CASE,
@@ -7885,7 +7898,10 @@ def create_dashboard_router(
         if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
             return _plain_error(404, "not found")
 
-        result = store.restore_ignored_inbox_event(event_seq, expected_department=None if principal.is_admin else (principal.department or ""))
+        result = store.apply_to_history(
+            epoch, store.restore_ignored_inbox_event, event_seq,
+            expected_department=None if principal.is_admin else (principal.department or ""),
+        )
         if result is None:
             return _redirect_librarian("not-found", **redir_kw)
         log_info(
@@ -8117,17 +8133,18 @@ def create_dashboard_router(
         relay_store = getattr(request.app.state, "relay_store", None)
         now_epoch = store.now()
         try:
-            zip_bytes, counts, includes_relay, media_count, media_omitted_count = await asyncio.to_thread(
-                _build_history_backup_zip,
-                store,
-                relay_store=relay_store,
-                operator=principal.username,
-                now_epoch=now_epoch,
-                include_media=include_media,
-                include_assets=include_assets,
-                asset_dirs=asset_dirs,
-                asset_stats=asset_stats,
-            )
+            async with preset_publish_lock, templates_lock, filters_lock, prompts_lock, policies_lock:
+                zip_bytes, counts, includes_relay, media_count, media_omitted_count = await asyncio.to_thread(
+                    _build_history_backup_zip,
+                    store,
+                    relay_store=relay_store,
+                    operator=principal.username,
+                    now_epoch=now_epoch,
+                    include_media=include_media,
+                    include_assets=include_assets,
+                    asset_dirs=asset_dirs,
+                    asset_stats=asset_stats,
+                )
         except ValueError as exc:
             if str(exc) != "backup_too_large":
                 raise

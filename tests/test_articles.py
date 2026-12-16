@@ -902,7 +902,10 @@ class CloudArticleSyncTests(unittest.TestCase):
         self.assertEqual(dry_summary["created"], 0)
 
     def test_sync_rejects_unsplittable_item_at_same_offset_in_dry_run(self):
-        items = [{"article_id": "first"}, {"article_id": "too-big", "content": "文" * 256}, {"article_id": "last"}]
+        items = [
+            {"article_id": article_id, "content": {"news_item": [{"content": content}]}}
+            for article_id, content in (("first", "正文"), ("too-big", "文" * 256), ("last", "正文"))
+        ]
         headers = {"authorization": "Bearer sync-secret-token"}
         params = {"start_offset": 9, "use_open_api": True}
         with (
@@ -931,7 +934,10 @@ class CloudArticleSyncTests(unittest.TestCase):
         self.assertEqual(json.loads(send.call_args.args[0].data)["items"], items[:1])
 
     def test_sync_reports_retry_offset_after_an_ingest_batch_fails(self):
-        items = [{"article_id": "first"}, {"article_id": "second"}, {"article_id": "third"}]
+        items = [
+            {"article_id": article_id, "content": {"news_item": [{"content": "正文"}]}}
+            for article_id in ("first", "second", "third")
+        ]
         headers = {"authorization": "Bearer sync-secret-token"}
         archived = []
 

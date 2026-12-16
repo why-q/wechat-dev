@@ -102,6 +102,31 @@ def _tier2_index_process(mode, corpus_dir, index_dir, lock_attempted, ready, res
             done.set()
 
 
+def _corpus_mutation_exit_before_schedule(manager, action):
+    import os
+
+    manager.trigger_index_rebuild = lambda **kwargs: os._exit(0)
+    if action == "interrupt":
+        with patch.object(rag_pipeline, "_atomic_create_new_text", side_effect=lambda *args, **kwargs: os._exit(0)):
+            manager.create_corpus_document(
+                prefix="0",
+                title="崩溃后恢复规则",
+                raw_markdown="---\ntitle: 崩溃后恢复规则\n---\n\n新规则内容。\n",
+                actor="test",
+                filename="0. 崩溃后恢复规则.md",
+            )
+    elif action == "create":
+        manager.create_corpus_document(
+            prefix="0",
+            title="崩溃后恢复规则",
+            raw_markdown="---\ntitle: 崩溃后恢复规则\n---\n\n新规则内容。\n",
+            actor="test",
+            filename="0. 崩溃后恢复规则.md",
+        )
+    else:
+        manager.delete_dynamic_corpus_file("0. 崩溃后恢复规则.md", actor="test")
+
+
 class RagPromotionPipelineTests(unittest.TestCase):
     def _build_tier2_fixture(self, corpus_dir: Path, index_dir: Path) -> None:
         from llama_index.core import Settings
@@ -333,6 +358,86 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.assertEqual(target.read_text(encoding="utf-8"), body)
         self.assertFalse((self.dynamic_corpus_dir / "promotion-log.jsonl").exists())
 
+    def test_process_exit_after_corpus_mutation_resumes_index_rebuild(self):
+        import multiprocessing
+
+        self.manager._build_index_fn(
+            corpus_dir=self.corpus_dir,
+            index_dir=self.runtime_index_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+        )
+        self.manager.db_path = self.store.db_path
+        marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")
+        for action in ("interrupt", "create", "delete"):
+            process = multiprocessing.get_context("fork").Process(
+                target=_corpus_mutation_exit_before_schedule,
+                args=(self.manager, action),
+            )
+            process.start()
+            process.join(timeout=10)
+            self.assertFalse(process.is_alive())
+            self.assertEqual(process.exitcode, 0)
+            self.assertTrue(marker.is_file())
+            self.assertEqual(marker.read_text(encoding="ascii").startswith("!"), action == "interrupt")
+            before_restart = self._index_text(self.runtime_index_dir)
+            self.assertEqual(action == "delete", "新规则内容" in before_restart)
+
+            restarted_manager = RagPromotionManager(
+                corpus_dir=self.corpus_dir,
+                dynamic_corpus_dir=self.dynamic_corpus_dir,
+                runtime_index_dir=self.runtime_index_dir,
+                staged_dir=self.staged_dir,
+                build_index_fn=self.manager._build_index_fn,
+                reload_index_fn=self.manager._reload_index_fn,
+                db_path=self.store.db_path,
+            )
+            restarted_manager.resume_pending_index_rebuild(reason="test_restart")
+            status = restarted_manager.wait_for_idle(timeout=5.0)
+            self.assertEqual(status.state, "succeeded")
+            indexed = self._index_text(self.runtime_index_dir)
+            self.assertEqual(action == "create", "新规则内容" in indexed)
+            self.assertFalse(marker.exists())
+            restarted_manager.wait_for_idle(timeout=5.0)
+
+    def test_background_corpus_changes_do_not_create_index_request(self):
+        self.manager.db_path = self.store.db_path
+        marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")
+        self.manager.create_corpus_document(
+            prefix="9",
+            title="背景资料",
+            raw_markdown="---\ntitle: 背景资料\n---\n\n背景内容。\n",
+            actor="test",
+        )
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.manager.get_rebuild_status().state, "idle")
+
+    def test_failed_build_and_hot_reload_keep_corpus_request(self):
+        self.manager.db_path = self.store.db_path
+        marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")
+        build = self.manager._build_index_fn
+        with patch.object(self.manager, "_build_index_fn", side_effect=OSError("build failed")):
+            self.manager.create_corpus_document(
+                prefix="0",
+                title="构建失败保留请求",
+                raw_markdown="---\ntitle: 构建失败保留请求\n---\n\n构建失败内容。\n",
+                actor="test",
+                synchronous_rebuild=True,
+            )
+        self.assertEqual(self.manager.get_rebuild_status().state, "failed")
+        self.assertTrue(marker.is_file())
+
+        self.manager._build_index_fn = build
+        with patch.object(self.manager, "_reload_index_fn", return_value=False):
+            self.manager.create_corpus_document(
+                prefix="0",
+                title="热加载失败保留请求",
+                raw_markdown="---\ntitle: 热加载失败保留请求\n---\n\n热加载失败内容。\n",
+                actor="test",
+                synchronous_rebuild=True,
+            )
+        self.assertEqual(self.manager.get_rebuild_status().state, "failed")
+        self.assertTrue(marker.is_file())
+
     def test_promote_staged_to_tier2_triggers_async_rebuild_and_hot_reload(self):
         saved = save_uploaded_markdown_files(
             self.staged_dir,
@@ -401,6 +506,117 @@ class RagPromotionPipelineTests(unittest.TestCase):
         )
         self.assertIn("result=not-found", bad_del.headers["location"])
         self.assertTrue((self.corpus_dir / "0. 常见问题.md").is_file())
+
+    def test_promotion_preserves_sync_update_written_after_staged_snapshot(self):
+        from support_backend.articles import ArticleArchiveStore
+
+        archive = ArticleArchiveStore(self.staged_dir)
+
+        def article(body: str) -> dict[str, object]:
+            return {
+                "article_id": "promotion-sync-race",
+                "update_time": 1764460800,
+                "content": {
+                    "news_item": [
+                        {
+                            "title": "并发更新公告",
+                            "content": f"<p>{body}</p>",
+                            "url": "https://mp.weixin.qq.com/s/promotion-sync-race",
+                        }
+                    ]
+                },
+            }
+
+        initial = archive.ingest_payload(
+            {"origin_source": "freepublish", "items": [article("v1旧版内容")]}
+        )
+        filename = initial.processed[0]["filename"]
+        snapshot_barrier = threading.Barrier(2)
+        update_written_barrier = threading.Barrier(2)
+        rendered = rag_pipeline._render_promoted_markdown
+        outcomes = []
+        failures = []
+
+        def pause_render(**kwargs):
+            snapshot_barrier.wait(timeout=5)
+            update_written_barrier.wait(timeout=5)
+            return rendered(**kwargs)
+
+        def promote():
+            try:
+                outcomes.append(
+                    self.manager.promote_staged_files(
+                        [filename],
+                        target="tier2",
+                        actor="admin",
+                        synchronous_rebuild=True,
+                    )
+                )
+            except BaseException as exc:
+                failures.append(exc)
+
+        with patch.object(rag_pipeline, "_render_promoted_markdown", side_effect=pause_render):
+            worker = threading.Thread(target=promote)
+            worker.start()
+            snapshot_barrier.wait(timeout=5)
+            try:
+                updated = archive.ingest_payload(
+                    {"origin_source": "freepublish", "items": [article("v2新版内容")]}
+                )
+                self.assertEqual(updated.updated, 1)
+            finally:
+                update_written_barrier.wait(timeout=5)
+            worker.join(timeout=5)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(outcomes[0].promoted_count, 1)
+        self.assertIn("v2新版内容", (self.staged_dir / filename).read_text(encoding="utf-8"))
+        self.assertEqual(archive.load_manifest()["freepublish:promotion-sync-race:0"]["state"], "staged")
+
+    def test_promotion_preserves_old_target_and_publishes_new_body_version(self):
+        from support_backend.articles import ArticleArchiveStore
+
+        def upload(filename: str, body: str) -> str:
+            saved = save_uploaded_markdown_files(
+                self.staged_dir,
+                [
+                    (
+                        filename,
+                        (
+                            '---\ntitle: "同名通知"\n'
+                            'source: "https://mp.weixin.qq.com/s/shared"\n'
+                            f'---\n\n{body}\n'
+                        ).encode("utf-8"),
+                    )
+                ],
+                clean_obsidian=False,
+            )
+            return saved["files"][0]
+
+        first = upload("first.md", "正文甲。")
+        first_outcome = self.manager.promote_staged_files(
+            [first], target="tier2", actor="admin", synchronous_rebuild=True
+        )
+        self.assertEqual(first_outcome.promoted_count, 1)
+        old_path = self.dynamic_corpus_dir / first_outcome.target_files[0]
+        old_content = old_path.read_bytes()
+
+        second = upload("second.md", "正文乙。")
+        second_outcome = self.manager.promote_staged_files(
+            [second], target="tier2", actor="admin", synchronous_rebuild=True
+        )
+
+        self.assertEqual(second_outcome.promoted_count, 1)
+        new_path = self.dynamic_corpus_dir / second_outcome.target_files[0]
+        self.assertNotEqual(new_path, old_path)
+        self.assertEqual(old_path.read_bytes(), old_content)
+        self.assertIn("正文乙", new_path.read_text(encoding="utf-8"))
+        self.assertNotIn("正文甲", new_path.read_text(encoding="utf-8"))
+        self.assertFalse((self.staged_dir / second).exists())
+        manifest = ArticleArchiveStore(self.staged_dir).load_manifest()
+        self.assertEqual(manifest[f"manual_upload:{first}"]["state"], "promoted")
+        self.assertEqual(manifest[f"manual_upload:{second}"]["state"], "promoted")
 
     def test_promote_to_preset_creates_draft_and_background_skips_rebuild(self):
         saved = save_uploaded_markdown_files(

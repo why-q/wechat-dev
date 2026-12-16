@@ -53,7 +53,7 @@ class DepartmentUITests(unittest.TestCase):
         self.assertNotIn(f"/inbox/{event.seq}/ignore", html)
         self.assertIn('data-history-reply', html)
         self.assertIn(f'data-inbox-history-seq="{event.seq}"', html)
-        self.assertIn(f"/inbox/{event.seq}/to-feedback", html)
+        self.assertNotIn(f"/inbox/{event.seq}/to-feedback", html)
 
     def test_retained_case_keeps_its_messages_after_inbox_history_expires(self):
         now = 1_800_000_000.0

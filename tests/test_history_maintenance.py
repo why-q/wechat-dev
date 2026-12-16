@@ -320,6 +320,70 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
         self.assertGreater(deleted["inbound_events"], 0)
         self.assertEqual(sum(self.store.history_table_counts().values()), 0)
 
+    def test_failed_send_worker_is_removed_from_history_maintenance_waits(self) -> None:
+        pipeline = SupportPipeline(self.store)
+
+        async def run() -> None:
+            def fail() -> None:
+                raise OSError("send failed")
+
+            with self.assertRaisesRegex(OSError, "send failed"):
+                await pipeline.run_staff_action_in_thread(fail)
+            self.assertEqual(pipeline._pending_staff_sends, {})
+
+        asyncio.run(run())
+
+    def test_history_maintenance_waits_for_active_automatic_send_worker(self) -> None:
+        pipeline = SupportPipeline(self.store)
+
+        async def run() -> None:
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = threading.Event()
+            maintenance_started = asyncio.Event()
+
+            def send_before_claim(_reader: str, _content: str) -> dict[str, bool]:
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(3):
+                    raise TimeoutError("test did not release automatic send")
+                return {"ok": True}
+
+            pipeline.send_text_fn = send_before_claim
+            task = asyncio.create_task(pipeline.run_staff_action_in_thread(send_before_claim, "reader", "hello"))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                cancel = pipeline._cancel_inflight_tasks_locked
+                clear = self.store.clear_operational_history
+                clear_started = threading.Event()
+
+                def observe_clear() -> dict[str, int]:
+                    clear_started.set()
+                    return clear()
+
+                async def observe_cancel() -> None:
+                    await cancel()
+                    maintenance_started.set()
+
+                with (
+                    patch.object(pipeline, "_cancel_inflight_tasks_locked", side_effect=observe_cancel),
+                    patch.object(self.store, "clear_operational_history", side_effect=observe_clear),
+                ):
+                    maintenance = asyncio.create_task(pipeline.clear_operational_history())
+                    await asyncio.wait_for(maintenance_started.wait(), 2)
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(clear_started.is_set())
+                    self.assertFalse(maintenance.done())
+                    release.set()
+                    await asyncio.wait_for(task, 2)
+                    await asyncio.wait_for(maintenance, 2)
+                    self.assertEqual(sum(self.store.history_table_counts().values()), 0)
+            finally:
+                release.set()
+                if not task.done():
+                    await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(run())
+
     def test_staff_send_history_waits_for_multimodal_and_other_readers_can_send(self) -> None:
         backup = self.root / "before-replies.sqlite"
         self.store.export_sqlite_backup(backup)

@@ -158,6 +158,65 @@ class FeedbackConversionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.flush_due_batches(), [])
             self.assertEqual(store.recover_uncommitted_flushed_batches(), [])
 
+    async def test_case_linked_events_cannot_create_feedback_or_receipts(self):
+        for link in ("direct", "source", "message", "batch"):
+            with self.subTest(link=link), closing(SupportStore(
+                self.db_path.with_name(f"{link}.sqlite"), clock=lambda: self.now,
+            )) as store:
+                feedback, question = self._mixed_batch(store)
+                case = store.create_staff_case(
+                    account_id="library", reader_id="reader", summary=_QUESTION,
+                    source_batch_id=question.batch.batch_id, source_event_seq=feedback.seq,
+                )
+                with closing(sqlite3.connect(store.db_path)) as conn, conn:
+                    if link != "direct":
+                        conn.execute("UPDATE inbound_events SET staff_case_id = NULL")
+                    if link != "source":
+                        conn.execute("UPDATE staff_cases SET source_event_seq = NULL")
+                    if link != "message":
+                        conn.execute("UPDATE staff_case_messages SET event_seq = NULL")
+                    if link != "batch":
+                        conn.execute("UPDATE merge_batches SET staff_case_id = NULL")
+                before_case = store.get_staff_case_with_messages(case.case_id)
+                before_batch = store.get_batch(question.batch.batch_id)
+                converted = store.convert_inbound_event_to_feedback(
+                    feedback.seq, receipt_text=FEEDBACK_RECEIVED_REPLY,
+                )
+                self.assertEqual(
+                    (converted, len(store.list_feedbacks()), len(store.list_staff_cases(status="open"))),
+                    (None, 0, 1),
+                )
+                self.assertEqual(store.list_outbound_replies(), [])
+                self.assertEqual(store.get_staff_case_with_messages(case.case_id), before_case)
+                self.assertEqual(store.get_batch(question.batch.batch_id), before_batch)
+
+    async def test_case_linked_feedback_route_rejects_conversion_and_hides_action(self):
+        with closing(self._store()) as store:
+            feedback, question = self._mixed_batch(store)
+            case = store.create_staff_case(
+                account_id="library", reader_id="reader", summary=_QUESTION,
+                source_batch_id=question.batch.batch_id, source_event_seq=feedback.seq,
+            )
+            unlinked = store.ingest_event({
+                "to_user": "library", "from_user": "other-reader", "msg_type": "text",
+                "msg_id": "unlinked", "content": _FEEDBACK,
+            }, classify_message("text", _FEEDBACK))
+            before_case = store.get_staff_case_with_messages(case.case_id)
+            pipeline = SupportPipeline(store, send_text_fn=self._send)
+            async with self._client(store, pipeline) as client:
+                for receipt in (False, True):
+                    response = await self._convert(client, feedback.seq, receipt=receipt)
+                    self.assertEqual(response.status_code, 303)
+                    self.assertIn("result=not-found", response.headers["location"])
+                page = await client.get("/dashboard/librarian?view=inbox&show=all")
+                self.assertEqual(page.status_code, 200)
+                self.assertIn(f'/inbox/{unlinked.seq}/to-feedback', page.text)
+                self.assertNotIn(f'/inbox/{feedback.seq}/to-feedback', page.text)
+            self.assertEqual(store.list_feedbacks(), [])
+            self.assertEqual(store.list_outbound_replies(), [])
+            self.assertEqual(self.sent, [])
+            self.assertEqual(store.get_staff_case_with_messages(case.case_id), before_case)
+
     async def test_receipt_and_feedback_commit_together(self):
         with closing(self._store(merge_enabled=True)) as store:
             feedback, question = self._mixed_batch(store)

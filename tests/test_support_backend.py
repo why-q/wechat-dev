@@ -200,6 +200,10 @@ class SupportStoreAndMergeTests(unittest.TestCase):
         decision = classify_message(msg_type=msg_type, content=content, event=event)
         return payload, self.store.ingest_event(payload, decision, client_ip="127.0.0.1")
 
+    def test_wal_commits_are_synchronous_for_acknowledged_callbacks(self):
+        self.assertEqual(self.store._conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(self.store._conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+
     def test_restrictive_permissions_and_account_scoped_dedup(self):
         self.assertEqual(stat.S_IMODE(self.db_path.parent.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(self.db_path.stat().st_mode), 0o600)

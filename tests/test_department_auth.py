@@ -143,11 +143,12 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             result = await self.request("unassigned_user", "POST", f"{path}/{action}", data={"view": "inbox"})
             self.assertEqual(result.status_code, 404, action)
         result = await self.request("unassigned_user", "POST", f"{path}/to-feedback", data={"view": "inbox"})
-        self.assertIn("result=inbox-to-feedback", result.headers["location"])
+        self.assertIn("result=not-found", result.headers["location"])
+        self.assertNotIn(self.event.seq, [item["event_seq"] for item in self.store.list_feedbacks()])
         for url in ("/dashboard/librarian?view=feedback", "/dashboard/feedback/export"):
             feedback = await self.request("other_user", "GET", url)
             self.assertEqual(feedback.status_code, 200)
-            self.assertIn("private-reader-one", feedback.text)
+            self.assertNotIn("private-reader-one", feedback.text)
         self.assertEqual(self.store.get_staff_case_with_messages(self.case.case_id), case_before)
 
     async def test_case_notes_follow_owner_in_shared_history(self):
@@ -621,6 +622,35 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["department"], "circulation")
                 self.assertIsNone(self.store.get_inbox_event_target(event.seq)["staff_case_id"])
                 self.assertEqual(self.store.list_preset_drafts(status="draft"), [])
+
+    async def test_status_actions_expire_during_form_read_when_history_is_restored(self):
+        from support_backend.dashboard import _read_form
+
+        case_id = self.case.case_id
+        event_seq = self.event.seq
+        opened = Path(self.tmp.name) / "open.sqlite"
+        ignored = Path(self.tmp.name) / "ignored.sqlite"
+        self.store.export_sqlite_backup(opened)
+        self.store.ignore_inbox_event(event_seq)
+        self.store.ignore_staff_case(case_id)
+        self.store.export_sqlite_backup(ignored)
+
+        for action, backup, status in (
+            (f"cases/{case_id}/close", opened, "open"),
+            (f"cases/{case_id}/ignore", opened, "open"),
+            (f"inbox/{event_seq}/ignore", opened, "open"),
+            (f"cases/{case_id}/restore", ignored, "ignored"),
+            (f"inbox/{event_seq}/restore", ignored, "ignored"),
+        ):
+            with self.subTest(action=action):
+                async def read_after_restore(*args, **kwargs):
+                    await self.pipeline.restore_from_sqlite(backup)
+                    return await _read_form(*args, **kwargs)
+
+                with patch("support_backend.dashboard._read_form", read_after_restore):
+                    response = await self.request("admin", "POST", f"/dashboard/librarian/{action}", data={"confirm": "yes"})
+                self.assertIn("result=not-found", response.headers["location"])
+                self.assertEqual(self.store.get_staff_case_target(case_id)["status"], status)
 
     async def test_transfer_waits_for_inflight_reply(self):
         started = asyncio.Event()
