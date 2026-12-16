@@ -9,6 +9,7 @@
   - **外部 API**：`wechat_api`（微信 Token + `get_api_domain_ip`）、`decision_api`（Tier 1b 决策）、`rag_llm_api`（Tier 2 对话）、`rag_embedding_api`（Tier 2 向量）、`cloud_hosting`（云托管 `/healthz`，配置 `WECHAT_CLOUD_HOSTING_URL` 时启用）。
   - **本地组件**：`sqlite_store`（连接/可写/`PRAGMA quick_check`）、`rag_index`（运行时 `index_v2`、预设就绪度与动态 Markdown 资产加载异常 `asset_load_errors`）、`relay_pipeline`（调度协程、积压批次与近 24h 发信失败）。
 - **四态与轮询**：状态分为 `ok` / `degraded` / `down` / `unconfigured`。后台默认每 `300s`（`SUPPORT_MONITOR_INTERVAL_SECONDS`）执行轻量探活，历史存入 `service_health_checks` 表并默认留存 `14` 天（`SUPPORT_MONITOR_RETENTION_DAYS`）。
+- **24h 探活可用率**按次数计算。已配置服务的定时和手动探活都计入，正常和降级都算可用，未配置的样本不计入。该指标不能换算为在线时长。
 - **覆盖边界**：`GET /healthz` 仅返回 `ok`，不验证消息从微信入站、分诊到 `custom/send` 出站的全链路。依赖探活通过也不等于端到端验收。
 - **深度验证与通知联动**：管理员可触发单服务或全部 AI 的真实最小推理探测（兼容 `openai_chat`、`openai_responses` 与 `systemone`）。依赖首次转入 `down` 且对应模型槽位无备用候选兜底时，自动通过 `/dashboard/notifications/poll` 推送浏览器宕机告警。
 

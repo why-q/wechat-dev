@@ -1070,6 +1070,8 @@ def _render_kpi_strip(payload: Mapping[str, Any], services: Sequence[Mapping[str
 
     active_24h_total = 0
     for svc in services:
+        if not svc.get("configured", True):
+            continue
         stats = svc.get("stats_24h")
         if isinstance(stats, Mapping):
             active_24h_total += max(0, _safe_int(stats.get("active_total"), 0) or 0)
@@ -1129,7 +1131,7 @@ def _render_kpi_strip(payload: Mapping[str, Any], services: Sequence[Mapping[str
     return (
         '<section class="kpi-strip" aria-label="关键运行指标">'
         '<div class="kpi">'
-        '<p class="kpi-label">24h 综合在线率</p>'
+        '<p class="kpi-label">24h 探活可用率</p>'
         f'<p class="{uptime_val_cls}">{_escape(uptime_text)}</p>'
         f'<p class="kpi-sub">{_escape(uptime_sub)}</p>'
         "</div>"
@@ -1246,7 +1248,7 @@ def _render_service_card(
     stats_raw = service.get("stats_24h")
     stats = stats_raw if isinstance(stats_raw, Mapping) else {}
     uptime_pct = _safe_float(stats.get("uptime_pct"), None)
-    uptime_label = f"24h 在线 {uptime_pct:.1f}%" if uptime_pct is not None else "24h 在线 —"
+    uptime_label = f"24h 探活可用率 {uptime_pct:.1f}%" if uptime_pct is not None else "24h 探活可用率 —"
 
     min_lat = _safe_int(stats.get("min_latency_ms"), None)
     avg_lat = _safe_int(stats.get("avg_latency_ms"), None)

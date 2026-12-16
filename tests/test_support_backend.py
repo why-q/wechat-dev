@@ -1694,6 +1694,7 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                     "unsupported": 0,
                     "emergency": 0,
                     "gray_enroll": 0,
+                    "human_request": 0,
                     "total_non_gray": 0,
                 },
             )
@@ -1907,6 +1908,7 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                     "unsupported": 1,
                     "emergency": 1,
                     "gray_enroll": 1,
+                    "human_request": 0,
                     "total_non_gray": 6,
                 },
             )

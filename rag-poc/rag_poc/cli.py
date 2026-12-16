@@ -765,14 +765,20 @@ class RagResponder:
                 "empty_llm_response", "LLM 返回空回答；没有可显示的答案。"
             )
 
+        if answer == ABSTENTION_TEXT:
+            return answer
         try:
             references = citation_source_references(
                 getattr(response, "source_nodes", None), corpus_dir
             )
+            cited = False
             for citation in re.finditer(r"\[([0-9]+)\]", answer):
                 number = citation.group(1)
                 if number.startswith("0") or int(number) > len(references):
                     raise PoCError("回答引用了不存在的来源编号；拒绝输出未核对引用。")
+                cited = True
+            if not cited:
+                raise PoCError("回答缺少来源编号，无法核对引用。")
         except PoCError as exc:
             raise RagStageError(
                 "citation_validation_failed",

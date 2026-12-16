@@ -770,10 +770,14 @@ class OfflineHelperTests(unittest.TestCase):
         response = Response()
         with patch("rag_poc.cli.synthesize_if_supported", return_value=response):
             self.assertIn('[1] hours.md — “周一开门。”', responder.answer("何时开门？"))
-            response.answer = "周一开门[1]，周二也开门[2]。"
-            with self.assertRaises(RagStageError) as caught:
-                responder.answer("何时开门？")
-        self.assertEqual(caught.exception.code, "citation_validation_failed")
+            for answer in ("周一开门[1]，周二也开门[2]。", "周一开门。", "周一开门[0]。"):
+                response.answer = answer
+                with self.subTest(answer=answer):
+                    with self.assertRaises(RagStageError) as caught:
+                        responder.answer("何时开门？")
+                    self.assertEqual(caught.exception.code, "citation_validation_failed")
+            response.answer = ABSTENTION_TEXT
+            self.assertEqual(responder.answer("何时开门？"), ABSTENTION_TEXT)
 
     def test_model_urls_are_removed_from_answer(self):
         answer = "详情见 [馆藏页面](https://example.org/page) 或 https://example.org/raw"

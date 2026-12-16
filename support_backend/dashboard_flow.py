@@ -891,6 +891,8 @@ def compute_corridor_counts(
     _add_path(("e_in_flt", "e_flt_silent"), ("inbound", "filter"), "gate_silent", f_invalid + f_unsup)
     _add_path(("e_in_flt", "e_flt_instant"), ("inbound", "filter"), "gate_instant", f_greet + f_fb + f_gray)
     _add_path(("e_in_flt", "e_flt_emg"), ("inbound", "filter"), "gate_emergency", f_emg)
+    _add_path(("e_in_flt", "e_flt_handoff"), ("inbound", "filter"), "gate_staff",
+              max(0, int(filter_counts_7d.get("human_request", 0) or 0)))
 
     stage_total = 0
     for raw_stage, raw_cnt in stage_counts_7d.items():

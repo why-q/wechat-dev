@@ -387,7 +387,7 @@ class DashboardMonitorRenderTests(unittest.TestCase):
 
         # 4-card KPI strip
         self.assertIn('class="kpi-strip"', html_out)
-        self.assertIn("24h 综合在线率", html_out)
+        self.assertIn("24h 探活可用率", html_out)
         self.assertIn("98.4%", html_out)
         self.assertIn("5 / 8 正常", html_out)
         self.assertIn("312 ms", html_out)
@@ -697,7 +697,7 @@ class DashboardMonitorRenderTests(unittest.TestCase):
                         "checked_at_utc": "2026-11-30T07:30:00Z",
                     },
                     "history": [],
-                    "stats_24h": {},
+                    "stats_24h": {"active_total": 50},
                 },
                 {
                     "key": "rag_llm_api",
@@ -723,6 +723,7 @@ class DashboardMonitorRenderTests(unittest.TestCase):
             "recent_incidents": [],
         }
         html_out = render_admin_monitor_page(payload)
+        self.assertIn("暂无 24h 有效探活样本", html_out)
         # decision_api card must show unconfigured (not ok / not 145 ms)
         cards = dict(
             re.findall(

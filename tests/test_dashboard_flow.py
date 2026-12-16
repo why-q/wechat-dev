@@ -167,6 +167,21 @@ class DashboardFlowUnitTests(unittest.TestCase):
         self.assertEqual(unknown_plan["status"], "landed")
         self._assert_contiguous_plan(unknown_plan)
 
+    def test_explicit_handoff_is_counted_in_both_dashboard_views(self) -> None:
+        from support_backend.dashboard_charts import render_admin_overview
+
+        with tempfile.TemporaryDirectory() as root, SupportStore(Path(root) / "support.db") as store:
+            pipeline = SupportPipeline(store)
+            pipeline.ingest_sync({"to_user": "library", "from_user": "reader", "msg_type": "text",
+                                  "content": "人工", "msg_id": "ask-staff"})
+            counts = build_flow_feed_payload(store.list_flow_events())["counts"]
+            self.assertEqual(counts["gates"]["gate_staff"], 1)
+            self.assertEqual(counts["edges"]["e_flt_handoff"], 1)
+            self.assertEqual(counts["hubs"]["scheduler"], 0)
+            analytics = store.dashboard_admin_analytics()
+            self.assertEqual(analytics["filter_7d"]["total_non_gray"], 1)
+            self.assertIn("人工请求1条", render_admin_overview(analytics, reply_mode_text="影子模式"))
+
     def test_corridor_counts_svg_xml_speed_controls_in_place_detail_and_xss_escaping(self) -> None:
         counts = compute_corridor_counts(
             {"question": 5, "greeting": 2, "emergency": 1, "invalid": 1},

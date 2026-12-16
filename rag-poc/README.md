@@ -47,4 +47,4 @@ uv run --locked python -m rag_poc.cli query "合成问题：开放时间是什�
 uv run --locked python -m unittest discover -s tests -v
 ```
 
-检索结果低于相似度阈值时直接拒答；通过阈值后由 `CitationQueryEngine` 核对 `source_nodes` 序号并附带本地截断摘录，剔除模型自行生成的链接。所有异常均脱敏输出，不打印底层 API 密钥、请求头或完整端点。
+检索结果低于相似度阈值时直接拒答。通过阈值的回答必须标注至少一个可核对的来源编号，缺失或越界时拒绝输出。校验通过后附带本地截断摘录，剔除模型自行生成的链接。所有异常均脱敏输出，不打印底层 API 密钥、请求头或完整端点。
