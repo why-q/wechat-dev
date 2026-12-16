@@ -429,7 +429,7 @@ class FallbackHardeningTests(unittest.TestCase):
                     if name != "no MsgId":
                         payload["MsgId"] = f"test-maintenance-{name}"
                     with (
-                        patch.object(app_mod, "urlopen", side_effect=receipts) as forward,
+                        patch.object(app_mod, "_forward_urlopen", side_effect=receipts) as forward,
                         patch.object(app_mod, "_send_customer_message", return_value=True) as send,
                     ):
                         statuses = [
@@ -500,7 +500,7 @@ class FallbackHardeningTests(unittest.TestCase):
             patch.object(app_mod, "_FORWARD_URL", relay),
             patch.object(app_mod, "_FORWARD_FAIL_OPEN", False),
             patch.object(app_mod, "_AUTO_REPLY_ENABLED", False),
-            patch.object(app_mod, "urlopen", side_effect=forward),
+            patch.object(app_mod, "_forward_urlopen", side_effect=forward),
             patch.object(app_mod, "_send_customer_message", return_value=True) as send,
         ):
             client = TestClient(app_mod.app)

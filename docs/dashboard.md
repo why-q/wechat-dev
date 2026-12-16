@@ -47,6 +47,8 @@
 
 ## 4. 浏览器桌面通知与分级提醒（`notifications.py`）
 
+桌面通知只提示来信和待办，不展示读者原文或工单摘要。登录工作台后可在站内提醒中查看预览。
+
 - **增量轮询**：`GET /dashboard/notifications/poll`（管理员或 `view_workbench`，脱敏且遮蔽灰度入组口令）跟踪读者来信（`after_inbound_id`，仅 `L1` 请求）、人工工单待办（`after_id`）、服务宕机无备选告警（`after_monitor_id`）、公告（`after_announcement_seq`）及馆员反馈（`after_staff_feedback_id`）。来信提醒和工单待办按当前承办部门分发。未关联工单的来信归流通部提醒，管理员接收全量。
 - **三级提醒频率**（侧栏常驻切换，`localStorage` 跨标签同步）：
   - `L1 全部`：提醒当前承办部门及管理员收到的真实读者来信，同一轮询里的工单提醒去重。未建单来信的提醒直达读者私信。
@@ -86,6 +88,7 @@
 - **全员可达与零权限落页**：所有已登录馆员均可见「问题反馈」入口，零细分权限账号登录后默认落地该页以便直接发起权限申请；管理员侧栏显示「馆员反馈」与待处理数角标。
 - **多模态反馈与网页录屏**：支持 `BUG 反馈` / `权限申请` / `功能建议` / `其他事项`，支持 `Ctrl+V` 贴图、拖拽/选择图片（PNG/JPEG/GIF/WebP ≤ 10MB）、视频（MP4/WebM/MOV/MKV ≤ 50MB）与 PDF/UTF-8 文本日志（`.txt`/`.log`/`.md`/`.csv`/`.json` ≤ 10MB），单次最多 6 个附件（最多 2 段视频，总计 ≤ 80MB），并内置 `getDisplayMedia` + `MediaRecorder` 网页录屏（最长 3 分钟 / 48MB）与 XHR 实时上传进度条。
 - **收起与展开**：每条反馈默认一行，显示状态和标题。管理员在宽屏上还能直接看到类型、提交人和提交时间。点击展开可查看完整标题、提交信息、正文、附件与处理记录。馆员通过「提交反馈」弹窗填写，管理员通过「处理与回复」弹窗更新状态和回复。管理员不再提供「代录 / 测试提交」，历史记录保持不变。
+- 示例 Nginx 配置允许两次馆员反馈同时提交。如收到 HTTP 429，请稍后重试。
 - **处理、流式播放与安全隔离**：本地附件由 `StaffFeedbackMediaStore`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`，`0700`/`0600`）托管；`GET /dashboard/staff-feedback/attachments/{id}` 严格校验提交者或管理员归属并支持视频 HTTP `206` Range 拖拽播放；专属 CSP 启用 `blob:` 媒体预览；提交含 5 分钟 10 次限流与失败删盘回滚，Nginx 对提交放宽至 `86m`/`120s`；馆员可撤回 `open` 反馈，管理员可筛选状态（`open`/`in_progress`/`resolved`/`closed`）、快捷跳转 `/dashboard/admin/users`、填写回复并两步删除，数据独立于读者业务历史保留。
 
 ## 10. 「阅览室」视觉规范与宋体子集
@@ -93,6 +96,7 @@
 - **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`228px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
 - **后台运行时样式与字体**：服务端后台加载 [dashboard.css](dashboard-demo/dashboard.css) 与 `fonts/` 中自托管的 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）。`wechat-relay.service` 将两者只读挂载到 `/srv/wechat-relay/`，后台通过 `/dashboard/static/dashboard.css` 和 `/dashboard/static/fonts/{name}` 提供。动态读者文本强制使用无衬线字体，避免缺字混排。
 - **静态演示页范围**：`index.html` 与 `librarian.html` 标注快照 `2026-11-27 16:20`，`eval.html` 是带示例数据的 DEMO，页面数据标记为 `2026-11-30`。这些 HTML 页面各自内嵌样式，不是服务端渲染后台，也不会随后台界面自动更新。仓库 Nginx 示例配置将 `/demo/` 单独映射到 `/var/www/wechat-dashboard-demo/`；只在需要维护静态演示时同步 HTML。后台实际使用 `dashboard.css` 和 `fonts/`，这两项需与当前界面保持一致。
+- 更新 `eval.html` 的内联脚本时，一并更新 Nginx `/demo/` 的 `script-src` SHA-256 校验值。该页只演示本地交互，浏览器禁止表单外发。
 - **维护命令**：
   ```bash
   # 新增标题文案后重建字体子集

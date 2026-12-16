@@ -1,6 +1,7 @@
 """Consumer-facing tests for the plaintext callback and local dashboard."""
 
 import asyncio
+from email.message import Message
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from types import ModuleType
@@ -15,6 +17,10 @@ from unittest.mock import AsyncMock, patch
 import xml.etree.ElementTree as ET
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPHandler, HTTPSHandler
+from urllib.response import addinfourl
+
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 os.environ["WECHAT_TOKEN"] = "test-only-token"
 
@@ -62,7 +68,10 @@ class _ASGIClient:
         self.application = application
         self.response_body_sent = False
 
-    def request(
+    def request(self, *args, **kwargs):
+        return asyncio.run(self.async_request(*args, **kwargs))
+
+    async def async_request(
         self,
         method: str,
         path: str,
@@ -70,6 +79,9 @@ class _ASGIClient:
         query: str = "",
         body: bytes = b"",
         headers: dict[str, str] | None = None,
+        host: str = "localhost",
+        client: tuple[str, int] = ("127.0.0.1", 12345),
+        server: tuple[str, int] = ("127.0.0.1", 8000),
     ):
         self.response_body_sent = False
         response_start = {}
@@ -86,12 +98,12 @@ class _ASGIClient:
             "query_string": query.encode("ascii"),
             "root_path": "",
             "headers": [
-                (b"host", b"testserver"),
+                (b"host", host.encode("ascii")),
                 (b"content-type", b"application/xml"),
                 *[(key.lower().encode("ascii"), value.encode("utf-8")) for key, value in (headers or {}).items()],
             ],
-            "client": ("127.0.0.1", 12345),
-            "server": ("127.0.0.1", 8000),
+            "client": client,
+            "server": server,
             "state": {},
         }
 
@@ -109,7 +121,7 @@ class _ASGIClient:
                 response_body.extend(message.get("body", b""))
                 if not message.get("more_body", False):
                     self.response_body_sent = True
-        asyncio.run(self.application(scope, receive, send))
+        await self.application(scope, receive, send)
         return _Response(
             status_code=response_start["status"],
             headers={key.decode().lower(): value.decode() for key, value in response_start["headers"]},
@@ -143,6 +155,33 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertIn("text/html", response.headers["content-type"])
         self.assertIn('<section aria-labelledby="messages-title">', response.text)
         self.assertEqual(response.text.count("<section"), response.text.count("</section>"))
+
+    def test_dashboard_requires_direct_loopback_client_server_and_host(self):
+        cases = (
+            ({"host": "localhost:8000"}, 200),
+            ({"host": "127.0.0.1:8000"}, 200),
+            ({"host": "[::1]:8000", "client": ("::1", 12345), "server": ("::1", 8000)}, 200),
+            ({"host": "localhost:8000", "server": ("0.0.0.0", 8000)}, 200),
+            ({"client": ("192.0.2.10", 12345)}, 404),
+            ({"host": "outside.invalid"}, 404),
+            ({"host": "localhost:8000/outside"}, 404),
+            ({"headers": {"host": "outside.invalid"}}, 404),
+            ({"headers": {"Forwarded": "for=127.0.0.1"}}, 404),
+            ({"headers": {"X-Forwarded-Proto": "https"}}, 404),
+            ({"headers": {"X-Real-IP": "192.0.2.10"}}, 404),
+        )
+        trusted_proxy = _ASGIClient(ProxyHeadersMiddleware(wechat_app.app, trusted_hosts="*"))
+        for path in ("/", "/messages"):
+            for kwargs, expected in cases:
+                with self.subTest(path=path, request=kwargs):
+                    self.assertEqual(self.client.request("GET", path, **kwargs).status_code, expected)
+            with self.subTest(path=path, trusted_proxy=True):
+                response = trusted_proxy.request(
+                    "GET", path,
+                    client=("192.0.2.10", 12345),
+                    headers={"X-Forwarded-For": "127.0.0.1"},
+                )
+                self.assertEqual(response.status_code, 404)
 
     def test_lifespan_keeps_webhook_available_when_rag_initialization_fails(self):
         package = ModuleType("rag_poc")
@@ -659,7 +698,7 @@ class CallbackDashboardTests(unittest.TestCase):
                     ):
                         with patch.object(wechat_app, "_FORWARD_TOKEN", "relay-secret-token"):
                             with patch.object(wechat_app, "_FORWARD_TIMEOUT_SECONDS", 2.5):
-                                with patch.object(wechat_app, "urlopen", side_effect=fake_urlopen):
+                                with patch.object(wechat_app, "_forward_urlopen", side_effect=fake_urlopen):
                                     response = self.client.request(
                                         "POST",
                                         "/wechat",
@@ -707,7 +746,7 @@ class CallbackDashboardTests(unittest.TestCase):
             wechat_app, "_TOKEN", ""
         ):
             with patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"):
-                with patch.object(wechat_app, "urlopen") as open_url:
+                with patch.object(wechat_app, "_forward_urlopen") as open_url:
                     response = self.client.request(
                         "POST",
                         "/wechat",
@@ -732,7 +771,7 @@ class CallbackDashboardTests(unittest.TestCase):
         ):
             with patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"):
                 with patch.object(wechat_app, "_FORWARD_FAIL_OPEN", True):
-                    with patch.object(wechat_app, "urlopen", side_effect=TimeoutError("timed out")):
+                    with patch.object(wechat_app, "_forward_urlopen", side_effect=TimeoutError("timed out")):
                         with self.assertLogs("uvicorn.error", level="WARNING") as captured:
                             response = self.client.request(
                                 "POST",
@@ -751,7 +790,7 @@ class CallbackDashboardTests(unittest.TestCase):
                     fp=io.BytesIO(b""),
                 )
                 with patch.object(wechat_app, "_FORWARD_FAIL_OPEN", False):
-                    with patch.object(wechat_app, "urlopen", side_effect=http_error):
+                    with patch.object(wechat_app, "_forward_urlopen", side_effect=http_error):
                         strict_response = self.client.request(
                             "POST",
                             "/wechat",
@@ -779,7 +818,7 @@ class CallbackDashboardTests(unittest.TestCase):
                 with self.subTest(receipt=receipt):
                     upstream = io.BytesIO(receipt)
                     upstream.status = 200
-                    with patch.object(wechat_app, "urlopen", return_value=upstream):
+                    with patch.object(wechat_app, "_forward_urlopen", return_value=upstream):
                         response = self.client.request(
                             "POST", "/wechat", body=body, headers={"x-wx-source": "cloudbase"}
                         )
@@ -790,6 +829,47 @@ class CallbackDashboardTests(unittest.TestCase):
             wechat_app._validate_forward_url("ftp://example.com/relay")
         with self.assertRaises(RuntimeError):
             wechat_app._validate_forward_url("https://user:pass@example.com/relay")
+
+    def test_forward_urls_require_https_except_for_loopback(self):
+        for env_name in ("WECHAT_FORWARD_URL", "WECHAT_ARTICLE_INGEST_URL"):
+            for url in (
+                "https://receiver.invalid/relay",
+                "http://localhost:8000/relay",
+                "http://127.0.0.2:8000/relay",
+                "http://[::1]:8000/relay",
+            ):
+                with self.subTest(env=env_name, url=url):
+                    self.assertEqual(wechat_app._validate_forward_url(url, env_name=env_name), url)
+            for url in (
+                "http://receiver.invalid/relay",
+                "http://localhost.receiver.invalid/relay",
+                "http://192.168.1.10/relay",
+                "http://[::]:8000/relay",
+            ):
+                with self.subTest(env=env_name, url=url):
+                    with self.assertRaisesRegex(RuntimeError, rf"{env_name}.*HTTPS"):
+                        wechat_app._validate_forward_url(url, env_name=env_name)
+
+    def test_forward_callback_and_articles_do_not_follow_redirects_to_http(self):
+        endpoint = "https://receiver.invalid/relay"
+
+        def redirect(request):
+            headers = Message()
+            headers["Location"] = "http://receiver.invalid/relay"
+            response = addinfourl(io.BytesIO(), headers, request.full_url, 302)
+            response.msg = "Found"
+            return response
+
+        with (
+            patch.object(wechat_app, "_FORWARD_URL", endpoint),
+            patch.object(HTTPSHandler, "https_open", side_effect=redirect),
+            patch.object(HTTPHandler, "http_open", side_effect=AssertionError) as insecure,
+        ):
+            self.assertEqual(wechat_app._forward_callback({"msg_type": "text"}), (None, None))
+            with self.assertRaises(wechat_app._WeChatArticleSyncError) as caught:
+                wechat_app._forward_article_batch(endpoint, {})
+            insecure.assert_not_called()
+        self.assertEqual(caught.exception.code, "backend_ingest_http_error")
 
     def test_cloud_expected_headers_reject_mismatches_but_allow_container_check(self):
         text_body = json.dumps(
@@ -881,7 +961,7 @@ class CallbackDashboardTests(unittest.TestCase):
 
                         with patch.object(
                             wechat_app,
-                            "urlopen",
+                            "_forward_urlopen",
                             return_value=FakeResponse(
                                 json.dumps(
                                     {
@@ -909,7 +989,7 @@ class CallbackDashboardTests(unittest.TestCase):
 
                         with patch.object(
                             wechat_app,
-                            "urlopen",
+                            "_forward_urlopen",
                             return_value=FakeResponse(
                                 json.dumps(
                                     {
@@ -953,7 +1033,7 @@ class CallbackDashboardTests(unittest.TestCase):
                     wechat_app, "_FORWARD_URL", "https://secret.invalid/relay/wechat"
                 ):
                     with patch.object(wechat_app, "_FORWARD_FAIL_OPEN", True):
-                        with patch.object(wechat_app, "urlopen", side_effect=err):
+                        with patch.object(wechat_app, "_forward_urlopen", side_effect=err):
                             with self.assertLogs("uvicorn.error", level="WARNING") as captured:
                                 res = self.client.request(
                                     "POST",
@@ -1363,7 +1443,7 @@ class CallbackDashboardTests(unittest.TestCase):
         with (
             patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"),
             patch.object(wechat_app, "MAX_UPSTREAM_JSON_BYTES", 64),
-            patch.object(wechat_app, "urlopen", return_value=OversizedResponse(b"a" * 100)),
+            patch.object(wechat_app, "_forward_urlopen", return_value=OversizedResponse(b"a" * 100)),
         ):
             ok, parsed = wechat_app._forward_callback({"msg_type": "text", "transport": "cloud"})
         self.assertIsNone(ok)
@@ -1371,7 +1451,7 @@ class CallbackDashboardTests(unittest.TestCase):
 
         with (
             patch.object(wechat_app, "MAX_UPSTREAM_JSON_BYTES", 64),
-            patch.object(wechat_app, "urlopen", return_value=OversizedResponse(b"a" * 100)),
+            patch.object(wechat_app, "_forward_urlopen", return_value=OversizedResponse(b"a" * 100)),
         ):
             with self.assertRaises(wechat_app._WeChatArticleSyncError) as batch_err:
                 wechat_app._forward_article_batch("https://receiver.invalid/relay/articles/ingest", {})
@@ -1437,6 +1517,60 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertEqual(len(captured_wx_headers), 32)
         self.assertTrue(all(len(val) <= 512 for val in captured_wx_headers.values()))
 
+    def test_sync_rejects_concurrent_writes_until_cancelled_requests_worker_exits(self):
+        release = threading.Event()
+        loop = None
+        started = None
+
+        def forward_batch(target_url, payload):
+            if payload["origin_source"] == "freepublish":
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(timeout=5):
+                    raise AssertionError("article sync worker was not released")
+                raise wechat_app._WeChatArticleSyncError("synthetic ingest failure")
+            return {"ok": True, "created": 1}
+
+        headers = {"authorization": "Bearer sync-tok"}
+        other_body = b'{"source":"material"}'
+
+        async def exercise():
+            nonlocal loop, started
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            active = asyncio.create_task(self.client.async_request(
+                "POST", "/sync/articles", headers=headers,
+            ))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                concurrent = await asyncio.wait_for(self.client.async_request(
+                    "POST", "/sync/articles",
+                    body=b'{"source":"material","dry_run":true}', headers=headers,
+                ), timeout=2)
+                self.assertEqual(concurrent.status_code, 409)
+                self.assertEqual(json.loads(concurrent.text)["detail"]["code"], "article_sync_in_progress")
+
+                active.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await active
+                still_running = await asyncio.wait_for(self.client.async_request(
+                    "POST", "/sync/articles", body=other_body, headers=headers,
+                ), timeout=2)
+                self.assertEqual(still_running.status_code, 409)
+            finally:
+                release.set()
+
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-tok"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "http://127.0.0.1:8000/relay/articles/ingest"),
+            patch.object(wechat_app, "_fetch_wechat_articles_page", return_value={"item": [{}]}),
+            patch.object(wechat_app, "_forward_article_batch", side_effect=forward_batch),
+        ):
+            # asyncio.run joins the cancelled request's worker before the retry.
+            asyncio.run(exercise())
+            retry = self.client.request("POST", "/sync/articles", body=other_body, headers=headers)
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(json.loads(retry.text)["created"], 1)
+
     def test_fallback_article_sync_uses_independent_config(self):
         ingest_url = "https://articles.invalid/relay/articles/ingest"
         article = {
@@ -1451,7 +1585,8 @@ class CallbackDashboardTests(unittest.TestCase):
             patch.object(wechat_app, "_ARTICLE_INGEST_TOKEN", "article-ingest-token"),
             patch.object(wechat_app, "_FORWARD_URL", "https://callbacks.invalid/relay/wechat"),
             patch.object(wechat_app, "_FORWARD_TOKEN", "callback-token"),
-            patch.object(wechat_app, "urlopen", side_effect=[page, receipt]) as upstream,
+            patch.object(wechat_app, "urlopen", return_value=page) as fetcher,
+            patch.object(wechat_app, "_forward_urlopen", return_value=receipt) as upstream,
         ):
             response = self.client.request(
                 "POST", "/sync/articles", body=b'{"use_open_api":true}',
@@ -1466,7 +1601,8 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertEqual(summary["created"], 1)
         self.assertEqual(summary["total_stored"], 1)
 
-        fetch, ingest = (call.args[0] for call in upstream.call_args_list)
+        fetch = fetcher.call_args.args[0]
+        ingest = upstream.call_args.args[0]
         self.assertEqual(fetch.full_url, "http://api.weixin.qq.com/cgi-bin/freepublish/batchget")
         self.assertEqual(ingest.full_url, ingest_url)
         self.assertEqual(ingest.get_header("Authorization"), "Bearer article-ingest-token")
@@ -1482,7 +1618,7 @@ class CallbackDashboardTests(unittest.TestCase):
                 wechat_app, "_request_json",
                 return_value={"total_count": 1, "item": [{"article_id": "article-1"}]},
             ),
-            patch.object(wechat_app, "urlopen", return_value=receipt),
+            patch.object(wechat_app, "_forward_urlopen", return_value=receipt),
         ):
             response = self.client.request(
                 "POST", "/sync/articles", body=b'{"use_open_api":true}',
@@ -1514,7 +1650,7 @@ class CallbackDashboardTests(unittest.TestCase):
         with (
             patch.object(wechat_app, "_FORWARD_TOKEN", "ingest-only-token"),
             patch.object(wechat_app, "_ARTICLE_INGEST_TOKEN", "admin-article-token"),
-            patch.object(wechat_app, "urlopen", side_effect=fake_urlopen),
+            patch.object(wechat_app, "_forward_urlopen", side_effect=fake_urlopen),
         ):
             result = wechat_app._forward_article_batch(
                 "https://receiver.invalid/relay/articles/ingest", {"items": []}
@@ -1525,7 +1661,7 @@ class CallbackDashboardTests(unittest.TestCase):
         with (
             patch.object(wechat_app, "_FORWARD_TOKEN", "shared-forward-token"),
             patch.object(wechat_app, "_ARTICLE_INGEST_TOKEN", ""),
-            patch.object(wechat_app, "urlopen", side_effect=fake_urlopen),
+            patch.object(wechat_app, "_forward_urlopen", side_effect=fake_urlopen),
         ):
             wechat_app._forward_article_batch(
                 "https://receiver.invalid/relay/articles/ingest", {"items": []}

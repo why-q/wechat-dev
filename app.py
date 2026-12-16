@@ -15,9 +15,10 @@ from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from ipaddress import IPv6Address, ip_address
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
-from urllib.request import Request as URLRequest, urlopen
+from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener, urlopen
 
 from defusedxml import ElementTree as SafeET
 from defusedxml.common import DefusedXmlException
@@ -60,6 +61,28 @@ def _env_int(name: str, default: int, *, min_value: int, max_value: int) -> int:
     return parsed
 
 
+def _is_loopback_ip(host: str) -> bool:
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+def _is_loopback_authority(authority: str) -> bool:
+    match = re.fullmatch(
+        r"(localhost\.?|[0-9.]+|\[[0-9a-f:.]*:[0-9a-f:.]*\])(?::([0-9]{1,5}))?",
+        authority,
+        re.IGNORECASE,
+    )
+    if match is None or (match[2] is not None and int(match[2]) > 65535):
+        return False
+    host = match[1]
+    return host.lower().rstrip(".") == "localhost" or _is_loopback_ip(host.strip("[]"))
+
+
 def _validate_forward_url(url: str, *, env_name: str = "WECHAT_FORWARD_URL") -> str:
     cleaned = url.strip()
     if not cleaned:
@@ -82,7 +105,18 @@ def _validate_forward_url(url: str, *, env_name: str = "WECHAT_FORWARD_URL") -> 
         or "@" in parsed.netloc
     ):
         raise RuntimeError(f"{env_name} must be a valid http or https URL without credentials")
+    if parsed.scheme == "http" and not _is_loopback_authority(parsed.netloc):
+        raise RuntimeError(f"{env_name} must use HTTPS unless the destination is loopback")
     return cleaned
+
+
+class _NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Keep credentials on the configured origin and transport.
+_forward_urlopen = build_opener(_NoRedirects()).open
 
 
 def _resolve_runtime_modes(forward_url: str, token: str) -> tuple[bool, bool, bool]:
@@ -200,6 +234,7 @@ _ACCESS_TOKEN_LOCK = threading.Lock()
 _ACCESS_TOKEN: str | None = None
 _ACCESS_TOKEN_EXPIRES_AT = 0.0
 _MESSAGE_LOCK = threading.Lock()
+_ARTICLE_SYNC_LOCK = threading.Lock()
 
 
 def _rag_failure_details(exc: Exception, fallback_code: str) -> tuple[str, str, str]:
@@ -831,7 +866,7 @@ def _forward_callback(envelope: dict[str, object]) -> tuple[bool | None, dict[st
     data = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     req = URLRequest(target_url, data=data, headers=headers, method="POST")
     try:
-        with urlopen(req, timeout=_FORWARD_TIMEOUT_SECONDS) as response:
+        with _forward_urlopen(req, timeout=_FORWARD_TIMEOUT_SECONDS) as response:
             status = getattr(response, "status", 200)
             response_body = _read_bounded_response(response, MAX_UPSTREAM_JSON_BYTES)
     except HTTPError as exc:
@@ -1036,7 +1071,7 @@ def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     req = URLRequest(target_url, data=data, headers=headers, method="POST")
     try:
-        with urlopen(req, timeout=_ARTICLE_SYNC_TIMEOUT_SECONDS) as response:
+        with _forward_urlopen(req, timeout=_ARTICLE_SYNC_TIMEOUT_SECONDS) as response:
             status = getattr(response, "status", 200)
             raw_body = _read_bounded_response(response, MAX_UPSTREAM_JSON_BYTES)
     except HTTPError as exc:
@@ -1255,17 +1290,34 @@ async def _read_bounded_body(
     return bytes(body)
 
 
-@app.get("/", response_class=HTMLResponse)
-async def dashboard() -> HTMLResponse:
-    if not _DASHBOARD_ENABLED:
+def _require_local_dashboard(request: Request) -> None:
+    client = request.client
+    hosts = request.headers.getlist("host")
+    # Uvicorn can rewrite the client address but leaves the proxy headers in scope.
+    if (
+        not _DASHBOARD_ENABLED
+        or client is None
+        or not _is_loopback_ip(client.host)
+        or len(hosts) != 1
+        or not _is_loopback_authority(hosts[0])
+        or any(
+            name.startswith(("x-forwarded-", "x-original-", "x-rewrite-", "x-envoy-"))
+            or name in {"forwarded", "via", "x-real-ip"}
+            for name in request.headers
+        )
+    ):
         raise HTTPException(404, "not found")
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request) -> HTMLResponse:
+    _require_local_dashboard(request)
     return HTMLResponse(_DASHBOARD_HTML, headers=_DASHBOARD_HEADERS)
 
 
 @app.get("/messages", response_class=JSONResponse)
-async def recent_messages() -> JSONResponse:
-    if not _DASHBOARD_ENABLED:
-        raise HTTPException(404, "not found")
+async def recent_messages(request: Request) -> JSONResponse:
+    _require_local_dashboard(request)
     return JSONResponse(_recent_messages(), headers=_HEADERS)
 
 
@@ -1385,18 +1437,30 @@ async def sync_wechat_articles(request: Request) -> JSONResponse:
 
     wx_headers = _extract_wx_headers(request)
 
+    def run_sync() -> dict[str, object]:
+        # The worker can outlive the request, so it owns the lock until it exits.
+        if not _ARTICLE_SYNC_LOCK.acquire(blocking=False):
+            raise _WeChatArticleSyncError(
+                "Article sync already in progress",
+                code="article_sync_in_progress",
+                status_code=409,
+            )
+        try:
+            return _sync_wechat_articles(
+                source=source,
+                start_offset=start_offset,
+                page_size=page_size,
+                max_pages=max_pages,
+                forward_batch_size=forward_batch_size,
+                dry_run=dry_run,
+                use_open_api=use_open_api,
+                wx_headers=wx_headers or None,
+            )
+        finally:
+            _ARTICLE_SYNC_LOCK.release()
+
     try:
-        summary = await asyncio.to_thread(
-            _sync_wechat_articles,
-            source=source,
-            start_offset=start_offset,
-            page_size=page_size,
-            max_pages=max_pages,
-            forward_batch_size=forward_batch_size,
-            dry_run=dry_run,
-            use_open_api=use_open_api,
-            wx_headers=wx_headers or None,
-        )
+        summary = await asyncio.to_thread(run_sync)
     except _WeChatArticleSyncError as exc:
         _LOGGER.warning(
             "WeChat article sync failed: code=%s errcode=%s",

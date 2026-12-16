@@ -876,6 +876,8 @@ function runScenario(initialCursor, responses, { storage = {}, scope = null } = 
       fetchedUrls,
       fetchedScopes,
       nativeCalls,
+      toastBodies: elements['dashboard-notif-toasts'].children.flatMap((card) =>
+        card.children.filter((el) => el.className === 'notif-toast-body').map((el) => el.textContent)),
       finalCursor: storage['library_dashboard_notif_cursor_v1'],
     };
   })();
@@ -1082,7 +1084,8 @@ function runScenario(initialCursor, responses, { storage = {}, scope = null } = 
         self.assertEqual(out["staffReturn"]["fetchedScopes"], ["staff-circulation"])
         staff_call, = out["staffReturn"]["nativeCalls"]
         other_call, = out["otherAccount"]["nativeCalls"]
-        self.assertIn("合成部门待办", staff_call["body"])
+        self.assertNotIn("合成部门待办", staff_call["body"])
+        self.assertEqual(out["staffReturn"]["toastBodies"], ["合成部门待办"])
         self.assertNotEqual(staff_call["tag"], other_call["tag"])
         self.assertEqual(out["sameScopeTab"]["fetchedUrls"], [
             f"{poll_path}?after_id=100&after_monitor_id=102&after_inbound_id=101&after_announcement_seq=103&after_staff_feedback_id=104",
@@ -2448,6 +2451,7 @@ function runLevelScenario(initialStorage, responses, opts) {
   const storage = Object.assign({}, initialStorage || {});
   const fetchedUrls = [];
   const nativeCalls = [];
+  const nativeNotifications = [];
   const toastCards = [];
   let newMsgEvents = 0;
   let storageHandler = null;
@@ -2508,7 +2512,8 @@ function runLevelScenario(initialStorage, responses, opts) {
   };
 
   function FakeNotif(title, nOpts) {
-    nativeCalls.push({ title, body: nOpts && nOpts.body, tag: nOpts && nOpts.tag, requireInteraction: Boolean(nOpts && nOpts.requireInteraction) });
+    nativeCalls.push({ ...nOpts, title });
+    nativeNotifications.push(this);
   }
   FakeNotif.permission = 'granted';
   FakeNotif.requestPermission = () => Promise.resolve('granted');
@@ -2522,7 +2527,7 @@ function runLevelScenario(initialStorage, responses, opts) {
       setItem(k, v) { storage[k] = String(v); },
       removeItem(k) { delete storage[k]; },
     },
-    location: { href: 'https://dashboard.example/dashboard/librarian', pathname: '/dashboard/librarian', hash: '' },
+    location: { href: 'https://dashboard.example/dashboard/admin', pathname: '/dashboard/admin', hash: '' },
     addEventListener(ev, fn) { if (ev === 'storage') storageHandler = fn; },
     dispatchEvent(ev) { if (ev && ev.type === 'dashboard:new-messages') newMsgEvents++; },
     focus() {},
@@ -2570,6 +2575,12 @@ function runLevelScenario(initialStorage, responses, opts) {
     return {
       fetchedUrls,
       nativeCalls,
+      clickNavUrls: nativeNotifications.map((notification) => {
+        notification.onclick();
+        return window.location.href;
+      }),
+      toastBodies: toastCards.filter((card) => card.children.some((el) => el.className === 'notif-toast-foot'))
+        .map((card) => card.children.find((el) => el.className === 'notif-toast-body')?.textContent),
       toastCount: toastCards.length,
       newMsgEvents,
       barLevel: bar.getAttribute('data-level'),
@@ -2719,7 +2730,44 @@ function runLevelScenario(initialStorage, responses, opts) {
     },
   );
 
-  console.log(JSON.stringify({ level1, level2, level3, switching, inbMultiTab }));
+  const privacy = await runLevelScenario(
+    {
+      library_dashboard_notif_level_v1: '1',
+      library_dashboard_notif_cursor_v1: '10',
+      library_dashboard_notif_inbound_cursor_v1: '100',
+    },
+    [
+      {
+        latest_id: 12,
+        items: [
+          { notification_id: 11, case_id: 91 },
+          { notification_id: 12, case_id: 92, summary: '普通工单批次摘要' },
+        ],
+        inbound_latest_id: 102,
+        inbound_items: [{ seq: 101 }, { seq: 102, message_preview: '普通私信批次正文' }],
+      },
+      {
+        latest_id: 14,
+        items: [
+          { notification_id: 13, case_id: 93, reason_code: 'emergency', message_preview: '紧急工单批次正文' },
+          { notification_id: 14, case_id: 94, message_preview: '同批普通工单正文' },
+        ],
+        inbound_latest_id: 104,
+        inbound_items: [
+          { seq: 103, reason_code: 'emergency', message_preview: '紧急私信批次正文' },
+          { seq: 104, message_preview: '同批普通私信正文' },
+        ],
+      },
+      {
+        latest_id: 15,
+        items: [{ notification_id: 15, case_id: 95, summary: '单条工单摘要' }],
+        inbound_latest_id: 105,
+        inbound_items: [{ seq: 105, reason_code: 'emergency', reason_label: '紧急私信', message_preview: '单条紧急私信正文' }],
+      },
+    ],
+  );
+
+  console.log(JSON.stringify({ level1, level2, level3, switching, inbMultiTab, privacy }));
 })();
 """
         proc = subprocess.run(
@@ -2747,7 +2795,9 @@ function runLevelScenario(initialStorage, responses, opts) {
         self.assertEqual(len(l1["nativeCalls"]), 3)
         self.assertIn("智能客服兜底", l1["nativeCalls"][0]["title"])
         self.assertIn("新私信", l1["nativeCalls"][1]["title"])
-        self.assertIn("几点开馆", l1["nativeCalls"][1]["body"])
+        for idx, preview in enumerate(("静音舱报错", "几点开馆", "[图片消息]")):
+            self.assertNotIn(preview, json.dumps(l1["nativeCalls"][idx], ensure_ascii=False))
+            self.assertEqual(l1["toastBodies"][idx], preview)
         self.assertIn("图片消息", l1["nativeCalls"][2]["title"])
         self.assertEqual(l1["storage"]["library_dashboard_notif_inbound_cursor_v1"], "103")
         self.assertEqual(l1["newMsgEvents"], 2)
@@ -2769,6 +2819,8 @@ function runLevelScenario(initialStorage, responses, opts) {
         self.assertIn("服务不可用", l3["nativeCalls"][0]["title"])
         self.assertIn("紧急事项", l3["nativeCalls"][1]["title"])
         self.assertTrue(l3["nativeCalls"][1]["requireInteraction"])
+        self.assertNotIn("停电求助", json.dumps(l3["nativeCalls"][1], ensure_ascii=False))
+        self.assertEqual(l3["toastBodies"][1], "停电求助")
         self.assertEqual(l3["toastCount"], 2)  # Poll 1 non-emergency toasts suppressed!
         self.assertEqual(l3["newMsgEvents"], 2)  # Workbench auto-refresh still fires silently on poll 1 & poll 2
         self.assertEqual(l3["storage"]["library_dashboard_notif_cursor_v1"], "13")
@@ -2786,14 +2838,36 @@ function runLevelScenario(initialStorage, responses, opts) {
             ],
         )
         self.assertEqual(len(sw["nativeCalls"]), 2)
-        self.assertIn("切换后新消息", sw["nativeCalls"][0]["body"])
-        self.assertIn("L2切回后新工单", sw["nativeCalls"][1]["body"])
+        self.assertEqual(sw["toastBodies"], ["切换后新消息", "L2切回后新工单"])
+        self.assertNotIn("切换后新消息", sw["nativeCalls"][0]["body"])
+        self.assertNotIn("L2切回后新工单", sw["nativeCalls"][1]["body"])
         self.assertEqual(sw["barLevel"], "3")
         self.assertEqual(sw["pressed"], ["false", "false", "true"])
 
         # Multi-tab no-rewind on inbound cursor
         self.assertEqual(out["inbMultiTab"]["storage"]["library_dashboard_notif_inbound_cursor_v1"], "500")
         self.assertEqual(out["inbMultiTab"]["nativeCalls"], [])
+
+        # System notifications keep the category and destination; only the workbench shows the preview.
+        privacy = out["privacy"]
+        cases = (
+            ("2 条需人工回复私信", "普通工单批次摘要", "?view=cases&focus_case=92#case-92", False),
+            ("2 条读者新消息", "普通私信批次正文", "?view=inbox#inbox-102", False),
+            ("【含紧急】收到 2 条需人工回复私信", "紧急工单批次正文", "?view=cases&focus_case=93#case-93", True),
+            ("【含紧急】收到 2 条读者新消息", "紧急私信批次正文", "?view=inbox#inbox-103", True),
+            ("待人工回复", "单条工单摘要", "?view=cases&focus_case=95#case-95", False),
+            ("紧急私信", "单条紧急私信正文", "?view=inbox#inbox-105", True),
+        )
+        self.assertEqual(len(privacy["nativeCalls"]), len(cases))
+        for idx, (title, preview, target, urgent) in enumerate(cases):
+            with self.subTest(title=title):
+                native = privacy["nativeCalls"][idx]
+                self.assertIn(title, native["title"])
+                self.assertIn("馆员工作台", native["body"])
+                self.assertNotIn(preview, json.dumps(native, ensure_ascii=False))
+                self.assertIs(native["requireInteraction"], urgent)
+                self.assertIn(preview, privacy["toastBodies"][idx])
+                self.assertEqual(privacy["clickNavUrls"][idx], "https://dashboard.example/dashboard/librarian" + target)
 
 
 if __name__ == "__main__":
