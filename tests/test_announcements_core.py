@@ -60,6 +60,7 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
         self.assertEqual(self.store.overview_metrics()["schema_version"], SCHEMA_VERSION)
         self.assertIn("announcements", RESTORABLE_CONFIG_TABLES)
         self.assertIn("announcement_reads", RESTORABLE_CONFIG_TABLES)
+        self.assertIn("announcement_version_reads", RESTORABLE_CONFIG_TABLES)
         self.assertNotIn("announcements", OPERATIONAL_HISTORY_TABLES)
         self.assertNotIn("announcement_reads", OPERATIONAL_HISTORY_TABLES)
 
@@ -74,8 +75,13 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
                 str(r["name"])
                 for r in self.store._conn.execute("PRAGMA table_info(announcement_reads)").fetchall()
             }
+            version_reads_cols = {
+                str(r["name"])
+                for r in self.store._conn.execute("PRAGMA table_info(announcement_version_reads)").fetchall()
+            }
         self.assertIn("idx_announcements_order", indexes)
         self.assertIn("idx_announcements_publish_seq", indexes)
+        self.assertEqual(version_reads_cols, {"username", "publish_seq"})
         self.assertEqual(
             reads_cols,
             {"username", "last_read_publish_seq", "read_at_epoch", "read_at_utc"},
@@ -791,11 +797,104 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
             0,
         )
 
+    def test_announcement_feed_paginates_exact_read_versions_without_losing_new_publishes(self) -> None:
+        for index in range(100):
+            self.store.create_announcement(
+                title=f"置顶公告 {index + 1}",
+                content="分页回归",
+                is_pinned=True,
+                author_username="admin",
+            )
+            self.clock.advance(1)
+        omitted = self.store.create_announcement(
+            title="较旧普通公告",
+            content="应留在未读",
+            author_username="admin",
+        )
+
+        first = self.store.list_announcements_for_user("lib_a", limit=100)
+        self.assertEqual(len(first["items"]), 100)
+        self.assertTrue(all(item["is_pinned"] for item in first["items"]))
+        self.assertEqual({item["publish_seq"] for item in first["items"]}, set(range(1, 101)))
+        self.assertIsNone(first["previous_cursor"])
+        self.assertIsNotNone(first["next_cursor"])
+
+        concurrent = self.store.create_announcement(
+            title="并发新公告",
+            content="不得被旧页确认",
+            author_username="admin",
+        )
+        self.assertEqual(concurrent["publish_seq"], 102)
+        first_receipt = self.store.mark_displayed_announcements_read(
+            "lib_a", [item["publish_seq"] for item in first["items"]]
+        )
+        self.assertEqual(first_receipt["unread_count"], 2)
+        self.assertEqual(first_receipt["last_read_seq"], 100)
+
+        def parse_cursor(value: str) -> tuple[int, int, str, int, float, float, int]:
+            revision, snapshot, direction, pin, pin_time, published, aid = value.split(":")
+            return int(revision), int(snapshot), direction, int(pin), float(pin_time), float(published), int(aid)
+
+        older = self.store.list_announcements_for_user(
+            "lib_a", limit=100, cursor=parse_cursor(first["next_cursor"])
+        )
+        self.assertEqual([item["announcement_id"] for item in older["items"]], [omitted["announcement_id"]])
+        self.assertEqual(older["snapshot_seq"], 101)
+        self.assertEqual(older["unread_count"], 2)
+        second_receipt = self.store.mark_displayed_announcements_read(
+            "lib_a", [item["publish_seq"] for item in older["items"]]
+        )
+        self.assertEqual(second_receipt["last_read_seq"], 101)
+        self.assertEqual(second_receipt["unread_count"], 1)
+
+        refreshed = self.store.list_announcements_for_user("lib_a", limit=100)
+        self.assertEqual(refreshed["snapshot_seq"], 102)
+        newest_page = self.store.list_announcements_for_user(
+            "lib_a", limit=100, cursor=parse_cursor(refreshed["next_cursor"])
+        )
+        self.assertEqual(
+            [item["publish_seq"] for item in newest_page["items"]],
+            [102, 101],
+        )
+        self.assertEqual(
+            [item["is_unread"] for item in newest_page["items"]],
+            [True, False],
+        )
+        final_receipt = self.store.mark_displayed_announcements_read(
+            "lib_a", [item["publish_seq"] for item in newest_page["items"]]
+        )
+        self.assertEqual(final_receipt["unread_count"], 0)
+        self.assertEqual(final_receipt["last_read_seq"], 102)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_b")["unread_count"], 102)
+
+        stale_cursor = parse_cursor(refreshed["next_cursor"])
+        self.store.set_announcement_pinned(concurrent["announcement_id"], is_pinned=True)
+        with self.assertRaisesRegex(ValueError, "announcement order changed"):
+            self.store.list_announcements_for_user("lib_a", limit=100, cursor=stale_cursor)
+
+    def test_restore_preserves_pinned_read_ahead_of_unread_announcement(self) -> None:
+        self.store.create_announcement(title="未读公告", content="普通公告", author_username="admin")
+        pinned = self.store.create_announcement(
+            title="已读公告", content="置顶公告", author_username="admin", is_pinned=True,
+        )
+        self.store.mark_displayed_announcements_read("lib", [pinned["publish_seq"]])
+        backup = self.root / "pinned.sqlite"
+        self.store.export_sqlite_backup(backup)
+        self.store.mark_announcements_read("lib", up_to_seq=pinned["publish_seq"])
+        self.store.restore_from_sqlite(backup, include_config=True)
+        feed = self.store.list_announcements_for_user("lib")
+        self.assertEqual([(a["title"], a["is_unread"]) for a in feed["items"]],
+                         [("已读公告", False), ("未读公告", True)])
+
     def test_announcement_reads_survives_clear_history_and_restores_with_config(self) -> None:
         a1 = self.store.create_announcement(title="保留公告一", content="正文一", author_username="admin")
         a2 = self.store.create_announcement(title="保留公告二", content="正文二", author_username="admin")
+        a3 = self.store.create_announcement(title="保留公告三", content="正文三", author_username="admin")
         self.assertEqual(self.store.mark_announcements_read("lib_keep", up_to_seq=a1["publish_seq"]), 1)
-        self.assertEqual(self.store.mark_announcements_read("lib_all", up_to_seq=a2["publish_seq"]), 2)
+        partial = self.store.mark_displayed_announcements_read("lib_keep", [a3["publish_seq"]])
+        self.assertEqual(partial["last_read_seq"], 1)
+        self.assertEqual(partial["unread_count"], 1)
+        self.assertEqual(self.store.mark_announcements_read("lib_all", up_to_seq=a3["publish_seq"]), 3)
 
         self.store.ingest_event(
             {
@@ -813,7 +912,7 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
         # clear_operational_history preserves announcement_reads
         self.store.clear_operational_history()
         self.assertEqual(self.store.get_announcement_read_seq("lib_keep"), 1)
-        self.assertEqual(self.store.get_announcement_read_seq("lib_all"), 2)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_all"), 3)
 
         # Advance lib_keep to 2 and add another user after backup
         self.store.mark_announcements_read("lib_keep", up_to_seq=2)
@@ -827,9 +926,12 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
         # restore_from_sqlite(include_config=True) restores announcement_reads from backup
         restored = self.store.restore_from_sqlite(backup_path, include_config=True)
         self.assertEqual(restored["announcement_reads"], 2)
+        self.assertEqual(restored["announcement_version_reads"], 1)
         self.assertEqual(self.store.get_announcement_read_seq("lib_keep"), 1)
-        self.assertEqual(self.store.get_announcement_read_seq("lib_all"), 2)
+        self.assertEqual(self.store.get_announcement_read_seq("lib_all"), 3)
         self.assertEqual(self.store.get_announcement_read_seq("lib_after"), 0)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_keep")["unread_count"], 1)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_after")["unread_count"], 3)
 
 
 class AnnouncementNotificationHelperAndJsTests(unittest.TestCase):
