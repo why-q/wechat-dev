@@ -16,8 +16,8 @@ import sqlite3
 import threading
 from typing import Any
 
-from .presets import _FRONTMATTER_RE, _extract_preset_id, split_frontmatter
-from .shared import atomic_write_text
+from .presets import _extract_preset_id, split_frontmatter
+from .shared import FRONTMATTER_RE, atomic_write_text
 
 SEED_STATE_FILENAME = ".seed-state.json"
 EVAL_CASES_FILENAME = "cases.jsonl"
@@ -109,7 +109,7 @@ def _replace_markdown_body_preserving_frontmatter(raw_markdown: str, new_body: s
     """Replace the Markdown body of a document while keeping YAML frontmatter bytes intact."""
     normalized = raw_markdown.lstrip("\ufeff")
     clean_body = str(new_body).strip()
-    match = _FRONTMATTER_RE.match(normalized)
+    match = FRONTMATTER_RE.match(normalized)
     if match is None:
         return f"{clean_body}\n" if clean_body else ""
     header = normalized[: match.end()]
@@ -197,6 +197,20 @@ def mark_category_seeded(
         return new_state
 
 
+def ensure_external_seed_state(root: Path, directory: Path, category: str, *,
+                               file_mode: int = 0o600, dir_mode: int = 0o700) -> None:
+    """Keep a local marker for readers that only receive the asset directory."""
+    if directory.parent != root and category in {"corpus", "presets", "eval"}:
+        if not is_category_seeded(directory, category):
+            mark_category_seeded(directory, category, file_mode=file_mode, dir_mode=dir_mode)
+
+
+def _asset_seeded(directory: Path, category: str, runtime_root: Path | None) -> bool:
+    if runtime_root is not None:
+        return is_category_seeded(runtime_root, category)
+    return is_category_seeded(directory.parent, category) or is_category_seeded(directory, category)
+
+
 def resolve_runtime_root(
     *,
     dynamic_corpus_dir: Path | None = None,
@@ -235,8 +249,7 @@ def resolve_active_eval_cases_path(
     if eval_dir is not None:
         ev_dir = Path(eval_dir)
         runtime_file = ev_dir / EVAL_CASES_FILENAME
-        root = Path(runtime_root) if runtime_root is not None else ev_dir.parent
-        if is_category_seeded(root, "eval") or runtime_file.is_file():
+        if runtime_file.is_file() or _asset_seeded(ev_dir, "eval", runtime_root):
             return runtime_file
     return Path(seed_cases_path)
 
@@ -251,8 +264,7 @@ def resolve_active_corpus_dirs(
     static_path = Path(static_corpus_dir)
     if dynamic_corpus_dir is not None:
         dyn_path = Path(dynamic_corpus_dir)
-        root = Path(runtime_root) if runtime_root is not None else dyn_path.parent
-        if is_category_seeded(root, "corpus"):
+        if _asset_seeded(dyn_path, "corpus", runtime_root):
             return (dyn_path, None)
         return (static_path, dyn_path)
     return (static_path, None)
@@ -268,8 +280,7 @@ def resolve_active_presets_dirs(
     static_path = Path(static_corpus_dir) if static_corpus_dir is not None else None
     dyn_path = Path(dynamic_presets_dir) if dynamic_presets_dir is not None else None
     if dyn_path is not None:
-        root = Path(runtime_root) if runtime_root is not None else dyn_path.parent
-        if is_category_seeded(root, "presets"):
+        if _asset_seeded(dyn_path, "presets", runtime_root):
             return (None, dyn_path)
     return (static_path, dyn_path)
 
@@ -892,9 +903,7 @@ def migrate_runtime_assets(
                 "seeded_now": False,
                 "errors": [],
             }
-            continue
-
-        if cat == "corpus":
+        elif cat == "corpus":
             category_results[cat] = _migrate_corpus_category(
                 root=root,
                 src_dir=static_src,
@@ -944,6 +953,10 @@ def migrate_runtime_assets(
                 file_mode=file_mode,
                 dir_mode=dir_mode,
             )
+
+        result = category_results[cat]
+        if not dry_run and (result["already_seeded"] or result["seeded_now"]):
+            ensure_external_seed_state(root, dst_dir, cat, file_mode=file_mode, dir_mode=dir_mode)
 
     return {
         "runtime_root": str(root),

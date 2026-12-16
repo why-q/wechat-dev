@@ -21,7 +21,7 @@ from .filters import (
     classify_message,
     is_reader_closing_ack,
 )
-from .shared import atomic_write_text
+from .shared import FRONTMATTER_RE, atomic_write_text
 
 try:
     import yaml as _yaml
@@ -43,7 +43,6 @@ MAX_FILTER_FILE_BYTES = 64 * 1024
 MAX_FILTER_PATTERN_LEN = 1200
 
 _RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
-_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _QUANTIFIER_BRACE_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
 
 _KNOWN_FRONTMATTER_KEYS = frozenset(
@@ -392,10 +391,10 @@ def _parse_filter_frontmatter(raw_markdown: str) -> tuple[dict[str, Any], str, s
     if byte_len > MAX_FILTER_FILE_BYTES:
         return {}, "", f"file_too_large:{byte_len}>{MAX_FILTER_FILE_BYTES}"
     normalized = raw_markdown.lstrip("\ufeff")
-    match = _FRONTMATTER_RE.match(normalized)
+    match = FRONTMATTER_RE.match(normalized)
     if match is None:
         return {}, "", "missing_or_invalid_frontmatter"
-    yaml_text = match.group(1)
+    yaml_text = match.group(1) or ""
     notes = normalized[match.end() :].strip()
     if _yaml is not None:
         try:

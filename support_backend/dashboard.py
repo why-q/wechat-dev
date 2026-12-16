@@ -46,6 +46,7 @@ from .assets_migration import (
     ASSET_CATEGORIES,
     EVAL_CASES_FILENAME,
     SEED_STATE_FILENAME,
+    ensure_external_seed_state,
     is_category_seeded,
     mark_category_seeded,
     resolve_active_corpus_dirs,
@@ -118,6 +119,7 @@ from .learned_rules import (
     validate_exact_candidate,
 )
 from .dashboard_librarian import (
+    iter_librarian_open_queue,
     render_librarian_emergency_banners,
     render_librarian_queue_panel,
     render_librarian_workbench,
@@ -1714,6 +1716,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(v==='feedback'){scheduleAuto();return;}"
     "var sh=sp.get('show')||'',f=curFilter(),sz=clampSize(curSize());"
     "var cp=sp.get('cases_page')||'',clp=sp.get('closed_page')||'',ip=curPage(),bf=curBefore();"
+    "if(!cp&&sp.has('focus_case')&&q){var head=q.querySelector('[data-cases-page]');if(head)cp=head.dataset.casesPage;}"
     "var onlyQ=v==='cases',onlyI=v==='inbox';"
     "var qBusy=onlyI||!q||isPanelBusy(q);"
     "var iBusy=onlyQ||!ib||isPanelBusy(ib);"
@@ -3925,7 +3928,7 @@ def _validate_relay_jsonl_bytes(raw_bytes: bytes) -> None:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("invalid_relay_log_encoding") from exc
-    for line in text.splitlines():
+    for line in text.split("\n"):
         stripped = line.strip()
         if not stripped:
             continue
@@ -4197,7 +4200,7 @@ def _snapshot_backup_asset_targets(
             for existing in sorted(dst_dir.iterdir()):
                 if existing.is_symlink() or not existing.is_file():
                     continue
-                if not _is_backup_asset_file(cat, existing.name):
+                if existing.name != SEED_STATE_FILENAME and not _is_backup_asset_file(cat, existing.name):
                     continue
                 prev_files[existing.name] = existing.read_bytes()
         dir_snapshots[cat] = (dst_dir, existed, prev_files)
@@ -4223,7 +4226,7 @@ def _restore_backup_asset_targets(
             for existing in sorted(dst_dir.iterdir()):
                 if existing.is_symlink() or not existing.is_file():
                     continue
-                if not _is_backup_asset_file(cat, existing.name):
+                if existing.name != SEED_STATE_FILENAME and not _is_backup_asset_file(cat, existing.name):
                     continue
                 if existing.name not in prev_files:
                     existing.unlink(missing_ok=True)
@@ -4324,6 +4327,9 @@ def _write_validated_backup_assets(
                     cat,
                     details={"restored_from_backup": True, "file_count": len(by_category.get(cat, {}))},
                 )
+            dst_dir = target_dirs[cat]
+            assert dst_dir is not None
+            ensure_external_seed_state(eff_root, dst_dir, cat)
 
     return restored_count, restored_categories, has_tier2_corpus
 
@@ -4464,6 +4470,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "inbox-already-staff": ("该条私信已关联人工工单（若原工单已忽略则已恢复）。", "info"),
     "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或 24 小时无追问将自动结案）；系统将自动检查是否可整理为常用模板。", "info"),
     "replied-campus-pending": ("微信回复已发送，工单仍待校区确认。", "info"),
+    "reply-sent-closed": ("微信回复已发送，工单仍为「已结案」。", "info"),
     "shadow-sent": ("已将智能客服的参考回复通过微信发送给读者。", "info"),
     "shadow-already-sent": ("该条参考回复已发送给读者，无需重复发送。", "info"),
     "draft-created": ("已生成常用模板草稿，请前往「模板与词库」查看审核。", "info"),
@@ -4480,6 +4487,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
 _LIBRARIAN_REPLY_JSON_STATUS_MAP: dict[str, int] = {
     "replied": 200,
     "replied-campus-pending": 200,
+    "reply-sent-closed": 200,
     "invalid": 400,
     "image-invalid": 400,
     "too-many-images": 400,
@@ -4584,16 +4592,10 @@ def _librarian_dashboard(
     department = None if principal.is_admin else (principal.department or "")
     analytics = store.dashboard_librarian_analytics(include_closed=show_closed, department=department)
     if focus_case is not None and not explicit_cases_page:
-        raw_todo = analytics.get("open_todo")
-        if isinstance(raw_todo, Sequence) and not isinstance(raw_todo, (str, bytes)):
-            for idx, item in enumerate(raw_todo):
-                if isinstance(item, Mapping):
-                    try:
-                        if int(item.get("case_id", 0)) == focus_case:
-                            cases_page = (idx // safe_page_size) + 1
-                            break
-                    except (TypeError, ValueError, OverflowError):
-                        continue
+        for idx, item in enumerate(iter_librarian_open_queue(analytics, department=department)):
+            if item["case_id"] == focus_case:
+                cases_page = idx // safe_page_size + 1
+                break
     inbox_total = store.count_librarian_inbox(inbox_filter=resolved_filter)
     analytics["inbox_count"] = inbox_total
     inbox_html = (
@@ -5526,23 +5528,27 @@ def _librarian_reply_response(
     msg, kind = _LIBRARIAN_RESULT_NOTICES.get(code, ("操作已完成。", "info"))
     if message_override:
         msg = message_override
+    status_code = _LIBRARIAN_REPLY_JSON_STATUS_MAP.get(code, 400)
     return JSONResponse(
         {
-            "ok": code in ("replied", "replied-campus-pending"),
+            "ok": status_code == 200,
             "result": code,
             "message": msg,
             "kind": kind,
         },
-        status_code=_LIBRARIAN_REPLY_JSON_STATUS_MAP.get(code, 400),
+        status_code=status_code,
         headers=_SECURITY_HEADERS,
     )
 
 
-def _reply_needs_campus_confirmation(store: SupportStore, case_id: int | None) -> bool:
-    if case_id is None:
-        return False
-    case = store.get_staff_case_target(case_id)
-    return bool(case and case.get("status") == "open" and case.get("needs_campus") and not case.get("campus"))
+def _librarian_reply_success_code(store: SupportStore, case_id: int | None) -> str:
+    case = store.get_staff_case_target(case_id) if case_id is not None else None
+    if case:
+        if case["status"] == "closed":
+            return "reply-sent-closed"
+        if case["status"] == "open" and case["needs_campus"] and not case["campus"]:
+            return "replied-campus-pending"
+    return "replied"
 
 
 def _parse_non_negative_notice_int(raw: str | None, *, default: int = 0) -> int:
@@ -7061,7 +7067,7 @@ def create_dashboard_router(
                     operator_username=principal.username,
                     expected_department=None if principal.is_admin else (principal.department or ""),
                 )
-            pending_campus = _reply_needs_campus_confirmation(store, case_id)
+            success_code = _librarian_reply_success_code(store, case_id)
 
         if has_text and principal.has_permission(PERM_DRAFT_PRESET):
             catalog = _active_preset_catalog(request)
@@ -7083,13 +7089,13 @@ def create_dashboard_router(
                 policy_catalog=_active_policy_catalog(request, store),
             )
         ok_msg = ""
-        if not pending_campus and wants_json and has_images and not has_text:
+        if success_code == "replied" and wants_json and has_images and not has_text:
             ok_msg = (
                 f"已发送 {len(image_uploads)} 张微信图片回复，工单已标记为「已处理」。"
                 if len(image_uploads) > 1
                 else "微信图片回复已发送，工单已标记为「已处理」。"
             )
-        return _reply_result("replied-campus-pending" if pending_campus else "replied", message_override=ok_msg)
+        return _reply_result(success_code, message_override=ok_msg)
 
     @router.post("/dashboard/librarian/cases/{case_id}/draft-preset")
     async def draft_preset_from_case(request: Request, case_id: int) -> Response:
@@ -7547,7 +7553,7 @@ def create_dashboard_router(
                         expected_department=None if principal.is_admin else (principal.department or ""),
                     )
                 store.clear_inbox_event_ignored(event_seq)
-            pending_campus = _reply_needs_campus_confirmation(store, linked_case_id)
+            success_code = _librarian_reply_success_code(store, linked_case_id)
 
         will_scan_preset = (
             has_text
@@ -7575,7 +7581,7 @@ def create_dashboard_router(
                 policy_catalog=_active_policy_catalog(request, store),
             )
         ok_msg = ""
-        if wants_json and not pending_campus:
+        if wants_json and success_code == "replied":
             if has_images and not has_text:
                 ok_msg = (
                     f"已发送 {len(image_uploads)} 张微信图片回复。"
@@ -7588,7 +7594,7 @@ def create_dashboard_router(
                     if will_scan_preset
                     else "微信回复已发送。"
                 )
-        return _reply_result("replied-campus-pending" if pending_campus else "replied", message_override=ok_msg)
+        return _reply_result(success_code, message_override=ok_msg)
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send")
     async def send_shadow_reply_from_dashboard(
@@ -7981,11 +7987,10 @@ def create_dashboard_router(
             )
             if converted is None:
                 return _redirect_librarian("not-found", **redir_kw)
+            if converted.get("already_existed"):
+                return _redirect_librarian("inbox-already-feedback", **redir_kw)
             if not send_receipt:
-                return _redirect_librarian(
-                    "inbox-already-feedback" if converted.get("already_existed") else "inbox-to-feedback",
-                    **redir_kw,
-                )
+                return _redirect_librarian("inbox-to-feedback", **redir_kw)
             pipeline = getattr(request.app.state, "support_pipeline", None)
             if pipeline is None:
                 return _redirect_librarian("inbox-feedback-receipt-failed", **redir_kw)
@@ -11569,22 +11574,31 @@ def create_dashboard_router(
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
         parsed = _parse_logs_query_params(request.query_params, now_epoch=store.now())
-        offset = (parsed["page"] - 1) * parsed["page_size"]
-        query_res = await asyncio.to_thread(
-            store.query_system_logs,
-            level=parsed["level"],
-            component=parsed["component"],
-            q=parsed["q"],
-            seq=parsed["seq"],
-            batch_id=parsed["batch_id"],
-            case_id=parsed["case_id"],
-            reply_id=parsed["reply_id"],
-            trace_id=parsed["trace_id"],
-            since_epoch=parsed["since_epoch"],
-            limit=parsed["page_size"],
-            offset=offset,
-            order=parsed["order"],
-        )
+        page_size = parsed["page_size"]
+
+        def _query_page(page: int) -> dict[str, Any]:
+            return store.query_system_logs(
+                level=parsed["level"],
+                component=parsed["component"],
+                q=parsed["q"],
+                seq=parsed["seq"],
+                batch_id=parsed["batch_id"],
+                case_id=parsed["case_id"],
+                reply_id=parsed["reply_id"],
+                trace_id=parsed["trace_id"],
+                since_epoch=parsed["since_epoch"],
+                limit=page_size,
+                offset=(page - 1) * page_size,
+                order=parsed["order"],
+            )
+
+        page = parsed["page"]
+        query_res = await asyncio.to_thread(_query_page, page)
+        total = query_res["total"]
+        if page > 1 and (page - 1) * page_size >= total:
+            page = max(1, (total + page_size - 1) // page_size)
+            if total:
+                query_res = await asyncio.to_thread(_query_page, page)
         retention_seconds, debug_retention_seconds, max_rows = _log_retention_policy_from_request(
             request
         )
@@ -11605,8 +11619,8 @@ def create_dashboard_router(
                 reply_id=parsed["reply_id"],
                 trace_id=parsed["trace_id"],
                 order=parsed["order"],
-                page=parsed["page"],
-                page_size=parsed["page_size"],
+                page=page,
+                page_size=page_size,
                 retention_seconds=retention_seconds,
                 debug_retention_seconds=debug_retention_seconds,
                 max_rows=max_rows,
@@ -13533,7 +13547,8 @@ def create_dashboard_router(
         if not isinstance(cand_path, Path) or not cand_path.is_file():
             return 0
         try:
-            return sum(1 for line in cand_path.read_text(encoding="utf-8").splitlines() if line.strip())
+            with cand_path.open(encoding="utf-8") as lines:
+                return sum(1 for line in lines if line.strip())
         except OSError:
             return 0
 

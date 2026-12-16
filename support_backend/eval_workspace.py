@@ -14,7 +14,6 @@ from typing import Any, Mapping
 
 from .assets_migration import (
     EVAL_CASES_FILENAME,
-    is_category_seeded,
     resolve_active_eval_cases_path,
     resolve_active_presets_dirs,
 )
@@ -164,14 +163,8 @@ class EvalWorkspace:
     def load_cases(self, *, split: str = "all") -> list[EvalCase]:
         """Load unified runtime cases (falling back to read-only seed only before seeded)."""
         with self._lock:
-            runtime_file = self.cases_path
-            if runtime_file.is_file():
-                return load_eval_cases(runtime_file, split=split)
-            if is_category_seeded(self.runtime_dir.parent, "eval"):
-                return []
-            if self.static_cases_path.is_file():
-                return load_eval_cases(self.static_cases_path, split=split)
-            return []
+            path = self.active_cases_path()
+            return load_eval_cases(path, split=split) if path.is_file() else []
 
     def save_case(self, case: EvalCase) -> None:
         """Validate and atomically persist an added or updated EvalCase to unified cases.jsonl."""
@@ -383,7 +376,7 @@ class EvalWorkspace:
         if split not in {"all", "dev", "holdout"}:
             raise ValueError(f"Unsupported split: {split}")
 
-        cases = self.load_cases(split=split)
+        cases = self.load_cases(split="all" if layer == "deterministic" else split)
         if layer == "deterministic":
             with self._lock:
                 if self._running_job is not None and self._running_job.get("status") == "running":
@@ -395,6 +388,7 @@ class EvalWorkspace:
                     dynamic_corpus_dir=self.dynamic_corpus_dir,
                     dynamic_presets_dir=self.dynamic_presets_dir,
                     filter_rule_catalog=self._load_active_filter_catalog(),
+                    split=split,
                 )
             report = summary.to_dict()
             report_id = self._save_report_with_meta(report, layer=layer, split=split)
@@ -747,14 +741,15 @@ class EvalWorkspace:
         if not self.candidates_path.is_file():
             return []
         items: list[dict[str, Any]] = []
-        for raw in self.candidates_path.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-                if isinstance(obj, dict):
-                    items.append(obj)
-            except json.JSONDecodeError:
-                continue
+        with self.candidates_path.open(encoding="utf-8") as source:
+            for raw in source:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        items.append(obj)
+                except json.JSONDecodeError:
+                    continue
         return items

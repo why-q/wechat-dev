@@ -36,7 +36,6 @@ from .articles import (
     _normalize_article_url,
 )
 from .assets_migration import (
-    is_category_seeded,
     resolve_active_corpus_dirs,
     resolve_active_presets_dirs,
 )
@@ -92,7 +91,7 @@ from .prompts import (
     render_prompt_markdown,
     validate_prompt_markdown,
 )
-from .shared import atomic_write_text, escape_html, render_notice_html
+from .shared import FRONTMATTER_RE, atomic_write_text, escape_html, render_notice_html
 from .templates import (
     REQUIRED_SYSTEM_TEMPLATE_IDS,
     SYSTEM_TEMPLATE_MAP,
@@ -120,7 +119,6 @@ _FILE_PARSE_ERRORS: tuple[type[BaseException], ...] = (
     ValueError,
 )
 
-_STRICT_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _HEADING_NO_SPACE_RE = re.compile(r"^(?:##{1,5}[^\s#]|#[^\s#\d])")
 _HEADING_TOO_DEEP_RE = re.compile(r"^#{7,}(?:\s|$)")
@@ -1582,10 +1580,10 @@ def _has_real_staged_body(body: str, title: str) -> bool:
 
 def _clear_empty_content_frontmatter(markdown_text: str, *, title: str) -> tuple[str, bool]:
     """Rewrite ``empty_content: true`` to ``false`` in frontmatter when real body text exists."""
-    fm_match = _STRICT_FRONTMATTER_RE.match(markdown_text)
+    fm_match = FRONTMATTER_RE.match(markdown_text)
     if fm_match is None:
         return markdown_text, False
-    raw_yaml = fm_match.group(1)
+    raw_yaml = fm_match.group(1) or ""
     body = markdown_text[fm_match.end() :]
     if not _has_real_staged_body(body.strip(), title):
         return markdown_text, False
@@ -1795,14 +1793,11 @@ def load_rag_document_inventory(
     corpus_path = Path(corpus_dir)
     live_chunks_by_file, index_ready = _read_live_index_chunks(index_dir)
 
-    corpus_seeded = bool(
-        dynamic_corpus_dir is not None
-        and is_category_seeded(Path(dynamic_corpus_dir).parent, "corpus")
-    )
     eff_corpus_dir, eff_dynamic_corpus_dir = resolve_active_corpus_dirs(
         corpus_path,
         dynamic_corpus_dir,
     )
+    corpus_seeded = dynamic_corpus_dir is not None and eff_dynamic_corpus_dir is None
 
     merged_corpus_files: dict[str, tuple[Path, bool]] = {}
     if eff_corpus_dir.is_dir():
@@ -1887,14 +1882,11 @@ def load_rag_document_inventory(
                 )
             )
 
-    presets_seeded = bool(
-        dynamic_presets_dir is not None
-        and is_category_seeded(Path(dynamic_presets_dir).parent, "presets")
-    )
     eff_static_presets_dir, eff_dynamic_presets_dir = resolve_active_presets_dirs(
         corpus_path,
         dynamic_presets_dir,
     )
+    presets_seeded = eff_static_presets_dir is None
     _, preset_cards = _load_presets_safely(eff_static_presets_dir, eff_dynamic_presets_dir)
 
     template_catalog = TemplateCatalog.from_dir(templates_dir)
@@ -2309,12 +2301,12 @@ def validate_staged_markdown(raw_markdown: str, *, filename: str = "") -> Staged
             errors.append("缺少 YAML Frontmatter 头部（文档首行须以 --- 开头并包含 title 字段）。")
             body = normalized.strip()
         else:
-            fm_match = _STRICT_FRONTMATTER_RE.match(normalized)
+            fm_match = FRONTMATTER_RE.match(normalized)
             if fm_match is None:
                 errors.append("YAML Frontmatter 缺少结束分隔线 ---。")
                 body = ""
             else:
-                raw_yaml = fm_match.group(1)
+                raw_yaml = fm_match.group(1) or ""
                 body = normalized[fm_match.end() :].strip()
                 parsed_yaml: object = None
                 yaml_ok = True
@@ -2637,12 +2629,12 @@ def validate_preset_markdown(
             errors.append("缺少 YAML Frontmatter 头部（文档首行须以 --- 开头并包含 id、title、aliases 字段）。")
             body = normalized.strip()
         else:
-            fm_match = _STRICT_FRONTMATTER_RE.match(normalized)
+            fm_match = FRONTMATTER_RE.match(normalized)
             if fm_match is None:
                 errors.append("YAML Frontmatter 缺少结束分隔线 ---。")
                 body = ""
             else:
-                raw_yaml = fm_match.group(1)
+                raw_yaml = fm_match.group(1) or ""
                 body = normalized[fm_match.end() :].strip()
                 parsed_yaml: object = None
                 yaml_ok = True
@@ -3018,14 +3010,11 @@ def read_corpus_markdown_file(
     clean_name = str(filename or "").strip()
     if not _is_safe_corpus_filename(clean_name):
         return None
-    corpus_seeded = bool(
-        dynamic_corpus_dir is not None
-        and is_category_seeded(Path(dynamic_corpus_dir).parent, "corpus")
-    )
     eff_corpus_dir, eff_dynamic_corpus_dir = resolve_active_corpus_dirs(
         Path(corpus_dir),
         dynamic_corpus_dir,
     )
+    corpus_seeded = dynamic_corpus_dir is not None and eff_dynamic_corpus_dir is None
 
     candidates: list[tuple[Path, bool]] = []
     if eff_dynamic_corpus_dir is not None:

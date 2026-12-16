@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .filter_rules import validate_filter_regex
-from .shared import atomic_write_text
+from .shared import FRONTMATTER_RE, atomic_write_text
 
 try:
     import yaml as _yaml
@@ -22,10 +22,6 @@ except ModuleNotFoundError:  # pragma: no cover - fallback when PyYAML is unavai
 MAX_POLICY_FILE_BYTES = 64 * 1024
 
 _POLICY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
-_FRONTMATTER_RE = re.compile(
-    r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)?---[ \t]*(?:\r?\n|\Z)",
-    re.DOTALL,
-)
 _DANGEROUS_HTML_TAG_RE = re.compile(
     r"<\s*/?\s*(?:script|iframe|style|object|embed)(?:[\s/>]|$)",
     re.IGNORECASE,
@@ -1067,7 +1063,7 @@ def validate_policy_markdown(
         errors.append("策略内容包含不安全的 HTML 标签（禁止 script/iframe/style/object/embed）")
 
     normalized = _normalize_newlines(raw_markdown.lstrip("\ufeff"))
-    match = _FRONTMATTER_RE.match(normalized)
+    match = FRONTMATTER_RE.match(normalized)
     if match is None:
         if normalized.startswith("---"):
             errors.append("YAML Frontmatter 缺少有效的结束分隔符（---）")
@@ -1481,7 +1477,7 @@ class PolicyCatalog:
 
 def _extract_policy_id_from_raw(raw_markdown: str) -> str | None:
     normalized = _normalize_newlines(raw_markdown.lstrip("\ufeff"))
-    match = _FRONTMATTER_RE.match(normalized)
+    match = FRONTMATTER_RE.match(normalized)
     if match is None:
         return None
     raw_yaml = match.group(1) or ""

@@ -12,7 +12,8 @@ import unicodedata
 from .assets_migration import resolve_active_corpus_dirs, resolve_active_presets_dirs
 from .filter_rules import FilterRuleCatalog
 from .filters import classify_message, is_reader_closing_ack
-from .knowledge import list_tier2_source_files
+from .knowledge import KnowledgeError, list_tier2_source_files
+from .policies import SiteBrandingConfig
 from .presets import PresetCatalog, split_frontmatter
 
 _DEFAULT_EVAL_DIR = Path(__file__).resolve().parents[1] / "data" / "seed-assets" / "eval"
@@ -379,7 +380,8 @@ def parse_eval_cases_jsonl(text: str, *, split: str = "all") -> list[EvalCase]:
         raise ValueError(f"Unsupported split filter: {split}")
 
     cases: list[EvalCase] = []
-    for idx, raw_line in enumerate((text or "").splitlines(), start=1):
+    # JSONL records end at LF, including when a JSON string contains Unicode separators.
+    for idx, raw_line in enumerate((text or "").split("\n"), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -436,7 +438,12 @@ def _scan_corpus_headers(
     active_corpus, active_dynamic = resolve_active_corpus_dirs(
         corpus_dir, dynamic_corpus_dir
     )
-    files = list_tier2_source_files(active_corpus, dynamic_corpus_dir=active_dynamic)
+    try:
+        files = list_tier2_source_files(active_corpus, dynamic_corpus_dir=active_dynamic)
+    except KnowledgeError as exc:
+        if exc.code != "corpus_empty":
+            raise
+        return []
     entries: list[tuple[str, str, str, str]] = []
     for file_path in files:
         raw = file_path.read_text(encoding="utf-8")
@@ -477,14 +484,19 @@ def validate_eval_cases(
     corpus_dir: Path,
     dynamic_corpus_dir: Path | None = None,
     dynamic_presets_dir: Path | None = None,
+    split: str = "all",
 ) -> ValidationReport:
-    """Validate dataset schema invariants, dev/holdout split isolation, corpus anchors, and gap overlaps."""
+    """Validate selected cases and check IDs and split isolation across the bank."""
+    if split != "all" and split not in VALID_SPLITS:
+        raise ValueError(f"Unsupported split filter: {split}")
+
     errors: list[str] = []
     gap_warnings: list[str] = []
     seen_ids: set[str] = set()
     intent_splits: dict[str, set[str]] = {}
     split_counts: dict[str, int] = {"dev": 0, "holdout": 0}
     category_counts: dict[str, int] = {}
+    total_cases = 0
 
     active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
         corpus_dir, dynamic_presets_dir
@@ -519,10 +531,16 @@ def validate_eval_cases(
             errors.append(f"{case.case_id}: duplicate case_id")
         seen_ids.add(case.case_id)
 
-        if case.split not in VALID_SPLITS:
+        valid_split = case.split in VALID_SPLITS
+        if not valid_split:
             errors.append(f"{case.case_id}: invalid split '{case.split}'")
-        else:
-            split_counts[case.split] = split_counts.get(case.split, 0) + 1
+        intent_splits.setdefault(case.intent_group, set()).add(case.split)
+
+        if split != "all" and case.split != split:
+            continue
+        total_cases += 1
+        if valid_split:
+            split_counts[case.split] += 1
 
         if case.category not in VALID_CATEGORIES:
             errors.append(f"{case.case_id}: invalid category '{case.category}'")
@@ -533,8 +551,6 @@ def validate_eval_cases(
 
         if case.abstain_reason not in VALID_ABSTAIN_REASONS:
             errors.append(f"{case.case_id}: invalid abstain_reason '{case.abstain_reason}'")
-
-        intent_splits.setdefault(case.intent_group, set()).add(case.split)
 
         if case.expected_action == "answer" and not case.expected_preset_ids and not case.evidence_refs:
             errors.append(f"{case.case_id}: answer case must specify expected_preset_ids or evidence_refs")
@@ -589,7 +605,7 @@ def validate_eval_cases(
     return ValidationReport(
         errors=tuple(errors),
         corpus_gap_warnings=tuple(gap_warnings),
-        total_cases=len(cases),
+        total_cases=total_cases,
         split_counts=split_counts,
         category_counts=category_counts,
     )
@@ -687,11 +703,24 @@ class GradingResult:
         }
 
 
-def _strip_expected_citation_footer(reply_text: str, stage_path: str) -> tuple[str, bool]:
+def _strip_expected_citation_footer(
+    reply_text: str,
+    stage_path: str,
+    *,
+    source_url: str,
+    section_title: str,
+    site_branding: SiteBrandingConfig | None,
+) -> tuple[str, bool]:
     """Return (body_without_footer, footer_valid) for Tier 2 replies."""
     text = (reply_text or "").strip()
     if stage_path != "tier2_long":
         return text, True
+    if site_branding is not None:
+        footer = site_branding.format_long_citation(source_url, section_title).strip()
+        suffix = f"\n\n{footer}"
+        if footer and text.endswith(suffix):
+            return text.removesuffix(suffix).strip(), True
+        return text, False
     m = _LONG_CITATION_FOOTER_RE.search(text)
     if m is not None:
         return text[: m.start()].strip(), True
@@ -716,6 +745,7 @@ def grade_case_outcome(
     decision_error_code: str = "",
     tier2_error_code: str = "",
     filter_rule_catalog: Any = None,
+    site_branding: SiteBrandingConfig | None = None,
 ) -> GradingResult:
     """Apply deterministic Step 6 grading gates with hard infra_error separation."""
     active_case_status = (
@@ -780,27 +810,27 @@ def grade_case_outcome(
                 matched_citation = False
                 reasons.append(f"answered via preset '{preset_id}' but expected Tier 2 evidence_refs")
         else:
-            body_for_url_check, footer_ok = _strip_expected_citation_footer(reply_text, stage_path)
+            body_for_url_check, footer_ok = _strip_expected_citation_footer(
+                reply_text,
+                stage_path,
+                source_url=source_url,
+                section_title=section_title,
+                site_branding=site_branding,
+            )
             if not footer_ok:
                 reasons.append("tier2_long reply missing standard citation footer")
             if _RAW_URL_RE.search(body_for_url_check):
                 reasons.append("tier2 reply body leaked raw URL outside verified footer")
-            if case.evidence_refs:
-                norm_actual_sec = normalize_section_title(section_title)
-                ref_hit = False
-                for ref in case.evidence_refs:
-                    sec_ok = normalize_section_title(ref.section_title) == norm_actual_sec
-                    url_ok = (not ref.source_url) or (ref.source_url == source_url)
-                    if sec_ok and url_ok:
-                        ref_hit = True
-                        break
-                matched_citation = ref_hit
-                if not ref_hit:
-                    reasons.append(
-                        f"citation mismatch: actual=({source_url}, '{section_title}')"
-                    )
-            else:
-                matched_citation = bool(source_url or section_title)
+            norm_actual_sec = normalize_section_title(section_title)
+            matched_citation = any(
+                normalize_section_title(ref.section_title) == norm_actual_sec
+                and (not ref.source_url or ref.source_url == source_url)
+                for ref in case.evidence_refs
+            )
+            if not case.evidence_refs:
+                reasons.append(f"answered via Tier 2 but expected preset_ids {list(case.expected_preset_ids)}")
+            elif not matched_citation:
+                reasons.append(f"citation mismatch: actual=({source_url}, '{section_title}')")
 
         # Gate 3: Deterministic fact rubric
         norm_reply = normalize_match_text(reply_text)
@@ -849,6 +879,7 @@ class DeterministicEvalSummary:
     def passed(self) -> bool:
         return (
             self.validation.ok
+            and self.filter_checked > 0
             and self.filter_passed == self.filter_checked
             and self.alias_passed == self.alias_checked
             and not self.failures
@@ -878,13 +909,15 @@ def run_deterministic_eval(
     dynamic_corpus_dir: Path | None = None,
     dynamic_presets_dir: Path | None = None,
     filter_rule_catalog: Any = None,
+    split: str = "all",
 ) -> DeterministicEvalSummary:
-    """Layer 1 (0 API calls): validate dataset, Filter guardrails, and Tier 1a exact aliases."""
+    """Layer 1 (0 API calls): check bank structure and run the selected split."""
     validation = validate_eval_cases(
         cases,
         corpus_dir=corpus_dir,
         dynamic_corpus_dir=dynamic_corpus_dir,
         dynamic_presets_dir=dynamic_presets_dir,
+        split=split,
     )
     active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
         corpus_dir, dynamic_presets_dir
@@ -898,6 +931,8 @@ def run_deterministic_eval(
     failures: list[dict[str, Any]] = []
 
     for case in cases:
+        if split != "all" and case.split != split:
+            continue
         decision = classify_message(
             case.msg_type,
             case.question,

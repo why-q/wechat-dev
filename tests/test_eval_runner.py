@@ -25,7 +25,8 @@ from support_backend.eval_schema import (
     load_eval_cases,
     run_deterministic_eval,
 )
-from support_backend.knowledge import KnowledgeError, Tier2Result
+from support_backend.knowledge import KnowledgeError, Tier2Result, format_grounded_answer
+from support_backend.policies import PolicyCatalog, write_policy_file
 from support_backend.responder import SupportResponder
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -333,6 +334,85 @@ class TestRetrievalEval(unittest.TestCase):
 
 
 class TestE2EEval(unittest.TestCase):
+    def test_filter_emergency_todo_is_counted_in_e2e_gate(self) -> None:
+        case = EvalCase(
+            case_id="emergency_todo",
+            split="dev",
+            category="filter_guard",
+            intent_group="emergency_todo",
+            question="我被锁在图书馆里面出不去了！",
+            expected_action="emergency",
+            expect_staff_todo=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            report = run_e2e_eval(
+                [case], corpus_dir=Path(tmp), index_dir=Path(tmp) / "index", env={}
+            )
+        self.assertTrue(report["passed"], report["cases"])
+        self.assertEqual(report["emergency_passed"], 1)
+        self.assertTrue(report["cases"][0]["create_staff_todo"])
+
+    def test_e2e_accepts_configured_long_citation_footer(self) -> None:
+        source_url = "https://example.org/borrowing"
+        section_title = "借阅须知"
+        case = EvalCase(
+            case_id="configured_footer",
+            split="dev",
+            category="answer",
+            intent_group="borrowing_period",
+            question="请问借出的图书什么时候必须归还？",
+            expected_action="answer",
+            evidence_refs=(EvidenceRef("0. 借阅.md", section_title, source_url),),
+            must_include_any=(("30天",),),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policies_dir = root / "policies"
+            write_policy_file(
+                policies_dir,
+                policy_id="site_branding",
+                title="测试引用落款",
+                config={
+                    "site_name": "图书馆",
+                    "organization_name": "测试机构",
+                    "footer_brand": "测试页脚",
+                    "login_title": "测试登录",
+                    "default_source_url": source_url,
+                    "long_citation_with_section": "详情见 {source_url} [{section_title}]。",
+                    "long_citation_url_only": "详情见 {source_url}。",
+                },
+            )
+            reply, is_long = format_grounded_answer(
+                answer="请在30天内归还借出的图书。" * 30,
+                short_conclusion="请在30天内归还借出的图书。",
+                source_url=source_url,
+                section_title=section_title,
+                site_branding=PolicyCatalog.from_dir(policies_dir).site_branding,
+            )
+            report = run_e2e_eval(
+                [case],
+                corpus_dir=root,
+                index_dir=root / "index",
+                env={},
+                policies_dir=policies_dir,
+                decision_client=_StubDecisionClient(lambda _state, _questions: (
+                    {
+                        "route": DecisionAnswer(choice="public_qa", confidence=0.9),
+                        "preset_id": DecisionAnswer(choice="none", confidence=0.9),
+                    },
+                    0,
+                )),
+                knowledge_responder=_StubKnowledgeResponder(lambda *_: Tier2Result(
+                    outcome="answered",
+                    reply_text=reply,
+                    is_long_formatted=is_long,
+                    source_url=source_url,
+                    section_title=section_title,
+                )),
+            )
+        self.assertEqual(report["cases"][0]["stage_path"], "tier2_long")
+        self.assertTrue(report["passed"], report["cases"])
+
     def test_e2e_covers_all_core_routing_and_fixture_branches(self) -> None:
         cases = [
             # 1. Exact alias (Tier 1a)

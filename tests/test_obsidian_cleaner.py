@@ -147,6 +147,24 @@ Read more
             rc = cli_main([str(in_dir), "--out", str(out_dir), "--dry-run"])
             self.assertEqual(rc, 0)
 
+    def test_directory_cli_preserves_distinct_clips_with_matching_title_and_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = Path(tmp) / "in"
+            out_dir = Path(tmp) / "out"
+            in_dir.mkdir()
+            frontmatter = '---\ntitle: "开放通知"\npublished: "2026-10-23"\n---\n\n'
+            bodies = ("桑浦山校区开放至晚上十点。", "东海岸校区开放至晚上九点。")
+            for index, body in enumerate(bodies):
+                (in_dir / f"clip-{index}.md").write_text(frontmatter + body, encoding="utf-8")
+
+            clean_obsidian_path(in_dir, out_dir)
+
+            archived_bodies = {
+                _split_fm(path.read_text(encoding="utf-8"))[1].strip()
+                for path in out_dir.glob("*.md")
+            }
+            self.assertEqual(archived_bodies, {f"# 开放通知\n\n{body}" for body in bodies})
+
     def test_preserves_parenthetical_library_rules_and_body_metadata_lines(self):
         raw = """---
 title: "研习室预约与借阅规则"

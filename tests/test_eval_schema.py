@@ -93,6 +93,17 @@ class TestEvalSchemaM1(unittest.TestCase):
         self.assertIn("nonexistent_preset", joined)
         self.assertIn("不存在的小节", joined)
 
+    def test_empty_corpus_allows_staff_cases_but_rejects_removed_evidence(self) -> None:
+        staff = EvalCase(case_id="staff_case", split="dev", category="staff", intent_group="fee",
+                         question="请帮我核查扣费。", expected_action="staff")
+        answer = EvalCase(case_id="faq_case", split="dev", category="answer", intent_group="hours",
+                          question="几点闭馆？", expected_action="answer",
+                          evidence_refs=(EvidenceRef(file_name="0. 已移除.md", section_title="开馆时间"),))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(validate_eval_cases([staff], corpus_dir=Path(tmp)).ok)
+            report = validate_eval_cases([answer], corpus_dir=Path(tmp))
+            self.assertIn("0. 已移除.md", "\n".join(report.errors))
+
     def test_validator_warns_when_corpus_gap_topic_enters_corpus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_corpus = Path(tmp)
@@ -253,6 +264,29 @@ class TestEvalSchemaM1(unittest.TestCase):
         )
         self.assertEqual(bad_phrase.status, "fail")
         self.assertFalse(bad_phrase.matched_facts)
+
+    def test_grade_rejects_tier2_answer_for_preset_only_case(self) -> None:
+        case = EvalCase(
+            case_id="preset_only",
+            split="dev",
+            category="answer",
+            intent_group="opening_hours",
+            question="几点关馆？",
+            expected_action="answer",
+            expected_preset_ids=("preset_opening_hours",),
+            must_include_any=(("22点",),),
+        )
+        tier2 = grade_case_outcome(
+            case,
+            filter_category="question",
+            stage_path="tier2_short",
+            source_url="https://example.org/hours",
+            section_title="开放时间",
+            reply_text="22点关馆。",
+        )
+        self.assertEqual(tier2.status, "fail")
+        self.assertFalse(tier2.matched_citation)
+        self.assertTrue(tier2.matched_facts)
 
     def test_grade_case_outcome_ignores_negated_forbidden_phrases(self) -> None:
         ei_case = EvalCase(

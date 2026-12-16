@@ -354,6 +354,33 @@ class DashboardLogsRoutesTest(unittest.TestCase):
         self.assertNotIn("批次 18 置信度细粒度详情", text)
         self.assertNotIn("八天前的入站记录", text)
 
+    def test_stale_log_page_displays_the_last_matching_page(self) -> None:
+        for idx in range(51):
+            self.store.record_system_log(
+                level="error",
+                component="outbound",
+                event="outbound.pagination",
+                summary=f"分页日志编号 {idx:02d}",
+                created_at_epoch=self.now_epoch + idx,
+            )
+        self.store.record_system_log(
+            level="info",
+            component="outbound",
+            event="outbound.other",
+            summary="此条不符合级别筛选",
+            created_at_epoch=self.now_epoch + 60,
+        )
+
+        status, _, body = self.client.https_request(
+            "GET", "/dashboard/admin/logs", query="level=error&page=3", headers=self.admin_headers
+        )
+        self.assertEqual(status, 200)
+        text = body.decode("utf-8")
+        self.assertIn("显示第 51–51 条 · 共 51 条 · 第 2 / 2 页", text)
+        self.assertIn("分页日志编号 00", text)
+        self.assertNotIn("分页日志编号 01", text)
+        self.assertNotIn("此条不符合级别筛选", text)
+
     def test_feed_json_incremental_polling(self) -> None:
         ids = self._seed_sample_logs()
 

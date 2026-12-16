@@ -37,10 +37,7 @@ from .articles import (
     _normalize_article_url,
     _normalize_title_compare,
 )
-from .shared import atomic_write_text
-
-
-_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)??---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+from .shared import FRONTMATTER_RE, atomic_write_text
 
 # Obsidian Web Clipper WeChat byline: "汕头大学图书馆 *Nov 12, 2026, 2:57 PM*"
 _WECHAT_BYLINE_EN_RE = re.compile(
@@ -196,7 +193,7 @@ def _parse_en_or_iso_date(raw: str) -> str:
 
 def _split_obsidian_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
     normalized = raw_md.lstrip("\ufeff")
-    match = _FRONTMATTER_RE.match(normalized)
+    match = FRONTMATTER_RE.match(normalized)
     if not match:
         return {}, normalized
     fm_text = match.group(1) or ""
@@ -546,7 +543,7 @@ def clean_obsidian_clipper_markdown(
 def safe_obsidian_output_filename(article: CleanedObsidianArticle) -> str:
     """Build a deterministic, traversal-safe output filename for a cleaned article."""
     date_prefix = article.published[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", article.published) else "undated"
-    seed = article.source or article.title or article.content_sha256
+    seed = article.source or article.content_sha256
     key_hash = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
     slug = _SAFE_SLUG_STRIP_RE.sub("-", article.title).strip("-_")
     slug = _COLLAPSE_DASH_RE.sub("-", slug)[:48].rstrip("-_") or "article"

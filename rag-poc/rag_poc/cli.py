@@ -769,6 +769,10 @@ class RagResponder:
             references = citation_source_references(
                 getattr(response, "source_nodes", None), corpus_dir
             )
+            for citation in re.finditer(r"\[([0-9]+)\]", answer):
+                number = citation.group(1)
+                if number.startswith("0") or int(number) > len(references):
+                    raise PoCError("回答引用了不存在的来源编号；拒绝输出未核对引用。")
         except PoCError as exc:
             raise RagStageError(
                 "citation_validation_failed",

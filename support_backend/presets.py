@@ -10,14 +10,13 @@ from pathlib import Path
 import re
 import unicodedata
 
-from .shared import atomic_write_text
+from .shared import FRONTMATTER_RE, atomic_write_text
 
 try:
     import yaml as _yaml
 except ModuleNotFoundError:  # pragma: no cover - root venv without PyYAML
     _yaml = None
 
-_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _UNSAFE_FILENAME_RE = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]+')
 
 
@@ -70,10 +69,11 @@ def _fallback_parse_yaml_mapping(raw_yaml: str) -> dict[str, object]:
 def split_frontmatter(raw_markdown: str) -> tuple[dict[str, object], str]:
     """Extract YAML frontmatter metadata dict (if present) and return (meta, body)."""
     normalized = raw_markdown.lstrip("\ufeff")
-    match = _FRONTMATTER_RE.match(normalized)
+    match = FRONTMATTER_RE.match(normalized)
     if match is None:
         return {}, normalized.strip()
-    parsed = _yaml.safe_load(match.group(1)) if _yaml is not None else _fallback_parse_yaml_mapping(match.group(1))
+    raw_yaml = match.group(1) or ""
+    parsed = _yaml.safe_load(raw_yaml) if _yaml is not None else _fallback_parse_yaml_mapping(raw_yaml)
     meta = parsed if isinstance(parsed, dict) else {}
     body = normalized[match.end() :].strip()
     return meta, body

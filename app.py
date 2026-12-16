@@ -868,14 +868,21 @@ def _forward_callback(envelope: dict[str, object]) -> tuple[bool, dict[str, obje
             duration_ms,
         )
         return False, None
-    parsed_response: dict[str, object] | None = None
-    if response_body:
-        try:
-            decoded = json.loads(response_body.decode("utf-8"))
-            if isinstance(decoded, dict):
-                parsed_response = decoded
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            parsed_response = None
+    try:
+        parsed_response = json.loads(response_body.decode("utf-8"))
+    except ValueError:
+        parsed_response = None
+    if (
+        not isinstance(parsed_response, dict)
+        or parsed_response.get("ok") is not True
+        or parsed_response.get("accepted") is not True
+    ):
+        _LOGGER.warning(
+            "WeChat callback forward failed: status=%d error_type=InvalidReceipt duration_ms=%d",
+            status,
+            duration_ms,
+        )
+        return False, None
     _LOGGER.info(
         "WeChat callback forward succeeded: status=%d duration_ms=%d",
         status,
@@ -1040,20 +1047,17 @@ def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[
             code="backend_ingest_http_error",
             status_code=502,
         )
-    if raw_body:
-        try:
-            decoded = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            raise _WeChatArticleSyncError(
-                "Backend article ingest returned invalid JSON",
-                code="backend_ingest_invalid_response",
-                status_code=502,
-            ) from None
-    else:
-        decoded = {}
-    if not isinstance(decoded, dict):
+    try:
+        decoded = json.loads(raw_body.decode("utf-8"))
+    except ValueError:
         raise _WeChatArticleSyncError(
-            "Backend article ingest returned a non-object JSON payload",
+            "Backend article ingest returned invalid JSON",
+            code="backend_ingest_invalid_response",
+            status_code=502,
+        ) from None
+    if not isinstance(decoded, dict) or decoded.get("ok") is not True:
+        raise _WeChatArticleSyncError(
+            "Backend article ingest did not confirm acceptance",
             code="backend_ingest_invalid_response",
             status_code=502,
         )

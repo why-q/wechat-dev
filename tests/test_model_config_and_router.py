@@ -521,6 +521,25 @@ class TestUnifiedModelRouter(unittest.TestCase):
             )
             self.assertEqual(build_reasoning_kwargs(rm2), {"reasoning_effort": "medium"})
 
+    def test_partial_answers_fail_over_instead_of_reaching_readers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            router = UnifiedModelRouter(self._make_registry(tmp))
+            for reason in ("length", "content_filter"):
+                with self.subTest(reason=reason), patch("openai.OpenAI") as client:
+                    client.return_value.chat.completions.create.side_effect = [
+                        MagicMock(choices=[MagicMock(finish_reason=reason, message=MagicMock(content="每日开放至"))]),
+                        MagicMock(choices=[MagicMock(finish_reason="stop", message=MagicMock(content="开放至十点。"))]),
+                    ]
+                    result = router.chat_text(SLOT_TIER2_RAG_CHAT, [{"role": "user", "content": "几点闭馆？"}])
+                    self.assertEqual(result.content, "开放至十点。")
+                    self.assertTrue(result.fallback_used)
+
+    def test_responses_rejects_partial_output(self) -> None:
+        for status in ("incomplete", "cancelled", "in_progress", "queued"):
+            with self.subTest(status=status), self.assertRaisesRegex(RuntimeError, "responses_api_incomplete"):
+                _extract_responses_output_text({"status": status, "output_text": "每日开放至"})
+        self.assertEqual(_extract_responses_output_text({"status": "completed", "output_text": "十点"}), "十点")
+
     def test_chat_json_fails_over_from_502_or_invalid_json_to_fallback_model(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             reg = self._make_registry(tmp)

@@ -16,6 +16,7 @@ from .db import (
     DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
     DEFAULT_LOG_MAX_ROWS,
     DEFAULT_LOG_RETENTION_SECONDS,
+    BatchSnapshot,
     FlushOutcome,
     IngestResult,
     SupportStore,
@@ -131,6 +132,8 @@ class SupportPipeline:
     ) -> None:
         self.store = store
         self.reader_reply_locks = _ReaderReplyLockPool()
+        # Serialize context reads through commit without blocking staff replies during model calls.
+        self._batch_locks = _ReaderReplyLockPool()
         self.send_text_fn = send_text_fn
         self.fetch_media_fn = fetch_media_fn
         self.send_image_fn = send_image_fn
@@ -389,7 +392,7 @@ class SupportPipeline:
                 if self._stop_requested:
                     break
                 recovered_flushed.append(outcome)
-                await self._dispatch_flushed_outcome(outcome, run_triage=True)
+                await self._dispatch_debounced(outcome)
 
         recovered_open = await self.flush_due_now()
         try:
@@ -416,7 +419,7 @@ class SupportPipeline:
 
         pending_immediate = await asyncio.to_thread(self.store.recover_immediate_batches)
         for batch in pending_immediate:
-            self._spawn_immediate_task(batch.batch_id, batch.generation)
+            self._spawn_immediate_task(batch)
 
         next_deadline = self.store.next_open_deadline()
         log_info(
@@ -711,7 +714,7 @@ class SupportPipeline:
     async def process_ingest_side_effects(self, result: IngestResult, payload: dict[str, Any]) -> None:
         """Execute post-commit actions: contact/feedback replies, pre-flushes, or merge/preempt."""
         for pre in result.pre_flushed:
-            await self._dispatch_flushed_outcome(pre, run_triage=True)
+            await self._dispatch_debounced(pre)
 
         if result.duplicate:
             return
@@ -826,7 +829,7 @@ class SupportPipeline:
                     detail={"gen": result.batch.generation, "preempted_batch_id": result.preempted_batch_id},
                     store=self.store,
                 )
-                self._spawn_immediate_task(result.batch.batch_id, result.batch.generation)
+                self._spawn_immediate_task(result.batch)
             elif result.batch.status == "queued":
                 log_debug(
                     "pipeline",
@@ -1034,7 +1037,7 @@ class SupportPipeline:
                     break
                 for outcome in batch_outcomes:
                     outcomes.append(outcome)
-                    await self._dispatch_flushed_outcome(outcome, run_triage=True)
+                    await self._dispatch_debounced(outcome)
                     if self._stop_requested:
                         return outcomes
             return outcomes
@@ -1068,7 +1071,8 @@ class SupportPipeline:
                 self._track_draining_task(task)
                 task.cancel()
 
-    def _spawn_immediate_task(self, batch_id: int, expected_generation: int) -> None:
+    def _spawn_immediate_task(self, batch: BatchSnapshot) -> None:
+        batch_id, expected_generation = batch.batch_id, batch.generation
         if self._loop is None or self._loop.is_closed() or self._stop_requested:
             return
         existing = self._active_tasks.get(batch_id)
@@ -1088,7 +1092,7 @@ class SupportPipeline:
                 self._track_draining_task(existing_task)
                 existing_task.cancel()
         task = self._loop.create_task(
-            self._run_immediate_task(batch_id, expected_generation),
+            self._run_immediate_task(batch),
             name=f"support-immediate-{batch_id}-g{expected_generation}",
         )
         self._active_tasks[batch_id] = (expected_generation, task)
@@ -1133,7 +1137,7 @@ class SupportPipeline:
                 age,
                 extra={"_runtime_log_recorded": True},
             )
-            self._spawn_immediate_task(batch.batch_id, batch.generation)
+            self._spawn_immediate_task(batch)
             respawned += 1
         return respawned
 
@@ -1234,7 +1238,16 @@ class SupportPipeline:
                 extra={"_runtime_log_recorded": True},
             )
 
-    async def _run_immediate_task(self, batch_id: int, expected_generation: int) -> None:
+    async def _run_immediate_task(self, batch: BatchSnapshot) -> None:
+        try:
+            async with self._batch_locks.acquire(batch.account_id, batch.reader_id):
+                await self._process_immediate_generation(batch.batch_id, batch.generation)
+        finally:
+            tracked = self._active_tasks.get(batch.batch_id)
+            if tracked is not None and tracked[0] == batch.generation:
+                self._active_tasks.pop(batch.batch_id, None)
+
+    async def _process_immediate_generation(self, batch_id: int, expected_generation: int) -> None:
         maintenance_epoch = getattr(self.store, "maintenance_epoch", None)
         try:
             prepared = await self._call_store_with_sqlite_retry(
@@ -1337,7 +1350,7 @@ class SupportPipeline:
                             detail={"previous_batch_id": batch_id, "gen": promoted.generation},
                             store=self.store,
                         )
-                        self._spawn_immediate_task(promoted.batch_id, promoted.generation)
+                        self._spawn_immediate_task(promoted)
         except asyncio.CancelledError:
             log_info(
                 "pipeline",
@@ -1374,10 +1387,6 @@ class SupportPipeline:
                 type(exc).__name__,
                 extra={"_runtime_log_recorded": True},
             )
-        finally:
-            tracked = self._active_tasks.get(batch_id)
-            if tracked is not None and tracked[0] == expected_generation:
-                self._active_tasks.pop(batch_id, None)
 
     async def _scheduler_loop(self) -> None:
         assert self._wakeup is not None
@@ -1520,6 +1529,10 @@ class SupportPipeline:
                 self._wakeup.clear()
             except asyncio.TimeoutError:
                 pass
+
+    async def _dispatch_debounced(self, outcome: FlushOutcome) -> None:
+        async with self._batch_locks.acquire(outcome.batch.account_id, outcome.batch.reader_id):
+            await self._dispatch_flushed_outcome(outcome, run_triage=True)
 
     async def _dispatch_flushed_outcome(
         self,

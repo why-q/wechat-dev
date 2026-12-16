@@ -726,18 +726,26 @@ def build_tier2_index(
     env_map = os.environ if env is None else env
     config = _resolve_knowledge_config(env_map, model_router=model_router, require_llm=False)
     _configure_nltk_if_present()
-    previews = build_chunks_from_corpus(
-        corpus_dir,
-        dynamic_corpus_dir=dynamic_corpus_dir,
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        require_llamaindex=True,
-    )
-    if not previews:
-        raise KnowledgeError("corpus_empty", "未从 `0.` 资料生成任何文本块")
+    try:
+        previews = build_chunks_from_corpus(
+            corpus_dir,
+            dynamic_corpus_dir=dynamic_corpus_dir,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            require_llamaindex=True,
+        )
+    except KnowledgeError as exc:
+        if exc.code != "corpus_empty":
+            raise
+        # Publish an empty index when the last Tier 2 document is removed.
+        previews = []
+    else:
+        if not previews:
+            raise KnowledgeError("corpus_empty", "未从 `0.` 资料生成任何文本块")
 
     from llama_index.core import StorageContext, VectorStoreIndex
     from llama_index.core.schema import TextNode
+    from llama_index.core.storage.docstore import SimpleDocumentStore
     from llama_index.core.vector_stores import SimpleVectorStore
 
     embed_model = _build_embed_model(
@@ -760,7 +768,9 @@ def build_tier2_index(
     stage_dir = Path(tempfile.mkdtemp(prefix=".index-stage-", dir=str(index_path.parent)))
     backup_dir: Path | None = None
     try:
-        storage_context = StorageContext.from_defaults(vector_store=SimpleVectorStore())
+        # Keep empty indexes distinguishable from a corrupt docstore in monitoring.
+        docstore = SimpleDocumentStore.from_dict({"docstore/data": {}}) if not nodes else None
+        storage_context = StorageContext.from_defaults(docstore=docstore, vector_store=SimpleVectorStore())
         index = VectorStoreIndex(
             nodes,
             storage_context=storage_context,
@@ -1176,6 +1186,9 @@ class Tier2KnowledgeResponder:
         search_query = f"{clarification_context}\n{question}".strip() if clarification_context else question.strip()
         router = getattr(self, "_model_router", None)
         with self._lock:
+            index = getattr(self, "_index", None)
+            if index is not None and not index.index_struct.nodes_dict:
+                return Tier2Result(outcome="unsupported")
             self._refresh_embed_model_if_needed_locked(router)
             retriever = self._retriever
             llm = self._llm

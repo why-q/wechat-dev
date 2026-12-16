@@ -631,7 +631,7 @@ class CallbackDashboardTests(unittest.TestCase):
                 return False
 
             def read(self, size: int = -1):
-                data = b'{"ok":true}'
+                data = b'{"ok":true,"accepted":true,"duplicate":false,"seq":1}'
                 return data if size < 0 else data[:size]
 
         def fake_urlopen(req, timeout=None):
@@ -760,6 +760,31 @@ class CallbackDashboardTests(unittest.TestCase):
                         )
                 self.assertEqual(strict_response.status_code, 502)
 
+    def test_forward_requires_a_positive_receipt_before_acknowledging_wechat(self):
+        body = b'{"FromUserName":"reader-id","MsgType":"event","Event":"subscribe"}'
+        cases = (
+            (b"<html>Service unavailable</html>", (502, '{"detail":"callback forward failed"}')),
+            (b'{"ok":false}', (502, '{"detail":"callback forward failed"}')),
+            (b'{"ok":true}', (502, '{"detail":"callback forward failed"}')),
+            (b'{"ok":true,"accepted":false}', (502, '{"detail":"callback forward failed"}')),
+            (b'{"ok":true,"accepted":true,"duplicate":true}', (200, "success")),
+        )
+        with (
+            patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True),
+            patch.object(wechat_app, "_TOKEN", ""),
+            patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"),
+            patch.object(wechat_app, "_FORWARD_FAIL_OPEN", False),
+        ):
+            for receipt, expected in cases:
+                with self.subTest(receipt=receipt):
+                    upstream = io.BytesIO(receipt)
+                    upstream.status = 200
+                    with patch.object(wechat_app, "urlopen", return_value=upstream):
+                        response = self.client.request(
+                            "POST", "/wechat", body=body, headers={"x-wx-source": "cloudbase"}
+                        )
+                    self.assertEqual((response.status_code, response.text), expected)
+
     def test_validate_forward_url_rejects_invalid_scheme_or_credentials(self):
         with self.assertRaises(RuntimeError):
             wechat_app._validate_forward_url("ftp://example.com/relay")
@@ -861,6 +886,7 @@ class CallbackDashboardTests(unittest.TestCase):
                                 json.dumps(
                                     {
                                         "ok": True,
+                                        "accepted": True,
                                         "duplicate": False,
                                         "cloud_test_reply": "测试回包",
                                     },
@@ -888,6 +914,7 @@ class CallbackDashboardTests(unittest.TestCase):
                                 json.dumps(
                                     {
                                         "ok": True,
+                                        "accepted": True,
                                         "duplicate": True,
                                         "cloud_test_reply": "测试回包",
                                     },
@@ -1399,6 +1426,25 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(len(captured_wx_headers), 32)
         self.assertTrue(all(len(val) <= 512 for val in captured_wx_headers.values()))
+
+    def test_sync_articles_rejects_a_negative_ingest_receipt(self):
+        receipt = io.BytesIO(b'{"ok":false}')
+        receipt.status = 200
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-token"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
+            patch.object(
+                wechat_app, "_request_json",
+                return_value={"total_count": 1, "item": [{"article_id": "article-1"}]},
+            ),
+            patch.object(wechat_app, "urlopen", return_value=receipt),
+        ):
+            response = self.client.request(
+                "POST", "/sync/articles", body=b'{"use_open_api":true}',
+                headers={"authorization": "Bearer sync-token"},
+            )
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(json.loads(response.text)["detail"]["code"], "backend_ingest_invalid_response")
 
     def test_forward_article_batch_prefers_article_ingest_token_over_forward_token(self):
         captured_headers: list[dict[str, str]] = []

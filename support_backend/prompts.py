@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .shared import atomic_write_text
+from .shared import FRONTMATTER_RE, atomic_write_text
 
 try:
     import yaml as _yaml
@@ -27,10 +27,6 @@ _DEFAULT_BASE_CONTEXT_PATH = (
     Path(__file__).resolve().parents[1] / "data" / "seed-assets" / "prompts" / BASE_CONTEXT_FILENAME
 )
 _PROMPT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
-_FRONTMATTER_RE = re.compile(
-    r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)?---[ \t]*(?:\r?\n|\Z)",
-    re.DOTALL,
-)
 _DANGEROUS_HTML_TAG_RE = re.compile(
     r"<\s*/?\s*(?:script|iframe|style|object|embed)(?:[\s/>]|$)",
     re.IGNORECASE,
@@ -651,7 +647,7 @@ def validate_prompt_markdown(
         errors.append("提示词内容包含不安全的 HTML 标签（禁止 script/iframe/style/object/embed）")
 
     normalized = _normalize_newlines(raw_markdown.lstrip("\ufeff"))
-    match = _FRONTMATTER_RE.match(normalized)
+    match = FRONTMATTER_RE.match(normalized)
     if match is None:
         if normalized.startswith("---"):
             errors.append("YAML Frontmatter 缺少有效的结束分隔符（---）")
@@ -1277,7 +1273,7 @@ class PromptCatalog:
 
 def _extract_prompt_id_from_raw(raw_markdown: str) -> str | None:
     normalized = _normalize_newlines(raw_markdown.lstrip("\ufeff"))
-    match = _FRONTMATTER_RE.match(normalized)
+    match = FRONTMATTER_RE.match(normalized)
     if match is None:
         return None
     raw_yaml = match.group(1) or ""

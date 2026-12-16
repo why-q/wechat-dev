@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 from fastapi import FastAPI
@@ -263,6 +264,48 @@ class RagPromotionPipelineTests(unittest.TestCase):
         status = self.manager.wait_for_idle(timeout=5.0)
         self.assertEqual(status.state, "succeeded")
         self.assertEqual(len(self.build_calls), 1)
+
+    def test_last_tier2_document_move_clears_live_and_persisted_answers(self):
+        from llama_index.core import Settings
+        from llama_index.core.embeddings import MockEmbedding
+
+        from support_backend.assets_migration import mark_category_seeded
+        from support_backend.knowledge import KnowledgeApiConfig, Tier2KnowledgeResponder
+
+        mark_category_seeded(self.dynamic_corpus_dir.parent, "corpus")
+        filename = "0. 联系方式.md"
+        (self.dynamic_corpus_dir / filename).write_text(
+            "## 联系方式\n\n- 服务台(东海岸)电话：0754-86500000\n", encoding="utf-8"
+        )
+        manager = RagPromotionManager(
+            corpus_dir=self.corpus_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+            runtime_index_dir=self.runtime_index_dir,
+            staged_dir=self.staged_dir,
+        )
+        with (
+            patch("support_backend.knowledge._resolve_knowledge_config", return_value=KnowledgeApiConfig("", "", "")),
+            patch("support_backend.knowledge._build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(Settings, "_embed_model", None),
+        ):
+            self.assertEqual(manager.trigger_index_rebuild(synchronous=True).state, "succeeded")
+            responder = Tier2KnowledgeResponder(index_dir=self.runtime_index_dir, model_router=object())
+            question = "东海岸校区服务台电话是多少？"
+            self.assertIn("0754-86500000", responder.query(question).reply_text)
+            manager = RagPromotionManager(
+                corpus_dir=self.corpus_dir,
+                dynamic_corpus_dir=self.dynamic_corpus_dir,
+                runtime_index_dir=self.runtime_index_dir,
+                staged_dir=self.staged_dir,
+                reload_index_fn=responder.reload_from_dir,
+            )
+            outcome = manager.move_corpus_file(filename, target="background", actor="test", synchronous_rebuild=True)
+            self.assertTrue(outcome.ok)
+            status = manager.get_rebuild_status()
+            self.assertEqual((status.state, status.doc_count, status.chunk_count), ("succeeded", 0, 0))
+            self.assertEqual(responder.query(question).outcome, "unsupported")
+            restarted = Tier2KnowledgeResponder(index_dir=self.runtime_index_dir, model_router=object())
+            self.assertEqual(restarted.query(question).outcome, "unsupported")
 
     def test_reload_index_returning_false_marks_rebuild_failed(self):
         fail_manager = RagPromotionManager(

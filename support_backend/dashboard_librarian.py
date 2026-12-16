@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import quote
 
 from .auth import DEPARTMENT_LABELS
@@ -1032,7 +1032,7 @@ def _render_open_todo_panel(
         else f"按等待时长降序 · {count} 条"
     )
     header = (
-        '<div class="panel-head">'
+        f'<div class="panel-head" data-cases-page="{current_page}">'
         f'<h2 id="queue-title">{"未结案工单" if department is not None else "普通未结案队列"}</h2>'
         '<div class="panel-head-actions">'
         f"{toggle_html}"
@@ -1174,6 +1174,18 @@ def _render_open_todo_panel(
     )
 
 
+def iter_librarian_open_queue(
+    analytics: Mapping[str, Any], *, department: str | None,
+) -> Iterator[Mapping[str, Any]]:
+    keys = ("open_todo",) if department in (None, "circulation") else ("open_emergency", "open_todo")
+    for key in keys:
+        rows = analytics.get(key)
+        if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+            for row in rows:
+                if isinstance(row, Mapping):
+                    yield row
+
+
 def render_librarian_queue_panel(
     analytics: Mapping[str, Any],
     *,
@@ -1193,16 +1205,7 @@ def render_librarian_queue_panel(
     """Render only the main open/closed cases queue panel for partial fragment updates."""
     view = active_view if active_view in _VALID_VIEWS else "all"
     data = analytics if isinstance(analytics, Mapping) else {}
-    raw_todo = data.get("open_todo")
-    open_todo = (
-        [item for item in raw_todo if isinstance(item, Mapping)]
-        if isinstance(raw_todo, Sequence) and not isinstance(raw_todo, (str, bytes))
-        else []
-    )
-    if department not in (None, "circulation"):
-        raw_emergency = data.get("open_emergency")
-        if isinstance(raw_emergency, Sequence) and not isinstance(raw_emergency, (str, bytes)):
-            open_todo = [item for item in raw_emergency if isinstance(item, Mapping)] + open_todo
+    open_todo = list(iter_librarian_open_queue(data, department=department))
     raw_closed = data.get("closed_cases")
     closed_cases = (
         [item for item in raw_closed if isinstance(item, Mapping)]
@@ -1527,14 +1530,7 @@ def render_librarian_workbench(
         if isinstance(raw_emergency, Sequence) and not isinstance(raw_emergency, (str, bytes))
         else []
     )
-    raw_todo = data.get("open_todo")
-    open_todo = (
-        [item for item in raw_todo if isinstance(item, Mapping)]
-        if isinstance(raw_todo, Sequence) and not isinstance(raw_todo, (str, bytes))
-        else []
-    )
-    if department not in (None, "circulation"):
-        open_todo = open_emergency + open_todo
+    open_todo = list(iter_librarian_open_queue(data, department=department))
     raw_closed_cases = data.get("closed_cases")
     closed_cases = (
         [item for item in raw_closed_cases if isinstance(item, Mapping)]

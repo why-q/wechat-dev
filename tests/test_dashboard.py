@@ -1039,6 +1039,107 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn('data-page-size="20"', res_20.text)
         self.assertIn("/dashboard/librarian/lists-fragment", res_20.text)
 
+    def test_focus_case_uses_displayed_department_queue_order(self) -> None:
+        self.store.create_dashboard_user(
+            username="technology_staff", password="technology-test-password", department="technology"
+        )
+        cases = []
+        for idx in range(7):
+            case = self.store.create_staff_case(
+                account_id="library",
+                reader_id=f"focus-reader-{idx}",
+                summary=f"部门定位工单 {idx}",
+                case_kind="emergency" if idx < 6 else "staff_todo",
+                now_epoch=1_796_100_000.0,
+            )
+            self.store.transfer_staff_case(
+                case.case_id,
+                expected_department="circulation",
+                target_department="technology",
+                actor="librarian",
+            )
+            cases.append(case)
+
+        headers = self._request_headers("technology_staff", "technology-test-password")
+        for case in cases[-2:]:
+            with self.subTest(case_kind=case.case_kind):
+                response = self.client.request(
+                    "GET",
+                    f"/dashboard/librarian?view=cases&page_size=5&focus_case={case.case_id}",
+                    headers=headers,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(f'id="case-{case.case_id}"', response.text)
+                self.assertIn("第 2 / 2 页（共 7 条）", response.text)
+                self.assertNotIn(f'id="case-{cases[0].case_id}"', response.text)
+
+    def test_repeated_feedback_conversion_sends_only_one_receipt(self) -> None:
+        content = "建议周末增加自习座位"
+        event = self.store.ingest_event(
+            {
+                "to_user": "library",
+                "from_user": "feedback-reader",
+                "msg_type": "text",
+                "msg_id": "feedback-conversion-receipt",
+                "content": content,
+            },
+            FilterDecision(category="question", reason="test", normalized_text=content),
+        )
+        headers = {
+            **self._request_headers("librarian", "librarian-test-password"),
+            "content-type": "application/x-www-form-urlencoded",
+            "origin": "https://dashboard.example",
+            "sec-fetch-site": "same-origin",
+        }
+        path = f"/dashboard/librarian/inbox/{event.seq}/to-feedback"
+        with mock.patch.object(self.pipeline, "send_text_fn", return_value={"ok": True}) as send_text:
+            first = self.client.request("POST", path, headers=headers, body=b"send_receipt=yes")
+            repeated = self.client.request("POST", path, headers=headers, body=b"send_receipt=yes")
+
+        self.assertEqual(first.status_code, 303)
+        self.assertIn("result=inbox-to-feedback-sent", first.headers["location"])
+        self.assertEqual(repeated.status_code, 303)
+        self.assertIn("result=inbox-already-feedback", repeated.headers["location"])
+        self.assertEqual(send_text.call_count, 1)
+        self.assertEqual([row["content"] for row in self.store.list_feedbacks()], [content])
+
+    def test_replying_to_closed_case_reports_that_it_stays_closed(self) -> None:
+        self.store.create_dashboard_user(
+            username="case_replier", password="reply-test-password", department="circulation",
+            permissions=["view_workbench", "reply_reader"],
+        )
+        event = self.store.list_librarian_inbox(limit=1)[0]
+        case = self.store.create_staff_case(
+            account_id="official-account", reader_id="reader-50", summary="已结案工单补充说明",
+            source_event_seq=event["seq"],
+        )
+        self.store.close_staff_case(case.case_id, closed_by="librarian")
+        headers = {
+            **self._request_headers("case_replier", "reply-test-password"),
+            "content-type": "application/x-www-form-urlencoded",
+            "origin": "https://dashboard.example",
+            "sec-fetch-site": "same-origin",
+        }
+        with mock.patch.object(self.pipeline, "send_text_fn", return_value={"ok": True}) as send_text:
+            case_reply = self.client.request(
+                "POST", f"/dashboard/librarian/cases/{case.case_id}/reply",
+                headers={**headers, "accept": "application/json"}, body=b"reply_text=case+followup",
+            )
+            inbox_reply = self.client.request(
+                "POST", f"/dashboard/librarian/inbox/{event['seq']}/reply",
+                headers=headers, body=b"reply_text=inbox+followup&view=cases&show=all",
+            )
+
+        self.assertEqual(case_reply.status_code, 200)
+        self.assertTrue(json.loads(case_reply.text)["ok"])
+        self.assertIn("工单仍为「已结案」", json.loads(case_reply.text)["message"])
+        self.assertEqual(inbox_reply.status_code, 303)
+        page = self.client.request("GET", inbox_reply.headers["location"], headers=headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("工单仍为「已结案」", page.text)
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "closed")
+        self.assertEqual(send_text.call_count, 2)
+
     def test_cjk_500_char_notes_and_sqlite_int_overflow_guards_and_next_encoding(self) -> None:
         base_headers = {
             "content-type": "application/x-www-form-urlencoded",

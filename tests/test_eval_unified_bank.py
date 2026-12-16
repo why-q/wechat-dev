@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -322,6 +322,85 @@ class TestUnifiedEvalBank(unittest.TestCase):
                 rc4 = cli_main(["eval", "--layer", "deterministic", "--cases", str(explicit_path), "--json"])
             self.assertEqual(rc4, 0)
             self.assertEqual(json.loads(out_exp.getvalue())["total_cases"], 2)
+
+    def test_cli_eval_explicit_directory_overrides_environment_cases_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            alternate = root / "alternate.jsonl"
+            _write_cases(alternate, [])
+            eval_dir = root / "eval"
+            _write_cases(eval_dir / EVAL_CASES_FILENAME, [EvalCase(
+                case_id="selected",
+                split="dev",
+                category="filter_guard",
+                intent_group="emergency",
+                question="我被锁在图书馆里面出不去了！",
+                expected_action="emergency",
+            )])
+            stdout = io.StringIO()
+            with patch.dict("os.environ", {"SUPPORT_EVAL_CASES_PATH": str(alternate)}, clear=True), redirect_stdout(stdout):
+                code = cli_main(["eval", "--eval-dir", str(eval_dir), "--json"])
+            self.assertEqual(json.loads(stdout.getvalue())["total_cases"], 1)
+            self.assertEqual(code, 0)
+
+    def test_cli_eval_fails_empty_selected_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cases.jsonl"
+            _write_cases(path, [EvalCase(
+                case_id="only_dev",
+                split="dev",
+                category="filter_guard",
+                intent_group="emergency",
+                question="我被锁在图书馆里面出不去了！",
+                expected_action="emergency",
+            )])
+            stdout = io.StringIO()
+            with patch.dict("os.environ", {}, clear=True), redirect_stdout(stdout):
+                code = cli_main(["eval", "--cases", str(path), "--split", "holdout", "--json"])
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(code, 1)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["total_cases"], 0)
+
+    def test_deterministic_split_checks_intent_leakage_across_bank(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = EvalWorkspace(
+                runtime_dir=root / "eval", corpus_dir=CORPUS_DIR, index_dir=root / "index", env_map={}
+            )
+            _write_cases(ws.cases_path, [
+                EvalCase(
+                    case_id=f"emergency_{split}",
+                    split=split,
+                    category="filter_guard",
+                    intent_group="emergency_shared",
+                    question="我被锁在图书馆里面出不去了！",
+                    expected_action="emergency",
+                )
+                for split in ("dev", "holdout")
+            ])
+            stdout = io.StringIO()
+            with patch.dict("os.environ", {}, clear=True), redirect_stdout(stdout):
+                code = cli_main(["eval", "--cases", str(ws.cases_path), "--split", "dev", "--json"])
+            report_id, _ = ws.run_sync_or_start_job(layer="deterministic", split="dev")
+            for report in (json.loads(stdout.getvalue()), ws.load_report(report_id)):
+                self.assertEqual(report["filter_checked"], 1)
+                self.assertEqual(report["total_cases"], 1)
+                self.assertFalse(report["passed"])
+                self.assertIn("emergency_shared", "\n".join(report["validation_errors"]))
+            self.assertEqual(code, 1)
+
+    def test_cli_eval_rejects_overwriting_case_bank(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cases.jsonl"
+            _write_cases(path, [])
+            stderr = io.StringIO()
+            with patch.dict("os.environ", {}, clear=True), redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli_main(["eval", "--cases", str(path), "--out", str(path)])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--out must differ", stderr.getvalue())
+            self.assertEqual(path.read_text(encoding="utf-8"), "")
 
     def test_filter_regression_uses_runtime_eval_cases_and_backup_restore_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

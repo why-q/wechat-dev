@@ -195,7 +195,8 @@ class _CandidateAccumulator:
         self.occurrence_count += 1
         self.sources.add(source)
         self.candidate_reasons.update(r for r in reasons if r)
-        if preferred_action:
+        # Feedback arrives newest first, so keep the first explicit correction.
+        if preferred_action and not self.preferred_action:
             self.preferred_action = preferred_action
         if stage_path:
             self.stage_paths.add(stage_path)
@@ -306,6 +307,8 @@ def export_eval_candidates(
     out_file = Path(out_path)
     if not db_file.is_file():
         raise FileNotFoundError(f"SQLite database not found: {db_file}")
+    if out_file.resolve() == db_file.resolve():
+        raise ValueError("Export output path must differ from the SQLite database path")
 
     now_val = float(time.time() if now_epoch is None else now_epoch)
     cutoff_epoch = now_val - float(days) * 86400.0

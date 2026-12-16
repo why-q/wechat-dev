@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import csv
 from datetime import datetime, timezone
 import io
@@ -421,6 +422,29 @@ class ExportEvalCandidatesTests(unittest.TestCase):
         self.assertEqual(by_question["校外访客怎么进馆？"]["suggested_action"], "answer")
         self.assertEqual(by_question["校外访客怎么进馆？"]["sources"], ["preset_drafts"])
 
+    def test_deduplication_preserves_newest_admin_feedback(self) -> None:
+        db_path = self._create_full_db()
+        self._seed_sample_db(db_path)
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute("UPDATE merge_batches SET merged_text = '预约' WHERE batch_id = 4")
+            run_ids = dict(conn.execute("SELECT batch_id, run_id FROM triage_runs"))
+        store = SupportStore(db_path)
+        try:
+            store.upsert_triage_feedback(
+                run_id=run_ids[2], expected_route="staff_action", now_epoch=self.now_epoch - 60
+            )
+            store.upsert_triage_feedback(
+                run_id=run_ids[4], expected_route="tier1_preset", now_epoch=self.now_epoch
+            )
+        finally:
+            store.close()
+        out = self.tmp_dir / "feedback.jsonl"
+        export_eval_candidates(db_path=db_path, out_path=out, now_epoch=self.now_epoch)
+        records = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        matching = [rec for rec in records if rec["question"] == "预约"]
+        self.assertEqual([rec["suggested_action"] for rec in matching], ["answer"])
+        self.assertIn("triage_feedback:staff_action", matching[0]["candidate_reasons"])
+
     def test_export_csv_format_and_limit(self) -> None:
         db_path = self._create_full_db()
         self._seed_sample_db(db_path)
@@ -494,6 +518,13 @@ class ExportEvalCandidatesTests(unittest.TestCase):
         self.assertTrue(call_kwargs.get("uri"))
         self.assertEqual(db_path.read_bytes(), before_bytes)
         self.assertFalse(Path(f"{db_path}-wal").exists())
+
+    def test_export_rejects_overwriting_source_database(self) -> None:
+        db_path = self._create_full_db()
+        original = db_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "output path must differ"):
+            export_eval_candidates(db_path=db_path, out_path=db_path, now_epoch=self.now_epoch)
+        self.assertEqual(db_path.read_bytes(), original)
 
     def test_missing_table_resilience(self) -> None:
         # Case 1: legacy DB without preset_drafts table

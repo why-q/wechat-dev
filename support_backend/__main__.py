@@ -447,20 +447,22 @@ def _eval_cli(argv: list[str]) -> int:
             env_map = load_env_map(args.env_file)
         except FileNotFoundError as exc:
             parser.error(str(exc))
-    eval_dir_raw = env_map.get("SUPPORT_EVAL_DIR", "").strip()
-    eval_dir = args.eval_dir or (Path(eval_dir_raw) if eval_dir_raw else None)
     if args.cases is not None:
         cases_path = args.cases
+    elif args.eval_dir is not None:
+        cases_path = resolve_active_eval_cases_path(DEFAULT_EVAL_CASES_PATH, args.eval_dir)
     else:
         env_cases_raw = env_map.get("SUPPORT_EVAL_CASES_PATH", "").strip()
         if env_cases_raw and Path(env_cases_raw).is_file():
             cases_path = Path(env_cases_raw)
-        elif eval_dir is not None:
-            cases_path = resolve_active_eval_cases_path(DEFAULT_EVAL_CASES_PATH, eval_dir)
         else:
-            cases_path = DEFAULT_EVAL_CASES_PATH
+            eval_dir_raw = env_map.get("SUPPORT_EVAL_DIR", "").strip()
+            eval_dir = Path(eval_dir_raw) if eval_dir_raw else None
+            cases_path = resolve_active_eval_cases_path(DEFAULT_EVAL_CASES_PATH, eval_dir)
     if not cases_path.is_file():
         parser.error(f"Eval cases file not found: {cases_path}")
+    if args.out is not None and args.out.resolve() == cases_path.resolve():
+        parser.error("--out must differ from the eval cases path")
     corpus_dir = args.corpus or Path(
         env_map.get("SUPPORT_CORPUS_DIR") or "rag-poc/corpus"
     )
@@ -501,7 +503,7 @@ def _eval_cli(argv: list[str]) -> int:
         index_dir = runtime_index_dir
     else:
         index_dir = Path(env_map.get("SUPPORT_INDEX_DIR") or "rag-poc/index_v2")
-    cases = load_eval_cases(cases_path, split=args.split)
+    cases = load_eval_cases(cases_path, split="all" if args.layer == "deterministic" else args.split)
 
     def _cli_progress(prog: dict[str, object]) -> None:
         comp = int(prog.get("completed") or 0)
@@ -529,6 +531,7 @@ def _eval_cli(argv: list[str]) -> int:
             dynamic_corpus_dir=dynamic_corpus_dir,
             dynamic_presets_dir=dynamic_presets_dir,
             filter_rule_catalog=filter_rule_catalog,
+            split=args.split,
         )
         report = summary.to_dict()
         report["split"] = args.split

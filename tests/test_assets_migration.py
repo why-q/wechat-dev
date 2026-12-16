@@ -21,6 +21,7 @@ from support_backend.assets_migration import (
     migrate_runtime_assets,
     read_seed_state,
     resolve_active_corpus_dirs,
+    resolve_active_eval_cases_path,
     resolve_active_presets_dirs,
     resolve_runtime_root,
 )
@@ -440,6 +441,28 @@ class AssetsMigrationTests(unittest.TestCase):
         self.assertEqual(res2["copied"], ["fallback.md"])
         self.assertEqual(res2["inherited_overrides"], [])
         self.assertIn("磁盘已有定制问候", (tpl_dir / "greeting.md").read_text(encoding="utf-8"))
+
+    def test_custom_directories_keep_deleted_assets_out_of_static_fallback(self) -> None:
+        self._create_seed_templates_and_filters()
+        external = self.root / "external"
+        corpus, presets, bank = external / "docs", external / "cards", external / "questions"
+        options = dict(runtime_root=self.runtime_root, static_corpus_dir=self.static_corpus,
+                       seed_assets_dir=self.seed_assets, dynamic_corpus_dir=corpus,
+                       dynamic_presets_dir=presets, eval_dir=bank, categories=("corpus", "presets", "eval"))
+        migrate_runtime_assets(**options)
+        for path in (corpus / "0. 咨询台.md", presets / "1. 图书预约.md", bank / "cases.jsonl"):
+            path.unlink()
+        # An older installation has only the central marker when it restarts.
+        for directory in (corpus, presets, bank):
+            (directory / SEED_STATE_FILENAME).unlink(missing_ok=True)
+        migrate_runtime_assets(**options)
+        self.assertEqual(resolve_active_corpus_dirs(self.static_corpus, corpus), (corpus, None))
+        static, dynamic = resolve_active_presets_dirs(self.static_corpus, presets)
+        catalog = PresetCatalog.from_corpus_dirs(static, dynamic)
+        self.assertIsNone(catalog.match_exact("预约"))
+        self.assertIsNotNone(catalog.match_exact("续借"))
+        cases = resolve_active_eval_cases_path(self.seed_assets / "eval" / "cases.jsonl", bank)
+        self.assertFalse(cases.exists())
 
     def test_dry_run_writes_nothing_and_does_not_create_seed_state(self) -> None:
         self._create_seed_templates_and_filters()

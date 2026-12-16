@@ -404,6 +404,13 @@ class DashboardRagTests(unittest.TestCase):
         manifest = json.loads((self.staged_dir / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["count"], 1)
 
+    def test_empty_header_cannot_take_metadata_from_body(self):
+        body = "title: 正文示例\n---\n这里是正文。"
+        result = validate_staged_markdown("---\n---\n" + body)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.title, "")
+        self.assertEqual(result.char_count, len(body))
+
     def test_staged_markdown_validation_rules(self):
         # Missing frontmatter
         res_no_fm = validate_staged_markdown("## 只有正文没有头部\n\n内容。\n")

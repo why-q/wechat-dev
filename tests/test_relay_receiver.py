@@ -139,6 +139,24 @@ class RelayReceiverTests(unittest.TestCase):
             self.assertEqual(listed["events"][1]["seq"], 1)
             self.assertEqual(listed["events"][1]["content"], "借书可以续借几次？")
 
+    def test_restores_relay_snapshot_with_unicode_line_separators(self):
+        content = "第一行\u2028第二行\u2029第三行\u0085第四行"
+        payload = json.dumps(
+            {"msg_type": "text", "msg_id": "restore-1", "content": content},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = {"authorization": "Bearer expected-token"}
+        with patch.object(relay_receiver, "_AUTH_TOKEN", "expected-token"):
+            received = self.client.request("POST", "/relay/wechat", body=payload, headers=headers)
+            self.assertEqual(received.status_code, 200)
+            store = relay_receiver.app.state.relay_store
+            snapshot = store.snapshot_bytes()
+            store.clear_all()
+            store.restore_bytes(snapshot)
+            listing = self.client.request("GET", "/relay/events", headers=headers)
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual([event["content"] for event in json.loads(listing.text)["events"]], [content])
+
     def test_end_to_end_loopback_forward_from_cloud_callback_to_receiver(self):
         port = _free_tcp_port()
         token = "loopback-pipeline-token"

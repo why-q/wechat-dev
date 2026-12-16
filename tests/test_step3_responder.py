@@ -133,6 +133,17 @@ class PresetsAndKnowledgeTests(unittest.TestCase):
             self.assertTrue(c.section_title)
             self.assertNotIn("tags:\n", c.text)
 
+    def test_empty_frontmatter_preserves_sections_across_horizontal_rule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp)
+            (corpus / "0. 时刻表.md").write_bytes(
+                "\ufeff--- \r\n---\t\r\n# 开馆\r\n\r\n周一开门。\r\n\r\n---\r\n\r\n# 闭馆\r\n\r\n周日闭馆。\r\n".encode("utf-8")
+            )
+            chunks = build_chunks_from_corpus(corpus)
+        sections = {chunk.section_title: chunk.text for chunk in chunks}
+        self.assertIn("周一开门。", sections.get("开馆", ""))
+        self.assertIn("周日闭馆。", sections.get("闭馆", ""))
+
     def test_long_and_short_grounded_answer_formatting(self):
         short_out, is_long_1 = format_grounded_answer(
             answer="日常每天 8:00 至 22:00 开放。",
@@ -2499,15 +2510,17 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 prep_calls = [0]
                 orig_prepare = store2.prepare_immediate_generation
 
+                p3 = {"to_user": "gh_lib", "from_user": "o_retry", "msg_type": "text", "msg_id": "ret1", "content": "重试测试"}
+                r3 = pipeline2.ingest_sync(p3)
+
                 def flaky_prepare(batch_id, expected_generation, **kwargs):
-                    prep_calls[0] += 1
-                    if prep_calls[0] == 1:
-                        raise sqlite3.OperationalError("database is locked")
+                    if batch_id == r3.batch.batch_id:
+                        prep_calls[0] += 1
+                        if prep_calls[0] == 1:
+                            raise sqlite3.OperationalError("database is locked")
                     return orig_prepare(batch_id, expected_generation, **kwargs)
 
                 with patch.object(store2, "prepare_immediate_generation", side_effect=flaky_prepare):
-                    p3 = {"to_user": "gh_lib", "from_user": "o_retry", "msg_type": "text", "msg_id": "ret1", "content": "重试测试"}
-                    r3 = pipeline2.ingest_sync(p3)
                     await pipeline2.process_ingest_side_effects(r3, p3)
                     await pipeline2.wait_for_idle(timeout=2.0)
                 self.assertEqual(prep_calls[0], 2)

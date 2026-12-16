@@ -749,6 +749,32 @@ class OfflineHelperTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "citation_validation_failed")
         self.assertIn("numbering mismatch", str(caught.exception))
 
+    def test_answer_rejects_citation_numbers_absent_from_returned_sources(self):
+        source = NodeWithScore(
+            node=TextNode(text="Source 1:\n周一开门。", metadata={"file_name": "hours.md"}),
+            score=0.8,
+        )
+
+        class Response:
+            source_nodes = [source]
+            answer = "周一开门[1]。"
+
+            def __str__(self):
+                return self.answer
+
+        responder = object.__new__(RagResponder)
+        responder.query_engine = object()
+        responder.min_score = DEFAULT_MIN_SCORE
+        responder.corpus_dir = Path("unused-corpus")
+        responder._query_lock = threading.Lock()
+        response = Response()
+        with patch("rag_poc.cli.synthesize_if_supported", return_value=response):
+            self.assertIn('[1] hours.md — “周一开门。”', responder.answer("何时开门？"))
+            response.answer = "周一开门[1]，周二也开门[2]。"
+            with self.assertRaises(RagStageError) as caught:
+                responder.answer("何时开门？")
+        self.assertEqual(caught.exception.code, "citation_validation_failed")
+
     def test_model_urls_are_removed_from_answer(self):
         answer = "详情见 [馆藏页面](https://example.org/page) 或 https://example.org/raw"
         sanitized = strip_model_links(answer)

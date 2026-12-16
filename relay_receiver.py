@@ -858,7 +858,7 @@ class RelayEventStore:
         restored_items: list[dict[str, Any]] = []
         restored_lines: list[str] = []
         max_seq = 0
-        for line in text.splitlines():
+        for line in text.split("\n"):
             stripped = line.strip()
             if not stripped:
                 continue

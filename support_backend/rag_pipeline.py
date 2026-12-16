@@ -37,7 +37,7 @@ from .articles import (
     _SAFE_SLUG_STRIP_RE,
     _normalize_article_url,
 )
-from .assets_migration import is_category_seeded, resolve_active_corpus_dirs
+from .assets_migration import resolve_active_corpus_dirs
 from .dashboard_rag import _has_real_staged_body, mark_staged_files_promoted
 from .db import SupportStore
 from .knowledge import KnowledgeError, build_tier2_index
@@ -1067,7 +1067,8 @@ class RagPromotionManager:
         dest_prefix = "0." if clean_target == "tier2" else "9."
         src_prefix = "9." if clean_target == "tier2" else "0."
         root = self.dynamic_corpus_dir.resolve()
-        corpus_seeded = is_category_seeded(self.dynamic_corpus_dir.parent, "corpus")
+        _, overlay = resolve_active_corpus_dirs(self.corpus_dir, self.dynamic_corpus_dir)
+        corpus_seeded = overlay is None
         audit_path = self.dynamic_corpus_dir / "promotion-log.jsonl"
 
         moved_files: list[tuple[str, str]] = []

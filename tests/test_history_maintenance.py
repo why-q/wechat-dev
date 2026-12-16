@@ -1345,6 +1345,9 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
 
     def test_admin_restore_from_backup_zip_and_sqlite_rbac_csrf_and_validation(self) -> None:
         before_counts = self.store.history_table_counts()
+        content = "第一行\u2028第二行\u2029第三行\u0085结束"
+        self.relay_store.clear_all()
+        self.relay_store.record_event({"msg_id": "relay-2", "content": content}, client_ip="127.0.0.1")
         # 1) Create a real backup ZIP via the backup endpoint
         backup_resp = self.client.request(
             "POST",
@@ -1417,7 +1420,7 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         self.assertIn("result=history-restored", loc)
         self.assertIn("relay=1", loc)
         self.assertEqual(self.store.history_table_counts(), before_counts)
-        self.assertEqual(len(self.relay_store.recent_events()), 1)
+        self.assertEqual([event["content"] for event in self.relay_store.recent_events()], [content])
 
         page = self.client.request("GET", loc, headers=self._admin_headers())
         self.assertEqual(page.status_code, 200)

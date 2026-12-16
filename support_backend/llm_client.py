@@ -341,8 +341,12 @@ def _extract_responses_output_text(resp: Any) -> str:
     if _has_responses_error(_field(resp, "error")):
         raise RuntimeError("responses_api_error")
     status = _field(resp, "status")
-    if isinstance(status, str) and status.strip().lower() == "failed":
-        raise RuntimeError("responses_api_failed")
+    if isinstance(status, str):
+        status = status.strip().lower()
+        if status == "failed":
+            raise RuntimeError("responses_api_failed")
+        if status in {"incomplete", "cancelled", "in_progress", "queued"}:
+            raise RuntimeError("responses_api_incomplete")
 
     # Walk `output` before reading SDK `resp.output_text`: openai's property crashes with TypeError
     # when a proxy omits `output` or returns a message with `content: null`.
@@ -451,6 +455,8 @@ def _default_openai_chat_caller(
         choices = getattr(resp, "choices", None) or []
         if not choices:
             raise RuntimeError("empty_choices")
+        if getattr(choices[0], "finish_reason", None) in ("length", "content_filter"):
+            raise RuntimeError("chat_incomplete")
         msg = getattr(choices[0], "message", None)
         content = getattr(msg, "content", None)
         if not isinstance(content, str) or not content.strip():

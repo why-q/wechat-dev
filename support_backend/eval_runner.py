@@ -592,6 +592,7 @@ def run_e2e_eval(
     active_policy_catalog = policy_catalog
     if active_policy_catalog is None and policies_path is not None and policies_path.is_dir():
         active_policy_catalog = PolicyCatalog.from_dir(policies_path)
+    site_branding = getattr(active_policy_catalog, "site_branding", None)
     with override_log_store(None):
         active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
             corpus_path, dynamic_path
@@ -716,10 +717,12 @@ def run_e2e_eval(
                 )
                 if decision.category != "question":
                     stage_path = f"filter_{decision.category}"
+                    create_staff_todo = decision.category == "emergency"
                     grading = grade_case_outcome(
                         case,
                         filter_category=decision.category,
                         stage_path=stage_path,
+                        create_staff_todo=create_staff_todo,
                         require_decision_model=False,
                         filter_rule_catalog=active_filter_catalog,
                     )
@@ -737,7 +740,7 @@ def run_e2e_eval(
                             "preset_id": "",
                             "source_url": "",
                             "section_title": "",
-                            "create_staff_todo": decision.category == "emergency",
+                            "create_staff_todo": create_staff_todo,
                             "reply_preview": "",
                             "attempts": 1,
                             "abstain_reason": case.abstain_reason,
@@ -864,6 +867,7 @@ def run_e2e_eval(
                         decision_error_code=plan.decision_error_code,
                         tier2_error_code=plan.tier2_error_code,
                         filter_rule_catalog=active_filter_catalog,
+                        site_branding=site_branding,
                     )
                     final_reply_text = plan.reply_text or ""
                     final_record = grading.to_dict()

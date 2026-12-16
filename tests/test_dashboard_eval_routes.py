@@ -393,7 +393,7 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         self.assertEqual(run_resp.status_code, 303)
         self.workspace.candidates_path.parent.mkdir(parents=True, exist_ok=True)
         self.workspace.candidates_path.write_text(
-            '{"question":"候选1"}\n{"question":"候选2"}\n',
+            '{"question":"候选\u20281"}\n{"question":"候选\u00852"}\n',
             encoding="utf-8",
         )
 

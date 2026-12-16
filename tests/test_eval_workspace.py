@@ -86,6 +86,26 @@ class TestEvalWorkspace(unittest.TestCase):
             self.assertEqual(len(cases4), initial_count - 1)
             self.assertNotIn("eval_001", {c.case_id for c in cases4})
 
+    def test_case_bank_roundtrips_unicode_line_separators(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = EvalWorkspace(
+                static_cases_path=root / "seed.jsonl",
+                runtime_dir=root / "eval",
+                corpus_dir=CORPUS_DIR,
+                index_dir=root / "index",
+            )
+            case = EvalCase(
+                case_id="unicode_case",
+                split="dev",
+                category="staff",
+                intent_group="unicode_case",
+                question="图书馆无法刷卡\u2028前门\u2029闸机\u0085请帮忙",
+                expected_action="staff",
+            )
+            ws.save_case(case)
+            self.assertEqual(ws.load_cases(), [case])
+
     def test_sandbox_probe_runs_exact_alias_and_filter_without_network(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = EvalWorkspace(
@@ -146,6 +166,27 @@ class TestEvalWorkspace(unittest.TestCase):
             self.assertNotIn("13800138000", cached[0]["question"])
             self.assertIn("[REDACTED_ID]", cached[0]["question"])
             self.assertIn("[REDACTED_PHONE]", cached[0]["question"])
+
+    def test_candidate_cache_roundtrips_unicode_line_separators(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "support.db"
+            question = "图书馆无法刷卡\u2028前门\u2029闸机\u0085请帮忙"
+            store = SupportStore(db_path, merge_enabled=False)
+            try:
+                store.create_staff_case(
+                    account_id="account",
+                    reader_id="reader",
+                    summary="闸机问题",
+                    latest_message=question,
+                )
+            finally:
+                store.close()
+            ws = EvalWorkspace(
+                runtime_dir=root / "eval", corpus_dir=root, index_dir=root / "index", db_path=db_path
+            )
+            self.assertEqual(ws.scan_candidates()["exported_count"], 1)
+            self.assertEqual([rec["question"] for rec in ws.load_cached_candidates()], [question])
 
     def test_sandbox_probe_active_staff_case_and_clarification_fixtures_close_store(self) -> None:
         class _StubDecisionClient:

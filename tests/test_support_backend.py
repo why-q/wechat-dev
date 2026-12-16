@@ -2881,6 +2881,55 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_followup_reads_committed_case_without_blocking_other_readers(self):
+        async def scenario(store):
+            committing = asyncio.Event()
+            release = asyncio.Event()
+            other_done = asyncio.Event()
+            followup_started = asyncio.Event()
+            seen = []
+
+            async def triage(outcome):
+                if outcome.batch.merged_text == "补充说明":
+                    followup_started.set()
+                    seen.append(store.get_latest_active_staff_case("gh_lib", "reader") is not None)
+                return outcome.batch.merged_text
+
+            async def commit(outcome, text):
+                if text == "第一条消息":
+                    committing.set()
+                    await release.wait()
+                    store.create_staff_case(account_id="gh_lib", reader_id="reader", summary=text,
+                                            source_batch_id=outcome.batch.batch_id)
+                elif text == "其他读者的问题":
+                    other_done.set()
+
+            pipeline = SupportPipeline(store, triage_fn=triage, commit_handler=commit)
+
+            async def send(reader, text):
+                payload = {"to_user": "gh_lib", "from_user": reader, "msg_type": "text",
+                           "msg_id": text, "content": text}
+                await pipeline.process_ingest_side_effects(pipeline.ingest_sync(payload), payload)
+
+            await pipeline.start()
+            try:
+                await send("reader", "第一条消息")
+                await asyncio.wait_for(committing.wait(), timeout=2)
+                await send("reader", "补充说明")
+                await send("other", "其他读者的问题")
+                await asyncio.wait_for(other_done.wait(), timeout=2)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(followup_started.wait(), timeout=0.1)
+                release.set()
+                await pipeline.wait_for_idle(timeout=2)
+                self.assertEqual(seen, [True])
+            finally:
+                release.set()
+                await pipeline.stop()
+
+        with SupportStore(self.db_path, merge_enabled=False, defer_case_routing_to_triage=True) as store:
+            asyncio.run(scenario(store))
+
     def test_recover_stale_processing_skips_pending_promoted_batch_during_commit_dispatch(self) -> None:
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as tmp:
