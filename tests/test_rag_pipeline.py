@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import multiprocessing
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,7 +27,112 @@ except ImportError:
     from test_dashboard_rag import _HttpsASGIClient, _PUBLIC_ORIGIN, _basic_header
 
 
+def _tier2_index_process(mode, corpus_dir, index_dir, lock_attempted, ready, resume, done):
+    from llama_index.core import Settings
+    from llama_index.core.embeddings import MockEmbedding
+
+    from support_backend import knowledge
+
+    def build(**kwargs):
+        return knowledge.build_tier2_index(
+            corpus_dir=corpus_dir,
+            index_dir=index_dir,
+            **kwargs,
+        )
+
+    original_flock = knowledge.fcntl.flock
+
+    def signal_flock(fd, operation):
+        if lock_attempted is not None and operation == knowledge.fcntl.LOCK_EX:
+            lock_attempted.set()
+        return original_flock(fd, operation)
+
+    try:
+        with (
+            patch.object(knowledge, "_configure_nltk_if_present"),
+            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(Settings, "_embed_model", None),
+            patch.object(knowledge.fcntl, "flock", signal_flock),
+        ):
+            if mode == "rollback":
+                def reject_reload(_index_dir):
+                    ready.set()
+                    if not resume.wait(15):
+                        raise TimeoutError("reload rejection handshake")
+                    return False
+
+                try:
+                    build(reload_index_fn=reject_reload)
+                except knowledge.KnowledgeError as exc:
+                    if exc.code != "index_reload_failed":
+                        raise
+                else:
+                    raise AssertionError("reload rejection was ignored")
+            elif mode == "publish":
+                build()
+            elif mode == "pause_publish":
+                original_rename = Path.rename
+                backup_dir = index_dir.with_name(f".{index_dir.name}.index-prev")
+
+                def pause_after_backup(path, destination):
+                    result = original_rename(path, destination)
+                    if path == index_dir and destination == backup_dir:
+                        ready.set()
+                        if not resume.wait(15):
+                            raise TimeoutError("publish pause handshake")
+                    return result
+
+                with patch.object(Path, "rename", pause_after_backup):
+                    build()
+            elif mode == "recover":
+                ready.set()
+                knowledge.recover_tier2_index(index_dir)
+            else:
+                raise AssertionError(f"unexpected process mode: {mode}")
+    finally:
+        if done is not None:
+            done.set()
+
+
 class RagPromotionPipelineTests(unittest.TestCase):
+    def _build_tier2_fixture(self, corpus_dir: Path, index_dir: Path) -> None:
+        from llama_index.core import Settings
+        from llama_index.core.embeddings import MockEmbedding
+
+        from support_backend import knowledge
+
+        with (
+            patch.object(knowledge, "_configure_nltk_if_present"),
+            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(Settings, "_embed_model", None),
+        ):
+            knowledge.build_tier2_index(corpus_dir=corpus_dir, index_dir=index_dir)
+
+    def _index_text(self, index_dir: Path) -> str:
+        store = json.loads((index_dir / "docstore.json").read_text(encoding="utf-8"))
+        return "\n".join(item["__data__"]["text"] for item in store["docstore/data"].values())
+
+    def _write_generation_corpus(self, root: Path, name: str) -> Path:
+        corpus_dir = root / name
+        corpus_dir.mkdir(parents=True)
+        (corpus_dir / "0. 进程竞态测试.md").write_text(
+            f"## 借阅规则\n\n每人最多借阅 {name} 册。\n",
+            encoding="utf-8",
+        )
+        return corpus_dir
+
+    def _join_index_processes(self, *processes) -> None:
+        started = [process for process in processes if process.pid is not None]
+        for process in started:
+            process.join(timeout=15)
+        for process in started:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+            self.assertEqual(process.exitcode, 0)
+
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         root = Path(self.tmpdir.name)
@@ -393,6 +499,114 @@ class RagPromotionPipelineTests(unittest.TestCase):
             loaded = knowledge.Tier2KnowledgeResponder(index_dir=target, model_router=object())
             nodes = loaded._retriever.retrieve("借阅")
             self.assertIn("最多借 20 册", nodes[0].node.get_content())
+
+    def test_parallel_publish_waits_for_reload_rollback(self):
+        from support_backend import knowledge
+
+        root = Path(self.tmpdir.name) / "parallel-publish"
+        root.mkdir()
+        older = self._write_generation_corpus(root, "older")
+        rejected = self._write_generation_corpus(root, "rejected")
+        accepted = self._write_generation_corpus(root, "accepted")
+        target = root / "runtime-index"
+        self._build_tier2_fixture(older, target)
+
+        context = multiprocessing.get_context("fork")
+        reload_started = context.Event()
+        reject_reload = context.Event()
+        second_lock_attempted = context.Event()
+        second_done = context.Event()
+        first = context.Process(
+            target=_tier2_index_process,
+            args=("rollback", rejected, target, None, reload_started, reject_reload, None),
+        )
+        second = context.Process(
+            target=_tier2_index_process,
+            args=("publish", accepted, target, second_lock_attempted, None, None, second_done),
+        )
+        published_early = False
+        try:
+            first.start()
+            self.assertTrue(reload_started.wait(15), "first publisher did not reach reload")
+            second.start()
+            self.assertTrue(second_lock_attempted.wait(15), "second publisher did not request the process lock")
+            published_early = second_done.is_set()
+        finally:
+            reject_reload.set()
+            self._join_index_processes(first, second)
+
+        self.assertFalse(published_early, "second publisher bypassed first publisher's reload rollback")
+        self.assertTrue(second_done.is_set())
+        self.assertIn("每人最多借阅 accepted 册", self._index_text(target))
+
+    def test_parallel_recovery_waits_for_directory_swap(self):
+        root = Path(self.tmpdir.name) / "parallel-recovery"
+        root.mkdir()
+        older = self._write_generation_corpus(root, "older")
+        replacement = self._write_generation_corpus(root, "replacement")
+        target = root / "runtime-index"
+        self._build_tier2_fixture(older, target)
+
+        context = multiprocessing.get_context("fork")
+        backup_created = context.Event()
+        finish_publish = context.Event()
+        recovery_started = context.Event()
+        recovery_lock_attempted = context.Event()
+        recovery_done = context.Event()
+        publisher = context.Process(
+            target=_tier2_index_process,
+            args=("pause_publish", replacement, target, None, backup_created, finish_publish, None),
+        )
+        recovery = context.Process(
+            target=_tier2_index_process,
+            args=("recover", None, target, recovery_lock_attempted, recovery_started, None, recovery_done),
+        )
+        recovered_early = False
+        try:
+            publisher.start()
+            self.assertTrue(backup_created.wait(15), "publisher did not reach directory-swap gap")
+            recovery.start()
+            self.assertTrue(recovery_started.wait(15), "recovery process did not start")
+            self.assertTrue(recovery_lock_attempted.wait(15), "recovery did not request the process lock")
+            recovered_early = recovery_done.is_set()
+        finally:
+            finish_publish.set()
+            self._join_index_processes(publisher, recovery)
+
+        self.assertFalse(recovered_early, "recovery moved backup while publisher held the swap lock")
+        self.assertIn("每人最多借阅 replacement 册", self._index_text(target))
+
+    def test_cold_start_loads_read_only_baseline(self):
+        from llama_index.core import Settings
+        from llama_index.core.embeddings import MockEmbedding
+
+        from support_backend import knowledge
+
+        corpus_dir = self._write_generation_corpus(Path(self.tmpdir.name), "baseline")
+        root = Path(self.tmpdir.name) / "read-only-baseline"
+        root.mkdir()
+        target = root / "index"
+        self._build_tier2_fixture(corpus_dir, target)
+        try:
+            for path in target.rglob("*"):
+                path.chmod(0o555 if path.is_dir() else 0o444)
+            target.chmod(0o555)
+            root.chmod(0o555)
+            with (
+                patch.object(knowledge, "_configure_nltk_if_present"),
+                patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+                patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+                patch.object(Settings, "_embed_model", None),
+            ):
+                responder = knowledge.Tier2KnowledgeResponder(index_dir=target, model_router=object())
+            nodes = responder._retriever.retrieve("借阅")
+            self.assertIn("每人最多借阅 baseline 册", nodes[0].node.get_content())
+            self.assertFalse(root.joinpath(f".{target.name}.index-lock").exists())
+        finally:
+            root.chmod(0o700)
+            for path in root.rglob("*"):
+                if path.is_dir():
+                    path.chmod(0o700)
 
     def test_failed_publish_or_reload_keeps_last_queryable_index(self):
         from llama_index.core import Settings

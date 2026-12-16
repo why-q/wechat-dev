@@ -39,6 +39,7 @@ from .knowledge import (
     _build_embed_model,
     _configure_nltk_if_present,
     _is_explicit_file_config_active,
+    _read_tier2_index,
     _resolve_knowledge_config,
 )
 from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
@@ -106,8 +107,6 @@ def _build_retrieval_retriever(
     )
     _configure_nltk_if_present()
     index_path = Path(index_dir)
-    if not index_path.is_dir() or not any(index_path.iterdir()):
-        raise KnowledgeError("index_missing", f"Tier 2 索引目录为空或不存在：{index_path}")
 
     try:
         from llama_index.core import StorageContext, load_index_from_storage
@@ -119,8 +118,9 @@ def _build_retrieval_retriever(
         model_router=model_router,
         timeout_seconds=DEFAULT_RAG_TIMEOUT_SECONDS,
     )
-    storage_context = StorageContext.from_defaults(persist_dir=str(index_path))
-    index = load_index_from_storage(storage_context, embed_model=embed_model)
+    with _read_tier2_index(index_path):
+        storage_context = StorageContext.from_defaults(persist_dir=str(index_path))
+        index = load_index_from_storage(storage_context, embed_model=embed_model)
     return index.as_retriever(similarity_top_k=top_k)
 
 
@@ -458,34 +458,25 @@ def _maybe_build_knowledge_responder(
     prompt_catalog_getter: Callable[[], Any] | None = None,
     policy_catalog_getter: Callable[[], Any] | None = None,
 ) -> Tier2KnowledgeResponder | None:
-    index_path = Path(index_dir)
-    if not index_path.is_dir() or not any(index_path.iterdir()):
-        return None
     if model_router is not None:
         if not model_router.is_slot_ready(SLOT_TIER2_RAG_CHAT):
             return None
         if _is_explicit_file_config_active(model_router) and not model_router.is_slot_ready(SLOT_RAG_EMBEDDING):
             return None
-        try:
-            return Tier2KnowledgeResponder(
-                index_dir=index_path,
-                env=env,
-                model_router=model_router,
-                prompt_catalog_getter=prompt_catalog_getter,
-                policy_catalog_getter=policy_catalog_getter,
-            )
-        except KnowledgeError as exc:
-            if exc.code == "rag_config_missing":
-                return None
-            raise
-    if not all(env.get(key, "").strip() for key in _REQUIRED_TIER2_ENV_KEYS):
+    elif not all(env.get(key, "").strip() for key in _REQUIRED_TIER2_ENV_KEYS):
         return None
-    return Tier2KnowledgeResponder(
-        index_dir=index_path,
-        env=env,
-        prompt_catalog_getter=prompt_catalog_getter,
-        policy_catalog_getter=policy_catalog_getter,
-    )
+    try:
+        return Tier2KnowledgeResponder(
+            index_dir=Path(index_dir),
+            env=env,
+            model_router=model_router,
+            prompt_catalog_getter=prompt_catalog_getter,
+            policy_catalog_getter=policy_catalog_getter,
+        )
+    except KnowledgeError as exc:
+        if exc.code == "index_missing" or (model_router is not None and exc.code == "rag_config_missing"):
+            return None
+        raise
 
 
 async def _evaluate_with_judge(

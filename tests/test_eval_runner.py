@@ -314,6 +314,7 @@ class TestRetrievalEval(unittest.TestCase):
             idx_dir = Path(tmp) / "index"
             idx_dir.mkdir()
             (idx_dir / "docstore.json").write_text("{}", encoding="utf-8")
+            idx_dir.rename(idx_dir.with_name(".index.index-prev"))
 
             fake_index = MagicMock()
             fake_index.as_retriever.return_value = fake_retriever
@@ -333,6 +334,7 @@ class TestRetrievalEval(unittest.TestCase):
 
             mock_nltk.assert_called_once()
             mock_embed.assert_called_once()
+            self.assertTrue((idx_dir / "docstore.json").is_file())
             mock_sc.assert_called_once_with(persist_dir=str(idx_dir))
             mock_load.assert_called_once()
             fake_index.as_retriever.assert_called_once_with(similarity_top_k=3)

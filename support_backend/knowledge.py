@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
+import fcntl
 import json
 import logging
 import math
@@ -19,6 +20,7 @@ import threading
 import unicodedata
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from .assets_migration import resolve_active_corpus_dirs
 from .campus import campus_from_text
 from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
 from .model_config import CHAT_COMPATIBLE_PROTOCOLS, ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
@@ -779,36 +781,84 @@ def _configure_nltk_if_present() -> None:
         pass
 
 
-_INDEX_SWAP_LOCK = threading.Lock()
+_INDEX_SWAP_LOCK = threading.RLock()
+_INDEX_LOCK_STATE = threading.local()
 _LEGACY_INDEX_BACKUP = re.compile(r"\.index-prev-\d+-\d+")
+
+
+@contextmanager
+def _lock_index_parent(index_dir: Path) -> Iterator[bool]:
+    # The parent inode survives both renames and can be locked on a read-only mount.
+    with _INDEX_SWAP_LOCK:
+        held = getattr(_INDEX_LOCK_STATE, "parents", None)
+        if held is None:
+            held = _INDEX_LOCK_STATE.parents = {}
+        key = os.path.abspath(index_dir.parent)
+        if key in held:
+            held[key] += 1
+            try:
+                yield True
+            finally:
+                held[key] -= 1
+            return
+
+        try:
+            fd = os.open(index_dir.parent, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            yield False
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held[key] = 1
+            try:
+                yield True
+            finally:
+                del held[key]
+        finally:
+            os.close(fd)
 
 
 def _index_backup_dir(index_dir: Path) -> Path:
     return index_dir.with_name(f".{index_dir.name}.index-prev")
 
 
+def _recover_tier2_index(index_dir: Path, *, allow_legacy_backup: bool = False) -> None:
+    if index_dir.exists() or index_dir.is_symlink():
+        return
+    backup_dir = _index_backup_dir(index_dir)
+    if backup_dir.is_dir() and not backup_dir.is_symlink():
+        backup_dir.rename(index_dir)
+    elif allow_legacy_backup:
+        # Older backups omit the target name. Only the configured runtime index can claim them.
+        candidates = (
+            path for path in index_dir.parent.glob(".index-prev-*-*")
+            if _LEGACY_INDEX_BACKUP.fullmatch(path.name)
+            and not path.is_symlink()
+            and (path / "docstore.json").is_file()
+            and (path / "graph_store.json").is_file()
+            and (path / "index_store.json").is_file()
+            and (path / "default__vector_store.json").is_file()
+        )
+        legacy_backup = max(candidates, key=lambda path: path.stat().st_ctime_ns, default=None)
+        if legacy_backup is not None:
+            legacy_backup.rename(index_dir)
+
+
 def recover_tier2_index(index_dir: Path, *, allow_legacy_backup: bool = False) -> None:
     """Restore the previous directory if publication stopped between renames."""
-    with _INDEX_SWAP_LOCK:
-        if index_dir.exists() or index_dir.is_symlink():
-            return
-        backup_dir = _index_backup_dir(index_dir)
-        if backup_dir.is_dir() and not backup_dir.is_symlink():
-            backup_dir.rename(index_dir)
-        elif allow_legacy_backup:
-            # Older backups omit the target name. Only the configured runtime index can claim them.
-            candidates = (
-                path for path in index_dir.parent.glob(".index-prev-*-*")
-                if _LEGACY_INDEX_BACKUP.fullmatch(path.name)
-                and not path.is_symlink()
-                and (path / "docstore.json").is_file()
-                and (path / "graph_store.json").is_file()
-                and (path / "index_store.json").is_file()
-                and (path / "default__vector_store.json").is_file()
-            )
-            legacy_backup = max(candidates, key=lambda path: path.stat().st_ctime_ns, default=None)
-            if legacy_backup is not None:
-                legacy_backup.rename(index_dir)
+    with _lock_index_parent(index_dir) as locked:
+        if locked:
+            _recover_tier2_index(index_dir, allow_legacy_backup=allow_legacy_backup)
+
+
+@contextmanager
+def _read_tier2_index(index_dir: Path) -> Iterator[None]:
+    with _lock_index_parent(index_dir) as locked:
+        if locked:
+            _recover_tier2_index(index_dir)
+        if not locked or not index_dir.is_dir() or not any(index_dir.iterdir()):
+            raise KnowledgeError("index_missing", f"Tier 2 索引目录为空或不存在：{index_dir}")
+        yield
 
 
 def build_tier2_index(
@@ -868,8 +918,6 @@ def build_tier2_index(
     index_path.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=".index-stage-", dir=str(index_path.parent)))
     backup_dir = _index_backup_dir(index_path)
-    backed_up = False
-    published = False
     try:
         # Keep empty indexes distinguishable from a corrupt docstore in monitoring.
         docstore = SimpleDocumentStore.from_dict({"docstore/data": {}}) if not nodes else None
@@ -881,32 +929,37 @@ def build_tier2_index(
             show_progress=False,
         )
         index.storage_context.persist(persist_dir=str(stage_dir))
-        with _INDEX_SWAP_LOCK:
-            if index_path.exists():
-                if backup_dir.exists():
-                    shutil.rmtree(backup_dir)
-                index_path.rename(backup_dir)
-                backed_up = True
-            stage_dir.rename(index_path)
-            published = True
-        if reload_index_fn is not None and reload_index_fn(index_path) is False:
-            raise KnowledgeError(
-                "index_reload_failed",
-                "向量索引已重建，但热加载到在线检索器失败，请检查索引目录与 Embedding 配置",
-            )
-    except Exception:
-        if backed_up:
-            with _INDEX_SWAP_LOCK:
-                try:
-                    if published:
-                        index_path.rename(stage_dir)
-                    backup_dir.rename(index_path)
-                except OSError:
-                    pass
-        raise
-    else:
-        if backed_up:
-            shutil.rmtree(backup_dir, ignore_errors=True)
+        with _lock_index_parent(index_path) as locked:
+            if not locked:
+                raise FileNotFoundError(index_path.parent)
+            backed_up = False
+            published = False
+            try:
+                _recover_tier2_index(index_path)
+                if index_path.exists():
+                    if backup_dir.exists():
+                        shutil.rmtree(backup_dir)
+                    index_path.rename(backup_dir)
+                    backed_up = True
+                stage_dir.rename(index_path)
+                published = True
+                if reload_index_fn is not None and reload_index_fn(index_path) is False:
+                    raise KnowledgeError(
+                        "index_reload_failed",
+                        "向量索引已重建，但热加载到在线检索器失败，请检查索引目录与 Embedding 配置",
+                    )
+            except Exception:
+                if backed_up:
+                    try:
+                        if published:
+                            index_path.rename(stage_dir)
+                        backup_dir.rename(index_path)
+                    except OSError:
+                        pass
+                raise
+            else:
+                if backed_up:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
         _close_http_client_quietly(embed_http_client)
@@ -1025,10 +1078,6 @@ class Tier2KnowledgeResponder:
         self.long_threshold = int(long_threshold)
         self._lock = threading.Lock()
 
-        recover_tier2_index(self.index_dir)
-        if not self.index_dir.is_dir() or not any(self.index_dir.iterdir()):
-            raise KnowledgeError("index_missing", f"Tier 2 索引目录为空或不存在：{self.index_dir}")
-
         try:
             from llama_index.core import Settings, StorageContext, load_index_from_storage
             if model_router is None:
@@ -1066,8 +1115,9 @@ class Tier2KnowledgeResponder:
             else:
                 llm = None
             Settings.embed_model = embed_model
-            storage_context = StorageContext.from_defaults(persist_dir=str(self.index_dir))
-            index = load_index_from_storage(storage_context, embed_model=embed_model)
+            with _read_tier2_index(self.index_dir):
+                storage_context = StorageContext.from_defaults(persist_dir=str(self.index_dir))
+                index = load_index_from_storage(storage_context, embed_model=embed_model)
             retriever = index.as_retriever(similarity_top_k=self.top_k)
         except Exception:
             for client in legacy_http_clients:
@@ -1110,58 +1160,52 @@ class Tier2KnowledgeResponder:
     def reload_from_dir(self, index_dir: Path | None = None) -> None:
         """Thread-safely reload the vector retriever and refresh embedding config if changed."""
         target = Path(index_dir) if index_dir is not None else self.index_dir
-        recover_tier2_index(target)
-        if not target.is_dir() or not any(target.iterdir()):
-            raise KnowledgeError("index_missing", f"Tier 2 索引目录为空或不存在：{target}")
-        from llama_index.core import Settings, StorageContext, load_index_from_storage
-
-        router = getattr(self, "_model_router", None)
-        env_map = os.environ if getattr(self, "_env", None) is None else self._env
-        with self._lock:
-            embed_model = self._embed_model
-            new_sig = getattr(self, "_embed_signature", None)
-            new_version = getattr(self, "_router_version", None)
-
-        try:
-            resolved_cfg = _resolve_knowledge_config(
-                env_map,
-                model_router=router,
-                require_llm=False,
-            )
-        except KnowledgeError as exc:
-            if exc.code == "rag_config_invalid" or _is_explicit_file_config_active(router):
-                with self._lock:
-                    self._clear_embed_model_locked()
-                raise
-            resolved_cfg = None
-
         new_embed_client: Any | None = None
-        if resolved_cfg is not None:
-            candidate_sig = resolved_cfg.embed_signature
-            current_version = (
-                router.registry.version
-                if router is not None and hasattr(router, "registry")
-                else None
-            )
-            if embed_model is None or candidate_sig != new_sig or (
-                current_version is not None and current_version != new_version
-            ):
-                embed_model = _build_embed_model(
-                    resolved_cfg,
-                    model_router=router,
-                    timeout_seconds=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
-                )
-                new_embed_client = _extract_legacy_http_client(embed_model)
-                new_sig = candidate_sig
-                new_version = current_version
-
-        if embed_model is None:
-            raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用")
-
         try:
-            storage_context = StorageContext.from_defaults(persist_dir=str(target))
-            index = load_index_from_storage(storage_context, embed_model=embed_model)
-            new_retriever = index.as_retriever(similarity_top_k=self.top_k)
+            with _read_tier2_index(target):
+                from llama_index.core import Settings, StorageContext, load_index_from_storage
+
+                router = getattr(self, "_model_router", None)
+                env_map = os.environ if getattr(self, "_env", None) is None else self._env
+                with self._lock:
+                    embed_model = self._embed_model
+                    new_sig = getattr(self, "_embed_signature", None)
+                    new_version = getattr(self, "_router_version", None)
+
+                try:
+                    resolved_cfg = _resolve_knowledge_config(env_map, model_router=router, require_llm=False)
+                except KnowledgeError as exc:
+                    if exc.code == "rag_config_invalid" or _is_explicit_file_config_active(router):
+                        with self._lock:
+                            self._clear_embed_model_locked()
+                        raise
+                    resolved_cfg = None
+
+                if resolved_cfg is not None:
+                    candidate_sig = resolved_cfg.embed_signature
+                    current_version = (
+                        router.registry.version
+                        if router is not None and hasattr(router, "registry")
+                        else None
+                    )
+                    if embed_model is None or candidate_sig != new_sig or (
+                        current_version is not None and current_version != new_version
+                    ):
+                        embed_model = _build_embed_model(
+                            resolved_cfg,
+                            model_router=router,
+                            timeout_seconds=getattr(self, "_timeout_seconds", DEFAULT_RAG_TIMEOUT_SECONDS),
+                        )
+                        new_embed_client = _extract_legacy_http_client(embed_model)
+                        new_sig = candidate_sig
+                        new_version = current_version
+
+                if embed_model is None:
+                    raise KnowledgeError("rag_config_missing", "Embedding 槽位未配置或已禁用")
+
+                storage_context = StorageContext.from_defaults(persist_dir=str(target))
+                index = load_index_from_storage(storage_context, embed_model=embed_model)
+                new_retriever = index.as_retriever(similarity_top_k=self.top_k)
         except Exception:
             _close_http_client_quietly(new_embed_client)
             raise
@@ -1602,9 +1646,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     inspect_p.add_argument("--corpus", type=Path, default=Path("rag-poc/corpus"))
 
     build_p = sub.add_parser("build-index", help="Build Tier 2 0.-only vector index")
-    build_p.add_argument("--corpus", type=Path, default=Path("rag-poc/corpus"))
+    build_p.add_argument(
+        "--corpus", type=Path, help="Static corpus directory (default: SUPPORT_CORPUS_DIR or rag-poc/corpus)"
+    )
+    build_p.add_argument(
+        "--dynamic-corpus",
+        type=Path,
+        help="Runtime corpus directory (default: SUPPORT_DYNAMIC_CORPUS_DIR or corpus beside the configured DB/log)",
+    )
     build_p.add_argument("--index-dir", type=Path, default=Path("rag-poc/index_v2"))
-    build_p.add_argument("--env-file", type=Path, default=None, help="Optional .env file to load before indexing")
+    build_p.add_argument("--env-file", type=Path, help="Optional .env file for model and corpus settings")
     build_p.add_argument(
         "--models-config",
         type=Path,
@@ -1660,9 +1711,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             if models_cfg_path is not None
             else None
         )
+        corpus_dir = args.corpus or Path(env_map.get("SUPPORT_CORPUS_DIR", "").strip() or "rag-poc/corpus")
+        dynamic_corpus_dir = args.dynamic_corpus
+        if dynamic_corpus_dir is None:
+            dynamic_raw = env_map.get("SUPPORT_DYNAMIC_CORPUS_DIR", "").strip()
+            runtime_file = env_map.get("SUPPORT_DB_PATH", "").strip() or env_map.get("RELAY_LOG_PATH", "").strip()
+            if dynamic_raw:
+                dynamic_corpus_dir = Path(dynamic_raw)
+            elif runtime_file:
+                dynamic_corpus_dir = Path(runtime_file).parent / "corpus"
+        corpus_dir, dynamic_corpus_dir = resolve_active_corpus_dirs(corpus_dir, dynamic_corpus_dir)
         files_n, chunks_n = build_tier2_index(
-            corpus_dir=args.corpus,
+            corpus_dir=corpus_dir,
             index_dir=args.index_dir,
+            dynamic_corpus_dir=dynamic_corpus_dir,
             env=env_map,
             model_router=model_router,
         )

@@ -55,6 +55,8 @@ WECHAT_FORWARD_TOKEN=<与服务器 RELAY_INGEST_TOKEN 一致>
 WECHAT_CLOUD_PUSH_ENABLED=true
 ```
 
+未配置公众号凭据时，云托管推送模式的维护回复和文章拉取默认使用[微信开放接口服务](https://developers.weixin.qq.com/miniprogram/dev/wxcloudservice/wxcloudrun/src/guide/weixin/open.html)。请先在云托管控制台启用该服务、配置所需接口权限并重新构建服务版本。该模式按微信要求使用 HTTP 访问容器内代理，可通过响应头 `x-openapi-seqid` 核实链路。不要在普通公网主机启用此模式。带公众号凭据的直连调用使用 HTTPS。
+
 ### 2. 自建服务器（`/etc/wechat-relay.env`，权限 `0600`）
 
 新部署分别生成 `RELAY_INGEST_TOKEN` 和 `RELAY_ADMIN_TOKEN`。前者只接收回调，后者能读取读者消息和执行管理操作。旧部署迁移时，先在中继设置独立管理令牌并更新管理客户端，再切换回调令牌，最后移除共享的 `RELAY_AUTH_TOKEN`。若启用文章归档，另按[知识资产说明](docs/knowledge-assets.md)配置归档令牌。
