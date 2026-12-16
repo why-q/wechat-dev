@@ -35,6 +35,7 @@ htmlcov/
 .gemini/
 .agents/
 skills-lock.json
+/.impeccable/
 examples/
 data/*
 !data/Questions.md
