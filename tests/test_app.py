@@ -641,6 +641,14 @@ class CallbackDashboardTests(unittest.TestCase):
             patch.object(wechat_app, "_request_json", side_effect=TimeoutError("timed out")),
         ):
             self.assertIsNone(wechat_app._send_customer_message("synthetic-reader", "reply"))
+            wechat_app.app.state.rag_responder = unittest.mock.Mock()
+            wechat_app.app.state.rag_responder.answer.return_value = "合成答复"
+            with self.assertLogs("uvicorn.error", level="INFO") as logs:
+                response = self.client.request("POST", "/wechat", query=_signed_query(), body=_message_xml("text"))
+            self.assertEqual(response.status_code, 200)
+            message = json.loads(self.client.request("GET", "/messages").text)[0]
+            self.assertEqual(message["reply_status"], "unknown")
+            self.assertIn("WeChat reply task finished: status=unknown", "\n".join(logs.output))
 
     def test_customer_message_requires_errcode_zero(self):
         with patch.object(wechat_app, "_get_access_token", return_value="test-access-token"):

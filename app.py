@@ -612,10 +612,11 @@ async def _answer_then_send(
                 record_id,
             )
             sent = False
-        _set_message_result(record_id, reply, "accepted" if sent else "failed")
+        status = "unknown" if sent is None else "accepted" if sent else "failed"
+        _set_message_result(record_id, reply, status)
         _LOGGER.info(
             "WeChat reply task finished: status=%s record_id=%d duration_ms=%d",
-            "accepted" if sent else "failed",
+            status,
             record_id,
             round((time.monotonic() - started_at) * 1000),
         )
@@ -699,7 +700,7 @@ _DASHBOARD_HTML = """<!doctype html>
         replyLabel.textContent = "RAG 回答";
         const replyStatus = document.createElement("p");
         replyStatus.className = "reply-status";
-        const replyStatusLabels = { pending: "正在检索并生成回答", accepted: "客服接口已接受", failed: "生成或发送失败" };
+        const replyStatusLabels = { pending: "正在检索并生成回答", accepted: "客服接口已接受", failed: "生成或发送失败", unknown: "送达状态未确认" };
         replyStatus.textContent = `发送状态：${replyStatusLabels[message.reply_status] || "未知"}`;
         const replyText = document.createElement("p");
         replyText.className = "reply-text";
