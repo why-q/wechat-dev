@@ -583,18 +583,25 @@ with SupportStore(sys.argv[1]) as store:
         unlink = Path.unlink
 
         def fail_unlink(path: Path, missing_ok: bool = False) -> None:
-            if path == stale:
+            if path.name == stale.name:
                 raise PermissionError("temporary image is locked")
             unlink(path, missing_ok=missing_ok)
 
         with patch.object(Path, "unlink", fail_unlink):
-            with self.assertRaisesRegex(PermissionError, "temporary image is locked"):
-                self.store.clear_operational_history()
+            self.store.clear_operational_history()
         self.assertEqual(self.store.history_table_counts()["media_attachments"], 0)
         self.assertFalse(media.exists(saved.storage_name))
-        self.assertTrue(stale.is_file())
+        pending_epoch = self.store.history_clear_cleanup_epoch()
+        self.assertIsNotNone(pending_epoch)
+        staged = media.root_dir / f".history-clear-{pending_epoch}"
+        self.assertTrue((staged / stale.name).is_file())
+        self.assertTrue(unrelated.is_file())
+        self.assertTrue(other_name.is_file())
+        self.assertTrue(nested.is_dir())
+        self.assertTrue(linked.is_symlink())
 
-        self.store.clear_operational_history()
+        assert pending_epoch is not None
+        self.assertTrue(self.store.retry_history_clear_cleanup(pending_epoch))
         self.assertCountEqual(media.root_dir.iterdir(), [unrelated, other_name, nested, linked])
         self.assertEqual(external.read_bytes(), b"outside")
 
@@ -921,7 +928,7 @@ with SupportStore(sys.argv[1]) as store:
         # 1) Concurrent live staff image during clear_operational_history() must NOT be wiped
         live_clear_result: dict[str, Any] = {}
         live_clear_thread: list[threading.Thread] = []
-        orig_clear = self.store.media_store.clear_all_files
+        orig_clear = self.store.media_store.stage_history_clear
 
         def _spawn_live_image_save(payload_bytes: bytes, out: dict[str, Any]) -> None:
             with self.store._lock:
@@ -938,14 +945,14 @@ with SupportStore(sys.argv[1]) as store:
                 out["att_id"] = att_id
                 out["storage_name"] = saved.storage_name
 
-        def _hooked_clear() -> int:
+        def _hooked_clear(epoch: int) -> int:
             t = threading.Thread(target=_spawn_live_image_save, args=(png_live_clear, live_clear_result))
             live_clear_thread.append(t)
             t.start()
             time.sleep(0.05)
-            return orig_clear()
+            return orig_clear(epoch)
 
-        with patch.object(self.store.media_store, "clear_all_files", side_effect=_hooked_clear):
+        with patch.object(self.store.media_store, "stage_history_clear", side_effect=_hooked_clear):
             self.store.clear_operational_history()
         for t in live_clear_thread:
             t.join(timeout=5.0)
@@ -1436,6 +1443,185 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         self.assertEqual(after_page.status_code, 200)
         self.assertIn("已永久清空全部对话与分流历史记录", after_page.text)
 
+    def _post_history_clear(self, **overrides: str) -> Any:
+        form = {"confirm": "yes", "confirm_phrase": CLEAR_HISTORY_CONFIRM_PHRASE, **overrides}
+        return self.client.request(
+            "POST", "/dashboard/admin/history/clear",
+            body=urlencode(form).encode("utf-8"), headers=self._admin_headers(same_origin=True),
+        )
+
+    def test_clear_history_preserves_data_on_io_failure(self) -> None:
+        media = self.store.media_store
+        assert media is not None
+        png = b"\x89PNG\r\n\x1a\n" + b"P" * 32
+        saved = media.save_bytes(png)
+        before = self.store.history_table_counts()
+        epoch = self.store.maintenance_epoch
+        relay_before = self.relay_store.snapshot_bytes()
+        replace = Path.replace
+
+        def fail_log_move(path: Path, target: Path) -> Path:
+            if path == self.relay_store.log_path:
+                raise OSError("injected relay rename failure")
+            return replace(path, target)
+
+        for attr in ("replace", "_fsync_log_parent"):
+            with self.subTest(failure=attr):
+                if attr == "replace":
+                    with patch.object(Path, "replace", fail_log_move):
+                        response = self._post_history_clear()
+                else:
+                    with patch.object(
+                        self.relay_store, attr, side_effect=OSError("injected relay I/O failure")
+                    ):
+                        response = self._post_history_clear()
+                self.assertIn("result=history-clear-failed", response.headers["location"])
+                self.assertEqual(self.store.history_table_counts(), before)
+                self.assertEqual(self.store.maintenance_epoch, epoch)
+                self.assertEqual(media.read_bytes(saved.storage_name), png)
+                self.assertEqual(self.relay_store.snapshot_bytes(), relay_before)
+                self.assertEqual(self.relay_store.get_event(1)["msg_id"], "relay-1")
+                self.assertEqual([event["msg_id"] for event in self.relay_store.recent_events()], ["relay-1"])
+
+    def test_clear_history_preserves_data_on_database_commit_failure(self) -> None:
+        media = self.store.media_store
+        assert media is not None
+        png = b"\x89PNG\r\n\x1a\n" + b"P" * 32
+        saved = media.save_bytes(png)
+        before = self.store.history_table_counts()
+        epoch = self.store.maintenance_epoch
+        relay_before = self.relay_store.snapshot_bytes()
+        self.store._conn.executescript("""
+            CREATE TABLE clear_guard_parent (id INTEGER PRIMARY KEY);
+            CREATE TABLE clear_guard_child (
+                id INTEGER REFERENCES clear_guard_parent(id) DEFERRABLE INITIALLY DEFERRED
+            );
+            CREATE TRIGGER deny_clear_at_commit AFTER DELETE ON inbound_events
+            BEGIN INSERT INTO clear_guard_child VALUES (1); END;
+        """)
+
+        response = self._post_history_clear()
+
+        self.assertIn("result=history-clear-failed", response.headers["location"])
+        self.assertEqual(self.store.history_table_counts(), before)
+        self.assertEqual(self.store.maintenance_epoch, epoch)
+        self.assertEqual(media.read_bytes(saved.storage_name), png)
+        self.assertEqual(self.relay_store.snapshot_bytes(), relay_before)
+        self.assertEqual(self.relay_store.get_event(1)["msg_id"], "relay-1")
+        _, seq = self.relay_store.record_event({"msg_id": "relay-after-failure"}, client_ip="127.0.0.1")
+        self.assertGreater(seq, 1)
+
+    def test_clear_history_preserves_data_on_partial_media_move_failure(self) -> None:
+        media = self.store.media_store
+        assert media is not None
+        png = b"\x89PNG\r\n\x1a\n" + b"P" * 32
+        names = [media.save_bytes(png).storage_name for _ in range(2)]
+        before = self.store.history_table_counts()
+        relay_before = self.relay_store.snapshot_bytes()
+        replace = Path.replace
+        moved = 0
+
+        def fail_second_move(path: Path, target: Path) -> Path:
+            nonlocal moved
+            if path.parent == media.root_dir and path.name in names:
+                moved += 1
+                if moved == 2:
+                    raise PermissionError("injected second media move failure")
+            return replace(path, target)
+
+        with patch.object(Path, "replace", fail_second_move):
+            response = self._post_history_clear()
+
+        self.assertIn("result=history-clear-failed", response.headers["location"])
+        self.assertEqual(self.store.history_table_counts(), before)
+        self.assertEqual(self.relay_store.snapshot_bytes(), relay_before)
+        self.assertCountEqual(media.list_existing_files(), names)
+        for name in names:
+            self.assertEqual(media.read_bytes(name), png)
+
+    def test_clear_history_cleanup_retry_keeps_new_messages(self) -> None:
+        media = self.store.media_store
+        assert media is not None
+        png = b"\x89PNG\r\n\x1a\n" + b"P" * 32
+        removable = media.save_bytes(png)
+        blocked = media.save_bytes(png)
+        epoch = str(self.store.maintenance_epoch + 1)
+        unlink = Path.unlink
+        remaining: list[Path] = []
+
+        def fail_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path.name == blocked.storage_name:
+                remaining.append(path)
+                raise PermissionError("injected old image unlink failure")
+            unlink(path, missing_ok=missing_ok)
+
+        with patch.object(Path, "unlink", fail_unlink):
+            response = self._post_history_clear(epoch=epoch)
+
+        self.assertIn("result=history-clear-cleanup-pending", response.headers["location"])
+        self.assertTrue(remaining and remaining[0].is_file())
+        self.assertFalse(media.exists(blocked.storage_name))
+        self.assertFalse(media.exists(removable.storage_name))
+        self.assertEqual(self.relay_store.snapshot_bytes(), b"")
+        self.assertEqual(self.relay_store.recent_events(), [])
+        self.assertIsNone(self.relay_store.get_event(1))
+        self.assertEqual(sum(self.store.history_table_counts().values()), 0)
+
+        self.store.close()
+        self.store = SupportStore(self.root / "support.sqlite")
+        self.pipeline = SupportPipeline(self.store)
+        self.relay_store = relay_receiver.RelayEventStore(self.root / "relay-events.jsonl")
+        self.app.state.support_pipeline = self.pipeline
+        self.app.state.relay_store = self.relay_store
+        media = self.store.media_store
+        assert media is not None
+        page = self.client.request("GET", response.headers["location"], headers=self._admin_headers())
+        self.assertIn("仅清理上次残留", page.text)
+        new_png = png + b"new"
+        media.save_bytes(new_png, storage_name=blocked.storage_name)
+        payload = {"msg_id": "relay-1", "msg_type": "text", "from_user": "reader-new",
+                   "to_user": "library", "content": "清空后新消息"}
+        duplicate, seq, ingested, _ = self.relay_store.record_and_ingest(
+            self.pipeline, payload, client_ip="127.0.0.1",
+        )
+        self.assertFalse(duplicate)
+        self.assertGreater(seq, 1)
+        self.assertIsNotNone(ingested)
+        counts = self.store.history_table_counts()
+        self.assertEqual(counts["inbound_events"], 1)
+        new_log = self.relay_store.snapshot_bytes()
+
+        for form, result in (
+            ({"cleanup_epoch": epoch}, "history-clear-cleanup-done"),
+            ({"cleanup_epoch": epoch}, "history-clear-stale"),
+        ):
+            retry = self._post_history_clear(**form)
+            self.assertIn(f"result={result}", retry.headers["location"])
+            self.assertEqual(self.store.history_table_counts(), counts)
+            self.assertEqual(self.relay_store.snapshot_bytes(), new_log)
+            self.assertEqual(media.read_bytes(blocked.storage_name), new_png)
+        self.assertFalse(remaining[0].exists())
+
+    def test_clear_history_removes_old_data(self) -> None:
+        media = self.store.media_store
+        assert media is not None
+        saved = media.save_bytes(b"\x89PNG\r\n\x1a\n" + b"P" * 32)
+        temp_image = media.root_dir / (".tmp-" + "a" * 32)
+        temp_image.write_bytes(b"interrupted image write")
+        unrelated = media.root_dir / "keep.txt"
+        unrelated.write_bytes(b"outside managed image names")
+
+        response = self._post_history_clear()
+
+        self.assertIn("result=history-cleared", response.headers["location"])
+        self.assertEqual(sum(self.store.history_table_counts().values()), 0)
+        self.assertEqual(self.relay_store.snapshot_bytes(), b"")
+        self.assertEqual(stat.S_IMODE(self.relay_store.log_path.stat().st_mode), 0o600)
+        self.assertIsNone(self.relay_store.get_event(1))
+        self.assertFalse(media.exists(saved.storage_name))
+        self.assertCountEqual(media.root_dir.iterdir(), [unrelated])
+        self.assertEqual(unrelated.read_bytes(), b"outside managed image names")
+
     def test_admin_one_click_backup_zip_contents_and_rbac(self) -> None:
         # Librarian forbidden
         lib_resp = self.client.request(
@@ -1520,7 +1706,7 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             {"confirm": "yes"}, ("backup_file", "history.zip", backup.content)
         )
         clear_body = urlencode({"confirm": "yes", "confirm_phrase": CLEAR_HISTORY_CONFIRM_PHRASE}).encode()
-        hook_names = {"backup": "snapshot_bytes", "clear": "clear_all", "restore": "restore_bytes"}
+        hook_names = {"backup": "snapshot_bytes", "clear": "stage_history_clear", "restore": "restore_bytes"}
         record = self.relay_store.record_and_ingest
         retained = {"msg_id": "live-before-rollback", "msg_type": "text", "from_user": "live-reader"}
 

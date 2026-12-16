@@ -549,6 +549,114 @@ class MediaStore:
                 continue
         return removed
 
+    def _history_clear_dir(self, epoch: int) -> Path:
+        if type(epoch) is not int or epoch < 1:
+            raise ValueError("invalid_history_clear_epoch")
+        return self.root_dir / f".history-clear-{epoch}"
+
+    def stage_history_clear(self, epoch: int) -> int:
+        """Move managed files out of the live media directory before the database clear."""
+        try:
+            root_stat = self.root_dir.lstat()
+        except FileNotFoundError:
+            return 0
+        if not stat.S_ISDIR(root_stat.st_mode):
+            raise NotADirectoryError("invalid_media_directory")
+
+        stage = self._history_clear_dir(epoch)
+        if stage.exists() or stage.is_symlink():
+            raise FileExistsError("history_clear_stage_exists")
+
+        moved = 0
+        try:
+            for entry in self.root_dir.iterdir():
+                if not (is_safe_storage_name(entry.name) or _TEMP_STORAGE_NAME_RE.fullmatch(entry.name)):
+                    continue
+                if not stat.S_ISREG(entry.lstat().st_mode):
+                    continue
+                if moved == 0:
+                    stage.mkdir(mode=0o700)
+                entry.replace(stage / entry.name)
+                moved += 1
+            if not moved:
+                return 0
+            self._fsync_directory(stage)
+            self._fsync_directory(self.root_dir)
+        except BaseException:
+            try:
+                self.restore_history_clear(epoch)
+            except OSError as rollback_error:
+                raise OSError("history_clear_media_rollback_failed") from rollback_error
+            raise
+        return moved
+
+    def has_staged_history_clear(self, epoch: int) -> bool:
+        stage = self._history_clear_dir(epoch)
+        return stage.is_dir() and not stage.is_symlink()
+
+    def restore_history_clear(self, epoch: int) -> None:
+        """Restore a staged clear after another store fails before its database commit."""
+        stage = self._history_clear_dir(epoch)
+        if not stage.exists() and not stage.is_symlink():
+            return
+        if stage.is_symlink() or not stat.S_ISDIR(stage.lstat().st_mode):
+            raise NotADirectoryError("invalid_history_clear_stage")
+        moved: list[str] = []
+        try:
+            for entry in stage.iterdir():
+                if not (is_safe_storage_name(entry.name) or _TEMP_STORAGE_NAME_RE.fullmatch(entry.name)):
+                    raise OSError("invalid_history_clear_stage_file")
+                if not stat.S_ISREG(entry.lstat().st_mode):
+                    raise OSError("invalid_history_clear_stage_file")
+                target = self.root_dir / entry.name
+                if target.exists() or target.is_symlink():
+                    raise FileExistsError("history_clear_media_target_exists")
+                entry.replace(target)
+                moved.append(entry.name)
+            stage.rmdir()
+            self._fsync_directory(self.root_dir)
+        except BaseException:
+            for name in reversed(moved):
+                target = self.root_dir / name
+                if target.exists() and not (stage / name).exists():
+                    target.replace(stage / name)
+            raise
+
+    def cleanup_staged_history_clear(self, epoch: int) -> int:
+        """Delete only files isolated by this committed history-clear generation."""
+        stage = self._history_clear_dir(epoch)
+        if not stage.exists() and not stage.is_symlink():
+            return 0
+        if stage.is_symlink() or not stat.S_ISDIR(stage.lstat().st_mode):
+            raise NotADirectoryError("invalid_history_clear_stage")
+        removed = 0
+        failure: OSError | None = None
+        for entry in stage.iterdir():
+            if not (is_safe_storage_name(entry.name) or _TEMP_STORAGE_NAME_RE.fullmatch(entry.name)):
+                continue
+            try:
+                if stat.S_ISREG(entry.lstat().st_mode):
+                    entry.unlink()
+                    removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
+        stage.rmdir()
+        self._fsync_directory(self.root_dir)
+        return removed
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     def clear_all_files(self, *, keep: Collection[str] = ()) -> int:
         """Delete managed regular files, including temporary files. Raise on cleanup failure."""
         try:

@@ -193,6 +193,7 @@ from .dashboard_rag import (
     validate_staged_markdown,
 )
 from .db import (
+    HistoryClearCleanupPending,
     DEFAULT_FEEDBACK_EXPORT_LIMIT,
     DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
     DEFAULT_LOG_MAX_ROWS,
@@ -3534,6 +3535,15 @@ def _admin_allowlist_panel(store: SupportStore, pipeline: object, metrics: dict[
 
 
 def _admin_history_maintenance_panel(store: SupportStore) -> str:
+    pending_clear_epoch = store.history_clear_cleanup_epoch()
+    cleanup_retry = (
+        '<div class="history-clear-retry"><p role="status">历史已清空；旧图片或中继日志仍在隔离区，可安全重试清理。</p>'
+        '<form method="post" action="/dashboard/admin/history/clear">'
+        '<input type="hidden" name="cleanup_epoch" value="'
+        f'{pending_clear_epoch}'
+        '"><button class="button" type="submit">仅清理上次残留</button></form></div>'
+        if pending_clear_epoch is not None else ""
+    )
     counts = store.history_table_counts()
     inbound_n = counts.get("inbound_events", 0)
     cases_n = counts.get("staff_cases", 0)
@@ -3625,7 +3635,7 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         f'{backup}{restore}'
         '<a class="button button--quiet" href="/dashboard/feedback/export?format=md" download>导出意见反馈 (.md)</a>'
         '<a class="button button--quiet" href="/dashboard/feedback/export?format=csv" download>导出反馈表格 (.csv)</a>'
-        f"{clear}</div></section></div>"
+        f"{cleanup_retry}{clear}</div></section></div>"
     )
 
 
@@ -4337,7 +4347,10 @@ _ADMIN_RESULT_NOTICES = {
     "not-found": "没有找到该记录。",
     "invalid": "操作未执行，请先勾选条目或检查输入。",
     "history-clear-invalid": "清空未执行：请勾选二次确认并完整输入指定的确认语句。",
-    "history-clear-failed": "清空历史记录时发生异常，请检查运行日志后重试。",
+    "history-clear-failed": "清空历史记录前置操作失败，请检查运行日志后重试。",
+    "history-clear-cleanup-pending": "业务历史与中继活动日志已清空；旧媒体或日志文件仍隔离保留，可点击「仅清理上次残留」安全重试。",
+    "history-clear-cleanup-done": "已安全清理上次清空遗留文件；清空后新消息和媒体保持不变。",
+    "history-clear-stale": "清理重试已过期；没有删除任何新历史或媒体。",
     "history-restore-invalid": "导入未执行：请选择备份文件并勾选确认覆盖项。",
     "history-restore-too-large": "导入失败：备份文件超出大小限制（单文件上限 64 MB，解压上限 256 MB）。",
     "history-restore-corrupt": "导入失败：备份文件格式无效、损坏或数据结构不兼容，现有数据未受影响。",
@@ -4351,6 +4364,7 @@ _ADMIN_ERROR_RESULTS = frozenset(
         "triage-learn-blocked",
         "history-clear-invalid",
         "history-clear-failed",
+        "history-clear-stale",
         "history-restore-invalid",
         "history-restore-too-large",
         "history-restore-corrupt",
@@ -4378,6 +4392,15 @@ _LEARN_BLOCK_REASON_MESSAGES = {
 
 def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | None = None) -> tuple[str, str]:
     clean = str(result or "").strip()
+    if clean == "history-clear-cleanup-pending":
+        return (
+            "历史已清空，但旧媒体或中继日志仍在隔离区；请使用管理员面板的专用按钮，仅重试旧文件清理。",
+            "warn",
+        )
+    if clean == "history-clear-cleanup-done":
+        return "已安全清理上次清空残留；期间新增消息和媒体保持不变。", "success"
+    if clean == "history-clear-stale":
+        return "清理重试已过期，没有删除任何新历史或媒体。", "error"
     if clean == "history-cleared":
         deleted = _parse_non_negative_notice_int(query_params.get("deleted") if query_params else None, default=0)
         relay_n = _parse_non_negative_notice_int(query_params.get("relay") if query_params else None, default=0)
@@ -8394,21 +8417,44 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        relay_store = getattr(request.app.state, "relay_store", None)
+        cleanup_epoch_raw = form.get("cleanup_epoch", "").strip()
+        run_maintenance = getattr(pipeline, "_run_history_maintenance", asyncio.to_thread)
+        if cleanup_epoch_raw:
+            try:
+                if not cleanup_epoch_raw.isdecimal() or int(cleanup_epoch_raw) < 1:
+                    raise ValueError
+                cleanup_epoch = int(cleanup_epoch_raw)
+            except ValueError:
+                return _redirect_admin("history-clear-stale")
+            outcome = await run_maintenance(
+                lambda: store.retry_history_clear_cleanup(cleanup_epoch, relay_store)
+            )
+            if outcome is None:
+                return _redirect_admin("history-clear-stale")
+            return _redirect_admin(
+                "history-clear-cleanup-done" if outcome else "history-clear-cleanup-pending"
+            )
+
         confirm = form.get("confirm", "").strip()
         confirm_phrase = form.get("confirm_phrase", "").strip()
         if confirm != "yes" or confirm_phrase != CLEAR_HISTORY_CONFIRM_PHRASE:
             return _redirect_admin("history-clear-invalid")
-        pipeline = getattr(request.app.state, "support_pipeline", None)
-        relay_store = getattr(request.app.state, "relay_store", None)
         try:
-            def _clear_history() -> tuple[dict[str, int], int]:
-                with _relay_history_guard(relay_store):
-                    deleted = store.clear_operational_history()
-                    clear_relay = getattr(relay_store, "clear_all", None)
-                    return deleted, int(clear_relay() or 0) if callable(clear_relay) else 0
+            pending_epoch = store.history_clear_cleanup_epoch()
+            if pending_epoch is not None:
+                return _redirect_admin("history-clear-cleanup-pending")
 
-            run_maintenance = getattr(pipeline, "_run_history_maintenance", asyncio.to_thread)
-            deleted_counts, relay_cleared = await run_maintenance(_clear_history)
+            run_clear = getattr(store, "clear_operational_history_with_relay", None)
+            if relay_store is not None and not callable(run_clear):
+                raise RuntimeError("relay_history_clear_not_recoverable")
+            operation = (
+                lambda: run_clear(relay_store)
+                if callable(run_clear)
+                else (store.clear_operational_history(), 0, None)
+            )
+            deleted_counts, relay_cleared, pending_epoch = await run_maintenance(operation)
             total_deleted = sum(int(v) for v in deleted_counts.values())
             log_info(
                 "dashboard",
@@ -8423,7 +8469,18 @@ def create_dashboard_router(
                 },
                 store=store,
             )
+            if pending_epoch is not None:
+                log_warning(
+                    "dashboard", "history.clear_cleanup_pending",
+                    "业务历史已清空；部分旧文件仍隔离等待安全重试",
+                    flow_stage="服务总览 → 清空历史清理重试",
+                    detail={"epoch": pending_epoch, "operator": principal.username},
+                    store=store,
+                )
+                return _redirect_admin("history-clear-cleanup-pending", deleted=total_deleted)
             return _redirect_admin("history-cleared", deleted=total_deleted, relay=relay_cleared)
+        except HistoryClearCleanupPending:
+            return _redirect_admin("history-clear-cleanup-pending")
         except Exception:
             log_warning(
                 "dashboard",

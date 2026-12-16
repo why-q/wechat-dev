@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -500,6 +501,14 @@ def _validate_learned_rule_privacy(*texts: str, policy_catalog: Any = None) -> N
 
 class LastActiveAdminError(ValueError):
     """Raised when an update would remove the last active database administrator."""
+
+
+class HistoryClearCleanupPending(RuntimeError):
+    """Raised when isolated files from a committed history clear still need cleanup."""
+
+    def __init__(self, epoch: int) -> None:
+        super().__init__("history_clear_cleanup_pending")
+        self.epoch = epoch
 
 
 class SupportStore:
@@ -6589,18 +6598,126 @@ class SupportStore:
         ).fetchone()
         return int(row[0])
 
-    def clear_operational_history(self) -> dict[str, int]:
-        """Clear history tables, then delete local images. Raise if media cleanup needs retrying."""
+    def history_clear_cleanup_epoch(self) -> int | None:
+        """Return the committed clear generation with isolated files awaiting cleanup."""
         with self._lock:
-            with self._conn:
-                counts = self._history_table_counts_locked()
-                for table in OPERATIONAL_HISTORY_TABLES:
-                    self._conn.execute(f"DELETE FROM {table}")
-                next_epoch = self._write_next_maintenance_epoch_locked()
-            self._maintenance_epoch = next_epoch
-            if self.media_store is not None:
-                self.media_store.clear_all_files()
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'history_clear_cleanup_epoch'"
+            ).fetchone()
+            return int(row[0]) if row is not None else None
+
+    def clear_operational_history(self) -> dict[str, int]:
+        """Clear operational history; isolated cleanup failures remain safely retryable."""
+        counts, _, _ = self._clear_operational_history(None)
         return counts
+
+    def clear_operational_history_with_relay(
+        self, relay_store: object | None,
+    ) -> tuple[dict[str, int], int, int | None]:
+        """Stage the relay log and media before deleting history in one SQLite transaction."""
+        return self._clear_operational_history(relay_store)
+
+    def _clear_operational_history(
+        self, relay_store: object | None,
+    ) -> tuple[dict[str, int], int, int | None]:
+        history_guard = getattr(relay_store, "history_guard", None)
+        guard = history_guard() if callable(history_guard) else nullcontext()
+        with guard, self._lock:
+            pending_row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'history_clear_cleanup_epoch'"
+            ).fetchone()
+            if pending_row is not None:
+                raise HistoryClearCleanupPending(int(pending_row[0]))
+
+            next_epoch = self._maintenance_epoch + 1
+            media_stage_attempted = False
+            media_staged = False
+            relay_stage_attempted = False
+            relay_staged = False
+            relay_cleared = 0
+            try:
+                if self.media_store is not None:
+                    media_stage_attempted = True
+                    self.media_store.stage_history_clear(next_epoch)
+                    media_staged = self.media_store.has_staged_history_clear(next_epoch)
+                if relay_store is not None:
+                    relay_methods = (
+                        "stage_history_clear", "has_staged_history_clear", "restore_history_clear",
+                        "commit_history_clear", "cleanup_staged_history_clear",
+                    )
+                    if not all(callable(getattr(relay_store, name, None)) for name in relay_methods):
+                        raise RuntimeError("relay_history_clear_not_recoverable")
+                    relay_stage_attempted = True
+                    relay_cleared = int(relay_store.stage_history_clear(next_epoch) or 0)
+                    relay_staged = bool(relay_store.has_staged_history_clear(next_epoch))
+
+                with self._conn:
+                    counts = self._history_table_counts_locked()
+                    for table in OPERATIONAL_HISTORY_TABLES:
+                        self._conn.execute(f"DELETE FROM {table}")
+                    committed_epoch = self._write_next_maintenance_epoch_locked()
+                    if committed_epoch != next_epoch:
+                        raise RuntimeError("history_clear_epoch_changed")
+                    if media_staged or relay_staged:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('history_clear_cleanup_epoch', ?)",
+                            (str(committed_epoch),),
+                        )
+            except BaseException:
+                try:
+                    if relay_stage_attempted:
+                        relay_store.restore_history_clear(next_epoch)
+                    if media_stage_attempted and self.media_store is not None:
+                        self.media_store.restore_history_clear(next_epoch)
+                except Exception as exc:
+                    log_warning(
+                        "storage", "history.clear_rollback_failed",
+                        "历史清空未提交，暂存文件恢复失败",
+                        detail={"epoch": next_epoch, "errno": getattr(exc, "errno", None)}, store=self,
+                    )
+                    raise RuntimeError("history_clear_rollback_failed") from exc
+                raise
+
+            self._maintenance_epoch = next_epoch
+            pending_epoch = next_epoch if media_staged or relay_staged else None
+            if pending_epoch is not None and self._finish_history_clear_locked(pending_epoch, relay_store):
+                pending_epoch = None
+            return counts, relay_cleared, pending_epoch
+
+    def _finish_history_clear_locked(self, epoch: int, relay_store: object | None) -> bool:
+        try:
+            if relay_store is not None:
+                relay_store.commit_history_clear(epoch)
+                relay_store.cleanup_staged_history_clear(epoch)
+            if self.media_store is not None:
+                self.media_store.cleanup_staged_history_clear(epoch)
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM schema_meta WHERE key = 'history_clear_cleanup_epoch' AND value = ?",
+                    (str(epoch),),
+                )
+            return True
+        except Exception as exc:
+            log_warning(
+                "storage", "history.clear_cleanup_pending",
+                "历史已清空，旧图片或中继日志仍隔离等待重试",
+                detail={"epoch": epoch, "reason": type(exc).__name__}, store=self,
+            )
+            return False
+
+    def retry_history_clear_cleanup(self, epoch: int, relay_store: object | None = None) -> bool | None:
+        """Clean only an explicitly matching committed generation; return None for stale retries."""
+        history_guard = getattr(relay_store, "history_guard", None)
+        guard = history_guard() if callable(history_guard) else nullcontext()
+        with guard, self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'history_clear_cleanup_epoch'"
+            ).fetchone()
+            if row is None or str(row[0]) != str(epoch):
+                return None
+            if self._finish_history_clear_locked(epoch, relay_store):
+                return True
+            return False
 
     def export_sqlite_backup(self, dest_path: str | Path) -> dict[str, int]:
         """Write a consistent WAL-safe SQLite snapshot to `dest_path` and return history table counts."""

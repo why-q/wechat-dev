@@ -12,6 +12,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 import traceback
@@ -1023,6 +1024,89 @@ class RelayEventStore:
             raise
         self._fsync_log_parent()
         self._refresh_index(index)
+
+    def _history_clear_path(self, epoch: int) -> Path:
+        if type(epoch) is not int or epoch < 1:
+            raise ValueError("invalid_history_clear_epoch")
+        return self.log_path.with_name(f".history-clear-{epoch}-{self.log_path.name}")
+
+    def stage_history_clear(self, epoch: int) -> int:
+        """Isolate the old log and publish an empty one before the SQLite clear commits."""
+        stage = self._history_clear_path(epoch)
+        with self._lock, closing(self._open_index()) as index:
+            self._refresh_index(index)
+            if stage.exists() or stage.is_symlink():
+                raise FileExistsError("history_clear_stage_exists")
+            try:
+                stat_result = self.log_path.lstat()
+            except FileNotFoundError:
+                return 0
+            if not stat.S_ISREG(stat_result.st_mode) or stat_result.st_nlink != 1:
+                raise OSError("invalid_relay_history_log")
+
+            cleared = int(index.execute("SELECT COUNT(*) FROM log_entries").fetchone()[0])
+            with index:
+                index.execute("UPDATE log_checkpoint SET discard_on_replace=1")
+            self.log_path.replace(stage)
+            fd = -1
+            try:
+                fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.fchmod(fd, 0o600)
+                os.fsync(fd)
+                os.close(fd)
+                fd = -1
+                self._fsync_log_parent()
+            except BaseException:
+                if fd >= 0:
+                    os.close(fd)
+                self.log_path.unlink(missing_ok=True)
+                stage.replace(self.log_path)
+                with index:
+                    index.execute("UPDATE log_checkpoint SET discard_on_replace=0")
+                self._refresh_index(index)
+                raise
+            return cleared
+
+    def has_staged_history_clear(self, epoch: int) -> bool:
+        stage = self._history_clear_path(epoch)
+        return stage.is_file() and not stage.is_symlink()
+
+    def restore_history_clear(self, epoch: int) -> None:
+        """Restore a staged relay log when another store fails before its database commit."""
+        stage = self._history_clear_path(epoch)
+        with self._lock, closing(self._open_index()) as index:
+            if not stage.exists() and not stage.is_symlink():
+                return
+            if stage.is_symlink() or not stat.S_ISREG(stage.lstat().st_mode):
+                raise OSError("invalid_relay_history_stage")
+            try:
+                self.log_path.unlink()
+            except FileNotFoundError:
+                pass
+            stage.replace(self.log_path)
+            with index:
+                index.execute("UPDATE log_checkpoint SET discard_on_replace=0")
+            self._refresh_index(index)
+            self._fsync_log_parent()
+
+    def commit_history_clear(self, epoch: int) -> None:
+        """Refresh index and recent events only after SQLite history has committed."""
+        if not self.has_staged_history_clear(epoch):
+            return
+        with self._lock, closing(self._open_index()) as index:
+            self._refresh_index(index)
+
+    def cleanup_staged_history_clear(self, epoch: int) -> int:
+        """Delete only the log isolated by this committed history-clear generation."""
+        stage = self._history_clear_path(epoch)
+        with self._lock:
+            if not stage.exists() and not stage.is_symlink():
+                return 0
+            if stage.is_symlink() or not stat.S_ISREG(stage.lstat().st_mode):
+                raise OSError("invalid_relay_history_stage")
+            stage.unlink()
+            self._fsync_log_parent()
+            return 1
 
     def clear_all(self) -> int:
         """Atomically empty the JSONL relay log and pending imports while keeping seq monotonic."""
