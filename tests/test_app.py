@@ -185,6 +185,27 @@ class CallbackDashboardTests(unittest.TestCase):
                 )
                 self.assertEqual(response.status_code, 404)
 
+    def test_restart_status_distinguishes_disabled_and_initialized_local_replies(self):
+        rag_module = ModuleType("rag_poc.cli")
+        rag_module.RagResponder = object
+
+        async def start():
+            async with wechat_app._lifespan(wechat_app.app):
+                return wechat_app.app.state.rag_responder
+
+        for enabled, expected in ((True, "initialized"), (False, "disabled")):
+            with (
+                self.subTest(enabled=enabled),
+                patch.object(wechat_app, "_AUTO_REPLY_ENABLED", enabled),
+                patch.dict(sys.modules, {"rag_poc.cli": rag_module}),
+                self.assertLogs("uvicorn.error", level="INFO") as logs,
+            ):
+                self.assertEqual(asyncio.run(start()) is not None, enabled)
+                self.assertEqual(
+                    [r.getMessage() for r in logs.records if r.getMessage().startswith("RAG startup")],
+                    [f"RAG startup {expected}"],
+                )
+
     def test_lifespan_keeps_webhook_available_when_rag_initialization_fails(self):
         package = ModuleType("rag_poc")
         package.__path__ = []

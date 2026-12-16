@@ -213,6 +213,10 @@ async def _lifespan(application: FastAPI):
                 code,
                 error_type,
             )
+        else:
+            _LOGGER.info("RAG startup initialized")
+    else:
+        _LOGGER.info("RAG startup disabled")
     yield
 
 

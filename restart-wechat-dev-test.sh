@@ -94,6 +94,11 @@ while (( SECONDS < deadline )); do
     [[ "$startup_log" != *'RAG startup failed'* ]] || fail 'RAG responder initialization failed; inspect journalctl'
 
     if [[ "$startup_log" == *'Application startup complete.'* ]]; then
+        case "$startup_log" in
+            *'RAG startup initialized'*) rag_status=initialized ;;
+            *'RAG startup disabled'*) rag_status=disabled ;;
+            *) fail 'missing RAG startup status for this invocation; inspect journalctl' ;;
+        esac
         main_pid="$(systemctl show "$SERVICE" --property=MainPID --value)"
         [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] || fail 'service has no running main process'
         if [[ "$previous_main_pid" != 0 ]]; then
@@ -102,7 +107,7 @@ while (( SECONDS < deadline )); do
         verify_loaded_environment "$main_pid" || fail 'service environment verification failed'
         health="$(curl --connect-timeout 1 --max-time 3 --fail --silent http://127.0.0.1:8000/healthz 2>/dev/null || true)"
         if [[ "$health" == ok ]]; then
-            printf 'restart verified: service=active pid=%s changed=yes environment=match rag=initialized healthz=ok\n' "$main_pid"
+            printf 'restart verified: service=active pid=%s changed=yes environment=match rag=%s healthz=ok\n' "$main_pid" "$rag_status"
             exit 0
         fi
     fi
