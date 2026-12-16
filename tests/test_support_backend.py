@@ -525,6 +525,64 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
         asyncio.run(run_http())
         self.assertIsNone(relay_receiver.app.state.support_pipeline)
 
+    def test_http_support_cases_pagination(self):
+        auth = {"authorization": "Bearer cases-test-token"}
+        clock = FakeClock(1_792_000_000.25)
+
+        async def run_http(store):
+            async def get_cases(query=""):
+                code, text = await _async_asgi_request(
+                    relay_receiver.app, "GET", "/relay/support/cases", headers=auth, query=query
+                )
+                self.assertEqual(code, 200)
+                return json.loads(text)
+
+            def create_case(reader_id, now_epoch=None):
+                return store.create_staff_case(
+                    account_id="synthetic", reader_id=reader_id, summary="case",
+                    latest_message=reader_id, now_epoch=now_epoch,
+                ).case_id
+
+            tied_ids = [create_case(f"reader-{idx}") for idx in range(22)]
+            older_id = create_case("older", now_epoch=clock.now - 1)
+            store.close_staff_case(create_case("closed"))
+
+            legacy = await get_cases("status=open")
+            self.assertEqual(legacy["count"], 20)
+            self.assertEqual([item["case_id"] for item in legacy["cases"]], tied_ids[:1:-1])
+
+            create_case("inserted-between-pages")
+            second = await get_cases(f"status=open&limit=2&cursor={legacy['next_cursor']}")
+            self.assertEqual(second["count"], 2)
+            self.assertEqual([item["case_id"] for item in second["cases"]], tied_ids[1::-1])
+            self.assertEqual(second["cases"][0]["messages"][0]["content"], "reader-1")
+
+            last = await get_cases(f"status=open&limit=1&cursor={second['next_cursor']}")
+            self.assertEqual(last["count"], 1)
+            self.assertEqual(last["cases"][0]["case_id"], older_id)
+            self.assertIsNone(last["next_cursor"])
+            self.assertEqual(
+                await get_cases("status=ignored"), {"count": 0, "cases": [], "next_cursor": None}
+            )
+
+            for query in (
+                "cursor=", "cursor=unparseable", "cursor=1:2:3", "cursor=1:invalid",
+                "cursor=NaN:1", "cursor=1e309:1", "cursor=1:0", "cursor=1:9223372036854775808",
+                "limit=0", "limit=201", "limit=invalid",
+            ):
+                with self.subTest(query=query):
+                    code, _ = await _async_asgi_request(
+                        relay_receiver.app, "GET", "/relay/support/cases", headers=auth, query=query
+                    )
+                    self.assertEqual(code, 422)
+
+        with SupportStore(self.db_path, clock=clock) as store:
+            with (
+                patch.object(relay_receiver, "_ADMIN_TOKEN", "cases-test-token"),
+                patch.object(relay_receiver.app.state, "support_pipeline", SupportPipeline(store), create=True),
+            ):
+                asyncio.run(run_http(store))
+
     def test_schema_v1_to_v2_migration_preserves_existing_rows(self):
         conn = sqlite3.connect(self.db_path)
         conn.executescript(

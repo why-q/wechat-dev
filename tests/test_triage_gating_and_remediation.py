@@ -121,11 +121,13 @@ class _StaticDecisionClient:
         route_conf: float | None = 0.9,
         preset_id: str = "none",
         preset_conf: float | None = 0.99,
+        protocol: str = "systemone",
     ) -> None:
         self.route = route
         self.route_conf = route_conf
         self.preset_id = preset_id
         self.preset_conf = preset_conf
+        self.protocol = protocol
 
     def evaluate(self, *, state, questions):
         return (
@@ -133,10 +135,12 @@ class _StaticDecisionClient:
                 "route": DecisionAnswer(
                     choice=self.route,
                     confidence=self.route_conf,
+                    protocol=self.protocol,
                 ),
                 "preset_id": DecisionAnswer(
                     choice=self.preset_id,
                     confidence=self.preset_conf,
+                    protocol=self.protocol,
                 ),
             },
             12,
@@ -343,7 +347,9 @@ class Tier1FeedbackAndGatingTests(unittest.TestCase):
             responder_none = SupportResponder(
                 store=store,
                 preset_catalog=self.catalog,
-                decision_client=_StaticDecisionClient("vague_complaint", route_conf=None, preset_conf=None),
+                decision_client=_StaticDecisionClient(
+                    "vague_complaint", route_conf=None, preset_conf=None, protocol="openai_chat",
+                ),
                 knowledge_responder=_FakeTier2("unsupported"),
             )
             res_none = self._ingest_question(store, "空调太热了", "none_conf")
@@ -359,6 +365,34 @@ class Tier1FeedbackAndGatingTests(unittest.TestCase):
             self.assertEqual(DEFAULT_ROUTE_PRESET_MIN_CONFIDENCE, 0.60)
             self.assertEqual(DEFAULT_ROUTE_CLARIFY_MIN_CONFIDENCE, 0.40)
             self.assertEqual(DEFAULT_ROUTE_EMERGENCY_MIN_CONFIDENCE, 0.35)
+        finally:
+            store.close()
+
+    def test_invalid_and_unscored_confidence_cannot_trigger_systemone_routes(self):
+        store = SupportStore(self.root / "invalid-gates.db", clock=lambda: 1_800_000_000.0)
+        try:
+            for idx, (route, confidence, protocol, expected) in enumerate((
+                ("emergency", 2.0, "systemone", "decision_staff"),
+                ("emergency", None, "systemone", "decision_staff"),
+                ("emergency", True, "systemone", "decision_staff"),
+                ("emergency", DEFAULT_ROUTE_EMERGENCY_MIN_CONFIDENCE, "systemone", "decision_emergency"),
+                ("feedback", 2.0, "systemone", "tier2_fallback"),
+                ("greeting", 2.0, "systemone", "tier2_fallback"),
+                ("greeting", None, "systemone", "tier2_fallback"),
+                ("greeting", None, "openai_responses", "decision_greeting"),
+            )):
+                with self.subTest(route=route, confidence=confidence, protocol=protocol):
+                    responder = SupportResponder(
+                        store=store,
+                        preset_catalog=self.catalog,
+                        decision_client=_StaticDecisionClient(route, route_conf=confidence, protocol=protocol),
+                        knowledge_responder=_FakeTier2("unsupported"),
+                    )
+                    res = self._ingest_question(store, "测试一般咨询问题", f"invalid_conf_{idx}")
+                    plan = asyncio.run(
+                        responder.triage(FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage"))
+                    )
+                    self.assertEqual(plan.stage_path, expected)
         finally:
             store.close()
 

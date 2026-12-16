@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import FastAPI
@@ -329,6 +333,86 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         )
         self.assertIn("result=reserved", protected.headers["location"])
         self.assertIsNotNone(self.store.get_dashboard_user("librarian"))
+
+    def test_concurrent_admin_demotion_and_disable_preserve_last_admin(self):
+        first, second = "first_admin", "second_admin"
+        cookies = {}
+        for username in (first, second):
+            self.store.create_dashboard_user(
+                username=username, password="test-admin-password", role="admin", display_name=username
+            )
+            token = self.store.create_dashboard_session(username, "admin", ttl_seconds=600)
+            cookies[username] = f"library_dashboard_session={token}"
+
+        barrier = threading.Barrier(2, timeout=5)
+
+        def update(store, operator, target, role, active):
+            app = FastAPI()
+            app.include_router(create_dashboard_router(
+                admin_password="",
+                librarian_password="test-librarian-password",
+                public_origin="https://dashboard.example",
+            ))
+            app.state.support_pipeline = SimpleNamespace(store=store)
+            update_user = store.update_dashboard_user
+
+            def sync_update(*args, **kwargs):
+                # Both requests reach the write boundary before either can change the accounts.
+                barrier.wait()
+                return update_user(*args, **kwargs)
+
+            with patch.object(store, "update_dashboard_user", side_effect=sync_update):
+                response = _CookieASGIClient(app).request(
+                    "POST",
+                    f"/dashboard/admin/users/{target}/update",
+                    body=urlencode({"role": role, "is_active": active, "display_name": "Changed"}).encode(),
+                    headers={**self.same_origin, "cookie": cookies[operator]},
+                )
+                return response
+
+        with SupportStore(self.store.db_path, clock=lambda: self.now[0]) as other:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                demote = executor.submit(update, self.store, first, second, "librarian", "1")
+                disable = executor.submit(update, other, second, first, "admin", "0")
+                responses = {second: demote.result(timeout=10), first: disable.result(timeout=10)}
+
+        for response in responses.values():
+            self.assertEqual(response.status_code, 303)
+        results = {user: urlsplit(response.headers["location"]).query for user, response in responses.items()}
+        self.assertCountEqual(results.values(), ["result=updated", "result=last-admin"])
+        for username, result in results.items():
+            user = self.store.get_dashboard_user(username)
+            session = self.store.get_dashboard_session(cookies[username].split("=", 1)[1])
+            if result == "result=last-admin":
+                self.assertEqual((user["role"], user["is_active"], user["display_name"]), ("admin", True, username))
+                self.assertIsNotNone(session)
+            else:
+                expected = ("librarian", True) if username == second else ("admin", False)
+                self.assertEqual((user["role"], user["is_active"], user["display_name"]), (*expected, "Changed"))
+                self.assertIsNone(session)
+
+    def test_environment_admin_remains_available_when_database_admins_are_disabled(self):
+        self.store.create_dashboard_user(
+            username="admin", password="legacy-password", role="admin", is_active=False
+        )
+        self.store.create_dashboard_user(username="sole_admin", password="sole-password", role="admin")
+        basic = base64.b64encode(b"admin:admin-secret-password").decode("ascii")
+        headers = {**self.same_origin, "authorization": f"Basic {basic}"}
+        disable = urlencode({"role": "admin", "is_active": "0"}).encode()
+        response = self.client.request(
+            "POST",
+            "/dashboard/admin/users/sole_admin/update",
+            body=disable,
+            headers=headers,
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("result=updated", response.headers["location"])
+        self.assertFalse(self.store.get_dashboard_user("sole_admin")["is_active"])
+        cookie = self._login("admin", "admin-secret-password")
+        self.assertEqual(
+            self.client.request("GET", "/dashboard/admin/users", headers={"cookie": cookie}).status_code,
+            200,
+        )
 
     def test_direct_reply_open_closed_inbox_and_dual_review_preset_hot_reload(self):
         # Seed a reader inbound message (opens 48h window) and a staff case
@@ -2171,7 +2255,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         )
         db_admin_cookie = _login_on(client_v2, "admin", "db-admin-password-1")
         self.assertNotIn(".", db_admin_cookie.split("=", 1)[1])
-        self.store.update_dashboard_user("admin", is_active=False)
+        self.store.update_dashboard_user("admin", is_active=False, has_bootstrap_admin=True)
         self.assertEqual(
             client_v2.request("GET", "/dashboard/admin", headers={"cookie": db_admin_cookie}).status_code,
             401,

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 from typing import Any
 from urllib.parse import urlsplit
 import uuid
@@ -59,7 +60,8 @@ _EXT_TO_MIME: dict[str, str] = {
     ".gif": "image/gif",
     ".webp": "image/webp",
 }
-_SAFE_STORAGE_NAME_RE = re.compile(r"^[a-f0-9]{32}\.(?:jpg|png|gif|webp)$")
+_SAFE_STORAGE_NAME_RE = re.compile(r"[a-f0-9]{32}\.(?:jpg|png|gif|webp)")
+_TEMP_STORAGE_NAME_RE = re.compile(r"\.tmp-[a-f0-9]{32}")
 _SAFE_STAFF_FEEDBACK_STORAGE_NAME_RE = re.compile(
     r"^[a-f0-9]{32}\.(?:jpg|png|gif|webp|mp4|webm|mov|mkv|pdf|txt|log|md|csv|json)$"
 )
@@ -430,7 +432,7 @@ def validate_image_bytes(
 
 def is_safe_storage_name(name: object) -> bool:
     """Return True iff `name` matches our strict flat UUID+ext filename grammar."""
-    return isinstance(name, str) and _SAFE_STORAGE_NAME_RE.match(name) is not None
+    return isinstance(name, str) and _SAFE_STORAGE_NAME_RE.fullmatch(name) is not None
 
 
 class MediaStore:
@@ -488,27 +490,7 @@ class MediaStore:
         else:
             final_name = f"{uuid.uuid4().hex}{ext}"
 
-        root_resolved = self._ensure_dir()
-        target = root_resolved / final_name
-        tmp_path = root_resolved / f".tmp-{uuid.uuid4().hex}"
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(raw)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, target)
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                pass
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-
+        self._write_new_file(self._ensure_dir() / final_name, raw)
         digest = hashlib.sha256(raw).hexdigest()
         return StoredMediaFile(
             storage_name=final_name,
@@ -517,6 +499,21 @@ class MediaStore:
             sha256=digest,
             is_gif=(mime_type == "image/gif"),
         )
+
+    @staticmethod
+    def _write_new_file(target: Path, raw: bytes) -> None:
+        tmp_path = target.with_name(f".tmp-{uuid.uuid4().hex}")
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # Publish atomically without replacing an attachment the database may still reference.
+            os.link(tmp_path, target)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     def read_bytes(self, storage_name: str) -> bytes | None:
         """Read validated local image bytes, returning None if missing or unsafe."""
@@ -550,25 +547,32 @@ class MediaStore:
                 continue
         return removed
 
-    def clear_all_files(self) -> int:
-        """Delete all valid stored media files under root_dir."""
-        if not self.root_dir.exists() or self.root_dir.is_symlink():
-            return 0
-        removed = 0
+    def clear_all_files(self, *, keep: Collection[str] = ()) -> int:
+        """Delete managed regular files, including temporary files. Raise on cleanup failure."""
         try:
-            entries = list(self.root_dir.iterdir())
-        except OSError:
+            root_stat = self.root_dir.lstat()
+        except FileNotFoundError:
             return 0
-        for entry in entries:
-            if entry.is_symlink() or not entry.is_file():
-                continue
-            if not is_safe_storage_name(entry.name):
+        if not stat.S_ISDIR(root_stat.st_mode):
+            raise NotADirectoryError("invalid_media_directory")
+        removed = 0
+        failure: OSError | None = None
+        for entry in self.root_dir.iterdir():
+            if entry.name in keep or not (
+                is_safe_storage_name(entry.name) or _TEMP_STORAGE_NAME_RE.fullmatch(entry.name)
+            ):
                 continue
             try:
-                entry.unlink()
-                removed += 1
-            except OSError:
+                if stat.S_ISREG(entry.lstat().st_mode):
+                    entry.unlink()
+                    removed += 1
+            except FileNotFoundError:
                 continue
+            except OSError as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
         return removed
 
     def list_existing_files(self) -> list[str]:
@@ -587,24 +591,63 @@ class MediaStore:
         names.sort()
         return names
 
-    def restore_files(self, files: Mapping[str, bytes], *, clear_existing: bool = True) -> int:
-        """Validate and restore a map of `{storage_name: raw_bytes}` into root_dir."""
-        validated: list[tuple[str, bytes]] = []
-        for name, payload in files.items():
-            if not is_safe_storage_name(name):
-                raise MediaValidationError("invalid_backup_media_name")
-            mime_type, _ = validate_image_bytes(payload, max_bytes=self.max_bytes)
-            if _EXT_TO_MIME.get(Path(name).suffix.lower()) != mime_type:
-                raise MediaValidationError("backup_media_mime_mismatch")
-            validated.append((name, bytes(payload)))
+    def _validate_backup_file(self, name: str, payload: bytes) -> None:
+        if not is_safe_storage_name(name):
+            raise MediaValidationError("invalid_backup_media_name")
+        _, ext = validate_image_bytes(payload, max_bytes=self.max_bytes)
+        if not name.endswith(ext):
+            raise MediaValidationError("backup_media_mime_mismatch")
 
+    def restore_files(self, files: Mapping[str, bytes], *, clear_existing: bool = True) -> int:
+        """Restore files without overwriting a different image at the same name."""
+        for name, payload in files.items():
+            self._validate_backup_file(name, payload)
+        if files:
+            root = self._ensure_dir()
+            for name, payload in files.items():
+                if self.read_bytes(name) != payload:
+                    self._write_new_file(root / name, payload)
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         if clear_existing:
-            self.clear_all_files()
-        restored = 0
-        for name, payload in validated:
-            self.save_bytes(payload, storage_name=name)
-            restored += 1
-        return restored
+            self.clear_all_files(keep=files)
+        return len(files)
+
+    def stage_restore_files(
+        self, files: Mapping[str, bytes], live_names: Collection[str],
+    ) -> dict[str, str]:
+        """Publish backup images without changing live images. Return backup-to-local names."""
+        root = self._ensure_dir()
+        names: dict[str, str] = {}
+        aliases: set[str] = set()
+        to_write: dict[str, bytes] = {}
+        for name, payload in files.items():
+            self._validate_backup_file(name, payload)
+            local_name = name
+            existing = self.read_bytes(name)
+            if existing != payload and (name in live_names or os.path.lexists(root / name)):
+                ext = Path(name).suffix
+                # Reuse the same complete file on a retry after an interrupted restore.
+                digest = hashlib.sha256(name.encode("ascii"))
+                digest.update(payload)
+                local_name = f"{digest.hexdigest()[:32]}{ext}"
+                while True:
+                    if local_name not in files and local_name not in aliases:
+                        existing = self.read_bytes(local_name)
+                        if existing == payload or (
+                            local_name not in live_names and not os.path.lexists(root / local_name)
+                        ):
+                            break
+                    local_name = f"{uuid.uuid4().hex}{ext}"
+                aliases.add(local_name)
+            names[name] = local_name
+            if existing != payload:
+                to_write[local_name] = payload
+        self.restore_files(to_write, clear_existing=False)
+        return names
 
 
 def sanitize_attachment_display_name(raw: str, *, fallback_ext: str = "") -> str:

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -715,6 +716,51 @@ class NotificationRouteAndCSPTests(unittest.TestCase):
         self.assertNotIn('id="dashboard-notif-bar"', login_page.text)
         self.assertNotIn(NOTIFICATION_SCRIPT, login_page.text)
 
+    def test_stale_notification_tab_cannot_poll_under_another_account_or_department(self):
+        staff_auth = {"authorization": _basic_auth("duty_staff", "duty-password")}
+        self.store.create_dashboard_user(
+            username="duty_peer", password="peer-password", display_name="另一位馆员",
+            role="librarian", permissions=(PERM_VIEW_WORKBENCH,), department="circulation",
+        )
+        peer_auth = {"authorization": _basic_auth("duty_peer", "peer-password")}
+        review_auth = {"authorization": _basic_auth("reviewer_only", "reviewer-password")}
+
+        def page_scope(auth, path="/dashboard/librarian"):
+            page = self.client.request("GET", path, headers=auth)
+            self.assertEqual(page.status_code, 200)
+            attr = re.search(r' data-notification-scope="([^"]+)"', page.text)
+            self.assertIsNotNone(attr)
+            return attr[1]
+
+        def poll(auth, scope, path="/dashboard/notifications/poll"):
+            return self.client.request("GET", path, headers={**auth, "X-Dashboard-Notification-Scope": scope})
+
+        staff_scope = page_scope(staff_auth)
+        peer_scope = page_scope(peer_auth)
+        self.assertEqual(poll(staff_auth, staff_scope).status_code, 200)
+        self.assertEqual(poll(peer_auth, staff_scope).status_code, 403)
+
+        announcement = self.store.create_announcement(
+            title="合成公告", content="仅供通知测试", author_username="admin",
+        )
+        receipt = self.client.request(
+            "POST", "/dashboard/announcements/read",
+            headers={**staff_auth, "origin": "https://dashboard.example", "content-type": "application/x-www-form-urlencoded"},
+            body=f"publish_seqs={announcement['publish_seq']}".encode(),
+        )
+        self.assertEqual(receipt.status_code, 200)
+        self.assertEqual(json.loads(poll(staff_auth, staff_scope).text)["announcement_unread_count"], 0)
+        self.assertEqual(json.loads(poll(peer_auth, peer_scope).text)["announcement_unread_count"], 1)
+
+        self.store.update_dashboard_user("duty_staff", department="subject")
+        self.assertEqual(poll(staff_auth, staff_scope).status_code, 403)
+        self.assertEqual(poll(staff_auth, page_scope(staff_auth)).status_code, 200)
+
+        feedback_scope = page_scope(review_auth, "/dashboard/staff-feedback")
+        feedback_path = "/dashboard/staff-feedback/updates"
+        self.assertEqual(poll(review_auth, feedback_scope, feedback_path).status_code, 200)
+        self.assertEqual(poll(peer_auth, feedback_scope, feedback_path).status_code, 403)
+
     def test_notification_client_js_burst_pagination_and_db_reset_cursor(self):
         import shutil
         import subprocess
@@ -726,12 +772,12 @@ class NotificationRouteAndCSPTests(unittest.TestCase):
 const fs = require('fs');
 const scriptSrc = fs.readFileSync(0, 'utf8');
 
-function runScenario(initialCursor, responses) {
-  const storage = {};
+function runScenario(initialCursor, responses, { storage = {}, scope = null } = {}) {
   if (initialCursor !== null) {
     storage['library_dashboard_notif_cursor_v1'] = String(initialCursor);
   }
   const fetchedUrls = [];
+  const fetchedScopes = [];
   const nativeCalls = [];
   let respIdx = 0;
   let scheduledCallback = null;
@@ -763,6 +809,7 @@ function runScenario(initialCursor, responses) {
     'data-icon-url': '/icon.png',
     'data-initial-open': '0',
     'data-initial-emergency': '0',
+    'data-notification-scope': scope,
   });
   const elements = {
     'dashboard-notif-bar': bar,
@@ -802,9 +849,11 @@ function runScenario(initialCursor, responses) {
     return 1;
   };
   global.clearTimeout = () => {};
-  global.fetch = (url) => {
+  global.fetch = (url, options) => {
     fetchedUrls.push(url);
+    fetchedScopes.push(options.headers['X-Dashboard-Notification-Scope']);
     const payload = responses[respIdx++];
+    if (payload === null) return Promise.resolve({ ok: false, status: 403 });
     return Promise.resolve({
       ok: true,
       status: 200,
@@ -825,6 +874,7 @@ function runScenario(initialCursor, responses) {
     }
     return {
       fetchedUrls,
+      fetchedScopes,
       nativeCalls,
       finalCursor: storage['library_dashboard_notif_cursor_v1'],
     };
@@ -950,7 +1000,28 @@ function runScenario(initialCursor, responses) {
     return { fetchedUrls, nativeCalls, finalCursor: store.library_dashboard_notif_cursor_v1 };
   })();
 
-  console.log(JSON.stringify({ burst, hasMore, dbReset, multiTabNoRewind }));
+  // Old shared storage and another account's later polls must not skip this department's event.
+  const storage = { library_dashboard_notif_cursor_v1: '999', library_dashboard_notif_level_v1: '1' };
+  const staff = { storage, scope: 'staff-circulation' };
+  const other = { storage, scope: 'admin-all' };
+  const newDepartment = { storage, scope: 'staff-subject' };
+  const bootstrap = {
+    latest_id: 10, inbound_latest_id: 11, monitor_latest_id: 12,
+    announcement_latest_seq: 13, staff_feedback_latest_id: 14,
+  };
+  const delta = {
+    latest_id: 100, inbound_latest_id: 101, monitor_latest_id: 102,
+    announcement_latest_seq: 103, staff_feedback_latest_id: 104,
+    items: [{ notification_id: 15, case_id: 7, reason_code: 'staff_todo', message_preview: '合成部门待办' }],
+  };
+  const staffFirst = await runScenario(null, [bootstrap], staff);
+  const otherAccount = await runScenario(null, [bootstrap, delta], other);
+  const staffReturn = await runScenario(null, [delta], staff);
+  const sameScopeTab = await runScenario(null, [delta], staff);
+  const moved = await runScenario(null, [delta], newDepartment);
+  const staleTab = await runScenario(null, [null, delta], staff);
+  console.log(JSON.stringify({ burst, hasMore, dbReset, multiTabNoRewind,
+    staffFirst, otherAccount, staffReturn, sameScopeTab, moved, staleTab }));
 })();
 """
         proc = subprocess.run(
@@ -1002,6 +1073,24 @@ function runScenario(initialCursor, responses) {
         # Multi-tab truncated page: cursor stays at 100 (NOT rewound to 25) and no duplicate alerts fire
         self.assertEqual(out["multiTabNoRewind"]["finalCursor"], "100")
         self.assertEqual(out["multiTabNoRewind"]["nativeCalls"], [])
+
+        poll_path = "/dashboard/notifications/poll"
+        baseline_poll = f"{poll_path}?after_id=10&after_monitor_id=12&after_inbound_id=11&after_announcement_seq=13&after_staff_feedback_id=14"
+        self.assertEqual(out["staffFirst"]["fetchedUrls"], [poll_path])
+        self.assertEqual(out["otherAccount"]["fetchedUrls"], [poll_path, baseline_poll])
+        self.assertEqual(out["staffReturn"]["fetchedUrls"], [baseline_poll])
+        self.assertEqual(out["staffReturn"]["fetchedScopes"], ["staff-circulation"])
+        staff_call, = out["staffReturn"]["nativeCalls"]
+        other_call, = out["otherAccount"]["nativeCalls"]
+        self.assertIn("合成部门待办", staff_call["body"])
+        self.assertNotEqual(staff_call["tag"], other_call["tag"])
+        self.assertEqual(out["sameScopeTab"]["fetchedUrls"], [
+            f"{poll_path}?after_id=100&after_monitor_id=102&after_inbound_id=101&after_announcement_seq=103&after_staff_feedback_id=104",
+        ])
+        self.assertEqual(out["sameScopeTab"]["nativeCalls"], [])
+        self.assertEqual(out["moved"]["fetchedUrls"], [poll_path])
+        self.assertEqual(out["staleTab"]["fetchedScopes"], ["staff-circulation"])
+        self.assertEqual(out["staleTab"]["nativeCalls"], [])
 
     def test_notification_url_helper_and_client_js_focus_case_normalization(self):
         import shutil

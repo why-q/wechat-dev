@@ -8,6 +8,7 @@ import http.client
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -19,7 +20,7 @@ from collections import deque
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request as URLRequest, urlopen
@@ -585,6 +586,8 @@ class _WeChatDirectClient:
         image_bytes: bytes,
         filename: str = "reply.png",
         mime_type: str = "",
+        *,
+        before_send: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         started_at = time.monotonic()
         upload = self.upload_image_media(
@@ -598,6 +601,15 @@ class _WeChatDirectClient:
                 "errcode": upload.get("errcode"),
                 "errmsg": upload.get("errmsg", ""),
                 "duration_ms": upload.get("duration_ms", round((time.monotonic() - started_at) * 1000)),
+                "mode": "direct_https",
+                "wechat_media_id": "",
+            }
+        if before_send is not None and not before_send():
+            return {
+                "ok": False,
+                "errcode": None,
+                "errmsg": "stale_reply_context",
+                "duration_ms": round((time.monotonic() - started_at) * 1000),
                 "mode": "direct_https",
                 "wechat_media_id": "",
             }
@@ -975,12 +987,17 @@ class RelayEventStore:
                 self._replace_log(index, "".join(kept_lines), discard_pending=False)
             return purged
 
-    def snapshot_bytes(self) -> bytes | None:
+    def snapshot_bytes(self, *, max_bytes: int | None = None) -> bytes | None:
         """Return a thread-safe raw byte snapshot of the JSONL relay log, or None if absent."""
         with self._lock:
-            if not self.log_path.exists():
+            try:
+                with self.log_path.open("rb") as stream:
+                    size = os.fstat(stream.fileno()).st_size
+                    if max_bytes is not None and size > max_bytes:
+                        raise ValueError("backup_too_large")
+                    return stream.read(size)
+            except FileNotFoundError:
                 return None
-            return self.log_path.read_bytes()
 
     def _replace_log(self, index: sqlite3.Connection, text: str, *, discard_pending: bool) -> None:
         # Only an intentional compaction may carry pending entries onto a replacement file.
@@ -2057,10 +2074,28 @@ async def list_support_cases(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
     status: str | None = Query(default=None),
+    cursor: str | None = Query(default=None, max_length=80),
 ) -> JSONResponse:
+    """Pass `next_cursor` as `cursor` with the same status filter until it is null."""
     pipeline = _require_authed_pipeline(request)
-    cases = await asyncio.to_thread(pipeline.store.list_staff_cases, limit=limit, status=status)
-    return JSONResponse({"count": len(cases), "cases": cases}, headers=_HEADERS)
+    before = None
+    if cursor is not None:
+        try:
+            timestamp, raw_case_id = cursor.split(":")
+            updated_at, case_id = float(timestamp), int(raw_case_id)
+            if not math.isfinite(updated_at) or not 1 <= case_id <= 2**63 - 1:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(422, "invalid staff case cursor") from None
+        before = (updated_at, case_id)
+    cases, has_more = await asyncio.to_thread(
+        pipeline.store.list_staff_cases, limit=limit, status=status, before=before, with_has_more=True
+    )
+    next_cursor = None
+    if has_more:
+        last = cases[-1]
+        next_cursor = f"{last['updated_at_epoch']}:{last['case_id']}"
+    return JSONResponse({"count": len(cases), "cases": cases, "next_cursor": next_cursor}, headers=_HEADERS)
 
 
 @app.post("/relay/support/cases", response_class=JSONResponse)

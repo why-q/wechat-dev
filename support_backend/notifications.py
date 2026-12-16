@@ -200,7 +200,8 @@ def build_staff_feedback_target_url(feedback_id: int) -> str:
 
 
 def render_notification_sidebar_control(
-    *, open_count: int = 0, emergency_count: int = 0, feedback_only: bool = False, feedback_scope: str = ""
+    *, notification_scope: str, open_count: int = 0, emergency_count: int = 0,
+    feedback_only: bool = False, feedback_scope: str = "",
 ) -> str:
     """Render the Reading Room sidebar notification toggle, test button, and 3-level filter."""
     safe_open = max(0, int(open_count))
@@ -214,6 +215,7 @@ def render_notification_sidebar_control(
     return (
         '<div class="notif-bar" id="dashboard-notif-bar" '
         f'data-poll-url="{"/dashboard/staff-feedback/updates" if feedback_only else NOTIFICATION_POLL_PATH}" '
+        f'data-notification-scope="{html.escape(notification_scope, quote=True)}" '
         f'data-feedback-scope="{html.escape(feedback_scope, quote=True)}" '
         f'data-icon-url="{html.escape(NOTIFICATION_ICON_PATH, quote=True)}" '
         f'data-initial-open="{safe_open}" data-initial-emergency="{safe_emg}" '
@@ -624,11 +626,13 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var iconUrl=bar.getAttribute('data-icon-url')||'/dashboard/static/assets/stu-logo-color.png';"
     "var ENABLED_KEY='library_dashboard_notif_enabled_v1';"
     "var LEVEL_KEY='library_dashboard_notif_level_v1';"
-    "var CURSOR_KEY='library_dashboard_notif_cursor_v1';"
-    "var MON_CURSOR_KEY='library_dashboard_monitor_cursor_v1';"
-    "var INB_CURSOR_KEY='library_dashboard_notif_inbound_cursor_v1';"
-    "var ANN_CURSOR_KEY='library_dashboard_notif_announcement_cursor_v1';"
-    "var STAFF_FB_CURSOR_KEY='library_dashboard_staff_fb_cursor_v1';"
+    "var notificationScope=bar.getAttribute('data-notification-scope');"
+    "var scopeSuffix=notificationScope?':'+notificationScope:'';"
+    "var CURSOR_KEY='library_dashboard_notif_cursor_v1'+scopeSuffix;"
+    "var MON_CURSOR_KEY='library_dashboard_monitor_cursor_v1'+scopeSuffix;"
+    "var INB_CURSOR_KEY='library_dashboard_notif_inbound_cursor_v1'+scopeSuffix;"
+    "var ANN_CURSOR_KEY='library_dashboard_notif_announcement_cursor_v1'+scopeSuffix;"
+    "var STAFF_FB_CURSOR_KEY='library_dashboard_staff_fb_cursor_v1'+scopeSuffix;"
     "var LEVEL_META={"
     "'1':{short:'L1 全部',name:'全部消息',desc:'全部消息：有读者发来新消息时立即提醒（含自动回复、人工工单、紧急求助与服务异常）'},"
     "'2':{short:'L2 人工',name:'需人工',desc:'需人工（默认）：仅在智能客服未能解答、需人工跟进、读者追问、紧急事项或服务异常时提醒'},"
@@ -771,7 +775,7 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var n=new window.Notification(title,{"
     "body:body||'',"
     "icon:iconUrl,"
-    "tag:(opts&&opts.tag)||undefined,"
+    "tag:(opts&&opts.tag)?opts.tag+scopeSuffix:undefined,"
     "requireInteraction:Boolean(opts&&opts.requireInteraction)"
     "});"
     "n.onclick=function(){"
@@ -963,6 +967,7 @@ NOTIFICATION_SCRIPT: Final[str] = (
       }).then(r=>r.ok?r.text():null).then(text=>{
         if(!text || url!==location.href || !panel.isConnected)return;
         const next=new DOMParser().parseFromString(text,'text/html');
+        if(notificationScope && next.getElementById('dashboard-notif-bar')?.getAttribute('data-notification-scope')!==notificationScope)return;
         const list=next.querySelector('.sfb-list-panel');
         const tabs=next.querySelector('nav[aria-label="反馈状态筛选"]');
         if(!list || !tabs || !next.querySelector('.sfb-composer-panel'))return;
@@ -1109,7 +1114,9 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "if(annCursor!==null)qParts.push('after_announcement_seq='+encodeURIComponent(String(annCursor)));"
     "if(staffFbCursor!==null)qParts.push('after_staff_feedback_id='+encodeURIComponent(String(staffFbCursor)));"
     "var url=qParts.length?(pollUrl+'?'+qParts.join('&')):pollUrl;"
-    "fetch(url,{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json'}})"
+    "var headers={'Accept':'application/json'};"
+    "if(notificationScope)headers['X-Dashboard-Notification-Scope']=notificationScope;"
+    "fetch(url,{credentials:'same-origin',cache:'no-store',headers:headers})"
     ".then(function(r){"
     "if(r.status===401||r.status===403||r.status===404){stopped=true;return null;}"
     "return r.ok?r.json():null;"

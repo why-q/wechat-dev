@@ -31,6 +31,7 @@ from support_backend import (
     format_grounded_answer,
     normalize_alias_text,
 )
+from support_backend.knowledge import KnowledgeError, list_tier2_source_files
 from support_backend.templates import SYSTEM_TEMPLATE_MAP
 
 
@@ -132,6 +133,46 @@ class PresetsAndKnowledgeTests(unittest.TestCase):
             self.assertTrue(c.header_path.startswith("/"))
             self.assertTrue(c.section_title)
             self.assertNotIn("tags:\n", c.text)
+
+    def test_corpus_discovery_and_chunk_reads_do_not_follow_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            dynamic = root / "dynamic"
+            corpus.mkdir()
+            dynamic.mkdir()
+            outside = root / "private.md"
+            outside.write_text("private fixture", encoding="utf-8")
+            public = corpus / "0. public.md"
+            public.write_text("public opening hours", encoding="utf-8")
+            (dynamic / public.name).symlink_to(outside)
+            (corpus / "0. internal.md").symlink_to(public)
+            swapped = corpus / "0. swapped.md"
+            swapped.write_text("normal document before discovery", encoding="utf-8")
+
+            with self.assertRaises(KnowledgeError) as rejected_link:
+                list_tier2_source_files(corpus, dynamic)
+            self.assertEqual(rejected_link.exception.code, "corpus_symlink")
+            (dynamic / public.name).unlink()
+            (corpus / "0. internal.md").unlink()
+            self.assertEqual(list_tier2_source_files(corpus, dynamic), [public, swapped])
+
+            def swap_after_discovery(*args, **kwargs):
+                files = list_tier2_source_files(*args, **kwargs)
+                swapped.unlink()
+                swapped.symlink_to(outside)
+                return files
+
+            with patch("support_backend.knowledge.list_tier2_source_files", side_effect=swap_after_discovery):
+                chunks = build_chunks_from_corpus(corpus, dynamic_corpus_dir=dynamic)
+            self.assertEqual({chunk.file_name for chunk in chunks}, {public.name})
+            self.assertIn("public opening hours", chunks[0].text)
+
+            alias = root / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            with self.assertRaises(KnowledgeError) as rejected:
+                list_tier2_source_files(alias / "corpus")
+            self.assertEqual(rejected.exception.code, "corpus_missing")
 
     def test_empty_frontmatter_preserves_sections_across_horizontal_rule(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -456,8 +497,8 @@ class Step3OrchestrationTests(unittest.TestCase):
             self.assertEqual(len(cases), 1)
             self.assertIn("个人欠款详情", cases[0]["summary"])
             replies = verify_store.list_outbound_replies(limit=10)
-            failed_replies = [r for r in replies if r["status"] == "failed"]
-            self.assertEqual(len(failed_replies), 1)
+            unconfirmed = [r for r in replies if r["status"] == "unknown"]
+            self.assertEqual([r["reader_id"] for r in unconfirmed], ["o_fallback_fail"])
             self.assertIn("o_exact", {user for user, _ in sent})
         finally:
             verify_store.close()

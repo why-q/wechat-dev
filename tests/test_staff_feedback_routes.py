@@ -339,6 +339,7 @@ class StaffFeedbackRoutesTests(unittest.TestCase):
             headers={**self.admin_headers, "range": "bytes=0-15"},
         )
         self.assertEqual(vid_range.status_code, 206)
+        self.assertEqual(vid_range.headers["cache-control"], "no-store")
         self.assertEqual(vid_range.content, _FAKE_MP4[:16])
         self.assertEqual(vid_range.headers.get("accept-ranges"), "bytes")
         self.assertEqual(vid_range.headers.get("content-type"), "video/mp4")
@@ -351,6 +352,7 @@ class StaffFeedbackRoutesTests(unittest.TestCase):
             headers=self.alice_headers,
         )
         self.assertEqual(log_dl.status_code, 200)
+        self.assertEqual(log_dl.headers["cache-control"], "no-store")
         self.assertIn("attachment;", log_dl.headers.get("content-disposition", ""))
         self.assertIn("filename*=UTF-8''", log_dl.headers.get("content-disposition", ""))
 

@@ -3274,20 +3274,26 @@ def ensure_filters_dir_initialized(
             )
 
 
+class FilterEvalUnavailable(RuntimeError):
+    """The active eval bank cannot be used to check a filter rule change."""
+
+
 def run_filter_eval_regression(
     preview_catalog: FilterRuleCatalog,
     *,
     eval_cases_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Run deterministic regression checks against unified eval cases using `preview_catalog`."""
+    """Return regression failures, or raise if the active eval bank is unavailable."""
     path = Path(eval_cases_path) if eval_cases_path is not None else DEFAULT_EVAL_CASES_PATH
-    if not path.is_file():
-        return []
     try:
         cases = load_eval_cases(path, split="all")
+    except FileNotFoundError as exc:
+        raise FilterEvalUnavailable("评测题库文件缺失，无法执行回归校验。") from exc
     except (OSError, ValueError) as exc:
-        _LOGGER.warning("Skipping filter eval regression due to unreadable cases file %s: %s", path, exc)
-        return []
+        _LOGGER.warning("Cannot run filter eval regression for %s: %s", path, exc)
+        raise FilterEvalUnavailable("评测题库无法读取或格式错误，无法执行回归校验。") from exc
+    if not cases:
+        raise FilterEvalUnavailable("评测题库没有用例，无法执行回归校验。")
 
     failures: list[dict[str, Any]] = []
     for case in cases:
@@ -4279,7 +4285,7 @@ def render_admin_rag_page(
         rows = []
         for doc in templates_filtered:
             kind_tag = (
-                '<span class="rag-tier-tag rag-tier-tag--preset">自定义模板</span>'
+                '<span class="rag-tier-tag rag-tier-tag--preset">自定义模板（仅供参考）</span>'
                 if doc.is_custom
                 else '<span class="rag-tier-tag rag-tier-tag--template">系统必选槽位</span>'
             )
@@ -4483,7 +4489,7 @@ def render_admin_rag_page(
         rows = []
         for doc in prompts_filtered:
             kind_tag = (
-                '<span class="rag-tier-tag rag-tier-tag--preset">自定义提示词</span>'
+                '<span class="rag-tier-tag rag-tier-tag--preset">自定义提示词（仅供参考）</span>'
                 if doc.is_custom
                 else '<span class="rag-tier-tag rag-tier-tag--prompt">系统必需提示词</span>'
             )
@@ -4575,7 +4581,7 @@ def render_admin_rag_page(
         rows = []
         for doc in policies_filtered:
             kind_tag = (
-                '<span class="rag-tier-tag rag-tier-tag--preset">自定义策略</span>'
+                '<span class="rag-tier-tag rag-tier-tag--preset">自定义策略（仅供参考）</span>'
                 if doc.is_custom
                 else '<span class="rag-tier-tag rag-tier-tag--policy">系统必需策略</span>'
             )
@@ -5422,7 +5428,7 @@ def render_template_markdown_editor_page(
     role_badge = (
         '<span class="rag-tier-tag rag-tier-tag--template">系统必选槽位（受保护，不可删除）</span>'
         if is_system
-        else '<span class="rag-tier-tag rag-tier-tag--preset">自定义固定模板</span>'
+        else '<span class="rag-tier-tag rag-tier-tag--preset">自定义固定模板（不会自动发送）</span>'
     )
     heading = "新建自定义固定模板" if is_create else f"编辑固定模板：{template.title}"
     editor_panel = (
@@ -5457,6 +5463,7 @@ def render_filter_rule_editor_page(
     markdown_content: str,
     return_tab: str = "filters",
     validation: FilterRuleValidation | None = None,
+    regression_error: str = "",
     attempted_save: bool = False,
     create_mode: bool = False,
     is_seed_rule: bool = False,
@@ -5481,7 +5488,7 @@ def render_filter_rule_editor_page(
                 f'<ul class="rag-val-list">{warn_items}</ul>'
                 "</div>"
             )
-        if validation.ok:
+        if validation.ok and not regression_error:
             meta_bits = [
                 f"ID：{validation.rule_id}",
                 f"分类：{validation.category}",
@@ -5498,7 +5505,9 @@ def render_filter_rule_editor_page(
             )
         else:
             err_items_list: list[str] = []
-            if validation.regression_failures:
+            if regression_error:
+                err_items_list.append(f"<li>{_esc(regression_error)}</li>")
+            elif validation.regression_failures:
                 for item in validation.regression_failures:
                     cid = str(item.get("case_id") or "-")
                     q = str(item.get("question") or "")
@@ -5524,7 +5533,7 @@ def render_filter_rule_editor_page(
 
     submit_action = "create" if is_create else "save"
     save_label = "确认新建并热重载" if is_create else "确认保存并热重载"
-    if validation is not None and validation.ok:
+    if validation is not None and validation.ok and not regression_error:
         action_buttons = (
             f'<button class="button button--primary" type="submit" name="action" value="{submit_action}">{save_label}</button>'
             '<button class="button button--secondary" type="submit" name="action" value="validate">重新校验</button>'
@@ -5537,14 +5546,18 @@ def render_filter_rule_editor_page(
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
-    skip_reg_html = (
-        '<label class="rag-regression-check">'
-        '<input type="checkbox" name="skip_regression" value="1">'
-        "<span>我已核实上述评测集变化确属预期调整，忽略回归拦截并强制保存</span>"
-        "</label>"
-        if has_regression_failures
-        else ""
-    )
+    skip_reg_html = ""
+    if has_regression_failures or regression_error:
+        skip_label = (
+            "我确认评测题库不可用，仍要跳过回归校验并强制保存"
+            if regression_error
+            else "我已核实上述评测集变化确属预期调整，忽略回归拦截并强制保存"
+        )
+        skip_reg_html = (
+            '<label class="rag-regression-check">'
+            '<input type="checkbox" name="skip_regression" value="1">'
+            f"<span>{skip_label}</span></label>"
+        )
 
     reset_block = (
         action_dialog(
@@ -5698,7 +5711,7 @@ def render_prompt_markdown_editor_page(
     role_badge = (
         '<span class="rag-tier-tag rag-tier-tag--prompt">系统必需提示词（受保护，不可删除）</span>'
         if is_system
-        else '<span class="rag-tier-tag rag-tier-tag--preset">自定义 LLM 提示词</span>'
+        else '<span class="rag-tier-tag rag-tier-tag--preset">自定义 LLM 提示词（不参与模型调用）</span>'
     )
     heading = "新建自定义 LLM 提示词" if is_create else f"编辑 LLM 提示词：{prompt.title}"
     spec = SYSTEM_PROMPT_MAP.get(prompt_id_val)
@@ -5797,7 +5810,7 @@ def render_policy_markdown_editor_page(
     role_badge = (
         '<span class="rag-tier-tag rag-tier-tag--policy">系统必需策略（受保护，不可删除）</span>'
         if is_system
-        else '<span class="rag-tier-tag rag-tier-tag--preset">自定义策略规则</span>'
+        else '<span class="rag-tier-tag rag-tier-tag--preset">自定义策略规则（不会自动执行）</span>'
     )
     heading = "新建自定义策略规则" if is_create else f"编辑策略规则：{policy.title}"
     editor_panel = (

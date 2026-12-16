@@ -1748,14 +1748,9 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
             assert res_img["image_result"] is not None
             att_id = res_img["image_result"]["attachment_id"]
             self.assertIsNotNone(att_id)
-            self.assertTrue(
-                store.mark_staff_case_replied(
-                    case.case_id,
-                    "",
-                    operator_username="lib1",
-                    attachment_id=att_id,
-                )
-            )
+            case_after_image_reply = store.get_staff_case_target(case.case_id)
+            assert case_after_image_reply is not None
+            self.assertEqual(case_after_image_reply["status"], "replied")
             att_row = store.get_media_attachment(att_id)
             assert att_row is not None
             self.assertEqual(att_row["direction"], "outbound")
@@ -1867,6 +1862,7 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
             sent_texts: list[str] = []
             sent_imgs: list[tuple[str, str]] = []
             fail_on_call = 0
+            raise_on_call = 0
 
             def fake_text(to_user: str, content: str) -> dict[str, Any]:
                 sent_texts.append(content)
@@ -1874,6 +1870,8 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
 
             def fake_img(to_user: str, raw: bytes, filename: str, mime: str) -> dict[str, Any]:
                 sent_imgs.append((filename, mime))
+                if raise_on_call > 0 and len(sent_imgs) == raise_on_call:
+                    raise TimeoutError("send timeout")
                 if fail_on_call > 0 and len(sent_imgs) == fail_on_call:
                     return {"ok": False, "errcode": 45047, "errmsg": "send failed", "duration_ms": 5, "mode": "direct_https"}
                 return {
@@ -1933,6 +1931,61 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
             assert att_part is not None
             self.assertEqual(att_part["wechat_media_id"], "wm_3")
             self.assertEqual(store.get_reader_reply_quota("gh_lib", "r_multi")["remaining_quota"], 1)
+
+            # An upload exception occurs before custom/send, so it is a known failure.
+            unknown_payload = _text_payload("未知结果测试", msg_id="multi-img-unknown", reader="r_unknown")
+            unknown_event = store.ingest_event(
+                unknown_payload, classify_message("text", unknown_payload["content"])
+            )
+            upload_calls: list[int] = []
+
+            def fail_upload(
+                to_user: str, raw: bytes, filename: str, mime: str, *, before_send
+            ) -> dict[str, Any]:
+                upload_calls.append(1)
+                raise TimeoutError("upload timeout")
+
+            upload_failure = asyncio.run(
+                SupportPipeline(store, send_image_fn=fail_upload).deliver_staff_image_reply(
+                    account_id="gh_lib",
+                    reader_id="r_unknown",
+                    trigger_ref_id=unknown_event.seq,
+                    image_bytes=_PNG_BYTES,
+                    operator_username="lib1",
+                )
+            )
+            self.assertEqual(upload_calls, [1])
+            self.assertEqual(upload_failure["status"], "failed")
+            upload_row = store._conn.execute(
+                "SELECT status FROM outbound_replies WHERE reply_id = ?",
+                (upload_failure["reply_id"],),
+            ).fetchone()
+            self.assertEqual(upload_row["status"], "failed")
+
+            # A send exception is unknown, and image is attempted only once.
+            raise_on_call = 5
+            res_unknown = asyncio.run(
+                pipeline.deliver_staff_multimodal_reply(
+                    account_id="gh_lib",
+                    reader_id="r_unknown",
+                    trigger_ref_id=unknown_event.seq,
+                    text="发送结果可能未知",
+                    image_bytes=_PNG_BYTES,
+                    operator_username="lib1",
+                )
+            )
+            self.assertFalse(res_unknown["ok"])
+            self.assertEqual(res_unknown["status"], "unknown")
+            self.assertEqual(res_unknown["unknown_count"], 1)
+            self.assertEqual(res_unknown["sent_count"], 1)
+            assert res_unknown["image_result"] is not None
+            self.assertEqual(res_unknown["image_result"]["status"], "unknown")
+            self.assertEqual(len(sent_imgs), 5)
+            unknown_row = store._conn.execute(
+                "SELECT status FROM outbound_replies WHERE reply_id = ?",
+                (res_unknown["image_result"]["reply_id"],),
+            ).fetchone()
+            self.assertEqual(unknown_row["status"], "unknown")
         finally:
             store.close()
 

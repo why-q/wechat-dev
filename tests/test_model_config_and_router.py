@@ -594,6 +594,41 @@ class TestUnifiedModelRouter(unittest.TestCase):
             self.assertEqual(answers["preset_id"].choice, "preset_opening_hours")
             self.assertGreaterEqual(dur_ms, 0)
 
+    def test_systemone_confidence_bounds_and_invalid_response_failover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = self._make_registry(tmp)
+            chat = MagicMock(return_value='{"route": "public_qa"}')
+            router = UnifiedModelRouter(reg, chat_caller=chat)
+            questions = {"route": {"type": "choice", "criteria": {"public_qa": "qa", "unknown": "unknown"}}}
+            response = MagicMock()
+            body = response.__enter__.return_value.read
+
+            with patch("support_backend.decision_client._NO_REDIRECT_OPENER.open", return_value=response):
+                for raw, expected in (
+                    ("unknown", None),
+                    ({"choice": "unknown"}, None),
+                    ({"choice": "unknown", "confidence": None}, None),
+                    ({"choice": "unknown", "confidence": 0}, 0.0),
+                    ({"choice": "unknown", "confidence": 1}, 1.0),
+                ):
+                    with self.subTest(raw=raw):
+                        body.return_value = json.dumps({"answers": {"route": raw}}).encode()
+                        answers, _ = router.evaluate_decision(state={}, questions=questions)
+                        self.assertEqual(answers["route"].choice, "unknown")
+                        self.assertEqual(answers["route"].confidence, expected)
+                chat.assert_not_called()
+
+                for bad in (-0.1, 2, 10**400, float("nan"), float("inf"), True, "0.9", "bad"):
+                    with self.subTest(bad=bad):
+                        route = {"choice": "unknown", "confidence": bad}
+                        body.return_value = json.dumps({"answers": {"route": route}}).encode()
+                        with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+                            answers, _ = router.evaluate_decision(state={}, questions=questions)
+                        self.assertIn("reason=invalid_confidence", "\n".join(logs.output))
+                        self.assertEqual(answers["route"].choice, "public_qa")
+                        self.assertIsNone(answers["route"].confidence)
+                        self.assertEqual(answers["route"].protocol, "openai_chat")
+
     def test_chat_decision_invalid_json_falls_back_and_reports_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             reg = self._make_registry(tmp)

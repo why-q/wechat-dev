@@ -70,7 +70,7 @@ WECHAT_FORWARD_TOKEN=<与服务器 RELAY_INGEST_TOKEN 或 RELAY_AUTH_TOKEN 一�
 - **管理后台（`/dashboard/*`，仅 HTTPS + Session Cookie / Basic Auth + 同源 `Origin` 校验）**：
   - `/dashboard/login`、`/dashboard/account/password`：登录会话管理与数据库账号自助改密
   - `/dashboard/librarian`、`/dashboard/media/{attachment_id}`：馆员工作台（紧急置顶、四态工单、部门工单转派及校区标签、48h 图文直复、影子采用、私信纠偏、意见反馈导出 `/dashboard/feedback/export`）与鉴权看图
-  - `/dashboard/admin`、`/dashboard/flow`：管理员总览、运营图表、动态白名单、历史备份/恢复/清空与分诊审计纠偏；流通部及管理员只读实时消息分流航图
+  - `/dashboard/admin`、`/dashboard/flow`：管理员总览、运营图表、动态白名单、历史备份/恢复/清空与分诊审计纠偏。拥有工作台查看权限的馆员和管理员均可查看分流航图。
   - `/dashboard/presets`（含 `/dashboard/admin/learned-rules`）、`/dashboard/admin/users`：`1.*` 模板 AI 双审与自学习词库管理、独立馆员账号与细粒度权限
   - `/dashboard/admin/rag`、`/dashboard/admin/models`：9 页签「知识与规则」动态 Markdown 资产库与热重载、多提供商模型与槽位主备配置
   - `/dashboard/eval`、`/dashboard/admin/monitor`、`/dashboard/admin/logs`：分层评测工作台、内置依赖健康监控（馆员只读可见）、四级结构化运行日志与导出
@@ -78,10 +78,13 @@ WECHAT_FORWARD_TOKEN=<与服务器 RELAY_INGEST_TOKEN 或 RELAY_AUTH_TOKEN 一�
 - **转发与运维接口（`/relay/*`，Bearer Token 鉴权；`GET /healthz` 公开探活）**：
   - `POST /relay/wechat`、`GET /relay/events`、`POST /relay/send-test`
   - `GET /relay/support/{overview,events,batches,feedbacks,cases,replies,triage-runs,allowlist,presets}`
+    - 工单按更新时间和编号倒序返回。读取下一页时保持 `status` 不变，把上页的 `next_cursor` 传给 `cursor`。`next_cursor` 为 `null` 时已到末页。翻页期间更新的工单可能移到前页。
   - `POST /relay/support/{cases,cases/{id}/close,allowlist/remove,allowlist/clear,flush-due,purge-expired}`
   - `POST /relay/articles/ingest`、`GET /relay/articles`
 
 ## 日常运维与测试
+
+读者消息和中继日志默认长期保留。请监测状态目录的磁盘余量和日志大小。中继日志超过 64 MiB 时，在线备份和需要替换日志的恢复会停止。请先停服并离线备份完整状态目录，妥善保管其中的读者数据。
 
 ```bash
 # 重建 0.* 向量索引（自动读取 models.json，也支持 --env-file rag-poc/.env）

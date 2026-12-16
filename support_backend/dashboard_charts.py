@@ -1277,16 +1277,17 @@ def render_admin_overview(
     r_tier2 = _nonneg_int(routing_7d.get("tier2_rag", 0))
     r_tier1 = _nonneg_int(routing_7d.get("tier1_preset", 0))
     r_clarify = _nonneg_int(routing_7d.get("clarify", 0))
+    r_auto_template = _nonneg_int(routing_7d.get("auto_template", 0))
     r_fallback = _nonneg_int(routing_7d.get("staff_fallback", 0))
     r_other = _nonneg_int(routing_7d.get("other", 0))
-    r_sum = r_tier2 + r_tier1 + r_clarify + r_fallback + r_other
+    r_sum = r_tier2 + r_tier1 + r_clarify + r_auto_template + r_fallback + r_other
     r_total = _nonneg_int(routing_7d.get("total", r_sum))
     if r_total == 0 and r_sum > 0:
         r_total = r_sum
     if "auto_rate_pct" in routing_7d:
         auto_rate_pct = min(100.0, _nonneg_float(routing_7d.get("auto_rate_pct", 0.0)))
     elif r_total > 0:
-        auto_rate_pct = min(100.0, ((r_tier2 + r_tier1 + r_clarify) / r_total) * 100.0)
+        auto_rate_pct = min(100.0, ((r_sum - r_fallback) / r_total) * 100.0)
     else:
         auto_rate_pct = 0.0
 
@@ -1492,8 +1493,10 @@ def render_admin_overview(
         ("Tier 2 检索", "c-teal", r_tier2),
         ("Tier 1 预设", "c-green", r_tier1),
         ("单次澄清", "c-ochre", r_clarify),
-        ("馆员兜底", "c-rust", r_fallback),
     ]
+    if r_auto_template > 0:
+        routing_items.append(("超范围模板", "c-ink", r_auto_template))
+    routing_items.append(("馆员兜底", "c-rust", r_fallback))
     if r_other > 0:
         routing_items.append(("其他处理", "c-slate", r_other))
     routing_badge = (
@@ -1501,9 +1504,8 @@ def render_admin_overview(
         if r_total > 0
         else '<span class="badge muted">暂无问答</span>'
     )
-    routing_aria = (
-        f"近7日{_fmt_count(r_total)}条问答分流：Tier 2检索{_fmt_count(r_tier2)}条，"
-        f"Tier 1预设{_fmt_count(r_tier1)}条，单次澄清{_fmt_count(r_clarify)}条，馆员兜底{_fmt_count(r_fallback)}条"
+    routing_aria = f"近7日{_fmt_count(r_total)}条问答分流：" + "，".join(
+        f"{label.replace(' ', '')}{_fmt_count(count)}条" for label, _, count in routing_items
     )
     panel_routing = (
         '<section class="panel panel--span-4" aria-labelledby="routing-title">'

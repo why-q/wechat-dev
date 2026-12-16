@@ -20,9 +20,10 @@ import zipfile
 from fastapi import FastAPI
 
 from relay_receiver import RelayEventStore
-from support_backend.assets_migration import is_category_seeded, migrate_runtime_assets
+from support_backend.assets_migration import EVAL_CASES_FILENAME, is_category_seeded, migrate_runtime_assets
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
+from support_backend.eval_workspace import EvalWorkspace
 from support_backend.filter_rules import FilterRuleCatalog, render_filter_rule_markdown
 from support_backend.filters import FilterDecision
 from support_backend.pipeline import SupportPipeline
@@ -995,6 +996,128 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertEqual(r_del_custom.status_code, 303)
         self.assertIn("result=filter-deleted", r_del_custom.headers["location"])
         self.assertIsNone(self.responder.filter_rule_catalog.get("custom_draft_test"))
+
+    def test_filter_regression_accepts_auto_seeded_runtime_bank(self) -> None:
+        self.assertTrue(is_category_seeded(self.runtime_root, "eval"))
+        self.assertTrue((self.runtime_root / "eval" / EVAL_CASES_FILENAME).is_file())
+        rule_id = "emergency_safety"
+        rule = FilterRuleCatalog.from_dir(self.filters_dir).get(rule_id)
+        rule_path = self.filters_dir / f"{rule_id}.md"
+        rule_path.write_text(render_filter_rule_markdown(rule, enabled=False), encoding="utf-8")
+
+        response = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({"rule_id": rule_id, "action": "toggle"}).encode(),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("result=filter-toggled-on", response.headers["location"])
+        self.assertTrue(self.responder.filter_rule_catalog.get(rule_id).enabled)
+
+    def test_filter_regression_blocks_create_when_initial_eval_seed_is_missing(self) -> None:
+        runtime_root = self.root / "unseeded-runtime"
+        seed_root = self.root / "unavailable-seed-assets"
+        migrate_runtime_assets(
+            runtime_root=runtime_root,
+            seed_assets_dir=seed_root,
+            categories=("eval",),
+        )
+        self.assertFalse(is_category_seeded(runtime_root, "eval"))
+        self.app.state.eval_workspace = EvalWorkspace(
+            static_cases_path=seed_root / "eval" / EVAL_CASES_FILENAME,
+            runtime_dir=runtime_root / "eval",
+            corpus_dir=self.static_corpus_dir,
+            index_dir=self.runtime_index_dir,
+        )
+        markdown = render_filter_rule_markdown(
+            rule_id="custom_emergency", category="emergency", title="紧急求助",
+            reason="emergency_test", exact_tokens=("测试紧急呼叫",),
+        )
+        response = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({"mode": "create", "action": "create", "markdown_content": markdown}).encode(),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("评测题库文件缺失", response.text)
+        self.assertFalse((self.filters_dir / "custom_emergency.md").exists())
+        self.assertEqual(self.responder.filter_reloads, 0)
+
+    def test_filter_regression_blocks_unavailable_runtime_bank(self) -> None:
+        cases_path = self.runtime_root / "eval" / EVAL_CASES_FILENAME
+        rule_id = "emergency_safety"
+        rule = FilterRuleCatalog.from_dir(self.filters_dir).get(rule_id)
+        rule_path = self.filters_dir / f"{rule_id}.md"
+        form = {"rule_id": rule_id, "markdown_content": rule_path.read_text(encoding="utf-8")}
+        disabled_rule = render_filter_rule_markdown(rule, enabled=False).encode()
+        rule_path.write_bytes(disabled_rule)
+
+        cases_path.unlink()
+        migrate_runtime_assets(
+            runtime_root=self.runtime_root,
+            seed_assets_dir=self.seed_assets_dir,
+            categories=("eval",),
+        )
+        self.assertFalse(cases_path.exists())
+
+        for cases, reason in (
+            (None, "评测题库文件缺失"),
+            (b"{broken JSON\n", "评测题库无法读取或格式错误"),
+            (b"", "评测题库没有用例"),
+        ):
+            with self.subTest(reason=reason):
+                if cases is not None:
+                    cases_path.write_bytes(cases)
+                for action in ("validate", "save"):
+                    response = self.client.https_request(
+                        "POST",
+                        "/dashboard/admin/rag/filters/edit",
+                        body=urlencode({**form, "action": action}).encode(),
+                        headers=self.admin_post_headers,
+                    )
+                    self.assertEqual(response.status_code, 422)
+                    self.assertIn(reason, response.text)
+                    self.assertIn('name="skip_regression"', response.text)
+                toggle = self.client.https_request(
+                    "POST",
+                    "/dashboard/admin/rag/filters/edit",
+                    body=urlencode({"rule_id": rule_id, "action": "toggle"}).encode(),
+                    headers=self.admin_post_headers,
+                )
+                self.assertEqual(toggle.status_code, 303)
+                self.assertIn("result=filter-regression-unavailable", toggle.headers["location"])
+                path, query = toggle.headers["location"].split("?", 1)
+                notice = self.client.https_request("GET", path, query=query, headers=self.admin_auth)
+                self.assertEqual(notice.status_code, 200)
+                self.assertIn("评测题库不可用", notice.text)
+                self.assertEqual(rule_path.read_bytes(), disabled_rule)
+                self.assertEqual(self.responder.filter_reloads, 0)
+                if cases is None:
+                    self.assertFalse(cases_path.exists())
+                else:
+                    self.assertEqual(cases_path.read_bytes(), cases)
+
+        save_override = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({**form, "action": "save", "skip_regression": "1"}).encode(),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(save_override.status_code, 303)
+        self.assertIn("result=filter-saved", save_override.headers["location"])
+        self.assertTrue(self.responder.filter_rule_catalog.get(rule_id).enabled)
+        rule_path.write_bytes(disabled_rule)
+        toggle_override = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({"rule_id": rule_id, "action": "toggle", "skip_regression": "1"}).encode(),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(toggle_override.status_code, 303)
+        self.assertIn("result=filter-toggled-on", toggle_override.headers["location"])
+        self.assertTrue(FilterRuleCatalog.from_dir(self.filters_dir).get(rule_id).enabled)
 
     def test_builtin_filter_rule_delete_is_rejected(self) -> None:
         path = self.filters_dir / "emergency_safety.md"

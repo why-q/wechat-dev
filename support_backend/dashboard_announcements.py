@@ -674,6 +674,7 @@ def _render_admin_actions(
     content: str,
     is_pinned: bool,
     active_filter: str,
+    page: int,
     edit_open: bool = False,
     notice: str = "",
     notice_kind: str = "info",
@@ -681,13 +682,16 @@ def _render_admin_actions(
     pin_value = "0" if is_pinned else "1"
     pin_label = "取消置顶" if is_pinned else "置顶公告"
     checked_attr = " checked" if is_pinned else ""
-    safe_filter = escape_html(active_filter)
+    context_inputs = (
+        f'<input type="hidden" name="filter" value="{escape_html(active_filter)}">'
+        f'<input type="hidden" name="page" value="{page}">'
+    )
 
     return (
         '<div class="ann-item-actions">'
         f'<form method="post" action="/dashboard/admin/announcements/{aid}/pin">'
         f'<input type="hidden" name="is_pinned" value="{pin_value}">'
-        f'<input type="hidden" name="filter" value="{safe_filter}">'
+        f'{context_inputs}'
         f'<button class="button button--quiet" type="submit" aria-label="{pin_label}" title="{pin_label}">'
         f'{_UNPIN_ICON if is_pinned else _PIN_ICON_SVG}</button>'
         "</form>"
@@ -696,7 +700,7 @@ def _render_admin_actions(
             "编辑并重发",
             render_notice_html(notice, notice_kind)
             + f'<form class="ann-edit-form" method="post" action="/dashboard/admin/announcements/{aid}/edit">'
-        f'<input type="hidden" name="filter" value="{safe_filter}">'
+        f'{context_inputs}'
         '<label class="ann-field"><span>公告标题</span>'
         f'<input class="form-control" name="title" value="{escape_html(title)}" '
         f'maxlength="{ANNOUNCEMENT_TITLE_MAX_LEN}" required autocomplete="off">'
@@ -725,7 +729,7 @@ def _render_admin_actions(
             "删除",
             f'<form method="post" action="/dashboard/admin/announcements/{aid}/delete">'
         '<input type="hidden" name="confirm" value="yes">'
-        f'<input type="hidden" name="filter" value="{safe_filter}">'
+        f'{context_inputs}'
         '<span class="trash-confirm-label">确认删除此公告？</span>'
         '<button class="button button--danger button--xs" type="submit">确认删除</button>'
         "</form>",
@@ -742,6 +746,7 @@ def _render_announcement_item(
     *,
     is_admin: bool,
     active_filter: str,
+    page: int,
     edit_open: bool = False,
     notice: str = "",
     notice_kind: str = "info",
@@ -782,6 +787,7 @@ def _render_announcement_item(
             content=content,
             is_pinned=is_pinned,
             active_filter=active_filter,
+            page=page,
             edit_open=edit_open,
             notice=notice,
             notice_kind=notice_kind,
@@ -810,6 +816,8 @@ def render_announcements_page(
     counts: Mapping[str, Any] | None = None,
     is_admin: bool = False,
     active_filter: str = "all",
+    page: int = 1,
+    page_count: int = 1,
     notice: str = "",
     notice_kind: str = "info",
     edit_id: int = 0,
@@ -867,6 +875,7 @@ def render_announcements_page(
                 item,
                 is_admin=is_admin,
                 active_filter=filt,
+                page=page,
                 edit_open=is_admin and _safe_announcement_id(item.get("announcement_id", "")) == str(edit_id),
                 notice=notice if is_admin and _safe_announcement_id(item.get("announcement_id", "")) == str(edit_id) else "",
                 notice_kind=notice_kind,
@@ -874,6 +883,21 @@ def render_announcements_page(
             for item in items
         ]
         board_body = f'<ol class="ann-list">{"".join(rendered_items)}</ol>'
+
+    pager = ""
+    if page_count > 1:
+        href_prefix = "/dashboard/announcements?"
+        if filt == "pinned":
+            href_prefix += "filter=pinned&amp;"
+        links = []
+        if page > 1:
+            links.append(f'<a href="{href_prefix}page={page - 1}">上一页</a>')
+        if page < page_count:
+            links.append(f'<a href="{href_prefix}page={page + 1}">下一页</a>')
+        pager = (
+            '<nav class="inbox-paging" aria-label="公告分页">'
+            f'<span class="paging-meta">第 {page} / {page_count} 页</span>{"".join(links)}</nav>'
+        )
 
     board_html = (
         '<section class="panel panel--span-12 ann-board-panel" aria-labelledby="ann-board-title">'
@@ -884,7 +908,7 @@ def render_announcements_page(
         f"{composer_html}"
         "</div>"
         "</div>"
-        f"{board_body}"
+        f"{pager}{board_body}"
         "</section>"
     )
 

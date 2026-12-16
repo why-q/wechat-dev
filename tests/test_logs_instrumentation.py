@@ -1039,7 +1039,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
             asyncio.run(run_scenario())
 
     def test_deliver_staff_reply_correlates_seq_and_case_id_across_all_outcomes(self) -> None:
-        """`deliver_staff_reply` must never map inbox `event_seq` into `case_id` across sent/rejected/failed paths."""
+        """`deliver_staff_reply` keeps inbox `event_seq` separate from `case_id` on every send outcome."""
         with tempfile.TemporaryDirectory() as tmpdir:
             store = SupportStore(Path(tmpdir) / "support.db")
             try:
@@ -1053,8 +1053,11 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                         {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 15, "mode": "direct_https"},
                     ]
                 )
+                pre_send_statuses: list[str] = []
+                reply_statuses: dict[str, str] = {}
 
                 def fake_send(to_user: str, text: str) -> dict[str, object]:
+                    pre_send_statuses.append(store.list_outbound_replies(limit=1)[0]["status"])
                     nxt = next(outcomes)
                     if isinstance(nxt, BaseException):
                         raise nxt
@@ -1085,6 +1088,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                         content="unlinked exception",
                         operator_username="lib_a",
                     )
+                    reply_statuses["exc"] = r_exc["status"]
                     r_unavail = await no_client_pipeline.deliver_staff_reply(
                         account_id="gh_lib",
                         reader_id="o_inbox_reader_1",
@@ -1100,6 +1104,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                         operator_username="lib_b",
                         seq=42,
                         case_id=7,
+                        expected_department="circulation",
                     )
                     r_case = await pipeline.deliver_staff_reply(
                         account_id="gh_lib",
@@ -1119,8 +1124,23 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                     }
 
                 reply_ids = asyncio.run(run_all())
+                self.assertEqual(pre_send_statuses, ["sending"] * 5)
+                self.assertEqual(reply_statuses["exc"], "unknown")
 
-                # All 4 unlinked inbox replies correlate under seq=42 with case_id=None and trace_id="seq:42".
+                self.assertEqual(
+                    store._conn.execute(
+                        "SELECT status FROM outbound_replies WHERE reply_id = ?", (reply_ids["exc"],)
+                    ).fetchone()["status"],
+                    "unknown",
+                )
+                linked_outbox = store._conn.execute(
+                    "SELECT outbox_event_seq, outbox_case_id, outbox_expected_department, "
+                    "operator_username, outbox_clear_ignored_seq FROM outbound_replies WHERE reply_id = ?",
+                    (reply_ids["linked"],),
+                ).fetchone()
+                self.assertEqual(tuple(linked_outbox), (42, 7, "circulation", "lib_b", 42))
+
+                # All unlinked inbox replies correlate under seq=42 with case_id=None and trace_id="seq:42".
                 for key, expected_event in (
                     ("sent", "outbound.sent"),
                     ("rejected", "outbound.rejected"),

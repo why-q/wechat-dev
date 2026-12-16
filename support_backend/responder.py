@@ -43,7 +43,13 @@ from .learned_rules import (
     validate_exact_candidate,
 )
 from .llm_client import UnifiedModelRouter
-from .model_config import PROTOCOL_SYSTEMONE, SLOT_PRESET_WORKFLOW, SLOT_TIER1_DECISION
+from .model_config import (
+    PROTOCOL_OPENAI_CHAT,
+    PROTOCOL_OPENAI_RESPONSES,
+    PROTOCOL_SYSTEMONE,
+    SLOT_PRESET_WORKFLOW,
+    SLOT_TIER1_DECISION,
+)
 from .policies import PolicyCatalog
 from .preset_workflow import make_preset_llm_fn, maybe_scan_preset_draft
 from .presets import PresetCatalog, normalize_alias_text
@@ -530,8 +536,15 @@ class SupportResponder:
         return None
 
     @staticmethod
-    def _route_conf_ok(conf: float | None, threshold: float) -> bool:
-        return conf is None or float(conf) >= float(threshold)
+    def _route_conf_ok(conf: float | None, threshold: float, protocol: str) -> bool:
+        if conf is None:
+            return protocol in (PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES)
+        return (
+            isinstance(conf, (int, float))
+            and not isinstance(conf, bool)
+            and 0.0 <= conf <= 1.0
+            and conf >= threshold
+        )
 
     def _fallback_plan(
         self,
@@ -758,6 +771,7 @@ class SupportResponder:
         decision_duration_ms: int | None = None
         case_relation = ""
         case_relation_confidence: float | None = None
+        rel_conf_ok = False
         campus_choice = "none"
         campus_confidence = None
         pending = None
@@ -797,30 +811,29 @@ class SupportResponder:
                 decision_confidence = preset_ans.confidence if preset_ans else None
                 location = answers.get("campus")
                 if (location and decision_route != "error" and location.choice
-                        and self._route_conf_ok(location.confidence, self.case_relation_min_confidence)):
+                        and self._route_conf_ok(location.confidence, self.case_relation_min_confidence, decision_protocol)):
                     campus_choice = location.choice
                     campus_confidence = location.confidence
                 if case_rel_ans is not None and isinstance(case_rel_ans.choice, str) and case_rel_ans.choice.strip():
                     case_relation = case_rel_ans.choice.strip()
                     case_relation_confidence = case_rel_ans.confidence
+                    rel_conf_ok = self._route_conf_ok(
+                        case_relation_confidence, self.case_relation_min_confidence, decision_protocol,
+                    )
 
-                decided_rel_conf_ok = (
-                    case_relation_confidence is None
-                    or case_relation_confidence >= self.case_relation_min_confidence
-                )
                 if decision_route == "emergency":
                     dest = "紧急求助"
                 elif (
                     active_case is not None
                     and case_relation == "same_case_ack"
-                    and decided_rel_conf_ok
+                    and rel_conf_ok
                     and active_status in ("open", "replied", "closed")
                 ):
                     dest = "工单致谢结案"
                 elif (
                     active_case is not None
                     and case_relation == "same_case_followup"
-                    and decided_rel_conf_ok
+                    and rel_conf_ok
                 ):
                     dest = "工单追问跟进"
                 elif decision_route == "staff_action":
@@ -931,15 +944,16 @@ class SupportResponder:
         ):
             case_relation = "new_topic"
             case_relation_confidence = None
+            rel_conf_ok = True
 
         effective_route_conf = route_confidence if route_confidence is not None else decision_confidence
 
         if decision_route == "emergency":
-            if not self._route_conf_ok(route_confidence, self.route_emergency_min_confidence):
+            if not self._route_conf_ok(route_confidence, self.route_emergency_min_confidence, decision_protocol):
                 log_warning(
                     "responder",
                     "tier1b.low_confidence_degraded",
-                    f"Tier 1b 紧急路由置信度过低（{route_confidence:.3f} < {self.route_emergency_min_confidence:.2f}），降级普通人工待办（batch #{batch_id}）",
+                    f"Tier 1b 紧急路由置信度未通过门控（{route_confidence!r}），降级普通人工待办（batch #{batch_id}）",
                     flow_stage="Tier 1b 低置信度 → 降级人工待办",
                     seq=source_seq,
                     batch_id=batch_id,
@@ -993,10 +1007,6 @@ class SupportResponder:
                 decision_has_active_case=(active_case is not None),
             )
 
-        rel_conf_ok = (
-            case_relation_confidence is None
-            or case_relation_confidence >= self.case_relation_min_confidence
-        )
         changed_topic = case_relation == "new_topic" and rel_conf_ok
         campus = campus_choice if campus_choice in ("sangpushan", "east_coast") else None
         if pending and not changed_topic and (campus or campus_choice == "partial"):
@@ -1176,7 +1186,7 @@ class SupportResponder:
             )
 
         if decision_route == "feedback":
-            if self._route_conf_ok(route_confidence, self.route_feedback_min_confidence):
+            if self._route_conf_ok(route_confidence, self.route_feedback_min_confidence, decision_protocol):
                 log_info(
                     "responder",
                     "triage.routed",
@@ -1205,7 +1215,7 @@ class SupportResponder:
             log_warning(
                 "responder",
                 "tier1b.low_confidence_degraded",
-                f"Tier 1b 意见反馈置信度不足（{route_confidence:.3f} < {self.route_feedback_min_confidence:.2f}），降级 Tier 2（batch #{batch_id}）",
+                f"Tier 1b 意见反馈置信度未通过门控（{route_confidence!r}），降级 Tier 2（batch #{batch_id}）",
                 flow_stage="Tier 1b 低置信度 → 降级 Tier 2",
                 seq=source_seq,
                 batch_id=batch_id,
@@ -1219,7 +1229,7 @@ class SupportResponder:
             )
 
         if decision_route == "greeting":
-            if self._route_conf_ok(route_confidence, self.route_direct_min_confidence):
+            if self._route_conf_ok(route_confidence, self.route_direct_min_confidence, decision_protocol):
                 log_info(
                     "responder",
                     "triage.routed",
@@ -1248,7 +1258,7 @@ class SupportResponder:
             log_warning(
                 "responder",
                 "tier1b.low_confidence_degraded",
-                f"Tier 1b 问候路由置信度不足（{route_confidence:.3f} < {self.route_direct_min_confidence:.2f}），降级 Tier 2（batch #{batch_id}）",
+                f"Tier 1b 问候路由置信度未通过门控（{route_confidence!r}），降级 Tier 2（batch #{batch_id}）",
                 flow_stage="Tier 1b 低置信度 → 降级 Tier 2",
                 seq=source_seq,
                 batch_id=batch_id,
@@ -1262,7 +1272,7 @@ class SupportResponder:
             )
 
         if decision_route == "vague_complaint":
-            if self._route_conf_ok(route_confidence, self.route_direct_min_confidence):
+            if self._route_conf_ok(route_confidence, self.route_direct_min_confidence, decision_protocol):
                 log_info(
                     "responder",
                     "triage.routed",
@@ -1291,7 +1301,7 @@ class SupportResponder:
             log_warning(
                 "responder",
                 "tier1b.low_confidence_degraded",
-                f"Tier 1b 模糊抱怨置信度不足（{route_confidence:.3f} < {self.route_direct_min_confidence:.2f}），降级 Tier 2（batch #{batch_id}）",
+                f"Tier 1b 模糊抱怨置信度未通过门控（{route_confidence!r}），降级 Tier 2（batch #{batch_id}）",
                 flow_stage="Tier 1b 低置信度 → 降级 Tier 2",
                 seq=source_seq,
                 batch_id=batch_id,
@@ -1305,7 +1315,7 @@ class SupportResponder:
             )
 
         if decision_route == "unknown":
-            if self._route_conf_ok(route_confidence, self.route_direct_min_confidence):
+            if self._route_conf_ok(route_confidence, self.route_direct_min_confidence, decision_protocol):
                 log_info(
                     "responder",
                     "triage.routed",
@@ -1334,7 +1344,7 @@ class SupportResponder:
             log_warning(
                 "responder",
                 "tier1b.low_confidence_degraded",
-                f"Tier 1b 超范围置信度不足（{route_confidence:.3f} < {self.route_direct_min_confidence:.2f}），降级 Tier 2（batch #{batch_id}）",
+                f"Tier 1b 超范围置信度未通过门控（{route_confidence!r}），降级 Tier 2（batch #{batch_id}）",
                 flow_stage="Tier 1b 低置信度 → 降级 Tier 2",
                 seq=source_seq,
                 batch_id=batch_id,
@@ -1348,11 +1358,11 @@ class SupportResponder:
             )
 
         if decision_route == "clarify":
-            if not self._route_conf_ok(route_confidence, self.route_clarify_min_confidence):
+            if not self._route_conf_ok(route_confidence, self.route_clarify_min_confidence, decision_protocol):
                 log_warning(
                     "responder",
                     "tier1b.low_confidence_degraded",
-                    f"Tier 1b 澄清路由置信度不足（{route_confidence:.3f} < {self.route_clarify_min_confidence:.2f}），降级人工待办（batch #{batch_id}）",
+                    f"Tier 1b 澄清路由置信度未通过门控（{route_confidence!r}），降级人工待办（batch #{batch_id}）",
                     flow_stage="Tier 1b 低置信度 → 降级人工待办",
                     seq=source_seq,
                     batch_id=batch_id,
@@ -1465,10 +1475,8 @@ class SupportResponder:
 
         if decision_route == "public_qa" and decision_preset_id and decision_preset_id != "none":
             chosen_preset = preset_catalog.get_by_id(decision_preset_id)
-            route_ok = self._route_conf_ok(route_confidence, self.route_preset_min_confidence)
-            confidence_ok = (
-                decision_confidence is None or decision_confidence >= self.preset_min_confidence
-            )
+            route_ok = self._route_conf_ok(route_confidence, self.route_preset_min_confidence, decision_protocol)
+            confidence_ok = self._route_conf_ok(decision_confidence, self.preset_min_confidence, decision_protocol)
             if chosen_preset is not None and route_ok and confidence_ok:
                 log_info(
                     "responder",
@@ -1924,6 +1932,7 @@ class SupportResponder:
         if current_batch is not None and current_batch.route_stage == "staff_case_appended":
             return
         source_event_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
+        expected_maintenance_epoch = self.store.maintenance_epoch
         if plan is None:
             if outcome.route_stage != "ready_for_triage":
                 return
@@ -2177,8 +2186,43 @@ class SupportResponder:
             if reopened_existing and plan.create_staff_todo and plan.stage_path != "reopened_closed_case_followup"
             else plan.stage_path
         )
+        trigger_ref_id = (
+            created_feedback_id
+            if created_feedback_id is not None
+            else (created_case_id if created_case_id is not None else batch_id)
+        )
+        delivery_trigger_kind = "staff_case_reopened" if reopened_existing else plan.trigger_kind
 
-        await asyncio.to_thread(
+        # Do not persist a send intent when current routing would produce only a shadow.
+        delivery_pipeline = getattr(deliver_reply_fn, "__self__", None)
+        shadow_reason_fn = getattr(delivery_pipeline, "auto_reply_shadow_reason", None)
+        outbound = None
+        if outbound_reply and reader_id and callable(shadow_reason_fn):
+            shadow_reason = await shadow_reason_fn(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_kind=delivery_trigger_kind,
+            )
+            if shadow_reason is None:
+                outbound = (delivery_trigger_kind, trigger_ref_id, source_event_seq)
+
+        latest_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
+        if (
+            latest_batch is not None
+            and latest_batch.route_stage == "staff_case_appended"
+            and not (
+                reopened_existing
+                and created_case_id is not None
+                and latest_batch.staff_case_id == created_case_id
+            )
+        ):
+            return
+        if await asyncio.to_thread(
+            self.store.has_open_explicit_handoff, account_id, reader_id
+        ):
+            return
+
+        run_id = await asyncio.to_thread(
             self.store.record_triage_run,
             batch_id=batch_id,
             account_id=account_id,
@@ -2196,7 +2240,11 @@ class SupportResponder:
             reply_preview=outbound_reply,
             staff_case_id=created_case_id,
             learned_rule_id=plan.learned_rule_id,
+            outbound=outbound,
+            expected_maintenance_epoch=expected_maintenance_epoch,
         )
+        if run_id == 0:
+            return
 
         if plan.learned_rule_id is not None:
             try:
@@ -2229,15 +2277,10 @@ class SupportResponder:
         )
 
         if outbound_reply and reader_id:
-            trigger_ref_id = (
-                created_feedback_id
-                if created_feedback_id is not None
-                else (created_case_id if created_case_id is not None else batch_id)
-            )
             deliver_kwargs: dict[str, Any] = {
                 "account_id": account_id,
                 "reader_id": reader_id,
-                "trigger_kind": "staff_case_reopened" if reopened_existing else plan.trigger_kind,
+                "trigger_kind": delivery_trigger_kind,
                 "trigger_ref_id": trigger_ref_id,
                 "content": outbound_reply,
             }
@@ -2251,6 +2294,8 @@ class SupportResponder:
                 deliver_kwargs["case_id"] = created_case_id
             if "seq" in deliver_params:
                 deliver_kwargs["seq"] = source_event_seq
+            if outbound is not None and "outbox_run_id" in deliver_params:
+                deliver_kwargs["outbox_run_id"] = run_id
             latest_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
             if (
                 latest_batch is not None

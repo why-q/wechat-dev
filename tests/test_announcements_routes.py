@@ -7,6 +7,7 @@ import base64
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -280,6 +281,70 @@ class AnnouncementsRoutesTests(unittest.TestCase):
                 self._post_form(suffix, payload, auth_headers=self.lib_headers).status_code,
                 403,
             )
+
+    def test_admin_can_manage_announcements_beyond_first_page(self) -> None:
+        oldest = self.store.create_announcement(
+            title="最早的测试公告", content="分页回归", author_username="admin", now_epoch=1,
+        )
+        aid = oldest["announcement_id"]
+        for index in range(200):
+            self.store.create_announcement(
+                title=f"置顶测试公告 {index + 1}", content="分页回归",
+                author_username="admin", is_pinned=True, now_epoch=index + 2,
+            )
+
+        board = "/dashboard/announcements"
+        action_path = f"/dashboard/admin/announcements/{aid}"
+
+        def get(target: str) -> str:
+            response = self.client.request("GET", target, headers=self.admin_headers)
+            self.assertEqual(response.status_code, 200)
+            return response.text
+
+        def submit(doc: str, action: str, **fields: str) -> str:
+            form = re.search(rf'<form\b[^>]*action="({action_path}/{action})"[^>]*>(.*?)</form>', doc)
+            self.assertIsNotNone(form, action)
+            path, body = form.groups()
+            hidden = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', body))
+            response = self._post_form(path, {**hidden, **fields}, auth_headers=self.admin_headers)
+            self.assertEqual(response.status_code, 303)
+            return response.headers["location"]
+
+        first = get(board)
+        second_url = f"{board}?page=2"
+        self.assertIn(f'href="{second_url}">下一页</a>', first)
+        self.assertNotIn(f'id="announcement-{aid}"', first)
+        self.assertNotIn("公告分页", get(f"{board}?filter=pinned&page=2"))
+        self.assertIn(f'href="{second_url}">下一页</a>', get(f"{board}?page=-4"))
+
+        second = get(second_url)
+        self.assertIn("第 2 / 2 页", second)
+        self.assertIn(f'href="{board}?page=1">上一页</a>', second)
+        self.assertIn("最早的测试公告", second)
+        self.assertIn("最早的测试公告", get(f"{board}?page=999999999999999999999999999"))
+
+        invalid_url = submit(second, "edit", title="", content="分页回归", submit_action="save")
+        invalid = get(invalid_url)
+        self.assertIn("第 2 / 2 页", invalid)
+        self.assertRegex(invalid, rf'<dialog\b[^>]*id="announcement-edit-{aid}"[^>]* data-auto-open>')
+        saved = get(submit(invalid, "edit", title="已修改的测试公告", content="分页回归", submit_action="save"))
+        self.assertIn("已修改的测试公告", saved)
+        self.assertIn("第 2 / 2 页", saved)
+
+        pinned = get(submit(saved, "pin"))
+        self.assertIn("第 2 / 2 页", pinned)
+        self.assertNotIn("已修改的测试公告", pinned)
+        pinned_first = get(f"{board}?filter=pinned")
+        self.assertIn("已修改的测试公告", pinned_first)
+        self.assertIn(f'href="{board}?filter=pinned&amp;page=2">下一页</a>', pinned_first)
+        self.assertIn("置顶测试公告 1", get(f"{board}?filter=pinned&page=2"))
+
+        get(submit(pinned_first, "pin"))
+        remaining = get(submit(get(second_url), "delete"))
+        self.assertNotIn("公告分页", remaining)
+        self.assertNotIn("已修改的测试公告", remaining)
+        self.assertIn("置顶测试公告 200", remaining)
+        self.assertIsNone(self.store.get_announcement(aid))
 
     def test_login_cookie_auto_opens_modal_once_for_librarian_only(self) -> None:
         # 1. Librarian login with 0 announcements sets cookie, landing page clears it with data-auto-open="0"

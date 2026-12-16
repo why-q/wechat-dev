@@ -930,27 +930,31 @@ def build_flow_feed_payload(raw_data: Mapping[str, Any]) -> dict[str, Any]:
         for item in (raw_items if isinstance(raw_items, Sequence) else ())
         if isinstance(item, Mapping)
     ]
-    filter_counts = raw_data.get("filter_counts_7d")
-    stage_counts = raw_data.get("stage_counts_7d")
-    counts = compute_corridor_counts(
-        filter_counts if isinstance(filter_counts, Mapping) else {},
-        stage_counts if isinstance(stage_counts, Mapping) else {},
-    )
     active_raw = raw_data.get("active_batches")
     active = active_raw if isinstance(active_raw, Mapping) else {}
-    return {
+    has_more = bool(raw_data.get("has_more"))
+    payload = {
         "snapshot_at_utc8": str(raw_data.get("snapshot_at_utc8") or ""),
         "latest_seq": max(0, int(raw_data.get("latest_seq") or 0)),
         "latest_run_id": max(0, int(raw_data.get("latest_run_id") or 0)),
+        "has_more": has_more,
+        "next_page_after_seq": int(raw_data["next_page_after_seq"]) if has_more else None,
         "active_batches": {
             "open": max(0, int(active.get("open") or 0)),
             "processing": max(0, int(active.get("processing") or 0)),
             "queued": max(0, int(active.get("queued") or 0)),
             "active_total": max(0, int(active.get("active_total") or 0)),
         },
-        "counts": counts,
         "items": flights,
     }
+    filter_counts = raw_data.get("filter_counts_7d")
+    stage_counts = raw_data.get("stage_counts_7d")
+    if isinstance(filter_counts, Mapping) or isinstance(stage_counts, Mapping):
+        payload["counts"] = compute_corridor_counts(
+            filter_counts if isinstance(filter_counts, Mapping) else {},
+            stage_counts if isinstance(stage_counts, Mapping) else {},
+        )
+    return payload
 
 
 def _edge_stroke_width(count: int, max_count: int, *, is_trunk: bool = False) -> float:
@@ -2209,7 +2213,7 @@ FLOW_SCRIPT: Final[str] = (
     "var activeFlights=[];"
     "var pulses=[];"
     "var liveOn=true,inFlightPoll=false,selectedNode='',selectedSeq=null,currentDetailItem=null;"
-    "var polls=0;"
+    "var polls=0,nextPageQuery='';"
     "var speedMult=readSavedSpeed(),lastTickNow=0;"
     "var pathCache=Object.create(null),nodePos=Object.create(null),edgeMeta=Object.create(null);"
     "[].slice.call(svg.querySelectorAll('.flow-corridor')).forEach(function(g){"
@@ -2236,9 +2240,13 @@ FLOW_SCRIPT: Final[str] = (
     "function upsertFlight(item){"
     "if(!item||!item.seq)return;"
     "var k=String(item.seq);"
-    "var existed=!!flightsBySeq[k];"
+    "if(!flightsBySeq[k]){"
+    "var i=0;while(i<flightOrder.length&&flightOrder[i]>item.seq)i++;"
+    "if(i>=40)return;"
+    "flightOrder.splice(i,0,item.seq);"
+    "if(flightOrder.length>40)delete flightsBySeq[String(flightOrder.pop())];"
+    "}"
     "flightsBySeq[k]=item;"
-    "if(!existed){flightOrder.unshift(item.seq);if(flightOrder.length>40){var drop=flightOrder.pop();delete flightsBySeq[String(drop)];}}"
     "}"
     "(seed.items||[]).forEach(function(it){if(it&&it.seq){flightsBySeq[String(it.seq)]=it;flightOrder.push(it.seq);}});"
     "if(flightOrder.length){selectedSeq=flightOrder[0];currentDetailItem=flightsBySeq[String(flightOrder[0])]||null;}"
@@ -2618,28 +2626,11 @@ FLOW_SCRIPT: Final[str] = (
     "simTimers.push(setTimeout(function(){launchFlight(it,{quiet:false});},idx*gap));"
     "});"
     "}"
-    "function pollFeed(){"
-    "if(!liveOn||inFlightPoll||document.hidden||!document.getElementById('flow-radar-panel'))return;"
-    "inFlightPoll=true;"
-    # Outbound rows can change without advancing either feed cursor.
-    "var refreshOutbound=++polls%4===0||flightOrder.some(function(seq,idx){"
-    "if(idx>=20)return false;"
-    "var status=flightsBySeq[String(seq)].outbound_status;return status==='pending'||status==='sending';"
-    "});"
-    "var url=feedUrl+'?limit=20';"
-    "if(!refreshOutbound)url+='&after_seq='+encodeURIComponent(String(latestSeq))+'&after_run_id='+encodeURIComponent(String(latestRunId));"
-    "fetch(url,{credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}})"
-    ".then(function(r){if(!r.ok)throw new Error('http '+r.status);return r.json();})"
-    ".then(function(data){"
-    "inFlightPoll=false;"
-    "if(!data)return;"
-    "if(Number(data.latest_seq||0)>latestSeq)latestSeq=Number(data.latest_seq);"
-    "if(Number(data.latest_run_id||0)>latestRunId)latestRunId=Number(data.latest_run_id);"
-    "updateCountsUI(data.counts,data.active_batches);"
-    "var arrived=data.items||[];"
-    "if(refreshOutbound&&arrived.length){"
+    "function applyArrivals(items,delay,refreshHistory){"
     "var outboundChanged=false;"
-    "arrived=arrived.reverse().filter(function(it){"
+    "if(refreshHistory)items.reverse();"
+    "var arrived=items.filter(function(it){"
+    "if(refreshHistory&&(it.seq>latestSeq||Number(it.run_id||0)>latestRunId))return false;"
     "var prev=flightsBySeq[String(it.seq)];"
     "if(!prev||prev.run_id!==it.run_id||prev.stage_label!==it.stage_label||prev.gate_id!==it.gate_id)return true;"
     "if(prev.outbound_status!==it.outbound_status){"
@@ -2648,22 +2639,55 @@ FLOW_SCRIPT: Final[str] = (
     "}"
     "return false;"
     "});"
-    "if(outboundChanged&&!arrived.length)renderStrip();"
-    "}"
     "if(arrived.length){"
     "var gap=Math.max(160,Math.round(380/speedMult));"
     "arrived.forEach(function(it,idx){"
     "upsertFlight(it);"
-    "setTimeout(function(){launchFlight(it,{focus:idx===arrived.length-1});},idx*gap);"
+    "setTimeout(function(){"
+    "if(document.getElementById('flow-radar-panel')===panel)launchFlight(flightsBySeq[String(it.seq)]||it,{focus:idx===arrived.length-1});"
+    "},delay);"
+    "delay+=gap;"
     "});"
-    "renderStrip();"
+    "}"
+    "if(outboundChanged||arrived.length)renderStrip();"
+    "return delay;"
+    "}"
+    "function canPoll(){return liveOn&&!document.hidden&&document.getElementById('flow-radar-panel')===panel;}"
+    "async function fetchFeed(query){"
+    "var res=await fetch(feedUrl+'?limit=20'+query,{credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}});"
+    "if(!res.ok)throw new Error('http '+res.status);"
+    "return res.json();"
+    "}"
+    "async function pollFeed(){"
+    "if(inFlightPoll||!canPoll())return;"
+    "inFlightPoll=true;"
+    "try{"
+    "var after='&after_seq='+latestSeq+'&after_run_id='+latestRunId;"
+    "var data,delay=0;"
+    "do{"
+    "data=await fetchFeed(after+nextPageQuery);"
+    "if(!canPoll())return;"
+    "updateCountsUI(data.counts,data.active_batches);"
+    "delay=applyArrivals(data.items||[],delay);"
+    "nextPageQuery=data.has_more?'&through_seq='+data.latest_seq+'&through_run_id='+data.latest_run_id+'&page_after_seq='+data.next_page_after_seq:'';"
+    "}while(nextPageQuery);"
+    "latestSeq=Math.max(latestSeq,Number(data.latest_seq||0));"
+    "latestRunId=Math.max(latestRunId,Number(data.latest_run_id||0));"
+    # Outbound rows can change without advancing either feed cursor.
+    "var refreshCounts=++polls%4===0;"
+    "if(refreshCounts||flightOrder.some(function(seq,idx){"
+    "if(idx>=20)return false;"
+    "var status=flightsBySeq[String(seq)].outbound_status;return status==='pending'||status==='sending';"
+    "})){"
+    "data=await fetchFeed(refreshCounts?'':'&include_counts=0');"
+    "if(!canPoll())return;"
+    "updateCountsUI(data.counts,data.active_batches);"
+    "applyArrivals(data.items||[],delay,true);"
     "}"
     "var ts=data.snapshot_at_utc8?String(data.snapshot_at_utc8).slice(-8):'实时';"
     "setLiveState('live','实时追踪 · '+ts);"
-    "}).catch(function(){"
-    "inFlightPoll=false;"
-    "setLiveState('error','轮询异常，稍后重试');"
-    "});"
+    "}catch(e){if(canPoll())setLiveState('error','轮询异常，稍后重试');}"
+    "finally{inFlightPoll=false;}"
     "}"
     "if(speedGroup){"
     "[].slice.call(speedGroup.querySelectorAll('.flow-speed-btn')).forEach(function(btn){"

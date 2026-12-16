@@ -92,6 +92,7 @@ _ABSTAIN_REASON_LABELS: dict[str, str] = {
 }
 
 _CASE_ID_PREFIX_RE = re.compile(r"^([A-Za-z0-9_.-]+)")
+_MSG_TYPE_LABELS = {"text": "text · 文本消息", "event": "event · 微信事件"}
 
 
 EVAL_EXTRA_CSS: str = """
@@ -2232,6 +2233,8 @@ def _render_cases_tab(
         pf_cat = "answer"
     pf_intent = str(pf.get("intent_group") or "").strip()
     pf_question = str(pf.get("question") or "").strip()
+    pf_msg_type = str(pf.get("msg_type") or "text").strip()
+    pf_event = str(pf.get("event") or "").strip()
     pf_action = str(pf.get("expected_action") or "answer").strip()
     if pf_action not in VALID_ACTIONS:
         pf_action = "answer"
@@ -2284,6 +2287,10 @@ def _render_cases_tab(
         f'<option value="{_esc(r)}"{" selected" if pf_abstain == r else ""}>{_esc(_ABSTAIN_REASON_LABELS.get(r, r))}</option>'
         for r in ("", "corpus_gap", "permanent_abstain")
     )
+    editor_msg_type_opts = "".join(
+        f'<option value="{_esc(t)}"{" selected" if pf_msg_type == t else ""}>{_esc(_MSG_TYPE_LABELS.get(t, t))}</option>'
+        for t in dict.fromkeys((*_MSG_TYPE_LABELS, pf_msg_type))
+    )
 
     editor_form = (
         _render_notice(form_error, "error")
@@ -2311,8 +2318,15 @@ def _render_cases_tab(
         f'<option value="true"{" selected" if pf_todo == "true" else ""}>是 (true)</option>'
         "</select></label>"
         "</div>"
-        '<label class="eval-field">测试问题正文 (question)*'
-        f'<textarea class="form-control" name="question" rows="2" required placeholder="输入脱敏后的读者提问文本">{_esc(pf_question)}</textarea>'
+        '<div class="eval-form-grid">'
+        '<label class="eval-field">消息类型 (msg_type)'
+        f'<select class="form-control" id="eval-case-msg-type" name="msg_type">{editor_msg_type_opts}</select></label>'
+        '<label class="eval-field">事件类型 (event)'
+        f'<input class="form-control" name="event" value="{_esc(pf_event)}" placeholder="如 VIEW / CLICK / subscribe">'
+        '</label></div>'
+        '<label class="eval-field">测试问题正文（文本消息必填）'
+        f'<textarea class="form-control" name="question" rows="2"{" required" if pf_msg_type == "text" else ""} '
+        f'placeholder="输入脱敏后的读者提问文本">{_esc(pf_question)}</textarea>'
         "</label>"
         '<div class="eval-form-grid">'
         '<label class="eval-field">允许预设模板 ID（逗号分隔 expected_preset_ids）'
@@ -2353,10 +2367,10 @@ def _render_cases_tab(
         f'<option value="active_staff_case"{" selected" if pf_fkind == "active_staff_case" else ""}>active_staff_case · 活跃工单续接</option>'
         "</select></label>"
         '<label class="eval-field">首轮原问题 (original_question)'
-        f'<input class="form-control" name="original_question" value="{_esc(pf_forig)}" placeholder="澄清夹具首轮问题，如 预约">'
+        f'<textarea class="form-control" name="original_question" rows="2" placeholder="澄清夹具首轮问题，如 预约">{_esc(pf_forig)}</textarea>'
         "</label>"
         '<label class="eval-field">系统追问语 (clarify_prompt)'
-        f'<input class="form-control" name="clarify_prompt" value="{_esc(pf_fclarify)}" placeholder="澄清夹具系统追问文本">'
+        f'<textarea class="form-control" name="clarify_prompt" rows="2" placeholder="澄清夹具系统追问文本">{_esc(pf_fclarify)}</textarea>'
         "</label>"
         '<label class="eval-field">工单状态 (case_status)'
         '<select class="form-control" name="case_status">'
@@ -2364,10 +2378,10 @@ def _render_cases_tab(
         f'<option value="open"{" selected" if pf_fcstatus == "open" else ""}>open（待处理）</option>'
         "</select></label>"
         '<label class="eval-field">工单摘要 (case_summary)'
-        f'<input class="form-control" name="case_summary" value="{_esc(pf_fcsummary)}" placeholder="活跃工单主题摘要">'
+        f'<textarea class="form-control" name="case_summary" rows="2" placeholder="活跃工单主题摘要">{_esc(pf_fcsummary)}</textarea>'
         "</label>"
         '<label class="eval-field">最近馆员回复 (last_staff_reply)'
-        f'<input class="form-control" name="last_staff_reply" value="{_esc(pf_fstaff)}" placeholder="用于 active_staff_case 上下文">'
+        f'<textarea class="form-control" name="last_staff_reply" rows="2" placeholder="用于 active_staff_case 上下文">{_esc(pf_fstaff)}</textarea>'
         "</label>"
         "</div>"
         "</fieldset>"

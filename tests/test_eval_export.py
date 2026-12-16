@@ -592,6 +592,38 @@ class ExportEvalCandidatesTests(unittest.TestCase):
         self.assertEqual(parsed["exported_count"], 0)
         self.assertEqual(stat.S_IMODE(out_cli.stat().st_mode), 0o600)
 
+    def test_min_confidence_range_validation(self) -> None:
+        db_path = self._create_full_db()
+        self._seed_sample_db(db_path)
+
+        for threshold in (-0.01, 1.01, float("nan"), float("-inf"), float("inf")):
+            with self.subTest(threshold=threshold), self.assertRaisesRegex(
+                ValueError, "between 0 and 1"
+            ):
+                export_eval_candidates(
+                    db_path=db_path,
+                    out_path=self.tmp_dir / "invalid-threshold.jsonl",
+                    min_confidence_threshold=threshold,
+                    now_epoch=self.now_epoch,
+                )
+
+        exported_questions: dict[float, set[str]] = {}
+        for threshold in (0.0, 1.0):
+            out_path = self.tmp_dir / f"threshold-{threshold}.jsonl"
+            export_eval_candidates(
+                db_path=db_path,
+                out_path=out_path,
+                min_confidence_threshold=threshold,
+                now_epoch=self.now_epoch,
+            )
+            exported_questions[threshold] = {
+                json.loads(line)["question"]
+                for line in out_path.read_text(encoding="utf-8").splitlines()
+            }
+
+        self.assertNotIn("开馆时间几点", exported_questions[0.0])
+        self.assertIn("开馆时间几点", exported_questions[1.0])
+
     def test_all_six_candidate_stage_paths_and_suggested_actions(self) -> None:
         db_path = self._create_full_db()
         conn = sqlite3.connect(db_path)

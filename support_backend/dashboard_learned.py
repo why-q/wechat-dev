@@ -56,6 +56,7 @@ LEARNED_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "conflict": ("保存失败：该表达或正则已绑定到其他模板，请先停用冲突规则或修改表达。", "error"),
     "missing-preset": ("操作失败：目标固定模板不存在或已下线，请重新选择有效模板。", "error"),
     "not-found": ("未找到对应的学习规则。", "error"),
+    "private-pattern": ("保存失败：检测到疑似私人身份信息，不能写入学习规则。", "error"),
     "invalid": ("操作失败：请检查词条长度、模板内容或正则格式（正则须以 ^ 开头、$ 结尾且禁止 .*）。", "error"),
 }
 

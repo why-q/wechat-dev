@@ -1,0 +1,219 @@
+"""Recovery for triage replies committed before a process exit."""
+
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from support_backend import PresetCatalog, SupportPipeline, SupportResponder, SupportStore
+from support_backend.filters import classify_message
+from support_backend.responder import TriagePlan
+
+
+class TriageOutboxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_reply_respects_last_slot_and_expiry(self):
+        now = 1_800_000_000.0
+        with TemporaryDirectory() as folder, closing(SupportStore(Path(folder) / "support.sqlite", clock=lambda: now)) as store:
+            sent = []
+            def send(reader, text):
+                sent.append(text)
+                return {"ok": True}
+
+            pipeline = SupportPipeline(store, auto_reply_enabled=True, send_text_fn=send)
+            for number in range(2):
+                event = store.ingest_event({
+                    "to_user": "library", "from_user": "reader", "msg_type": "text",
+                    "msg_id": str(number), "content": "图书馆几点开门？",
+                }, classify_message("text", "图书馆几点开门？"))
+                if number:
+                    now += 48 * 3600
+                for index in range(1 if number else 6):
+                    await pipeline.deliver_reply(
+                        account_id="library", reader_id="reader", trigger_kind="tier2_short",
+                        trigger_ref_id=event.batch.batch_id, content=str(index),
+                    )
+                self.assertEqual(sent, ["0", "1", "2", "3", "4"])
+                self.assertEqual(store.list_outbound_replies()[0]["status"], "shadow")
+                now += 1
+
+    async def test_ignore_between_commit_and_claim_cancels_delivery(self):
+        for restarting in (False, True):
+            with self.subTest(restarting=restarting), TemporaryDirectory() as folder, closing(
+                SupportStore(Path(folder) / "support.sqlite", merge_enabled=True)
+            ) as store:
+                message = "图书馆几点开门？"
+                event = store.ingest_event({
+                    "to_user": "library", "from_user": "reader", "msg_type": "text",
+                    "msg_id": "opening", "content": message,
+                }, classify_message("text", message))
+                batch = store.flush_batch(event.batch.batch_id).batch
+                run_id = store.record_triage_run(
+                    batch_id=batch.batch_id, account_id=batch.account_id, reader_id=batch.reader_id,
+                    generation=batch.generation, clarified_already=False, stage_path="tier2_short",
+                    reply_preview="八点开门。", outbound=("tier2_short", batch.batch_id, event.seq),
+                )
+                self.assertIsNotNone(store.ignore_inbox_event(event.seq))
+                send = Mock(return_value={"ok": True})
+                pipeline = SupportPipeline(store, auto_reply_enabled=True, send_text_fn=send)
+                if restarting:
+                    try:
+                        await pipeline.start()
+                        await pipeline.wait_for_idle()
+                    finally:
+                        await pipeline.stop()
+                else:
+                    await pipeline.deliver_reply(
+                        account_id=batch.account_id, reader_id=batch.reader_id, trigger_kind="tier2_short",
+                        trigger_ref_id=batch.batch_id, content="八点开门。", outbox_run_id=run_id,
+                    )
+                send.assert_not_called()
+                self.assertEqual(store.list_outbound_replies()[0]["status"], "cancelled")
+
+    async def test_restart_sends_committed_reply_once(self):
+        reader = "reader"
+        question = "请问图书馆几点开门？"
+        answer = "图书馆早上八点开门。"
+        payload = {
+            "to_user": "library", "from_user": reader, "msg_type": "text",
+            "msg_id": "opening-hours", "content": question,
+        }
+        plan = TriagePlan(
+            stage_path="tier2_short", clarified_already=False, combined_question=question,
+            reply_text=answer,
+        )
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "support.sqlite"
+            sent = []
+
+            def send_text(reader_id, text):
+                sent.append((reader_id, text))
+                return {"ok": True}
+
+            with closing(SupportStore(path, merge_enabled=True)) as before:
+                inbound = before.ingest_event(payload, classify_message("text", question))
+                outcome = before.flush_batch(inbound.batch.batch_id)
+                responder = SupportResponder(store=before, preset_catalog=PresetCatalog([]))
+                sent_body = answer + "\n\n" + responder.get_builtin_reply("ai_disclosure")
+                pipeline = SupportPipeline(
+                    before, send_text_fn=send_text, auto_reply_enabled=True,
+                    auto_reply_allowlist=(reader,),
+                )
+                record = before.record_triage_run
+
+                def exit_after_commit(**kwargs):
+                    record(**kwargs)
+                    raise SystemExit
+
+                with patch.object(before, "record_triage_run", side_effect=exit_after_commit):
+                    with self.assertRaises(SystemExit):
+                        await responder.apply_committed_plan(
+                            outcome, plan, deliver_reply_fn=pipeline.deliver_reply,
+                        )
+
+                [run] = before.list_triage_runs()
+                self.assertEqual(run["reply_preview"], sent_body)
+                _, pending = before.recover_pending_outbound_replies()
+                self.assertEqual(
+                    [(row["outbox_run_id"], row["outbox_event_seq"], row["content"]) for row in pending],
+                    [(run["run_id"], inbound.seq, sent_body)],
+                )
+                self.assertEqual(sent, [])
+
+            for _ in range(2):
+                with closing(SupportStore(path, merge_enabled=True)) as after:
+                    recovered = SupportPipeline(
+                        after, send_text_fn=send_text, auto_reply_enabled=True,
+                        auto_reply_allowlist=(reader,),
+                    )
+                    responder = SupportResponder(store=after, preset_catalog=PresetCatalog([]))
+                    recovered.commit_handler = lambda out, route: responder.apply_committed_plan(
+                        out, route, deliver_reply_fn=recovered.deliver_reply,
+                    )
+                    try:
+                        self.assertEqual(await recovered.start(), [])
+                        await recovered.wait_for_idle()
+                    finally:
+                        await recovered.stop()
+
+                    self.assertEqual(sent, [(reader, sent_body)])
+                    self.assertEqual(
+                        [(row["status"], row["trigger_ref_id"]) for row in after.list_outbound_replies()],
+                        [("sent", outcome.batch.batch_id)],
+                    )
+                    self.assertEqual(after.list_triage_runs(), [run])
+
+    async def test_shadow_reply_keeps_shadow_behavior_without_outbox_intent(self):
+        reader = "reader"
+        question = "请问图书馆几点开门？"
+        answer = "图书馆早上八点开门。"
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "support.sqlite"
+            sent = []
+
+            def send_text(reader_id, text):
+                sent.append((reader_id, text))
+                return {"ok": True}
+
+            with closing(SupportStore(path, merge_enabled=True)) as store:
+                inbound = store.ingest_event(
+                    {
+                        "to_user": "library", "from_user": reader, "msg_type": "text",
+                        "msg_id": "shadow-opening-hours", "content": question,
+                    },
+                    classify_message("text", question),
+                )
+                outcome = store.flush_batch(inbound.batch.batch_id)
+                responder = SupportResponder(store=store, preset_catalog=PresetCatalog([]))
+                pipeline = SupportPipeline(
+                    store, send_text_fn=send_text, auto_reply_enabled=True,
+                    auto_reply_allowlist=("another-reader",),
+                )
+                await responder.apply_committed_plan(
+                    outcome,
+                    TriagePlan(
+                        stage_path="exact_alias", clarified_already=False,
+                        combined_question=question, reply_text=answer,
+                        trigger_kind="preset_exact",
+                    ),
+                    deliver_reply_fn=pipeline.deliver_reply,
+                )
+
+                self.assertEqual(sent, [])
+                self.assertEqual(store.recover_pending_outbound_replies()[1], [])
+                [reply] = store.list_outbound_replies()
+                self.assertEqual((reply["status"], reply["delivery_mode"], reply["content"]), (
+                    "shadow", "shadow", answer,
+                ))
+
+    async def test_empty_reply_creates_no_outbox_or_delivery(self):
+        question = "请问图书馆几点开门？"
+        sent = []
+
+        def send_text(reader_id, text):
+            sent.append((reader_id, text))
+            return {"ok": True}
+
+        with TemporaryDirectory() as folder:
+            with closing(SupportStore(Path(folder) / "support.sqlite", merge_enabled=True)) as store:
+                inbound = store.ingest_event(
+                    {
+                        "to_user": "library", "from_user": "reader", "msg_type": "text",
+                        "msg_id": "empty-opening-hours", "content": question,
+                    },
+                    classify_message("text", question),
+                )
+                outcome = store.flush_batch(inbound.batch.batch_id)
+                responder = SupportResponder(store=store, preset_catalog=PresetCatalog([]))
+                pipeline = SupportPipeline(store, send_text_fn=send_text, auto_reply_enabled=True)
+                await responder.apply_committed_plan(
+                    outcome,
+                    TriagePlan(stage_path="tier2_error_fallback", clarified_already=False,
+                               combined_question=question),
+                    deliver_reply_fn=pipeline.deliver_reply,
+                )
+
+                self.assertEqual(sent, [])
+                self.assertEqual(store.recover_pending_outbound_replies()[1], [])
+                self.assertEqual(store.list_outbound_replies(), [])

@@ -178,7 +178,7 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_staff_case_target(linked)["department"], self.department)
 
     async def test_reply_notice_tracks_pending_campus_for_case_and_inbox(self):
-        with patch.object(self.pipeline, "deliver_staff_reply", new=AsyncMock(return_value={"ok": True})):
+        with patch.object(self.pipeline, "send_text_fn", return_value={"ok": True, "errcode": 0}):
             reply = await self.request(
                 "circulation_user", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply",
                 data={"reply_text": "synthetic reply"}, headers={"accept": "application/json"},
@@ -204,6 +204,20 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(resolved.json()["result"], "replied")
             self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["status"], "replied")
+
+    async def test_unconfirmed_reply_keeps_case_open_and_requests_manual_check(self):
+        for target in (f"cases/{self.case.case_id}", f"inbox/{self.event.seq}"):
+            with self.subTest(target=target), patch.object(self.pipeline, "send_text_fn", side_effect=TimeoutError) as send:
+                response = await self.request(
+                    "circulation_user", "POST", f"/dashboard/librarian/{target}/reply",
+                    data={"reply_text": "正在确认"}, headers={"accept": "application/json"},
+                )
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json()["result"], "send-unknown")
+                self.assertIn("核对微信", response.json()["message"])
+                self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["status"], "open")
+                self.assertEqual(self.store.list_outbound_replies(limit=1)[0]["status"], "unknown")
+                send.assert_called_once()
 
     async def test_account_department_change_revokes_existing_session(self):
         response = await self.client.post("/dashboard/login", data={"username": "unassigned_user", "password": "password-123"})

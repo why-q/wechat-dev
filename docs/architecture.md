@@ -2,7 +2,7 @@
 
 系统采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
 
-- **微信云托管（`app.py`）**：仅接收 `/wechat` 回调并在 5 秒窗口内同步转发至自建后端，不运行模型、不存读者数据。同 `MsgId` 转发失败第 1-2 次返回 `502` 触发微信重试，第 3 次对文本消息下发静态维护与人工电话提示（可通过 `WECHAT_MAINTENANCE_FALLBACK_REPLY` 覆盖）并返回 `200`。
+- **微信云托管（`app.py`）**：仅接收 `/wechat` 回调并在 5 秒窗口内同步转发至自建后端，不运行模型、不持久化读者数据。只有收到 3 次明确拒收回执，且同一 `MsgId` 没有仍在进行的转发请求，才对文本消息下发静态维护与人工电话提示（可通过 `WECHAT_MAINTENANCE_FALLBACK_REPLY` 覆盖）并返回 `200`。超时、连接中断、`5xx`、无效或含糊回执均视为结果未知，默认返回 `502`；启用 `WECHAT_FORWARD_FAIL_OPEN=true` 时按配置返回 `200`，但不另发维护回复。同一 `MsgId` 曾有未知结果时，后续明确拒收也不再触发维护回复。缺少有效 `MsgId` 时不计数、不发维护回复。状态仅存在单个进程内存，最多 500 条，不跨重启或副本共享；未知、已接收、已发维护和仍在途的状态不会被淘汰；尚未触发维护回复的明确拒收计数可能因容量淘汰。若 500 条均不可安全淘汰，新 `MsgId` 不计数。因此，三次拒收兜底只在单进程内尽力而为，云托管不保存读者数据。
 - **自建服务器（`relay_receiver.py` + `support_backend/`）**：仓库中的 `wechat-relay.service` 与 Nginx 配置样例指向 `wechat-dev.997881.xyz`，由该服务代码承载前置过滤、调度合批、分层问答、工单流转、直连 `custom/send` 回发与 Web 管理后台。
 
 ### 旧单机应急回切
@@ -78,6 +78,8 @@ flowchart TD
 - **即时抢占模式（可选，`SUPPORT_MERGE_ENABLED=false`）**：首条 `question` 立即启动分诊；提交前同读者连发消息且未超 `SUPPORT_IMMEDIATE_MAX_PREEMPTS`（默认 `2`，即单轮最多 3 条）与 `15s` 上限时，追加文本、递增 `generation` 并取消旧任务重跑；通过 `commit_batch_generation` 提交屏障防双发；超限后锁批并将后续消息排入 `queued` 接力。
 - **防抖合并模式（默认，`SUPPORT_MERGE_ENABLED=true`）**：读者连续发消息时，等 5 秒没有新消息再一起处理。从第一条算起，最多等 15 秒。
 - **停机与重启恢复**：优雅停机等待在途任务最多 10 秒；重启后自动恢复 `processing`/`queued` 及已 `flushed` 但缺失 `triage_runs` 的批次。
+- **回调日志**：日志旁的私有 SQLite 索引（默认 `.relay-events.jsonl.sqlite3`）保存消息编号、文件位置和待导入的原始回调。保留日志和索引，限制为服务账号读写。启动时补录当前历史代次中已落盘但未导入的回调。清空或恢复历史后，旧代次的回调不再补录。
+- **发送回执**：分诊结果与待发内容一起保存。重启时重新核对待发回复的上下文，已过期或已被人工接手的回复会取消。发送中断或回执不明时，先在微信后台核对，系统不会自动重发。恢复历史备份不会重发快照内的待发回复。
 - **显式转人工**：原子创建 `staff_todo`，将未完成的提问批次并入工单，取消可取消的在途任务并阻止过期提交；已启动的模型请求可能无法撤回。
 
 ## 3. 工单续接、分层问答与自学习词库
@@ -121,8 +123,9 @@ flowchart TD
   - 在 `SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内先发链接后打字自动将链接摘要拼入分诊上下文；先发图后打字则仅在转人工建单/续单时自动挂入工单时间线；已有 `open` 或 24h 内 `replied` 工单时发图/发链接直接追加并将 `replied` 切回 `open`。
 - **测试名单口令**：向同一服务号发送口令，名单外加入，名单内退出，再发可重新加入。每条新消息切换一次，微信重试同一消息不会重复切换。静态名单也可退出，重启后仍生效。灰度模式下退出回执仍可送达，后续自动回复只保留参考草稿。馆员仍可手动回复。
 - **灰度控制与额度**：`SUPPORT_AUTO_REPLY_ENABLED=true` 且 `SUPPORT_AUTO_REPLY_ALLOWLIST` 或 `SUPPORT_GRAY_ENROLL_KEYWORD` 任一非空时，仅白名单（静态 + 动态入组）实发 `custom/send`，其余读者记为 `outbound_replies(status='shadow')`。微信服务号 48h 内 `custom/send` 限 5 条，单条上限 1800 UTF-8 字节。
+  - 自动回复与馆员回复共用最近一次读者消息开启的额度。额度耗尽或窗口关闭时，新的自动回复只保留为参考草稿。
 
-## 5. SQLite 存储与留存（`SCHEMA_VERSION = 17`）
+## 5. SQLite 存储与留存（`SCHEMA_VERSION = 18`）
 
 默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；媒体附件分存同级 `media/`（`SUPPORT_MEDIA_DIR`）与 `staff-feedback-media/`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`），目录 `0700`、文件 `0600`。`staff_cases` 保存承办部门、可选校区及待确认状态；部门归属不由校区推断：
 
@@ -136,12 +139,13 @@ flowchart TD
 | | `staff_case_transfers` | 部门转派与退回记录，含前后部门、操作人、内部理由和时间 |
 | | `feedback_records` | 读者非紧急建议与表扬 |
 | | `clarification_states` / `triage_runs` / `triage_feedback` | 单次澄清状态、全链路分诊审计与误判标注 |
-| | `outbound_replies` | 实发（`sent`/`failed`）与影子（`shadow`）审计 |
-| **可恢复配置**（`RESTORABLE_CONFIG_TABLES`，共 6 张；清空历史保留，支持恢复可选同步） | `auto_reply_allowlist` | 动态灰度白名单 |
+| | `outbound_replies` | 待发、发送中、成功、失败、结果未确认、已取消和参考草稿 |
+| **当前待办** | `pending_inbound_work` | 待处理回执和图片下载，随入站消息清理，不从备份恢复发送任务 |
+| **可恢复配置**（`RESTORABLE_CONFIG_TABLES`，共 8 张；清空历史保留，支持恢复可选同步） | `auto_reply_allowlist` / `static_allowlist_opt_out` | 动态灰度白名单与退出静态名单的记录 |
 | | `preset_drafts` | `1.*` 标准模板草稿、双审记录、乐观锁与 `revision_note` |
 | | `learned_routing_rules` | 决策分流自学习词库（候选、晋升、命中统计与熔断） |
 | | `builtin_template_overrides` | 历史内置模板覆写表（已迁移至 `templates/*.md`） |
-| | `announcements` / `announcement_reads` | 公告板内容、单调 `publish_seq` 与各账号已读水位 |
+| | `announcements` / `announcement_reads` / `announcement_version_reads` | 公告内容、发布序号、各账号连续已读位置与提前看过的置顶公告版本 |
 | **系统与独立协同**（共 7 张；不受读者历史清空与恢复影响） | `schema_meta` | Schema 版本与公告单调序号等全局元数据 |
 | | `dashboard_users` / `dashboard_sessions` | 馆员独立账号、部门归属、权限位与会话；旧账号不自动分配部门 |
 | | `service_health_checks` | 服务与外部 API 探活历史（默认留存 14 天） |

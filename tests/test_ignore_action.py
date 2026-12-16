@@ -482,6 +482,21 @@ class IgnoreStoreTests(unittest.TestCase):
                 decision_route="clarify",
                 decision_confidence=0.85,
             )
+            with merge_store._conn:
+                merge_store._conn.execute(
+                    """
+                    INSERT INTO staff_cases(
+                        account_id, reader_id, source_batch_id, case_kind, status,
+                        summary, latest_message, created_at_epoch, created_at_utc,
+                        updated_at_epoch, updated_at_utc
+                    ) VALUES (
+                        'gh_lib', 'reader_multi', ?, 'staff_todo', 'open',
+                        '发错了第一条', '发错了第一条', ?, '2026-11-30T00:00:00+00:00',
+                        ?, '2026-11-30T00:00:00+00:00'
+                    )
+                    """,
+                    (flushed[0].batch.batch_id, merge_now, merge_now),
+                )
 
             # Ignoring only 1 of 2 messages keeps the batch eligible
             self.assertIsNotNone(merge_store.ignore_inbox_event(e1.seq, ignored_by="librarian_a"))
@@ -492,6 +507,9 @@ class IgnoreStoreTests(unittest.TestCase):
                 now_epoch=merge_now,
             )
             self.assertEqual(partial["exported_count"], 1)
+            partial_out = (self.root / "multi_partial.jsonl").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(partial_out)["question"], "发错了第二条")
+            self.assertNotIn("发错了第一条", partial_out)
 
             # Ignoring both excludes the batch
             self.assertIsNotNone(merge_store.ignore_inbox_event(e2.seq, ignored_by="librarian_a"))
@@ -504,6 +522,69 @@ class IgnoreStoreTests(unittest.TestCase):
             self.assertEqual(both["exported_count"], 0)
         finally:
             merge_store.close()
+
+    def test_eval_export_purges_ignored_text_from_expired_batch_summaries(self) -> None:
+        db_path = self.root / "expired_mixed_ignore.db"
+        now = [self.now]
+        store = SupportStore(
+            db_path, merge_enabled=True, retention_seconds=7 * 86400, clock=lambda: now[0]
+        )
+        try:
+            events = []
+            for index, content in enumerate(("忽略的敏感内容", "保留的公开问题"), start=1):
+                ing = store.ingest_event(
+                    {
+                        "transport": "cloud",
+                        "to_user": "gh_lib",
+                        "from_user": "reader_expired_mixed",
+                        "msg_type": "text",
+                        "msg_id": f"m_expired_mixed_{index}",
+                        "content": content,
+                    },
+                    classify_message("text", content),
+                )
+                events.append(ing)
+                now[0] += 1
+            now[0] += 5
+            flushed = store.flush_due_batches()
+            self.assertEqual(len(flushed), 1)
+            store.record_triage_run(
+                batch_id=flushed[0].batch.batch_id,
+                account_id="gh_lib",
+                reader_id="reader_expired_mixed",
+                generation=flushed[0].batch.generation,
+                clarified_already=False,
+                stage_path="decision_clarify",
+                decision_route="clarify",
+                decision_confidence=0.85,
+            )
+            store.create_preset_draft(
+                source_event_seq=events[0].seq,
+                source_question="忽略的敏感内容",
+                now_epoch=now[0],
+            )
+            self.assertIsNotNone(store.ignore_inbox_event(events[0].seq))
+            now[0] += 8 * 86400
+            store.purge_expired_events(now_epoch=now[0])
+
+            out_path = self.root / "expired_mixed_ignore.jsonl"
+            summary = export_eval_candidates(
+                db_path=db_path,
+                out_path=out_path,
+                days=14,
+                now_epoch=now[0],
+            )
+            records = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(summary["exported_count"], 1)
+            self.assertEqual(records[0]["question"], "保留的公开问题")
+            self.assertNotIn("忽略的敏感内容", out_path.read_text(encoding="utf-8"))
+            draft = store._conn.execute(
+                "SELECT source_question FROM preset_drafts"
+            ).fetchone()
+            self.assertEqual(draft["source_question"], "")
+        finally:
+            store.close()
+
 
     def test_eval_export_keeps_expired_non_ignored_batches_and_excludes_expired_ignored_case(
         self,

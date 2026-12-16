@@ -404,6 +404,18 @@ class SupportPipeline:
         self._flush_lock = asyncio.Lock()
         self._stop_requested = False
 
+        epoch, pending_replies = await asyncio.to_thread(self.store.recover_pending_outbound_replies)
+        for row in pending_replies:
+            if self._stop_requested or self.store.maintenance_epoch != epoch:
+                break
+            async with self.reader_reply_locks.acquire(row["account_id"], row["reader_id"]):
+                await self._deliver_reply(
+                    account_id=row["account_id"], reader_id=row["reader_id"],
+                    trigger_kind=row["trigger_kind"], trigger_ref_id=row["trigger_ref_id"],
+                    content=row["content"], seq=row["outbox_event_seq"], batch_id=row["batch_id"],
+                    case_id=row["staff_case_id"], outbox_run_id=row["outbox_run_id"], recovery_epoch=epoch,
+                )
+
         recovered_flushed: list[FlushOutcome] = []
         if self.commit_handler is not None:
             uncommitted = await asyncio.to_thread(
@@ -848,7 +860,7 @@ class SupportPipeline:
                 store=self.store, also_stdlib=False,
             )
         ref_id = work["reply_ref_id"]
-        await self._deliver_reply(
+        await self.deliver_reply(
             account_id=work["account_id"],
             reader_id=work["reader_id"],
             trigger_kind=trigger_kind,
@@ -1178,6 +1190,7 @@ class SupportPipeline:
         """Last-resort staff escalation when triage or commit fails so no reader message is silently dropped."""
         if outcome.route_stage != "ready_for_triage" or not outcome.batch.reader_id:
             return
+        epoch = self.store.maintenance_epoch
         create_case = getattr(self.store, "create_staff_case", None)
         if not callable(create_case):
             return
@@ -1187,6 +1200,8 @@ class SupportPipeline:
                 latest = await asyncio.to_thread(get_batch, outcome.batch.batch_id)
                 if latest is not None and latest.staff_case_id is not None:
                     return
+            if self.store.has_triage_reply(outcome.batch.batch_id):
+                return
             merged_text = (outcome.batch.merged_text or "").strip()
             summary = merged_text[:120] or "自动分流异常待人工核查"
             source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
@@ -1204,12 +1219,28 @@ class SupportPipeline:
             try:
                 from .responder import FALLBACK_TEMPLATE_REPLY
 
+                account_id, reader_id = outcome.batch.account_id, outcome.batch.reader_id
+                kind = "fallback_tier2_error"
+                ref_id = created_case_id if created_case_id is not None else outcome.batch.batch_id
+                content = self._resolve_template_reply("fallback", FALLBACK_TEMPLATE_REPLY)
+                run_id = None
+                if outcome.batch.status == "flushed" and not await self.auto_reply_shadow_reason(account_id, reader_id, kind):
+                    run_id = await asyncio.to_thread(
+                        self.store.record_triage_run, batch_id=outcome.batch.batch_id,
+                        account_id=account_id, reader_id=reader_id, generation=outcome.batch.generation,
+                        clarified_already=False, stage_path=kind, reply_preview=content,
+                        staff_case_id=created_case_id, outbound=(kind, ref_id, source_seq),
+                        expected_maintenance_epoch=epoch,
+                    )
+                    if not run_id:
+                        return
                 await self._deliver_reply(
-                    account_id=outcome.batch.account_id,
-                    reader_id=outcome.batch.reader_id,
-                    trigger_kind="fallback_tier2_error",
-                    trigger_ref_id=created_case_id if created_case_id is not None else outcome.batch.batch_id,
-                    content=self._resolve_template_reply("fallback", FALLBACK_TEMPLATE_REPLY),
+                    account_id=account_id,
+                    reader_id=reader_id,
+                    trigger_kind=kind,
+                    trigger_ref_id=ref_id,
+                    content=content,
+                    outbox_run_id=run_id,
                     case_id=created_case_id,
                     batch_id=outcome.batch.batch_id,
                     seq=source_seq,
@@ -1677,6 +1708,17 @@ class SupportPipeline:
                     extra={"_runtime_log_recorded": True},
                 )
 
+    async def auto_reply_shadow_reason(self, account_id: str, reader_id: str, trigger_kind: str) -> str | None:
+        if not self.auto_reply_enabled or self.send_text_fn is None:
+            return "disabled"
+        if trigger_kind != "gray_enroll" and (self.auto_reply_allowlist or self.gray_enroll_keyword):
+            allowed = await asyncio.to_thread(
+                self.store.is_allowlisted, account_id, reader_id, static_member=reader_id in self.auto_reply_allowlist
+            )
+            if not allowed:
+                return "not_in_allowlist"
+        return None
+
     async def deliver_reply(
         self,
         *,
@@ -1688,6 +1730,8 @@ class SupportPipeline:
         batch_id: int | None = None,
         case_id: int | None = None,
         seq: int | None = None,
+        outbox_run_id: int | None = None,
+        inbound_epoch: int | None = None,
     ) -> int:
         async with self.reader_reply_locks.acquire(account_id, reader_id):
             return await self._deliver_reply(
@@ -1699,6 +1743,8 @@ class SupportPipeline:
                 batch_id=batch_id,
                 case_id=case_id,
                 seq=seq,
+                outbox_run_id=outbox_run_id,
+                inbound_epoch=inbound_epoch,
             )
 
     async def deliver_staff_reply(
@@ -1712,6 +1758,8 @@ class SupportPipeline:
         trigger_kind: str = "staff_dashboard_reply",
         seq: int | None = None,
         case_id: int | None = None,
+        expected_department: str | None = None,
+        expected_maintenance_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Send an explicit librarian reply directly via custom/send, bypassing auto-reply allowlist gating."""
         resolved_case_id = (
@@ -1733,18 +1781,27 @@ class SupportPipeline:
             )
         )
         reader_hash = mask_reader_id(reader_id)
-        if self.send_text_fn is None:
-            reply_id = self.store.record_outbound_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind=trigger_kind,
-                trigger_ref_id=trigger_ref_id,
-                content=content,
-                delivery_mode="direct_https",
-                status="failed",
-                errmsg="send_client_unavailable",
-                operator_username=operator_username,
-            )
+        epoch = self.store.maintenance_epoch if expected_maintenance_epoch is None else expected_maintenance_epoch
+        sender = self.send_text_fn
+        reply_id = self.store.record_outbound_reply(
+            account_id=account_id,
+            reader_id=reader_id,
+            trigger_kind=trigger_kind,
+            trigger_ref_id=trigger_ref_id,
+            content=content,
+            delivery_mode="direct_https",
+            status="sending" if sender is not None else "failed",
+            errmsg="" if sender is not None else "send_client_unavailable",
+            operator_username=operator_username,
+            expected_maintenance_epoch=epoch,
+            outbox_event_seq=resolved_seq,
+            outbox_case_id=resolved_case_id,
+            outbox_expected_department=expected_department,
+            outbox_clear_ignored_seq=resolved_seq,
+        )
+        if not reply_id:
+            return {"ok": False, "status": "failed", "reply_id": None, "errcode": None, "errmsg": "stale_reply_context"}
+        if sender is None:
             log_error(
                 "outbound",
                 "outbound.failed",
@@ -1764,54 +1821,51 @@ class SupportPipeline:
             )
             return {
                 "ok": False,
+                "status": "failed",
                 "reply_id": reply_id,
                 "errcode": None,
                 "errmsg": "send_client_unavailable",
             }
         try:
-            result = await asyncio.to_thread(self.send_text_fn, reader_id, content)
-        except Exception as exc:
-            reply_id = self.store.record_outbound_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind=trigger_kind,
-                trigger_ref_id=trigger_ref_id,
-                content=content,
-                delivery_mode="direct_https",
-                status="failed",
-                errmsg=type(exc).__name__,
-                operator_username=operator_username,
-            )
-            log_error(
-                "outbound",
-                "outbound.failed",
-                f"馆员直复微信发送异常：{type(exc).__name__}",
-                flow_stage="微信出站 → 发送异常",
-                seq=resolved_seq,
-                case_id=resolved_case_id,
-                reply_id=reply_id,
-                detail={
-                    **format_exception_detail(exc),
-                    "trigger_kind": trigger_kind,
-                    "operator": operator_username or "-",
-                    "reply_len": len(content),
-                    "reader_hash": reader_hash,
-                },
-                store=self.store,
-                also_stdlib=False,
-            )
-            _LOGGER.warning(
-                "Staff dashboard reply failed: reply_id=%d ref_id=%s reason=%s",
-                reply_id,
-                trigger_ref_id if trigger_ref_id is not None else "-",
-                type(exc).__name__,
-                extra={"_runtime_log_recorded": True},
-            )
+            result = await asyncio.to_thread(sender, reader_id, content)
+        except (Exception, asyncio.CancelledError) as exc:
+            errmsg = type(exc).__name__
+            recorded = self.store.finish_outbound_reply(reply_id, status="unknown", errmsg=errmsg, expected_epoch=epoch)
+            if recorded:
+                log_error(
+                    "outbound",
+                    "outbound.failed",
+                    f"馆员直复微信送达状态未知：{errmsg}",
+                    flow_stage="微信出站 → 送达状态未知",
+                    seq=resolved_seq,
+                    case_id=resolved_case_id,
+                    reply_id=reply_id,
+                    detail={
+                        **format_exception_detail(exc),
+                        "status": "unknown",
+                        "trigger_kind": trigger_kind,
+                        "operator": operator_username or "-",
+                        "reply_len": len(content),
+                        "reader_hash": reader_hash,
+                    },
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Staff dashboard reply unconfirmed: reply_id=%d ref_id=%s reason=%s",
+                    reply_id,
+                    trigger_ref_id if trigger_ref_id is not None else "-",
+                    errmsg,
+                    extra={"_runtime_log_recorded": True},
+                )
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             return {
                 "ok": False,
-                "reply_id": reply_id,
+                "status": "unknown",
+                "reply_id": reply_id if recorded else None,
                 "errcode": None,
-                "errmsg": type(exc).__name__,
+                "errmsg": errmsg,
             }
 
         ok = bool(result.get("ok"))
@@ -1819,19 +1873,26 @@ class SupportPipeline:
         errmsg = _safe_errmsg(result.get("errmsg"))
         duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
         delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
-        reply_id = self.store.record_outbound_reply(
-            account_id=account_id,
-            reader_id=reader_id,
-            trigger_kind=trigger_kind,
-            trigger_ref_id=trigger_ref_id,
-            content=content,
+        status = "sent" if ok else "failed"
+        recorded = self.store.finish_outbound_reply(
+            reply_id,
             delivery_mode=delivery_mode,
-            status="sent" if ok else "failed",
+            status=status,
             errcode=errcode,
             errmsg=errmsg,
             duration_ms=duration_ms,
-            operator_username=operator_username,
+            expected_epoch=epoch,
         )
+        delivery = {
+            "ok": ok,
+            "status": status,
+            "reply_id": reply_id if recorded else None,
+            "errcode": errcode,
+            "errmsg": errmsg,
+            "duration_ms": duration_ms,
+        }
+        if not recorded:
+            return delivery
         if ok:
             log_info(
                 "outbound",
@@ -1884,13 +1945,7 @@ class SupportPipeline:
             duration_ms if duration_ms is not None else "-",
             extra={"_runtime_log_recorded": True},
         )
-        return {
-            "ok": ok,
-            "reply_id": reply_id,
-            "errcode": errcode,
-            "errmsg": errmsg,
-            "duration_ms": duration_ms,
-        }
+        return delivery
 
     async def deliver_staff_image_reply(
         self,
@@ -1904,6 +1959,8 @@ class SupportPipeline:
         trigger_kind: str = "staff_dashboard_reply",
         seq: int | None = None,
         case_id: int | None = None,
+        expected_department: str | None = None,
+        expected_maintenance_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Validate, deliver via WeChat custom/send image API, and locally persist a staff image reply."""
         resolved_case_id = (
@@ -1925,109 +1982,147 @@ class SupportPipeline:
             )
         )
         reader_hash = mask_reader_id(reader_id)
+        epoch = self.store.maintenance_epoch if expected_maintenance_epoch is None else expected_maintenance_epoch
 
         try:
             mime_type, _ext = validate_image_bytes(image_bytes, outbound_wechat_only=True)
         except MediaValidationError as exc:
             return {
                 "ok": False,
+                "status": "failed",
                 "errcode": None,
                 "errmsg": str(exc),
                 "reply_id": None,
                 "attachment_id": None,
             }
 
-        if self.send_image_fn is None:
-            reply_id = self.store.record_outbound_reply(
+        def _record_reply(
+            status: str, *, errmsg: str = "", errcode: int | None = None,
+            duration_ms: int | None = None, delivery_mode: str = "direct_https",
+        ) -> int:
+            return self.store.record_outbound_reply(
                 account_id=account_id,
                 reader_id=reader_id,
                 trigger_kind=trigger_kind,
                 trigger_ref_id=trigger_ref_id,
                 content="[图片回复]",
-                delivery_mode="direct_https",
-                status="failed",
-                errmsg="send_client_unavailable",
+                delivery_mode=delivery_mode,
+                status=status,
+                errmsg=errmsg,
+                errcode=errcode,
+                duration_ms=duration_ms,
                 operator_username=operator_username,
                 msg_type="image",
+                expected_maintenance_epoch=epoch,
+                outbox_event_seq=resolved_seq,
+                outbox_case_id=resolved_case_id,
+                outbox_expected_department=expected_department,
+                outbox_clear_ignored_seq=resolved_seq,
             )
-            log_error(
-                "outbound",
-                "outbound.failed",
-                "馆员图片回复发送失败：微信图片发送客户端未就绪",
-                flow_stage="微信出站 → 发送异常",
-                seq=resolved_seq,
-                case_id=resolved_case_id,
-                reply_id=reply_id,
-                detail={
-                    "reason": "send_client_unavailable",
-                    "msg_type": "image",
-                    "trigger_kind": trigger_kind,
-                    "operator": operator_username or "-",
-                    "byte_size": len(image_bytes),
-                    "mime_type": mime_type,
-                    "reader_hash": reader_hash,
-                },
-                store=self.store,
-            )
+
+        sender = self.send_image_fn
+        if sender is None:
+            reply_id = _record_reply("failed", errmsg="send_client_unavailable")
+            if reply_id:
+                log_error(
+                    "outbound",
+                    "outbound.failed",
+                    "馆员图片回复发送失败：微信图片发送客户端未就绪",
+                    flow_stage="微信出站 → 发送异常",
+                    seq=resolved_seq,
+                    case_id=resolved_case_id,
+                    reply_id=reply_id,
+                    detail={
+                        "reason": "send_client_unavailable",
+                        "msg_type": "image",
+                        "trigger_kind": trigger_kind,
+                        "operator": operator_username or "-",
+                        "byte_size": len(image_bytes),
+                        "mime_type": mime_type,
+                        "reader_hash": reader_hash,
+                    },
+                    store=self.store,
+                )
             return {
                 "ok": False,
-                "reply_id": reply_id,
+                "status": "failed",
+                "reply_id": reply_id or None,
                 "attachment_id": None,
                 "errcode": None,
-                "errmsg": "send_client_unavailable",
+                "errmsg": "send_client_unavailable" if reply_id else "stale_reply_context",
             }
 
+        send_guard = threading.Lock()
+        cancelled = False
+        reply_id: int | None = None
+
+        def _before_send() -> bool:
+            nonlocal reply_id
+            with send_guard:
+                if cancelled:
+                    return False
+                reply_id = _record_reply("sending")
+                return bool(reply_id)
+
         try:
-            raw_result = await asyncio.to_thread(
-                self.send_image_fn, reader_id, image_bytes, filename, mime_type
-            )
-            result = raw_result if isinstance(raw_result, dict) else {}
-        except Exception as exc:
-            reply_id = self.store.record_outbound_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind=trigger_kind,
-                trigger_ref_id=trigger_ref_id,
-                content="[图片回复]",
-                delivery_mode="direct_https",
-                status="failed",
-                errmsg=type(exc).__name__,
-                operator_username=operator_username,
-                msg_type="image",
-            )
-            log_error(
-                "outbound",
-                "outbound.failed",
-                f"馆员图片回复微信发送异常：{type(exc).__name__}",
-                flow_stage="微信出站 → 发送异常",
-                seq=resolved_seq,
-                case_id=resolved_case_id,
-                reply_id=reply_id,
-                detail={
-                    **format_exception_detail(exc),
-                    "msg_type": "image",
-                    "trigger_kind": trigger_kind,
-                    "operator": operator_username or "-",
-                    "byte_size": len(image_bytes),
-                    "mime_type": mime_type,
-                    "reader_hash": reader_hash,
-                },
-                store=self.store,
-                also_stdlib=False,
-            )
-            _LOGGER.warning(
-                "Staff image reply failed: reply_id=%d ref_id=%s reason=%s",
-                reply_id,
-                trigger_ref_id if trigger_ref_id is not None else "-",
-                type(exc).__name__,
-                extra={"_runtime_log_recorded": True},
-            )
+            if "before_send" in inspect.signature(sender).parameters:
+                result = await asyncio.to_thread(
+                    sender, reader_id, image_bytes, filename, mime_type, before_send=_before_send,
+                )
+            elif _before_send():
+                result = await asyncio.to_thread(sender, reader_id, image_bytes, filename, mime_type)
+            else:
+                result = {"ok": False, "errmsg": "stale_reply_context"}
+        except (Exception, asyncio.CancelledError) as exc:
+            # Cancelling to_thread does not stop an upload already running in the worker.
+            with send_guard:
+                cancelled = isinstance(exc, asyncio.CancelledError)
+            errmsg = type(exc).__name__
+            status = "unknown" if reply_id else "failed"
+            if reply_id:
+                if not self.store.finish_outbound_reply(reply_id, status=status, errmsg=errmsg, expected_epoch=epoch):
+                    reply_id = None
+            elif reply_id is None:
+                reply_id = _record_reply("failed", errmsg=errmsg)
+            if reply_id:
+                log_error(
+                    "outbound",
+                    "outbound.failed",
+                    f"馆员图片回复微信送达状态未知：{errmsg}" if status == "unknown" else f"馆员图片上传异常：{errmsg}",
+                    flow_stage="微信出站 → 送达状态未知" if status == "unknown" else "微信出站 → 发送异常",
+                    seq=resolved_seq,
+                    case_id=resolved_case_id,
+                    reply_id=reply_id,
+                    detail={
+                        **format_exception_detail(exc),
+                        "status": status,
+                        "msg_type": "image",
+                        "trigger_kind": trigger_kind,
+                        "operator": operator_username or "-",
+                        "byte_size": len(image_bytes),
+                        "mime_type": mime_type,
+                        "reader_hash": reader_hash,
+                    },
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Staff image reply interrupted: reply_id=%d ref_id=%s status=%s reason=%s",
+                    reply_id,
+                    trigger_ref_id if trigger_ref_id is not None else "-",
+                    status,
+                    errmsg,
+                    extra={"_runtime_log_recorded": True},
+                )
+            if cancelled:
+                raise
             return {
                 "ok": False,
-                "reply_id": reply_id,
+                "status": status,
+                "reply_id": reply_id or None,
                 "attachment_id": None,
                 "errcode": None,
-                "errmsg": type(exc).__name__,
+                "errmsg": errmsg,
             }
 
         ok = bool(result.get("ok"))
@@ -2035,25 +2130,23 @@ class SupportPipeline:
         errmsg = _safe_errmsg(result.get("errmsg"))
         duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
         delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
-        wechat_media_id = ""
-        for media_key in ("wechat_media_id", "media_id"):
-            raw_media_id = result.get(media_key)
-            if isinstance(raw_media_id, str) and raw_media_id.strip():
-                wechat_media_id = raw_media_id.strip()
-                break
+        status = "sent" if ok else "failed"
+        media_store = self.store.media_store
 
-        media_store = getattr(self.store, "media_store", None)
-
-        def _record_outbound_image_reply() -> tuple[int, int | None]:
-            lock = getattr(self.store, "_lock", None)
-            with (lock if lock is not None else contextlib.nullcontext()):
+        def _finish_image_reply(rep_id: int) -> tuple[int | None, int | None]:
+            with self.store._lock:
+                if self.store.maintenance_epoch != epoch:
+                    return None, None
                 att_id: int | None = None
                 if ok and media_store is not None:
+                    wechat_media_id = ""
+                    for media_key in ("wechat_media_id", "media_id"):
+                        raw_media_id = result.get(media_key)
+                        if isinstance(raw_media_id, str) and raw_media_id.strip():
+                            wechat_media_id = raw_media_id.strip()
+                            break
                     try:
-                        stored = media_store.save_bytes(
-                            image_bytes,
-                            outbound_wechat_only=True,
-                        )
+                        stored = media_store.save_bytes(image_bytes, outbound_wechat_only=True)
                         try:
                             att_id = self.store.create_outbound_image_attachment(
                                 account_id=account_id,
@@ -2063,7 +2156,6 @@ class SupportPipeline:
                                 storage_name=stored.storage_name,
                                 sha256=stored.sha256,
                                 wechat_media_id=wechat_media_id,
-                                case_id=resolved_case_id,
                                 fetch_status="ready",
                             )
                         except Exception:
@@ -2084,24 +2176,39 @@ class SupportPipeline:
                             store=self.store,
                             also_stdlib=False,
                         )
-                rep_id = self.store.record_outbound_reply(
-                    account_id=account_id,
-                    reader_id=reader_id,
-                    trigger_kind=trigger_kind,
-                    trigger_ref_id=trigger_ref_id,
-                    content="[图片回复]",
+                recorded = self.store.finish_outbound_reply(
+                    rep_id,
                     delivery_mode=delivery_mode,
-                    status="sent" if ok else "failed",
+                    status=status,
                     errcode=errcode,
                     errmsg=errmsg,
                     duration_ms=duration_ms,
-                    operator_username=operator_username,
-                    msg_type="image",
                     attachment_id=att_id,
+                    expected_epoch=epoch,
                 )
-                return rep_id, att_id
+                return (rep_id, att_id) if recorded else (None, None)
 
-        reply_id, attachment_id = await asyncio.to_thread(_record_outbound_image_reply)
+        attachment_id = None
+        if reply_id is None:
+            reply_id = _record_reply(
+                status, errmsg=errmsg, errcode=errcode, duration_ms=duration_ms, delivery_mode=delivery_mode,
+            )
+        elif reply_id:
+            if ok and media_store is not None:
+                reply_id, attachment_id = await asyncio.shield(asyncio.to_thread(_finish_image_reply, reply_id))
+            else:
+                reply_id, attachment_id = _finish_image_reply(reply_id)
+        delivery = {
+            "ok": ok,
+            "status": status,
+            "reply_id": reply_id or None,
+            "attachment_id": attachment_id,
+            "errcode": errcode,
+            "errmsg": errmsg,
+            "duration_ms": duration_ms,
+        }
+        if not reply_id:
+            return delivery
         if ok:
             log_info(
                 "outbound",
@@ -2160,14 +2267,7 @@ class SupportPipeline:
             duration_ms if duration_ms is not None else "-",
             extra={"_runtime_log_recorded": True},
         )
-        return {
-            "ok": ok,
-            "reply_id": reply_id,
-            "attachment_id": attachment_id,
-            "errcode": errcode,
-            "errmsg": errmsg,
-            "duration_ms": duration_ms,
-        }
+        return delivery
 
     async def deliver_staff_multimodal_reply(
         self,
@@ -2183,6 +2283,7 @@ class SupportPipeline:
         trigger_kind: str = "staff_dashboard_reply",
         seq: int | None = None,
         case_id: int | None = None,
+        expected_department: str | None = None,
     ) -> dict[str, Any]:
         """Deliver an optional staff text message followed by zero or more staff image messages."""
         clean_text = (text or "").strip()
@@ -2201,8 +2302,10 @@ class SupportPipeline:
         if not has_text and not has_images:
             return {
                 "ok": False,
+                "status": "failed",
                 "partial_sent": False,
                 "sent_count": 0,
+                "unknown_count": 0,
                 "expected_count": 0,
                 "text_result": None,
                 "image_result": None,
@@ -2212,6 +2315,7 @@ class SupportPipeline:
 
         text_result: dict[str, Any] | None = None
         image_results: list[dict[str, Any]] = []
+        epoch = self.store.maintenance_epoch
 
         if has_text:
             text_result = await self.deliver_staff_reply(
@@ -2223,6 +2327,8 @@ class SupportPipeline:
                 trigger_kind=trigger_kind,
                 seq=seq,
                 case_id=case_id,
+                expected_department=expected_department,
+                expected_maintenance_epoch=epoch,
             )
         for img_fname, img_data in image_items:
             img_res = await self.deliver_staff_image_reply(
@@ -2235,6 +2341,8 @@ class SupportPipeline:
                 trigger_kind=trigger_kind,
                 seq=seq,
                 case_id=case_id,
+                expected_department=expected_department,
+                expected_maintenance_epoch=epoch,
             )
             image_results.append(img_res)
 
@@ -2243,7 +2351,11 @@ class SupportPipeline:
             (1 if (text_result is not None and text_result.get("ok")) else 0)
             + sum(1 for item in image_results if item.get("ok"))
         )
-        ok = sent_count == expected_count and expected_count > 0
+        unknown_count = (
+            (1 if text_result is not None and text_result.get("status") == "unknown" else 0)
+            + sum(1 for item in image_results if item.get("status") == "unknown")
+        )
+        ok = sent_count == expected_count
         partial_sent = 0 < sent_count < expected_count
         errs: list[str] = []
         if text_result is not None and not text_result.get("ok"):
@@ -2253,8 +2365,10 @@ class SupportPipeline:
                 errs.append(str(item.get("errmsg") or "image_send_failed"))
         return {
             "ok": ok,
+            "status": "sent" if ok else "unknown" if unknown_count else "failed",
             "partial_sent": partial_sent,
             "sent_count": sent_count,
+            "unknown_count": unknown_count,
             "expected_count": expected_count,
             "text_result": text_result,
             "image_result": image_results[0] if image_results else None,
@@ -2275,13 +2389,15 @@ class SupportPipeline:
         batch_id: int | None = None,
         case_id: int | None = None,
     ) -> dict[str, Any]:
-        """Release a stored shadow reply via custom/send and promote its row to sent on success."""
+        """Claim a stored shadow reply before sending it through custom/send."""
+        epoch = self.store.maintenance_epoch
         if trigger_kind == "campus_clarify" and case_id is not None:
             case = await asyncio.to_thread(self.store.get_recent_campus_case, account_id, reader_id)
             if case is None or case["case_id"] != case_id or case["campus"] is not None or case["campus_asked_at_epoch"] is not None:
-                return {"ok": False, "reply_id": reply_id, "errcode": None, "errmsg": "campus_question_stale"}
+                return {"ok": False, "reply_id": reply_id, "status": "shadow", "errcode": None, "errmsg": "campus_question_stale"}
         reader_hash = mask_reader_id(reader_id)
-        if self.send_text_fn is None:
+        send = self.send_text_fn
+        if send is None:
             log_error(
                 "outbound",
                 "outbound.failed",
@@ -2303,12 +2419,20 @@ class SupportPipeline:
             return {
                 "ok": False,
                 "reply_id": reply_id,
+                "status": "shadow",
                 "errcode": None,
                 "errmsg": "send_client_unavailable",
             }
+        claimed, status = self.store.claim_shadow_reply(reply_id, expected_epoch=epoch)
+        if not claimed:
+            return {"ok": False, "reply_id": reply_id, "status": status, "errcode": None, "errmsg": "shadow_not_claimed"}
         try:
-            result = await asyncio.to_thread(self.send_text_fn, reader_id, content)
+            result = await asyncio.to_thread(send, reader_id, content)
+        except asyncio.CancelledError:
+            self.store.finish_unsent_shadow_reply(reply_id, expected_epoch=epoch, errmsg="delivery_unconfirmed")
+            raise
         except Exception as exc:
+            self.store.finish_unsent_shadow_reply(reply_id, expected_epoch=epoch, errmsg=type(exc).__name__)
             log_error(
                 "outbound",
                 "outbound.failed",
@@ -2338,6 +2462,7 @@ class SupportPipeline:
             return {
                 "ok": False,
                 "reply_id": reply_id,
+                "status": "unknown",
                 "errcode": None,
                 "errmsg": type(exc).__name__,
             }
@@ -2348,16 +2473,30 @@ class SupportPipeline:
         duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
         delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
         if ok:
-            promoted = self.store.mark_shadow_reply_sent(
+            status = "sent"
+            recorded = self.store.mark_shadow_reply_sent(
                 reply_id,
                 delivery_mode=delivery_mode,
                 errcode=errcode,
                 errmsg=errmsg,
                 duration_ms=duration_ms,
                 operator_username=operator_username,
+                expected_epoch=epoch,
+                campus_case_id=case_id if trigger_kind == "campus_clarify" else None,
             )
-            if promoted and trigger_kind == "campus_clarify" and case_id is not None:
-                await asyncio.to_thread(self.store.mark_campus_question_sent, case_id)
+        else:
+            rejected = errcode not in (None, 0)
+            status = "shadow" if rejected else "unknown"
+            if not rejected and not errmsg:
+                errmsg = "delivery_unconfirmed"
+            recorded = self.store.finish_unsent_shadow_reply(
+                reply_id, expected_epoch=epoch, rejected=rejected,
+                errcode=errcode, errmsg=errmsg, duration_ms=duration_ms,
+            )
+        if not recorded:
+            return {"ok": False, "reply_id": reply_id, "status": "unknown", "errcode": errcode, "errmsg": "delivery_unconfirmed"}
+
+        if ok:
             log_info(
                 "outbound",
                 "outbound.shadow_sent",
@@ -2373,7 +2512,7 @@ class SupportPipeline:
                     "delivery_mode": delivery_mode,
                     "errcode": errcode,
                     "operator": operator_username or "-",
-                    "promoted": promoted,
+                    "promoted": True,
                     "reply_len": len(content),
                     "reader_hash": reader_hash,
                 },
@@ -2383,9 +2522,10 @@ class SupportPipeline:
         else:
             log_warning(
                 "outbound",
-                "outbound.rejected",
-                f"影子回复确认实发被微信接口拒收（reply #{reply_id}，errcode={errcode if errcode is not None else '-'}）",
-                flow_stage="微信出站 → 接口拒收",
+                "outbound.rejected" if rejected else "outbound.failed",
+                f"影子回复确认实发被微信接口拒收（reply #{reply_id}，errcode={errcode}）"
+                if rejected else f"影子回复确认实发结果未确认（reply #{reply_id}）",
+                flow_stage="微信出站 → 接口拒收" if rejected else "微信出站 → 发送异常",
                 seq=seq,
                 batch_id=batch_id,
                 case_id=case_id,
@@ -2415,6 +2555,7 @@ class SupportPipeline:
         return {
             "ok": ok,
             "reply_id": reply_id,
+            "status": status,
             "errcode": errcode,
             "errmsg": errmsg,
             "duration_ms": duration_ms,
@@ -2432,23 +2573,23 @@ class SupportPipeline:
         case_id: int | None = None,
         seq: int | None = None,
         inbound_epoch: int | None = None,
+        outbox_run_id: int | None = None,
+        recovery_epoch: int | None = None,
     ) -> int:
         epoch = self.store.maintenance_epoch if inbound_epoch is None else inbound_epoch
-        if trigger_kind == "campus_clarify" and case_id is not None:
+        if recovery_epoch is not None:
+            epoch = recovery_epoch
+        if outbox_run_id is None and trigger_kind == "campus_clarify" and case_id is not None:
             case = await asyncio.to_thread(self.store.get_recent_campus_case, account_id, reader_id)
             if case is None or case["case_id"] != case_id or case["campus"] is not None or case["campus_asked_at_epoch"] is not None:
                 return 0
-        shadow_reason: str | None = None
-        if not self.auto_reply_enabled or self.send_text_fn is None:
-            shadow_reason = "disabled"
-        elif trigger_kind != "gray_enroll" and (self.auto_reply_allowlist or self.gray_enroll_keyword):
-            allowed = await asyncio.to_thread(
-                self.store.is_allowlisted, account_id, reader_id, static_member=reader_id in self.auto_reply_allowlist
-            )
-            if not allowed:
-                shadow_reason = "not_in_allowlist"
+        shadow_reason = await self.auto_reply_shadow_reason(account_id, reader_id, trigger_kind)
+        if shadow_reason is None:
+            quota = await asyncio.to_thread(self.store.get_reader_reply_quota, account_id, reader_id)
+            if not quota["can_reply"]:
+                shadow_reason = quota["blocked_reason"]
 
-        if batch_id is not None:
+        if outbox_run_id is None and batch_id is not None:
             current_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
             if (
                 current_batch is not None
@@ -2461,7 +2602,7 @@ class SupportPipeline:
             ):
                 return 0
 
-        if batch_id is not None and await asyncio.to_thread(
+        if outbox_run_id is None and batch_id is not None and await asyncio.to_thread(
             self.store.has_open_explicit_handoff, account_id, reader_id
         ):
             # Zero reply ID means this batch was suppressed after an explicit handoff.
@@ -2487,20 +2628,24 @@ class SupportPipeline:
 
         if epoch != self.store.maintenance_epoch:
             return 0
-        if shadow_reason is not None:
-            if inbound_epoch is not None:
-                assert seq is not None
-                if not self.store.claim_pending_inbound_work(seq, epoch):
-                    return 0
-            reply_id = self.store.record_outbound_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind=trigger_kind,
-                trigger_ref_id=trigger_ref_id,
-                content=content,
-                delivery_mode="shadow",
-                status="shadow",
+
+        def claim() -> int:
+            if outbox_run_id is not None:
+                return self.store.claim_triage_reply(
+                    outbox_run_id, epoch, recovering=recovery_epoch is not None, shadow=shadow_reason is not None,
+                )
+            return self.store.record_outbound_reply(
+                account_id=account_id, reader_id=reader_id, trigger_kind=trigger_kind,
+                trigger_ref_id=trigger_ref_id, content=content, expected_maintenance_epoch=epoch,
+                consume_inbound_event_seq=seq if inbound_epoch is not None else None,
+                delivery_mode="shadow" if shadow_reason else "direct_https",
+                status="shadow" if shadow_reason else "sending",
             )
+
+        if shadow_reason is not None:
+            reply_id = await asyncio.to_thread(claim)
+            if not reply_id:
+                return 0
             log_info(
                 "outbound",
                 "outbound.shadow",
@@ -2530,37 +2675,32 @@ class SupportPipeline:
             )
             return reply_id
 
+        reply_id = 0
+
+        def send_claimed() -> dict[str, Any] | None:
+            nonlocal reply_id
+            reply_id = claim()
+            if not reply_id:
+                return None
+            return self.send_text_fn(reader_id, content)
+
         try:
-            if inbound_epoch is None:
-                result = await asyncio.to_thread(self.send_text_fn, reader_id, content)
-            else:
-                assert seq is not None
-
-                def _send_claimed_reply() -> dict[str, Any] | None:
-                    if not self.store.claim_pending_inbound_work(seq, epoch):
-                        return None
-                    return self.send_text_fn(reader_id, content)
-
-                result = await asyncio.to_thread(_send_claimed_reply)
-                if result is None:
-                    return 0
-        except Exception as exc:
-            if epoch != self.store.maintenance_epoch:
+            result = await asyncio.to_thread(send_claimed)
+            if not reply_id:
                 return 0
-            reply_id = self.store.record_outbound_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind=trigger_kind,
-                trigger_ref_id=trigger_ref_id,
-                content=content,
-                delivery_mode="direct_https",
-                status="failed",
-                errmsg=type(exc).__name__,
-            )
+            if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+                raise ValueError("missing delivery receipt")
+        except Exception as exc:
+            if not reply_id:
+                raise
+            if not self.store.finish_outbound_reply(
+                reply_id, status="unknown", errmsg=type(exc).__name__, expected_epoch=epoch,
+            ):
+                return 0
             log_error(
                 "outbound",
                 "outbound.failed",
-                f"自动回复微信发送异常（reply #{reply_id}：{type(exc).__name__}）",
+                f"自动回复微信发送结果未确认（reply #{reply_id}：{type(exc).__name__}）",
                 flow_stage="微信出站 → 发送异常",
                 seq=seq,
                 batch_id=batch_id,
@@ -2603,21 +2743,14 @@ class SupportPipeline:
         errmsg = _safe_errmsg(result.get("errmsg"))
         duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
         delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
-        reply_id = self.store.record_outbound_reply(
-            account_id=account_id,
-            reader_id=reader_id,
-            trigger_kind=trigger_kind,
-            trigger_ref_id=trigger_ref_id,
-            content=content,
-            delivery_mode=delivery_mode,
-            status="sent" if ok else "failed",
-            errcode=errcode,
-            errmsg=errmsg,
-            duration_ms=duration_ms,
-        )
+        if not self.store.finish_outbound_reply(
+            reply_id, expected_epoch=epoch, delivery_mode=delivery_mode,
+            status="sent" if ok else "failed" if errcode is not None else "unknown",
+            errcode=errcode, errmsg=errmsg, duration_ms=duration_ms,
+            campus_case_id=case_id if trigger_kind == "campus_clarify" else None,
+        ):
+            return 0
         if ok:
-            if trigger_kind == "campus_clarify" and case_id is not None:
-                await asyncio.to_thread(self.store.mark_campus_question_sent, case_id)
             log_info(
                 "outbound",
                 "outbound.sent",

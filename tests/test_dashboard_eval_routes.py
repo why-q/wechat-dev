@@ -206,6 +206,120 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         self.assertIn("eval_002", admin_export.text)
         self.assertNotIn('"case_id": "eval_001"', admin_export.text)
 
+    def test_edit_case_updates_only_the_selected_staff_fixture_fields(self) -> None:
+        case = next(item for item in self.workspace.load_cases() if item.case_id == "eval_057")
+        reader, reply = case.fixture.recent_messages
+        history = (
+            reader,
+            {"role": "staff", "content": "请说明遇到的提示"},
+            {"role": "reader", "content": "页面显示预约失败"},
+            {**reply, "content": reply["content"] + "\n仍有问题请告知"},
+            {"role": "reader", "content": "稍后试一下"},
+        )
+        fixture = replace(case.fixture, recent_messages=history)
+        self.workspace.save_case(replace(case, fixture=fixture))
+        page = self.client.get(
+            "/dashboard/eval?tab=cases&prefill_case_id=eval_057", headers=self.admin_headers,
+        )
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(history[-2]["content"], page.text)
+        form = {
+            "case_id": case.case_id,
+            "split": case.split,
+            "category": case.category,
+            "intent_group": case.intent_group,
+            "question": "可以预约了，谢谢老师！",
+            "expected_action": case.expected_action,
+            "fixture_kind": fixture.kind,
+            "case_status": fixture.case_status,
+            "case_summary": fixture.case_summary,
+            "last_staff_reply": history[-2]["content"].replace("\n", "\r\n"),
+        }
+        for updates, expected in (
+            ({}, fixture),
+            ({"case_summary": "预约页面故障", "case_status": "open"}, replace(
+                fixture, case_summary="预约页面故障", case_status="open",
+            )),
+            ({"last_staff_reply": "请更新小程序"}, replace(
+                fixture, recent_messages=(*history[:-2], {**reply, "content": "请更新小程序"}, history[-1]),
+            )),
+            ({"last_staff_reply": ""}, replace(fixture, recent_messages=(*history[:-2], history[-1]))),
+        ):
+            with self.subTest(updates=updates):
+                response = self.client.post(
+                    "/dashboard/eval/cases/save", headers=self.admin_headers,
+                    data={**form, **updates}, follow_redirects=False,
+                )
+                self.assertEqual(response.status_code, 303)
+                self.assertIn("result=saved", response.headers["location"])
+                saved = next(item for item in self.workspace.load_cases() if item.case_id == case.case_id)
+                self.assertEqual(saved.fixture, expected)
+                self.assertEqual(saved.question, form["question"])
+
+    def test_eval_editor_toggles_question_requirement_by_message_type(self) -> None:
+        import shutil
+        import subprocess
+
+        from support_backend.dashboard import _EVAL_PROGRESS_SCRIPT
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to validate eval editor change handling")
+        harness = r"""
+const listeners = {};
+const question = { required: true };
+const select = {
+  id: 'eval-case-msg-type',
+  value: 'event',
+  form: { elements: { namedItem(name) { return name === 'question' ? question : null; } } },
+};
+global.window = { addEventListener(name, fn) { listeners[name] = fn; } };
+global.document = { getElementById() { return null; } };
+eval(process.argv[1]);
+listeners.change({ target: select });
+if (question.required) throw Error('event messages must allow an empty question');
+select.value = 'text';
+listeners.change({ target: select });
+if (!question.required) throw Error('text messages must require a question');
+"""
+        result = subprocess.run(
+            [node_bin, "-e", harness, _EVAL_PROGRESS_SCRIPT],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_edit_event_case_preserves_empty_question_and_accepts_event_change(self) -> None:
+        case = next(item for item in self.workspace.load_cases() if item.case_id == "eval_056")
+        page = self.client.get(
+            "/dashboard/eval?tab=cases&prefill_case_id=eval_056", headers=self.admin_headers,
+        )
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('<option value="event" selected>', page.text)
+        self.assertIn('name="event" value="VIEW"', page.text)
+        form = {
+            "case_id": case.case_id,
+            "split": case.split,
+            "category": case.category,
+            "intent_group": case.intent_group,
+            "expected_action": case.expected_action,
+            "question": "",
+        }
+        for fields, expected_event, result in (
+            ({"msg_type": "event", "event": "VIEW"}, "VIEW", "saved"),
+            ({"msg_type": "event", "event": "CLICK"}, "CLICK", "saved"),
+            ({}, "CLICK", "saved"),
+            ({"msg_type": "text", "event": ""}, "CLICK", "error"),
+        ):
+            with self.subTest(fields=fields):
+                response = self.client.post(
+                    "/dashboard/eval/cases/save", headers=self.admin_headers,
+                    data={**form, **fields}, follow_redirects=False,
+                )
+                self.assertEqual(response.status_code, 303)
+                self.assertIn(f"result={result}", response.headers["location"])
+                saved = next(item for item in self.workspace.load_cases() if item.case_id == case.case_id)
+                self.assertEqual(saved, replace(case, event=expected_event))
+
     def test_edit_case_preserves_other_expected_citations(self) -> None:
         case = next(item for item in self.workspace.load_cases() if item.case_id == "eval_018")
         first, *remaining = case.evidence_refs

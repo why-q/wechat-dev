@@ -8,11 +8,12 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import threading
 import time
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Literal, Sequence, overload
 import unicodedata
 
 from .auth import (
@@ -30,6 +31,7 @@ from .auth import (
     valid_username,
     verify_password,
 )
+from .eval_export import redact_eval_text
 from .filters import FilterDecision, default_same_case_matcher, is_reader_closing_ack
 from .learned_rules import (
     DEFAULT_LEARN_AUTO_MIN_READERS,
@@ -62,8 +64,9 @@ from .notifications import (
     classify_notification_reason,
     truncate_notification_text,
 )
+from .policies import PolicyCatalog
 from .presets import normalize_alias_text
-from .runtime_logs import mask_reader_id
+from .runtime_logs import log_warning, mask_reader_id
 from .schema import (
     SCHEMA_SQL as _SCHEMA_SQL,
     SCHEMA_VERSION,
@@ -133,6 +136,31 @@ RESTORABLE_CONFIG_TABLES: tuple[str, ...] = (
 _REQUIRED_BACKUP_TABLES: frozenset[str] = frozenset(
     {"inbound_events", "merge_batches", "staff_cases"}
 )
+_REQUIRED_BACKUP_COLUMNS: dict[str, frozenset[str]] = {
+    "inbound_events": frozenset(
+        {
+            "seq", "received_at_epoch", "received_at_utc", "create_time", "account_id",
+            "reader_id", "msg_type", "event", "content", "filter_category", "filter_reason",
+            "batch_id", "staff_case_id", "client_ip", "wx_headers_json", "raw_body",
+            "expires_at_epoch",
+        }
+    ),
+    "merge_batches": frozenset(
+        {
+            "batch_id", "account_id", "reader_id", "status", "first_received_at_epoch",
+            "last_received_at_epoch", "quiet_deadline_epoch", "max_deadline_epoch",
+            "flush_at_epoch", "message_count", "route_stage", "staff_case_id",
+        }
+    ),
+    "staff_cases": frozenset(
+        {
+            "case_id", "account_id", "reader_id", "source_batch_id", "source_event_seq",
+            "case_kind", "status", "summary", "latest_message", "created_at_epoch",
+            "created_at_utc", "updated_at_epoch", "updated_at_utc", "closed_at_utc",
+            "resolution_note",
+        }
+    ),
+}
 _SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
 WECHAT_INTERACTION_WINDOW_SECONDS = 48 * 3600
 WECHAT_INTERACTION_QUOTA_LIMIT = 5
@@ -160,7 +188,7 @@ _ROUTING_STAFF_FALLBACK = frozenset(
         "tier2_unavailable_fallback",
         "tier2_error_fallback",
         "tier2_fallback",
-        "decision_unknown_fallback",
+        "campus_followup",
         "staff_case_appended",
         "decision_case_followup",
         "fallback_case_followup",
@@ -455,6 +483,24 @@ def _normalize_announcement_fields(title: str, content: str) -> tuple[str, str]:
 
 SameCaseMatcher = Callable[[str, dict[str, Any], float], tuple[bool, str]]
 
+_LEARNED_LABELED_ID_RE = re.compile(
+    r"(?:学号|卡号|借书证(?:号)?|借阅证(?:号)?|一卡通(?:号)?|身份证(?:号)?|手机号)"
+    r"\s*(?:是|为|[:=])?\s*[A-Za-z\d零〇一二两三四五六七八九壹贰叁肆伍陆柒捌玖]{3,}"
+)
+
+
+def _validate_learned_rule_privacy(*texts: str, policy_catalog: Any = None) -> None:
+    catalog = policy_catalog or PolicyCatalog.default()
+    for text in texts:
+        normalized = unicodedata.normalize("NFKC", text).replace(r"\.", ".").replace(r"\-", "-")
+        public_tokens = catalog.preset_and_redaction_guardrails.strip_allowed_public_tokens(normalized)
+        if _LEARNED_LABELED_ID_RE.search(normalized) or redact_eval_text(public_tokens, policy_catalog=catalog)[1]:
+            raise ValueError("private_pattern")
+
+
+class LastActiveAdminError(ValueError):
+    """Raised when an update would remove the last active database administrator."""
+
 
 class SupportStore:
     """Thread-safe SQLite store managing inbound events, merge windows, feedbacks, and staff cases."""
@@ -698,7 +744,6 @@ class SupportStore:
                     ("outbox_case_context", "TEXT NOT NULL DEFAULT ''"),
                     ("outbox_case_id", "INTEGER"),
                     ("outbox_expected_department", "TEXT"),
-                    ("outbox_operator", "TEXT NOT NULL DEFAULT ''"),
                     ("outbox_clear_ignored_seq", "INTEGER"),
                 ):
                     if column not in outbound_cols:
@@ -3735,61 +3780,68 @@ class SupportStore:
             return False
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            if expected_department is not None and not self.can_access_case(case_id, expected_department):
-                return False
-            row = self._conn.execute(
-                "SELECT case_id, status, needs_campus, campus FROM staff_cases WHERE case_id = ?", (case_id,)
-            ).fetchone()
-            if row is None:
-                return False
-            now_val = float(self._clock() if now_epoch is None else now_epoch)
-            now_utc = _utc_iso(now_val)
-            prev_status = str(row["status"])
-            next_status = (
-                "closed" if prev_status == "closed"
-                else "open" if row["needs_campus"] and row["campus"] is None
-                else "replied"
+            return self._mark_staff_case_replied_locked(
+                case_id, text, operator_username, expected_department, now_epoch, attachment_id,
             )
-            with self._conn:
-                self._conn.execute(
-                    """
-                    INSERT INTO staff_case_messages(
-                        case_id, sender_role, content, operator_username,
-                        attachment_id, created_at_epoch, created_at_utc
-                    ) VALUES (?, 'staff', ?, ?, ?, ?, ?)
-                    """,
-                    (case_id, text, operator_username.strip(), attachment_id, now_val, now_utc),
-                )
-                if prev_status == "ignored":
-                    self._conn.execute(
-                        """
-                        UPDATE staff_cases
-                        SET status = ?,
-                            closed_at_utc = NULL,
-                            closed_by = '',
-                            resolution_note = '',
-                            updated_at_epoch = ?,
-                            updated_at_utc = ?
-                        WHERE case_id = ?
-                        """,
-                        (next_status, now_val, now_utc, case_id),
-                    )
-                    self._set_case_events_ignored_locked(case_id, ignored_at_epoch=None, ignored_by="")
-                else:
-                    self._conn.execute(
-                        """
-                        UPDATE staff_cases
-                        SET status = ?, updated_at_epoch = ?, updated_at_utc = ?
-                        WHERE case_id = ?
-                        """,
-                        (next_status, now_val, now_utc, case_id),
-                    )
-                if attachment_id is not None:
-                    self._conn.execute(
-                        "UPDATE media_attachments SET case_id = ? WHERE attachment_id = ?",
-                        (case_id, int(attachment_id)),
-                    )
-            return True
+
+    def _mark_staff_case_replied_locked(
+        self, case_id: int, text: str, operator_username: str, expected_department: str | None,
+        now_epoch: float | None, attachment_id: int | None,
+    ) -> bool:
+        if expected_department is not None and not self.can_access_case(case_id, expected_department):
+            return False
+        row = self._conn.execute(
+            "SELECT case_id, status, needs_campus, campus FROM staff_cases WHERE case_id = ?", (case_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        now_val = float(self._clock() if now_epoch is None else now_epoch)
+        now_utc = _utc_iso(now_val)
+        prev_status = str(row["status"])
+        next_status = (
+            "closed" if prev_status == "closed"
+            else "open" if row["needs_campus"] and row["campus"] is None
+            else "replied"
+        )
+        self._conn.execute(
+            """
+            INSERT INTO staff_case_messages(
+                case_id, sender_role, content, operator_username,
+                attachment_id, created_at_epoch, created_at_utc
+            ) VALUES (?, 'staff', ?, ?, ?, ?, ?)
+            """,
+            (case_id, text, operator_username.strip(), attachment_id, now_val, now_utc),
+        )
+        if prev_status == "ignored":
+            self._conn.execute(
+                """
+                UPDATE staff_cases
+                SET status = ?,
+                    closed_at_utc = NULL,
+                    closed_by = '',
+                    resolution_note = '',
+                    updated_at_epoch = ?,
+                    updated_at_utc = ?
+                WHERE case_id = ?
+                """,
+                (next_status, now_val, now_utc, case_id),
+            )
+            self._set_case_events_ignored_locked(case_id, ignored_at_epoch=None, ignored_by="")
+        else:
+            self._conn.execute(
+                """
+                UPDATE staff_cases
+                SET status = ?, updated_at_epoch = ?, updated_at_utc = ?
+                WHERE case_id = ?
+                """,
+                (next_status, now_val, now_utc, case_id),
+            )
+        if attachment_id is not None:
+            self._conn.execute(
+                "UPDATE media_attachments SET case_id = ? WHERE attachment_id = ?",
+                (case_id, int(attachment_id)),
+            )
+        return True
 
     def _set_case_events_ignored_locked(
         self,
@@ -4203,7 +4255,6 @@ class SupportStore:
         outbox_event_seq: int | None = None,
         outbox_case_id: int | None = None,
         outbox_expected_department: str | None = None,
-        outbox_operator: str = "",
         outbox_clear_ignored_seq: int | None = None,
     ) -> int:
         clean_msg_type = (msg_type or "text").strip().lower() or "text"
@@ -4224,9 +4275,8 @@ class SupportStore:
                         content, delivery_mode, status, errcode, errmsg, duration_ms,
                         operator_username, created_at_epoch, created_at_utc,
                         msg_type, attachment_id, outbox_event_seq, outbox_epoch,
-                        outbox_case_context, outbox_case_id, outbox_expected_department,
-                        outbox_operator, outbox_clear_ignored_seq
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        outbox_case_id, outbox_expected_department, outbox_clear_ignored_seq
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         account_id or "default",
@@ -4245,11 +4295,9 @@ class SupportStore:
                         clean_msg_type,
                         attachment_id,
                         outbox_event_seq,
-                        self._maintenance_epoch if any(value is not None for value in (outbox_event_seq, outbox_case_id, outbox_clear_ignored_seq)) else None,
-                        json.dumps(tuple(case)) if (case := self._outbound_current_case_locked(account_id, reader_id)) is not None else "",
+                        expected_maintenance_epoch,
                         outbox_case_id,
                         outbox_expected_department,
-                        operator_username.strip(),
                         outbox_clear_ignored_seq,
                     ),
                 )
@@ -4465,8 +4513,9 @@ class SupportStore:
         present_storage_names: Iterable[str],
         *,
         reason: str = "not_in_backup",
+        restored_names: Mapping[str, str] | None = None,
     ) -> int:
-        """Mark 'ready' media_attachments whose backing file is absent as expired (caller holds lock & tx)."""
+        """Expire absent attachments and apply any restored filenames. Caller holds lock and transaction."""
         present = {
             str(name or "").strip()
             for name in present_storage_names
@@ -4480,13 +4529,19 @@ class SupportStore:
             WHERE fetch_status = 'ready'
             """
         ).fetchall()
-        missing_ids = [
-            int(row["attachment_id"])
-            for row in rows
-            if str(row["storage_name"] or "").strip() not in present
-        ]
-        if not missing_ids:
-            return 0
+        missing_ids: list[int] = []
+        renamed: list[tuple[str, int]] = []
+        for row in rows:
+            name = str(row["storage_name"] or "").strip()
+            attachment_id = int(row["attachment_id"])
+            if name not in present:
+                missing_ids.append(attachment_id)
+            elif restored_names is not None and restored_names[name] != row["storage_name"]:
+                renamed.append((restored_names[name], attachment_id))
+        if renamed:
+            self._conn.executemany(
+                "UPDATE media_attachments SET storage_name = ? WHERE attachment_id = ?", renamed,
+            )
         for offset in range(0, len(missing_ids), _PURGE_CHUNK_SIZE):
             chunk = missing_ids[offset : offset + _PURGE_CHUNK_SIZE]
             placeholders = ", ".join("?" for _ in chunk)
@@ -4516,6 +4571,45 @@ class SupportStore:
                     reason=reason,
                 )
 
+    def claim_shadow_reply(self, reply_id: int, *, expected_epoch: int) -> tuple[bool, str]:
+        """Reserve one draft for transmission and report its current status."""
+        with self._lock, self._conn:
+            if self._maintenance_epoch != expected_epoch:
+                return False, "cancelled"
+            cursor = self._conn.execute(
+                "UPDATE outbound_replies SET status = 'sending' WHERE reply_id = ? AND status = 'shadow'",
+                (reply_id,),
+            )
+            if cursor.rowcount:
+                return True, "sending"
+            row = self._conn.execute(
+                "SELECT status FROM outbound_replies WHERE reply_id = ?", (reply_id,),
+            ).fetchone()
+            return False, row["status"] if row is not None else "missing"
+
+    def finish_unsent_shadow_reply(
+        self,
+        reply_id: int,
+        *,
+        expected_epoch: int,
+        rejected: bool = False,
+        errcode: int | None = None,
+        errmsg: str = "",
+        duration_ms: int | None = None,
+    ) -> bool:
+        """Return a rejected draft to shadow, or keep an unconfirmed delivery unretryable."""
+        with self._lock, self._conn:
+            if self._maintenance_epoch != expected_epoch:
+                return False
+            cursor = self._conn.execute(
+                """
+                UPDATE outbound_replies SET status = ?, errcode = ?, errmsg = ?, duration_ms = ?
+                WHERE reply_id = ? AND status = 'sending'
+                """,
+                ("shadow" if rejected else "unknown", errcode, errmsg, duration_ms, reply_id),
+            )
+            return cursor.rowcount == 1
+
     def mark_shadow_reply_sent(
         self,
         reply_id: int,
@@ -4526,9 +4620,13 @@ class SupportStore:
         duration_ms: int | None = None,
         operator_username: str = "",
         now_epoch: float | None = None,
+        expected_epoch: int | None = None,
+        campus_case_id: int | None = None,
     ) -> bool:
-        """Promote a shadow outbound_replies row to sent once WeChat delivery succeeds."""
+        """Record confirmed delivery, guarding live claims against maintenance and recovery."""
         with self._lock:
+            if expected_epoch is not None and self._maintenance_epoch != expected_epoch:
+                return False
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             with self._conn:
@@ -4543,7 +4641,7 @@ class SupportStore:
                         operator_username = ?,
                         created_at_epoch = ?,
                         created_at_utc = ?
-                    WHERE reply_id = ? AND status = 'shadow'
+                    WHERE reply_id = ? AND status = ?
                     """,
                     (
                         delivery_mode,
@@ -4554,9 +4652,13 @@ class SupportStore:
                         now_val,
                         now_utc,
                         int(reply_id),
+                        "shadow" if expected_epoch is None else "sending",
                     ),
                 )
-                return cursor.rowcount > 0
+                promoted = cursor.rowcount == 1
+                if promoted and campus_case_id is not None:
+                    self.mark_campus_question_sent(campus_case_id, now_epoch=now_val)
+                return promoted
 
     def get_batch(self, batch_id: int) -> BatchSnapshot | None:
         with self._lock:
@@ -5664,10 +5766,45 @@ class SupportStore:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def list_staff_cases(self, *, limit: int = 20, status: str | None = None) -> list[dict[str, Any]]:
+    @overload
+    def list_staff_cases(
+        self,
+        *,
+        limit: int = 20,
+        status: str | None = None,
+        before: tuple[float, int] | None = None,
+        with_has_more: Literal[False] = False,
+    ) -> list[dict[str, Any]]: ...
+
+    @overload
+    def list_staff_cases(
+        self,
+        *,
+        limit: int = 20,
+        status: str | None = None,
+        before: tuple[float, int] | None = None,
+        with_has_more: Literal[True],
+    ) -> tuple[list[dict[str, Any]], bool]: ...
+
+    def list_staff_cases(
+        self,
+        *,
+        limit: int = 20,
+        status: str | None = None,
+        before: tuple[float, int] | None = None,
+        with_has_more: bool = False,
+    ) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], bool]:
         bounded = max(1, min(limit, 200))
-        where_sql = "WHERE status = ?" if status else ""
-        params: tuple[Any, ...] = (status, bounded) if status else (bounded,)
+        filters = []
+        params: list[Any] = []
+        if status:
+            filters.append("status = ?")
+            params.append(status)
+        if before is not None:
+            filters.append("(updated_at_epoch, case_id) < (?, ?)")
+            params.extend(before)
+        where_sql = "WHERE " + " AND ".join(filters) if filters else ""
+        params.append(bounded + int(with_has_more))
         with self._lock:
             rows = self._conn.execute(
                 f"""
@@ -5678,9 +5815,12 @@ class SupportStore:
                 """,
                 params,
             ).fetchall()
+            has_more = len(rows) > bounded
+            if has_more:
+                rows.pop()
             cases = [self._row_to_case(row).to_dict() for row in rows]
             if not cases:
-                return cases
+                return (cases, False) if with_has_more else cases
             case_ids = [int(item["case_id"]) for item in cases]
             placeholders = ",".join("?" for _ in case_ids)
             msgs_by_case: dict[int, list[dict[str, Any]]] = {cid: [] for cid in case_ids}
@@ -5718,7 +5858,7 @@ class SupportStore:
                 )
             for item in cases:
                 item["messages"] = msgs_by_case.get(int(item["case_id"]), [])
-            return cases
+            return (cases, has_more) if with_has_more else cases
 
     def get_staff_case_with_messages(self, case_id: int) -> dict[str, Any] | None:
         """Fetch a single staff case with its full chronological message thread in 2 queries."""
@@ -5985,17 +6125,29 @@ class SupportStore:
             (account_id or "default", reader_id),
         ).fetchone()
 
-    def pending_outbound_replies(self) -> tuple[int, list[sqlite3.Row]]:
+    def has_triage_reply(self, batch_id: int) -> bool:
         with self._lock:
-            return self._maintenance_epoch, self._conn.execute(
+            return self._conn.execute(
+                """SELECT 1 FROM triage_runs AS tr
+                   JOIN outbound_replies AS o ON o.outbox_run_id = tr.run_id
+                   WHERE tr.batch_id = ? LIMIT 1""", (batch_id,),
+            ).fetchone() is not None
+
+    def recover_pending_outbound_replies(self) -> tuple[int, list[sqlite3.Row]]:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE outbound_replies SET status = 'unknown', errmsg = 'delivery_unconfirmed' "
+                "WHERE status = 'sending'"
+            )
+            rows = self._conn.execute(
                 """
                 SELECT o.account_id, o.reader_id, o.trigger_kind, o.trigger_ref_id, o.content,
                        o.outbox_run_id, o.outbox_event_seq, tr.batch_id, tr.staff_case_id
                 FROM outbound_replies AS o JOIN triage_runs AS tr ON tr.run_id = o.outbox_run_id
-                WHERE o.status = 'pending'
-                ORDER BY o.reply_id
+                WHERE o.status = 'pending' ORDER BY o.reply_id
                 """
             ).fetchall()
+            return self._maintenance_epoch, rows
 
     def claim_triage_reply(
         self, run_id: int, expected_epoch: int, *, recovering: bool, shadow: bool,
@@ -6027,6 +6179,10 @@ class SupportStore:
             stale = (
                 row["outbox_epoch"] != expected_epoch
                 or row["generation"] != row["batch_generation"]
+                or row["batch_status"] != "flushed"
+                or (row["outbox_event_seq"] is not None and row["live_event_seq"] is None)
+                or row["ignored_at_epoch"] is not None
+                or (row["expires_at_epoch"] is not None and row["expires_at_epoch"] <= now)
                 or (row["route_stage"] == "staff_case_appended"
                     and not (row["trigger_kind"] == "staff_case_reopened" and row["batch_case_id"] == case_id))
                 or self.has_open_explicit_handoff(account_id, reader_id)
@@ -6034,11 +6190,7 @@ class SupportStore:
             if not stale and recovering:
                 current_case = self._outbound_current_case_locked(account_id, reader_id)
                 stale = (
-                    row["batch_status"] != "flushed"
-                    or now - row["last_received_at_epoch"] >= WECHAT_INTERACTION_WINDOW_SECONDS
-                    or (row["outbox_event_seq"] is not None and row["live_event_seq"] is None)
-                    or row["ignored_at_epoch"] is not None
-                    or (row["expires_at_epoch"] is not None and row["expires_at_epoch"] <= now)
+                    now - row["last_received_at_epoch"] >= WECHAT_INTERACTION_WINDOW_SECONDS
                     or row["outbox_case_context"] != (json.dumps(tuple(current_case)) if current_case is not None else "")
                     or (case_id is not None and (current_case is None or current_case["case_id"] != case_id))
                 )
@@ -6057,84 +6209,12 @@ class SupportStore:
             )
             return 0 if stale else int(row["reply_id"])
 
-    def claim_outbound_reply(self, reply_id: int, expected_epoch: int, *, recovering: bool = False) -> bool:
-        with self._lock, self._conn:
-            if self._maintenance_epoch != expected_epoch:
-                return False
-            self._conn.execute("BEGIN IMMEDIATE")
-            row = self._conn.execute(
-                """
-                SELECT * FROM outbound_replies WHERE reply_id = ? AND outbox_run_id IS NULL AND status = 'pending'
-                """, (reply_id,),
-            ).fetchone()
-            if row is None or row["outbox_epoch"] != expected_epoch:
-                return False
-            if row["outbox_case_id"] is not None:
-                case = self._conn.execute(
-                    "SELECT account_id, reader_id, status, department FROM staff_cases WHERE case_id = ?",
-                    (row["outbox_case_id"],),
-                ).fetchone()
-                if (case is None or case["account_id"] != row["account_id"] or case["reader_id"] != row["reader_id"]
-                    or case["status"] not in ("open", "replied")
-                    or (row["outbox_expected_department"] is not None
-                        and case["department"] != row["outbox_expected_department"])):
-                    self._conn.execute(
-                        "UPDATE outbound_replies SET status = 'cancelled', errmsg = 'stale_reply_context' WHERE reply_id = ?",
-                        (reply_id,),
-                    )
-                    return False
-            if recovering:
-                latest = self._conn.execute(
-                    """
-                    SELECT seq, received_at_epoch, expires_at_epoch, ignored_at_epoch
-                    FROM inbound_events WHERE account_id = ? AND reader_id = ?
-                    ORDER BY seq DESC LIMIT 1
-                    """, (row["account_id"], row["reader_id"]),
-                ).fetchone()
-                if (latest is None or (row["outbox_event_seq"] is not None and latest["seq"] != row["outbox_event_seq"])
-                    or latest["ignored_at_epoch"] is not None
-                    or (latest["expires_at_epoch"] is not None and latest["expires_at_epoch"] <= self._clock())
-                    or self._clock() - latest["received_at_epoch"] >= WECHAT_INTERACTION_WINDOW_SECONDS
-                    or not self._reader_reply_quota_locked(row["account_id"], row["reader_id"], now_epoch=self._clock())["can_reply"]):
-                    self._conn.execute(
-                        "UPDATE outbound_replies SET status = 'cancelled', errmsg = 'stale_reply_context' WHERE reply_id = ?",
-                        (reply_id,),
-                    )
-                    return False
-            current_case = self._outbound_current_case_locked(row["account_id"], row["reader_id"])
-            if row["outbox_case_context"] != (json.dumps(tuple(current_case)) if current_case is not None else ""):
-                self._conn.execute(
-                    "UPDATE outbound_replies SET status = 'cancelled', errmsg = 'stale_reply_context' WHERE reply_id = ?",
-                    (reply_id,),
-                )
-                return False
-            return self._conn.execute(
-                "UPDATE outbound_replies SET status = 'sending' WHERE reply_id = ? AND status = 'pending'",
-                (reply_id,),
-            ).rowcount == 1
-
-    def recover_pending_outbound_replies(self) -> tuple[int, list[sqlite3.Row]]:
-        with self._lock:
-            self._conn.execute(
-                "UPDATE outbound_replies SET status = 'unknown', errmsg = 'delivery_unconfirmed' "
-                "WHERE status = 'sending'"
-            )
-            rows = self._conn.execute(
-                """
-                SELECT reply_id, account_id, reader_id, trigger_kind, trigger_ref_id, content,
-                       operator_username, msg_type, attachment_id, outbox_run_id, outbox_event_seq,
-                       outbox_case_id, outbox_expected_department, outbox_operator,
-                       outbox_clear_ignored_seq, outbox_epoch
-                FROM outbound_replies WHERE status = 'pending'
-                ORDER BY reply_id
-                """
-            ).fetchall()
-            return self._maintenance_epoch, rows
 
     def finish_outbound_reply(
         self, reply_id: int, *, status: str, errcode: int | None = None, errmsg: str = "",
         duration_ms: int | None = None, delivery_mode: str = "direct_https",
         attachment_id: int | None = None, expected_epoch: int | None = None,
+        campus_case_id: int | None = None,
     ) -> bool:
         if status not in {"sent", "failed", "unknown", "shadow"}:
             raise ValueError("invalid outbound result status")
@@ -6145,9 +6225,8 @@ class SupportStore:
             row = self._conn.execute(
                 "SELECT * FROM outbound_replies WHERE reply_id = ?", (reply_id,),
             ).fetchone()
-            if row is None:
+            if row is None or row["status"] != "sending":
                 return False
-            was_sent = row["status"] == "sent"
             self._conn.execute(
                 """
                 UPDATE outbound_replies
@@ -6162,48 +6241,15 @@ class SupportStore:
                     "UPDATE media_attachments SET reply_id = ? WHERE attachment_id = ?",
                     (reply_id, attachment_id),
                 )
-            if status == "sent" and not was_sent:
+            if status == "sent":
+                if campus_case_id is not None:
+                    self.mark_campus_question_sent(campus_case_id)
                 case_id = row["outbox_case_id"]
-                if case_id is not None and (
-                    row["outbox_expected_department"] is None
-                    or self.can_access_case(int(case_id), row["outbox_expected_department"])
-                ):
-                    case = self._conn.execute(
-                        "SELECT status, needs_campus, campus FROM staff_cases WHERE case_id = ?",
-                        (case_id,),
-                    ).fetchone()
-                    if case is not None:
-                        now_val = float(self._clock())
-                        now_utc = _utc_iso(now_val)
-                        self._conn.execute(
-                            """
-                            INSERT INTO staff_case_messages(
-                                case_id, sender_role, content, operator_username, attachment_id,
-                                created_at_epoch, created_at_utc
-                            ) VALUES (?, 'staff', ?, ?, ?, ?, ?)
-                            """,
-                            (case_id, row["content"], row["outbox_operator"], attachment_id,
-                             now_val, now_utc),
-                        )
-                        next_status = (
-                            "closed" if case["status"] == "closed"
-                            else "open" if case["needs_campus"] and case["campus"] is None
-                            else "replied"
-                        )
-                        self._conn.execute(
-                            """
-                            UPDATE staff_cases SET status = ?, closed_at_utc = NULL, closed_by = '',
-                                resolution_note = '', updated_at_epoch = ?, updated_at_utc = ?
-                            WHERE case_id = ?
-                            """, (next_status, now_val, now_utc, case_id),
-                        )
-                        if case["status"] == "ignored":
-                            self._set_case_events_ignored_locked(case_id, ignored_at_epoch=None, ignored_by="")
-                        if attachment_id is not None:
-                            self._conn.execute(
-                                "UPDATE media_attachments SET case_id = ? WHERE attachment_id = ?",
-                                (case_id, attachment_id),
-                            )
+                if case_id is not None:
+                    self._mark_staff_case_replied_locked(
+                        int(case_id), row["content"], row["operator_username"],
+                        row["outbox_expected_department"], None, attachment_id,
+                    )
                 if row["outbox_clear_ignored_seq"] is not None:
                     self._conn.execute(
                         "UPDATE inbound_events SET ignored_at_epoch = NULL, ignored_by = '' WHERE seq = ?",
@@ -6380,6 +6426,58 @@ class SupportStore:
 
             deleted_total = 0
             with self._conn:
+                has_preset_drafts = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'preset_drafts'"
+                ).fetchone() is not None
+                for start in range(0, len(expired_seqs), _PURGE_CHUNK_SIZE):
+                    chunk = expired_seqs[start : start + _PURGE_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    ignored_batches = {
+                        int(row["batch_id"])
+                        for row in self._conn.execute(
+                            f"""
+                            SELECT DISTINCT COALESCE(ie.batch_id, bm.batch_id) AS batch_id
+                            FROM inbound_events AS ie
+                            LEFT JOIN batch_messages AS bm ON bm.event_seq = ie.seq
+                            WHERE ie.seq IN ({placeholders})
+                              AND ie.ignored_at_epoch IS NOT NULL
+                              AND COALESCE(ie.batch_id, bm.batch_id) IS NOT NULL
+                            """,
+                            chunk,
+                        ).fetchall()
+                    }
+                    for batch_id in ignored_batches:
+                        retained_texts = self._conn.execute(
+                            """
+                            SELECT bm.text_content
+                            FROM batch_messages AS bm
+                            JOIN inbound_events AS ie ON ie.seq = bm.event_seq
+                            WHERE bm.batch_id = ? AND ie.ignored_at_epoch IS NULL
+                            ORDER BY bm.received_at_epoch, bm.event_seq
+                            """,
+                            (batch_id,),
+                        ).fetchall()
+                        merged_text = "\n".join(
+                            str(row["text_content"])
+                            for row in retained_texts
+                            if str(row["text_content"] or "").strip()
+                        )
+                        self._conn.execute(
+                            "UPDATE merge_batches SET merged_text = ? WHERE batch_id = ?",
+                            (merged_text, batch_id),
+                        )
+                    if has_preset_drafts:
+                        self._conn.execute(
+                            f"""
+                            UPDATE preset_drafts SET source_question = ''
+                            WHERE source_event_seq IN (
+                                SELECT seq FROM inbound_events
+                                WHERE seq IN ({placeholders}) AND ignored_at_epoch IS NOT NULL
+                            )
+                            """,
+                            chunk,
+                        )
+
                 for start in range(0, len(att_ids_to_delete), _PURGE_CHUNK_SIZE):
                     achunk = att_ids_to_delete[start : start + _PURGE_CHUNK_SIZE]
                     aplaceholders = ",".join("?" for _ in achunk)
@@ -6448,7 +6546,7 @@ class SupportStore:
         return int(row[0])
 
     def clear_operational_history(self) -> dict[str, int]:
-        """Atomically delete all operational history tables while keeping config, accounts, rules, logs, and sequences."""
+        """Clear history tables, then delete local images. Raise if media cleanup needs retrying."""
         with self._lock:
             with self._conn:
                 counts = self._history_table_counts_locked()
@@ -6510,6 +6608,13 @@ class SupportStore:
             }
             if not _REQUIRED_BACKUP_TABLES.issubset(src_tables):
                 raise ValueError("invalid_backup_schema")
+            for table, required_columns in _REQUIRED_BACKUP_COLUMNS.items():
+                source_columns = {
+                    str(row["name"])
+                    for row in src_conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+                }
+                if not required_columns.issubset(source_columns):
+                    raise ValueError("invalid_backup_schema")
 
             src_announcement_publish_seq = 0
             if "schema_meta" in src_tables:
@@ -6544,7 +6649,13 @@ class SupportStore:
             restored_counts: dict[str, int] = {tbl: 0 for tbl in insert_order}
             media_restored = 0
             media_expired = 0
+            restored_media_names: dict[str, str] = {}
             with self._lock:
+                live_media_names = (
+                    {name.strip() for name in self.list_retained_media_storage_names()}
+                    if self.media_store is not None and media_files
+                    else set()
+                )
                 with self._conn:
                     prev_announcement_publish_seq = (
                         self._current_announcement_publish_seq_locked() if include_config else 0
@@ -6675,26 +6786,13 @@ class SupportStore:
                             )
 
                     if should_sync_media:
-                        present_media_names: Sequence[str] = ()
-                        if self.media_store is not None:
-                            if media_files:
-                                media_restored = int(
-                                    self.media_store.restore_files(
-                                        media_files,
-                                        clear_existing=True,
-                                    )
-                                    or 0
-                                )
-                                list_existing_fn = getattr(self.media_store, "list_existing_files", None)
-                                if callable(list_existing_fn):
-                                    present_media_names = list_existing_fn()
-                                else:
-                                    present_media_names = tuple(media_files.keys())
-                            else:
-                                self.media_store.clear_all_files()
+                        if self.media_store is not None and media_files:
+                            restored_media_names = self.media_store.stage_restore_files(media_files, live_media_names)
+                            media_restored = len(restored_media_names)
                         ready_expired = self._reconcile_media_attachments_with_files_locked(
-                            present_media_names,
+                            restored_media_names,
                             reason="not_in_backup",
+                            restored_names=restored_media_names,
                         )
                         media_expired = pending_expired + ready_expired
                     else:
@@ -6702,6 +6800,16 @@ class SupportStore:
                     next_epoch = self._write_next_maintenance_epoch_locked()
 
                 self._maintenance_epoch = next_epoch
+                if should_sync_media and self.media_store is not None:
+                    # Once the rows commit, only the restored names are live. A retry can also remove orphans.
+                    try:
+                        self.media_store.clear_all_files(keep=set(restored_media_names.values()))
+                    except OSError as exc:
+                        log_warning(
+                            "storage", "history.restore_media_cleanup_failed",
+                            "备份已恢复，但旧图片文件清理失败",
+                            detail={"errno": exc.errno}, store=self,
+                        )
                 if media_stats is not None:
                     media_stats["media_restored"] = media_restored
                     media_stats["media_expired"] = media_expired
@@ -6933,14 +7041,28 @@ class SupportStore:
                 "staff_fallback": 0,
                 "other": 0,
             }
+            # Campus follow-ups can attach to a case without creating a triage run.
             for row in self._conn.execute(
                 """
                 SELECT stage_path, COUNT(*) AS cnt
                 FROM triage_runs
                 WHERE created_at_epoch >= ? AND created_at_epoch < ?
                 GROUP BY stage_path
+                UNION ALL
+                SELECT 'campus_followup',
+                       COUNT(DISTINCT scm.batch_id)
+                       + COUNT(DISTINCT ie.seq) FILTER (WHERE scm.batch_id IS NULL)
+                FROM staff_case_messages AS scm
+                JOIN inbound_events AS ie ON ie.seq = scm.event_seq
+                WHERE scm.created_at_epoch >= ? AND scm.created_at_epoch < ?
+                  AND scm.sender_role = 'reader' AND ie.filter_reason = 'campus_followup'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM triage_runs AS tr
+                      WHERE tr.batch_id = scm.batch_id
+                        AND tr.stage_path IN ('campus_followup', 'staff_case_appended')
+                  )
                 """,
-                (day0_epoch, tomorrow_start_epoch),
+                (day0_epoch, tomorrow_start_epoch, day0_epoch, tomorrow_start_epoch),
             ).fetchall():
                 stage_path = str(row["stage_path"])
                 cnt = int(row["cnt"])
@@ -6950,17 +7072,13 @@ class SupportStore:
                     routing_7d["tier2_rag"] += cnt
                 elif stage_path in _ROUTING_CLARIFY:
                     routing_7d["clarify"] += cnt
+                elif stage_path == "decision_unknown_fallback":
+                    routing_7d["auto_template"] = cnt
                 elif stage_path in _ROUTING_STAFF_FALLBACK:
                     routing_7d["staff_fallback"] += cnt
                 else:
                     routing_7d["other"] += cnt
-            routing_total = (
-                routing_7d["tier1_preset"]
-                + routing_7d["tier2_rag"]
-                + routing_7d["clarify"]
-                + routing_7d["staff_fallback"]
-                + routing_7d["other"]
-            )
+            routing_total = sum(routing_7d.values())
             routing_7d["total"] = routing_total
             routing_7d["auto_rate_pct"] = (
                 round((routing_total - routing_7d["staff_fallback"]) / routing_total * 100.0, 1)
@@ -7386,36 +7504,36 @@ class SupportStore:
         *,
         after_seq: int | None = None,
         after_run_id: int | None = None,
+        through_seq: int | None = None,
+        through_run_id: int | None = None,
+        page_after_seq: int = 0,
         limit: int = 24,
         now_epoch: float | None = None,
         include_content: bool = True,
+        include_counts: bool = True,
         department: str | None = None,
     ) -> dict[str, Any]:
         """Return sanitized recent or incremental inbound routing records for the live flow radar.
 
+        Keep the original after-cursors and both upper bounds until the last page.
         Never returns raw ``reader_id`` (OpenID) or ``account_id``.
         """
         safe_limit = max(1, min(int(limit or 24), 40))
+        incremental = after_seq is not None or after_run_id is not None
+        reader_message = "LOWER(msg_type) <> 'event' AND event = ''"
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_dt = _epoch_to_utc8(now_val)
-            today_start_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-            day0_epoch = (today_start_dt - timedelta(days=6)).timestamp()
-            tomorrow_epoch = (today_start_dt + timedelta(days=1)).timestamp()
-
-            latest_seq_row = self._conn.execute(
-                """
-                SELECT COALESCE(MAX(seq), 0) AS max_seq
-                FROM inbound_events
-                WHERE LOWER(msg_type) <> 'event' AND event = ''
-                """
-            ).fetchone()
-            latest_seq = int(latest_seq_row["max_seq"]) if latest_seq_row is not None else 0
-
-            latest_run_row = self._conn.execute(
-                "SELECT COALESCE(MAX(run_id), 0) AS max_run_id FROM triage_runs"
-            ).fetchone()
-            latest_run_id = int(latest_run_row["max_run_id"]) if latest_run_row is not None else 0
+            latest_seq = through_seq if incremental else None
+            if latest_seq is None:
+                latest_seq = int(self._conn.execute(
+                    f"SELECT COALESCE(MAX(seq), 0) FROM inbound_events WHERE {reader_message}"
+                ).fetchone()[0])
+            latest_run_id = through_run_id if incremental else None
+            if latest_run_id is None:
+                latest_run_id = int(self._conn.execute(
+                    "SELECT COALESCE(MAX(run_id), 0) FROM triage_runs"
+                ).fetchone()[0])
 
             active_batches = {"open": 0, "processing": 0, "queued": 0, "active_total": 0}
             for brow in self._conn.execute(
@@ -7433,85 +7551,87 @@ class SupportStore:
                 active_batches["open"] + active_batches["processing"] + active_batches["queued"]
             )
 
-            filter_counts_7d: dict[str, int] = {
-                "question": 0,
-                "feedback": 0,
-                "greeting": 0,
-                "invalid": 0,
-                "unsupported": 0,
-                "emergency": 0,
-                "human_request": 0,
-                "gray_enroll": 0,
-            }
-            for frow in self._conn.execute(
-                """
-                SELECT filter_category, COUNT(*) AS cnt
+            counts_7d: dict[str, dict[str, int]] = {}
+            if include_counts:
+                today_start_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+                day0_epoch = (today_start_dt - timedelta(days=6)).timestamp()
+                tomorrow_epoch = (today_start_dt + timedelta(days=1)).timestamp()
+                filter_counts_7d = {
+                    "question": 0,
+                    "feedback": 0,
+                    "greeting": 0,
+                    "invalid": 0,
+                    "unsupported": 0,
+                    "emergency": 0,
+                    "human_request": 0,
+                    "gray_enroll": 0,
+                }
+                for frow in self._conn.execute(
+                    f"""
+                    SELECT filter_category, COUNT(*) AS cnt
+                    FROM inbound_events
+                    WHERE received_at_epoch >= ? AND received_at_epoch < ? AND {reader_message}
+                    GROUP BY filter_category
+                    """,
+                    (day0_epoch, tomorrow_epoch),
+                ).fetchall():
+                    cat = str(frow["filter_category"] or "")
+                    if cat in filter_counts_7d:
+                        filter_counts_7d[cat] += int(frow["cnt"])
+
+                stage_counts_7d: dict[str, int] = {}
+                for srow in self._conn.execute(
+                    """
+                    SELECT stage_path, COUNT(*) AS cnt
+                    FROM triage_runs
+                    WHERE created_at_epoch >= ? AND created_at_epoch < ?
+                    GROUP BY stage_path
+                    """,
+                    (day0_epoch, tomorrow_epoch),
+                ).fetchall():
+                    sp = str(srow["stage_path"] or "").strip()
+                    if sp:
+                        stage_counts_7d[sp] = int(srow["cnt"])
+                counts_7d = {"filter_counts_7d": filter_counts_7d, "stage_counts_7d": stage_counts_7d}
+
+            select_events = """
+                SELECT seq, received_at_epoch, account_id, reader_id, msg_type, content,
+                       filter_category, filter_reason, batch_id, staff_case_id, feedback_id
                 FROM inbound_events
-                WHERE received_at_epoch >= ? AND received_at_epoch < ?
-                  AND LOWER(msg_type) <> 'event' AND event = ''
-                GROUP BY filter_category
-                """,
-                (day0_epoch, tomorrow_epoch),
-            ).fetchall():
-                cat = str(frow["filter_category"] or "")
-                if cat in filter_counts_7d:
-                    filter_counts_7d[cat] += int(frow["cnt"])
-
-            stage_counts_7d: dict[str, int] = {}
-            for srow in self._conn.execute(
-                """
-                SELECT stage_path, COUNT(*) AS cnt
-                FROM triage_runs
-                WHERE created_at_epoch >= ? AND created_at_epoch < ?
-                GROUP BY stage_path
-                """,
-                (day0_epoch, tomorrow_epoch),
-            ).fetchall():
-                sp = str(srow["stage_path"] or "").strip()
-                if sp:
-                    stage_counts_7d[sp] = int(srow["cnt"])
-
-            incremental = after_seq is not None or after_run_id is not None
+            """
             if not incremental:
                 event_rows = self._conn.execute(
-                    """
-                    SELECT e.seq, e.received_at_epoch, e.received_at_utc, e.account_id, e.reader_id,
-                           e.msg_type, e.content, e.filter_category, e.filter_reason,
-                           e.batch_id, e.staff_case_id, e.feedback_id
-                    FROM inbound_events e
-                    WHERE LOWER(e.msg_type) <> 'event' AND e.event = ''
-                    ORDER BY e.seq DESC
-                    LIMIT ?
-                    """,
+                    f"{select_events} WHERE {reader_message} ORDER BY seq DESC LIMIT ?",
                     (safe_limit,),
                 ).fetchall()
             else:
-                clauses: list[str] = []
-                params: list[Any] = []
-                if after_seq is not None:
-                    clauses.append("e.seq > ?")
-                    params.append(int(after_seq))
-                if after_run_id is not None:
-                    clauses.append(
-                        "e.batch_id IN (SELECT DISTINCT batch_id FROM triage_runs WHERE run_id > ?)"
+                # Page over the union of new messages and old messages whose batch now has a run.
+                candidates: list[str] = []
+                params: list[int] = []
+                if after_seq is not None and max(after_seq, page_after_seq) < latest_seq:
+                    candidates.append(
+                        f"SELECT seq FROM inbound_events WHERE seq > ? AND seq <= ? AND {reader_message}"
                     )
-                    params.append(int(after_run_id))
-                where_extra = " OR ".join(clauses)
-                params.append(safe_limit)
+                    params.extend((max(after_seq, page_after_seq), latest_seq))
+                if after_run_id is not None and after_run_id < latest_run_id and page_after_seq < latest_seq:
+                    candidates.append(
+                        f"""
+                        SELECT e.seq FROM (
+                            SELECT DISTINCT batch_id FROM triage_runs WHERE run_id > ? AND run_id <= ?
+                        ) AS t
+                        JOIN inbound_events AS e ON e.batch_id = t.batch_id
+                        WHERE e.seq > ? AND e.seq <= ? AND {reader_message}
+                        """
+                    )
+                    params.extend((after_run_id, latest_run_id, page_after_seq, latest_seq))
                 event_rows = self._conn.execute(
-                    f"""
-                    SELECT e.seq, e.received_at_epoch, e.received_at_utc, e.account_id, e.reader_id,
-                           e.msg_type, e.content, e.filter_category, e.filter_reason,
-                           e.batch_id, e.staff_case_id, e.feedback_id
-                    FROM inbound_events e
-                    WHERE LOWER(e.msg_type) <> 'event' AND e.event = ''
-                      AND ({where_extra})
-                    ORDER BY e.seq ASC
-                    LIMIT ?
-                    """,
-                    params,
-                ).fetchall()
+                    f"{select_events} WHERE seq IN ({' UNION '.join(candidates)} ORDER BY seq LIMIT ?) ORDER BY seq",
+                    (*params, safe_limit + 1),
+                ).fetchall() if candidates else []
 
+            has_more = len(event_rows) > safe_limit
+            if has_more:
+                event_rows.pop()
             batch_ids = sorted({int(r["batch_id"]) for r in event_rows if r["batch_id"] is not None})
             batches_by_id: dict[int, dict[str, Any]] = {}
             triage_by_batch: dict[int, dict[str, Any]] = {}
@@ -7550,10 +7670,10 @@ class SupportStore:
                     FROM triage_runs AS t
                     LEFT JOIN outbound_replies AS o ON o.outbox_run_id = t.run_id
                         AND o.account_id = t.account_id AND o.reader_id = t.reader_id
-                    WHERE t.batch_id IN ({ph})
+                    WHERE t.batch_id IN ({ph}) AND t.run_id <= ?
                     ORDER BY t.run_id ASC
                     """,
-                    batch_ids,
+                    (*batch_ids, latest_run_id),
                 ).fetchall():
                     # Ordered ASC so the latest run_id wins for each batch_id.
                     triage_by_batch[int(trow["batch_id"])] = {
@@ -7890,9 +8010,10 @@ class SupportStore:
                 "snapshot_at_utc8": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
                 "latest_seq": latest_seq,
                 "latest_run_id": latest_run_id,
+                "has_more": has_more,
+                "next_page_after_seq": int(event_rows[-1]["seq"]) if has_more else None,
                 "active_batches": active_batches,
-                "filter_counts_7d": filter_counts_7d,
-                "stage_counts_7d": stage_counts_7d,
+                **counts_7d,
                 "items": items,
             }
 
@@ -8446,38 +8567,128 @@ class SupportStore:
             }
 
     def dashboard_librarian_analytics(
-        self, now_epoch: float | None = None, include_closed: bool = False, *, department: str | None = None
+        self,
+        now_epoch: float | None = None,
+        include_closed: bool = False,
+        *,
+        department: str | None = None,
+        page_size: int = 50,
+        cases_page: int = 1,
+        emergency_page: int = 1,
+        closed_page: int = 1,
     ) -> dict[str, Any]:
-        """Return UTC+8 librarian queue, latency, and feedback analytics without ever exposing reader_id."""
+        """Return one scoped page of queue data and complete, consistently scoped analytics."""
         with self._lock:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_dt = _epoch_to_utc8(now_val)
             today_start_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
             today_start_epoch = today_start_dt.timestamp()
             tomorrow_start_epoch = (today_start_dt + timedelta(days=1)).timestamp()
+            page_size = max(1, min(100, int(page_size)))
+            cases_page = max(1, int(cases_page))
+            emergency_page = max(1, int(emergency_page))
+            closed_page = max(1, int(closed_page))
 
-            open_emerg_rows = self._conn.execute(
+            counts_row = self._conn.execute(
                 """
-                SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
-                       department, campus, needs_campus, transfer_version
+                SELECT COUNT(*) AS total,
+                       COALESCE(SUM(case_kind = 'emergency'), 0) AS emergency,
+                       COALESCE(SUM(case_kind <> 'emergency'), 0) AS staff_todo,
+                       COALESCE(SUM(case_kind <> 'emergency' AND created_at_epoch <= ?), 0) AS over_60m,
+                       COALESCE(SUM(case_kind <> 'emergency' AND created_at_epoch > ?
+                                    AND created_at_epoch <= ?), 0) AS m30_60,
+                       COALESCE(SUM(case_kind <> 'emergency' AND created_at_epoch > ?), 0) AS under_30m
                 FROM staff_cases
-                WHERE status = 'open' AND case_kind = 'emergency' AND (? IS NULL OR department = ?)
-                ORDER BY created_at_epoch ASC, case_id ASC
-                LIMIT 100
-                """, (department, department)
-            ).fetchall()
-            open_todo_rows = self._conn.execute(
-                """
-                SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
-                       department, campus, needs_campus, transfer_version
-                FROM staff_cases
-                WHERE status = 'open' AND case_kind <> 'emergency' AND (? IS NULL OR department = ?)
-                ORDER BY created_at_epoch ASC, case_id ASC
-                LIMIT 500
-                """, (department, department)
-            ).fetchall()
+                WHERE status = 'open' AND (? IS NULL OR department = ?)
+                """,
+                (now_val - 3600, now_val - 3600, now_val - 1800, now_val - 1800, department, department),
+            ).fetchone()
+            open_counts = {
+                "total": int(counts_row["total"]),
+                "emergency": int(counts_row["emergency"]),
+                "staff_todo": int(counts_row["staff_todo"]),
+            }
+            wait_buckets = {
+                "emergency": open_counts["emergency"],
+                "over_60m": int(counts_row["over_60m"]),
+                "m30_60": int(counts_row["m30_60"]),
+                "under_30m": int(counts_row["under_30m"]),
+            }
 
-            closed_display_limit = 500 if include_closed else 20
+            # Specialist desks keep a single unified queue; circulation and admins keep a separate emergency queue.
+            split_emergency = department in (None, "circulation")
+            if split_emergency:
+                emergency_total = open_counts["emergency"]
+                cases_total = open_counts["staff_todo"]
+                emergency_page = min(emergency_page, max(1, (emergency_total + page_size - 1) // page_size))
+                cases_page = min(cases_page, max(1, (cases_total + page_size - 1) // page_size))
+                open_emerg_rows = self._conn.execute(
+                    """
+                    SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
+                           department, campus, needs_campus, transfer_version
+                    FROM staff_cases
+                    WHERE status = 'open' AND case_kind = 'emergency' AND (? IS NULL OR department = ?)
+                    ORDER BY created_at_epoch ASC, case_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (department, department, page_size, (emergency_page - 1) * page_size),
+                ).fetchall()
+                open_todo_rows = self._conn.execute(
+                    """
+                    SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
+                           department, campus, needs_campus, transfer_version
+                    FROM staff_cases
+                    WHERE status = 'open' AND case_kind <> 'emergency' AND (? IS NULL OR department = ?)
+                    ORDER BY created_at_epoch ASC, case_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (department, department, page_size, (cases_page - 1) * page_size),
+                ).fetchall()
+            else:
+                emergency_total = 0
+                emergency_page = 1
+                cases_total = open_counts["total"]
+                cases_page = min(cases_page, max(1, (cases_total + page_size - 1) // page_size))
+                open_emerg_rows = []
+                open_todo_rows = self._conn.execute(
+                    """
+                    SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
+                           department, campus, needs_campus, transfer_version
+                    FROM staff_cases
+                    WHERE status = 'open' AND (? IS NULL OR department = ?)
+                    ORDER BY created_at_epoch ASC, case_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (department, department, page_size, (cases_page - 1) * page_size),
+                ).fetchall()
+
+            closed_total = 0
+            closed_detail_rows = []
+            if include_closed:
+                closed_total = int(self._conn.execute(
+                    """
+                    SELECT COUNT(*) FROM staff_cases
+                    WHERE status IN ('replied', 'closed', 'ignored') AND (? IS NULL OR department = ?)
+                    """,
+                    (department, department),
+                ).fetchone()[0])
+                closed_page = min(closed_page, max(1, (closed_total + page_size - 1) // page_size))
+                closed_detail_rows = self._conn.execute(
+                    """
+                    SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
+                           created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
+                           department, campus, needs_campus, transfer_version
+                    FROM staff_cases
+                    WHERE status IN ('replied', 'closed', 'ignored') AND (? IS NULL OR department = ?)
+                    ORDER BY updated_at_epoch DESC, case_id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (department, department, page_size, (closed_page - 1) * page_size),
+                ).fetchall()
+
+            else:
+                closed_page = 1
+
             recent_closed_rows = self._conn.execute(
                 """
                 SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
@@ -8486,45 +8697,11 @@ class SupportStore:
                 FROM staff_cases
                 WHERE status = 'closed' AND (? IS NULL OR department = ?)
                 ORDER BY updated_at_epoch DESC, case_id DESC
-                LIMIT ?
+                LIMIT 20
                 """,
-                (department, department, closed_display_limit),
+                (department, department),
             ).fetchall()
 
-            replied_rows = self._conn.execute(
-                """
-                SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
-                       created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
-                       department, campus, needs_campus, transfer_version
-                FROM staff_cases
-                WHERE status = 'replied' AND (? IS NULL OR department = ?)
-                ORDER BY updated_at_epoch DESC, case_id DESC
-                LIMIT 200
-                """, (department, department)
-            ).fetchall()
-
-            ignored_rows = (
-                self._conn.execute(
-                    """
-                    SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
-                           created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
-                           department, campus, needs_campus, transfer_version
-                    FROM staff_cases
-                    WHERE status = 'ignored' AND (? IS NULL OR department = ?)
-                    ORDER BY updated_at_epoch DESC, case_id DESC
-                    LIMIT ?
-                    """,
-                    (department, department, closed_display_limit),
-                ).fetchall()
-                if include_closed
-                else []
-            )
-            settled_rows = sorted(
-                [*recent_closed_rows, *ignored_rows],
-                key=lambda r: (float(r["updated_at_epoch"]), int(r["case_id"])),
-                reverse=True,
-            )
-            closed_detail_rows = (list(replied_rows) + settled_rows)[:500] if include_closed else []
             msg_case_ids = (
                 [int(r["case_id"]) for r in open_emerg_rows]
                 + [int(r["case_id"]) for r in open_todo_rows]
@@ -8626,42 +8803,22 @@ class SupportStore:
             open_emergency = [_build_open_case(r) for r in open_emerg_rows]
             open_todo = [_build_open_case(r) for r in open_todo_rows]
 
-            open_counts = {
-                "total": len(open_emergency) + len(open_todo),
-                "emergency": len(open_emergency),
-                "staff_todo": len(open_todo),
-            }
-            wait_buckets = {
-                "emergency": len(open_emergency),
-                "over_60m": sum(1 for item in open_todo if item["wait_minutes"] >= 60),
-                "m30_60": sum(1 for item in open_todo if 30 <= item["wait_minutes"] < 60),
-                "under_30m": sum(1 for item in open_todo if item["wait_minutes"] < 30),
-            }
-
-            oldest_candidates: list[tuple[float, int, dict[str, Any]]] = []
-            if open_emerg_rows:
-                oldest_candidates.append(
-                    (
-                        float(open_emerg_rows[0]["created_at_epoch"]),
-                        int(open_emerg_rows[0]["case_id"]),
-                        open_emergency[0],
-                    )
-                )
-            if open_todo_rows:
-                oldest_candidates.append(
-                    (
-                        float(open_todo_rows[0]["created_at_epoch"]),
-                        int(open_todo_rows[0]["case_id"]),
-                        open_todo[0],
-                    )
-                )
-            if oldest_candidates:
-                oldest_candidates.sort(key=lambda item: (item[0], item[1]))
-                oldest_item = oldest_candidates[0][2]
+            oldest_row = self._conn.execute(
+                """
+                SELECT case_id, summary, created_at_epoch
+                FROM staff_cases
+                WHERE status = 'open' AND (? IS NULL OR department = ?)
+                ORDER BY created_at_epoch ASC, case_id ASC
+                LIMIT 1
+                """,
+                (department, department),
+            ).fetchone()
+            if oldest_row is not None:
+                oldest_epoch = float(oldest_row["created_at_epoch"])
                 longest_wait = {
-                    "minutes": oldest_item["wait_minutes"],
-                    "created_hm": oldest_item["created_hm"],
-                    "summary": oldest_item["summary"],
+                    "minutes": max(0, int((now_val - oldest_epoch) // 60)),
+                    "created_hm": _epoch_to_utc8(oldest_epoch).strftime("%H:%M"),
+                    "summary": str(oldest_row["summary"]),
                 }
             else:
                 longest_wait = {"minutes": 0, "created_hm": "", "summary": ""}
@@ -8855,6 +9012,12 @@ class SupportStore:
                 "open_todo": open_todo,
                 "closed_cases": closed_cases,
                 "open_counts": open_counts,
+                "open_queue_total": cases_total,
+                "emergency_queue_total": emergency_total,
+                "closed_total": closed_total,
+                "cases_page": cases_page,
+                "emergency_page": emergency_page,
+                "closed_page": closed_page,
                 "wait_buckets": wait_buckets,
                 "longest_wait": longest_wait,
                 "today_stats": today_stats,
@@ -8904,6 +9067,13 @@ class SupportStore:
             (username,),
         )
         return int(cursor.rowcount)
+
+    def _has_other_active_dashboard_admin_locked(self, username: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM dashboard_users WHERE username != ? AND role = 'admin' "
+            "AND is_active = 1 AND deleted_at_utc IS NULL LIMIT 1",
+            (username,),
+        ).fetchone() is not None
 
     def create_dashboard_user(
         self,
@@ -9048,6 +9218,7 @@ class SupportStore:
         department: str | None = None,
         is_active: bool | None = None,
         now_epoch: float | None = None,
+        has_bootstrap_admin: bool = False,
     ) -> dict[str, Any] | None:
         """Update dashboard user metadata/permissions; disabling a user invalidates their sessions."""
         clean_user = username.strip() if isinstance(username, str) else ""
@@ -9062,7 +9233,8 @@ class SupportStore:
         if department not in (None, "") and department not in DEPARTMENT_LABELS:
             raise ValueError(f"invalid department: {department!r}")
 
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             existing = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active, department
@@ -9085,26 +9257,33 @@ class SupportStore:
                 new_perms_json = str(existing["permissions_json"])
             new_active = (1 if is_active else 0) if is_active is not None else int(existing["is_active"])
             new_department = existing["department"] if department is None else department or None
+            if (
+                existing["role"] == "admin"
+                and existing["is_active"]
+                and (new_role != "admin" or not new_active)
+                and not has_bootstrap_admin
+                and not self._has_other_active_dashboard_admin_locked(clean_user)
+            ):
+                raise LastActiveAdminError("cannot update the last active database administrator")
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
 
-            with self._conn:
-                self._conn.execute(
-                    """
-                    UPDATE dashboard_users
-                    SET display_name = ?,
-                        role = ?,
-                        permissions_json = ?,
-                        is_active = ?,
-                        department = ?,
-                        updated_at_epoch = ?,
-                        updated_at_utc = ?
-                    WHERE username = ? AND deleted_at_utc IS NULL
-                    """,
-                    (new_display, new_role, new_perms_json, new_active, new_department, now_val, now_utc, clean_user),
-                )
-                if is_active is False or new_role != str(existing["role"]) or new_department != existing["department"]:
-                    self._delete_user_sessions_locked(clean_user)
+            self._conn.execute(
+                """
+                UPDATE dashboard_users
+                SET display_name = ?,
+                    role = ?,
+                    permissions_json = ?,
+                    is_active = ?,
+                    department = ?,
+                    updated_at_epoch = ?,
+                    updated_at_utc = ?
+                WHERE username = ? AND deleted_at_utc IS NULL
+                """,
+                (new_display, new_role, new_perms_json, new_active, new_department, now_val, now_utc, clean_user),
+            )
+            if is_active is False or new_role != str(existing["role"]) or new_department != existing["department"]:
+                self._delete_user_sessions_locked(clean_user)
 
             row = self._conn.execute(
                 """
@@ -9131,14 +9310,13 @@ class SupportStore:
                 return "not-found"
             if username == operator:
                 return "self-protected"
-            if row["role"] == "admin" and row["is_active"] and not has_bootstrap_admin:
-                other = self._conn.execute(
-                    "SELECT 1 FROM dashboard_users WHERE username != ? AND role = 'admin' "
-                    "AND is_active = 1 AND deleted_at_utc IS NULL LIMIT 1",
-                    (username,),
-                ).fetchone()
-                if other is None:
-                    return "last-admin"
+            if (
+                row["role"] == "admin"
+                and row["is_active"]
+                and not has_bootstrap_admin
+                and not self._has_other_active_dashboard_admin_locked(username)
+            ):
+                return "last-admin"
             now_val = float(self._clock())
             now_utc = _utc_iso(now_val)
             self._conn.execute(
@@ -10732,6 +10910,49 @@ class SupportStore:
                 "todo_count": max(0, total - emergency),
             }
 
+    def get_librarian_case_queue_position(
+        self, case_id: int, *, department: str | None = None, page_size: int = 50
+    ) -> dict[str, int | str] | None:
+        """Return an accessible case's queue and one-based page in queue order."""
+        case_id = int(case_id)
+        page_size = max(1, min(100, int(page_size)))
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT status, case_kind, created_at_epoch, updated_at_epoch FROM staff_cases
+                   WHERE case_id = ? AND (? IS NULL OR department = ?)""",
+                (case_id, department, department),
+            ).fetchone()
+            if row is None:
+                return None
+
+            if row["status"] in ("replied", "closed", "ignored"):
+                updated = row["updated_at_epoch"]
+                rank = self._conn.execute(
+                    """SELECT COUNT(*) FROM staff_cases
+                       WHERE status IN ('replied', 'closed', 'ignored') AND (? IS NULL OR department = ?)
+                         AND (updated_at_epoch > ? OR (updated_at_epoch = ? AND case_id >= ?))""",
+                    (department, department, updated, updated, case_id),
+                ).fetchone()[0]
+                return {"queue": "closed", "page": (rank - 1) // page_size + 1}
+            if row["status"] != "open":
+                return None
+
+            split_emergency = department in (None, "circulation")
+            is_emergency = row["case_kind"] == "emergency"
+            queue = "emergency" if split_emergency and is_emergency else "cases"
+            where_kind = (
+                " AND case_kind = 'emergency'" if queue == "emergency"
+                else " AND case_kind <> 'emergency'" if split_emergency
+                else ""
+            )
+            rank = int(self._conn.execute(
+                f"""SELECT COUNT(*) FROM staff_cases
+                    WHERE status = 'open' AND (? IS NULL OR department = ?){where_kind}
+                      AND (created_at_epoch < ? OR (created_at_epoch = ? AND case_id <= ?))""",
+                (department, department, row["created_at_epoch"], row["created_at_epoch"], case_id),
+            ).fetchone()[0])
+            return {"queue": queue, "page": (rank - 1) // page_size + 1}
+
     def poll_department_notifications(
         self, department: str, *, after_id: int | None = None, limit: int = 20,
     ) -> dict[str, Any]:
@@ -11927,6 +12148,10 @@ class SupportStore:
         normalized_pattern: str | None = None,
         target_kind: str | None = None,
         target_id: str | None = None,
+        existing_preset_aliases: Mapping[str, str] | None = None,
+        gray_enroll_keyword: str = "",
+        filter_rule_catalog: Any = None,
+        policy_catalog: Any = None,
         now_epoch: float | None = None,
     ) -> LearnedRule | None:
         """Approve a rule, optionally editing pattern/match_type or rebinding to another template."""
@@ -11960,11 +12185,17 @@ class SupportStore:
                 elif normalize_learned_pattern(eff_raw_example) != old_pattern:
                     eff_raw_example = old_pattern
                 ok, reason, eff_pattern = validate_exact_candidate(
-                    eff_raw_example, target_kind=eff_kind, target_id=eff_target_id
+                    eff_raw_example,
+                    target_kind=eff_kind,
+                    target_id=eff_target_id,
+                    existing_preset_aliases=existing_preset_aliases,
+                    gray_enroll_keyword=gray_enroll_keyword,
+                    filter_rule_catalog=filter_rule_catalog,
+                    policy_catalog=policy_catalog,
                 )
                 if not ok:
                     raise ValueError(reason)
-                eff_raw_example = " ".join(eff_raw_example.split())[:32]
+                eff_raw_example = " ".join(eff_raw_example.split())
             elif eff_type == "exact":
                 eff_pattern = normalize_learned_pattern(eff_pattern)
                 if not eff_pattern:
@@ -11972,11 +12203,12 @@ class SupportStore:
                 if provided_pattern and (
                     eff_pattern != old_pattern or normalize_learned_pattern(eff_raw_example) != eff_pattern
                 ):
-                    eff_raw_example = " ".join(provided_pattern.split())[:32]
+                    eff_raw_example = " ".join(provided_pattern.split())
             else:
-                ok, reason = validate_regex_pattern(eff_pattern)
+                ok, reason = validate_regex_pattern(eff_pattern, policy_catalog=policy_catalog)
                 if not ok:
                     raise ValueError(f"invalid regex pattern: {reason}")
+            _validate_learned_rule_privacy(eff_pattern, eff_raw_example, policy_catalog=policy_catalog)
             try:
                 with self._conn:
                     self._conn.execute(
@@ -12002,7 +12234,7 @@ class SupportStore:
                             eff_target_id,
                             eff_type,
                             eff_pattern,
-                            eff_raw_example,
+                            eff_raw_example[:32],
                             now_val,
                             now_utc,
                             now_val,
@@ -12027,6 +12259,10 @@ class SupportStore:
         match_type: str = "exact",
         pattern: str,
         operator_username: str = "",
+        existing_preset_aliases: Mapping[str, str] | None = None,
+        gray_enroll_keyword: str = "",
+        filter_rule_catalog: Any = None,
+        policy_catalog: Any = None,
         now_epoch: float | None = None,
     ) -> LearnedRule:
         """Manually add (or reactivate for same template) an active keyword or anchored regex rule."""
@@ -12044,7 +12280,13 @@ class SupportStore:
             if clean_type != "exact":
                 raise ValueError("onsite_requires_exact")
             ok, reason, eff_pattern = validate_exact_candidate(
-                raw_pattern, target_kind=clean_kind, target_id=clean_target
+                raw_pattern,
+                target_kind=clean_kind,
+                target_id=clean_target,
+                existing_preset_aliases=existing_preset_aliases,
+                gray_enroll_keyword=gray_enroll_keyword,
+                filter_rule_catalog=filter_rule_catalog,
+                policy_catalog=policy_catalog,
             )
             if not ok:
                 raise ValueError(reason)
@@ -12054,9 +12296,10 @@ class SupportStore:
                 raise ValueError("invalid_exact_pattern")
         else:
             eff_pattern = raw_input
-            ok, reason = validate_regex_pattern(eff_pattern)
+            ok, reason = validate_regex_pattern(eff_pattern, policy_catalog=policy_catalog)
             if not ok:
                 raise ValueError(f"invalid_regex:{reason}")
+        _validate_learned_rule_privacy(eff_pattern, raw_input, policy_catalog=policy_catalog)
 
         now_val = float(self._clock() if now_epoch is None else now_epoch)
         now_utc = _utc_iso(now_val)
@@ -12736,6 +12979,7 @@ class SupportStore:
         if row is None:
             return (None, "")
         return (int(row["announcement_id"]), str(row["title"] or ""))
+
 
     def get_announcement_unread_status(self, username: str) -> dict[str, int]:
         """Return announcement counts, latest_seq, user's last_read_seq, and unread_count."""

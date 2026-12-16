@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
 
 from support_backend.dashboard_charts import (
     render_admin_overview,
@@ -17,6 +20,8 @@ from support_backend.dashboard_charts import (
     render_stack_hbar_list,
     render_triage_audit_panel,
 )
+from support_backend.db import SupportStore
+from support_backend.filters import FilterDecision
 
 
 def _assert_no_bad_numbers(test: unittest.TestCase, markup: str) -> None:
@@ -367,6 +372,74 @@ class DashboardChartsTests(unittest.TestCase):
         self.assertIn("影子模式", empty_out)
         self.assertIn("暂无记录", empty_out)
         _assert_no_bad_numbers(self, empty_out)
+
+    def test_stage_route_buckets(self):
+        midnight_utc8 = datetime(2026, 12, 9, 16, tzinfo=timezone.utc).timestamp()
+        now = midnight_utc8 - 120
+        with tempfile.TemporaryDirectory() as tmp, SupportStore(
+            Path(tmp) / "support.db", clock=lambda: now, merge_enabled=True,
+        ) as store:
+            def ingest(reader: str, text: str):
+                return store.ingest_event(
+                    {"to_user": "library", "from_user": reader, "msg_type": "text", "content": text},
+                    FilterDecision(category="question", reason="question", normalized_text=text),
+                )
+
+            store.defer_case_routing_to_triage = True
+            original = store.flush_batch(ingest("batched", "阅览室太热").batch.batch_id)
+            case = store.create_campus_case(
+                account_id="library", reader_id="batched", summary="阅览室太热",
+                source_batch_id=original.batch.batch_id, source_event_seq=original.event_seqs[-1],
+            )
+            followup_id = ingest("batched", "二楼").batch.batch_id
+            ingest("batched", "靠窗")
+            now = midnight_utc8 + 1
+            followup = store.flush_batch(followup_id)
+            self.assertEqual(len(followup.event_seqs), 2)
+            self.assertIsNotNone(store.append_campus_followup(
+                case.case_id, account_id="library", reader_id="batched", merged_text=followup.batch.merged_text,
+                campus=None, source_batch_id=followup_id, source_event_seq=followup.event_seqs[-1],
+                expected_generation=followup.batch.generation,
+            ))
+
+            direct_case = store.create_campus_case(account_id="library", reader_id="direct", summary="太热")
+            store.set_campus_reply_parser(lambda text, campus, summary: "east_coast" if text == "东海岸" else None)
+            direct = ingest("direct", "东海岸")
+            self.assertEqual(direct.staff_case_id, direct_case.case_id)
+            self.assertIsNone(direct.batch)
+
+            for i, stage in enumerate((
+                "decision_unknown_fallback", "tier2_short", "tier2_staff", "custom_experimental", "decision_unknown_fallback",
+            )):
+                reader = f"reader-{i}"
+                run = store.flush_batch(ingest(reader, "测试咨询").batch.batch_id)
+                store.record_triage_run(
+                    batch_id=run.batch.batch_id, account_id="library", reader_id=reader,
+                    generation=run.batch.generation, clarified_already=False, stage_path=stage,
+                )
+
+            # The seven-day window starts after receipt but before the batched follow-up was applied.
+            snapshot = midnight_utc8 + 6 * 86400
+            analytics = store.dashboard_admin_analytics(now_epoch=snapshot)
+            self.assertEqual(analytics["routing_7d"], {
+                "tier1_preset": 0, "tier2_rag": 1, "clarify": 0, "auto_template": 2,
+                "staff_fallback": 3, "other": 1, "total": 7, "auto_rate_pct": 57.1,
+            })
+
+            # A persisted triage run for the same batched follow-up must not double the count.
+            store.record_triage_run(
+                batch_id=followup_id, account_id="library", reader_id="batched",
+                generation=followup.batch.generation, clarified_already=False, stage_path="campus_followup",
+                staff_case_id=case.case_id,
+            )
+            self.assertEqual(store.dashboard_admin_analytics(now_epoch=snapshot)["routing_7d"], analytics["routing_7d"])
+
+        out = render_admin_overview(analytics, reply_mode_text="")
+        self.assertEqual(out.count("自动 57.1%"), 2)
+        self.assertIn("超范围模板2条", out)
+        self.assertIn("馆员兜底3条", out)
+        del analytics["routing_7d"]["auto_rate_pct"]
+        self.assertIn("自动 57.1%", render_admin_overview(analytics, reply_mode_text=""))
 
     def test_reply_outcomes_show_unconfirmed_and_use_only_confirmed_rates(self):
         counts = {"sent": 3, "failed": 1, "unknown": 2, "shadow": 4, "pending": 5, "sending": 6, "cancelled": 7}

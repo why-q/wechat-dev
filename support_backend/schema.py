@@ -528,7 +528,6 @@ CREATE TABLE IF NOT EXISTS outbound_replies (
     outbox_case_context TEXT NOT NULL DEFAULT '',
     outbox_case_id INTEGER,
     outbox_expected_department TEXT,
-    outbox_operator TEXT NOT NULL DEFAULT '',
     outbox_clear_ignored_seq INTEGER
 );
 

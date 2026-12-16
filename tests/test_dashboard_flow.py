@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 import xml.etree.ElementTree as ET
 
 from fastapi import FastAPI
@@ -629,6 +629,10 @@ function createEnv(opts) {
   const detailCard = reg('section', 'flow-detail-card', 'flow-detail-card');
   const statusWrap = reg('span', 'flow-live-status', 'flow-live-status');
   const statusText = reg('span', 'flow-live-status-text');
+  const gateCount = new MockElement('text');
+  gateCount.setAttribute('data-gate-count', 'gate_instant');
+  gateCount.textContent = '1';
+  svg.appendChild(gateCount);
   const summaryChip = reg('span', 'flow-strip-summary');
   const liveBtn = reg('button', 'flow-live-toggle');
   const replayBtn = reg('button', 'flow-replay-btn');
@@ -713,8 +717,9 @@ function createEnv(opts) {
     cancelAnimationFrame(id) {
       rafQueue.forEach((r) => { if (r.id === id) r.cancelled = true; });
     },
-    fetch() {
+    fetch(url) {
       fetchCount += 1;
+      if (opts.fetch) return opts.fetch(new URL(url, 'https://dashboard.example').searchParams);
       return Promise.resolve({
         ok: true,
         status: 200,
@@ -749,6 +754,8 @@ function createEnv(opts) {
     aircraftLayer,
     stripList,
     detailCard,
+    statusText,
+    gateCount,
     replayBtn,
     demoBtn,
     speedGroup,
@@ -966,6 +973,57 @@ async function runAll() {
     assert(env.stripList.textContent.includes('发送结果未确认'));
     assert(env.detailCard.textContent.includes('发送结果未确认'));
   }
+
+  // A failed continuation must resume, even when the history refresh is due.
+  {
+    const arrived = (seq) => ({...POLL_DATA.items[0], seq, excerpt: `突发消息 ${seq}`, message_text: `突发消息 ${seq}`});
+    const empty = {latest_seq: 102, latest_run_id: 2, has_more: false, items: []};
+    const page = {latest_seq: 104, latest_run_id: 4, has_more: true, next_page_after_seq: 103,
+      items: [{...arrived(99), run_id: 3}, arrived(103)]};
+    const updated = {...arrived(104), outbound_status: 'unknown', outbound_label: '发送结果未确认', outbound_cls: 'urgent'};
+    const history = {latest_seq: 105, latest_run_id: 5, counts: {gates: {gate_instant: 7}}, items: [arrived(105), updated]};
+    const replies = [empty, empty, empty, page, null,
+      {...page, has_more: false, items: [arrived(104)]}, history,
+      {...empty, latest_seq: 105, latest_run_id: 5, items: [arrived(105)]}];
+    const requests = [];
+    const env = createEnv({
+      seed: {...SEED, items: [...SEED.items].reverse()},
+      fetch(query) {
+        requests.push(Object.fromEntries(query));
+        const data = replies.shift();
+        return Promise.resolve({ok: !!data, status: data ? 200 : 503, json: () => Promise.resolve(data)});
+      },
+    });
+    env.timeouts.forEach((t) => { t.cleared = true; });
+    async function tick() {
+      env.intervals[0].fn();
+      await new Promise((r) => setImmediate(r));
+      env.flushTimeouts();
+    }
+    for (let i = 0; i < 4; i += 1) await tick();
+    assert(env.statusText.textContent.includes('轮询异常'));
+    const rows = env.stripList.querySelectorAll('.flow-strip-item');
+    assert.deepStrictEqual(rows.map((row) => row.getAttribute('data-seq')), ['103', '102', '101', '99']);
+    assert.strictEqual(env.gateCount.textContent, '1');
+    assert.strictEqual(env.aircraftLayer.children.length, 2);
+
+    await tick();
+    assert.deepStrictEqual(requests[4], {limit: '20', after_seq: '102', after_run_id: '2',
+      through_seq: '104', through_run_id: '4', page_after_seq: '103'});
+    assert.deepStrictEqual(requests[5], requests[4]);
+    assert.deepStrictEqual(requests[6], {limit: '20'});
+    assert(env.stripList.textContent.includes('突发消息 104'));
+    assert(!env.stripList.textContent.includes('突发消息 105'));
+    assert(env.detailCard.textContent.includes('发送结果未确认'));
+    assert.strictEqual(env.gateCount.textContent, '7');
+    assert.strictEqual(env.aircraftLayer.children.length, 3);
+
+    await tick();
+    assert.strictEqual(requests[7].after_seq, '104');
+    assert.strictEqual(requests[7].after_run_id, '4');
+    assert(env.stripList.textContent.includes('突发消息 105'));
+    assert.strictEqual(env.gateCount.textContent, '7');
+  }
 }
 
 runAll().catch((err) => {
@@ -1145,6 +1203,78 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
             )
         )
         self.assertEqual(empty_delta["items"], [])
+
+    def test_feed_pages_bursts_of_messages_and_triage_in_one_fixed_window(self) -> None:
+        self.store.merge_enabled = False
+
+        def ingest(msg_id, category="greeting", *, msg_type="text"):
+            return self.store.ingest_event(
+                {"to_user": "gh_synthetic", "from_user": msg_id, "msg_type": msg_type,
+                 "event": "VIEW" if msg_type == "event" else "", "msg_id": msg_id, "content": msg_id},
+                FilterDecision(category=category, reason="valid_text", normalized_text=msg_id),
+            )
+
+        def triage(event, stage="exact_alias"):
+            assert event.batch is not None
+            return self.store.record_triage_run(
+                batch_id=event.batch.batch_id, account_id=event.batch.account_id,
+                reader_id=event.batch.reader_id, generation=1, clarified_already=False, stage_path=stage,
+            )
+
+        def feed(**params):
+            resp = self.client.request(
+                "GET", f"{FLOW_FEED_PATH}?{urlencode({'limit': 20, **params})}", headers=self.admin_hdr,
+            )
+            self.assertEqual(resp.status_code, 200)
+            return json.loads(resp.text)
+
+        questions = [ingest(f"question-{i}", "question") for i in range(43)]
+        history = feed()
+        self.assertEqual([it["seq"] for it in history["items"]], [ev.seq for ev in questions[-20:]][::-1])
+        self.assertEqual(history["counts"]["edges"]["e_in_flt"], len(questions))
+        cursors = {"after_seq": history["latest_seq"], "after_run_id": history["latest_run_id"]}
+        expected = {ev.seq: triage(ev) for ev in reversed(questions)}
+        expected.update((ingest(f"hello-{i}").seq, None) for i in range(43))
+        new_question = ingest("new-question", "question")
+        expected[new_question.seq] = triage(new_question)
+        ignored = ingest("menu-view", "unsupported", msg_type="event")
+
+        first = feed(**cursors)
+        self.assertTrue(first.get("has_more"))
+        window = {"through_seq": first["latest_seq"], "through_run_id": first["latest_run_id"]}
+        self.assertEqual(window, {"through_seq": new_question.seq, "through_run_id": expected[new_question.seq]})
+        late = ingest("late-hello")
+        late_run_id = triage(questions[-1], "tier2_short")
+
+        rows = []
+        page = first
+        for offset in range(0, len(expected), 20):
+            self.assertNotIn("counts", page)
+            self.assertEqual((page["latest_seq"], page["latest_run_id"]), tuple(window.values()))
+            self.assertEqual(len(page["items"]), min(20, len(expected) - offset))
+            rows.extend((it["seq"], it["run_id"]) for it in page["items"])
+            has_more = offset + 20 < len(expected)
+            self.assertEqual(page["has_more"], has_more)
+            if has_more:
+                page = feed(**cursors, **window, page_after_seq=page["next_page_after_seq"])
+        self.assertEqual(rows, sorted(expected.items()))
+        self.assertNotIn(ignored.seq, dict(rows))
+
+        next_poll = feed(after_seq=window["through_seq"], after_run_id=window["through_run_id"], limit=2)
+        self.assertFalse(next_poll["has_more"])
+        self.assertEqual(
+            [(it["seq"], it["run_id"]) for it in next_poll["items"]],
+            [(questions[-1].seq, late_run_id), (late.seq, None)],
+        )
+        empty = feed(after_seq=late.seq, after_run_id=late_run_id)
+        self.assertEqual((empty["items"], empty["has_more"]), ([], False))
+        refreshed = feed()
+        self.assertEqual(refreshed["counts"]["gates"]["gate_rag"], 1)
+        # The shared inbound corridor counts both the late greeting and the additional triage run.
+        self.assertEqual(refreshed["counts"]["edges"]["e_in_flt"], len(expected) + 2)
+        light_history = feed(include_counts=0)
+        self.assertNotIn("counts", light_history)
+        self.assertEqual(light_history["items"], refreshed["items"])
 
     def test_explicit_handoff_shows_its_unconfirmed_ack_without_assigning_it_to_followup(self) -> None:
         first = self.store.ingest_event(

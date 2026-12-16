@@ -61,6 +61,42 @@ def _build_app(tmp_path: Path):
 
 
 class DashboardLearnedRulesTests(unittest.TestCase):
+    def test_manual_create_and_approval_reject_identity_without_echoing_it(self):
+        async def scenario(app, store, responder):
+            candidate = store.record_learned_rule_candidate(
+                target_kind="preset", target_id="preset_opening_hours", normalized_pattern="何时开门",
+                raw_example="何时开门？", reader_hash="sample", confidence=0.75, auto_eligible=False,
+            )["rule"]
+            origin = "https://dashboard.example.test"
+            headers = {"Authorization": _basic_auth("admin", "secret-admin-password-123"), "Origin": origin}
+            private = "学号２０２４１２３４"
+            create = "/dashboard/admin/learned-rules/create"
+            approve = f"/dashboard/admin/learned-rules/{candidate.rule_id}/approve"
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin, headers=headers) as client:
+                for path, data in (
+                    (create, {"target_key": "preset:preset_opening_hours", "pattern": private}),
+                    (approve, {"normalized_pattern": private}),
+                ):
+                    response = await client.post(path, data=data)
+                    assert response.status_code == 303 and "result=private-pattern" in response.headers["location"]
+                    page = await client.get(response.headers["location"])
+                    assert page.status_code == 200 and "私人身份信息" in page.text
+                    assert private not in page.text and "20241234" not in page.text
+                assert store.list_learned_rules() == [candidate]
+                assert responder.learned_rule_matcher.match_tier1(private) == (None, "")
+
+                created = await client.post(create, data={"target_key": "preset:preset_opening_hours", "pattern": "学号"})
+                assert "result=created" in created.headers["location"]
+                hit, stage = responder.learned_rule_matcher.match_tier1("学号")
+                assert hit.target_id == "preset_opening_hours" and stage == "learned_exact"
+
+        with tempfile.TemporaryDirectory() as directory:
+            app, store, responder = _build_app(Path(directory))
+            try:
+                asyncio.run(scenario(app, store, responder))
+            finally:
+                store.close()
+
     def test_onsite_approval_rejects_regex_and_loads_only_the_whole_phrase(self):
         async def scenario(app, store, responder):
             candidate = store.record_learned_rule_candidate(

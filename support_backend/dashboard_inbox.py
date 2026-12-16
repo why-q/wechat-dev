@@ -570,6 +570,7 @@ def _inbox_paging_href(
     inbox_filter: str | None = None,
     inbox_page: int = 1,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     page_size: int = PAGE_SIZE,
 ) -> str:
@@ -587,6 +588,8 @@ def _inbox_paging_href(
         params.append(f"page_size={int(page_size)}")
     if cases_page > 1:
         params.append(f"cases_page={int(cases_page)}")
+    if emergency_page > 1:
+        params.append(f"emergency_page={int(emergency_page)}")
     if closed_page > 1:
         params.append(f"closed_page={int(closed_page)}")
     if before is None and inbox_page > 1:
@@ -605,6 +608,7 @@ def _render_inbox_filter_toggle(
     hide_auto_replied: bool = False,
     inbox_filter: str | None = None,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     page_size: int = PAGE_SIZE,
 ) -> str:
@@ -615,6 +619,7 @@ def _render_inbox_filter_toggle(
         show_closed=show_closed,
         inbox_filter=INBOX_FILTER_ALL,
         cases_page=cases_page,
+        emergency_page=emergency_page,
         closed_page=closed_page,
         page_size=page_size,
     )
@@ -624,6 +629,7 @@ def _render_inbox_filter_toggle(
         show_closed=show_closed,
         inbox_filter=INBOX_FILTER_HIDE_AUTO,
         cases_page=cases_page,
+        emergency_page=emergency_page,
         closed_page=closed_page,
         page_size=page_size,
     )
@@ -633,6 +639,7 @@ def _render_inbox_filter_toggle(
         show_closed=show_closed,
         inbox_filter=INBOX_FILTER_HIDE_REPLIED,
         cases_page=cases_page,
+        emergency_page=emergency_page,
         closed_page=closed_page,
         page_size=page_size,
     )
@@ -689,6 +696,7 @@ def _inbox_form_state_inputs(
     page_size: int = PAGE_SIZE,
     inbox_page: int = 1,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
 ) -> str:
     show_val = "all" if show_closed else "open"
@@ -700,6 +708,8 @@ def _inbox_form_state_inputs(
         extra_hidden += f'<input type="hidden" name="inbox_page" value="{int(inbox_page)}">'
     if cases_page > 1:
         extra_hidden += f'<input type="hidden" name="cases_page" value="{int(cases_page)}">'
+    if emergency_page > 1:
+        extra_hidden += f'<input type="hidden" name="emergency_page" value="{int(emergency_page)}">'
     if closed_page > 1:
         extra_hidden += f'<input type="hidden" name="closed_page" value="{int(closed_page)}">'
     return (
@@ -734,6 +744,7 @@ def _render_auto_replies(
     page_size: int = PAGE_SIZE,
     inbox_page: int = 1,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
 ) -> tuple[str, bool]:
     raw_replies = row.get("auto_replies")
@@ -752,6 +763,7 @@ def _render_auto_replies(
             page_size=page_size,
             inbox_page=inbox_page,
             cases_page=cases_page,
+            emergency_page=emergency_page,
             closed_page=closed_page,
         )
         if (can_reply and quota_can_reply)
@@ -948,6 +960,7 @@ def _render_inbox_ignore_control(
     page_size: int = PAGE_SIZE,
     inbox_page: int = 1,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
 ) -> tuple[str, str]:
     seq = _safe_int(row.get("seq"), 0)
@@ -959,6 +972,7 @@ def _render_inbox_ignore_control(
         page_size=page_size,
         inbox_page=inbox_page,
         cases_page=cases_page,
+        emergency_page=emergency_page,
         closed_page=closed_page,
     )
     ignored = bool(row.get("ignored"))
@@ -987,6 +1001,7 @@ def _render_inbox_remediation_controls(
     page_size: int = PAGE_SIZE,
     inbox_page: int = 1,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
 ) -> list[tuple[str, str]]:
     seq = _safe_int(row.get("seq"), 0)
@@ -1004,6 +1019,7 @@ def _render_inbox_remediation_controls(
         page_size=page_size,
         inbox_page=inbox_page,
         cases_page=cases_page,
+        emergency_page=emergency_page,
         closed_page=closed_page,
     )
     parts: list[tuple[str, str]] = []
@@ -1068,6 +1084,7 @@ def render_inbox(
     page: int = 1,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     can_reply: bool = False,
     can_ignore: bool = False,
@@ -1114,6 +1131,7 @@ def render_inbox(
         inbox_filter=resolved_filter,
         inbox_page=1,
         cases_page=cases_page,
+        emergency_page=emergency_page,
         closed_page=closed_page,
         page_size=safe_size,
     )
@@ -1122,6 +1140,7 @@ def render_inbox(
         show_closed=show_closed,
         inbox_filter=resolved_filter,
         cases_page=cases_page,
+        emergency_page=emergency_page,
         closed_page=closed_page,
         page_size=safe_size,
     )
@@ -1213,6 +1232,7 @@ def render_inbox(
             page_size=safe_size,
             inbox_page=current_page,
             cases_page=cases_page,
+            emergency_page=emergency_page,
             closed_page=closed_page,
         )
         if has_sent_reply and not row.get("ignored") and not row.get("case_summary"):
@@ -1222,7 +1242,8 @@ def render_inbox(
         actions: list[tuple[str, str]] = []
         action_state = dict(
             active_view=view, show_closed=show_closed, inbox_filter=resolved_filter,
-            page_size=safe_size, inbox_page=current_page, cases_page=cases_page, closed_page=closed_page,
+            page_size=safe_size, inbox_page=current_page, cases_page=cases_page,
+            emergency_page=emergency_page, closed_page=closed_page,
         )
         if row_can_manage:
             actions.append(_render_inbox_ignore_control(row, **action_state))
@@ -1350,6 +1371,7 @@ def render_inbox(
                 show_closed=show_closed,
                 inbox_filter=resolved_filter,
                 cases_page=cases_page,
+                emergency_page=emergency_page,
                 closed_page=closed_page,
                 page_size=safe_size,
             )
@@ -1371,6 +1393,7 @@ def render_inbox(
                 inbox_filter=resolved_filter,
                 inbox_page=current_page - 1,
                 cases_page=cases_page,
+                emergency_page=emergency_page,
                 closed_page=closed_page,
                 page_size=safe_size,
             )
@@ -1384,6 +1407,7 @@ def render_inbox(
                 inbox_filter=resolved_filter,
                 inbox_page=current_page + 1,
                 cases_page=cases_page,
+                emergency_page=emergency_page,
                 closed_page=closed_page,
                 page_size=safe_size,
             )

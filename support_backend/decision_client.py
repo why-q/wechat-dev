@@ -134,9 +134,16 @@ def _parse_answer(raw: object) -> DecisionAnswer:
         choice_val = raw.get("answer")
     if choice_val is None and isinstance(raw.get("label"), str):
         choice_val = raw.get("label")
+    confidence = raw.get("confidence")
+    if confidence is not None and (
+        not isinstance(confidence, (int, float))
+        or isinstance(confidence, bool)
+        or not 0.0 <= confidence <= 1.0
+    ):
+        raise DecisionClientError("invalid_confidence")
     return DecisionAnswer(
         choice=str(choice_val) if isinstance(choice_val, str) else None,
-        confidence=_coerce_float(raw.get("confidence")),
+        confidence=float(confidence) if confidence is not None else None,
         probabilities=_parse_prob_map(raw.get("probabilities")),
         probability=_coerce_float(raw.get("probability")),
         score=_coerce_float(raw.get("score")),

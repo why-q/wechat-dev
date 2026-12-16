@@ -208,6 +208,7 @@ def _librarian_url(
     page_size: int = PAGE_SIZE,
     explicit_page_size: bool = False,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
 ) -> str:
@@ -223,6 +224,8 @@ def _librarian_url(
         params.append(f"page_size={int(page_size)}")
     if cases_page > 1:
         params.append(f"cases_page={int(cases_page)}")
+    if emergency_page > 1:
+        params.append(f"emergency_page={int(emergency_page)}")
     if closed_page > 1:
         params.append(f"closed_page={int(closed_page)}")
     if inbox_page > 1:
@@ -314,6 +317,17 @@ def _render_list_paging(
         parts.append(f'<a href="{href_for_page(current_page + 1)}">下一页</a>')
         parts.append(f'<a href="{href_for_page(total_pages)}">末页</a>')
     return f'<nav class="inbox-paging" aria-label="{escape_html(aria_label)}">{"".join(parts)}</nav>'
+
+
+def _paginate_queue(
+    items: Sequence[Mapping[str, Any]], *, total: int | None, page: int, page_size: int,
+) -> tuple[Sequence[Mapping[str, Any]], int, int, int]:
+    count = len(items) if total is None else total
+    total_pages = max(1, (count + page_size - 1) // page_size)
+    current_page = max(1, min(int(page), total_pages))
+    if total is None:
+        items = items[(current_page - 1) * page_size : current_page * page_size]
+    return items, count, current_page, total_pages
 
 
 def _render_case_filter_toggle(
@@ -489,6 +503,7 @@ def _render_librarian_state_inputs(
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
 ) -> str:
@@ -503,6 +518,8 @@ def _render_librarian_state_inputs(
         parts.append(f'<input type="hidden" name="page_size" value="{int(page_size)}">')
     if cases_page > 1:
         parts.append(f'<input type="hidden" name="cases_page" value="{int(cases_page)}">')
+    if emergency_page > 1:
+        parts.append(f'<input type="hidden" name="emergency_page" value="{int(emergency_page)}">')
     if closed_page > 1:
         parts.append(f'<input type="hidden" name="closed_page" value="{int(closed_page)}">')
     if inbox_page > 1:
@@ -806,13 +823,20 @@ def _render_emergency_banners(
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
     can_reply: bool = True,
     can_close: bool = True,
     can_draft_preset: bool = False,
     department: str | None = None,
+    total: int | None = None,
 ) -> str:
+    page_items, count, current_page, total_pages = _paginate_queue(
+        open_emergency, total=total, page=emergency_page, page_size=page_size,
+    )
+    if not page_items:
+        return ""
     banners: list[str] = []
     state_inputs = _render_librarian_state_inputs(
         active_view=active_view,
@@ -821,10 +845,11 @@ def _render_emergency_banners(
         inbox_filter=inbox_filter,
         page_size=page_size,
         cases_page=cases_page,
+        emergency_page=current_page,
         closed_page=closed_page,
         inbox_page=inbox_page,
     )
-    for idx, case in enumerate(open_emergency):
+    for idx, case in enumerate(page_items):
         summary = _truncate(str(case.get("summary") or case.get("latest_message") or "紧急事项"), limit=60)
         created_hm = _extract_hm(case.get("created_hm") or case.get("created_at_utc8"))
         wait_min = max(0, _int(case.get("wait_minutes")))
@@ -846,8 +871,9 @@ def _render_emergency_banners(
             department=department,
             is_emergency=True,
         )
+        page_attr = f' data-emergency-page="{current_page}"' if idx == 0 else ""
         banners.append(
-            f'<section{id_attr} class="urgent-banner" aria-labelledby="{heading_id}">'
+            f'<section{id_attr}{page_attr} class="urgent-banner" aria-labelledby="{heading_id}">'
             '<div class="urgent-banner-head">'
             '<div class="urgent-banner-main">'
             '<span class="urgent-dot" aria-hidden="true"></span>'
@@ -860,6 +886,23 @@ def _render_emergency_banners(
             "</div>"
             "</section>"
         )
+    banners.append(_render_list_paging(
+        aria_label="紧急工单分页",
+        current_page=current_page,
+        total_pages=total_pages,
+        total_items=count,
+        href_for_page=lambda p: _librarian_url(
+            view=active_view,
+            show_closed=show_closed,
+            hide_auto_replied=hide_auto_replied,
+            inbox_filter=inbox_filter,
+            page_size=page_size,
+            cases_page=cases_page,
+            emergency_page=p,
+            closed_page=closed_page,
+            inbox_page=inbox_page,
+        ),
+    ))
     return "".join(banners)
 
 
@@ -874,27 +917,27 @@ def _render_closed_cases_section(
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
     department: str | None = None,
+    total: int | None = None,
 ) -> str:
-    count = len(closed_cases)
-    safe_size = normalize_page_size(page_size)
-    total_pages = max(1, (count + safe_size - 1) // safe_size)
-    current_page = max(1, min(max(1, int(closed_page)), total_pages))
-    page_items = closed_cases[(current_page - 1) * safe_size : current_page * safe_size]
+    page_items, count, current_page, total_pages = _paginate_queue(
+        closed_cases, total=total, page=closed_page, page_size=page_size,
+    )
     count_label = (
         f"第 {current_page}/{total_pages} 页 · {count} 条"
         if total_pages > 1
         else f"{count} 条"
     )
     section_head = (
-        '<div class="subsection-title closed-cases-head">'
+        f'<div class="subsection-title closed-cases-head" data-closed-page="{current_page}">'
         "<h3>已处理 / 已结案工单</h3>"
         f"<span>{count_label}</span>"
         "</div>"
     )
-    if not closed_cases:
+    if not page_items:
         return (
             '<div class="closed-cases-section">'
             f"{section_head}"
@@ -907,8 +950,9 @@ def _render_closed_cases_section(
         show_closed=True,
         hide_auto_replied=hide_auto_replied,
         inbox_filter=inbox_filter,
-        page_size=safe_size,
+        page_size=page_size,
         cases_page=cases_page,
+        emergency_page=emergency_page,
         closed_page=current_page,
         inbox_page=inbox_page,
     )
@@ -983,8 +1027,9 @@ def _render_closed_cases_section(
             show_closed=True,
             hide_auto_replied=hide_auto_replied,
             inbox_filter=inbox_filter,
-            page_size=safe_size,
+            page_size=page_size,
             cases_page=cases_page,
+            emergency_page=emergency_page,
             closed_page=p,
             inbox_page=inbox_page,
         ),
@@ -1009,22 +1054,23 @@ def _render_open_todo_panel(
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
     department: str | None = None,
+    total: int | None = None,
+    closed_total: int | None = None,
 ) -> str:
-    count = len(open_todo)
-    safe_size = normalize_page_size(page_size)
-    total_pages = max(1, (count + safe_size - 1) // safe_size)
-    current_page = max(1, min(max(1, int(cases_page)), total_pages))
-    page_items = open_todo[(current_page - 1) * safe_size : current_page * safe_size]
+    page_items, count, current_page, total_pages = _paginate_queue(
+        open_todo, total=total, page=cases_page, page_size=page_size,
+    )
 
     toggle_html = _render_case_filter_toggle(
         active_view=active_view,
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
         inbox_filter=inbox_filter,
-        page_size=safe_size,
+        page_size=page_size,
     )
     chip_text = (
         f"第 {current_page}/{total_pages} 页 · 按等待时长降序 · {count} 条"
@@ -1049,11 +1095,13 @@ def _render_open_todo_panel(
             can_draft_preset=can_draft_preset,
             hide_auto_replied=hide_auto_replied,
             inbox_filter=inbox_filter,
-            page_size=safe_size,
+            page_size=page_size,
             cases_page=current_page,
+            emergency_page=emergency_page,
             closed_page=closed_page,
             inbox_page=inbox_page,
             department=department,
+            total=closed_total,
         )
         if show_closed
         else ""
@@ -1063,7 +1111,7 @@ def _render_open_todo_panel(
         if active_view == "cases"
         else "panel panel--span-7 panel--queue-main"
     )
-    if not open_todo:
+    if not page_items:
         return (
             f'<section class="{panel_cls}" aria-labelledby="queue-title">'
             f"{header}"
@@ -1078,8 +1126,9 @@ def _render_open_todo_panel(
         show_closed=show_closed,
         hide_auto_replied=hide_auto_replied,
         inbox_filter=inbox_filter,
-        page_size=safe_size,
+        page_size=page_size,
         cases_page=current_page,
+        emergency_page=emergency_page,
         closed_page=closed_page,
         inbox_page=inbox_page,
     )
@@ -1161,8 +1210,9 @@ def _render_open_todo_panel(
             show_closed=show_closed,
             hide_auto_replied=hide_auto_replied,
             inbox_filter=inbox_filter,
-            page_size=safe_size,
+            page_size=page_size,
             cases_page=p,
+            emergency_page=emergency_page,
             closed_page=closed_page,
             inbox_page=inbox_page,
         ),
@@ -1195,6 +1245,7 @@ def render_librarian_queue_panel(
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
     can_reply: bool = True,
@@ -1223,10 +1274,13 @@ def render_librarian_queue_panel(
         hide_auto_replied=hide_auto_replied,
         inbox_filter=inbox_filter,
         page_size=normalize_page_size(page_size),
-        cases_page=cases_page,
-        closed_page=closed_page,
+        cases_page=data.get("cases_page", cases_page),
+        emergency_page=data.get("emergency_page", emergency_page),
+        closed_page=data.get("closed_page", closed_page),
         inbox_page=inbox_page,
         department=department,
+        total=data.get("open_queue_total"),
+        closed_total=data.get("closed_total"),
     )
 
 
@@ -1239,6 +1293,7 @@ def render_librarian_emergency_banners(
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
     can_reply: bool = True,
@@ -1257,8 +1312,6 @@ def render_librarian_emergency_banners(
         if isinstance(raw_emergency, Sequence) and not isinstance(raw_emergency, (str, bytes))
         else []
     )
-    if not open_emergency:
-        return ""
     return _render_emergency_banners(
         open_emergency,
         active_view=view,
@@ -1266,13 +1319,15 @@ def render_librarian_emergency_banners(
         hide_auto_replied=hide_auto_replied,
         inbox_filter=inbox_filter,
         page_size=normalize_page_size(page_size),
-        cases_page=cases_page,
-        closed_page=closed_page,
+        cases_page=data.get("cases_page", cases_page),
+        emergency_page=data.get("emergency_page", emergency_page),
+        closed_page=data.get("closed_page", closed_page),
         inbox_page=inbox_page,
         can_reply=can_reply,
         can_close=can_close,
         can_draft_preset=can_draft_preset,
         department=department,
+        total=data.get("emergency_queue_total"),
     )
 
 
@@ -1500,6 +1555,7 @@ def render_librarian_workbench(
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
     can_reply: bool = True,
@@ -1601,6 +1657,9 @@ def render_librarian_workbench(
 
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_page_size = normalize_page_size(page_size)
+    cases_page = data.get("cases_page", cases_page)
+    emergency_page = data.get("emergency_page", emergency_page)
+    closed_page = data.get("closed_page", closed_page)
     parts: list[str] = []
 
     urgent_inner = (
@@ -1611,12 +1670,14 @@ def render_librarian_workbench(
             inbox_filter=resolved_filter,
             page_size=safe_page_size,
             cases_page=cases_page,
+            emergency_page=emergency_page,
             closed_page=closed_page,
             inbox_page=inbox_page,
             can_reply=can_reply,
             can_close=can_close,
             can_draft_preset=can_draft_preset,
             department=department,
+            total=data.get("emergency_queue_total"),
         )
         if department in (None, "circulation") and show_cases and open_emergency
         else ""
@@ -1694,9 +1755,12 @@ def render_librarian_workbench(
                 inbox_filter=resolved_filter,
                 page_size=safe_page_size,
                 cases_page=cases_page,
+                emergency_page=emergency_page,
                 closed_page=closed_page,
                 inbox_page=inbox_page,
                 department=department,
+                total=data.get("open_queue_total"),
+                closed_total=data.get("closed_total"),
             )
         )
     if show_inbox:

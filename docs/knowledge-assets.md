@@ -17,6 +17,8 @@
 | 评测题库 `cases.jsonl` | `data/seed-assets/eval/cases.jsonl` | `SUPPORT_EVAL_DIR`（`/var/lib/private/wechat-relay/eval/cases.jsonl`） | 统一 JSONL 评测题库（迁移继承历史 `custom_cases.jsonl` 并支持一次性 `--legacy-dynamic-cases` 合并）；网页 `/dashboard/eval?tab=cases` 支持全量新增/编辑/删除/导出（`.jsonl`），CLI 与高危过滤规则门控共用同一运行期文件 |
 | 暂存区 | 无 | `SUPPORT_ARTICLES_DIR`（`/var/lib/private/wechat-relay/articles`） | 待清洗/审核的上传或同步文章 |
 
+自定义模板、提示词和策略可保存、编辑和备份，供馆员参考。自动回复、模型调用和策略处理只读取对应的系统条目。要调整线上行为，请编辑对应的系统条目。
+
 ## 2. 管理员「知识与规则」资产库（`/dashboard/admin/rag`）
 
 核心模块：[dashboard_rag.py](../support_backend/dashboard_rag.py)、[rag_pipeline.py](../support_backend/rag_pipeline.py)、[assets_migration.py](../support_backend/assets_migration.py)、[templates.py](../support_backend/templates.py)、[filter_rules.py](../support_backend/filter_rules.py)、[prompts.py](../support_backend/prompts.py)、[policies.py](../support_backend/policies.py)。

@@ -119,7 +119,6 @@ from .learned_rules import (
     validate_exact_candidate,
 )
 from .dashboard_librarian import (
-    iter_librarian_open_queue,
     render_librarian_emergency_banners,
     render_librarian_queue_panel,
     render_librarian_workbench,
@@ -156,6 +155,7 @@ from .dashboard_rag import (
     VALID_EXPORT_SCOPES,
     VALID_RAG_TABS,
     VALID_UPLOAD_LAYERS,
+    FilterEvalUnavailable,
     build_assets_export_zip,
     classify_markdown_asset_layer,
     default_corpus_starter_markdown,
@@ -195,6 +195,7 @@ from .db import (
     DEFAULT_LOG_MAX_ROWS,
     DEFAULT_LOG_RETENTION_SECONDS,
     INBOX_FILTER_ALL,
+    LastActiveAdminError,
     SupportStore,
     normalize_inbox_filter,
 )
@@ -414,6 +415,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "(function(){"
     "var nav=null,grid=null,ib=null,ubWrap=null,q=null,fb=null,cl=null,psCtrl=null;"
     "var queueDirty=false;"
+    "var queuePageKeys=['cases_page','emergency_page','closed_page'];"
     "function queryDom(){"
     "nav=document.querySelector('.view-tabs');"
     "grid=document.querySelector('.dashboard-grid');"
@@ -449,16 +451,17 @@ _LIBRARIAN_TABS_SCRIPT = (
     "document.querySelectorAll('input[name=\"view\"]').forEach(function(inp){inp.value=v;});"
     "if(sc&&queueDirty&&typeof loadLists==='function'){"
     "queueDirty=false;"
-    "loadLists({pageSize:curSize(),explicitSize:false,onlyQueue:true,casesPage:1,closedPage:1});"
+    "loadLists({pageSize:curSize(),explicitSize:false,onlyQueue:true});"
     "}"
     "}"
     "links.forEach(function(a){"
     "a.addEventListener('click',function(e){"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
     "e.preventDefault();"
-    "var v=getView(a.href);"
-    "if(history.replaceState)history.replaceState(null,'',a.href);"
-    "applyView(v);"
+    "var u=new URL(a.href,location.href);"
+    "copyQueuePages(curSp(),u.searchParams);"
+    "if(history.replaceState)history.replaceState(null,'',u.href);"
+    "applyView(getView(u.href));"
     "});"
     "});"
     "}"
@@ -475,18 +478,34 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var inp=document.querySelector('.page-size-input');return inp&&inp.value?inp.value:'50';"
     "}"
     "function clampSize(raw){var n=parseInt(String(raw||''),10);if(!isFinite(n))return 50;return Math.max(5,Math.min(100,n));}"
-    "function cacheKey(f,b,pg,sz){return normFilter(f)+'|'+(b||'')+'|'+(pg||'')+'|'+(sz||'');}"
+    "function copyQueuePages(from,to){"
+    "queuePageKeys.forEach(function(k){var page=from.get(k);if(page&&page!=='1')to.set(k,page);});"
+    "}"
+    "function syncQueuePages(pages){"
+    "if(typeof history==='undefined'||!history.replaceState)return;"
+    "var p=curSp(),prev=p.toString();"
+    "queuePageKeys.forEach(function(k){"
+    "if(typeof pages[k]!=='number')return;"
+    "if(pages[k]>1||(p.has(k)&&p.has('focus_case')))p.set(k,String(pages[k]));else p.delete(k);"
+    "});"
+    "if(pages.show_closed)p.set('show','all');"
+    "var qs=p.toString();"
+    "if(qs!==prev)history.replaceState(null,'',location.pathname+(qs?'?'+qs:'')+(location.hash||''));"
+    "}"
+    "function cacheKey(f,b,pg,sz){"
+    "var p=curSp();"
+    "return [normFilter(f),b||'',pg||'',sz||''].concat(queuePageKeys.map(function(k){return p.get(k)||'';})).join('|');"
+    "}"
     "function buildUrls(f,b,pg,sz){"
     "var nf=normFilter(f),sp=curSp(),p=new URLSearchParams();"
-    "var v=sp.get('view')||'all',sh=sp.get('show')||'',cp=sp.get('cases_page')||'',clp=sp.get('closed_page')||'';"
+    "var v=sp.get('view')||'all',sh=sp.get('show')||'';"
     "var effSz=sz||sp.get('page_size')||'';"
     "if(b)p.set('before',b);"
     "if(v&&v!=='all')p.set('view',v);"
     "if(sh==='all')p.set('show','all');"
     "if(nf!=='all')p.set('inbox_filter',nf);"
     "if(effSz)p.set('page_size',effSz);"
-    "if(cp&&cp!=='1')p.set('cases_page',cp);"
-    "if(clp&&clp!=='1')p.set('closed_page',clp);"
+    "copyQueuePages(sp,p);"
     "if(!b&&pg&&pg!=='1')p.set('inbox_page',pg);"
     "var qs=p.toString();"
     "return {"
@@ -525,7 +544,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "try{"
     "var u=new URL(a.href,location.href);"
     "if(s==='50')u.searchParams.delete('page_size');else u.searchParams.set('page_size',s);"
-    "u.searchParams.delete('cases_page');u.searchParams.delete('closed_page');u.searchParams.delete('inbox_page');u.searchParams.delete('before');"
+    "queuePageKeys.forEach(function(k){u.searchParams.delete(k);});"
+    "u.searchParams.delete('inbox_page');u.searchParams.delete('before');"
     "a.setAttribute('href',u.pathname+(u.search||'')+(u.hash||''));"
     "}catch(e){}"
     "});"
@@ -651,7 +671,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "try{"
     "var u=new URL(a.href,location.href);"
     "if(showAll)u.searchParams.set('show','all');else u.searchParams.delete('show');"
-    "u.searchParams.delete('cases_page');u.searchParams.delete('closed_page');"
+    "queuePageKeys.forEach(function(k){u.searchParams.delete(k);});"
     "a.setAttribute('href',u.pathname+(u.search||'')+(u.hash||''));"
     "}catch(e){}"
     "});"
@@ -674,8 +694,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(sh==='all')p.set('show','all');"
     "if(f!=='all')p.set('inbox_filter',f);"
     "if(opts.explicitSize||sz!==50)p.set('page_size',String(sz));"
-    "if(opts.casesPage&&opts.casesPage>1)p.set('cases_page',String(opts.casesPage));"
-    "if(opts.closedPage&&opts.closedPage>1)p.set('closed_page',String(opts.closedPage));"
+    "if(opts.queuePages)copyQueuePages(opts.queuePages,p);"
     "if(onlyQueue){"
     "var ip=curPage(),bf=curBefore();"
     "if(bf)p.set('before',bf);else if(ip&&ip!=='1')p.set('inbox_page',ip);"
@@ -691,16 +710,26 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(opts.explicitSize)syncPageSizeUi(sz);"
     "if(opts.showClosed!==undefined)syncShowUi(sh==='all');"
     "if(history.replaceState)history.replaceState(null,'',pageUrl);"
-    "var hit=listsCache[key];"
-    "if(hit&&Date.now()-hit.ts<15000&&!opts.explicitSize){"
-    "if(!onlyInbox&&hit.data.queue_html){swapQueuePanel(hit.data.queue_html);queueDirty=false;}"
-    "if(!onlyQueue&&hit.data.inbox_html)swapFragment(hit.data.inbox_html,f);"
-    "return;"
-    "}"
-    "if(!onlyInbox&&q){q.classList.add('is-loading');q.setAttribute('aria-busy','true');}"
-    "if(!onlyQueue&&ib){ib.classList.add('is-loading');ib.setAttribute('aria-busy','true');}"
     "listReqId+=1;var myId=listReqId;"
     "if(listCtrl){try{listCtrl.abort();}catch(err){}}"
+    "function applyLists(data){"
+    "if(!onlyInbox){"
+    "syncQueuePages(data);"
+    "if(data.queue_html){swapQueuePanel(data.queue_html);queueDirty=false;}"
+    "if(typeof data.urgent_html==='string')swapUrgentBanners(data.urgent_html,false);"
+    "if(typeof data.open_total==='number')syncCasesCount(data.open_total);"
+    "}"
+    "if(!onlyQueue&&data.inbox_html){"
+    "cache[cacheKey(f,'','',String(sz))]={html:data.inbox_html,ts:Date.now()};"
+    "swapFragment(data.inbox_html,f);"
+    "}"
+    "if(onlyInbox&&opts.explicitSize)queueDirty=true;"
+    "syncLinks(f);"
+    "}"
+    "var hit=listsCache[key];"
+    "if(hit&&Date.now()-hit.ts<15000&&!opts.explicitSize){applyLists(hit.data);return;}"
+    "if(!onlyInbox&&q){q.classList.add('is-loading');q.setAttribute('aria-busy','true');}"
+    "if(!onlyQueue&&ib){ib.classList.add('is-loading');ib.setAttribute('aria-busy','true');}"
     "listCtrl=window.AbortController?new AbortController():null;"
     "var reqOpts={credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}};"
     "if(listCtrl)reqOpts.signal=listCtrl.signal;"
@@ -710,15 +739,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}).then(function(data){"
     "if(myId!==listReqId)return;"
     "listsCache[key]={data:data,ts:Date.now()};"
-    "if(!onlyInbox&&data.queue_html){swapQueuePanel(data.queue_html);queueDirty=false;}"
-    "if(!onlyInbox&&typeof data.urgent_html==='string'){swapUrgentBanners(data.urgent_html,false);}"
-    "if(!onlyInbox&&typeof data.open_total==='number'){syncCasesCount(data.open_total);}"
-    "if(!onlyQueue&&data.inbox_html){"
-    "cache[cacheKey(f,'','',String(sz))]={html:data.inbox_html,ts:Date.now()};"
-    "swapFragment(data.inbox_html,f);"
-    "}"
-    "if(onlyInbox&&opts.explicitSize)queueDirty=true;"
-    "syncLinks(f);"
+    "applyLists(data);"
     "}).catch(function(err){"
     "if(err&&err.name==='AbortError')return;"
     "if(myId!==listReqId)return;"
@@ -732,7 +753,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(!a)return;"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
     "e.preventDefault();"
-    "loadLists({pageSize:a.getAttribute('data-page-size'),explicitSize:true,casesPage:1,closedPage:1});"
+    "loadLists({pageSize:a.getAttribute('data-page-size'),explicitSize:true});"
     "}"
     "function onCaseClick(e){"
     "var row=e.target.closest('.queue-row,.urgent-banner');"
@@ -764,20 +785,18 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var showAll=tu.searchParams.get('show')==='all';"
     "var curShow=curSp().get('show')==='all';"
     "if(showAll===curShow&&(!q||!q.classList.contains('is-loading')))return;"
-    "loadLists({pageSize:curSize(),explicitSize:false,onlyQueue:true,casesPage:1,closedPage:1,showClosed:showAll});"
+    "loadLists({pageSize:curSize(),explicitSize:false,onlyQueue:true,showClosed:showAll});"
     "}catch(err){location.assign(tog.href);}"
     "return;"
     "}"
-    "var a=e.target&&e.target.closest?e.target.closest('.panel--queue-main .inbox-paging a[href]'):null;"
+    "var a=e.target&&e.target.closest?e.target.closest('.panel--queue-main .inbox-paging a[href],#urgent-banners .inbox-paging a[href]'):null;"
     "if(!a)return;"
     "if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;"
     "e.preventDefault();"
     "try{"
     "var u=new URL(a.href,location.href);"
-    "var cp=parseInt(u.searchParams.get('cases_page')||'1',10)||1;"
-    "var clp=parseInt(u.searchParams.get('closed_page')||'1',10)||1;"
     "var sz=u.searchParams.get('page_size')||curSize();"
-    "loadLists({pageSize:sz,explicitSize:false,onlyQueue:true,casesPage:cp,closedPage:clp});"
+    "loadLists({pageSize:sz,explicitSize:false,onlyQueue:true,queuePages:u.searchParams});"
     "}catch(err){location.assign(a.href);}"
     "}"
     "var histDlg=null,histMeta=null,histBody=null,histReply=null,histFootNote=null,histTrigger=null,histReqId=0,histCtrl=null,histSeq=0,histReplying=false;"
@@ -854,8 +873,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var sp=curSp();"
     "var res=[['view',sp.get('view')||'all'],['show',sp.get('show')==='all'?'all':'open'],['inbox_filter',curFilter()]];"
     "var sz=curSize();if(sz&&sz!=='50')res.push(['page_size',sz]);"
-    "var cp=sp.get('cases_page')||'';if(cp&&cp!=='1')res.push(['cases_page',cp]);"
-    "var clp=sp.get('closed_page')||'';if(clp&&clp!=='1')res.push(['closed_page',clp]);"
+    "queuePageKeys.forEach(function(k){var page=sp.get(k);if(page&&page!=='1')res.push([k,page]);});"
     "var ip=curPage();if(ip&&ip!=='1')res.push(['inbox_page',ip]);"
     "return res;"
     "}"
@@ -1715,8 +1733,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var sp=curSp(),v=sp.get('view')||'all';"
     "if(v==='feedback'){scheduleAuto();return;}"
     "var sh=sp.get('show')||'',f=curFilter(),sz=clampSize(curSize());"
-    "var cp=sp.get('cases_page')||'',clp=sp.get('closed_page')||'',ip=curPage(),bf=curBefore();"
-    "if(!cp&&sp.has('focus_case')&&q){var head=q.querySelector('[data-cases-page]');if(head)cp=head.dataset.casesPage;}"
+    "var ip=curPage(),bf=curBefore();"
     "var onlyQ=v==='cases',onlyI=v==='inbox';"
     "var qBusy=onlyI||!q||isPanelBusy(q);"
     "var iBusy=onlyQ||!ib||isPanelBusy(ib);"
@@ -1727,12 +1744,11 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(sh==='all')fp.set('show','all');"
     "if(f!=='all')fp.set('inbox_filter',f);"
     "if(sz!==50)fp.set('page_size',String(sz));"
-    "if(cp&&cp!=='1')fp.set('cases_page',cp);"
-    "if(clp&&clp!=='1')fp.set('closed_page',clp);"
+    "copyQueuePages(sp,fp);"
     "if(bf)fp.set('before',bf);else if(ip&&ip!=='1')fp.set('inbox_page',ip);"
     "if(onlyQ)fp.set('only','queue');else if(onlyI)fp.set('only','inbox');"
     "var url='/dashboard/librarian/lists-fragment'+(fp.toString()?'?'+fp.toString():'');"
-    "var myAutoGen=autoGen;"
+    "var myAutoGen=autoGen,myListReqId=listReqId,search=location.search;"
     "if(autoCtrl){try{autoCtrl.abort();}catch(err){}}"
     "autoCtrl=window.AbortController?new AbortController():null;"
     "var aOpts={credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}};"
@@ -1745,8 +1761,9 @@ _LIBRARIAN_TABS_SCRIPT = (
     "return res.ok?res.json():null;"
     "})"
     ".then(function(data){"
-    "if(myAutoGen!==autoGen||!data||typeof data!=='object')return;"
+    "if(myAutoGen!==autoGen||myListReqId!==listReqId||search!==location.search||!data||typeof data!=='object')return;"
     "if(!onlyI){"
+    "syncQueuePages(data);"
     "if(typeof data.open_total==='number')syncCasesCount(data.open_total);"
     "if(typeof data.urgent_html==='string')swapUrgentBanners(data.urgent_html,true);"
     "if(data.queue_html&&q&&!isPanelBusy(q)&&data.queue_html!==lastQueueHtml){"
@@ -1783,6 +1800,15 @@ _LIBRARIAN_TABS_SCRIPT = (
     "lbTrigger=null;closeLightbox();"
     "cache=Object.create(null);listsCache=Object.create(null);"
     "lastQueueHtml=null;lastInboxHtml=null;lastUrgentHtml=null;"
+    "if(q){"
+    "var pages={};"
+    "queuePageKeys.forEach(function(k){"
+    "var attr='data-'+k.replace('_','-'),el=document.querySelector('['+attr+']');"
+    "pages[k]=el?Number(el.getAttribute(attr)):1;"
+    "if(k==='closed_page'&&el)pages.show_closed=true;"
+    "});"
+    "syncQueuePages(pages);"
+    "}"
     "bindViewTabs();"
     "if(ib)cache[cacheKey(curFilter(),curBefore(),curPage(),curSize())]={html:ib.innerHTML,ts:Date.now()};"
     "if(psCtrl&&!psCtrl._libBound){"
@@ -1794,7 +1820,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "psForm.addEventListener('submit',function(e){"
     "e.preventDefault();"
     "var inp=psForm.querySelector('input[name=\"page_size\"]');"
-    "loadLists({pageSize:inp?inp.value:'50',explicitSize:true,casesPage:1,closedPage:1});"
+    "loadLists({pageSize:inp?inp.value:'50',explicitSize:true});"
     "});"
     "}"
     "}"
@@ -1802,9 +1828,21 @@ _LIBRARIAN_TABS_SCRIPT = (
     "grid._libBound=true;"
     "grid.addEventListener('click',onGridClick);"
     "}"
+    "if(ubWrap&&!ubWrap._libBound){"
+    "ubWrap._libBound=true;"
+    "ubWrap.addEventListener('click',onGridClick);"
+    "}"
     "if(ib&&!ib._libBound){"
     "ib._libBound=true;"
     "ib.addEventListener('click',onInboxClick);"
+    "ib.addEventListener('submit',function(e){"
+    "var fm=e.target;if(!fm.querySelector('input[name=\"view\"]'))return;"
+    "var p=curSp();"
+    "queuePageKeys.forEach(function(k){"
+    "var page=p.get(k)||'1',inp=fm.querySelector('input[name=\"'+k+'\"]');"
+    "if(inp)inp.value=page;else if(page!=='1')appendHiddenField(fm,k,page);"
+    "});"
+    "});"
     "}"
     "openTargetCase();"
     "scheduleAuto();"
@@ -1900,7 +1938,13 @@ _EVAL_PROGRESS_SCRIPT = (
     "}"
     "poll();"
     "}"
-    "if(typeof window!=='undefined'&&window.addEventListener)window.addEventListener('dashboard:content-swapped',start);"
+    "if(typeof window!=='undefined'&&window.addEventListener){"
+    "window.addEventListener('dashboard:content-swapped',start);"
+    "window.addEventListener('change',function(e){"
+    "var input=e.target;"
+    "if(input.id==='eval-case-msg-type')input.form.elements.namedItem('question').required=input.value==='text';"
+    "});"
+    "}"
     "start();"
     "})();"
 )
@@ -2189,6 +2233,7 @@ _MAX_IDENTIFIER_LENGTH = 255
 _MAX_NOTE_LENGTH = 500
 _MAX_SQLITE_INTEGER = 2**63 - 1
 _VALID_LIBRARIAN_VIEWS = frozenset({"all", "cases", "inbox", "feedback"})
+_LIBRARIAN_QUEUE_PAGE_KEYS = ("cases_page", "emergency_page", "closed_page")
 _VALID_PRESET_TABS = frozenset({"draft", "published", "rejected", "active"})
 _RESERVED_BOOTSTRAP_USERNAMES = frozenset({"admin", "librarian"})
 
@@ -2308,12 +2353,12 @@ def _page_size_from_request(request: Request) -> tuple[int, bool]:
     return PAGE_SIZE, False
 
 
-def _parse_positive_page(raw: str | None) -> int:
+def _parse_positive_page(raw: str | None, *, maximum: int = 10000) -> int:
     try:
         parsed = int(str(raw or "").strip())
     except ValueError:
         return 1
-    return max(1, min(parsed, 10000))
+    return max(1, min(parsed, maximum))
 
 
 def _current_path_from_request(request: Request, *, default: str = "/dashboard/librarian") -> str:
@@ -3149,6 +3194,12 @@ def _clear_login_announce_cookie(resp: Response) -> Response:
     return resp
 
 
+def _dashboard_notification_scope(principal: DashboardPrincipal, *, feedback_only: bool = False) -> str:
+    department = None if principal.is_admin else (principal.department or "")
+    scope = (principal.username, department, feedback_only)
+    return hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+
+
 def _page_frame(
     *,
     principal: DashboardPrincipal,
@@ -3255,6 +3306,7 @@ def _page_frame(
     notif_control_html = (
         render_notification_sidebar_control(
             open_count=open_count, emergency_count=emergency_count, feedback_only=not can_notify,
+            notification_scope=_dashboard_notification_scope(principal, feedback_only=not can_notify),
             feedback_scope=hashlib.sha256(principal.username.encode()).hexdigest()[:16],
         )
         if show_notifications
@@ -3694,7 +3746,7 @@ def _build_history_backup_zip(
     relay_bytes: bytes | None = None
     snapshot_fn = getattr(relay_store, "snapshot_bytes", None)
     if callable(snapshot_fn):
-        raw_snap = snapshot_fn()
+        raw_snap = snapshot_fn(max_bytes=_MAX_BACKUP_RELAY_BYTES)
         if isinstance(raw_snap, (bytes, bytearray)):
             relay_bytes = bytes(raw_snap)
 
@@ -3707,8 +3759,6 @@ def _build_history_backup_zip(
     asset_count = 0
     asset_bytes_total = 0
     empty_categories: list[str] = []
-    if relay_log_bytes > _MAX_BACKUP_RELAY_BYTES:
-        raise ValueError("backup_too_large")
 
     with tempfile.TemporaryDirectory(prefix="wechat-support-backup-") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -4410,6 +4460,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "image-too-large": ("图片文件超过 10MB 上限，请压缩后再试。", "error"),
     "partial-sent": ("部分回复已发送给读者，其余图片发送失败，请稍后单独补发。", "error"),
     "send-failed": ("微信消息发送失败（工单状态未变更），请稍后重试或前往微信公众号后台回复。", "error"),
+    "send-unknown": ("发送结果未确认，请核对微信记录和工单，避免重复发送。", "error"),
     "not-found": ("未找到对应工单或私信，或状态已变更。", "error"),
     "invalid": ("操作未执行，请检查回复内容（单条最多约 600 字且不能为空）或确认已勾选。", "error"),
 }
@@ -4425,6 +4476,7 @@ _LIBRARIAN_REPLY_JSON_STATUS_MAP: dict[str, int] = {
     "quota-insufficient": 409,
     "image-too-large": 413,
     "send-failed": 502,
+    "send-unknown": 502,
     "partial-sent": 502,
 }
 _PRESET_RESULT_NOTICES: dict[str, tuple[str, str]] = {
@@ -4496,9 +4548,10 @@ def _librarian_dashboard(
     before: int | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
-    explicit_cases_page: bool = False,
-    focus_case: int | None = None,
+    emergency_page: int = 1,
     closed_page: int = 1,
+    explicit_queue_pages: frozenset[str] = frozenset(),
+    focus_case: int | None = None,
     inbox_page: int = 1,
     active_view: str = "all",
     show_closed: bool = False,
@@ -4519,12 +4572,23 @@ def _librarian_dashboard(
     can_close = principal.has_permission(PERM_CLOSE_CASE)
     can_draft = principal.has_permission(PERM_DRAFT_PRESET)
     department = None if principal.is_admin else (principal.department or "")
-    analytics = store.dashboard_librarian_analytics(include_closed=show_closed, department=department)
-    if focus_case is not None and not explicit_cases_page:
-        for idx, item in enumerate(iter_librarian_open_queue(analytics, department=department)):
-            if item["case_id"] == focus_case:
-                cases_page = idx // safe_page_size + 1
-                break
+    queue_pages = {
+        "cases_page": cases_page, "emergency_page": emergency_page, "closed_page": closed_page,
+    }
+    if focus_case is not None and view in ("all", "cases"):
+        position = store.get_librarian_case_queue_position(
+            focus_case, department=department, page_size=safe_page_size,
+        )
+        if position is not None:
+            key = f'{position["queue"]}_page'
+            if key not in explicit_queue_pages:
+                queue_pages[key] = int(position["page"])
+            if key == "closed_page":
+                show_closed = True
+    analytics = store.dashboard_librarian_analytics(
+        include_closed=show_closed, department=department, page_size=safe_page_size, **queue_pages,
+    )
+    queue_pages = {key: analytics[key] for key in _LIBRARIAN_QUEUE_PAGE_KEYS}
     inbox_total = store.count_librarian_inbox(inbox_filter=resolved_filter)
     analytics["inbox_count"] = inbox_total
     inbox_html = (
@@ -4533,8 +4597,7 @@ def _librarian_dashboard(
             before=before,
             page=inbox_page,
             page_size=safe_page_size,
-            cases_page=cases_page,
-            closed_page=closed_page,
+            **queue_pages,
             can_reply=can_reply,
             can_ignore=can_close,
             active_view=view,
@@ -4558,8 +4621,7 @@ def _librarian_dashboard(
         show_closed=show_closed,
         inbox_filter=resolved_filter,
         page_size=safe_page_size,
-        cases_page=cases_page,
-        closed_page=closed_page,
+        **queue_pages,
         inbox_page=inbox_page,
         can_reply=can_reply,
         can_close=can_close,
@@ -4714,10 +4776,19 @@ def _redirect_users(result: str) -> RedirectResponse:
     )
 
 
+def _announcement_filters(values: Mapping[str, str]) -> tuple[str, int]:
+    active_filter = values.get("filter", "all").strip().lower()
+    if active_filter not in VALID_ANNOUNCEMENT_FILTERS:
+        active_filter = "all"
+    page = _parse_positive_page(values.get("page"), maximum=_MAX_SQLITE_INTEGER)
+    return active_filter, page
+
+
 def _redirect_announcements(
     result: str,
     *,
     active_filter: str = "all",
+    page: int = 1,
     anchor_id: int | None = None,
     edit_id: int = 0,
     compose: bool = False,
@@ -4729,6 +4800,8 @@ def _redirect_announcements(
         params.append("compose=1")
     if active_filter == "pinned":
         params.append("filter=pinned")
+    if page > 1:
+        params.append(f"page={page}")
     if result:
         params.append(f"result={quote(result, safe='-_')}")
     query = f"?{'&'.join(params)}" if params else ""
@@ -4832,8 +4905,10 @@ def _librarian_redirect_kwargs(
         "show_closed": _pick("show").lower() == "all",
         "inbox_filter": normalize_inbox_filter(_pick("inbox_filter")),
         "page_size": normalize_page_size(_pick("page_size"), default=PAGE_SIZE),
-        "cases_page": _parse_positive_page(_pick("cases_page")),
-        "closed_page": _parse_positive_page(_pick("closed_page")),
+        **{
+            key: _parse_positive_page(_pick(key), maximum=_MAX_SQLITE_INTEGER)
+            for key in _LIBRARIAN_QUEUE_PAGE_KEYS
+        },
         "inbox_page": _parse_positive_page(_pick("inbox_page")),
     }
 
@@ -4847,6 +4922,7 @@ def _redirect_librarian(
     inbox_filter: str | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
+    emergency_page: int = 1,
     closed_page: int = 1,
     inbox_page: int = 1,
 ) -> RedirectResponse:
@@ -4862,6 +4938,8 @@ def _redirect_librarian(
         params.append(f"page_size={int(page_size)}")
     if cases_page > 1:
         params.append(f"cases_page={int(cases_page)}")
+    if emergency_page > 1:
+        params.append(f"emergency_page={int(emergency_page)}")
     if closed_page > 1:
         params.append(f"closed_page={int(closed_page)}")
     if inbox_page > 1:
@@ -5494,6 +5572,17 @@ def _librarian_reply_response(
     )
 
 
+def _librarian_delivery_error(delivery: Mapping[str, Any], reply_result: Callable[..., Response]) -> Response:
+    if delivery.get("unknown_count") or delivery.get("status") == "unknown":
+        return reply_result("send-unknown")
+    if delivery.get("partial_sent"):
+        return reply_result(
+            "partial-sent",
+            message_override=f"已成功发送 {delivery['sent_count']}/{delivery['expected_count']} 条回复，其余内容发送失败，请稍后单独补发。",
+        )
+    return reply_result("send-failed")
+
+
 def _librarian_reply_success_code(store: SupportStore, case_id: int | None) -> str:
     case = store.get_staff_case_target(case_id) if case_id is not None else None
     if case:
@@ -5548,13 +5637,13 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
     if result == "corpus-created-rebuild":
         return "新 0. 向量检索文档已创建，正在后台自动重建向量索引并热重载。", "success"
     if result == "template-saved":
-        return "固定回复模板已通过校验并保存，已立即热重载生效。", "success"
+        return "固定回复模板已通过校验并保存。", "success"
     if result == "template-created":
-        return "自定义固定回复模板已创建并热重载生效。", "success"
+        return "自定义固定回复模板已创建，不会自动发送。", "success"
     if result == "template-reset":
         return "系统必选固定模板已恢复为默认文案并立即生效。", "success"
     if result == "template-deleted":
-        return "已移除该自定义固定模板并热重载生效。", "success"
+        return "已移除该自定义固定模板。", "success"
     if result == "template-protected":
         return "系统必选固定模板受保护，禁止删除；如需还原请点击「恢复默认」。", "error"
     if result == "filter-saved":
@@ -5573,24 +5662,26 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "内置过滤规则不能移除。可编辑、启停或恢复默认。", "error"
     if result == "filter-regression-blocked":
         return "该高风险过滤规则变更触发了评测题库回归拦截，操作已中止；请进入规则编辑页查看具体冲突用例。", "error"
+    if result == "filter-regression-unavailable":
+        return "评测题库不可用，无法校验高风险过滤规则，操作已中止。请修复题库后重试，或在规则编辑页确认跳过校验。", "error"
     if result == "prompt-saved":
-        return "LLM 提示词已通过校验并保存，已立即热重载生效。", "success"
+        return "LLM 提示词已通过校验并保存。", "success"
     if result == "prompt-created":
-        return "自定义 LLM 提示词已创建并热重载生效。", "success"
+        return "自定义 LLM 提示词已创建，不参与模型调用。", "success"
     if result == "prompt-reset":
         return "系统必需提示词已恢复为默认配置并立即生效。", "success"
     if result == "prompt-deleted":
-        return "已移除该自定义 LLM 提示词并热重载生效。", "success"
+        return "已移除该自定义 LLM 提示词。", "success"
     if result == "prompt-protected":
         return "系统必需提示词受保护，禁止删除；如需还原请点击「恢复默认」。", "error"
     if result == "policy-saved":
-        return "策略规则已通过校验并保存，已立即热重载生效。", "success"
+        return "策略规则已通过校验并保存。", "success"
     if result == "policy-created":
-        return "自定义策略规则已创建并热重载生效。", "success"
+        return "自定义策略规则已创建，不会自动执行。", "success"
     if result == "policy-reset":
         return "系统必需策略规则已恢复为默认配置并立即生效。", "success"
     if result == "policy-deleted":
-        return "已移除该自定义策略规则并热重载生效。", "success"
+        return "已移除该自定义策略规则。", "success"
     if result == "policy-protected":
         return "系统必需策略规则受保护，禁止删除；如需还原请点击「恢复默认」。", "error"
     if result == "imported":
@@ -6391,6 +6482,9 @@ def create_dashboard_router(
         )
         if error is not None or principal is None:
             return error or _plain_error(403, "permission denied")
+        scope = _dashboard_notification_scope(principal)
+        if request.headers.get("x-dashboard-notification-scope", scope) != scope:
+            return _plain_error(403, "notification scope changed")
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
@@ -6515,6 +6609,9 @@ def create_dashboard_router(
         principal, error = await _auth(request)
         if error is not None or principal is None:
             return error or _plain_error(401, "authentication required")
+        scope = _dashboard_notification_scope(principal, feedback_only=True)
+        if request.headers.get("x-dashboard-notification-scope", scope) != scope:
+            return _plain_error(403, "notification scope changed")
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
@@ -6552,9 +6649,12 @@ def create_dashboard_router(
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
         inbox_filter = normalize_inbox_filter(request.query_params.get("inbox_filter"))
         page_size, explicit_page_size = _page_size_from_request(request)
-        raw_cases_page = request.query_params.get("cases_page")
-        explicit_cases_page = bool(raw_cases_page is not None and raw_cases_page.strip())
-        cases_page = _parse_positive_page(raw_cases_page)
+        raw_queue_pages = {key: request.query_params.get(key) for key in _LIBRARIAN_QUEUE_PAGE_KEYS}
+        queue_pages = {
+            key: _parse_positive_page(raw, maximum=_MAX_SQLITE_INTEGER)
+            for key, raw in raw_queue_pages.items()
+        }
+        explicit_queue_pages = frozenset(key for key, raw in raw_queue_pages.items() if raw and raw.strip())
         focus_case: int | None = None
         raw_focus_case = (request.query_params.get("focus_case") or "").strip()
         if raw_focus_case:
@@ -6564,7 +6664,6 @@ def create_dashboard_router(
                 parsed_focus = 0
             if 1 <= parsed_focus <= _MAX_SQLITE_INTEGER:
                 focus_case = parsed_focus
-        closed_page = _parse_positive_page(request.query_params.get("closed_page"))
         inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
         result = request.query_params.get("result", "").strip().lower()
         ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
@@ -6577,10 +6676,9 @@ def create_dashboard_router(
                 principal=principal,
                 before=before,
                 page_size=page_size,
-                cases_page=cases_page,
-                explicit_cases_page=explicit_cases_page,
+                **queue_pages,
+                explicit_queue_pages=explicit_queue_pages,
                 focus_case=focus_case,
-                closed_page=closed_page,
                 inbox_page=inbox_page,
                 active_view=active_view,
                 show_closed=show_closed,
@@ -6682,8 +6780,10 @@ def create_dashboard_router(
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
         inbox_filter = normalize_inbox_filter(request.query_params.get("inbox_filter"))
         page_size, _ = _page_size_from_request(request)
-        cases_page = _parse_positive_page(request.query_params.get("cases_page"))
-        closed_page = _parse_positive_page(request.query_params.get("closed_page"))
+        queue_pages = {
+            key: _parse_positive_page(request.query_params.get(key), maximum=_MAX_SQLITE_INTEGER)
+            for key in _LIBRARIAN_QUEUE_PAGE_KEYS
+        }
         inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
         fragment = await asyncio.to_thread(
             render_inbox,
@@ -6691,8 +6791,7 @@ def create_dashboard_router(
             before=before,
             page=inbox_page,
             page_size=page_size,
-            cases_page=cases_page,
-            closed_page=closed_page,
+            **queue_pages,
             can_reply=principal.has_permission(PERM_REPLY_READER),
             can_ignore=principal.has_permission(PERM_CLOSE_CASE),
             active_view=active_view,
@@ -6732,8 +6831,10 @@ def create_dashboard_router(
         show_closed = request.query_params.get("show", "").strip().lower() == "all"
         inbox_filter = normalize_inbox_filter(request.query_params.get("inbox_filter"))
         page_size, explicit_page_size = _page_size_from_request(request)
-        cases_page = _parse_positive_page(request.query_params.get("cases_page"))
-        closed_page = _parse_positive_page(request.query_params.get("closed_page"))
+        queue_pages = {
+            key: _parse_positive_page(request.query_params.get(key), maximum=_MAX_SQLITE_INTEGER)
+            for key in _LIBRARIAN_QUEUE_PAGE_KEYS
+        }
         inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
         only = request.query_params.get("only", "").strip().lower()
 
@@ -6747,8 +6848,12 @@ def create_dashboard_router(
             urgent_html = ""
             inbox_html = ""
             open_total: int | None = None
+            render_pages = queue_pages
             if only != "inbox":
-                analytics = store.dashboard_librarian_analytics(include_closed=show_closed, department=department)
+                analytics = store.dashboard_librarian_analytics(
+                    include_closed=show_closed, department=department, page_size=page_size, **queue_pages,
+                )
+                render_pages = {key: analytics[key] for key in _LIBRARIAN_QUEUE_PAGE_KEYS}
                 open_counts = analytics.get("open_counts") if isinstance(analytics.get("open_counts"), Mapping) else {}
                 try:
                     open_total = max(0, int(open_counts.get("total", 0)))
@@ -6760,8 +6865,7 @@ def create_dashboard_router(
                     show_closed=show_closed,
                     inbox_filter=inbox_filter,
                     page_size=page_size,
-                    cases_page=cases_page,
-                    closed_page=closed_page,
+                    **render_pages,
                     inbox_page=inbox_page,
                     can_reply=can_reply,
                     can_close=can_close,
@@ -6774,8 +6878,7 @@ def create_dashboard_router(
                     show_closed=show_closed,
                     inbox_filter=inbox_filter,
                     page_size=page_size,
-                    cases_page=cases_page,
-                    closed_page=closed_page,
+                    **render_pages,
                     inbox_page=inbox_page,
                     can_reply=can_reply,
                     can_close=can_close,
@@ -6788,8 +6891,7 @@ def create_dashboard_router(
                     before=before,
                     page=inbox_page,
                     page_size=page_size,
-                    cases_page=cases_page,
-                    closed_page=closed_page,
+                    **render_pages,
                     can_reply=can_reply,
                     can_ignore=can_close,
                     active_view=active_view,
@@ -6799,6 +6901,7 @@ def create_dashboard_router(
                 )
             return {
                 "page_size": page_size,
+                **render_pages,
                 "queue_html": queue_html,
                 "urgent_html": urgent_html,
                 "inbox_html": inbox_html,
@@ -6959,69 +7062,14 @@ def create_dashboard_router(
                     message_override=f"本次回复需要消耗 {needed_quota} 条回复额度，当前仅剩 {remaining} 条，请减少图片数量或分开发送。",
                 )
 
-            if has_images:
-                delivery = await pipeline.deliver_staff_multimodal_reply(
-                    account_id=target["account_id"],
-                    reader_id=target["reader_id"],
-                    trigger_ref_id=case_id,
-                    text=reply_text,
-                    images=image_uploads,
-                    operator_username=principal.username,
-                    trigger_kind="staff_case_reply",
-                    case_id=case_id,
-                )
-                text_res = delivery.get("text_result")
-                raw_img_results = delivery.get("image_results")
-                if isinstance(raw_img_results, list):
-                    img_results = [r for r in raw_img_results if isinstance(r, Mapping)]
-                else:
-                    single_img = delivery.get("image_result")
-                    img_results = [single_img] if isinstance(single_img, Mapping) else []
-                text_ok = isinstance(text_res, Mapping) and bool(text_res.get("ok"))
-                if text_ok:
-                    store.mark_staff_case_replied(
-                        case_id,
-                        reply_text,
-                        operator_username=principal.username,
-                        expected_department=None if principal.is_admin else (principal.department or ""),
-                    )
-                for img_res in img_results:
-                    if bool(img_res.get("ok")):
-                        store.mark_staff_case_replied(
-                            case_id,
-                            "[图片回复]",
-                            operator_username=principal.username,
-                            expected_department=None if principal.is_admin else (principal.department or ""),
-                            attachment_id=img_res.get("attachment_id"),
-                        )
-                if delivery.get("partial_sent"):
-                    sent_n = int(delivery.get("sent_count", 0))
-                    exp_n = int(delivery.get("expected_count", needed_quota))
-                    return _reply_result(
-                        "partial-sent",
-                        message_override=f"已成功发送 {sent_n}/{exp_n} 条回复，其余内容发送失败，请稍后单独补发。",
-                    )
-                if not delivery.get("ok"):
-                    return _reply_result("send-failed")
-            else:
-                delivery = await pipeline.deliver_staff_reply(
-                    account_id=target["account_id"],
-                    reader_id=target["reader_id"],
-                    trigger_ref_id=case_id,
-                    content=reply_text,
-                    operator_username=principal.username,
-                    trigger_kind="staff_case_reply",
-                    case_id=case_id,
-                )
-                if not delivery.get("ok"):
-                    return _reply_result("send-failed")
-
-                store.mark_staff_case_replied(
-                    case_id,
-                    reply_text,
-                    operator_username=principal.username,
-                    expected_department=None if principal.is_admin else (principal.department or ""),
-                )
+            delivery = await pipeline.deliver_staff_multimodal_reply(
+                account_id=target["account_id"], reader_id=target["reader_id"],
+                trigger_ref_id=case_id, text=reply_text, images=image_uploads,
+                operator_username=principal.username, trigger_kind="staff_case_reply", case_id=case_id,
+                expected_department=None if principal.is_admin else (principal.department or ""),
+            )
+            if not delivery.get("ok"):
+                return _librarian_delivery_error(delivery, _reply_result)
             success_code = _librarian_reply_success_code(store, case_id)
 
         if has_text and principal.has_permission(PERM_DRAFT_PRESET):
@@ -7439,75 +7487,15 @@ def create_dashboard_router(
 
             linked_case_id = target["staff_case_id"] if principal.is_admin or target["department"] == principal.department else None
 
-            if has_images:
-                delivery = await pipeline.deliver_staff_multimodal_reply(
-                    account_id=target["account_id"],
-                    reader_id=target["reader_id"],
-                    trigger_ref_id=event_seq,
-                    text=reply_text,
-                    images=image_uploads,
-                    operator_username=principal.username,
-                    trigger_kind="staff_dashboard_reply",
-                    seq=event_seq,
-                    case_id=linked_case_id,
-                )
-                text_res = delivery.get("text_result")
-                raw_img_results = delivery.get("image_results")
-                if isinstance(raw_img_results, list):
-                    img_results = [r for r in raw_img_results if isinstance(r, Mapping)]
-                else:
-                    single_img = delivery.get("image_result")
-                    img_results = [single_img] if isinstance(single_img, Mapping) else []
-                text_ok = isinstance(text_res, Mapping) and bool(text_res.get("ok"))
-                if linked_case_id is not None:
-                    if text_ok:
-                        store.mark_staff_case_replied(
-                            linked_case_id,
-                            reply_text,
-                            operator_username=principal.username,
-                            expected_department=None if principal.is_admin else (principal.department or ""),
-                        )
-                    for img_res in img_results:
-                        if bool(img_res.get("ok")):
-                            store.mark_staff_case_replied(
-                                linked_case_id,
-                                "[图片回复]",
-                                operator_username=principal.username,
-                                expected_department=None if principal.is_admin else (principal.department or ""),
-                                attachment_id=img_res.get("attachment_id"),
-                            )
-                if int(delivery.get("sent_count", 0) or 0) > 0 or delivery.get("ok"):
-                    store.clear_inbox_event_ignored(event_seq)
-                if delivery.get("partial_sent"):
-                    sent_n = int(delivery.get("sent_count", 0))
-                    exp_n = int(delivery.get("expected_count", needed_quota))
-                    return _reply_result(
-                        "partial-sent",
-                        message_override=f"已成功发送 {sent_n}/{exp_n} 条回复，其余内容发送失败，请稍后单独补发。",
-                    )
-                if not delivery.get("ok"):
-                    return _reply_result("send-failed")
-            else:
-                delivery = await pipeline.deliver_staff_reply(
-                    account_id=target["account_id"],
-                    reader_id=target["reader_id"],
-                    trigger_ref_id=event_seq,
-                    content=reply_text,
-                    operator_username=principal.username,
-                    seq=event_seq,
-                    case_id=linked_case_id,
-                )
-                if not delivery.get("ok"):
-                    return _reply_result("send-failed")
-
-                if linked_case_id is not None:
-                    store.mark_staff_case_replied(
-                        linked_case_id,
-                        reply_text,
-                        operator_username=principal.username,
-                        expected_department=None if principal.is_admin else (principal.department or ""),
-                    )
-                store.clear_inbox_event_ignored(event_seq)
+            delivery = await pipeline.deliver_staff_multimodal_reply(
+                account_id=target["account_id"], reader_id=target["reader_id"],
+                trigger_ref_id=event_seq, text=reply_text, images=image_uploads,
+                operator_username=principal.username, trigger_kind="staff_dashboard_reply",
+                seq=event_seq, case_id=linked_case_id,
+                expected_department=None if principal.is_admin else (principal.department or ""),
+            )
+            if not delivery.get("ok"):
+                return _librarian_delivery_error(delivery, _reply_result)
             success_code = _librarian_reply_success_code(store, linked_case_id)
 
         will_scan_preset = (
@@ -7616,7 +7604,8 @@ def create_dashboard_router(
                 case_id=fresh["staff_case_id"],
             )
             if not delivery.get("ok"):
-                return _redirect_librarian("send-failed", **redir_kw)
+                code = "send-unknown" if delivery.get("status") == "unknown" else "send-failed"
+                return _redirect_librarian(code, **redir_kw)
             store.clear_inbox_event_ignored(event_seq)
 
         return _redirect_librarian("shadow-sent", **redir_kw)
@@ -8195,31 +8184,28 @@ def create_dashboard_router(
                     await asyncio.to_thread(store.export_sqlite_backup, prev_sqlite_path)
 
                 prev_media_dir: Path | None = None
-                prev_media_names: list[str] | None = None
                 if (
                     media_store is not None
                     and callable(getattr(media_store, "list_existing_files", None))
                     and callable(getattr(media_store, "read_bytes", None))
                 ):
-                    def _snapshot_media() -> tuple[Path, list[str]]:
+                    def _snapshot_media() -> Path:
                         snap_dir = tmp_root / "pre-media"
                         snap_dir.mkdir(parents=True, exist_ok=True)
-                        names: list[str] = []
                         for name in media_store.list_existing_files():
                             raw = media_store.read_bytes(name)
                             if raw is not None:
                                 (snap_dir / name).write_bytes(raw)
-                                names.append(name)
-                        return snap_dir, sorted(names)
+                        return snap_dir
 
-                    prev_media_dir, prev_media_names = await asyncio.to_thread(_snapshot_media)
+                    prev_media_dir = await asyncio.to_thread(_snapshot_media)
 
                 prev_relay_bytes: bytes | None = None
                 has_relay_snapshot = False
                 if relay_bytes is not None and callable(restore_relay_fn):
                     snap_relay_fn = getattr(relay_store, "snapshot_bytes", None)
                     if callable(snap_relay_fn):
-                        prev_relay_bytes = await asyncio.to_thread(snap_relay_fn)
+                        prev_relay_bytes = await asyncio.to_thread(snap_relay_fn, max_bytes=_MAX_BACKUP_RELAY_BYTES)
                         has_relay_snapshot = True
 
                 def _reload_responder_cats(
@@ -8371,17 +8357,6 @@ def create_dashboard_router(
                                 media_files=prev_media_files,
                                 sync_media=True,
                             )
-                    elif (
-                        not db_committed
-                        and prev_media_names is not None
-                        and media_store is not None
-                        and callable(getattr(media_store, "restore_files", None))
-                        and media_store.list_existing_files() != prev_media_names
-                    ):
-                        prev_media_files = await asyncio.to_thread(_load_prev_media_files)
-                        await asyncio.to_thread(
-                            media_store.restore_files, prev_media_files, clear_existing=True
-                        )
                     raise
             total_restored = sum(int(v) for v in restored_counts.values())
             media_summary = f"，本地图片 {media_restored} 张" if media_restored > 0 else ""
@@ -8602,16 +8577,21 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        after_seq = _parse_optional_log_int(request.query_params.get("after_seq"), allow_zero=True)
-        after_run_id = _parse_optional_log_int(request.query_params.get("after_run_id"), allow_zero=True)
-        raw_limit = _parse_optional_log_int(request.query_params.get("limit"))
+        params = request.query_params
+        after_seq = _parse_optional_log_int(params.get("after_seq"), allow_zero=True)
+        after_run_id = _parse_optional_log_int(params.get("after_run_id"), allow_zero=True)
+        raw_limit = _parse_optional_log_int(params.get("limit"))
         limit = max(1, min(raw_limit if raw_limit is not None else 24, 40))
         raw_flow = await asyncio.to_thread(
             store.list_flow_events,
             after_seq=after_seq,
             after_run_id=after_run_id,
+            through_seq=_parse_optional_log_int(params.get("through_seq"), allow_zero=True),
+            through_run_id=_parse_optional_log_int(params.get("through_run_id"), allow_zero=True),
+            page_after_seq=_parse_optional_log_int(params.get("page_after_seq")) or 0,
             limit=limit,
             include_content=True,
+            include_counts=after_seq is None and after_run_id is None and params.get("include_counts") != "0",
             department=None if principal.is_admin else (principal.department or ""),
         )
         return JSONResponse(
@@ -10298,12 +10278,15 @@ def create_dashboard_router(
                 if target_doc is None:
                     return _redirect_rag("not-found", tab=safe_tab)
                 use_reg = (not skip_regression) and (target_doc.category in HIGH_RISK_FILTER_CATEGORIES)
-                ok_tog, new_enabled, err_msg = await asyncio.to_thread(
-                    toggle_filter_rule_enabled,
-                    filters_dir,
-                    rule_id,
-                    regression_check_fn=(_regression_fn if use_reg else None),
-                )
+                try:
+                    ok_tog, new_enabled, err_msg = await asyncio.to_thread(
+                        toggle_filter_rule_enabled,
+                        filters_dir,
+                        rule_id,
+                        regression_check_fn=(_regression_fn if use_reg else None),
+                    )
+                except FilterEvalUnavailable:
+                    return _redirect_rag("filter-regression-unavailable", tab=safe_tab)
                 if not ok_tog:
                     if "regression_failed" in err_msg:
                         return _redirect_rag("filter-regression-blocked", tab=safe_tab)
@@ -10402,6 +10385,7 @@ def create_dashboard_router(
             else REQUIRED_SYSTEM_FILTER_RULE_IDS
         )
         attempted_save = action in {"save", "create"}
+        regression_error = ""
 
         if attempted_save:
             async with filters_lock:
@@ -10421,14 +10405,17 @@ def create_dashboard_router(
                     eff_category in HIGH_RISK_FILTER_CATEGORIES
                     or (existing_rule is not None and existing_rule.category in HIGH_RISK_FILTER_CATEGORIES)
                 )
-                ok_save, validation, _ = await asyncio.to_thread(
-                    save_filter_rule_markdown,
-                    filters_dir,
-                    markdown_content,
-                    expected_rule_id=(None if is_create else existing_rule.rule_id),  # type: ignore[union-attr]
-                    allow_overwrite=(not is_create),
-                    regression_check_fn=(_regression_fn if should_gate else None),
-                )
+                try:
+                    ok_save, validation, _ = await asyncio.to_thread(
+                        save_filter_rule_markdown,
+                        filters_dir,
+                        markdown_content,
+                        expected_rule_id=(None if is_create else existing_rule.rule_id),  # type: ignore[union-attr]
+                        allow_overwrite=(not is_create),
+                        regression_check_fn=(_regression_fn if should_gate else None),
+                    )
+                except FilterEvalUnavailable as exc:
+                    ok_save, validation, regression_error = False, pre_val, str(exc)
                 if ok_save:
                     if responder is not None and hasattr(responder, "reload_filter_rules"):
                         await asyncio.to_thread(responder.reload_filter_rules)
@@ -10470,19 +10457,23 @@ def create_dashboard_router(
                 )
             ):
                 preview_cat = cur_catalog.with_draft_override(validation.document)
-                reg_fails = await asyncio.to_thread(_regression_fn, preview_cat)
-                if reg_fails:
-                    validation = dataclass_replace(
-                        validation,
-                        ok=False,
-                        errors=validation.errors
-                        + tuple(
-                            f"regression_failed:{f.get('case_id')}:{f.get('reason')}"
-                            for f in reg_fails
-                        ),
-                        regression_failures=tuple(reg_fails),
-                    )
-            status_code = 200 if validation.ok else 422
+                try:
+                    reg_fails = await asyncio.to_thread(_regression_fn, preview_cat)
+                except FilterEvalUnavailable as exc:
+                    regression_error = str(exc)
+                else:
+                    if reg_fails:
+                        validation = dataclass_replace(
+                            validation,
+                            ok=False,
+                            errors=validation.errors
+                            + tuple(
+                                f"regression_failed:{f.get('case_id')}:{f.get('reason')}"
+                                for f in reg_fails
+                            ),
+                            regression_failures=tuple(reg_fails),
+                        )
+            status_code = 200 if validation.ok and not regression_error else 422
 
         page_title = "新建消息过滤规则" if is_create else "编辑消息过滤规则"
         main = _compact_page_head(title=page_title) + render_filter_rule_editor_page(
@@ -10490,6 +10481,7 @@ def create_dashboard_router(
             markdown_content=markdown_content,
             return_tab=safe_tab,
             validation=validation,
+            regression_error=regression_error,
             attempted_save=attempted_save,
             create_mode=is_create,
             is_seed_rule=(existing_rule is not None and existing_rule.rule_id in seed_ids),
@@ -11365,6 +11357,19 @@ def create_dashboard_router(
             await asyncio.to_thread(responder.reload_builtin_templates)
         return _redirect_learned(ret_query, "tpl-reset")
 
+    def _learned_rule_write_guard_kwargs(request: Request, store: SupportStore, target_kind: str) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"policy_catalog": _active_policy_catalog(request, store)}
+        if target_kind == "onsite":
+            responder = _responder_from_request(request)
+            pipeline = getattr(request.app.state, "support_pipeline", None)
+            kwargs.update(
+                existing_preset_aliases=build_preset_alias_owner_map(_active_preset_catalog(request)),
+                gray_enroll_keyword=getattr(responder, "gray_enroll_keyword", "")
+                or getattr(pipeline, "gray_enroll_keyword", ""),
+                filter_rule_catalog=_active_filter_rule_catalog(request, store),
+            )
+        return kwargs
+
     @router.post("/dashboard/admin/learned-rules/create")
     async def create_learned_rule_route(request: Request) -> Response:
         principal, error = await _auth(request, required_permission=PERM_REVIEW_PRESET)
@@ -11397,8 +11402,11 @@ def create_dashboard_router(
                 match_type=match_type,
                 pattern=pattern,
                 operator_username=principal.username,
+                **_learned_rule_write_guard_kwargs(request, store, target_kind),
             )
         except ValueError as exc:
+            if str(exc) == "private_pattern":
+                return _redirect_learned(ret_query, "private-pattern")
             if "duplicate_pattern" in str(exc):
                 return _redirect_learned(ret_query, "conflict")
             return _redirect_learned(ret_query, "invalid")
@@ -11450,8 +11458,11 @@ def create_dashboard_router(
                 normalized_pattern=pattern,
                 target_kind=new_target_kind,
                 target_id=new_target_id,
+                **_learned_rule_write_guard_kwargs(request, store, eff_kind),
             )
         except ValueError as exc:
+            if str(exc) == "private_pattern":
+                return _redirect_learned(ret_query, "private-pattern")
             if "duplicate_pattern" in str(exc):
                 return _redirect_learned(ret_query, "conflict")
             return _redirect_learned(ret_query, "invalid")
@@ -11794,14 +11805,22 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_filter = request.query_params.get("filter", "all").strip().lower()
-        active_filter = raw_filter if raw_filter in VALID_ANNOUNCEMENT_FILTERS else "all"
-        announcements, counts = await asyncio.to_thread(
-            lambda: (
-                store.list_announcements(pinned_only=(active_filter == "pinned"), limit=200),
-                store.count_announcements(),
+        active_filter, requested_page = _announcement_filters(request.query_params)
+
+        def load_page():
+            page_size = 200
+            counts = store.count_announcements()
+            count = counts["pinned" if active_filter == "pinned" else "total"]
+            page_count = max(1, (count + page_size - 1) // page_size)
+            page = min(requested_page, page_count)
+            announcements = store.list_announcements(
+                pinned_only=active_filter == "pinned",
+                limit=page_size,
+                offset=(page - 1) * page_size,
             )
-        )
+            return announcements, counts, page, page_count
+
+        announcements, counts, page, page_count = await asyncio.to_thread(load_page)
         result = request.query_params.get("result", "").strip().lower()
         raw_edit_id = request.query_params.get("edit", "")
         edit_id = int(raw_edit_id) if raw_edit_id.isascii() and raw_edit_id.isdigit() and len(raw_edit_id) <= 19 else 0
@@ -11816,6 +11835,8 @@ def create_dashboard_router(
                 counts=counts,
                 is_admin=True,
                 active_filter=active_filter,
+                page=page,
+                page_count=page_count,
                 notice=notice,
                 notice_kind=notice_kind,
                 edit_id=edit_id if result == "invalid" else 0,
@@ -11995,13 +12016,12 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_filter = form.get("filter", "all").strip().lower()
-        active_filter = raw_filter if raw_filter in VALID_ANNOUNCEMENT_FILTERS else "all"
+        active_filter, page = _announcement_filters(form)
         if announcement_id < 1 or announcement_id > _MAX_SQLITE_INTEGER:
-            return _redirect_announcements("not-found", active_filter=active_filter)
+            return _redirect_announcements("not-found", active_filter=active_filter, page=page)
         submit_action = form.get("submit_action", "resend").strip().lower()
         if submit_action not in {"resend", "save"}:
-            return _redirect_announcements("invalid", active_filter=active_filter, edit_id=announcement_id)
+            return _redirect_announcements("invalid", active_filter=active_filter, page=page, edit_id=announcement_id)
         resend = submit_action != "save"
         is_pinned = form.get("is_pinned", "").strip().lower() in {"1", "true", "on", "yes"}
         try:
@@ -12016,9 +12036,9 @@ def create_dashboard_router(
                 resend=resend,
             )
         except ValueError:
-            return _redirect_announcements("invalid", active_filter=active_filter, edit_id=announcement_id)
+            return _redirect_announcements("invalid", active_filter=active_filter, page=page, edit_id=announcement_id)
         if updated is None:
-            return _redirect_announcements("not-found", active_filter=active_filter)
+            return _redirect_announcements("not-found", active_filter=active_filter, page=page)
         log_info(
             "dashboard",
             "announcement.resent" if resend else "announcement.updated",
@@ -12042,6 +12062,7 @@ def create_dashboard_router(
         return _redirect_announcements(
             "resent" if resend else "saved",
             active_filter=dest_filter,
+            page=page if dest_filter == active_filter else 1,
             anchor_id=announcement_id,
         )
 
@@ -12058,13 +12079,12 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_filter = form.get("filter", "all").strip().lower()
-        active_filter = raw_filter if raw_filter in VALID_ANNOUNCEMENT_FILTERS else "all"
+        active_filter, page = _announcement_filters(form)
         if announcement_id < 1 or announcement_id > _MAX_SQLITE_INTEGER:
-            return _redirect_announcements("not-found", active_filter=active_filter)
+            return _redirect_announcements("not-found", active_filter=active_filter, page=page)
         raw_pin = form.get("is_pinned", "").strip().lower()
         if raw_pin not in {"1", "0", "true", "false"}:
-            return _redirect_announcements("invalid", active_filter=active_filter)
+            return _redirect_announcements("invalid", active_filter=active_filter, page=page)
         is_pinned = raw_pin in {"1", "true"}
         updated = await asyncio.to_thread(
             store.set_announcement_pinned,
@@ -12074,7 +12094,7 @@ def create_dashboard_router(
             operator_display_name=principal.display_name,
         )
         if updated is None:
-            return _redirect_announcements("not-found", active_filter=active_filter)
+            return _redirect_announcements("not-found", active_filter=active_filter, page=page)
         log_info(
             "dashboard",
             "announcement.pinned" if is_pinned else "announcement.unpinned",
@@ -12091,6 +12111,7 @@ def create_dashboard_router(
         return _redirect_announcements(
             "pinned" if is_pinned else "unpinned",
             active_filter=active_filter,
+            page=page,
             anchor_id=anchor_id,
         )
 
@@ -12107,15 +12128,14 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_filter = form.get("filter", "all").strip().lower()
-        active_filter = raw_filter if raw_filter in VALID_ANNOUNCEMENT_FILTERS else "all"
+        active_filter, page = _announcement_filters(form)
         if announcement_id < 1 or announcement_id > _MAX_SQLITE_INTEGER:
-            return _redirect_announcements("not-found", active_filter=active_filter)
+            return _redirect_announcements("not-found", active_filter=active_filter, page=page)
         if form.get("confirm", "").strip().lower() != "yes":
-            return _redirect_announcements("invalid", active_filter=active_filter)
+            return _redirect_announcements("invalid", active_filter=active_filter, page=page)
         deleted = await asyncio.to_thread(store.delete_announcement, announcement_id)
         if not deleted:
-            return _redirect_announcements("not-found", active_filter=active_filter)
+            return _redirect_announcements("not-found", active_filter=active_filter, page=page)
         log_info(
             "dashboard",
             "announcement.deleted",
@@ -12127,7 +12147,7 @@ def create_dashboard_router(
             },
             store=store,
         )
-        return _redirect_announcements("deleted", active_filter=active_filter)
+        return _redirect_announcements("deleted", active_filter=active_filter, page=page)
 
     @router.get("/dashboard/staff-feedback")
     async def staff_feedback_page(request: Request) -> Response:
@@ -12443,7 +12463,7 @@ def create_dashboard_router(
             media_type=verified_mime,
             headers={
                 **_SECURITY_HEADERS,
-                "Cache-Control": "private, max-age=300",
+                "Cache-Control": "no-store",
                 "Content-Disposition": disp_header,
             },
         )
@@ -12715,27 +12735,18 @@ def create_dashboard_router(
         department = (form.get("department") or [str(existing_user.get("department") or "")])[0].strip()
         if department and department not in DEPARTMENT_LABELS:
             return _redirect_users("invalid")
-        if (
-            existing_user.get("role") == "admin"
-            and existing_user.get("is_active")
-            and (role != "admin" or not is_active)
-            and not settings.admin_password
-        ):
-            other_active_admins = sum(
-                1
-                for u in store.list_dashboard_users()
-                if u.get("username") != username and u.get("role") == "admin" and u.get("is_active")
+        try:
+            updated = store.update_dashboard_user(
+                username,
+                display_name=display_name,
+                role=role,
+                permissions=ALL_LIBRARIAN_PERMISSIONS if role == "admin" else perms,
+                department=department,
+                is_active=is_active,
+                has_bootstrap_admin=bool(settings.admin_password),
             )
-            if other_active_admins == 0:
-                return _redirect_users("last-admin")
-        updated = store.update_dashboard_user(
-            username,
-            display_name=display_name,
-            role=role,
-            permissions=ALL_LIBRARIAN_PERMISSIONS if role == "admin" else perms,
-            department=department,
-            is_active=is_active,
-        )
+        except LastActiveAdminError:
+            return _redirect_users("last-admin")
         if updated is None:
             return _redirect_users("not-found")
         return _redirect_users("updated")
@@ -13554,30 +13565,47 @@ def create_dashboard_router(
             return base_msg, kind
         return "", "info"
 
-    def _parse_eval_fixture_from_form(form: Mapping[str, str]) -> EvalFixture:
-        kind = form.get("fixture_kind", "").strip().lower()
+    def _parse_eval_fixture_from_form(
+        form: Mapping[str, str], *, existing: EvalFixture = EvalFixture(),
+    ) -> EvalFixture:
+        def field_value(name: str, original: str) -> str:
+            value = form.get(name, original).replace("\r\n", "\n").replace("\r", "\n").strip()
+            # Browsers normalize textarea line endings during submission.
+            return original if value == original.replace("\r\n", "\n").replace("\r", "\n") else value
+
+        kind = form.get("fixture_kind", existing.kind).strip().lower()
         if kind == "active_clarification":
-            oq = form.get("original_question", "").strip()
-            cp = form.get("clarify_prompt", "").strip()
+            oq = field_value("original_question", existing.original_question)
+            cp = field_value("clarify_prompt", existing.clarify_prompt)
             if oq and cp:
                 return EvalFixture(kind=kind, original_question=oq, clarify_prompt=cp)
         elif kind == "active_staff_case":
-            summary = form.get("case_summary", "").strip()
-            case_status = form.get("case_status", "replied").strip().lower()
+            summary = field_value("case_summary", existing.case_summary)
+            case_status = form.get("case_status", existing.case_status).strip().lower()
             if case_status not in ("open", "replied"):
                 case_status = "replied"
-            last_staff = form.get("last_staff_reply", "").strip()
-            msgs: list[dict[str, str]] = []
-            if summary:
-                msgs.append({"role": "reader", "content": summary})
-            if last_staff:
-                msgs.append({"role": "staff", "content": last_staff})
-            if summary and msgs:
+            messages = existing.recent_messages
+            if summary and not messages:
+                messages = ({"role": "reader", "content": summary},)
+            for i in range(len(messages) - 1, -1, -1):
+                msg = messages[i]
+                if msg["role"] != "staff":
+                    continue
+                last_staff = field_value("last_staff_reply", msg["content"])
+                if last_staff != msg["content"]:
+                    replacement = ({**msg, "content": last_staff},) if last_staff else ()
+                    messages = (*messages[:i], *replacement, *messages[i + 1:])
+                break
+            else:
+                last_staff = field_value("last_staff_reply", "")
+                if last_staff:
+                    messages += ({"role": "staff", "content": last_staff},)
+            if summary and messages:
                 return EvalFixture(
                     kind=kind,
                     case_status=case_status,
                     case_summary=summary,
-                    recent_messages=tuple(msgs),
+                    recent_messages=messages,
                 )
         return EvalFixture()
 
@@ -13642,6 +13670,8 @@ def create_dashboard_router(
                         "category": "answer" if prefill_action == "answer" else item.category,
                         "intent_group": item.intent_group,
                         "question": item.question,
+                        "msg_type": item.msg_type,
+                        "event": item.event,
                         "expected_action": prefill_action or item.expected_action,
                         "expected_preset_ids": ", ".join(item.expected_preset_ids),
                         "evidence_file": item.evidence_refs[0].file_name if item.evidence_refs else "",
@@ -13809,7 +13839,10 @@ def create_dashboard_router(
             expect_staff_todo: bool | None = (
                 True if todo_raw == "true" else (False if todo_raw == "false" else None)
             )
-            fixture = _parse_eval_fixture_from_form(form)
+            existing_fixture = existing_case.fixture if existing_case is not None else EvalFixture()
+            fixture = _parse_eval_fixture_from_form(form, existing=existing_fixture)
+            if not fixture.kind and form.get("fixture_kind", existing_fixture.kind).strip() not in ("", "none"):
+                raise ValueError("请填写所选多轮状态夹具的必填字段")
             case = EvalCase(
                 case_id=case_id,
                 split=split,
@@ -13817,8 +13850,8 @@ def create_dashboard_router(
                 intent_group=intent_group,
                 question=question,
                 expected_action=expected_action,
-                msg_type=existing_case.msg_type if existing_case is not None else "text",
-                event=existing_case.event if existing_case is not None else "",
+                msg_type=form.get("msg_type", existing_case.msg_type if existing_case is not None else "text").strip() or "text",
+                event=form.get("event", existing_case.event if existing_case is not None else "").strip(),
                 expected_filter_category=(
                     existing_case.expected_filter_category if existing_case is not None else ""
                 ),
@@ -13839,8 +13872,10 @@ def create_dashboard_router(
                 ),
                 notes=existing_case.notes if existing_case is not None else "",
             )
-            if not case.case_id or not case.intent_group or (case.msg_type == "text" and not case.question):
-                raise ValueError("case_id、intent_group 与问题内容均为必填项")
+            if not case.case_id or not case.intent_group:
+                raise ValueError("题号和意图组为必填项")
+            if case.msg_type == "text" and not case.question:
+                raise ValueError("文本消息必须填写测试问题正文")
             ws.save_case(case)
 
     @router.post("/dashboard/eval/cases/save")

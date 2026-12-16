@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -328,6 +329,9 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
         snap = rstore.snapshot_bytes()
         assert snap is not None
         self.assertIn(b'"msg_id":"m1"', snap)
+        self.assertEqual(rstore.snapshot_bytes(max_bytes=len(snap)), snap)
+        with self.assertRaisesRegex(ValueError, "backup_too_large"):
+            rstore.snapshot_bytes(max_bytes=len(snap) - 1)
 
         cleared = rstore.clear_all()
         self.assertEqual(cleared, 2)
@@ -463,6 +467,134 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
         restored = asyncio.run(pipeline.restore_from_sqlite(backup_path, include_config=True))
         self.assertGreater(restored["inbound_events"], 0)
         self.assertEqual(reloaded, ["learned", "builtin"])
+
+    def test_restore_media_keeps_live_bytes_on_failure_and_retries_name_collision(self) -> None:
+        media = self.store.media_store
+        assert media is not None
+        png_header = b"\x89PNG\r\n\x1a\n"
+        live_png, backup_png, extra_png = (png_header + value * 32 for value in (b"L", b"B", b"E"))
+        live = media.save_bytes(live_png)
+        live_id = self.store.create_outbound_image_attachment(
+            account_id="official-acct", reader_id="live-reader", mime_type=live.mime_type,
+            byte_size=live.byte_size, storage_name=live.storage_name, sha256=live.sha256,
+        )
+        backup_path = self.root / "media-backup.sqlite"
+        with SupportStore(self.root / "backup-source" / "support.sqlite") as source:
+            source_media = source.media_store
+            assert source_media is not None
+            backup = source_media.save_bytes(backup_png, storage_name=live.storage_name)
+            extra = source_media.save_bytes(extra_png)
+            for saved in (backup, extra):
+                source.create_outbound_image_attachment(
+                    account_id="official-acct", reader_id="backup-reader", mime_type=saved.mime_type,
+                    byte_size=saved.byte_size, storage_name=saved.storage_name, sha256=saved.sha256,
+                )
+            source.export_sqlite_backup(backup_path)
+        media_files = {backup.storage_name: backup_png, extra.storage_name: extra_png}
+        old_epoch = self.store.maintenance_epoch
+
+        fsync = os.fsync
+        files_synced = 0
+
+        def fail_second_file(fd: int) -> None:
+            nonlocal files_synced
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                files_synced += 1
+                if files_synced == 2:
+                    raise OSError("disk write failed")
+            fsync(fd)
+
+        with patch("support_backend.media.os.fsync", side_effect=fail_second_file):
+            with self.assertRaisesRegex(OSError, "disk write failed"):
+                self.store.restore_from_sqlite(backup_path, media_files=media_files)
+        self.assertEqual(self.store.get_media_attachment(live_id)["reader_id"], "live-reader")
+        self.assertEqual(media.read_bytes(live.storage_name), live_png)
+        self.assertEqual(self.store.maintenance_epoch, old_epoch)
+        staged_names = set(media.list_existing_files()) - {live.storage_name}
+        self.assertEqual([media.read_bytes(name) for name in staged_names], [backup_png])
+
+        crashed = subprocess.run(
+            [sys.executable, "-c", """
+import json
+import os
+import sqlite3
+import sys
+from support_backend.db import SupportStore
+
+def interrupt_commit(action, operation, *_):
+    if action == sqlite3.SQLITE_TRANSACTION and operation == 'COMMIT':
+        os._exit(76)
+    return sqlite3.SQLITE_OK
+
+with SupportStore(sys.argv[1]) as store:
+    store._conn.set_authorizer(interrupt_commit)
+    files = {name: bytes.fromhex(payload) for name, payload in json.loads(sys.argv[3]).items()}
+    store.restore_from_sqlite(sys.argv[2], media_files=files)
+""", str(self.store.db_path), str(backup_path),
+             json.dumps({name: payload.hex() for name, payload in media_files.items()})],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(crashed.returncode, 76, crashed.stderr)
+        self.assertEqual(media.read_bytes(extra.storage_name), extra_png)
+        self.assertCountEqual(media.list_existing_files(), staged_names | {live.storage_name, extra.storage_name})
+        with SupportStore(self.store.db_path) as reopened:
+            self.assertEqual(reopened.get_media_attachment(live_id)["reader_id"], "live-reader")
+            self.assertEqual(media.read_bytes(live.storage_name), live_png)
+            self.assertEqual(reopened.maintenance_epoch, old_epoch)
+
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                stats: dict[str, int] = {}
+                self.store.restore_from_sqlite(backup_path, media_files=media_files, media_stats=stats)
+                restored = self.store.get_media_attachment(live_id)
+                self.assertEqual(restored["reader_id"], "backup-reader")
+                self.assertEqual(restored["fetch_status"], "ready")
+                name = restored["storage_name"]
+                if attempt == 0:
+                    self.assertIn(name, staged_names)
+                self.assertEqual(media.read_bytes(name), backup_png)
+                self.assertEqual(media.read_bytes(extra.storage_name), extra_png)
+                self.assertCountEqual(media.list_existing_files(), [name, extra.storage_name])
+                self.assertEqual(stats, {"media_restored": 2, "media_expired": 0})
+
+    def test_clear_history_reports_failed_unlink_and_retries_owned_files(self) -> None:
+        media = self.store.media_store
+        assert media is not None
+        saved = media.save_bytes(b"\x89PNG\r\n\x1a\n" + b"P" * 32)
+        self.store.create_outbound_image_attachment(
+            account_id="official-acct", reader_id="image-reader", mime_type=saved.mime_type,
+            byte_size=saved.byte_size, storage_name=saved.storage_name, sha256=saved.sha256,
+        )
+        stale = media.root_dir / (".tmp-" + "1" * 32)
+        stale.write_bytes(b"aborted reader image")
+        unrelated = media.root_dir / ".tmp-administrator-note"
+        unrelated.write_bytes(b"keep")
+        other_name = media.root_dir / ("2" * 32 + ".png\n")
+        other_name.write_bytes(b"keep")
+        nested = media.root_dir / ("3" * 32 + ".png")
+        nested.mkdir()
+        external = self.root / "other-file"
+        external.write_bytes(b"outside")
+        linked = media.root_dir / (".tmp-" + "4" * 32)
+        linked.symlink_to(external)
+
+        unlink = Path.unlink
+
+        def fail_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == stale:
+                raise PermissionError("temporary image is locked")
+            unlink(path, missing_ok=missing_ok)
+
+        with patch.object(Path, "unlink", fail_unlink):
+            with self.assertRaisesRegex(PermissionError, "temporary image is locked"):
+                self.store.clear_operational_history()
+        self.assertEqual(self.store.history_table_counts()["media_attachments"], 0)
+        self.assertFalse(media.exists(saved.storage_name))
+        self.assertTrue(stale.is_file())
+
+        self.store.clear_operational_history()
+        self.assertCountEqual(media.root_dir.iterdir(), [unrelated, other_name, nested, linked])
+        self.assertEqual(external.read_bytes(), b"outside")
 
     def test_reconcile_media_attachments_with_files_marks_missing_ready_rows_expired(self) -> None:
         keep_name = "1" * 32 + ".png"

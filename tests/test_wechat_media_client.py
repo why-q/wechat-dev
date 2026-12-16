@@ -460,11 +460,13 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
 
     def test_send_image_end_to_end_upload_and_custom_send(self):
         custom_calls: list[tuple[str, dict[str, object] | None]] = []
+        send_stages: list[str] = []
 
         def fake_request_json(url, payload=None):
             custom_calls.append((url, payload))
             if "/cgi-bin/token?" in url:
                 return {"access_token": "tok-send-img", "expires_in": 7200}
+            send_stages.append("custom_send")
             return {"errcode": 0, "errmsg": "ok"}
 
         with (
@@ -474,12 +476,20 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
             patch.object(
                 relay_receiver,
                 "urlopen",
-                return_value=_FakeHTTPResponse(
-                    json.dumps({"type": "image", "media_id": "WX_IMG_MID_42"}).encode("utf-8")
+                side_effect=lambda *args, **kwargs: (
+                    send_stages.append("upload")
+                    or _FakeHTTPResponse(
+                        json.dumps({"type": "image", "media_id": "WX_IMG_MID_42"}).encode("utf-8")
+                    )
                 ),
             ),
         ):
-            res = self.client.send_image("o_reader_123", _SAMPLE_PNG, filename="map.png")
+            res = self.client.send_image(
+                "o_reader_123",
+                _SAMPLE_PNG,
+                filename="map.png",
+                before_send=lambda: send_stages.append("before_send") or True,
+            )
 
         self.assertTrue(res["ok"])
         self.assertEqual(res["errcode"], 0)
@@ -489,6 +499,7 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
         self.assertIsInstance(res["duration_ms"], int)
 
         self.assertEqual(len(custom_calls), 2)
+        self.assertEqual(send_stages, ["upload", "before_send", "custom_send"])
         send_url, send_payload = custom_calls[1]
         self.assertIn("https://api.weixin.qq.com/cgi-bin/message/custom/send?", send_url)
         self.assertEqual(
@@ -500,7 +511,23 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
             },
         )
 
+    def test_send_image_before_send_false_skips_custom_send(self):
+        with (
+            patch.object(
+                self.client,
+                "upload_image_media",
+                return_value={"ok": True, "media_id": "WX_IMG_MID_43"},
+            ),
+            patch.object(self.client, "_send_custom_message") as send_mock,
+        ):
+            res = self.client.send_image("o_reader_123", _SAMPLE_PNG, before_send=lambda: False)
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["errmsg"], "stale_reply_context")
+        send_mock.assert_not_called()
+
     def test_send_image_short_circuits_on_upload_failure(self):
+        before_send_calls: list[bool] = []
         with (
             patch.object(
                 self.client,
@@ -515,8 +542,13 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
             ),
             patch.object(relay_receiver, "_request_json") as req_json_mock,
         ):
-            res = self.client.send_image("o_reader_123", _SAMPLE_PNG)
+            res = self.client.send_image(
+                "o_reader_123",
+                _SAMPLE_PNG,
+                before_send=lambda: before_send_calls.append(True) or True,
+            )
 
+        self.assertEqual(before_send_calls, [])
         self.assertEqual(
             res,
             {

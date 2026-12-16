@@ -174,6 +174,51 @@ class LearnedRulesTests(unittest.TestCase):
             matcher = LearnedRuleMatcher(store.list_active_learned_rules())
             assert matcher.match_tier1("馆里好冷") == (rule, "learned_exact")
 
+    def test_manual_rule_creation_blocks_identity_values_but_preserves_public_terms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, SupportStore(Path(tmpdir) / "support.db") as store:
+            target = {"target_kind": "preset", "target_id": "preset_opening_hours"}
+            for match_type, pattern in (
+                ("exact", "学号２０２４１２３４"),
+                ("exact", "借阅证号：壹贰叁肆"),
+                ("exact", "学号AB12CD34"),
+                ("exact", "138-0013-8000"),
+                ("exact", "p＠example．test"),
+                ("exact", "oabcdefghijklmnopqrstuv"),
+                ("regex", r"^p@example\.test$"),
+            ):
+                with self.subTest(match_type=match_type, pattern=pattern):
+                    with self.assertRaisesRegex(ValueError, "^private_pattern$"):
+                        store.create_manual_learned_rule(**target, match_type=match_type, pattern=pattern)
+            assert store.list_learned_rules() == []
+
+            for phrase in ("学号", "一卡通", "续", "0754-86500000", "o_refslib@stu.edu.cn"):
+                rule = store.create_manual_learned_rule(**target, pattern=phrase)
+                matcher = LearnedRuleMatcher(store.list_active_learned_rules())
+                assert matcher.match_tier1(phrase) == (rule, "learned_exact")
+
+    def test_manual_approval_blocks_identity_without_changing_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, SupportStore(Path(tmpdir) / "support.db") as store:
+            candidate = store.record_learned_rule_candidate(
+                target_kind="invalid", target_id="invalid", normalized_pattern="无需回复",
+                raw_example="无需回复！", reader_hash="sample", confidence=0.75, auto_eligible=False,
+            )["rule"]
+            for match_type, pattern in (("exact", "学号20241234"), ("regex", r"^p@example\.test$")):
+                with self.subTest(match_type=match_type):
+                    with self.assertRaisesRegex(ValueError, "^private_pattern$"):
+                        store.approve_learned_rule(candidate.rule_id, match_type=match_type, normalized_pattern=pattern)
+                    assert store.get_learned_rule(candidate.rule_id) == candidate
+                    assert store.list_active_learned_rules() == []
+
+            legacy = store.record_learned_rule_candidate(
+                target_kind="invalid", target_id="invalid", normalized_pattern="无需答复",
+                raw_example="无需答复，学号20241234", reader_hash="sample", confidence=0.75, auto_eligible=False,
+            )["rule"]
+            with self.assertRaisesRegex(ValueError, "^private_pattern$"):
+                store.approve_learned_rule(legacy.rule_id)
+            assert store.get_learned_rule(legacy.rule_id) == legacy
+            approved = store.approve_learned_rule(legacy.rule_id, normalized_pattern="无需答复")
+            assert approved.status == "active" and approved.raw_example == "无需答复"
+
     def test_store_quorum_auto_promotion_conflict_and_feedback_auto_revoke(self) -> None:
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)

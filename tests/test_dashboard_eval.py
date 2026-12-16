@@ -403,6 +403,21 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertIn("请用空间小程序预约", html_out)
         self.assertIsNone(_INLINE_HANDLER_RE.search(html_out))
 
+    def test_case_editor_requires_question_only_for_text_messages(self) -> None:
+        for msg_type, event in (("text", ""), ("event", 'VIEW"&'), ("image", "")):
+            with self.subTest(msg_type=msg_type):
+                page = render_eval_workbench(
+                    active_tab="cases", prefill_case={"msg_type": msg_type, "event": event},
+                )
+                self.assertIn(f'<option value="{msg_type}" selected>', page)
+                self.assertRegex(page, rf'<textarea\b[^>]*name="question"[^>]*></textarea>')
+                if msg_type == "text":
+                    self.assertRegex(page, r'<textarea\b[^>]*name="question"[^>]*\brequired\b')
+                else:
+                    self.assertNotRegex(page, r'<textarea\b[^>]*name="question"[^>]*\brequired\b')
+                if event:
+                    self.assertIn('name="event" value="VIEW&quot;&amp;"', page)
+
     def test_cases_tab_loads_versioned_baseline_jsonl(self) -> None:
         jsonl_path = _REPO_ROOT / "data" / "seed-assets" / "eval" / "cases.jsonl"
         if jsonl_path.is_file():
