@@ -32,9 +32,9 @@ from support_backend.rag_pipeline import RagPromotionManager
 from support_backend.templates import TemplateCatalog, render_template_markdown
 
 try:
-    from tests.test_dashboard_rag import _HttpsASGIClient, _multipart_body
+    from tests.test_dashboard_rag import _HttpsASGIClient, _editor_revision, _multipart_body
 except ImportError:
-    from test_dashboard_rag import _HttpsASGIClient, _multipart_body
+    from test_dashboard_rag import _HttpsASGIClient, _editor_revision, _multipart_body
 
 
 _PUBLIC_ORIGIN = "https://dashboard.example.test"
@@ -293,6 +293,61 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
             )
             self.assertEqual(no_origin.status_code, 403, f"expected CSRF 403 on {path}")
 
+    def test_corpus_stale_editor_cannot_overwrite_saved_changes(self) -> None:
+        self.store.create_dashboard_user(username="second-admin", password="second-admin-password", role="admin")
+        second_auth = {"authorization": _basic_header("second-admin", "second-admin-password")}
+        path = "/dashboard/admin/rag/corpus/edit"
+        filename = "0. 常见问题.md"
+        target = self.dynamic_corpus_dir / filename
+        audit = self.dynamic_corpus_dir / "promotion-log.jsonl"
+        query = urlencode({"filename": filename, "tab": "tier2"})
+
+        def open_editor(auth):
+            response = self.client.https_request("GET", path, query=query, headers=auth)
+            self.assertEqual(response.status_code, 200)
+            return response
+
+        def save(auth, revision, book_limit):
+            return self.client.https_request(
+                "POST", path,
+                body=urlencode({
+                    "filename": filename, "action": "save", "revision": revision,
+                    "markdown_content": f"---\ntitle: 常见问题\n---\n\n本科生最多可借 {book_limit} 册图书。\n",
+                }).encode(),
+                headers={**self.admin_post_headers, **auth},
+            )
+
+        editor_a = open_editor(self.admin_auth)
+        editor_b = open_editor(second_auth)
+        saved = save(self.admin_auth, _editor_revision(editor_a.text), 30)
+        self.assertEqual(saved.status_code, 303)
+        self.assertIn("result=corpus-saved-rebuild", saved.headers["location"])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 1)
+        first_bytes = target.read_bytes()
+        first_audit = audit.read_bytes()
+        self.assertIn("30 册", first_bytes.decode())
+
+        conflict = save(second_auth, _editor_revision(editor_b.text), 40)
+        self.assertEqual(conflict.status_code, 409)
+        self.assertIn("保存冲突", conflict.text)
+        self.assertIn("40 册", conflict.text)
+        self.assertEqual(target.read_bytes(), first_bytes)
+        self.assertEqual(audit.read_bytes(), first_audit)
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 1)
+
+        missing_revision = save(second_auth, "", 40)
+        self.assertEqual(missing_revision.status_code, 409)
+        refreshed = open_editor(second_auth)
+        self.assertIn("30 册", refreshed.text)
+        retry = save(second_auth, _editor_revision(refreshed.text), 40)
+        self.assertEqual(retry.status_code, 303)
+        self.assertIn("result=corpus-saved-rebuild", retry.headers["location"])
+        self.assertIn("40 册", target.read_text(encoding="utf-8"))
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 2)
+
     def test_corpus_0_and_9_create_edit_validate_delete_seeded_files_and_rebuild(self) -> None:
         # Seeded formerly-static 0. and 9. files both expose Edit and Remove links!
         page = self.client.https_request("GET", "/dashboard/admin/rag", query="tab=all", headers=self.admin_auth)
@@ -374,6 +429,11 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertTrue((self.dynamic_corpus_dir / "9. 历史大事记.md").is_file())
 
         # Edit seeded formerly-static `0. 常见问题.md` -> saves & triggers rebuild.
+        edit_page = self.client.https_request(
+            "GET", "/dashboard/admin/rag/corpus/edit",
+            query=urlencode({"filename": "0. 常见问题.md", "tab": "tier2"}), headers=self.admin_auth,
+        )
+        self.assertEqual(edit_page.status_code, 200)
         edit_0 = self.client.https_request(
             "POST",
             "/dashboard/admin/rag/corpus/edit",
@@ -383,6 +443,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
                     "filename": "0. 常见问题.md",
                     "tab": "tier2",
                     "action": "save",
+                    "revision": _editor_revision(edit_page.text),
                     "markdown_content": (
                         '---\ntitle: "常见问题（新版）"\nsource: "https://www.lib.stu.edu.cn/faq"\n---\n\n'
                         "## 借阅规则\n\n本科生最多可借 30 册图书。\n"

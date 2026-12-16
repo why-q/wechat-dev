@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import inspect
 import io
@@ -52,7 +53,7 @@ from .filter_rules import (
     validate_filter_rule_markdown,
 )
 from .filters import classify_message
-from .knowledge import _chunk_sections_pure_python
+from .knowledge import _chunk_sections_pure_python, _open_corpus_directory
 from .obsidian_cleaner import (
     clean_obsidian_clipper_markdown,
     safe_obsidian_output_filename,
@@ -2249,13 +2250,27 @@ def _resolve_staged_file(staged_dir: Path, filename: str) -> Path | None:
     return target
 
 
+class MarkdownEditConflictError(ValueError):
+    """The saved document no longer matches the editor's snapshot."""
+
+
+def markdown_edit_revision(content: str, *, is_dynamic: bool = False) -> str:
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    return f"dynamic:{digest}" if is_dynamic else digest
+
+
+def _read_editor_markdown(path: Path) -> str:
+    with path.open(encoding="utf-8", newline="") as stream:
+        return stream.read()
+
+
 def read_staged_markdown_file(staged_dir: Path, filename: str) -> tuple[str, str] | None:
     """Safely read a single staged `.md` file inside `staged_dir`."""
     target = _resolve_staged_file(staged_dir, filename)
     if target is None:
         return None
     try:
-        content = target.read_text(encoding="utf-8")
+        content = _read_editor_markdown(target)
     except (OSError, UnicodeDecodeError):
         return None
     return target.name, content
@@ -2439,6 +2454,8 @@ def save_edited_staged_markdown_file(
     staged_dir: Path,
     filename: str,
     raw_markdown: str,
+    *,
+    expected_revision: str | None = None,
 ) -> tuple[bool, StagedMarkdownValidation | None]:
     """Validate format strictly first, then atomically save and mark edited under archive lock."""
     target = _resolve_staged_file(staged_dir, filename)
@@ -2467,7 +2484,8 @@ def save_edited_staged_markdown_file(
 
     root = Path(staged_dir).resolve()
     store = ArticleArchiveStore(root)
-    with store.locked():
+    with store.locked(), _open_corpus_directory(root) as directory_fd:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
         manifest = store.load_manifest()
         locked_target = _resolve_staged_file(staged_dir, target.name)
         if locked_target is None:
@@ -2478,6 +2496,13 @@ def save_edited_staged_markdown_file(
             entry_state = str(entry.get("state") or MANIFEST_STATE_STAGED).strip().lower()
             if entry_state in _TOMBSTONE_STATES:
                 return False, None
+        if expected_revision is not None:
+            try:
+                current = _read_editor_markdown(locked_target)
+            except (OSError, UnicodeDecodeError) as exc:
+                raise MarkdownEditConflictError from exc
+            if markdown_edit_revision(current) != expected_revision:
+                raise MarkdownEditConflictError
         atomic_write_text(locked_target, final_markdown, mode=0o600)
         store.mark_file_edited(
             locked_target.name,
@@ -3036,7 +3061,7 @@ def read_corpus_markdown_file(
         if resolved.parent != root or not resolved.is_file():
             continue
         try:
-            content = resolved.read_text(encoding="utf-8")
+            content = _read_editor_markdown(resolved)
         except (OSError, UnicodeDecodeError):
             return None
         return resolved.name, content, is_dyn
@@ -4935,6 +4960,19 @@ def render_admin_rag_page(
     )
 
 
+def _render_markdown_edit_conflict(filename: str, tab: str, editor: str) -> tuple[str, str]:
+    notice = render_notice_html(
+        "保存冲突。文档已更新、移除，或此页面缺少版本。请打开最新版本，合并本页修改后再保存。",
+        "error",
+    )
+    href = f"/dashboard/admin/rag/{editor}/edit?filename={quote(filename, safe='')}&tab={tab}"
+    reopen = (
+        f'<a class="button button--primary" href="{_esc(href)}" target="_blank" rel="noopener">'
+        '在新标签页打开最新版本</a>'
+    )
+    return notice, reopen
+
+
 def render_staged_markdown_editor_page(
     *,
     filename: str,
@@ -4942,6 +4980,8 @@ def render_staged_markdown_editor_page(
     return_tab: str = "staged",
     validation: StagedMarkdownValidation | None = None,
     attempted_save: bool = False,
+    revision: str = "",
+    edit_conflict: bool = False,
 ) -> str:
     """Render admin editor for a staged `.md` document with format validation before save."""
     safe_tab = return_tab if return_tab in VALID_RAG_TABS else "staged"
@@ -5020,6 +5060,9 @@ def render_staged_markdown_editor_page(
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
+    if edit_conflict:
+        validation_html, action_buttons = _render_markdown_edit_conflict(filename, safe_tab, "staged")
+
     preview_section = ""
     if validation is not None and validation.preview_chunks:
         preview_section = (
@@ -5049,6 +5092,7 @@ def render_staged_markdown_editor_page(
         '<form method="post" action="/dashboard/admin/rag/staged/edit">'
         f'<input type="hidden" name="filename" value="{_esc(filename)}">'
         f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<input type="hidden" name="revision" value="{_esc(revision)}">'
         f'<textarea id="rag-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="Markdown 正文内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
@@ -5203,6 +5247,8 @@ def render_corpus_markdown_editor_page(
     attempted_save: bool = False,
     create_mode: bool = False,
     default_source_url: str = "",
+    revision: str = "",
+    edit_conflict: bool = False,
 ) -> str:
     """Render admin editor for creating or editing a `0.` (Tier 2) or `9.` (Background) corpus doc."""
     is_create = bool(create_mode or not filename)
@@ -5279,6 +5325,9 @@ def render_corpus_markdown_editor_page(
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
+    if edit_conflict:
+        validation_html, action_buttons = _render_markdown_edit_conflict(filename, safe_tab, "corpus")
+
     create_fields_html = ""
     if is_create:
         sel0 = " selected" if norm_prefix == "0" else ""
@@ -5300,6 +5349,7 @@ def render_corpus_markdown_editor_page(
         create_fields_html = (
             f'<input type="hidden" name="prefix" value="{_esc(norm_prefix)}">'
             f'<input type="hidden" name="filename" value="{_esc(filename)}">'
+            f'<input type="hidden" name="revision" value="{_esc(revision)}">'
         )
 
     preview_section = ""

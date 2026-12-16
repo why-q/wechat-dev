@@ -2961,6 +2961,153 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_immediate_triage_bounded_backlog_recovers_after_restart(self):
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "bounded_immediate.db"
+                store = SupportStore(db_path, merge_enabled=False)
+                first_started = asyncio.Event()
+                release_first = asyncio.Event()
+                first_starts = 0
+
+                async def blocked_triage(_outcome):
+                    nonlocal first_starts
+                    first_starts += 1
+                    if first_starts == 2:
+                        first_started.set()
+                    await release_first.wait()
+
+                pipeline = SupportPipeline(store, triage_fn=blocked_triage, max_concurrent_triage=2)
+                await pipeline.start()
+                try:
+                    for i in range(10):
+                        payload = {
+                            "to_user": "gh_lib",
+                            "from_user": f"o_immediate_burst_{i}",
+                            "msg_type": "text",
+                            "msg_id": f"immediate_burst_{i}",
+                            "content": f"即时积压消息 {i}",
+                        }
+                        result = pipeline.ingest_sync(payload)
+                        await pipeline.process_ingest_side_effects(result, payload)
+                    await asyncio.wait_for(first_started.wait(), timeout=2.0)
+                    self.assertEqual(first_starts, 2)
+                    self.assertEqual(len(pipeline._immediate_tasks), 2)
+                    self.assertLessEqual(len(pipeline._active_tasks), 2)
+                    self.assertEqual(
+                        sum(batch["status"] == "processing" for batch in store.list_batches(limit=20)),
+                        10,
+                    )
+                finally:
+                    await pipeline.stop(drain_timeout_seconds=0.0)
+                    store.close()
+
+                store = SupportStore(db_path, merge_enabled=False)
+                recovered_started = asyncio.Event()
+                release_recovered = asyncio.Event()
+                recovered_starts = 0
+
+                async def recovered_triage(_outcome):
+                    nonlocal recovered_starts
+                    recovered_starts += 1
+                    if recovered_starts == 2:
+                        recovered_started.set()
+                    await release_recovered.wait()
+
+                pipeline = SupportPipeline(store, triage_fn=recovered_triage, max_concurrent_triage=2)
+                await pipeline.start()
+                try:
+                    await asyncio.wait_for(recovered_started.wait(), timeout=2.0)
+                    self.assertEqual(len(pipeline._immediate_tasks), 2)
+                    self.assertLessEqual(len(pipeline._active_tasks), 2)
+                    release_recovered.set()
+                    await pipeline.wait_for_idle(timeout=5.0)
+                    self.assertEqual(recovered_starts, 10)
+                    batches = store.list_batches(limit=20)
+                    self.assertEqual(len(batches), 10)
+                    self.assertTrue(all(batch["status"] == "flushed" for batch in batches))
+                finally:
+                    release_first.set()
+                    release_recovered.set()
+                    await pipeline.stop()
+                    store.close()
+
+        asyncio.run(scenario())
+
+    def test_immediate_triage_cancelled_generation_is_recovered(self):
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                store = SupportStore(Path(tmp) / "cancelled_immediate.db", merge_enabled=False)
+                started = asyncio.Event()
+                retry_started = asyncio.Event()
+                calls = 0
+
+                async def triage(_outcome):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        started.set()
+                        await asyncio.Future()
+                    retry_started.set()
+
+                pipeline = SupportPipeline(store, triage_fn=triage, max_concurrent_triage=1)
+                await pipeline.start()
+                try:
+                    payload = {
+                        "to_user": "gh_lib",
+                        "from_user": "o_immediate_cancel",
+                        "msg_type": "text",
+                        "msg_id": "immediate_cancel",
+                        "content": "取消后仍须处理",
+                    }
+                    result = pipeline.ingest_sync(payload)
+                    await pipeline.process_ingest_side_effects(result, payload)
+                    await asyncio.wait_for(started.wait(), timeout=2.0)
+                    pipeline._cancel_batch_task(result.batch.batch_id)
+                    await asyncio.wait_for(retry_started.wait(), timeout=2.0)
+                    await pipeline.wait_for_idle(timeout=2.0)
+                    self.assertEqual(calls, 2)
+                    self.assertEqual(store.get_batch(result.batch.batch_id).status, "flushed")
+                finally:
+                    await pipeline.stop()
+                    store.close()
+
+        asyncio.run(scenario())
+
+    def test_immediate_triage_maintenance_does_not_resurrect_cleared_batches(self):
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                store = SupportStore(Path(tmp) / "cleared_immediate.db", merge_enabled=False)
+                started = asyncio.Event()
+
+                async def triage(_outcome):
+                    started.set()
+                    await asyncio.Future()
+
+                pipeline = SupportPipeline(store, triage_fn=triage, max_concurrent_triage=1)
+                await pipeline.start()
+                try:
+                    payload = {
+                        "to_user": "gh_lib",
+                        "from_user": "o_immediate_clear",
+                        "msg_type": "text",
+                        "msg_id": "immediate_clear",
+                        "content": "清理后不得复活",
+                    }
+                    result = pipeline.ingest_sync(payload)
+                    await pipeline.process_ingest_side_effects(result, payload)
+                    await asyncio.wait_for(started.wait(), timeout=2.0)
+                    await pipeline.clear_operational_history()
+                    await pipeline.wait_for_idle(timeout=2.0)
+                    self.assertEqual(store.history_table_counts()["merge_batches"], 0)
+                    self.assertEqual(pipeline._immediate_tasks, set())
+                    self.assertIsNone(pipeline._immediate_backlog)
+                finally:
+                    await pipeline.stop()
+                    store.close()
+
+        asyncio.run(scenario())
+
     def test_followup_reads_committed_case_without_blocking_other_readers(self):
         async def scenario(store):
             committing = asyncio.Event()

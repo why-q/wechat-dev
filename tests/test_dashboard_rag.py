@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,6 +39,11 @@ _PUBLIC_ORIGIN = "https://dashboard.example.test"
 def _basic_header(username: str, password: str) -> str:
     encoded = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
     return f"Basic {encoded}"
+
+
+def _editor_revision(html_text: str) -> str:
+    found = re.search(r'name="revision" value="([^"]+)"', html_text)
+    return found[1] if found else ""
 
 
 def _multipart_body(
@@ -411,6 +417,71 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual(result.title, "")
         self.assertEqual(result.char_count, len(body))
 
+    def test_staged_stale_editor_cannot_overwrite_saved_changes(self):
+        from urllib.parse import urlencode
+
+        self.store.create_dashboard_user(username="second-admin", password="second-admin-password", role="admin")
+        second_auth = {"authorization": _basic_header("second-admin", "second-admin-password")}
+        original = '---\ntitle: 借阅须知\n---\n\n图书可续借一次。\n'
+        first = original.replace("一次", "两次")
+        second = original.replace("一次", "三次")
+        uploaded = save_uploaded_markdown_files(
+            self.staged_dir, [("guide.md", original.encode())], clean_obsidian=False,
+        )
+        filename = uploaded["files"][0]
+        target = self.staged_dir / filename
+        manifest = self.staged_dir / "manifest.json"
+        path = "/dashboard/admin/rag/staged/edit"
+        query = urlencode({"filename": filename})
+
+        def open_editor(auth):
+            response = self.client.https_request("GET", path, query=query, headers=auth)
+            self.assertEqual(response.status_code, 200)
+            return response
+
+        def submit(auth, revision, content, action="save"):
+            return self.client.https_request(
+                "POST", path,
+                body=urlencode({
+                    "filename": filename, "action": action, "revision": revision, "markdown_content": content,
+                }).encode(),
+                headers={**auth, "origin": _PUBLIC_ORIGIN, "content-type": "application/x-www-form-urlencoded"},
+            )
+
+        editor_a = open_editor(self.admin_auth)
+        editor_b = open_editor(second_auth)
+        saved = submit(self.admin_auth, _editor_revision(editor_a.text), first)
+        self.assertEqual(saved.status_code, 303)
+        self.assertIn("result=edited", saved.headers["location"])
+        self.assertIn("图书可续借两次。", target.read_text(encoding="utf-8"))
+        saved_manifest = manifest.read_bytes()
+
+        preview = submit(second_auth, _editor_revision(editor_b.text), second, action="validate")
+        self.assertEqual(preview.status_code, 200)
+        self.assertIn("格式校验通过", preview.text)
+        conflict = submit(second_auth, _editor_revision(preview.text), second)
+        self.assertEqual(conflict.status_code, 409)
+        self.assertIn("保存冲突", conflict.text)
+        self.assertIn("图书可续借三次。", conflict.text)
+        self.assertIn("图书可续借两次。", target.read_text(encoding="utf-8"))
+        self.assertEqual(manifest.read_bytes(), saved_manifest)
+
+        missing_revision = submit(second_auth, "", second)
+        self.assertEqual(missing_revision.status_code, 409)
+        refreshed = open_editor(second_auth)
+        self.assertIn("图书可续借两次。", refreshed.text)
+        retry = submit(second_auth, _editor_revision(refreshed.text), second)
+        self.assertEqual(retry.status_code, 303)
+        self.assertIn("result=edited", retry.headers["location"])
+        self.assertIn("图书可续借三次。", target.read_text(encoding="utf-8"))
+
+        before_delete = open_editor(second_auth)
+        self.assertTrue(delete_staged_markdown_file(self.staged_dir, filename))
+        deleted_conflict = submit(second_auth, _editor_revision(before_delete.text), first)
+        self.assertEqual(deleted_conflict.status_code, 409)
+        self.assertIn("图书可续借两次。", deleted_conflict.text)
+        self.assertFalse(target.exists())
+
     def test_staged_markdown_validation_rules(self):
         # Missing frontmatter
         res_no_fm = validate_staged_markdown("## 只有正文没有头部\n\n内容。\n")
@@ -522,6 +593,7 @@ class DashboardRagTests(unittest.TestCase):
                 "filename": filename,
                 "tab": "staged",
                 "action": "validate",
+                "revision": _editor_revision(edit_page.text),
                 "markdown_content": valid_edited_md,
             }
         ).encode("utf-8")
@@ -557,6 +629,7 @@ class DashboardRagTests(unittest.TestCase):
                 "filename": filename,
                 "tab": "staged",
                 "action": "save",
+                "revision": _editor_revision(edit_page.text),
                 "markdown_content": "---\ntitle: \"\"\n---\n\n```python\nunclosed\n",
             }
         ).encode("utf-8")
@@ -584,6 +657,7 @@ class DashboardRagTests(unittest.TestCase):
                 "filename": filename,
                 "tab": "staged",
                 "action": "save",
+                "revision": _editor_revision(val_resp.text),
                 "markdown_content": valid_edited_md,
             }
         ).encode("utf-8")

@@ -558,6 +558,8 @@ class SupportStore:
         self._campus_reply_parser: Callable[[str, str | None, str], str | None] | None = None
         self._lock = threading.RLock()
         self._wal_perms_checked = False
+        self._inbox_count_revision: str | None = None
+        self._inbox_counts: dict[str, int] = {}
         self._conn = self._open_connection()
         try:
             self._init_schema()
@@ -801,6 +803,22 @@ class SupportStore:
                     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', ?)",
                     (str(SCHEMA_VERSION),),
                 )
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('inbox_count_revision', '0')"
+                )
+                # Keep the revision in the same transaction as writes from any connection.
+                for table in ("inbound_events", "outbound_replies", "staff_cases"):
+                    for operation in ("INSERT", "UPDATE", "DELETE"):
+                        self._conn.execute(
+                            f"""
+                            CREATE TRIGGER IF NOT EXISTS inbox_count_{table}_{operation.lower()}
+                            AFTER {operation} ON {table}
+                            BEGIN
+                                UPDATE schema_meta SET value = CAST(value AS INTEGER) + 1
+                                WHERE key = 'inbox_count_revision';
+                            END
+                            """
+                        )
                 backfill_row = self._conn.execute(
                     "SELECT value FROM schema_meta WHERE key = 'daily_inbound_stats_backfilled'"
                 ).fetchone()
@@ -4700,6 +4718,22 @@ class SupportStore:
         """Return total count of retained reader messages matching the librarian inbox filter."""
         resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
         with self._lock:
+            revision = None
+            if self.retention_seconds <= 0 and not self._conn.in_transaction:
+                # Explicit deadlines can still be written by another store with finite retention.
+                revision = self._conn.execute(
+                    """
+                    SELECT value FROM schema_meta WHERE key = 'inbox_count_revision'
+                    AND NOT EXISTS (SELECT 1 FROM inbound_events WHERE expires_at_epoch IS NOT NULL)
+                    """
+                ).fetchone()
+                if revision is not None:
+                    if revision[0] != self._inbox_count_revision:
+                        self._inbox_counts.clear()
+                        self._inbox_count_revision = revision[0]
+                    cached_count = self._inbox_counts.get(resolved_filter)
+                    if cached_count is not None:
+                        return cached_count
             now = float(self._clock())
             clauses = [
                 "ie.reader_id <> ''",
@@ -4720,7 +4754,10 @@ class SupportStore:
                 """,
                 tuple(params),
             ).fetchone()
-            return int(row[0]) if row is not None else 0
+            count = int(row[0])
+            if revision is not None:
+                self._inbox_counts[resolved_filter] = count
+            return count
 
     def list_librarian_inbox(
         self,
@@ -5539,10 +5576,18 @@ class SupportStore:
             if case_rows_by_id:
                 valid_cids = sorted(case_rows_by_id)
                 vc_ph = ",".join("?" for _ in valid_cids)
-                staff_clauses.append(
-                    f"(trigger_kind = 'staff_case_reply' AND trigger_ref_id IN ({vc_ph}))"
-                )
+                case_scope = ""
                 staff_params.extend(valid_cids)
+                if department is not None:
+                    case_scope = (
+                        " AND (outbound_replies.status = 'sent' OR EXISTS ("
+                        "SELECT 1 FROM staff_cases WHERE case_id = outbound_replies.trigger_ref_id "
+                        "AND department = ?))"
+                    )
+                    staff_params.append(department or None)
+                staff_clauses.append(
+                    f"(trigger_kind = 'staff_case_reply' AND trigger_ref_id IN ({vc_ph}){case_scope})"
+                )
 
             sent_staff_dedupe: list[dict[str, Any]] = []
             if staff_clauses:
@@ -9731,14 +9776,25 @@ class SupportStore:
                 return True
             if self._conn.execute(
                 """SELECT 1 FROM outbound_replies
-                   WHERE attachment_id = ? AND trigger_kind IN ('staff_dashboard_reply', 'staff_case_reply')
-                     AND status IN ('sent', 'failed') LIMIT 1""",
+                   WHERE attachment_id = ? AND (
+                       status = 'sent'
+                       OR (trigger_kind = 'staff_dashboard_reply' AND status = 'failed')
+                   ) LIMIT 1""",
                 (attachment_id,),
             ).fetchone() is not None:
                 return True
             case_ids = {int(item["case_id"]) for item in self._conn.execute(
                 "SELECT case_id FROM staff_case_messages WHERE attachment_id = ?", (attachment_id,)
             ).fetchall()}
+            case_ids.update(
+                int(item["trigger_ref_id"])
+                for item in self._conn.execute(
+                    """SELECT trigger_ref_id FROM outbound_replies
+                       WHERE attachment_id = ? AND trigger_kind = 'staff_case_reply'
+                         AND status <> 'sent' AND trigger_ref_id IS NOT NULL""",
+                    (attachment_id,),
+                ).fetchall()
+            )
             if row["case_id"] is not None:
                 case_ids.add(int(row["case_id"]))
             if row["event_seq"] is not None:
@@ -11912,7 +11968,7 @@ class SupportStore:
 
             if existing is None:
                 hashes = [clean_hash] if clean_hash else []
-                distinct_cnt = len(hashes) if hashes else 1
+                distinct_cnt = len(hashes)
                 should_promote = bool(auto_eligible) and distinct_cnt >= quorum
                 status = "active" if should_promote else "candidate"
                 source = "auto_promoted" if should_promote else "captured"
@@ -12011,12 +12067,12 @@ class SupportStore:
                     stored_hashes = []
             except ValueError:
                 stored_hashes = []
-            stored_hashes = [str(h) for h in stored_hashes if isinstance(h, str) and h]
-            distinct_cnt = int(existing["distinct_readers_count"] or len(stored_hashes))
-            if clean_hash and clean_hash not in stored_hashes:
-                distinct_cnt += 1
-                if len(stored_hashes) < MAX_STORED_READER_HASHES:
-                    stored_hashes.append(clean_hash)
+            stored_hashes = list(dict.fromkeys(h for h in stored_hashes if isinstance(h, str) and h))
+            del stored_hashes[MAX_STORED_READER_HASHES:]
+            if clean_hash and len(stored_hashes) < MAX_STORED_READER_HASHES and clean_hash not in stored_hashes:
+                stored_hashes.append(clean_hash)
+            # Older captures can overcount readers whose hashes were not retained.
+            distinct_cnt = len(stored_hashes)
 
             capture_cnt = int(existing["capture_count"] or 0) + 1
             old_min = float(existing["min_confidence"]) if existing["min_confidence"] is not None else None

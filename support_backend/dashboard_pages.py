@@ -755,8 +755,10 @@ def render_presets_review_page(
                 )
 
             aliases_text = "\n".join(aliases)
+            draft_version = escape_html(str(draft.get("updated_at_epoch", "")))
             form_html = (
                 f'<form class="draft-edit-form" method="post" action="/dashboard/presets/drafts/{safe_did}/save">'
+                f'<input type="hidden" name="expected_updated_at_epoch" value="{draft_version}">'
                 '<div class="draft-form-grid">'
                 "<label>发布模式"
                 '<select class="form-control" name="mode">'

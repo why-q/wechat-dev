@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 import csv
 from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
@@ -156,6 +157,7 @@ from .dashboard_rag import (
     VALID_RAG_TABS,
     VALID_UPLOAD_LAYERS,
     FilterEvalUnavailable,
+    MarkdownEditConflictError,
     build_assets_export_zip,
     classify_markdown_asset_layer,
     default_corpus_starter_markdown,
@@ -166,6 +168,7 @@ from .dashboard_rag import (
     delete_staged_markdown_files,
     ensure_filters_dir_initialized,
     load_rag_document_inventory,
+    markdown_edit_revision,
     read_corpus_markdown_file,
     read_preset_markdown_by_id,
     read_staged_markdown_file,
@@ -3729,6 +3732,11 @@ def _collect_backup_asset_entries(
     return entries, empty_categories
 
 
+def _relay_history_guard(relay_store: object | None) -> AbstractContextManager[Any]:
+    guard = getattr(relay_store, "history_guard", None)
+    return guard() if callable(guard) else nullcontext()
+
+
 def _build_history_backup_zip(
     store: SupportStore,
     *,
@@ -3743,15 +3751,6 @@ def _build_history_backup_zip(
     dt_utc8 = datetime.fromtimestamp(float(now_epoch), tz=_UTC8)
     dt_utc = datetime.fromtimestamp(float(now_epoch), tz=timezone.utc)
 
-    relay_bytes: bytes | None = None
-    snapshot_fn = getattr(relay_store, "snapshot_bytes", None)
-    if callable(snapshot_fn):
-        raw_snap = snapshot_fn(max_bytes=MAX_BACKUP_RELAY_BYTES)
-        if isinstance(raw_snap, (bytes, bytearray)):
-            relay_bytes = bytes(raw_snap)
-
-    includes_relay = relay_bytes is not None
-    relay_log_bytes = len(relay_bytes) if relay_bytes is not None else 0
     max_zip_bytes = max(0, _MAX_BACKUP_UPLOAD_BYTES - _BACKUP_MULTIPART_HEADROOM_BYTES)
     media_count = 0
     media_bytes_total = 0
@@ -3763,9 +3762,16 @@ def _build_history_backup_zip(
     with tempfile.TemporaryDirectory(prefix="wechat-support-backup-") as tmpdir:
         tmp_root = Path(tmpdir)
         sqlite_path = tmp_root / "support.sqlite"
-        counts = store.export_sqlite_backup(sqlite_path)
+        relay_bytes: bytes | None = None
+        with _relay_history_guard(relay_store):
+            snapshot_fn = getattr(relay_store, "snapshot_bytes", None)
+            if callable(snapshot_fn):
+                relay_bytes = snapshot_fn(max_bytes=MAX_BACKUP_RELAY_BYTES)
+            counts = store.export_sqlite_backup(sqlite_path)
         if sqlite_path.stat().st_size > MAX_BACKUP_SQLITE_BYTES:
             raise ValueError("backup_too_large")
+        includes_relay = relay_bytes is not None
+        relay_log_bytes = len(relay_bytes) if relay_bytes is not None else 0
         zip_path = tmp_root / "backup.zip"
         with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(sqlite_path, arcname="support.sqlite")
@@ -4484,7 +4490,7 @@ _PRESET_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "published": ("已通过校验与智能复核！常用模板已保存并立即生效。", "info"),
     "ai-rejected": ("发布被驳回：未通过双审校验，请根据审核意见修改正文或补充「修改补充说明」后重试。", "error"),
     "rejected": ("已将该模板草稿标记为驳回。", "info"),
-    "conflict": ("草稿在审核期间已被修改或处理，已中止发布，请刷新页面核对最新内容。", "error"),
+    "conflict": ("草稿已被修改或处理，本次操作已中止。请刷新页面核对最新内容后重试。", "error"),
     "not-found": ("未找到该模板草稿。", "error"),
     "invalid": ("草稿字段格式无效，请检查后重试。", "error"),
     "no-dir": ("系统未启用在线模板保存功能，请联系管理员检查配置。", "error"),
@@ -8174,39 +8180,11 @@ def create_dashboard_router(
                             raise ValueError("invalid_backup_assets")
                         validated_assets[0][cat] = {}
 
-                restore_pipeline_fn = getattr(pipeline, "restore_from_sqlite", None)
-                restore_relay_fn = getattr(relay_store, "restore_bytes", None)
-                media_store = getattr(store, "media_store", None)
-
-                prev_sqlite_path: Path | None = None
-                if callable(getattr(store, "export_sqlite_backup", None)):
-                    prev_sqlite_path = tmp_root / "pre-restore.sqlite"
-                    await asyncio.to_thread(store.export_sqlite_backup, prev_sqlite_path)
-
-                prev_media_dir: Path | None = None
-                if (
-                    media_store is not None
-                    and callable(getattr(media_store, "list_existing_files", None))
-                    and callable(getattr(media_store, "read_bytes", None))
-                ):
-                    def _snapshot_media() -> Path:
-                        snap_dir = tmp_root / "pre-media"
-                        snap_dir.mkdir(parents=True, exist_ok=True)
-                        for name in media_store.list_existing_files():
-                            raw = media_store.read_bytes(name)
-                            if raw is not None:
-                                (snap_dir / name).write_bytes(raw)
-                        return snap_dir
-
-                    prev_media_dir = await asyncio.to_thread(_snapshot_media)
-
-                prev_relay_bytes: bytes | None = None
-                has_relay_snapshot = False
-                if relay_bytes is not None and callable(restore_relay_fn):
-                    snap_relay_fn = getattr(relay_store, "snapshot_bytes", None)
-                    if callable(snap_relay_fn):
-                        prev_relay_bytes = await asyncio.to_thread(snap_relay_fn, max_bytes=MAX_BACKUP_RELAY_BYTES)
-                        has_relay_snapshot = True
+                restore_relay = getattr(relay_store, "restore_bytes", None)
+                snapshot_relay = getattr(relay_store, "snapshot_bytes", None)
+                reload_config = getattr(pipeline, "_reload_restored_configuration", None)
+                media_store = store.media_store
+                media_stats: dict[str, int] = {}
 
                 def _reload_responder_cats(
                     responder_obj: Any, cats: set[str], *, ignore_errors: bool = False
@@ -8228,136 +8206,127 @@ def create_dashboard_router(
                                 if not ignore_errors:
                                     raise
 
-                def _load_prev_media_files() -> dict[str, bytes]:
-                    if prev_media_dir is None or not prev_media_dir.is_dir():
-                        return {}
-                    return {
-                        p.name: p.read_bytes()
-                        for p in sorted(prev_media_dir.iterdir())
-                        if p.is_file()
+                def _restore_assets() -> int:
+                    if validated_assets is None:
+                        return 0
+                    by_category, seed_state_text = validated_assets
+                    _, dynamic_corpus_dir, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(
+                        request, store
+                    )
+                    templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+                    prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
+                    eval_dir = _eval_dir_from_request(request, store)
+                    runtime_root = resolve_runtime_root(
+                        dynamic_corpus_dir=dynamic_corpus_dir,
+                        dynamic_presets_dir=dynamic_presets_dir,
+                        templates_dir=templates_dir,
+                        filters_dir=filters_dir,
+                        eval_dir=eval_dir,
+                        db_path=store.db_path,
+                    )
+                    target_dirs: dict[str, Path | None] = {
+                        "corpus": dynamic_corpus_dir,
+                        "presets": dynamic_presets_dir,
+                        "templates": templates_dir,
+                        "filters": filters_dir,
+                        "prompts": prompts_dir,
+                        "policies": policies_dir,
+                        "eval": eval_dir,
                     }
+                    eff_root = runtime_root or resolve_runtime_root(
+                        dynamic_corpus_dir=dynamic_corpus_dir,
+                        dynamic_presets_dir=dynamic_presets_dir,
+                        templates_dir=templates_dir,
+                        filters_dir=filters_dir,
+                        eval_dir=eval_dir,
+                    )
+                    responder = _responder_from_request(request)
 
-                db_committed = False
-                relay_committed = False
-                try:
-                    media_stats: dict[str, int] = {}
-                    if callable(restore_pipeline_fn):
-                        restored_counts = await restore_pipeline_fn(
-                            sqlite_path,
-                            include_config=include_config,
-                            media_files=media_files,
-                            sync_media=True,
-                            media_stats=media_stats,
+                    # Keep the case bank locked through reload and rollback.
+                    with eval_case_bank_lock(eval_dir):
+                        asset_snapshot = _snapshot_backup_asset_targets(
+                            by_category.keys(), target_dirs, eff_root
                         )
-                    else:
-                        restored_counts = await asyncio.to_thread(
-                            store.restore_from_sqlite,
-                            sqlite_path,
-                            include_config=include_config,
-                            media_files=media_files,
-                            sync_media=True,
-                            media_stats=media_stats,
-                        )
-                    db_committed = True
-                    media_restored = int(media_stats.get("media_restored", 0))
-                    media_expired = int(media_stats.get("media_expired", 0))
-                    relay_restored = 0
-                    if relay_bytes is not None and callable(restore_relay_fn):
-                        relay_restored = int(await asyncio.to_thread(restore_relay_fn, relay_bytes) or 0)
-                        relay_committed = True
-
-                    assets_restored = 0
-                    if validated_assets is not None:
-                        by_category, seed_state_text = validated_assets
-                        _, dynamic_corpus_dir, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(
-                            request, store
-                        )
-                        templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
-                        prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
-                        eval_dir = _eval_dir_from_request(request, store)
-                        runtime_root = resolve_runtime_root(
-                            dynamic_corpus_dir=dynamic_corpus_dir,
-                            dynamic_presets_dir=dynamic_presets_dir,
-                            templates_dir=templates_dir,
-                            filters_dir=filters_dir,
-                            eval_dir=eval_dir,
-                            db_path=store.db_path,
-                        )
-                        target_dirs: dict[str, Path | None] = {
-                            "corpus": dynamic_corpus_dir,
-                            "presets": dynamic_presets_dir,
-                            "templates": templates_dir,
-                            "filters": filters_dir,
-                            "prompts": prompts_dir,
-                            "policies": policies_dir,
-                            "eval": eval_dir,
-                        }
-                        eff_root = runtime_root or resolve_runtime_root(
-                            dynamic_corpus_dir=dynamic_corpus_dir,
-                            dynamic_presets_dir=dynamic_presets_dir,
-                            templates_dir=templates_dir,
-                            filters_dir=filters_dir,
-                            eval_dir=eval_dir,
-                        )
-                        responder = _responder_from_request(request)
-
-                        def _restore_assets() -> tuple[int, bool]:
-                            # Keep the case bank locked through reload: a failed reload also rolls back files.
-                            with eval_case_bank_lock(eval_dir):
-                                asset_snapshot = _snapshot_backup_asset_targets(
-                                    by_category.keys(), target_dirs, eff_root
-                                )
-                                try:
-                                    count, restored_cats, has_tier2 = _write_validated_backup_assets(
-                                        by_category,
-                                        seed_state_text,
-                                        dynamic_corpus_dir=dynamic_corpus_dir,
-                                        dynamic_presets_dir=dynamic_presets_dir,
-                                        templates_dir=templates_dir,
-                                        filters_dir=filters_dir,
-                                        prompts_dir=prompts_dir,
-                                        policies_dir=policies_dir,
-                                        eval_dir=eval_dir,
-                                        runtime_root=runtime_root,
-                                    )
-                                    _reload_responder_cats(responder, restored_cats)
-                                except Exception:
-                                    _restore_backup_asset_targets(asset_snapshot)
-                                    _reload_responder_cats(responder, set(by_category), ignore_errors=True)
-                                    raise
-                                return count, has_tier2
-
-                        async with preset_publish_lock, templates_lock, filters_lock, prompts_lock, policies_lock:
-                            assets_restored, has_tier2 = await asyncio.to_thread(_restore_assets)
+                        try:
+                            count, restored_cats, has_tier2 = _write_validated_backup_assets(
+                                by_category,
+                                seed_state_text,
+                                dynamic_corpus_dir=dynamic_corpus_dir,
+                                dynamic_presets_dir=dynamic_presets_dir,
+                                templates_dir=templates_dir,
+                                filters_dir=filters_dir,
+                                prompts_dir=prompts_dir,
+                                policies_dir=policies_dir,
+                                eval_dir=eval_dir,
+                                runtime_root=runtime_root,
+                            )
+                            _reload_responder_cats(responder, restored_cats)
                             if has_tier2:
                                 manager = _rag_promotion_manager_from_request(request, store)
                                 manager.trigger_index_rebuild(reason=f"history_restore:{principal.username}")
-                except Exception:
-                    if relay_committed and has_relay_snapshot:
-                        if prev_relay_bytes is not None:
-                            await asyncio.to_thread(restore_relay_fn, prev_relay_bytes)
-                        else:
-                            clear_relay_fn = getattr(relay_store, "clear_all", None)
-                            if callable(clear_relay_fn):
-                                await asyncio.to_thread(clear_relay_fn)
-                    if db_committed and prev_sqlite_path is not None and prev_sqlite_path.is_file():
-                        prev_media_files = await asyncio.to_thread(_load_prev_media_files)
-                        if callable(restore_pipeline_fn):
-                            await restore_pipeline_fn(
-                                prev_sqlite_path,
-                                include_config=include_config,
-                                media_files=prev_media_files,
-                                sync_media=True,
-                            )
-                        else:
-                            await asyncio.to_thread(
-                                store.restore_from_sqlite,
-                                prev_sqlite_path,
-                                include_config=include_config,
-                                media_files=prev_media_files,
-                                sync_media=True,
-                            )
-                    raise
+                        except Exception:
+                            _restore_backup_asset_targets(asset_snapshot)
+                            _reload_responder_cats(responder, set(by_category), ignore_errors=True)
+                            raise
+                        return count
+
+                def _restore_history() -> tuple[dict[str, int], int, int]:
+                    with _relay_history_guard(relay_store):
+                        prev_sqlite_path = tmp_root / "pre-restore.sqlite"
+                        store.export_sqlite_backup(prev_sqlite_path)
+                        prev_media_dir = tmp_root / "pre-media"
+                        if media_store is not None:
+                            prev_media_dir.mkdir()
+                            for name in media_store.list_existing_files():
+                                raw = media_store.read_bytes(name)
+                                if raw is not None:
+                                    (prev_media_dir / name).write_bytes(raw)
+
+                        restore_log = relay_bytes is not None and callable(restore_relay)
+                        can_roll_back_log = restore_log and callable(snapshot_relay)
+                        prev_relay = snapshot_relay(max_bytes=MAX_BACKUP_RELAY_BYTES) if can_roll_back_log else None
+
+                        restored = store.restore_from_sqlite(
+                            sqlite_path, include_config=include_config, media_files=media_files,
+                            sync_media=True, media_stats=media_stats,
+                        )
+                        relay_started = False
+                        try:
+                            if include_config and callable(reload_config):
+                                reload_config()
+                            restored_log = 0
+                            if restore_log:
+                                relay_started = True
+                                restored_log = int(restore_relay(relay_bytes) or 0)
+                            return restored, restored_log, _restore_assets()
+                        except Exception:
+                            try:
+                                if relay_started and can_roll_back_log:
+                                    if prev_relay is not None:
+                                        restore_relay(prev_relay)
+                                    else:
+                                        clear_relay = getattr(relay_store, "clear_all", None)
+                                        if callable(clear_relay):
+                                            clear_relay()
+                            finally:
+                                store.restore_from_sqlite(
+                                    prev_sqlite_path,
+                                    include_config=include_config,
+                                    media_files={p.name: p.read_bytes() for p in prev_media_dir.glob("*")},
+                                    sync_media=True,
+                                )
+                                if include_config and callable(reload_config):
+                                    reload_config()
+                            raise
+
+                run_maintenance = getattr(pipeline, "_run_history_maintenance", asyncio.to_thread)
+                if validated_assets is not None:
+                    async with preset_publish_lock, templates_lock, filters_lock, prompts_lock, policies_lock:
+                        restored_counts, relay_restored, assets_restored = await run_maintenance(_restore_history)
+                else:
+                    restored_counts, relay_restored, assets_restored = await run_maintenance(_restore_history)
+                media_restored = int(media_stats.get("media_restored", 0))
+                media_expired = int(media_stats.get("media_expired", 0))
             total_restored = sum(int(v) for v in restored_counts.values())
             media_summary = f"，本地图片 {media_restored} 张" if media_restored > 0 else ""
             assets_summary = f"，Markdown 资产 {assets_restored} 个" if assets_restored > 0 else ""
@@ -8430,15 +8399,14 @@ def create_dashboard_router(
         pipeline = getattr(request.app.state, "support_pipeline", None)
         relay_store = getattr(request.app.state, "relay_store", None)
         try:
-            clear_pipeline_fn = getattr(pipeline, "clear_operational_history", None)
-            if callable(clear_pipeline_fn):
-                deleted_counts = await clear_pipeline_fn()
-            else:
-                deleted_counts = await asyncio.to_thread(store.clear_operational_history)
-            relay_cleared = 0
-            clear_relay_fn = getattr(relay_store, "clear_all", None)
-            if callable(clear_relay_fn):
-                relay_cleared = int(await asyncio.to_thread(clear_relay_fn) or 0)
+            def _clear_history() -> tuple[dict[str, int], int]:
+                with _relay_history_guard(relay_store):
+                    deleted = store.clear_operational_history()
+                    clear_relay = getattr(relay_store, "clear_all", None)
+                    return deleted, int(clear_relay() or 0) if callable(clear_relay) else 0
+
+            run_maintenance = getattr(pipeline, "_run_history_maintenance", asyncio.to_thread)
+            deleted_counts, relay_cleared = await run_maintenance(_clear_history)
             total_deleted = sum(int(v) for v in deleted_counts.values())
             log_info(
                 "dashboard",
@@ -9298,6 +9266,7 @@ def create_dashboard_router(
                 filename=clean_name,
                 markdown_content=content,
                 return_tab=safe_tab,
+                revision=markdown_edit_revision(content),
             )
         )
         return _response(
@@ -9330,36 +9299,44 @@ def create_dashboard_router(
         safe_tab = tab if tab in VALID_RAG_TABS else "staged"
         action = form.get("action", "validate").strip().lower()
         markdown_content = form.get("markdown_content", "")
+        revision = form.get("revision", "")
 
         store = _store_from_request(request)
         _, _, _, _, _, staged_dir = _rag_paths_from_request(request, store)
-        loaded = await asyncio.to_thread(read_staged_markdown_file, staged_dir, filename)
-        if loaded is None:
-            return _redirect_rag("not-found", tab=safe_tab)
-        clean_name, _ = loaded
-
-        if action == "save":
+        clean_name = filename
+        attempted_save = action == "save"
+        edit_conflict = False
+        if attempted_save:
             try:
                 saved_ok, validation = await asyncio.to_thread(
                     save_edited_staged_markdown_file,
                     staged_dir,
-                    clean_name,
+                    filename,
                     markdown_content,
+                    expected_revision=revision,
                 )
+            except MarkdownEditConflictError:
+                edit_conflict = True
+                validation = None
             except ArticleArchiveError:
                 return _redirect_rag("manifest-corrupt", tab=safe_tab)
-            if validation is None:
-                return _redirect_rag("not-found", tab=safe_tab)
-            if saved_ok:
-                return _redirect_rag("edited", tab=safe_tab)
-            attempted_save = True
+            else:
+                if saved_ok:
+                    return _redirect_rag("edited", tab=safe_tab)
+                if validation is None:
+                    if not revision:
+                        return _redirect_rag("not-found", tab=safe_tab)
+                    edit_conflict = True
         else:
+            loaded = await asyncio.to_thread(read_staged_markdown_file, staged_dir, filename)
+            if loaded is None:
+                return _redirect_rag("not-found", tab=safe_tab)
+            clean_name = loaded[0]
             validation = await asyncio.to_thread(
                 validate_staged_markdown,
                 markdown_content,
                 filename=clean_name,
             )
-            attempted_save = False
 
         main = (
             _compact_page_head(
@@ -9371,6 +9348,8 @@ def create_dashboard_router(
                 return_tab=safe_tab,
                 validation=validation,
                 attempted_save=attempted_save,
+                revision=revision,
+                edit_conflict=edit_conflict,
             )
         )
         return _response(
@@ -9385,6 +9364,7 @@ def create_dashboard_router(
                 open_case_counts=_open_case_counts(store),
                 site_branding=_site_branding_from_request(request, store),
             ),
+            status_code=409 if edit_conflict else 200,
             headers=_PAGE_SECURITY_HEADERS,
         )
 
@@ -9440,7 +9420,7 @@ def create_dashboard_router(
         )
         if loaded is None:
             return _redirect_rag("not-found", tab=safe_tab)
-        clean_name, content, _ = loaded
+        clean_name, content, is_dynamic = loaded
         doc_prefix = "9" if clean_name.startswith("9.") else "0"
         main = _compact_page_head(title="编辑语料文档") + render_corpus_markdown_editor_page(
             filename=clean_name,
@@ -9448,6 +9428,7 @@ def create_dashboard_router(
             markdown_content=content,
             return_tab=safe_tab,
             create_mode=False,
+            revision=markdown_edit_revision(content, is_dynamic=is_dynamic),
         )
         return _response(
             _page_frame(
@@ -9483,12 +9464,13 @@ def create_dashboard_router(
         tab = form.get("tab", default_tab).strip().lower()
         safe_tab = tab if tab in VALID_RAG_TABS else default_tab
         markdown_content = form.get("markdown_content", "")
+        revision = form.get("revision", "")
 
         store = _store_from_request(request)
         corpus_dir, dynamic_corpus_dir, _, _, _, _ = _rag_paths_from_request(request, store)
         manager = _rag_promotion_manager_from_request(request, store)
 
-        if not is_create:
+        if not is_create and action != "save":
             loaded = await asyncio.to_thread(
                 read_corpus_markdown_file,
                 corpus_dir,
@@ -9508,6 +9490,7 @@ def create_dashboard_router(
         )
         attempted_save = action in {"save", "create"}
         status_code = 200 if validation.ok else 422
+        edit_conflict = False
 
         if attempted_save and validation.ok:
             try:
@@ -9541,6 +9524,7 @@ def create_dashboard_router(
                     filename,
                     validation.normalized_markdown,
                     actor=principal.username,
+                    expected_revision=revision,
                 )
                 log_info(
                     "rag",
@@ -9558,6 +9542,9 @@ def create_dashboard_router(
                     "corpus-saved-rebuild" if rebuild_triggered else "corpus-saved",
                     tab=safe_tab,
                 )
+            except MarkdownEditConflictError:
+                edit_conflict = True
+                status_code = 409
             except (FileExistsError, ValueError, OSError) as exc:
                 validation = dataclass_replace(
                     validation,
@@ -9579,6 +9566,8 @@ def create_dashboard_router(
             validation=validation,
             attempted_save=attempted_save,
             create_mode=is_create,
+            revision=revision,
+            edit_conflict=edit_conflict,
         )
         return _response(
             _page_frame(
@@ -12666,9 +12655,9 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/users/create")
     async def admin_create_user(request: Request) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         form = await _read_form_multidict(request, max_bytes=8192, max_fields=32)
@@ -12691,7 +12680,7 @@ def create_dashboard_router(
         if store.get_dashboard_user(username) is not None:
             return _redirect_users("duplicate")
         try:
-            await asyncio.to_thread(
+            created = await asyncio.to_thread(
                 store.create_dashboard_user,
                 username=username,
                 password=password,
@@ -12703,6 +12692,18 @@ def create_dashboard_router(
             )
         except ValueError:
             return _redirect_users("duplicate")
+        log_info(
+            "dashboard", "user.created", "管理员创建账号",
+            flow_stage="账号权限 → 创建账号",
+            detail={
+                "username": created["username"],
+                "operator": principal.username,
+                "role": created["role"],
+                "permissions": created["permissions"],
+                "department": created["department"],
+            },
+            store=store,
+        )
         return _redirect_users("created")
 
     @router.post("/dashboard/admin/users/{username}/update")
@@ -12749,6 +12750,19 @@ def create_dashboard_router(
             return _redirect_users("last-admin")
         if updated is None:
             return _redirect_users("not-found")
+        log_info(
+            "dashboard", "user.updated", "管理员更新账号权限",
+            flow_stage="账号权限 → 更新账号权限",
+            detail={
+                "username": updated["username"],
+                "operator": principal.username,
+                "role": updated["role"],
+                "permissions": updated["permissions"],
+                "department": updated["department"],
+                "is_active": updated["is_active"],
+            },
+            store=store,
+        )
         return _redirect_users("updated")
 
     @router.post("/dashboard/admin/users/{username}/delete")
@@ -12781,9 +12795,9 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/users/{username}/password")
     async def admin_reset_user_password(request: Request, username: str) -> Response:
-        _, error = await _auth(request, require_admin=True)
-        if error is not None:
-            return error
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
         if not _csrf_valid(request, settings):
             return _plain_error(403, "same-origin request required")
         form = await _read_form(request)
@@ -12799,6 +12813,12 @@ def create_dashboard_router(
             ok = await asyncio.to_thread(store.set_dashboard_user_password, username, new_password)
         except ValueError:
             return _redirect_users("invalid")
+        if ok:
+            log_info(
+                "dashboard", "user.password_reset", "管理员重置账号密码",
+                flow_stage="账号权限 → 重置密码",
+                detail={"username": username, "operator": principal.username}, store=store,
+            )
         return _redirect_users("pw-updated" if ok else "not-found")
 
     @router.get("/dashboard/presets")
@@ -13029,12 +13049,26 @@ def create_dashboard_router(
         if intent in ("publish", "reject") and not principal.has_permission(PERM_REVIEW_PRESET):
             return _plain_error(403, "preset review permission required")
 
+        raw_version = form.get("expected_updated_at_epoch")
+        expected_updated_at_epoch = None
+        if raw_version is not None:
+            try:
+                expected_updated_at_epoch = float(raw_version)
+            except ValueError:
+                return _redirect_presets("invalid", tab="draft")
+            if not math.isfinite(expected_updated_at_epoch):
+                return _redirect_presets("invalid", tab="draft")
+        write_failure = "conflict" if expected_updated_at_epoch is not None else "not-found"
+
         if intent == "reject":
             async with preset_publish_lock:
-                existing = store.get_preset_draft(draft_id)
-                if existing is None or existing.get("status") != "draft":
-                    return _redirect_presets("not-found", tab="draft")
-                store.reject_preset_draft(draft_id, reviewed_by=principal.username)
+                rejected = store.reject_preset_draft(
+                    draft_id,
+                    reviewed_by=principal.username,
+                    expected_updated_at_epoch=expected_updated_at_epoch,
+                )
+            if rejected is None:
+                return _redirect_presets(write_failure, tab="draft")
             log_info(
                 "preset",
                 "preset.rejected",
@@ -13042,7 +13076,7 @@ def create_dashboard_router(
                 flow_stage="标准模板 → 草稿驳回",
                 detail={
                     "draft_id": draft_id,
-                    "preset_id": str(existing.get("preset_id") or ""),
+                    "preset_id": str(rejected.get("preset_id") or ""),
                     "operator": principal.username,
                 },
                 store=store,
@@ -13068,9 +13102,6 @@ def create_dashboard_router(
             return _redirect_presets("invalid", tab="draft")
 
         async with preset_publish_lock:
-            existing = store.get_preset_draft(draft_id)
-            if existing is None or existing.get("status") != "draft":
-                return _redirect_presets("not-found", tab="draft")
             updated = store.update_preset_draft(
                 draft_id,
                 mode=mode,
@@ -13081,9 +13112,10 @@ def create_dashboard_router(
                 applicability=applicability,
                 body=body,
                 revision_note=revision_note,
+                expected_updated_at_epoch=expected_updated_at_epoch,
             )
         if updated is None:
-            return _redirect_presets("not-found", tab="draft")
+            return _redirect_presets(write_failure, tab="draft")
 
         if intent == "save":
             return _redirect_presets("saved", tab="draft")

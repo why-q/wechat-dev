@@ -6,7 +6,9 @@ import base64
 import json
 import multiprocessing
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,8 +16,13 @@ from urllib.parse import urlencode
 
 from fastapi import FastAPI
 
+from support_backend import rag_pipeline
 from support_backend.dashboard import create_dashboard_router
-from support_backend.dashboard_rag import save_uploaded_markdown_files
+from support_backend.dashboard_rag import (
+    MarkdownEditConflictError,
+    markdown_edit_revision,
+    save_uploaded_markdown_files,
+)
 from support_backend.db import SupportStore
 from support_backend.knowledge import list_tier2_source_files
 from support_backend.pipeline import SupportPipeline
@@ -234,6 +241,75 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.manager.wait_for_idle(timeout=5.0)
         self.store.close()
         self.tmpdir.cleanup()
+
+    def test_stale_editor_cannot_restore_deleted_corpus_override(self):
+        filename = "9. 本馆简介.md"
+        initial = "---\ntitle: 本馆简介\n---\n\n东海岸校区图书馆已启用。\n"
+        seed = self.corpus_dir / filename
+        seed.write_text(initial, encoding="utf-8")
+        target, _ = self.manager.write_corpus_document(
+            filename, initial, actor="test", expected_revision=markdown_edit_revision(initial),
+        )
+        self.assertEqual(target.read_text(encoding="utf-8"), initial)
+        old_revision = markdown_edit_revision(initial, is_dynamic=True)
+        deleted, _ = self.manager.delete_dynamic_corpus_file(filename, actor="test")
+        self.assertTrue(deleted)
+
+        edited = initial.replace("已启用", "暂未启用")
+        with self.assertRaises(MarkdownEditConflictError):
+            self.manager.write_corpus_document(filename, edited, actor="test", expected_revision=old_revision)
+        self.assertFalse(target.exists())
+        self.assertEqual(seed.read_text(encoding="utf-8"), initial)
+
+    def test_corpus_delete_waits_for_overlapping_editor_save(self):
+        filename = "9. 本馆简介.md"
+        initial = "---\ntitle: 本馆简介\n---\n\n东海岸校区图书馆已启用。\n"
+        target, _ = self.manager.write_corpus_document(filename, initial, actor="test")
+        revision = markdown_edit_revision(initial, is_dynamic=True)
+        edited = initial.replace("已启用", "全天开放")
+        ready_to_write = threading.Event()
+        resume_write = threading.Event()
+        delete_progress = threading.Event()
+        thread_role = threading.local()
+        original_write = rag_pipeline.atomic_write_text
+        original_flock = rag_pipeline.fcntl.flock
+
+        def pause_before_write(path, content, **kwargs):
+            ready_to_write.set()
+            if not resume_write.wait(5):
+                raise TimeoutError("save did not resume")
+            return original_write(path, content, **kwargs)
+
+        def observe_delete_lock(fd, operation):
+            if getattr(thread_role, "deleting", False) and operation == rag_pipeline.fcntl.LOCK_EX:
+                delete_progress.set()
+            return original_flock(fd, operation)
+
+        def delete_document():
+            thread_role.deleting = True
+            try:
+                return self.manager.delete_dynamic_corpus_file(filename, actor="test")
+            finally:
+                delete_progress.set()
+
+        with (
+            patch.object(rag_pipeline, "atomic_write_text", pause_before_write),
+            patch.object(rag_pipeline.fcntl, "flock", observe_delete_lock),
+            ThreadPoolExecutor(max_workers=2) as workers,
+        ):
+            save = workers.submit(
+                self.manager.write_corpus_document,
+                filename, edited, actor="test", expected_revision=revision,
+            )
+            try:
+                self.assertTrue(ready_to_write.wait(5))
+                delete = workers.submit(delete_document)
+                self.assertTrue(delete_progress.wait(5))
+            finally:
+                resume_write.set()
+            save.result(timeout=5)
+            self.assertEqual(delete.result(timeout=5), (True, False))
+        self.assertFalse(target.exists())
 
     def test_corpus_writes_rotate_the_promotion_log(self):
         body = "---\ntitle: 测试文章\n---\n\n这是一篇测试文章的正文。\n"

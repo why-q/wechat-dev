@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -926,6 +927,70 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         self.assertEqual(draft_resp.status_code, 303)
         self.assertIn("result=draft-created", draft_resp.headers["location"])
         self.assertEqual(len(self.store.list_preset_drafts(status="draft")), before_count + 1)
+
+    def test_preset_draft_form_version_prevents_stale_mutations(self):
+        admin_cookie = self._login("admin", "admin-secret-password")
+        draft = self.store.create_preset_draft(
+            source_question="如何预约静音舱？",
+            staff_reply="可提前一天在线预约。",
+            mode="create",
+            preset_id="preset_silent_pod",
+            title="初稿标题",
+            aliases=("静音舱", "静音舱怎么预约"),
+            applicability="适用于读者咨询图书馆静音舱预约规则与使用时长，不适用于设备故障报修。",
+            body="静音舱可通过图书馆预约系统提前 1 天预约，每次最长使用 2 小时。",
+            created_by="admin",
+        )
+        draft_id = draft["draft_id"]
+
+        def read_version() -> str:
+            page = self.client.request(
+                "GET", "/dashboard/presets?tab=draft", headers={"cookie": admin_cookie},
+            )
+            self.assertEqual(page.status_code, 200)
+            match = re.search(r'name="expected_updated_at_epoch" value="([^"]+)"', page.text)
+            self.assertIsNotNone(match)
+            return match[1]
+
+        def submit(intent: str, version: str, title: str) -> str:
+            response = self.client.request(
+                "POST",
+                f"/dashboard/presets/drafts/{draft_id}/save",
+                body=urlencode({
+                    "intent": intent,
+                    "expected_updated_at_epoch": version,
+                    "mode": draft["mode"],
+                    "preset_id": draft["preset_id"],
+                    "title": title,
+                    "aliases": "\n".join(draft["aliases"]),
+                    "applicability": draft["applicability"],
+                    "body": draft["body"],
+                }).encode(),
+                headers={**self.same_origin, "cookie": admin_cookie},
+            )
+            self.assertEqual(response.status_code, 303)
+            return response.headers["location"]
+
+        first_version, stale_version = read_version(), read_version()
+        self.assertEqual(first_version, stale_version)
+        self.assertIn("result=saved", submit("save", first_version, "静音舱预约"))
+        saved = self.store.get_preset_draft(draft_id)
+        self.assertEqual(saved["title"], "静音舱预约")
+
+        for intent in ("save", "publish", "reject"):
+            with self.subTest(intent=intent):
+                self.assertIn("result=conflict", submit(intent, stale_version, "陈旧标题"))
+                self.assertEqual(self.store.get_preset_draft(draft_id), saved)
+                self.assertIsNone(self.responder.preset_catalog.match_exact("静音舱"))
+
+        for version in ("", "invalid", "NaN", "Infinity"):
+            with self.subTest(version=version):
+                self.assertIn("result=invalid", submit("save", version, "无效版本标题"))
+                self.assertEqual(self.store.get_preset_draft(draft_id), saved)
+
+        self.assertIn("result=published", submit("publish", read_version(), saved["title"]))
+        self.assertEqual(self.store.get_preset_draft(draft_id)["status"], "published")
+        self.assertEqual(self.responder.preset_catalog.match_exact("静音舱").title, saved["title"])
 
     def test_mutate_preset_draft_save_reject_invalid_and_audit_races(self):
         admin_cookie = self._login("admin", "admin-secret-password")

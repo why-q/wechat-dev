@@ -36,6 +36,7 @@ DEFAULT_LEARN_AUTO_MIN_READERS = 2
 DEFAULT_LEARN_MIN_PATTERN_LEN = 2
 DEFAULT_LEARN_MAX_PATTERN_LEN = 18
 DEFAULT_LEARN_MAX_REGEX_LEN = 120
+# Privacy limit and maximum verifiable quorum for automatic promotion.
 MAX_STORED_READER_HASHES = 10
 
 _URL_RE = re.compile(r"(?:https?://|www\.)", re.IGNORECASE)

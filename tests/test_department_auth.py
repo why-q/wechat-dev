@@ -158,6 +158,61 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("private-reader-one", response.text)
             self.assertEqual("internal resolution" in response.text, username in ("department_user", "admin"))
 
+    async def test_unsent_case_replies_are_private_in_shared_history(self):
+        await self.transfer("circulation_user", self.department)
+        image = bytes.fromhex("47494638396101000100800000ffffff00000021f90401000000002c00000000010001000002024401003b")
+        stored = self.store.media_store.save_bytes(image)
+        failed_attachment = self.store.create_outbound_image_attachment(
+            account_id="library", reader_id="reader-1",
+            mime_type=stored.mime_type, byte_size=stored.byte_size,
+            storage_name=stored.storage_name, sha256=stored.sha256,
+        )
+        inbox_attachment = self.store.create_outbound_image_attachment(
+            account_id="library", reader_id="reader-1", mime_type=stored.mime_type,
+            byte_size=stored.byte_size, storage_name=stored.storage_name, sha256=stored.sha256,
+        )
+        private_replies = {f"case reply {status}": status for status in ("failed", "sending", "unknown")}
+        inbox_replies = {"inbox reply sent": "sent", "inbox reply failed": "failed"}
+        for kind, ref_id, operator, replies in (
+            ("staff_case_reply", self.case.case_id, "department_user",
+             {"case reply sent": "sent", "case reply shadow": "shadow", **private_replies}),
+            ("staff_dashboard_reply", self.event.seq, "unassigned_user", inbox_replies),
+        ):
+            for content, status in replies.items():
+                self.store.record_outbound_reply(
+                    account_id="library", reader_id="reader-1", trigger_kind=kind,
+                    trigger_ref_id=ref_id, content=content, delivery_mode="direct_https",
+                    status=status, operator_username=operator,
+                    attachment_id=(
+                        failed_attachment if content == "case reply failed"
+                        else inbox_attachment if content == "inbox reply failed" else None
+                    ),
+                )
+
+        shared_replies = {"case reply sent": "sent", **inbox_replies}
+        path = f"/dashboard/librarian/inbox/{self.event.seq}/history"
+        for username in ("other_user", "unassigned_user", "circulation_user", "department_user", "admin"):
+            with self.subTest(username=username):
+                response = await self.request(username, "GET", path)
+                self.assertEqual(response.status_code, 200)
+                expected = shared_replies
+                if username in ("department_user", "admin"):
+                    expected = {**expected, **private_replies}
+                staff_items = [item for item in response.json()["items"] if item["role"] == "staff"]
+                self.assertEqual({item["content"]: item["status"] for item in staff_items}, expected)
+                failed_item = next((item for item in staff_items if item["content"] == "case reply failed"), None)
+                self.assertEqual(
+                    failed_item["attachment"]["attachment_id"] if failed_item else None,
+                    failed_attachment if username in ("department_user", "admin") else None,
+                )
+                media = await self.request(username, "GET", f"/dashboard/media/{failed_attachment}")
+                if username in ("department_user", "admin"):
+                    self.assertEqual(media.content, image)
+                else:
+                    self.assertEqual(media.status_code, 404)
+                inbox_media = await self.request(username, "GET", f"/dashboard/media/{inbox_attachment}")
+                self.assertEqual(inbox_media.content, image)
+
     async def test_unattached_inbox_transfer_creates_one_case(self):
         event = self.store.ingest_event(
             {"to_user": "library", "from_user": "reader-2", "msg_type": "text", "msg_id": "two", "content": "unattached message"},

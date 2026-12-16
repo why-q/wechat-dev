@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -371,6 +374,72 @@ class LearnedRulesTests(unittest.TestCase):
             assert c2["rule"].status == "denylisted"
         finally:
             store.close()
+
+    def test_reader_hash_cap_preserves_quorum_and_capture_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "support.db"
+            with SupportStore(db_path) as store:
+                capture = dict(
+                    target_kind="preset", target_id="preset_opening_hours",
+                    normalized_pattern="几点开馆", raw_example="几点开馆",
+                    confidence=0.95, auto_eligible=True, auto_min_readers=12,
+                )
+                hashes = [hash_reader_for_quorum("acc1", f"r{i}") for i in range(11)]
+                for reader_hash in [*hashes, hashes[-1], hashes[-1]]:
+                    result = store.record_learned_rule_candidate(**capture, reader_hash=reader_hash)
+                    assert result["rule"].status == "candidate"
+
+                candidate = result["rule"]
+                assert candidate.capture_count == 13
+                assert candidate.distinct_readers_count == 10
+                with closing(sqlite3.connect(db_path)) as conn:
+                    (stored_hashes,) = conn.execute(
+                        "SELECT reader_hashes_json FROM learned_routing_rules WHERE rule_id = ?",
+                        (candidate.rule_id,),
+                    ).fetchone()
+                assert json.loads(stored_hashes) == hashes[:10]
+
+                promoted = store.record_learned_rule_candidate(
+                    **(capture | {"auto_min_readers": 10}), reader_hash=hashes[0],
+                )
+                assert promoted["rule"].status == "active"
+                assert promoted["rule"].distinct_readers_count == 10
+
+    def test_inflated_reader_count_from_legacy_row_cannot_promote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "support.db"
+            with SupportStore(db_path) as store:
+                capture = dict(
+                    target_kind="preset", target_id="preset_opening_hours",
+                    normalized_pattern="几点开馆", raw_example="几点开馆",
+                    confidence=0.95, auto_eligible=True, auto_min_readers=12,
+                )
+                for i in range(10):
+                    result = store.record_learned_rule_candidate(**capture, reader_hash=f"h{i}")
+                rule_id = result["rule"].rule_id
+                with closing(sqlite3.connect(db_path)) as conn, conn:
+                    conn.execute(
+                        "UPDATE learned_routing_rules SET distinct_readers_count = 12 WHERE rule_id = ?",
+                        (rule_id,),
+                    )
+
+                result = store.record_learned_rule_candidate(**capture, reader_hash="h0")
+                assert result["rule"].status == "candidate"
+                assert store.get_learned_rule(rule_id).distinct_readers_count == 10
+
+    def test_reader_threshold_one_requires_a_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, SupportStore(Path(tmp) / "support.db") as store:
+            capture = dict(
+                target_kind="preset", target_id="preset_opening_hours",
+                normalized_pattern="几点开馆", raw_example="几点开馆",
+                confidence=0.95, auto_eligible=True, auto_min_readers=1,
+            )
+            anonymous = store.record_learned_rule_candidate(**capture, reader_hash="")
+            assert anonymous["rule"].status == "candidate"
+            assert anonymous["rule"].distinct_readers_count == 0
+            known = store.record_learned_rule_candidate(**capture, reader_hash="h1")
+            assert known["rule"].status == "active"
+            assert known["rule"].distinct_readers_count == 1
 
     def test_approve_regex_and_match_learned_rule(self) -> None:
         tmpdir = tempfile.TemporaryDirectory()

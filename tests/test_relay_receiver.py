@@ -62,6 +62,46 @@ class RelayReceiverTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 asyncio.run(start())
 
+    def test_learn_auto_reader_threshold_from_env_stays_above_hash_cap(self):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", dedent("""
+                import asyncio
+
+                import relay_receiver
+                from support_backend.learned_rules import hash_reader_for_quorum
+
+                async def main():
+                    async with relay_receiver._lifespan(relay_receiver.app):
+                        responder = relay_receiver.app.state.support_responder
+                        for reader in [*range(10), 10, 10]:
+                            result = responder.store.record_learned_rule_candidate(
+                                target_kind="preset",
+                                target_id="preset_opening_hours",
+                                normalized_pattern="几点开馆",
+                                raw_example="几点开馆",
+                                reader_hash=hash_reader_for_quorum("acc1", f"reader{reader}"),
+                                confidence=0.95,
+                                auto_eligible=True,
+                                auto_min_readers=responder.learn_auto_min_readers,
+                            )
+                            assert result["rule"].status == "candidate"
+
+                asyncio.run(main())
+            """)],
+            cwd=self.tmpdir.name,
+            env={
+                "PYTHONPATH": str(Path(relay_receiver.__file__).resolve().parent),
+                "RELAY_AUTH_TOKEN": "test-only-token",
+                "SUPPORT_LEARN_AUTO_MIN_READERS": "11",
+                "SUPPORT_MONITOR_ENABLED": "false",
+                "SUPPORT_TIER2_ENABLED": "false",
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_post_and_get_require_bearer_token(self):
         payload = json.dumps({"msg_type": "text", "content": "hi"}).encode("utf-8")
         with patch.object(relay_receiver, "_AUTH_TOKEN", "expected-token"):

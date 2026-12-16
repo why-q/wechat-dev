@@ -9,7 +9,7 @@ import inspect
 import logging
 import sqlite3
 import threading
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, TypeVar
 
 from .campus import campus_reply
 from .db import (
@@ -50,6 +50,7 @@ SendImageFn = Callable[[str, bytes, str, str], dict[str, Any]]
 BatchFlushedHook = Callable[[FlushOutcome], Awaitable[Any] | Any]
 CommitHandlerHook = Callable[[FlushOutcome, Any], Awaitable[None] | None]
 OnPurgeHook = Callable[[], Awaitable[Any] | Any]
+_T = TypeVar("_T")
 
 _LOGGER = logging.getLogger("uvicorn.error")
 DEFAULT_MAX_CONCURRENT_TRIAGE = 4
@@ -193,6 +194,9 @@ class SupportPipeline:
         self._triage_sem: asyncio.Semaphore | None = None
         self._triage_sem_loop: asyncio.AbstractEventLoop | None = None
         self._active_tasks: dict[int, tuple[int, asyncio.Task[None]]] = {}
+        self._immediate_tasks: set[asyncio.Task[None]] = set()
+        # Only a cursor stays in memory when there are more eligible batches than slots.
+        self._immediate_backlog: tuple[int, int, float | None] | None = None  # epoch, first ID, age cutoff
         self._draining_tasks: set[asyncio.Task[None]] = set()
         self._media_tasks: set[asyncio.Task[None]] = set()
         self._pending_promoted_batches: set[int] = set()
@@ -334,6 +338,7 @@ class SupportPipeline:
                 task.cancel()
                 self._track_draining_task(task)
         self._active_tasks.clear()
+        self._immediate_backlog = None
         self._pending_promoted_batches.clear()
         stop_bg = getattr(self.responder, "stop_background_tasks", None)
         if callable(stop_bg):
@@ -341,15 +346,25 @@ class SupportPipeline:
             if inspect.isawaitable(bg_res):
                 await bg_res
 
-    async def clear_operational_history(self) -> dict[str, int]:
-        """Cancel in-flight batch tasks and atomically clear all operational history tables."""
+    async def _run_history_maintenance(self, operation: Callable[[], _T]) -> _T:
         if self._flush_lock is None:
             self._flush_lock = asyncio.Lock()
         async with self._flush_lock:
             await self._cancel_inflight_tasks_locked()
-            deleted = await asyncio.to_thread(self.store.clear_operational_history)
-        self.notify_scheduler()
-        return deleted
+            worker = asyncio.create_task(asyncio.to_thread(operation))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # The worker still owns maintenance and may need the request's backup files to roll back.
+                await worker
+                raise
+            finally:
+                self._defer_immediate_batches(epoch=self.store.maintenance_epoch)
+                self.notify_scheduler()
+
+    async def clear_operational_history(self) -> dict[str, int]:
+        """Cancel in-flight batch tasks and atomically clear all operational history tables."""
+        return await self._run_history_maintenance(self.store.clear_operational_history)
 
     async def restore_from_sqlite(
         self,
@@ -361,41 +376,37 @@ class SupportPipeline:
         media_stats: dict[str, int] | None = None,
     ) -> dict[str, int]:
         """Cancel in-flight batch/media tasks and atomically restore history (and optional config/media) from backup."""
-        if self._flush_lock is None:
-            self._flush_lock = asyncio.Lock()
-        async with self._flush_lock:
-            await self._cancel_inflight_tasks_locked()
-            restored = await asyncio.to_thread(
-                self.store.restore_from_sqlite,
+        def _restore() -> dict[str, int]:
+            restored = self.store.restore_from_sqlite(
                 source_path,
                 include_config=include_config,
                 media_files=media_files,
                 sync_media=sync_media,
                 media_stats=media_stats,
             )
-        if include_config and self.responder is not None:
-            has_reload_templates = callable(getattr(self.responder, "reload_templates", None))
-            reload_names: list[str] = ["reload_learned_rules"]
-            if has_reload_templates:
-                reload_names.append("reload_templates")
-            else:
-                reload_names.append("reload_builtin_templates")
-            reload_names.extend(
-                ("reload_filter_rules", "reload_prompts", "reload_policies", "reload_presets")
-            )
-            for reload_name in reload_names:
-                reload_fn = getattr(self.responder, reload_name, None)
-                if callable(reload_fn):
-                    try:
-                        await asyncio.to_thread(reload_fn)
-                    except Exception as exc:
-                        _LOGGER.warning(
-                            "Post-restore %s failed: reason=%s",
-                            reload_name,
-                            type(exc).__name__,
-                        )
-        self.notify_scheduler()
-        return restored
+            if include_config:
+                self._reload_restored_configuration()
+            return restored
+
+        return await self._run_history_maintenance(_restore)
+
+    def _reload_restored_configuration(self) -> None:
+        if self.responder is None:
+            return
+        templates = (
+            "reload_templates" if callable(getattr(self.responder, "reload_templates", None))
+            else "reload_builtin_templates"
+        )
+        for name in (
+            "reload_learned_rules", templates, "reload_filter_rules",
+            "reload_prompts", "reload_policies", "reload_presets",
+        ):
+            reload_fn = getattr(self.responder, name, None)
+            if callable(reload_fn):
+                try:
+                    reload_fn()
+                except Exception as exc:
+                    _LOGGER.warning("Post-restore %s failed: reason=%s", name, type(exc).__name__)
 
     async def start(self) -> list[FlushOutcome]:
         """Start background scheduler and recover batches and unstarted inbound work."""
@@ -448,11 +459,9 @@ class SupportPipeline:
         now_epoch = self.store.now()
         self._last_purge_epoch = now_epoch
         self._last_stale_recovery_epoch = now_epoch
+        self._defer_immediate_batches(epoch=self.store.maintenance_epoch)
+        recovered_immediate = await self._refill_immediate_tasks()
         self._scheduler_task = self._loop.create_task(self._scheduler_loop(), name="support-merge-scheduler")
-
-        pending_immediate = await asyncio.to_thread(self.store.recover_immediate_batches)
-        for batch in pending_immediate:
-            self._spawn_immediate_task(batch)
 
         epoch, pending_inbound = await asyncio.to_thread(self.store.recover_pending_inbound_work)
         if pending_inbound:
@@ -466,14 +475,14 @@ class SupportPipeline:
         log_info(
             "pipeline",
             "pipeline.started",
-            f"消息合批调度管道已启动（mode={'debounce' if self.store.merge_enabled else 'immediate'}，恢复批次={len(recovered_flushed) + len(recovered_open) + len(pending_immediate)}）",
+            f"消息合批调度管道已启动（mode={'debounce' if self.store.merge_enabled else 'immediate'}，恢复批次={len(recovered_flushed) + len(recovered_open) + recovered_immediate}）",
             flow_stage="系统启动 → 调度管道就绪",
             detail={
                 "merge_enabled": self.store.merge_enabled,
                 "max_preempts": self.store.max_preempts,
                 "recovered_flushed": len(recovered_flushed),
                 "recovered_open": len(recovered_open),
-                "recovered_immediate": len(pending_immediate),
+                "recovered_immediate": recovered_immediate,
                 "auto_reply": self.auto_reply_enabled,
                 "gray_enroll": bool(self.gray_enroll_keyword),
             },
@@ -486,7 +495,7 @@ class SupportPipeline:
             self.store.max_preempts,
             len(recovered_flushed),
             len(recovered_open),
-            len(pending_immediate),
+            recovered_immediate,
             f"{next_deadline:.3f}" if next_deadline is not None else "-",
             str(self.auto_reply_enabled).lower(),
             str(bool(self.gray_enroll_keyword)).lower(),
@@ -509,6 +518,7 @@ class SupportPipeline:
         for _, task in self._active_tasks.values():
             tasks_to_drain.add(task)
         tasks_to_drain.update(self._draining_tasks)
+        tasks_to_drain.update(self._immediate_tasks)
         for task in self._media_tasks:
             if not task.done() and task.get_loop() is loop:
                 tasks_to_drain.add(task)
@@ -532,6 +542,8 @@ class SupportPipeline:
 
         self._scheduler_task = None
         self._active_tasks.clear()
+        self._immediate_tasks.clear()
+        self._immediate_backlog = None
         self._draining_tasks.clear()
         self._media_tasks.clear()
         self._pending_promoted_batches.clear()
@@ -820,7 +832,7 @@ class SupportPipeline:
                     detail={"gen": result.batch.generation, "preempted_batch_id": result.preempted_batch_id},
                     store=self.store,
                 )
-                self._spawn_immediate_task(result.batch)
+                self._spawn_immediate_task(result.batch, epoch=result.maintenance_epoch)
             elif result.batch.status == "queued":
                 log_debug(
                     "pipeline",
@@ -1062,18 +1074,22 @@ class SupportPipeline:
             return outcomes
 
     async def wait_for_idle(self, timeout: float = 5.0) -> None:
-        """Await any currently running or draining immediate generation or media tasks (for testing/shutdown)."""
-        deadline = asyncio.get_running_loop().time() + timeout
-        while self._active_tasks or self._draining_tasks or self._media_tasks:
-            tasks = (
-                {task for _, task in self._active_tasks.values()}
-                | set(self._draining_tasks)
-                | set(self._media_tasks)
-            )
-            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-            if remaining == 0.0:
+        """Await immediate backlog, running generations, and draining or media tasks (for testing/shutdown)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            tasks = self._immediate_tasks | self._draining_tasks | self._media_tasks
+            has_backlog = self._immediate_backlog is not None and not self._stop_requested
+            if not tasks and not has_backlog:
+                return
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
                 raise asyncio.TimeoutError("Timed out waiting for immediate tasks")
-            await asyncio.wait(tasks, timeout=remaining)
+            if has_backlog and len(self._immediate_tasks) < self.max_concurrent_triage:
+                await asyncio.wait_for(self._refill_immediate_tasks(), timeout=remaining)
+                tasks = self._immediate_tasks | self._draining_tasks | self._media_tasks
+            if tasks:
+                await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED)
 
     def _track_draining_task(self, task: asyncio.Task[None]) -> None:
         if task.done():
@@ -1086,38 +1102,137 @@ class SupportPipeline:
         existing = self._active_tasks.get(batch_id)
         if existing is not None:
             _, task = existing
-            if not task.done():
+            if not task.done() and not task.cancelling():
                 self._track_draining_task(task)
                 task.cancel()
 
-    def _spawn_immediate_task(self, batch: BatchSnapshot) -> None:
+    def _defer_immediate_batches(self, *, epoch: int, first_id: int = 0) -> None:
+        backlog = self._immediate_backlog
+        if backlog is None or epoch > backlog[0]:
+            self._immediate_backlog = (epoch, first_id, None)
+        elif epoch == backlog[0]:
+            self._immediate_backlog = (epoch, min(first_id, backlog[1]), None)
+        self.notify_scheduler()
+
+    def _spawn_immediate_task(self, batch: BatchSnapshot, *, epoch: int, from_backlog: bool = False) -> bool:
         batch_id, expected_generation = batch.batch_id, batch.generation
         if self._loop is None or self._loop.is_closed() or self._stop_requested:
-            return
+            return False
+        if batch_id in self._pending_promoted_batches:
+            return False
         existing = self._active_tasks.get(batch_id)
-        if existing is not None:
-            current_gen, existing_task = existing
-            if expected_generation < current_gen:
-                _LOGGER.info(
-                    "Support skipping stale immediate spawn: batch_id=%d stale_gen=%d current_gen=%d",
-                    batch_id,
-                    expected_generation,
-                    current_gen,
-                )
-                return
-            if expected_generation == current_gen and not existing_task.done():
-                return
-            if not existing_task.done():
-                self._track_draining_task(existing_task)
-                existing_task.cancel()
+        if existing is not None and not existing[1].done():
+            if expected_generation <= existing[0]:
+                return False
+            self._cancel_batch_task(batch_id)
+            self._defer_immediate_batches(epoch=epoch, first_id=batch_id)
+            return False
+        if len(self._immediate_tasks) >= self.max_concurrent_triage or (
+            not from_backlog and (
+                self._immediate_backlog is not None or (self._flush_lock is not None and self._flush_lock.locked())
+            )
+        ):
+            self._defer_immediate_batches(epoch=epoch, first_id=batch_id)
+            return False
         task = self._loop.create_task(
             self._run_immediate_task(batch),
             name=f"support-immediate-{batch_id}-g{expected_generation}",
         )
         self._active_tasks[batch_id] = (expected_generation, task)
+        self._immediate_tasks.add(task)
+        task.add_done_callback(lambda done: self._immediate_task_done(batch_id, epoch, done))
+        return True
+
+    def _immediate_task_done(self, batch_id: int, epoch: int, task: asyncio.Task[None]) -> None:
+        self._immediate_tasks.discard(task)
+        tracked = self._active_tasks.get(batch_id)
+        if tracked is not None and tracked[1] is task:
+            del self._active_tasks[batch_id]
+        if self._stop_requested:
+            return
+        if task.cancelled():
+            self._defer_immediate_batches(epoch=epoch, first_id=batch_id)
+        elif self._immediate_backlog is not None:
+            self.notify_scheduler()
+
+    def _load_immediate_page(
+        self, epoch: int, first_id: int, cutoff: float | None, excluded: tuple[int, ...], limit: int
+    ) -> list[BatchSnapshot]:
+        store = self.store
+        placeholders = ", ".join("?" for _ in excluded)
+        with store._lock, store._conn:
+            if store.maintenance_epoch != epoch:
+                return []
+            rows = store._conn.execute(
+                f"""
+                SELECT b.* FROM merge_batches AS b
+                WHERE b.batch_id >= ? AND (? IS NULL OR b.last_received_at_epoch <= ?)
+                  AND b.batch_id NOT IN ({placeholders})
+                  AND (b.status = 'processing' OR (
+                      b.status = 'queued' AND NOT EXISTS (
+                          SELECT 1 FROM merge_batches AS active
+                          WHERE active.account_id = b.account_id AND active.reader_id = b.reader_id
+                            AND active.status IN ('open', 'processing')
+                      )
+                  ))
+                ORDER BY b.batch_id ASC LIMIT ?
+                """,
+                (first_id, cutoff, cutoff, *excluded, limit),
+            ).fetchall()
+            for i, row in enumerate(rows):
+                if row["status"] == "queued":
+                    rows[i] = store._conn.execute(
+                        """
+                        UPDATE merge_batches SET status = 'processing', generation = 1,
+                            preempt_locked = 0, max_deadline_epoch = ?
+                        WHERE batch_id = ? AND status = 'queued' RETURNING *
+                        """,
+                        (store.now() + store.max_wait_seconds, row["batch_id"]),
+                    ).fetchone()
+            return [store._row_to_batch(row) for row in rows]
+
+    async def _refill_immediate_tasks(self) -> int:
+        if self._immediate_backlog is None or self._stop_requested or self._flush_lock is None:
+            return 0
+        async with self._flush_lock:
+            backlog = self._immediate_backlog
+            if backlog is None or self._stop_requested:
+                return 0
+            epoch, first_id, cutoff = backlog
+            if epoch != self.store.maintenance_epoch:
+                self._immediate_backlog = None
+                return 0
+            slots = self.max_concurrent_triage - len(self._immediate_tasks)
+            if slots <= 0:
+                return 0
+            excluded = tuple(self._active_tasks.keys() | self._pending_promoted_batches)
+            page = await self._call_store_with_sqlite_retry(
+                self._load_immediate_page, epoch, first_id, cutoff, excluded, slots,
+            )
+            if self._stop_requested or epoch != self.store.maintenance_epoch:
+                return 0
+            if self._immediate_backlog is backlog:
+                self._immediate_backlog = (epoch, page[-1].batch_id + 1, cutoff) if len(page) == slots else None
+            spawned = 0
+            for batch in page:
+                if not self._spawn_immediate_task(batch, epoch=epoch, from_backlog=True):
+                    continue
+                spawned += 1
+                if cutoff is not None:
+                    age = self.store.now() - batch.last_received_at_epoch
+                    log_warning(
+                        "pipeline",
+                        "batch.stale_recovered",
+                        f"恢复滞留处理中批次（batch #{batch.batch_id} gen={batch.generation} age={age:.1f}s）",
+                        flow_stage="队列监控 → 恢复滞留批次",
+                        batch_id=batch.batch_id,
+                        detail={"gen": batch.generation, "age_s": round(age, 1)},
+                        store=self.store,
+                    )
+            return spawned
 
     async def recover_stale_processing_now(self, *, min_age_seconds: float | None = None) -> int:
-        """Respawn tasks for `processing` batches (or orphaned `queued` batches) with no active task."""
+        """Schedule orphaned batches after their grace period, within available immediate slots."""
         if self._stop_requested or self._loop is None or self._loop.is_closed():
             return 0
         grace = (
@@ -1125,40 +1240,11 @@ class SupportPipeline:
             if min_age_seconds is None
             else max(0.0, float(min_age_seconds))
         )
-        pending = await asyncio.to_thread(self.store.recover_immediate_batches)
-        now_epoch = self.store.now()
-        respawned = 0
-        for batch in pending:
-            if batch.batch_id in self._pending_promoted_batches:
-                continue
-            existing = self._active_tasks.get(batch.batch_id)
-            if existing is not None:
-                current_gen, task = existing
-                if current_gen >= batch.generation and not task.done():
-                    continue
-            age = now_epoch - batch.last_received_at_epoch
-            if grace > 0.0 and age < grace:
-                continue
-            log_warning(
-                "pipeline",
-                "batch.stale_recovered",
-                f"恢复滞留处理中批次（batch #{batch.batch_id} gen={batch.generation} age={age:.1f}s）",
-                flow_stage="队列监控 → 恢复滞留批次",
-                batch_id=batch.batch_id,
-                detail={"gen": batch.generation, "age_s": round(age, 1)},
-                store=self.store,
-                also_stdlib=False,
-            )
-            _LOGGER.warning(
-                "Support recovering stale processing batch: batch_id=%d gen=%d age_s=%.1f",
-                batch.batch_id,
-                batch.generation,
-                age,
-                extra={"_runtime_log_recorded": True},
-            )
-            self._spawn_immediate_task(batch)
-            respawned += 1
-        return respawned
+        epoch = self.store.maintenance_epoch
+        if self._immediate_backlog is None or self._immediate_backlog[0] != epoch:
+            cutoff = self.store.now() - grace if grace > 0.0 else None
+            self._immediate_backlog = (epoch, 0, cutoff)
+        return await self._refill_immediate_tasks()
 
     async def _call_store_with_sqlite_retry(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         try:
@@ -1277,13 +1363,8 @@ class SupportPipeline:
             )
 
     async def _run_immediate_task(self, batch: BatchSnapshot) -> None:
-        try:
-            async with self._batch_locks.acquire(batch.account_id, batch.reader_id):
-                await self._process_immediate_generation(batch.batch_id, batch.generation)
-        finally:
-            tracked = self._active_tasks.get(batch.batch_id)
-            if tracked is not None and tracked[0] == batch.generation:
-                self._active_tasks.pop(batch.batch_id, None)
+        async with self._batch_locks.acquire(batch.account_id, batch.reader_id):
+            await self._process_immediate_generation(batch.batch_id, batch.generation)
 
     async def _process_immediate_generation(self, batch_id: int, expected_generation: int) -> None:
         maintenance_epoch = getattr(self.store, "maintenance_epoch", None)
@@ -1388,7 +1469,7 @@ class SupportPipeline:
                             detail={"previous_batch_id": batch_id, "gen": promoted.generation},
                             store=self.store,
                         )
-                        self._spawn_immediate_task(promoted)
+                        self._spawn_immediate_task(promoted, epoch=maintenance_epoch)
         except asyncio.CancelledError:
             log_info(
                 "pipeline",
@@ -1484,13 +1565,19 @@ class SupportPipeline:
                 break
 
             now_epoch = self.store.now()
-            if (
+            recover_stale = (
                 self.stale_recovery_interval_seconds > 0
                 and now_epoch - self._last_stale_recovery_epoch >= self.stale_recovery_interval_seconds
-            ):
+            )
+            immediate_failed = False
+            if recover_stale or self._immediate_backlog is not None:
                 try:
-                    await self.recover_stale_processing_now()
+                    if recover_stale:
+                        await self.recover_stale_processing_now()
+                    else:
+                        await self._refill_immediate_tasks()
                 except Exception as exc:
+                    immediate_failed = True
                     log_error(
                         "pipeline",
                         "scheduler.stale_recovery_failed",
@@ -1505,8 +1592,9 @@ class SupportPipeline:
                         type(exc).__name__,
                         extra={"_runtime_log_recorded": True},
                     )
-                self._last_stale_recovery_epoch = self.store.now()
-                now_epoch = self._last_stale_recovery_epoch
+                if recover_stale:
+                    self._last_stale_recovery_epoch = self.store.now()
+                    now_epoch = self._last_stale_recovery_epoch
 
             if self._stop_requested:
                 break
@@ -1551,6 +1639,8 @@ class SupportPipeline:
                     )
                     delay = next_stale_delay if delay is None else min(delay, next_stale_delay)
 
+            if immediate_failed:
+                delay = backoff if delay is None else min(delay, backoff)
             if delay is None:
                 await self._wakeup.wait()
                 self._wakeup.clear()

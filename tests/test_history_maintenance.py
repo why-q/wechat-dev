@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import io
 import json
 import os
@@ -1508,6 +1510,113 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             )
         parts.append(f"--{boundary}--\r\n".encode("utf-8"))
         return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+    def test_history_maintenance_and_callback_use_one_storage_boundary(self) -> None:
+        self.app.add_api_route("/relay/wechat", relay_receiver.receive_forwarded_wechat, methods=["POST"])
+        headers = self._admin_headers(same_origin=True)
+        backup = self.client.request("POST", "/dashboard/admin/history/backup", headers=headers)
+        self.assertEqual(backup.status_code, 200)
+        restore_body, restore_type = self._multipart_body(
+            {"confirm": "yes"}, ("backup_file", "history.zip", backup.content)
+        )
+        clear_body = urlencode({"confirm": "yes", "confirm_phrase": CLEAR_HISTORY_CONFIRM_PHRASE}).encode()
+        hook_names = {"backup": "snapshot_bytes", "clear": "clear_all", "restore": "restore_bytes"}
+        record = self.relay_store.record_and_ingest
+        retained = {"msg_id": "live-before-rollback", "msg_type": "text", "from_user": "live-reader"}
+
+        for action in ("backup", "clear", "restore", "rollback"):
+            with self.subTest(action=action):
+                route = "restore" if action == "rollback" else action
+                if action == "rollback":
+                    record(self.pipeline, retained, client_ip="127.0.0.1")
+                hook_name = hook_names[route]
+                original = getattr(self.relay_store, hook_name)
+                at_boundary = threading.Event()
+                release_maintenance = threading.Event()
+                callback_at_gate = threading.Event()
+                payload = {"msg_id": f"during-{action}", "msg_type": "text", "from_user": "new-reader"}
+
+                def pause_between_stores(*args: Any, **kwargs: Any) -> Any:
+                    if at_boundary.is_set():
+                        return original(*args, **kwargs)
+                    if action == "backup":
+                        snapshot = original(*args, **kwargs)
+                    at_boundary.set()
+                    self.assertTrue(release_maintenance.wait(5))
+                    if action == "backup":
+                        return snapshot
+                    result = original(*args, **kwargs)
+                    if action == "rollback":
+                        raise OSError("interrupted after replacing the relay log")
+                    return result
+
+                def observe_callback(*args: Any, **kwargs: Any) -> Any:
+                    # Let maintenance proceed once the callback either contends or has committed.
+                    lock = self.relay_store._lock
+                    if lock.acquire(blocking=False):
+                        lock.release()
+                    else:
+                        callback_at_gate.set()
+                    try:
+                        return record(*args, **kwargs)
+                    finally:
+                        callback_at_gate.set()
+
+                with (
+                    patch.object(self.relay_store, hook_name, side_effect=pause_between_stores),
+                    patch.object(self.relay_store, "record_and_ingest", side_effect=observe_callback),
+                    patch.multiple(
+                        relay_receiver, _INGEST_TOKEN="history-test-ingest", _DIRECT_ECHO_TEXT="",
+                        _CLOUD_EXPECTED_SOURCE="", _CLOUD_EXPECTED_ENV="", _CLOUD_EXPECTED_APPID="",
+                    ),
+                    ThreadPoolExecutor(max_workers=2) as workers,
+                ):
+                    form_headers = {**headers, "content-type": restore_type} if route == "restore" else headers
+                    body = {"backup": b"", "clear": clear_body, "restore": restore_body}[route]
+                    maintenance = workers.submit(
+                        self.client.request, "POST", f"/dashboard/admin/history/{route}",
+                        headers=form_headers, body=body,
+                    )
+                    try:
+                        self.assertTrue(at_boundary.wait(5))
+                        callback = workers.submit(
+                            self.client.request, "POST", "/relay/wechat", body=json.dumps(payload).encode(),
+                            headers={"authorization": "Bearer history-test-ingest", "content-type": "application/json"},
+                        )
+                        self.assertTrue(callback_at_gate.wait(5))
+                    finally:
+                        release_maintenance.set()
+                    response = maintenance.result(timeout=5)
+                    accepted = callback.result(timeout=5)
+
+                self.assertEqual(accepted.status_code, 200, accepted.text)
+                self.assertTrue(json.loads(accepted.content)["accepted"])
+                if action == "backup":
+                    self.assertEqual(response.status_code, 200)
+                    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                        archived_db = self.root / "concurrent-backup.sqlite"
+                        archived_db.write_bytes(archive.read("support.sqlite"))
+                        archived_ids = {
+                            json.loads(line)["msg_id"] for line in archive.read("relay-events.jsonl").splitlines()
+                        }
+                    with closing(sqlite3.connect(archived_db)) as conn:
+                        self.assertIsNone(conn.execute(
+                            "SELECT 1 FROM inbound_events WHERE msg_id = ?", (payload["msg_id"],)
+                        ).fetchone())
+                    self.assertNotIn(payload["msg_id"], archived_ids)
+                else:
+                    self.assertEqual(response.status_code, 303)
+                    expected = {"clear": "cleared", "restore": "restored", "rollback": "restore-failed"}[action]
+                    self.assertIn(f"result=history-{expected}", response.headers["location"])
+
+                live_ids = {
+                    json.loads(line)["msg_id"] for line in self.relay_store.log_path.read_bytes().splitlines()
+                }
+                self.assertIn(payload["msg_id"], live_ids)
+                self.assertIsNotNone(self.store.find_inbound_message(payload))
+                if action == "rollback":
+                    self.assertIn(retained["msg_id"], live_ids)
+                    self.assertIsNotNone(self.store.find_inbound_message(retained))
 
     def test_admin_restore_from_backup_zip_and_sqlite_rbac_csrf_and_validation(self) -> None:
         before_counts = self.store.history_table_counts()

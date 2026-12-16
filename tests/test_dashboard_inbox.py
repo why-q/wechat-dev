@@ -21,6 +21,115 @@ def _row_li(html: str, seq: int) -> str:
 
 
 class InboxProjectionTests(unittest.TestCase):
+    def test_inbox_polling_reuses_counts_and_keeps_last_page_exact(self):
+        with tempfile.TemporaryDirectory() as temp, SupportStore(Path(temp) / "inbox.db") as store:
+            for index in range(52):
+                store.ingest_event(
+                    {"msg_type": "text", "msg_id": str(index), "from_user": "reader", "content": "你好"},
+                    classify_message(msg_type="text", content="你好"),
+                )
+
+            def count_work():
+                steps = 0
+
+                def tick():
+                    nonlocal steps
+                    steps += 1
+                    return 0
+
+                store._conn.set_progress_handler(tick, 1)
+                try:
+                    counts = (
+                        store.count_librarian_inbox(),
+                        store.count_librarian_inbox(hide_auto_replied=True),
+                        store.count_librarian_inbox(inbox_filter="hide_replied"),
+                    )
+                finally:
+                    store._conn.set_progress_handler(None, 0)
+                self.assertEqual(counts, (52, 52, 52))
+                return steps
+
+            initial_work = count_work()
+            store.record_system_log(level="info", component="test", event="poll", summary="poll")
+            self.assertLess(count_work() * 4, initial_work)
+            last_page = render_inbox(store, page=999, inbox_filter="hide_replied")
+            self.assertIn('data-inbox-total="52"', last_page)
+            self.assertIn("第 2 / 2 页（共 52 条）", last_page)
+            self.assertEqual(_inbox_row_count(last_page), 2)
+
+    def test_inbox_count_tracks_replies_ignore_clear_and_restore(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "inbox.db"
+            backup = Path(temp) / "backup.db"
+            with SupportStore(path) as store, SupportStore(path) as writer:
+                def counts():
+                    return tuple(store.count_librarian_inbox(inbox_filter=mode)
+                                 for mode in ("all", "unreplied", "hide_replied"))
+
+                self.assertEqual(counts(), (0, 0, 0))
+                seqs = []
+                for index in range(3):
+                    payload = {"msg_type": "text", "msg_id": str(index), "from_user": "reader", "content": "你好"}
+                    decision = classify_message(msg_type="text", content="你好")
+                    seqs.append(writer.ingest_event(payload, decision).seq)
+                    self.assertTrue(writer.ingest_event(payload, decision).duplicate)
+                self.assertEqual(counts(), (3, 3, 3))
+
+                writer.record_outbound_reply(
+                    account_id="default", reader_id="reader", trigger_kind="greeting",
+                    trigger_ref_id=seqs[0], content="您好", delivery_mode="direct_https", status="sent",
+                )
+                self.assertEqual(counts(), (3, 2, 2))
+                store.record_outbound_reply(
+                    account_id="default", reader_id="reader", trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=seqs[1], content="您好", delivery_mode="direct_https", status="sent",
+                )
+                self.assertEqual(counts(), (3, 2, 1))
+
+                with self.assertRaisesRegex(RuntimeError, "rollback"), store._conn:
+                    store._conn.execute(
+                        "UPDATE inbound_events SET ignored_at_epoch = 1 WHERE seq = ?", (seqs[2],)
+                    )
+                    self.assertEqual(counts(), (3, 1, 0))
+                    raise RuntimeError("rollback")
+                writer.record_outbound_reply(
+                    account_id="default", reader_id="reader", trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=seqs[2], content="您好", delivery_mode="direct_https", status="failed",
+                )
+                self.assertEqual(counts(), (3, 2, 1))
+                store.export_sqlite_backup(backup)
+
+                store.ignore_inbox_event(seqs[2], ignored_by="alice")
+                self.assertEqual(counts(), (3, 1, 0))
+                store.clear_operational_history()
+                self.assertEqual(counts(), (0, 0, 0))
+                store.restore_from_sqlite(backup)
+                self.assertEqual(counts(), (3, 2, 1))
+
+    def test_inbox_count_observes_expiry_and_retention_boundaries_without_writes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "inbox.db"
+            start = 1_800_000_000.0
+            now = [start]
+            with (
+                SupportStore(path, clock=lambda: now[0]) as unbounded,
+                SupportStore(path, clock=lambda: now[0], retention_seconds=10) as bounded,
+            ):
+                decision = classify_message(msg_type="text", content="你好")
+                payload = {"msg_type": "text", "from_user": "reader", "content": "你好"}
+                old = unbounded.ingest_event(payload, decision)
+                self.assertEqual(unbounded.count_librarian_inbox(), 1)
+                recent = bounded.ingest_event(payload, decision)
+                for age, expected_unbounded, expected_bounded in (
+                    (9.5, [recent.seq, old.seq], [recent.seq, old.seq]),
+                    (10, [old.seq], [old.seq]),
+                    (10.5, [old.seq], []),
+                ):
+                    now[0] = start + age
+                    for store, expected in ((unbounded, expected_unbounded), (bounded, expected_bounded)):
+                        self.assertEqual(store.count_librarian_inbox(), len(expected))
+                        self.assertEqual([row["seq"] for row in store.list_librarian_inbox()], expected)
+
     def test_projects_reader_messages_and_pages_by_sequence(self):
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:

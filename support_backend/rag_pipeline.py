@@ -10,11 +10,12 @@ Promotes staged Markdown documents from ``SUPPORT_ARTICLES_DIR`` into:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
+import fcntl
 import hashlib
 import inspect
 import logging
@@ -38,7 +39,13 @@ from .articles import (
     _normalize_article_url,
 )
 from .assets_migration import resolve_active_corpus_dirs
-from .dashboard_rag import _has_real_staged_body, mark_staged_files_promoted
+from .dashboard_rag import (
+    MarkdownEditConflictError,
+    _has_real_staged_body,
+    markdown_edit_revision,
+    mark_staged_files_promoted,
+    read_corpus_markdown_file,
+)
 from .db import SupportStore
 from .knowledge import KnowledgeError, _open_corpus_directory, _open_corpus_file, build_tier2_index
 from .preset_workflow import generate_preset_proposal
@@ -62,6 +69,13 @@ PresetLlmFn = Callable[[str, str], dict[str, Any]]
 
 def _now_utc8_iso() -> str:
     return datetime.now(UTC_PLUS_8).isoformat(timespec="seconds")
+
+
+@contextmanager
+def _lock_corpus_writes(root: Path) -> Iterator[None]:
+    with _open_corpus_directory(root) as directory_fd:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        yield
 
 
 def _append_audit_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -680,7 +694,9 @@ class RagPromotionManager:
                         actor=actor,
                         promoted_from=clean_name,
                     )
-                    atomic_write_text(dest_path, rendered, mode=0o600, dir_mode=0o700)
+                    dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    with _lock_corpus_writes(dest_path.parent.resolve()):
+                        atomic_write_text(dest_path, rendered, mode=0o600, dir_mode=0o700)
                 except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
                     errors.append(f"写入目标目录失败：{clean_name}（{type(exc).__name__}）")
                     continue
@@ -794,8 +810,9 @@ class RagPromotionManager:
         *,
         actor: str,
         synchronous_rebuild: bool = False,
+        expected_revision: str | None = None,
     ) -> tuple[Path, bool]:
-        """Atomically write/update a `0.*.md` or `9.*.md` document in `dynamic_corpus_dir`."""
+        """Atomically write a corpus document, checking the editor snapshot when provided."""
         clean_name = _validate_corpus_filename(filename)
         content = _validate_corpus_markdown(raw_markdown)
 
@@ -809,12 +826,25 @@ class RagPromotionManager:
 
         root = self.dynamic_corpus_dir.resolve()
         target = root / clean_name
-        if target.is_symlink():
-            raise ValueError(f"禁止写入符号链接文件：{clean_name}")
-        if target.resolve().parent != root:
-            raise ValueError(f"非法语料文件路径：{clean_name}")
+        with _lock_corpus_writes(root):
+            if target.is_symlink():
+                raise ValueError(f"禁止写入符号链接文件：{clean_name}")
+            if target.resolve().parent != root:
+                raise ValueError(f"非法语料文件路径：{clean_name}")
 
-        atomic_write_text(target, content, mode=0o600, dir_mode=0o700)
+            if expected_revision is not None:
+                current = read_corpus_markdown_file(self.corpus_dir, self.dynamic_corpus_dir, clean_name)
+                if current is None or markdown_edit_revision(current[1], is_dynamic=current[2]) != expected_revision:
+                    raise MarkdownEditConflictError
+                if not current[2]:
+                    try:
+                        _atomic_create_new_text(target, content, mode=0o600, dir_mode=0o700)
+                    except FileExistsError as exc:
+                        raise MarkdownEditConflictError from exc
+                else:
+                    atomic_write_text(target, content, mode=0o600, dir_mode=0o700)
+            else:
+                atomic_write_text(target, content, mode=0o600, dir_mode=0o700)
         try:
             _append_audit_jsonl(
                 self.dynamic_corpus_dir / "promotion-log.jsonl",
@@ -960,7 +990,8 @@ class RagPromotionManager:
             if target.parent != root or not target.is_file():
                 continue
             try:
-                target.unlink()
+                with _lock_corpus_writes(root):
+                    target.unlink()
             except OSError:
                 continue
             deleted_files.append(clean_name)
@@ -1129,33 +1160,34 @@ class RagPromotionManager:
                     errors.append(f"文档内容未通过校验，无法转入向量检索：{clean_name}（{exc}）")
                     continue
 
-            try:
-                os.link(src_path, raw_dest)
-            except FileExistsError:
-                conflict_count += 1
-                errors.append(f"目标文件已存在：{dest_name}")
-                continue
-            except OSError as exc:
-                if exc.errno in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
-                    if raw_dest.is_symlink() or raw_dest.exists():
-                        conflict_count += 1
-                        errors.append(f"目标文件已存在：{dest_name}")
-                        continue
-                    try:
-                        os.replace(src_path, raw_dest)
-                    except OSError as rep_exc:
-                        errors.append(f"转移失败：{clean_name}（{type(rep_exc).__name__}）")
+            with _lock_corpus_writes(root):
+                try:
+                    os.link(src_path, raw_dest)
+                except FileExistsError:
+                    conflict_count += 1
+                    errors.append(f"目标文件已存在：{dest_name}")
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+                        if raw_dest.is_symlink() or raw_dest.exists():
+                            conflict_count += 1
+                            errors.append(f"目标文件已存在：{dest_name}")
+                            continue
+                        try:
+                            os.replace(src_path, raw_dest)
+                        except OSError as rep_exc:
+                            errors.append(f"转移失败：{clean_name}（{type(rep_exc).__name__}）")
+                            continue
+                    else:
+                        errors.append(f"转移失败：{clean_name}（{type(exc).__name__}）")
                         continue
                 else:
-                    errors.append(f"转移失败：{clean_name}（{type(exc).__name__}）")
-                    continue
-            else:
-                try:
-                    src_path.unlink()
-                except OSError as exc:
-                    raw_dest.unlink(missing_ok=True)
-                    errors.append(f"移除源文件失败，已回滚：{clean_name}（{type(exc).__name__}）")
-                    continue
+                    try:
+                        src_path.unlink()
+                    except OSError as exc:
+                        raw_dest.unlink(missing_ok=True)
+                        errors.append(f"移除源文件失败，已回滚：{clean_name}（{type(exc).__name__}）")
+                        continue
 
             moved_files.append((clean_name, dest_name))
             try:

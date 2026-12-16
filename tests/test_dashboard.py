@@ -154,6 +154,76 @@ class DashboardRouteTests(unittest.TestCase):
     def _request_headers(self, role: str, password: str) -> dict[str, str]:
         return {"authorization": _basic_auth(role, password)}
 
+    def test_account_management_audits_successful_mutations(self):
+        operator = "audit_admin"
+        username = "audit_staff"
+        operator_password = "audit-admin-password"
+        initial_password = "initial-staff-password"
+        new_password = "replacement-staff-password"
+        self.store.create_dashboard_user(username=operator, password=operator_password, role="admin")
+        headers = {
+            **self._request_headers(operator, operator_password),
+            "content-type": "application/x-www-form-urlencoded",
+            "origin": "https://dashboard.example",
+        }
+        mutations = (
+            ("create", {
+                "username": username, "password": initial_password, "department": "circulation",
+                "perm": "view_workbench",
+            }, "created"),
+            (f"{username}/update", {"department": "subject", "perm": "reply_reader"}, "updated"),
+            (f"{username}/password", {"new_password": new_password}, "pw-updated"),
+        )
+        for path, form, result in mutations:
+            with self.subTest(path=path):
+                response = self.client.request(
+                    "POST", f"/dashboard/admin/users/{path}", body=urlencode(form).encode(), headers=headers,
+                )
+                self.assertEqual(response.status_code, 303)
+                self.assertEqual(response.headers["location"], f"/dashboard/admin/users?result={result}")
+
+        logs = self.store.query_system_logs(component="dashboard", q="user.", order="asc")["items"]
+        identity = {"operator": operator, "username": username}
+        self.assertEqual([(log.event, log.detail) for log in logs], [
+            ("user.created", {
+                **identity, "role": "librarian", "permissions": ["view_workbench"], "department": "circulation",
+            }),
+            ("user.updated", {
+                **identity, "role": "librarian", "permissions": ["reply_reader"], "department": "subject",
+                "is_active": True,
+            }),
+            ("user.password_reset", identity),
+        ])
+        for password in (operator_password, initial_password, new_password):
+            self.assertNotIn(password, repr(logs))
+
+    def test_account_management_does_not_audit_failed_mutations(self):
+        headers = {
+            **self._request_headers("admin", "admin-test-password"),
+            "content-type": "application/x-www-form-urlencoded",
+            "origin": "https://dashboard.example",
+        }
+        self.store.create_dashboard_user(username="existing_staff", password="staff-password")
+        self.store.create_dashboard_user(username="deleted_staff", password="staff-password")
+        self.store.delete_dashboard_user("deleted_staff", operator="admin", has_bootstrap_admin=True)
+        baseline = self.store.query_system_logs(component="dashboard", q="user.")["total"]
+        mutations = (
+            ("create", {"username": "existing_staff", "password": "staff-password"}, "duplicate"),
+            ("create", {"username": "deleted_staff", "password": "staff-password"}, "duplicate"),
+            ("missing_staff/update", {"department": "subject"}, "not-found"),
+            ("existing_staff/update", {"department": "invalid"}, "invalid"),
+            ("missing_staff/password", {"new_password": "replacement-staff-password"}, "not-found"),
+            ("existing_staff/password", {"new_password": "x"}, "invalid"),
+        )
+        for path, form, result in mutations:
+            with self.subTest(path=path):
+                response = self.client.request(
+                    "POST", f"/dashboard/admin/users/{path}", body=urlencode(form).encode(), headers=headers,
+                )
+                self.assertEqual(response.status_code, 303)
+                self.assertEqual(response.headers["location"], f"/dashboard/admin/users?result={result}")
+                self.assertEqual(self.store.query_system_logs(component="dashboard", q="user.")["total"], baseline)
+
     def test_role_permissions_real_summary_and_cache_headers(self):
         librarian = self.client.request(
             "GET",

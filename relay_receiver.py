@@ -17,7 +17,7 @@ import time
 import traceback
 import uuid
 from collections import deque
-from contextlib import asynccontextmanager, closing
+from contextlib import AbstractContextManager, asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -65,6 +65,7 @@ from support_backend.assets_migration import (
 from support_backend.dashboard import router as _dashboard_router
 from support_backend.filter_rules import FilterRuleCatalog
 from support_backend.knowledge import recover_tier2_index
+from support_backend.learned_rules import DEFAULT_LEARN_AUTO_MIN_READERS
 from support_backend.llm_client import UnifiedModelRouter
 from support_backend.media import (
     DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
@@ -160,7 +161,10 @@ _SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE = _env_float(
 _SUPPORT_AUTO_LEARN_ENABLED = _env_bool("SUPPORT_AUTO_LEARN_ENABLED", True)
 _SUPPORT_RAG_PRESET_SCAN_ENABLED = _env_bool("SUPPORT_RAG_PRESET_SCAN_ENABLED", False)
 _SUPPORT_LEARN_AUTO_MIN_CONFIDENCE = _env_float("SUPPORT_LEARN_AUTO_MIN_CONFIDENCE", 0.92)
-_SUPPORT_LEARN_AUTO_MIN_READERS = max(1, _env_int("SUPPORT_LEARN_AUTO_MIN_READERS", 2))
+# A quorum above the privacy limit leaves captures available for manual review.
+_SUPPORT_LEARN_AUTO_MIN_READERS = max(
+    1, _env_int("SUPPORT_LEARN_AUTO_MIN_READERS", DEFAULT_LEARN_AUTO_MIN_READERS)
+)
 _SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS = _env_float(
     "SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS", DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS
 )
@@ -655,7 +659,7 @@ class RelayEventStore:
         self.log_path = log_path
         self._index_path = log_path.with_name(f".{log_path.name}.sqlite3")
         self._max_recent = max_recent
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._next_seq = 0
         self._recent: deque[dict[str, Any]] = deque(maxlen=max_recent)
         self._ensure_secure_parent()
@@ -989,6 +993,10 @@ class RelayEventStore:
             if purged:
                 self._replace_log(index, "".join(kept_lines), discard_pending=False)
             return purged
+
+    def history_guard(self) -> AbstractContextManager[Any]:
+        """Acquire before any SQLite store lock; release in the same synchronous worker."""
+        return self._lock
 
     def snapshot_bytes(self, *, max_bytes: int | None = None) -> bytes | None:
         """Return a thread-safe raw byte snapshot of the JSONL relay log, or None if absent."""
@@ -1874,7 +1882,7 @@ async def list_forwarded_events(
 ) -> JSONResponse:
     _verify_bearer_token(request, scope="admin")
     store = _get_store(request.app)
-    events = store.recent_events(limit=limit)
+    events = await asyncio.to_thread(store.recent_events, limit=limit)
     return JSONResponse({"count": len(events), "events": events}, headers=_HEADERS)
 
 
