@@ -1,5 +1,6 @@
 """Reject oversized history downloads before copying the SQLite database."""
 
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -38,7 +39,7 @@ class BackupSizeLimitTests(unittest.TestCase):
                 expected = store.history_table_counts()
                 bounded = root / "bounded.sqlite"
                 self.assertEqual(store.export_sqlite_backup(bounded, max_bytes=size), expected)
-                with sqlite3.connect(bounded) as backup:
+                with closing(sqlite3.connect(bounded)) as backup:
                     self.assertEqual(backup.execute("PRAGMA quick_check").fetchone()[0], "ok")
                 rejected = root / "rejected.sqlite"
                 with self.assertRaisesRegex(ValueError, "backup_too_large"):
