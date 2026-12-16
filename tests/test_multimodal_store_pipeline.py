@@ -2143,6 +2143,50 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_partial_multimodal_case_reply_keeps_open_case_in_todo(self) -> None:
+        store = SupportStore(self.root / "partial_case_reply.sqlite", clock=self.clock)
+        image_calls = 0
+
+        def fake_img(to_user: str, raw: bytes, filename: str, mime: str) -> dict[str, Any]:
+            nonlocal image_calls
+            image_calls += 1
+            if image_calls == 2:
+                return {"ok": False, "errcode": 45047, "errmsg": "send failed"}
+            return {"ok": True, "errcode": 0, "errmsg": "ok", "wechat_media_id": "wm_first"}
+
+        try:
+            payload = _text_payload("请查看这两张图", msg_id="partial-case-q", reader="r_partial_case")
+            ing = store.ingest_event(payload, classify_message("text", payload["content"]))
+            case = store.create_staff_case(
+                account_id="gh_lib",
+                reader_id="r_partial_case",
+                summary="图片说明",
+                latest_message=payload["content"],
+                source_event_seq=ing.seq,
+            )
+            pipeline = SupportPipeline(store, send_image_fn=fake_img)
+            self.assertEqual(store.get_staff_case_target(case.case_id)["status"], "open")  # type: ignore[index]
+
+            result = asyncio.run(
+                pipeline.deliver_staff_multimodal_reply(
+                    account_id="gh_lib",
+                    reader_id="r_partial_case",
+                    trigger_ref_id=case.case_id,
+                    images=[("first.png", _PNG_BYTES), ("second.jpg", _JPEG_BYTES)],
+                    trigger_kind="staff_case_reply",
+                    case_id=case.case_id,
+                    operator_username="lib1",
+                )
+            )
+
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["partial_sent"])
+            self.assertEqual(result["sent_count"], 1)
+            self.assertEqual(store.get_staff_case_target(case.case_id)["status"], "open")  # type: ignore[index]
+            self.assertIn(case.case_id, [item["case_id"] for item in store.list_staff_cases(status="open")])
+        finally:
+            store.close()
+
     def test_deliver_staff_image_reply_media_id_key_precedence_and_fallback(self) -> None:
         store = SupportStore(self.root / "outbound_media_id_keys.sqlite", clock=self.clock)
         responses = iter(

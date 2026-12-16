@@ -2235,17 +2235,16 @@ class SupportPipeline:
     ) -> _T:
         call = partial(copy_context().run, fn, *args, **kwargs)
         worker = asyncio.get_running_loop().run_in_executor(None, call)
+        task = asyncio.current_task()
+        with self._staff_send_guard:
+            active_key = next((key for key in self._staff_send_epochs if key[0] is task), None)
+            active = self._staff_send_epochs.get(active_key) if active_key is not None else None
+            completion = active[1] if active is not None else Future[None]()
+            self._pending_staff_sends[completion] = worker
         try:
-            return await asyncio.shield(worker)
+            result = await asyncio.shield(worker)
         except asyncio.CancelledError:
             # Keep the active reader context until the transport and cancellation settlement finish.
-            task = asyncio.current_task()
-            with self._staff_send_guard:
-                active_key = next((key for key in self._staff_send_epochs if key[0] is task), None)
-                active = self._staff_send_epochs.get(active_key) if active_key is not None else None
-                completion = active[1] if active is not None else Future[None]()
-                self._pending_staff_sends[completion] = worker
-
             def finish(result: asyncio.Future[_T]) -> None:
                 try:
                     if not result.cancelled():
@@ -2260,6 +2259,16 @@ class SupportPipeline:
 
             worker.add_done_callback(finish)
             raise
+        else:
+            with self._staff_send_guard:
+                if completion not in self._pending_staff_sends:
+                    return result
+                if active is not None:
+                    self._pending_staff_sends[completion] = None
+                else:
+                    self._pending_staff_sends.pop(completion, None)
+                    completion.set_result(None)
+            return result
 
     async def deliver_pending_feedback_receipt(
         self, reply_id: int, *, expected_maintenance_epoch: int,
@@ -2875,6 +2884,15 @@ class SupportPipeline:
         text_result: dict[str, Any] | None = None
         image_results: list[dict[str, Any]] = []
         errs: list[str] = []
+        original_case_status: str | None = None
+        sent_count = 0
+        unknown_count = 0
+        partial_sent = False
+        reply_case_id = (
+            case_id if type(case_id) is int
+            else trigger_ref_id if trigger_kind == "staff_case_reply" and type(trigger_ref_id) is int
+            else None
+        )
         if not expected_count:
             errs.append("empty_reply")
         else:
@@ -2883,6 +2901,10 @@ class SupportPipeline:
                 if epoch is None:
                     errs.append("stale_reply_context")
                 else:
+                    if reply_case_id is not None:
+                        target = self.store.get_staff_case_target(reply_case_id)
+                        if target is not None:
+                            original_case_status = str(target.get("status") or "")
                     if has_text:
                         text_result = await self.deliver_staff_reply(
                             account_id=account_id,
@@ -2914,16 +2936,29 @@ class SupportPipeline:
                         )
                         image_results.append(img_res)
 
-        sent_count = (
-            (1 if (text_result is not None and text_result.get("ok")) else 0)
-            + sum(1 for item in image_results if item.get("ok"))
-        )
-        unknown_count = (
-            (1 if text_result is not None and text_result.get("status") == "unknown" else 0)
-            + sum(1 for item in image_results if item.get("status") == "unknown")
-        )
+                    sent_count = (
+                        (1 if (text_result is not None and text_result.get("ok")) else 0)
+                        + sum(1 for item in image_results if item.get("ok"))
+                    )
+                    unknown_count = (
+                        (1 if text_result is not None and text_result.get("status") == "unknown" else 0)
+                        + sum(1 for item in image_results if item.get("status") == "unknown")
+                    )
+                    partial_sent = 0 < sent_count < expected_count
+                    if (
+                        partial_sent
+                        and unknown_count == 0
+                        and original_case_status == "open"
+                        and reply_case_id is not None
+                    ):
+                        with self.store._lock, self.store._conn:
+                            self.store._conn.execute(
+                                "UPDATE staff_cases SET status = 'open' WHERE case_id = ? AND status = 'replied'",
+                                (reply_case_id,),
+                            )
+
         ok = expected_count > 0 and sent_count == expected_count
-        partial_sent = 0 < sent_count < expected_count
+
         if text_result is not None and not text_result.get("ok"):
             errs.append(str(text_result.get("errmsg") or "text_send_failed"))
         for item in image_results:
@@ -3153,6 +3188,41 @@ class SupportPipeline:
         outbox_run_id: int | None = None,
         recovery_epoch: int | None = None,
     ) -> int:
+        epoch = inbound_epoch if inbound_epoch is not None else self.staff_reply_epoch()
+        if recovery_epoch is not None:
+            epoch = recovery_epoch
+        async with self.staff_reply_context(account_id, reader_id, epoch) as admitted_epoch:
+            if admitted_epoch is None:
+                return 0
+            return await self._deliver_reply_with_context(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_kind=trigger_kind,
+                trigger_ref_id=trigger_ref_id,
+                content=content,
+                batch_id=batch_id,
+                case_id=case_id,
+                seq=seq,
+                inbound_epoch=admitted_epoch,
+                outbox_run_id=outbox_run_id,
+                recovery_epoch=recovery_epoch,
+            )
+
+    async def _deliver_reply_with_context(
+        self,
+        *,
+        account_id: str,
+        reader_id: str,
+        trigger_kind: str,
+        trigger_ref_id: int | None,
+        content: str,
+        batch_id: int | None = None,
+        case_id: int | None = None,
+        seq: int | None = None,
+        inbound_epoch: int | None = None,
+        outbox_run_id: int | None = None,
+        recovery_epoch: int | None = None,
+    ) -> int:
         epoch = self.store.maintenance_epoch if inbound_epoch is None else inbound_epoch
         if recovery_epoch is not None:
             epoch = recovery_epoch
@@ -3239,7 +3309,7 @@ class SupportPipeline:
             return self.send_text_fn(reader_id, content)
 
         try:
-            result = await asyncio.to_thread(send_claimed)
+            result = await self.run_staff_action_in_thread(send_claimed)
             if not reply_id:
                 return 0
             if shadow_reason is None and (not isinstance(result, dict) or type(result.get("ok")) is not bool):

@@ -494,7 +494,9 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         self.assertIn("3 条", insuff_data["message"])
         self.assertIn("仅剩 2 条", insuff_data["message"])
 
-        # 5) Pure 2 images via inbox with 2nd failing -> 502 partial-sent, 1st image still recorded on case
+        # 5) Pure 2 images via inbox with 2nd failing keeps the original open case in the todo list
+        case_id, seq = self._seed_reader_case_and_event("o_multi_img_partial")
+        self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "open")  # type: ignore[index]
         call_n = {"n": 0}
         orig_send_image = self.pipeline.send_image_fn
 
@@ -525,7 +527,9 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         self.assertIn("1/2", part_data["message"])
         detail2 = self.store.get_staff_case_with_messages(case_id)
         assert detail2 is not None
-        self.assertEqual(len([m for m in detail2["messages"] if m["sender_role"] == "staff"]), 4)
+        self.assertEqual(len([m for m in detail2["messages"] if m["sender_role"] == "staff"]), 1)
+        self.assertEqual(detail2["status"], "open")
+        self.assertIn(case_id, [item["case_id"] for item in self.store.list_staff_cases(status="open")])
 
     def test_case_and_inbox_dual_reply_quota_validation_invalid_oversize_and_partial_sent(self) -> None:
         case_id, seq = self._seed_reader_case_and_event("o_dual_reader")
