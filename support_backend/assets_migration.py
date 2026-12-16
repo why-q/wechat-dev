@@ -64,7 +64,7 @@ def _lock_seed_migration(root: Path, dir_mode: int) -> Iterator[None]:
         os.close(fd)
 
 
-def _create_seed_file(target: Path, content: str, *, mode: int, dir_mode: int) -> bool:
+def _create_asset_file(target: Path, content: str, *, mode: int, dir_mode: int) -> bool:
     _ensure_dir(target.parent, dir_mode)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".seed-") as staging:
         staged = Path(staging) / target.name
@@ -378,7 +378,7 @@ def _migrate_corpus_category(
             continue
         try:
             content = src_file.read_text(encoding="utf-8")
-            if dry_run or _create_seed_file(dst_file, content, mode=file_mode, dir_mode=dir_mode):
+            if dry_run or _create_asset_file(dst_file, content, mode=file_mode, dir_mode=dir_mode):
                 copied.append(src_file.name)
             else:
                 skipped_existing.append(src_file.name)
@@ -476,7 +476,7 @@ def _migrate_presets_category(
             continue
 
         try:
-            if dry_run or _create_seed_file(dst_file, raw, mode=file_mode, dir_mode=dir_mode):
+            if dry_run or _create_asset_file(dst_file, raw, mode=file_mode, dir_mode=dir_mode):
                 copied.append(src_file.name)
                 existing_preset_ids.add(preset_id)
                 existing_filenames.add(src_file.name)
@@ -562,7 +562,7 @@ def _migrate_templates_category(
                 content = _replace_markdown_body_preserving_frontmatter(raw, override_body)
             else:
                 content = raw
-            if dry_run or _create_seed_file(dst_file, content, mode=file_mode, dir_mode=dir_mode):
+            if dry_run or _create_asset_file(dst_file, content, mode=file_mode, dir_mode=dir_mode):
                 copied.append(src_file.name)
                 if override_body:
                     inherited_overrides.append(template_id)
@@ -639,7 +639,7 @@ def _migrate_plain_markdown_category(
             continue
         try:
             content = src_file.read_text(encoding="utf-8")
-            if dry_run or _create_seed_file(dst_file, content, mode=file_mode, dir_mode=dir_mode):
+            if dry_run or _create_asset_file(dst_file, content, mode=file_mode, dir_mode=dir_mode):
                 copied.append(src_file.name)
             else:
                 skipped_existing.append(src_file.name)
@@ -841,7 +841,7 @@ def _migrate_eval_category(
 
     seeded_now = False
     if not dry_run:
-        if not _create_seed_file(
+        if not _create_asset_file(
             dst_file,
             serialize_eval_cases_jsonl(unified_cases),
             mode=file_mode,
@@ -1003,6 +1003,22 @@ def migrate_runtime_assets(
     }
 
 
+@contextmanager
+def _empty_export_directory(path: Path) -> Iterator[None]:
+    if path.is_symlink():
+        raise ValueError(f"Export target is a symlink: {path}. Choose a new or empty directory.")
+    _ensure_dir(path, 0o755)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with os.scandir(fd) as entries:
+            if next(entries, None) is not None:
+                raise ValueError(f"Export target is not empty: {path}. Choose a new or empty directory.")
+        yield
+    finally:
+        os.close(fd)
+
+
 def export_runtime_assets(
     *,
     runtime_root: Path,
@@ -1016,7 +1032,7 @@ def export_runtime_assets(
     eval_dir: Path | None = None,
     categories: Sequence[str] | None = None,
 ) -> dict[str, list[Path]]:
-    """Export runtime assets cleanly into ``target_dir/{corpus,presets,templates,filters,prompts,policies,eval}``."""
+    """Export a runtime asset snapshot into a new or empty ``target_dir``."""
     root = Path(runtime_root)
     dst_root = Path(target_dir)
     requested = _normalize_categories(categories)
@@ -1031,19 +1047,20 @@ def export_runtime_assets(
         "eval": Path(eval_dir) if eval_dir is not None else root / "eval",
     }
 
-    _ensure_dir(dst_root, 0o755)
     exported: dict[str, list[Path]] = {}
-    for cat in requested:
-        src_dir = src_by_cat[cat]
-        dst_dir = dst_root / cat
-        written: list[Path] = []
-        files = _list_matching_files(src_dir, cat)
-        if files:
-            _ensure_dir(dst_dir, 0o755)
-        for src_file in files:
-            content = src_file.read_text(encoding="utf-8")
-            dst_file = dst_dir / src_file.name
-            atomic_write_text(dst_file, content, mode=0o644, dir_mode=0o755)
-            written.append(dst_file)
-        exported[cat] = written
+    with _empty_export_directory(dst_root):
+        for cat in requested:
+            dst_dir = dst_root / cat
+            written: list[Path] = []
+            files = _list_matching_files(src_by_cat[cat], cat)
+            if files:
+                dst_dir.mkdir(mode=0o755)
+                dst_dir.chmod(0o755)
+            for src_file in files:
+                content = src_file.read_text(encoding="utf-8")
+                dst_file = dst_dir / src_file.name
+                if not _create_asset_file(dst_file, content, mode=0o644, dir_mode=0o755):
+                    raise FileExistsError(f"Export would overwrite an existing file: {dst_file}")
+                written.append(dst_file)
+            exported[cat] = written
     return exported

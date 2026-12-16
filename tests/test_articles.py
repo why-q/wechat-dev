@@ -785,6 +785,49 @@ class CloudArticleSyncTests(unittest.TestCase):
         self.assertEqual(detail["code"], "wechat_api_rejected")
         self.assertEqual(detail["errcode"], 48001)
 
+    def test_sync_rejects_invalid_article_page(self):
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
+            patch.object(wechat_app, "_request_json") as fetch,
+            patch.object(wechat_app, "_forward_article_batch") as forward,
+        ):
+            for source in ("freepublish", "material"):
+                for page in ({}, {"item": None}, {"item": {"article_id": "broken"}}):
+                    with self.subTest(source=source, page=page):
+                        fetch.return_value = page
+                        res = self.cloud_client.request(
+                            "POST",
+                            "/sync/articles",
+                            body=json.dumps({"source": source, "use_open_api": True}).encode(),
+                            headers={"authorization": "Bearer sync-secret-token"},
+                        )
+                        self.assertEqual(res.status_code, 502)
+                        self.assertEqual(json.loads(res.text)["detail"]["code"], "wechat_api_invalid_response")
+            forward.assert_not_called()
+
+    def test_sync_accepts_empty_article_page(self):
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
+            patch.object(wechat_app, "_request_json", return_value={"total_count": 0, "item_count": 0, "item": []}),
+            patch.object(wechat_app, "_forward_article_batch") as forward,
+        ):
+            for source in ("freepublish", "material"):
+                with self.subTest(source=source):
+                    res = self.cloud_client.request(
+                        "POST",
+                        "/sync/articles",
+                        body=json.dumps({"source": source, "use_open_api": True}).encode(),
+                        headers={"authorization": "Bearer sync-secret-token"},
+                    )
+                    self.assertEqual(res.status_code, 200)
+                    summary = json.loads(res.text)
+                    self.assertTrue(summary["ok"])
+                    self.assertFalse(summary["has_more"])
+                    self.assertEqual(summary["items_fetched"], 0)
+            forward.assert_not_called()
+
     def test_end_to_end_cloud_sync_paginates_and_writes_cleaned_markdown_on_backend(self):
         port = _free_tcp_port()
         log_path = Path(self.tmpdir.name) / "relay" / "events.jsonl"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import fcntl
 from io import StringIO
 import json
@@ -934,6 +934,103 @@ class AssetsMigrationTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
         self.assertFalse((export_dir / "corpus" / "promotion-log.jsonl").exists())
         self.assertFalse((export_dir / "corpus" / "README.txt").exists())
+
+    def test_export_runtime_assets_rejects_previous_snapshot_after_source_removal(self) -> None:
+        source = self.runtime_root / "corpus"
+        source.mkdir(parents=True)
+        removed = source / "0. Removed.md"
+        removed.write_text("old document", encoding="utf-8")
+        export_dir = self.root / "previous"
+        export_dir.mkdir()
+        export_runtime_assets(runtime_root=self.runtime_root, target_dir=export_dir)
+
+        removed.unlink()
+        current = source / "0. Current.md"
+        current.write_text("current document", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Export target is not empty"):
+            export_runtime_assets(runtime_root=self.runtime_root, target_dir=export_dir)
+
+        old_snapshot = export_dir / "corpus" / removed.name
+        self.assertEqual(list((export_dir / "corpus").iterdir()), [old_snapshot])
+        self.assertEqual(old_snapshot.read_text(encoding="utf-8"), "old document")
+        exported = export_runtime_assets(runtime_root=self.runtime_root, target_dir=self.root / "fresh")
+        self.assertEqual([path.name for path in exported["corpus"]], [current.name])
+        self.assertEqual(exported["corpus"][0].read_text(encoding="utf-8"), "current document")
+
+    def test_export_assets_cli_refuses_unsafe_targets_without_writing(self) -> None:
+        from support_backend.__main__ import main
+
+        source = self.runtime_root / "corpus"
+        source.mkdir(parents=True)
+        (source / "0. Current.md").write_text("current document", encoding="utf-8")
+        occupied = self.root / "occupied"
+        occupied.mkdir()
+        user_file = occupied / ".notes"
+        user_file.write_text("personal notes", encoding="utf-8")
+        empty = self.root / "empty"
+        empty.mkdir()
+        linked = self.root / "link"
+        linked.symlink_to(empty, target_is_directory=True)
+        dangling = self.root / "dangling"
+        missing = self.root / "missing"
+        dangling.symlink_to(missing, target_is_directory=True)
+        contains_link = self.root / "contains-link"
+        contains_link.mkdir()
+        child_link = contains_link / "corpus"
+        child_link.symlink_to(empty, target_is_directory=True)
+
+        for target, reason in (
+            (occupied, "not empty"),
+            (contains_link, "not empty"),
+            (linked, "symlink"),
+            (dangling, "symlink"),
+            (user_file, "File exists"),
+        ):
+            with self.subTest(target=target):
+                stdout, stderr = StringIO(), StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                    main(["export-assets", "--runtime-root", str(self.runtime_root), "--to", str(target), "--json"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn(reason, stderr.getvalue())
+                self.assertIn(str(target), stderr.getvalue())
+
+        self.assertEqual(list(occupied.iterdir()), [user_file])
+        self.assertEqual(user_file.read_text(encoding="utf-8"), "personal notes")
+        self.assertTrue(linked.is_symlink())
+        self.assertTrue(child_link.is_symlink())
+        self.assertEqual(list(contains_link.iterdir()), [child_link])
+        self.assertEqual(list(empty.iterdir()), [])
+        self.assertTrue(dangling.is_symlink())
+        self.assertFalse(missing.exists())
+
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(main(["export-assets", "--runtime-root", str(self.runtime_root), "--to", str(empty), "--json"]), 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["total_files"], 1)
+        self.assertEqual((empty / "corpus" / "0. Current.md").read_text(encoding="utf-8"), "current document")
+
+    def test_legacy_export_commands_sync_into_existing_corpus(self) -> None:
+        from support_backend.__main__ import main
+
+        target = self.root / "git-corpus"
+        target.mkdir()
+        user_file = target / "README.txt"
+        user_file.write_text("personal notes", encoding="utf-8")
+        preset_header = "---\nid: current\n---\n\n"
+        for category, filename, previous, content in (
+            ("corpus", "0. Current.md", "old document", "current document"),
+            ("presets", "1. Current.md", preset_header + "old preset", preset_header + "current preset"),
+        ):
+            source = self.runtime_root / category
+            source.mkdir(parents=True)
+            (source / filename).write_text(content, encoding="utf-8")
+            (target / filename).write_text(previous, encoding="utf-8")
+            with self.subTest(category=category), redirect_stdout(StringIO()):
+                self.assertEqual(main([f"export-{category}", "--from", str(source), "--to", str(target)]), 0)
+                self.assertEqual((target / filename).read_text(encoding="utf-8"), content)
+        self.assertEqual(user_file.read_text(encoding="utf-8"), "personal notes")
 
 
 if __name__ == "__main__":

@@ -2045,6 +2045,7 @@ def save_uploaded_markdown_files(
     *,
     clean_obsidian: bool = True,
     policy_catalog: PolicyCatalog | None = None,
+    reject_duplicate_targets: bool = False,
 ) -> dict[str, Any]:
     """Validate, optionally clean, and atomically save uploaded `.md` files into staging."""
     if not uploads:
@@ -2062,7 +2063,7 @@ def save_uploaded_markdown_files(
     now_iso = datetime.now(UTC_PLUS_8).isoformat(timespec="seconds")
     skipped = 0
     errors: list[str] = []
-    prepared: list[tuple[str, str, str, dict[str, Any]]] = []
+    prepared: list[tuple[str, str, str, str, dict[str, Any]]] = []
 
     for raw_name, raw_bytes in uploads:
         safe_base = Path(str(raw_name or "")).name
@@ -2096,7 +2097,8 @@ def save_uploaded_markdown_files(
                 fallback_title=Path(safe_base).stem,
                 **cleaner_kwargs,
             )
-            filename = safe_obsidian_output_filename(cleaned)
+            legacy_filename = safe_obsidian_output_filename(cleaned)
+            filename = safe_obsidian_output_filename(cleaned, include_content_hash=True)
             doc_key = f"obsidian_clipper:{filename}"
             entry = {
                 "doc_key": doc_key,
@@ -2112,7 +2114,7 @@ def save_uploaded_markdown_files(
                 "fetched_at": now_iso,
                 "state": MANIFEST_STATE_STAGED,
             }
-            prepared.append((filename, cleaned.markdown_text, doc_key, entry))
+            prepared.append((filename, legacy_filename, cleaned.markdown_text, doc_key, entry))
         else:
             try:
                 fm, body = split_frontmatter(decoded)
@@ -2140,15 +2142,60 @@ def save_uploaded_markdown_files(
                 "fetched_at": now_iso,
                 "state": MANIFEST_STATE_STAGED,
             }
-            prepared.append((filename, final_text, doc_key, entry))
+            prepared.append((filename, "", final_text, doc_key, entry))
 
     saved_files: list[str] = []
     if prepared:
         store = ArticleArchiveStore(root)
         with store.locked():
-            store.load_manifest()
+            manifest = store.load_manifest()
+            targets: list[tuple[str, str, str, dict[str, Any]]] = []
+            for filename, legacy_filename, final_text, doc_key, entry in prepared:
+                target_filename = filename
+                target_doc_key = doc_key
+                target_entry = entry
+                if legacy_filename and doc_key not in manifest:
+                    legacy_doc_key = f"obsidian_clipper:{legacy_filename}"
+                    legacy_entry = manifest.get(legacy_doc_key)
+                    if legacy_entry is not None:
+                        digest = str(entry["content_sha256"])
+                        matches_legacy = str(legacy_entry.get("content_sha256") or "") == digest
+                        legacy_path = root / legacy_filename
+                        if not matches_legacy and legacy_path.is_file():
+                            try:
+                                legacy_text = legacy_path.read_text(encoding="utf-8")
+                                legacy_frontmatter, _ = split_frontmatter(legacy_text)
+                            except _FILE_PARSE_ERRORS:
+                                pass
+                            else:
+                                matches_legacy = str(legacy_frontmatter.get("content_sha256") or "") == digest
+                        if matches_legacy:
+                            target_filename = legacy_filename
+                            target_doc_key = legacy_doc_key
+                            target_entry = {**entry, "doc_key": legacy_doc_key, "filename": legacy_filename}
+                targets.append((target_filename, final_text, target_doc_key, target_entry))
+
+            target_texts: dict[str, str] = {}
+            conflicting_content = False
+            for filename, final_text, _, _ in targets:
+                if filename in target_texts and target_texts[filename] != final_text:
+                    conflicting_content = True
+                target_texts[filename] = final_text
+            if conflicting_content or (reject_duplicate_targets and len(target_texts) != len(targets)):
+                return {
+                    "saved": 0,
+                    "skipped": skipped + len(prepared),
+                    "conflict": True,
+                    "errors": errors,
+                }
+
             new_entries: dict[str, dict[str, Any]] = {}
-            for filename, final_text, doc_key, entry in prepared:
+            seen_targets: set[str] = set()
+            for filename, final_text, doc_key, entry in targets:
+                if filename in seen_targets:
+                    skipped += 1
+                    continue
+                seen_targets.add(filename)
                 atomic_write_text(root / filename, final_text, mode=0o600)
                 new_entries[doc_key] = entry
                 saved_files.append(filename)

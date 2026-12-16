@@ -1351,6 +1351,114 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertEqual(r_sym.status_code, 303)
         self.assertIn("result=upload-unsafe-zip", r_sym.headers["location"])
 
+    def test_auto_import_rejects_conflicting_targets_before_writing(self) -> None:
+        original = b'---\ntitle: "Guide"\n---\n\nOriginal guide.\n'
+        changed = original.replace(b"Original", b"Updated")
+        other = b'---\ntitle: "Other"\n---\n\nOther guide.\n'
+        existing = self.dynamic_corpus_dir / "0. Guide.md"
+        existing.write_bytes(original)
+        before = {p.name: p.read_bytes() for p in self.dynamic_corpus_dir.glob("*.md")}
+        repeated_member = io.BytesIO()
+        with zipfile.ZipFile(repeated_member, "w") as archive:
+            archive.writestr("corpus/0. Other.md", other)
+            archive.writestr("corpus/0. Guide.md", original)
+            with self.assertWarns(UserWarning):
+                archive.writestr("corpus/0. Guide.md", changed)
+        cases = {
+            "zip repeats the exact member name": [("files", "assets.zip", repeated_member.getvalue())],
+            "zip paths collapse to the same destination": [
+                ("files", "assets.zip", _make_zip_bytes({
+                    "corpus/0. Other.md": other,
+                    "a/corpus/0. Guide.md": changed,
+                    "b/corpus/0. Guide.md": original,
+                })),
+            ],
+            "multipart title generates an existing batch destination": [
+                ("files", "0. Other.md", other),
+                ("files", "0. Guide.md", changed),
+                ("files", "0. Source.markdown", original),
+            ],
+            "staging fallback repeats a destination": [
+                ("files", "0. Other.md", other),
+                ("files", "article.md", b"# Unclassified article\n\nArticle body.\n"),
+                ("files", "article.md", b"# Unclassified article\n\nArticle body.\n"),
+            ],
+        }
+        for case, files in cases.items():
+            with self.subTest(case=case):
+                body, content_type = _multipart_body({"target_layer": "auto"}, files)
+                response = self.client.https_request(
+                    "POST", "/dashboard/admin/rag/upload", body=body,
+                    headers={**self.admin_post_headers, "content-type": content_type},
+                )
+                self.assertEqual(response.status_code, 303)
+                self.assertIn("result=upload-conflict", response.headers["location"])
+                self.assertEqual({p.name: p.read_bytes() for p in self.dynamic_corpus_dir.glob("*.md")}, before)
+                self.assertEqual(list(self.staged_dir.glob("*.md")), [])
+        notice = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="result=upload-conflict", headers=self.admin_auth,
+        )
+        self.assertIn("多个文件指向同一资产，未写入任何文件", notice.text)
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(self.rebuild_calls, [])
+
+    def test_zip_auto_import_matches_asset_id_and_keeps_same_name_in_distinct_targets(self) -> None:
+        template = render_template_markdown(
+            template_id="shared_id", title="导入模板", slot="custom", required=False,
+            enabled=True, body="这是固定模板文案。",
+        ).encode("utf-8")
+        rule = render_filter_rule_markdown(
+            rule_id="shared_id", category="invalid", exact_tokens=("同名规则词",),
+        ).encode("utf-8")
+        for duplicate in (True, False):
+            with self.subTest(duplicate=duplicate):
+                entries = {"a/templates/shared_id.md": template, "b/filters/shared_id.md": rule}
+                if duplicate:
+                    entries["another/templates/renamed.md"] = template.replace(
+                        "这是固定模板文案。".encode(), "这是另一段模板文案。".encode(),
+                    )
+                body, content_type = _multipart_body(
+                    {"target_layer": "auto"}, [("files", "assets.zip", _make_zip_bytes(entries))],
+                )
+                response = self.client.https_request(
+                    "POST", "/dashboard/admin/rag/upload", body=body,
+                    headers={**self.admin_post_headers, "content-type": content_type},
+                )
+                self.assertEqual(response.status_code, 303)
+                location = response.headers["location"]
+                template_path = self.templates_dir / "shared_id.md"
+                rule_path = self.filters_dir / "shared_id.md"
+                if duplicate:
+                    self.assertIn("result=upload-conflict", location)
+                    self.assertFalse(template_path.exists())
+                    self.assertFalse(rule_path.exists())
+                else:
+                    self.assertIn("result=imported", location)
+                    self.assertIn("saved=2", location)
+                    self.assertIn("这是固定模板文案。", template_path.read_text(encoding="utf-8"))
+                    self.assertIn("同名规则词", rule_path.read_text(encoding="utf-8"))
+
+    def test_auto_import_rejects_same_preset_id_under_different_titles(self) -> None:
+        card = (
+            '---\nid: "preset_auto_seat"\ntitle: "座位说明"\naliases:\n'
+            '  - "怎么预约自习座位"\napplicability: "适用于咨询自习座位预约的读者"\n'
+            '---\n请在图书馆微信公众号预约自习座位。\n'
+        )
+        renamed = card.replace("座位说明", "预约流程")
+        body, content_type = _multipart_body({"target_layer": "auto"}, [
+            ("files", "1. Seat.md", card.encode()),
+            ("files", "1. Reservation.md", renamed.encode()),
+        ])
+        response = self.client.https_request(
+            "POST", "/dashboard/admin/rag/upload", body=body,
+            headers={**self.admin_post_headers, "content-type": content_type},
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("result=upload-conflict", response.headers["location"])
+        self.assertFalse((self.dynamic_presets_dir / "1. 座位说明.md").exists())
+        self.assertFalse((self.dynamic_presets_dir / "1. 预约流程.md").exists())
+        self.assertEqual(self.responder.preset_reloads, 0)
+
     def test_history_backup_rejects_unrestorable_sizes(self) -> None:
         for setting in ("MAX_BACKUP_SQLITE_BYTES", "_MAX_BACKUP_UPLOAD_BYTES",
                         "MAX_UPLOAD_FILE_BYTES", "_MAX_BACKUP_ASSETS_TOTAL_BYTES"):

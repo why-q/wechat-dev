@@ -28,7 +28,8 @@
 - **`1.*.md` 直发与双审并存**：管理员直接上传规范 `1.*.md` 经确定性护栏校验（YAML 结构、`preset_id` 唯一、别名无冲突、正文 ≤ 1800 UTF-8 字节、无隐私/个案措辞）后立即热发布生效；暂存区「AI 生成草稿 → 双审」流程同步保留。
 - **批量导入导出与墓碑保护**：支持多 `.md` 与 `.zip` 上传（可选目标层：`暂存区` / `智能识别自动导入` / 指定类别）及 `GET /dashboard/admin/rag/export?scope=...` 导出；暂存清单 `manifest.json` 记录 `rejected`/`promoted` 墓碑防回流。
 - 维护前先备份运行目录。`build-index --dynamic-corpus <运行语料目录>` 按线上迁移状态选择语料，已完成迁移的目录即使清空，也不会重新加入已删种子。`clean-obsidian --policies-dir <运行策略目录>` 使用与后台一致的清洗规则。两个命令都支持 `--env-file`。执行批量迁移时请避开在线编辑时段。
-- **CLI 工具**：提供 `python -m support_backend migrate-assets [--dry-run] [--json]` 幂等迁移与 `python -m support_backend export-assets --to <dir>` 全量导出（保留 `export-corpus` / `export-presets` 兼容命令）。
+- 使用 `python -m support_backend migrate-assets [--dry-run] [--json]` 迁移资产。运行 `python -m support_backend export-assets --to <dir>` 保存全量快照时，请指定新目录或空目录，避免上次导出的旧文件混入新快照。`export-corpus` 和 `export-presets` 仍可同步到已有目录。
+- 导入 ZIP 或多篇 Markdown 前，请检查同批文件的目标名称。若多篇文档会写到同一位置，先改名或分批处理。清洗上传的同源文章按内容区分版本。
 
 编辑语料或暂存文档时，若另一位管理员先保存或移除了文档，页面会提示保存冲突并保留当前输入。请打开最新版本，合并修改后再保存。
 
@@ -50,6 +51,7 @@ rag-poc/.venv/bin/python -m support_backend clean-obsidian examples --out data/c
 保留「云托管 `POST /sync/articles` → 自建后端 `POST /relay/articles/ingest`」链路备用（[articles.py](../support_backend/articles.py)）：
 
 - 每个云托管进程同时只执行一次同步，试运行也计入。收到 `409` 时请等当前任务结束再试。客户端断开后，正在运行的同步仍会继续。
+- 微信返回的分页数据缺少文章列表或列表格式错误时，同步会报错。已经归档的批次仍然保留，可重新发起同步。
 - **云托管侧**：需显式配置独立 `WECHAT_ARTICLE_SYNC_TOKEN` 后启用（不复用 `WECHAT_FORWARD_TOKEN`），分页拉取 `freepublish/batchget` 或 `material`。
 - **向后端归档**时，若已拆分令牌，在云托管配置 `WECHAT_ARTICLE_INGEST_TOKEN`，值与后端 `RELAY_ADMIN_TOKEN` 一致。缺省时会沿用 `WECHAT_FORWARD_TOKEN`，仅有回调写入权限的令牌不能归档文章。
 - **自建后端侧**：`POST /relay/articles/ingest`（单包上限 `8 MiB`，需管理 Bearer Token）剥离媒体与噪音转为纯文本 GFM Markdown，注入 YAML frontmatter 后按 `content_sha256` 幂等落盘至 `SUPPORT_ARTICLES_DIR`；`GET /relay/articles` 可查归档列表。

@@ -5721,6 +5721,8 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return f"已导入 {saved} 个 Markdown 资产，相关规则已热重载，正在后台重建向量索引。", "success"
     if result == "upload-unsafe-zip":
         return "导入中止：压缩包格式损坏、包含路径穿越/符号链接条目或超出安全解压上限。", "error"
+    if result == "upload-conflict":
+        return "导入中止：本批次有多个文件指向同一资产，未写入任何文件。请移除重复项后重试。", "error"
     if result == "batch-deleted":
         deleted_count = _parse_non_negative_notice_int(params.get("deleted"), default=0)
         return f"已从暂存区批量移除 {deleted_count} 篇文档。", "success"
@@ -8737,16 +8739,11 @@ def create_dashboard_router(
         if not entries:
             return _redirect_rag("upload-empty", tab=dest_tab)
 
-        saved_count = 0
         skipped_count = len(unpack_errors)
-        touched_tier2 = False
-        touched_presets = False
-        touched_templates = False
-        touched_filters = False
-        touched_prompts = False
-        touched_policies = False
+        prepared_uploads: list[tuple[str, str, Path | None]] = []
+        seen_paths: set[Path] = set()
+        seen_preset_ids: set[str] = set()
         staged_fallback_uploads: list[tuple[str, bytes]] = []
-        manager = _rag_promotion_manager_from_request(request, store)
 
         for hint_dir, leaf_name, raw_bytes in entries:
             if not raw_bytes or b"\x00" in raw_bytes:
@@ -8766,6 +8763,7 @@ def create_dashboard_router(
                 if target_layer == "auto"
                 else target_layer
             )
+            target_path: Path | None = None
             if eff_layer in {"tier2", "background"}:
                 prefix = "0." if eff_layer == "tier2" else "9."
                 candidate_name = (
@@ -8788,16 +8786,96 @@ def create_dashboard_router(
                     clean_title = re.sub(r'[/\\:*?"<>|\x00-\x1f\x7f]+', " ", val_c.title).strip(" .")[:60]
                     target_name = f"{prefix} {clean_title or 'doc'}.md"
                 try:
-                    dynamic_corpus_dir.mkdir(parents=True, exist_ok=True)
                     root = dynamic_corpus_dir.resolve()
-                    dest_path = root / target_name
-                    if dest_path.is_symlink() or dest_path.resolve().parent != root:
+                    candidate = root / target_name
+                    if not candidate.is_symlink() and candidate.resolve().parent == root:
+                        target_path = candidate
+                except OSError:
+                    pass
+                decoded = val_c.normalized_markdown
+            elif eff_layer == "presets":
+                if dynamic_presets_dir is None:
+                    skipped_count += 1
+                    continue
+                val_p = await asyncio.to_thread(
+                    validate_preset_markdown,
+                    decoded,
+                    expected_preset_id="",
+                    policy_catalog=live_policy_catalog,
+                )
+                if not val_p.ok:
+                    skipped_count += 1
+                    continue
+                # Preset writes retire older files with the same ID, even if the title changed.
+                if val_p.preset_id in seen_preset_ids:
+                    return _redirect_rag("upload-conflict", tab=dest_tab)
+                seen_preset_ids.add(val_p.preset_id)
+                prepared_uploads.append((eff_layer, decoded, None))
+                continue
+            elif eff_layer == "templates":
+                val_t = await asyncio.to_thread(validate_template_markdown, decoded, allow_overwrite=True)
+                if val_t.ok:
+                    target_path = templates_dir.resolve() / f"{val_t.template_id}.md"
+            elif eff_layer == "filters":
+                val_f = await asyncio.to_thread(validate_filter_rule_markdown, decoded, allow_overwrite=True)
+                if val_f.ok:
+                    target_path = filters_dir.resolve() / f"{val_f.rule_id}.md"
+            elif eff_layer == "prompts":
+                val_pr = await asyncio.to_thread(validate_prompt_markdown, decoded, allow_overwrite=True)
+                if val_pr.ok:
+                    target_path = prompts_dir.resolve() / f"{val_pr.prompt_id}.md"
+            elif eff_layer == "policies":
+                val_po = await asyncio.to_thread(validate_policy_markdown, decoded, allow_overwrite=True)
+                if val_po.ok:
+                    target_path = policies_dir.resolve() / f"{val_po.policy_id}.md"
+            else:
+                staged_fallback_uploads.append((leaf_name, raw_bytes))
+                continue
+
+            if target_path is None:
+                skipped_count += 1
+                continue
+            if target_path in seen_paths:
+                return _redirect_rag("upload-conflict", tab=dest_tab)
+            seen_paths.add(target_path)
+            prepared_uploads.append((eff_layer, decoded, target_path))
+
+        saved_count = 0
+        if staged_fallback_uploads:
+            try:
+                staged_res = await asyncio.to_thread(
+                    save_uploaded_markdown_files,
+                    staged_dir,
+                    staged_fallback_uploads,
+                    clean_obsidian=clean_obsidian,
+                    policy_catalog=live_policy_catalog,
+                    reject_duplicate_targets=True,
+                )
+            except ArticleArchiveError:
+                return _redirect_rag("manifest-corrupt", tab=dest_tab)
+            if staged_res.get("conflict"):
+                return _redirect_rag("upload-conflict", tab=dest_tab)
+            saved_count += int(staged_res.get("saved", 0))
+            skipped_count += int(staged_res.get("skipped", 0))
+
+        touched_tier2 = False
+        touched_presets = False
+        touched_templates = False
+        touched_filters = False
+        touched_prompts = False
+        touched_policies = False
+
+        for eff_layer, decoded, target_path in prepared_uploads:
+            if eff_layer in {"tier2", "background"}:
+                assert target_path is not None
+                try:
+                    if target_path.is_symlink():
                         skipped_count += 1
                         continue
                     await asyncio.to_thread(
                         atomic_write_text,
-                        dest_path,
-                        val_c.normalized_markdown,
+                        target_path,
+                        decoded,
                         mode=0o600,
                         dir_mode=0o700,
                     )
@@ -8808,9 +8886,7 @@ def create_dashboard_router(
                 if eff_layer == "tier2":
                     touched_tier2 = True
             elif eff_layer == "presets":
-                if dynamic_presets_dir is None:
-                    skipped_count += 1
-                    continue
+                assert dynamic_presets_dir is not None
                 async with preset_publish_lock:
                     eff_sp, eff_dp = resolve_active_presets_dirs(corpus_dir, dynamic_presets_dir)
                     try:
@@ -8920,22 +8996,6 @@ def create_dashboard_router(
                     continue
                 saved_count += 1
                 touched_policies = True
-            else:
-                staged_fallback_uploads.append((leaf_name, raw_bytes))
-
-        if staged_fallback_uploads:
-            try:
-                staged_res = await asyncio.to_thread(
-                    save_uploaded_markdown_files,
-                    staged_dir,
-                    staged_fallback_uploads,
-                    clean_obsidian=clean_obsidian,
-                    policy_catalog=live_policy_catalog,
-                )
-                saved_count += int(staged_res.get("saved", 0))
-                skipped_count += int(staged_res.get("skipped", 0))
-            except ArticleArchiveError:
-                return _redirect_rag("manifest-corrupt", tab=dest_tab)
 
         responder = _responder_from_request(request)
         if responder is not None:
@@ -8950,7 +9010,7 @@ def create_dashboard_router(
             if touched_policies and hasattr(responder, "reload_policies"):
                 await asyncio.to_thread(responder.reload_policies)
         if touched_tier2:
-            manager.trigger_index_rebuild(reason=f"import:{principal.username}")
+            _rag_promotion_manager_from_request(request, store).trigger_index_rebuild(reason=f"import:{principal.username}")
 
         if saved_count <= 0:
             return _redirect_rag("upload-empty", tab=dest_tab)

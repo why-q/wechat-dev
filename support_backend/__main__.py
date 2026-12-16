@@ -168,7 +168,7 @@ def _migrate_assets_cli(argv: list[str]) -> int:
 def _export_assets_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m support_backend export-assets",
-        description="Export runtime assets cleanly into <to>/{corpus,presets,templates,filters,prompts,policies,eval}.",
+        description="Export a runtime asset snapshot into a new or empty directory.",
     )
     parser.add_argument(
         "--runtime-root",
@@ -181,7 +181,7 @@ def _export_assets_cli(argv: list[str]) -> int:
         dest="target_dir",
         type=Path,
         default=Path("data/exported-assets"),
-        help="Target export root directory",
+        help="New or empty target directory (default: %(default)s)",
     )
     parser.add_argument(
         "--prompts-dir",
@@ -223,7 +223,7 @@ def _export_assets_cli(argv: list[str]) -> int:
             eval_dir=args.eval_dir,
             categories=cats,
         )
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         parser.error(str(exc))
 
     report = {
@@ -242,7 +242,10 @@ def _export_assets_cli(argv: list[str]) -> int:
 
 
 def _export_corpus_cli(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="python -m support_backend export-corpus")
+    parser = argparse.ArgumentParser(
+        prog="python -m support_backend export-corpus",
+        description="Sync runtime corpus files into the Git corpus directory.",
+    )
     parser.add_argument(
         "--from",
         dest="dynamic_dir",
@@ -264,7 +267,10 @@ def _export_corpus_cli(argv: list[str]) -> int:
 
 
 def _export_presets_cli(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="python -m support_backend export-presets")
+    parser = argparse.ArgumentParser(
+        prog="python -m support_backend export-presets",
+        description="Sync runtime presets into the Git corpus directory.",
+    )
     parser.add_argument(
         "--from",
         dest="dynamic_dir",
@@ -623,10 +629,10 @@ commands:
   inspect-chunks         Preview 0.*-only corpus chunks and citation metadata
   build-index            Build Tier 2 0.*-only vector index
   eval                   Run Step 6 layered evaluation (deterministic / retrieval / e2e)
-  export-corpus          Export runtime dynamic corpus overlay files to Git corpus directory
-  export-presets         Export runtime dynamic presets to Git corpus directory
+  export-corpus          Sync runtime dynamic corpus overlay files into Git corpus directory
+  export-presets         Sync runtime dynamic presets into Git corpus directory
   migrate-assets         Idempotently seed runtime assets (corpus/presets/templates/filters/prompts/policies/eval)
-  export-assets          Export runtime assets cleanly to a target directory
+  export-assets          Export runtime asset snapshot to a new or empty directory
   clean-obsidian         Clean Obsidian clipper markdown files into corpus format
   export-eval-candidates Export evaluation candidate cases from the support database
 

@@ -541,14 +541,21 @@ def clean_obsidian_clipper_markdown(
     )
 
 
-def safe_obsidian_output_filename(article: CleanedObsidianArticle) -> str:
+def safe_obsidian_output_filename(
+    article: CleanedObsidianArticle,
+    *,
+    include_content_hash: bool = False,
+) -> str:
     """Build a deterministic, traversal-safe output filename for a cleaned article."""
     date_prefix = article.published[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", article.published) else "undated"
     seed = article.source or article.content_sha256
     key_hash = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
     slug = _SAFE_SLUG_STRIP_RE.sub("-", article.title).strip("-_")
     slug = _COLLAPSE_DASH_RE.sub("-", slug)[:48].rstrip("-_") or "article"
-    return f"{date_prefix}_{key_hash}_{slug}.md"
+    stem = f"{date_prefix}_{key_hash}_{slug}"
+    if include_content_hash:
+        stem += f"_{article.content_sha256[:16]}"
+    return f"{stem}.md"
 
 
 def clean_obsidian_path(
@@ -581,8 +588,7 @@ def clean_obsidian_path(
         if keep_name:
             out_name = md_file.name
         else:
-            stem = Path(safe_obsidian_output_filename(cleaned)).stem
-            out_name = f"{stem}_{cleaned.content_sha256[:16]}.md"
+            out_name = safe_obsidian_output_filename(cleaned, include_content_hash=True)
         out_path = Path(output_dir) / out_name
         if not dry_run:
             atomic_write_text(out_path, cleaned.markdown_text, mode=0o644, dir_mode=0o755)

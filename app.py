@@ -1194,12 +1194,18 @@ def _sync_wechat_articles(
             count=page_size,
             use_open_api=open_api_mode,
         )
+        raw_items = page.get("item")
+        if not isinstance(raw_items, list):
+            raise _WeChatArticleSyncError(
+                "WeChat article API returned an invalid item list",
+                code="wechat_api_invalid_response",
+                status_code=502,
+            )
         pages_fetched += 1
         raw_total = page.get("total_count")
         if type(raw_total) is int and raw_total >= 0:
             total_count = raw_total
-        raw_items = page.get("item")
-        items = raw_items if isinstance(raw_items, list) else []
+        items = raw_items
         if not items:
             break
 

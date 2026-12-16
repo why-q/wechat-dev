@@ -24,6 +24,7 @@ from support_backend.dashboard_rag import (
     validate_staged_markdown,
 )
 from support_backend.db import SupportStore
+from support_backend.obsidian_cleaner import clean_obsidian_clipper_markdown, safe_obsidian_output_filename
 from support_backend.pipeline import SupportPipeline
 from support_backend.policies import PolicyCatalog, render_policy_markdown
 from support_backend.presets import PresetCatalog
@@ -322,6 +323,95 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual(del_resp.status_code, 303)
         self.assertIn("result=deleted", del_resp.headers["location"])
         self.assertEqual(list(self.staged_dir.glob("*.md")), [])
+
+    def test_obsidian_upload_preserves_versions_and_deduplicates_batch(self):
+        header = (
+            '---\ntitle: "阅览室安排"\nsource: "https://mp.weixin.qq.com/s/room"\n'
+            "published: 2026-11-30\n---\n"
+        )
+        first = (header + "第一版：阅览室在上午开放。\n").encode()
+        second = (header + "第二版：阅览室在下午开放。\n").encode()
+        body, content_type = _multipart_body(
+            {"clean_obsidian": "1", "tab": "staged"},
+            [("files", "first.md", first), ("files", "second.md", second), ("files", "copy.md", first)],
+        )
+        response = self.client.https_request(
+            "POST", "/dashboard/admin/rag/upload", body=body,
+            headers={**self.admin_auth, "origin": _PUBLIC_ORIGIN, "content-type": content_type},
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("saved=2", response.headers["location"])
+        self.assertIn("skipped=1", response.headers["location"])
+
+        staged = {p.name: p.read_text(encoding="utf-8") for p in self.staged_dir.glob("*.md")}
+        self.assertEqual(len(staged), 2)
+        first_name, = [name for name, text in staged.items() if "第一版：阅览室在上午开放。" in text]
+        second_name, = [name for name, text in staged.items() if "第二版：阅览室在下午开放。" in text]
+        self.assertNotEqual(first_name, second_name)
+        store = ArticleArchiveStore(self.staged_dir)
+        self.assertCountEqual([e["filename"] for e in store.load_manifest().values()], staged)
+
+        edited, validation = save_edited_staged_markdown_file(
+            self.staged_dir, first_name, staged[first_name] + "\n馆员补充：节假日暂停开放。\n",
+        )
+        self.assertTrue(edited, validation)
+        outcome = save_uploaded_markdown_files(self.staged_dir, [("reupload.md", first)])
+        self.assertEqual((outcome["saved"], outcome["skipped"], outcome["files"]), (1, 0, [first_name]))
+        self.assertEqual(
+            {p.name: p.read_text(encoding="utf-8") for p in self.staged_dir.glob("*.md")}, staged,
+        )
+        self.assertCountEqual(
+            [(e["filename"], e["state"]) for e in store.load_manifest().values()],
+            [(first_name, "staged"), (second_name, "staged")],
+        )
+
+    def test_obsidian_reupload_restores_tombstoned_legacy_filename(self):
+        raw = (
+            '---\ntitle: "旧版阅览室安排"\nsource: "https://mp.weixin.qq.com/s/old-room"\n'
+            "published: 2026-11-30\n---\n旧版安排：只在工作日开放。\n"
+        )
+        cleaned = clean_obsidian_clipper_markdown(raw)
+        filename = safe_obsidian_output_filename(cleaned)
+        doc_key = f"obsidian_clipper:{filename}"
+        store = ArticleArchiveStore(self.staged_dir)
+        for state in ("deleted", "promoted"):
+            with self.subTest(state=state):
+                path = self.staged_dir / filename
+                path.unlink(missing_ok=True)
+                store.upsert_staged_entries({doc_key: {
+                    "doc_key": doc_key,
+                    "filename": filename,
+                    "origin_source": "obsidian_clipper",
+                    "content_sha256": cleaned.content_sha256,
+                    "state": state,
+                }})
+
+                outcome = save_uploaded_markdown_files(self.staged_dir, [("reupload.md", raw.encode())])
+                self.assertEqual((outcome["saved"], outcome["skipped"], outcome["files"]), (1, 0, [filename]))
+                self.assertEqual(list(self.staged_dir.glob("*.md")), [path])
+                self.assertEqual(path.read_text(encoding="utf-8"), cleaned.markdown_text)
+                manifest = store.load_manifest()
+                self.assertEqual(list(manifest), [doc_key])
+                self.assertEqual(manifest[doc_key]["state"], "staged")
+
+    def test_raw_upload_deduplicates_and_can_reject_duplicate_targets_before_write(self):
+        raw = "---\ntitle: \"同名上传\"\n---\n\n相同内容。\n".encode("utf-8")
+        duplicate_batch = [("same.md", raw), ("same.md", raw)]
+
+        outcome = save_uploaded_markdown_files(self.staged_dir, duplicate_batch, clean_obsidian=False)
+        self.assertEqual((outcome["saved"], outcome["skipped"]), (1, 1))
+        files_before = {p.name: p.read_bytes() for p in self.staged_dir.glob("*.md")}
+        manifest_before = ArticleArchiveStore(self.staged_dir).load_manifest()
+
+        rejected = save_uploaded_markdown_files(
+            self.staged_dir,
+            duplicate_batch,
+            clean_obsidian=False,
+            reject_duplicate_targets=True,
+        )
+        self.assertEqual((rejected["saved"], rejected["skipped"], rejected["conflict"]), (0, 2, True))
+        self.assertEqual({p.name: p.read_bytes() for p in self.staged_dir.glob("*.md")}, files_before)
+        self.assertEqual(ArticleArchiveStore(self.staged_dir).load_manifest(), manifest_before)
 
     def test_raw_upload_escapes_xss_in_page_render(self):
         malicious = b"---\ntitle: \"<script>alert(1)</script>\"\n---\n\n<img src=x onerror=alert(2)>\n"
