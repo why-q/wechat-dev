@@ -560,7 +560,10 @@ class RagPromotionManager:
         if self.db_path is None:
             return None
         generation = pending_corpus_index_rebuild(self.db_path)
-        mutation_request = pending_corpus_index_mutation(self.db_path)
+        mutation_request = pending_corpus_index_mutation(
+            self.db_path,
+            published_generation=tier2_index_restore_generation(self.runtime_index_dir) or 0,
+        )
         if generation is None and mutation_request is None:
             return None
         if (

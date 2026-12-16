@@ -435,7 +435,7 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.assertEqual(status.state, "succeeded")
         self.assertFalse(marker.exists())
 
-    def test_recovery_request_generation_exceeds_published_index_after_marker_crash(self):
+    def test_startup_recovery_generation_exceeds_published_index_after_marker_crash(self):
         from support_backend.asset_restore import (
             pending_corpus_index_mutation,
             pending_corpus_index_rebuild,
@@ -455,13 +455,30 @@ class RagPromotionPipelineTests(unittest.TestCase):
         )
         marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")
         marker.mkdir()
+        original_pending_mutation = pending_corpus_index_mutation
 
-        pending_corpus_index_mutation(self.store.db_path, published_generation=1)
+        def crash_after_quarantine(db_path, *, published_generation=0):
+            original_pending_mutation(db_path, published_generation=published_generation)
+            marker.unlink()
+            return None
+
+        with patch.object(
+            rag_pipeline, "pending_corpus_index_mutation", side_effect=crash_after_quarantine,
+        ):
+            self.assertIsNone(self.manager.resume_pending_index_rebuild(reason="test_crash_gap"))
 
         self.assertEqual(pending_corpus_index_rebuild(self.store.db_path), 2)
-        marker.unlink()
-        self.manager.resume_pending_index_rebuild(reason="test_marker_crash_gap")
-        self.assertEqual(self.manager.wait_for_idle(timeout=5.0).state, "succeeded")
+        restarted = RagPromotionManager(
+            corpus_dir=self.corpus_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+            runtime_index_dir=self.runtime_index_dir,
+            staged_dir=self.staged_dir,
+            build_index_fn=self.manager._build_index_fn,
+            reload_index_fn=self.manager._reload_index_fn,
+            db_path=self.store.db_path,
+        )
+        restarted.resume_pending_index_rebuild(reason="test_restart_after_crash_gap")
+        self.assertEqual(restarted.wait_for_idle(timeout=5.0).state, "succeeded")
         self.assertEqual(tier2_index_restore_generation(self.runtime_index_dir), 2)
         self.assertIn("待恢复索引内容", self._index_text(self.runtime_index_dir))
 
