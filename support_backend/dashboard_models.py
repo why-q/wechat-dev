@@ -42,6 +42,7 @@ def _icon(path: str) -> str:
 
 
 _EDIT_ICON = _icon("M2 14l.8-3.6L11.5 1.7l2.8 2.8-8.7 8.7zM9.5 3.7l2.8 2.8")
+_PROBE_ICON = _icon("M1 8h3l2-6 4 12 2-6h3")
 _DELETE_ICON = _icon("M2 4h12M6 4V2h4v2M3.5 4l.8 10h7.4l.8-10M6.5 7v4M9.5 7v4")
 
 _PROTOCOL_LABELS: dict[str, str] = {
@@ -404,7 +405,8 @@ MODELS_EXTRA_CSS: str = """
   margin-top: 3px;
 }
 
-.models-actions > .button {
+.models-actions > .button,
+.models-inline-form > .button {
   width: 32px;
   min-height: 32px;
   height: 32px;
@@ -1068,7 +1070,7 @@ def _render_model_editor(
     )
 
 
-def _entry_actions(item: ModelConfig | ProviderConfig, editor: str) -> str:
+def _entry_actions(item: ModelConfig | ProviderConfig, editor: str, probe_form: str = "") -> str:
     kind, label = ("model", "模型") if isinstance(item, ModelConfig) else ("provider", "提供商")
     if not editor:
         edit_href = f"{MODELS_BASE_PATH}?edit_{kind}={_encode_query_value(item.id)}#{kind}-editor"
@@ -1087,7 +1089,7 @@ def _entry_actions(item: ModelConfig | ProviderConfig, editor: str) -> str:
         danger=True,
         icon_svg=_DELETE_ICON,
     )
-    return f'<div class="models-actions">{editor}{delete_dialog}</div>'
+    return f'<div class="models-actions">{editor}{probe_form}{delete_dialog}</div>'
 
 
 def _render_models_section(
@@ -1157,7 +1159,8 @@ def _render_models_section(
                 'data-pending-immediate="1" data-pending-title="正在执行模型连通测试" '
                 f'data-pending-desc="正在向模型 {_esc(model.name or model.id)} 发起真实 API 探测请求并测量延迟，请稍候…">'
                 f'<input type="hidden" name="model_id" value="{_esc(model.id)}">'
-                '<button class="button button--quiet button--xs" type="submit">连通测试</button>'
+                '<button class="button button--quiet" type="submit" title="连通测试" '
+                f'aria-label="连通测试：{_esc(model.name or model.id)}">{_PROBE_ICON}</button>'
                 "</form>"
             )
             entry_details = (
@@ -1170,7 +1173,6 @@ def _render_models_section(
                 f'<div><dt>超时</dt><dd>{_esc(timeout_str)}</dd></div>'
                 f'<div><dt>采样温度</dt><dd>{_esc(temp_text or "默认")}</dd></div>'
                 f'<div><dt>状态</dt><dd><div class="models-badge-row">{"".join(status_badges)}</div></dd></div>'
-                f'<div><dt>操作</dt><dd>{probe_form}</dd></div>'
                 "</dl>"
             )
             summary = (
@@ -1178,7 +1180,7 @@ def _render_models_section(
                 f'<code>{_esc(model.model_name)}</code> {"".join(status_badges)}</span>'
             )
             model_key = f"model-{quote(model.id, safe='')}"
-            actions = _entry_actions(model, editor_html if model is editing_model else "")
+            actions = _entry_actions(model, editor_html if model is editing_model else "", probe_form)
             rows.append(f'<li>{compact_item(summary, entry_details, key=model_key)}{actions}</li>')
         list_html = f'<ul class="models-entry-list">{"".join(rows)}</ul>'
 

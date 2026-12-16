@@ -254,7 +254,7 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertEqual(emb_opts, {"m_bge_emb"})
 
         # Per-model actions & protocol badges
-        self.assertIn("连通测试", html_out)
+        self.assertIn('aria-label="连通测试：DeepSeek V3.2 主对话"', html_out)
         self.assertIn("确认删除", html_out)
         self.assertIn('href="/dashboard/admin/models?edit_model=m_ds_chat#model-editor"', html_out)
         self.assertIn('href="/dashboard/admin/models?edit_provider=prov_deepseek#provider-editor"', html_out)
