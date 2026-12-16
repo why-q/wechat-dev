@@ -1691,7 +1691,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "if(history.replaceState)history.replaceState(null,'',urls.pageUrl);"
     "syncLinks(targetFilter);"
-    "var hit=cache[urls.key];"
+    "var returningToLatest=(prevBefore||prevPage)&&!targetBefore&&!targetPage;"
+    "var hit=returningToLatest?null:cache[urls.key];"
     "if(hit){"
     "swapFragment(hit.html,targetFilter);"
     "if(Date.now()-hit.ts<15000)return;"
@@ -2363,6 +2364,20 @@ def _parse_positive_page(raw: str | None, *, maximum: int = 10000) -> int:
     except ValueError:
         return 1
     return max(1, min(parsed, maximum))
+
+
+def _parse_inbox_page(raw: str | None) -> tuple[int, int | None]:
+    # The page and anchor travel together through inbox navigation and polling.
+    raw_page, _, raw_seq = (raw or "").partition(":")
+    if raw_seq:
+        try:
+            through_seq = int(raw_seq)
+        except ValueError:
+            through_seq = 0
+        if 1 <= through_seq <= _MAX_SQLITE_INTEGER:
+            page = _parse_positive_page(raw_page)
+            return page, through_seq if page > 1 else None
+    return _parse_positive_page(raw), None
 
 
 def _current_path_from_request(request: Request, *, default: str = "/dashboard/librarian") -> str:
@@ -3568,7 +3583,7 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         "history-restore-details", "从备份导入恢复",
         '<div class="history-restore-box">'
         '<p class="history-restore-title">导入历史数据备份（支持 ZIP 备份包或 SQLite 文件）</p>'
-        '<p class="panel-note">上传由「下载历史备份」导出的 <code>.zip</code> 或单个 <code>.sqlite</code> 文件（上限 64 MB）。默认仅覆盖对话与分流业务历史及中继日志；账号、当前登录会话、运行日志与探活历史始终保留，且备份中未完成批次会自动归档，不会向读者重复发信。</p>'
+        '<p class="panel-note">上传历史备份 <code>.zip</code> 或单个 <code>.sqlite</code> 文件（上限 64 MB）。恢复会覆盖对话与分流历史，未包含的咨询图片将不再可用。只有包含中继日志的备份才会替换现有中继日志。账号、当前登录会话、运行日志与探活历史始终保留。未完成批次会自动归档，不会向读者重复发信。</p>'
         '<form class="history-restore-form" id="history-restore-form" method="post" '
         'action="/dashboard/admin/history/restore" enctype="multipart/form-data" '
         'data-pending-immediate="1" data-pending-title="正在导入并恢复历史备份" '
@@ -3578,7 +3593,7 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         "</label>"
         '<label class="confirm-label">'
         '<input type="checkbox" name="include_config" value="yes">'
-        " 同时恢复备份中的自动回复白名单、模板草稿与自学习词库（不覆盖账号与当前登录会话）"
+        " 同时恢复自动回复白名单及退出记录、模板草稿、内置模板修改、自学习词库、公告和已读状态（不覆盖账号与当前登录会话）"
         "</label>"
         '<label class="confirm-label">'
         '<input type="checkbox" name="restore_assets" value="yes">'
@@ -3779,7 +3794,10 @@ def _build_history_backup_zip(
             snapshot_fn = getattr(relay_store, "snapshot_bytes", None)
             if callable(snapshot_fn):
                 relay_bytes = snapshot_fn(max_bytes=MAX_BACKUP_RELAY_BYTES)
-            counts = store.export_sqlite_backup(sqlite_path)
+            with store._lock:
+                counts = store.export_sqlite_backup(sqlite_path)
+                media_epoch = store.maintenance_epoch
+                media_names = store.list_retained_media_storage_names() if include_media else ()
         if sqlite_path.stat().st_size > MAX_BACKUP_SQLITE_BYTES:
             raise ValueError("backup_too_large")
         includes_relay = relay_bytes is not None
@@ -3811,12 +3829,11 @@ def _build_history_backup_zip(
             if include_media:
                 media_store = getattr(store, "media_store", None)
                 if media_store is not None and hasattr(media_store, "read_bytes"):
-                    exists_fn = getattr(media_store, "exists", None)
                     central_dir_bytes = 22 + sum(
                         46 + len(info.filename.encode("utf-8")) + len(info.extra) + len(info.comment)
                         for info in zf.infolist()
                     )
-                    for storage_name in store.list_retained_media_storage_names():
+                    for storage_name in media_names:
                         if not is_safe_storage_name(storage_name):
                             continue
                         arcname = f"media/{storage_name}"
@@ -3832,17 +3849,13 @@ def _build_history_backup_zip(
                         remaining_zip_budget = max_zip_bytes - base_zip_bytes
                         remaining_media_budget = _MAX_BACKUP_MEDIA_TOTAL_BYTES - media_bytes_total
                         if remaining_zip_budget <= 0 or remaining_media_budget <= 0:
-                            if callable(exists_fn):
-                                if exists_fn(storage_name):
-                                    media_omitted_count += 1
-                            elif media_store.read_bytes(storage_name) is not None:
-                                media_omitted_count += 1
-                            continue
-                        raw = media_store.read_bytes(storage_name)
-                        if raw is None:
-                            continue
-                        if len(raw) > remaining_zip_budget or len(raw) > remaining_media_budget:
-                            media_omitted_count += 1
+                            break
+                        # A later restore may reuse storage names for different images.
+                        with store._lock:
+                            if store.maintenance_epoch != media_epoch:
+                                break
+                            raw = media_store.read_bytes(storage_name)
+                        if raw is None or len(raw) > min(remaining_zip_budget, remaining_media_budget):
                             continue
                         zf.writestr(
                             arcname,
@@ -3852,6 +3865,7 @@ def _build_history_backup_zip(
                         central_dir_bytes += 46 + arcname_len
                         media_count += 1
                         media_bytes_total += len(raw)
+                media_omitted_count = len(media_names) - media_count
 
             manifest = {
                 "exported_at_utc8": dt_utc8.strftime("%Y-%m-%d %H:%M:%S+08:00"),
@@ -4580,6 +4594,7 @@ def _librarian_dashboard(
     explicit_queue_pages: frozenset[str] = frozenset(),
     focus_case: int | None = None,
     inbox_page: int = 1,
+    inbox_through_seq: int | None = None,
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
@@ -4616,13 +4631,18 @@ def _librarian_dashboard(
         include_closed=show_closed, department=department, page_size=safe_page_size, **queue_pages,
     )
     queue_pages = {key: analytics[key] for key in _LIBRARIAN_QUEUE_PAGE_KEYS}
-    inbox_total = store.count_librarian_inbox(inbox_filter=resolved_filter)
+    if before is None and inbox_through_seq is None and view in ("all", "inbox"):
+        inbox_through_seq = store.max_librarian_inbox_seq()
+    inbox_total = store.count_librarian_inbox(
+        inbox_filter=resolved_filter, through_seq=inbox_through_seq if before is None else None,
+    )
     analytics["inbox_count"] = inbox_total
     inbox_html = (
         render_inbox(
             store,
             before=before,
             page=inbox_page,
+            through_seq=inbox_through_seq,
             page_size=safe_page_size,
             **queue_pages,
             can_reply=can_reply,
@@ -4936,7 +4956,7 @@ def _librarian_redirect_kwargs(
             key: _parse_positive_page(_pick(key), maximum=_MAX_SQLITE_INTEGER)
             for key in _LIBRARIAN_QUEUE_PAGE_KEYS
         },
-        "inbox_page": _parse_positive_page(_pick("inbox_page")),
+        "inbox_page": _parse_inbox_page(_pick("inbox_page"))[0],
     }
 
 
@@ -6693,13 +6713,14 @@ def create_dashboard_router(
                 parsed_focus = 0
             if 1 <= parsed_focus <= _MAX_SQLITE_INTEGER:
                 focus_case = parsed_focus
-        inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
+        inbox_page, inbox_through_seq = _parse_inbox_page(request.query_params.get("inbox_page"))
         result = request.query_params.get("result", "").strip().lower()
         ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
             request, principal, store
         )
         resp = _response(
-            _librarian_dashboard(
+            await asyncio.to_thread(
+                _librarian_dashboard,
                 pipeline,
                 store,
                 principal=principal,
@@ -6709,6 +6730,7 @@ def create_dashboard_router(
                 explicit_queue_pages=explicit_queue_pages,
                 focus_case=focus_case,
                 inbox_page=inbox_page,
+                inbox_through_seq=inbox_through_seq,
                 active_view=active_view,
                 show_closed=show_closed,
                 inbox_filter=inbox_filter,
@@ -6813,12 +6835,13 @@ def create_dashboard_router(
             key: _parse_positive_page(request.query_params.get(key), maximum=_MAX_SQLITE_INTEGER)
             for key in _LIBRARIAN_QUEUE_PAGE_KEYS
         }
-        inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
+        inbox_page, inbox_through_seq = _parse_inbox_page(request.query_params.get("inbox_page"))
         fragment = await asyncio.to_thread(
             render_inbox,
             store,
             before=before,
             page=inbox_page,
+            through_seq=inbox_through_seq,
             page_size=page_size,
             **queue_pages,
             can_reply=principal.has_permission(PERM_REPLY_READER),
@@ -6864,7 +6887,7 @@ def create_dashboard_router(
             key: _parse_positive_page(request.query_params.get(key), maximum=_MAX_SQLITE_INTEGER)
             for key in _LIBRARIAN_QUEUE_PAGE_KEYS
         }
-        inbox_page = _parse_positive_page(request.query_params.get("inbox_page"))
+        inbox_page, inbox_through_seq = _parse_inbox_page(request.query_params.get("inbox_page"))
         only = request.query_params.get("only", "").strip().lower()
 
         can_reply = principal.has_permission(PERM_REPLY_READER)
@@ -6919,6 +6942,7 @@ def create_dashboard_router(
                     store,
                     before=before,
                     page=inbox_page,
+                    through_seq=inbox_through_seq,
                     page_size=page_size,
                     **render_pages,
                     can_reply=can_reply,
@@ -7011,6 +7035,9 @@ def create_dashboard_router(
         case_id: int,
         background_tasks: BackgroundTasks,
     ) -> Response:
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        store = _store_from_request(request)
+        epoch = pipeline.staff_reply_epoch() if store is not None else None
         principal, error = await _auth(
             request,
             required_permission=PERM_REPLY_READER,
@@ -7022,8 +7049,6 @@ def create_dashboard_router(
         fields, image_uploads, parse_status = await _parse_librarian_reply_submission(request)
         if parse_status not in (200, 413):
             return _plain_error(400, "invalid form")
-        pipeline = getattr(request.app.state, "support_pipeline", None)
-        store = _store_from_request(request)
         if pipeline is None or store is None:
             return _plain_error(503, "dashboard data unavailable")
 
@@ -7065,12 +7090,16 @@ def create_dashboard_router(
                     return _reply_result("image-too-large")
                 return _reply_result("image-invalid")
 
+        if epoch is None:
+            return _reply_result("not-found")
         target = store.get_staff_case_target(case_id)
         if target is None:
             return _reply_result("not-found")
 
         needed_quota = (1 if has_text else 0) + len(image_uploads)
-        async with pipeline.reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+        async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted_epoch:
+            if admitted_epoch is None:
+                return _reply_result("not-found")
             target = store.get_staff_case_target(case_id)
             if target is None:
                 return _reply_result("not-found")
@@ -7436,6 +7465,9 @@ def create_dashboard_router(
         event_seq: int,
         background_tasks: BackgroundTasks,
     ) -> Response:
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        store = _store_from_request(request)
+        epoch = pipeline.staff_reply_epoch() if store is not None else None
         principal, error = await _auth(
             request,
             required_permission=PERM_REPLY_READER,
@@ -7447,8 +7479,6 @@ def create_dashboard_router(
         fields, image_uploads, parse_status = await _parse_librarian_reply_submission(request)
         if parse_status not in (200, 413):
             return _plain_error(400, "invalid form")
-        pipeline = getattr(request.app.state, "support_pipeline", None)
-        store = _store_from_request(request)
         if pipeline is None or store is None:
             return _plain_error(503, "dashboard data unavailable")
 
@@ -7490,12 +7520,16 @@ def create_dashboard_router(
                     return _reply_result("image-too-large")
                 return _reply_result("image-invalid")
 
+        if epoch is None:
+            return _reply_result("not-found")
         target = store.get_inbox_event_target(event_seq)
         if target is None:
             return _reply_result("not-found")
 
         needed_quota = (1 if has_text else 0) + len(image_uploads)
-        async with pipeline.reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+        async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted_epoch:
+            if admitted_epoch is None:
+                return _reply_result("not-found")
             target = store.get_inbox_event_target(event_seq)
             if target is None:
                 return _reply_result("not-found")
@@ -7574,6 +7608,9 @@ def create_dashboard_router(
         event_seq: int,
         reply_id: int,
     ) -> Response:
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        store = _store_from_request(request)
+        epoch = pipeline.staff_reply_epoch() if store is not None else None
         principal, error = await _auth(
             request,
             required_permission=PERM_REPLY_READER,
@@ -7585,8 +7622,6 @@ def create_dashboard_router(
         form = await _read_form(request, max_bytes=8192, max_fields=16)
         if form is None:
             return _plain_error(400, "invalid form")
-        pipeline = getattr(request.app.state, "support_pipeline", None)
-        store = _store_from_request(request)
         if pipeline is None or store is None:
             return _plain_error(503, "dashboard data unavailable")
 
@@ -7600,11 +7635,15 @@ def create_dashboard_router(
         ):
             return _redirect_librarian("invalid", **redir_kw)
 
+        if epoch is None:
+            return _redirect_librarian("not-found", **redir_kw)
         target = store.get_inbox_shadow_reply_target(event_seq, reply_id)
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
 
-        async with pipeline.reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+        async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted_epoch:
+            if admitted_epoch is None:
+                return _redirect_librarian("not-found", **redir_kw)
             fresh = store.get_inbox_shadow_reply_target(event_seq, reply_id)
             if fresh is None:
                 return _redirect_librarian("not-found", **redir_kw)
@@ -7926,6 +7965,9 @@ def create_dashboard_router(
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/to-feedback")
     async def convert_inbox_to_feedback(request: Request, event_seq: int) -> Response:
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        store = _store_from_request(request)
+        epoch = pipeline.staff_reply_epoch() if store is not None else None
         principal, error = await _auth(
             request,
             required_permission=PERM_CLOSE_CASE,
@@ -7937,8 +7979,7 @@ def create_dashboard_router(
         form = await _read_form(request, max_bytes=8192, max_fields=16)
         if form is None:
             return _plain_error(400, "invalid form")
-        store = _store_from_request(request)
-        if store is None:
+        if pipeline is None or store is None:
             return _plain_error(503, "dashboard data unavailable")
 
         redir_kw = _librarian_redirect_kwargs(form, request.query_params)
@@ -7948,11 +7989,20 @@ def create_dashboard_router(
         send_receipt = form.get("send_receipt", "").strip().lower() == "yes"
         if send_receipt and not principal.has_permission(PERM_REPLY_READER):
             return _plain_error(403, "reply permission required")
+        if send_receipt and epoch is None:
+            return _redirect_librarian("not-found", **redir_kw)
 
         target = store.get_inbox_event_target(event_seq)
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
-        async with request.app.state.support_pipeline.reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+        reader = (target["account_id"], target["reader_id"])
+        reply_context = (
+            pipeline.staff_reply_context(*reader, expected_epoch=epoch) if send_receipt
+            else pipeline.reader_reply_locks.acquire(*reader)
+        )
+        async with reply_context as admitted_epoch:
+            if send_receipt and admitted_epoch is None:
+                return _redirect_librarian("not-found", **redir_kw)
             converted = await asyncio.to_thread(
                 store.convert_inbound_event_to_feedback,
                 event_seq,
@@ -7964,9 +8014,6 @@ def create_dashboard_router(
                 return _redirect_librarian("inbox-already-feedback", **redir_kw)
             if not send_receipt:
                 return _redirect_librarian("inbox-to-feedback", **redir_kw)
-            pipeline = getattr(request.app.state, "support_pipeline", None)
-            if pipeline is None:
-                return _redirect_librarian("inbox-feedback-receipt-failed", **redir_kw)
             tpl_cat = _active_template_catalog(request, store)
             receipt_text = (
                 (tpl_cat.get_reply("feedback") if tpl_cat is not None else "")
@@ -8038,7 +8085,8 @@ def create_dashboard_router(
         if pipeline is None or store is None:
             return _plain_error(503, "dashboard data unavailable")
         return _response(
-            _admin_dashboard(
+            await asyncio.to_thread(
+                _admin_dashboard,
                 pipeline,
                 store,
                 principal=principal,
@@ -8306,40 +8354,60 @@ def create_dashboard_router(
                                     (prev_media_dir / name).write_bytes(raw)
 
                         restore_log = relay_bytes is not None and callable(restore_relay)
-                        can_roll_back_log = restore_log and callable(snapshot_relay)
-                        prev_relay = snapshot_relay(max_bytes=MAX_BACKUP_RELAY_BYTES) if can_roll_back_log else None
+                        restore_epoch = store.maintenance_epoch + 1
+                        stage_restore = getattr(relay_store, "stage_history_restore", None)
+                        publish_restore = getattr(relay_store, "publish_history_restore", None)
+                        mark_rollback = getattr(relay_store, "mark_history_restore_rollback", None)
+                        resolve_restore = getattr(relay_store, "restore_history_restore", None)
+                        finish_restore = getattr(relay_store, "finish_history_restore", None)
+                        staged_restore = restore_log
+                        if restore_log and not all(callable(method) for method in (
+                            stage_restore, publish_restore, mark_rollback, resolve_restore, finish_restore,
+                        )):
+                            raise RuntimeError("relay_history_restore_not_recoverable")
+                        if staged_restore:
+                            stage_restore(restore_epoch, relay_bytes)
 
-                        restored = store.restore_from_sqlite(
-                            sqlite_path, include_config=include_config, media_files=media_files,
-                            sync_media=True, media_stats=media_stats,
-                        )
                         relay_started = False
+                        sqlite_restored = False
                         try:
+                            restored = store.restore_from_sqlite(
+                                sqlite_path, include_config=include_config, media_files=media_files,
+                                sync_media=True, media_stats=media_stats,
+                            )
+                            sqlite_restored = True
                             if include_config and callable(reload_config):
                                 reload_config()
                             restored_log = 0
                             if restore_log:
                                 relay_started = True
-                                restored_log = int(restore_relay(relay_bytes) or 0)
-                            return restored, restored_log, _restore_assets()
+                                if staged_restore:
+                                    restored_log = int(publish_restore(restore_epoch) or 0)
+                                else:
+                                    restored_log = int(restore_relay(relay_bytes) or 0)
+                            assets_restored = _restore_assets()
+                            if staged_restore:
+                                finish_restore(restore_epoch)
+                            return restored, restored_log, assets_restored
                         except Exception:
                             try:
-                                if relay_started and can_roll_back_log:
-                                    if prev_relay is not None:
-                                        restore_relay(prev_relay)
-                                    else:
-                                        clear_relay = getattr(relay_store, "clear_all", None)
-                                        if callable(clear_relay):
-                                            clear_relay()
+                                if staged_restore:
+                                    committed_restore = sqlite_restored or store.maintenance_epoch >= restore_epoch
+                                    rollback_epoch = restore_epoch + 1 if committed_restore else restore_epoch
+                                    mark_rollback(restore_epoch, rollback_epoch)
                             finally:
-                                store.restore_from_sqlite(
-                                    prev_sqlite_path,
-                                    include_config=include_config,
-                                    media_files={p.name: p.read_bytes() for p in prev_media_dir.glob("*")},
-                                    sync_media=True,
-                                )
-                                if include_config and callable(reload_config):
-                                    reload_config()
+                                try:
+                                    store.restore_from_sqlite(
+                                        prev_sqlite_path,
+                                        include_config=include_config,
+                                        media_files={p.name: p.read_bytes() for p in prev_media_dir.glob("*")},
+                                        sync_media=True,
+                                    )
+                                finally:
+                                    if staged_restore:
+                                        resolve_restore(store.maintenance_epoch)
+                                    if include_config and callable(reload_config):
+                                        reload_config()
                             raise
 
                 run_maintenance = getattr(pipeline, "_run_history_maintenance", asyncio.to_thread)
@@ -12596,12 +12664,17 @@ def create_dashboard_router(
                 "invalid", status=filter_status, category=filter_cat, page=filter_page,
             )
 
-        deleted, _ = await asyncio.to_thread(
-            store.delete_staff_feedback,
-            feedback_id,
-            only_if_submitter=(None if principal.is_admin else principal.username),
-            only_if_open=(not principal.is_admin),
-        )
+        try:
+            deleted, _ = await asyncio.to_thread(
+                store.delete_staff_feedback,
+                feedback_id,
+                only_if_submitter=(None if principal.is_admin else principal.username),
+                only_if_open=(not principal.is_admin),
+            )
+        except OSError:
+            return _redirect_staff_feedback(
+                "storage-unavailable", status=filter_status, category=filter_cat, page=filter_page,
+            )
         if not deleted:
             return _redirect_staff_feedback(
                 "not-found", status=filter_status, category=filter_cat, page=filter_page,
@@ -12710,7 +12783,12 @@ def create_dashboard_router(
             return _redirect_staff_feedback(
                 "invalid", status=filter_status, category=filter_cat, page=filter_page,
             )
-        deleted, _ = await asyncio.to_thread(store.delete_staff_feedback, feedback_id)
+        try:
+            deleted, _ = await asyncio.to_thread(store.delete_staff_feedback, feedback_id)
+        except OSError:
+            return _redirect_staff_feedback(
+                "storage-unavailable", status=filter_status, category=filter_cat, page=filter_page,
+            )
         if not deleted:
             return _redirect_staff_feedback(
                 "not-found", status=filter_status, category=filter_cat, page=filter_page,

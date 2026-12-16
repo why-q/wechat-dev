@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ os.environ.setdefault("WECHAT_TOKEN", "test-only-token")
 import relay_receiver
 from support_backend.db import SupportStore
 from support_backend.decision_client import DecisionAnswer, DecisionClientError
+from support_backend.filters import classify_message
 from support_backend.knowledge import Tier2KnowledgeResponder, Tier2Result
 from support_backend.llm_client import ModelRouterError, UnifiedModelRouter
 from support_backend.model_config import (
@@ -37,6 +39,7 @@ from support_backend.runtime_logs import (
     detach_log_store,
     mask_reader_id,
 )
+from support_backend.schema import FlushOutcome
 
 
 async def _async_asgi_request(
@@ -213,6 +216,60 @@ def _build_two_candidate_router(
 
 
 class LogsInstrumentationFlowTests(unittest.TestCase):
+    def test_async_triage_log_does_not_block_loop_and_waits_for_write(self) -> None:
+        for cancellation_count in (0, 1, 2):
+            with self.subTest(cancellation_count=cancellation_count), tempfile.TemporaryDirectory() as tmpdir:
+                store = SupportStore(Path(tmpdir) / "support.db", merge_enabled=False, defer_case_routing_to_triage=True)
+                try:
+                    question = "开馆时间"
+                    incoming = store.ingest_event(
+                        {"to_user": "gh_lib", "from_user": "test-reader", "msg_type": "text", "content": question},
+                        classify_message("text", question),
+                    )
+                    self.assertIsNotNone(incoming.batch)
+                    outcome = FlushOutcome(
+                        batch=incoming.batch, event_seqs=(incoming.seq,), route_stage="ready_for_triage",
+                    )
+                    responder = SupportResponder(store=store, preset_catalog=_sample_catalog())
+
+                    async def run() -> None:
+                        loop = asyncio.get_running_loop()
+                        writing = asyncio.Event()
+                        allow_write = Event()
+                        loop_blocked = Event()
+                        record_system_log = store.record_system_log
+
+                        def pause_write(**entry):
+                            if entry["event"] == "tier1a.exact_alias":
+                                loop.call_soon_threadsafe(writing.set)
+                                if not allow_write.wait(timeout=1.0):
+                                    loop_blocked.set()
+                            return record_system_log(**entry)
+
+                        with patch.object(store, "record_system_log", side_effect=pause_write):
+                            triage = asyncio.create_task(responder.triage(outcome))
+                            try:
+                                await asyncio.wait_for(writing.wait(), timeout=2.0)
+                                self.assertFalse(loop_blocked.is_set(), "log write blocked the event loop")
+                                for _ in range(cancellation_count):
+                                    triage.cancel()
+                                    await asyncio.sleep(0)
+                                self.assertFalse(triage.done(), "triage finished before its log write")
+                            finally:
+                                allow_write.set()
+                            if cancellation_count:
+                                with self.assertRaises(asyncio.CancelledError):
+                                    await triage
+                            else:
+                                self.assertEqual((await triage).stage_path, "exact_alias")
+
+                        logs = store.query_system_logs(batch_id=outcome.batch.batch_id, order="asc")["items"]
+                        self.assertEqual([log.event for log in logs], ["triage.start", "tier1a.exact_alias"])
+
+                    asyncio.run(run())
+                finally:
+                    store.close()
+
     def test_end_to_end_flows_tier1a_tier2_and_staff_fallback_with_privacy_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

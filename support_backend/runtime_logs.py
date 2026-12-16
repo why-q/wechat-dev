@@ -11,8 +11,9 @@ Provides:
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
@@ -674,6 +675,22 @@ def uninstall_stdlib_log_handler(
 ) -> None:
     with _HANDLER_LOCK:
         uninstall_stdlib_log_handler_locked(logger_names)
+
+
+async def write_log_async(write: Callable[..., Any], /, *args: Any, **kwargs: Any) -> None:
+    """Run a log write without blocking the event loop or cancelling the write."""
+    writer = asyncio.create_task(asyncio.to_thread(write, *args, **kwargs))
+    try:
+        await asyncio.shield(writer)
+    except asyncio.CancelledError:
+        # Shutdown can cancel a task that is already draining this log write.
+        while not writer.done():
+            try:
+                await asyncio.shield(writer)
+            except asyncio.CancelledError:
+                continue
+        writer.result()
+        raise
 
 
 def emit_log(

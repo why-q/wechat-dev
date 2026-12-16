@@ -544,7 +544,7 @@ NOTICE_TOAST_SCRIPT: Final[str] = (
     "if(a.parentNode)a.parentNode.removeChild(a);"
     "setTimeout(function(){try{window.URL.revokeObjectURL(url);}catch(e){}},5000);"
     "if(pack.omitted>0){"
-    "enqueueResult('warn','备份已下载（部分图片已略过）','备份文件（'+pack.fname+'）已生成并开始下载，但受 64 MB 打包上限约束，已自动略过 '+pack.omitted+' 张本地图片附件；执行清空历史前请先确认是否需要单独留存。',[]);"
+    "enqueueResult('warn','备份已下载（部分图片已略过）','备份文件（'+pack.fname+'）中有 '+pack.omitted+' 张图片未打包，可能因超过 64 MB 上限、文件不可读或备份期间历史发生变更。清空历史前请核对并另行留存。',[]);"
     "}else{"
     "enqueueResult('success','备份已打包并开始下载','备份文件（'+pack.fname+'）已生成，浏览器已自动开始下载。',[]);"
     "}"

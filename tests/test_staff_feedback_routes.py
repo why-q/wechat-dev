@@ -7,6 +7,7 @@ import base64
 from contextlib import closing
 from html import unescape
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -486,6 +487,52 @@ class StaffFeedbackRoutesTests(unittest.TestCase):
         self.assertEqual(adm_del.status_code, 303)
         self.assertIn("result=deleted", adm_del.headers.get("location", ""))
         self.assertIsNone(self.store.get_staff_feedback(bob_fid))
+
+    def test_delete_routes_retry_after_partial_attachment_cleanup(self) -> None:
+        media_dir = self.db_path.parent / "staff-feedback-media"
+        media_dir.mkdir()
+        unrelated = media_dir / ("f" * 32 + ".txt")
+        unrelated.write_bytes(b"unrelated")
+        upload_body, upload_type = _build_multipart(
+            [("category", "bug"), ("title", "删除重试"), ("content", "两个截图")],
+            [("attachments", name, "image/png", _PNG_1X1) for name in ("one.png", "two.png")],
+        )
+        unlink = os.unlink
+        for prefix, headers, success in (
+            ("/dashboard/admin/staff-feedback", self.admin_headers, "deleted"),
+            ("/dashboard/staff-feedback", self.alice_headers, "withdrawn"),
+        ):
+            with self.subTest(route=prefix):
+                submitted = self.client.request(
+                    "POST", "/dashboard/staff-feedback/submit", body=upload_body,
+                    headers={**self.alice_headers, "content-type": upload_type, "accept": "application/json"},
+                )
+                self.assertEqual(submitted.status_code, 200)
+                fid = json.loads(submitted.text)["feedback_id"]
+                feedback = self.store.get_staff_feedback(fid)
+                first, blocked = feedback["attachments"]
+
+                def unlink_with_failure(path, *, dir_fd=None):
+                    if Path(path).name == blocked["storage_name"]:
+                        raise PermissionError("attachment unlink failed")
+                    return unlink(path, dir_fd=dir_fd)
+
+                target = f"{prefix}/{fid}/delete"
+                with mock.patch("support_backend.media.os.unlink", side_effect=unlink_with_failure):
+                    failed = self.client.request("POST", target, body=b"confirm=yes", headers=headers)
+                self.assertEqual(failed.status_code, 303)
+                self.assertIn("result=storage-unavailable", failed.headers["location"])
+                self.assertEqual(self.store.get_staff_feedback(fid)["attachments"], [first, blocked])
+                self.assertFalse((media_dir / first["storage_name"]).exists())
+                self.assertEqual((media_dir / blocked["storage_name"]).read_bytes(), _PNG_1X1)
+
+                retried = self.client.request("POST", target, body=b"confirm=yes", headers=headers)
+                self.assertEqual(retried.status_code, 303)
+                self.assertIn(f"result={success}", retried.headers["location"])
+                self.assertIsNone(self.store.get_staff_feedback(fid))
+                self.assertIsNone(self.store.get_staff_feedback_attachment(blocked["attachment_id"]))
+                self.assertFalse((media_dir / blocked["storage_name"]).exists())
+                self.assertEqual(unrelated.read_bytes(), b"unrelated")
 
     def _seed_feedback(
         self,

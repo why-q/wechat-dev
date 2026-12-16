@@ -658,6 +658,7 @@ class RelayEventStore:
 
     def __init__(
         self, log_path: Path, *, max_recent: int = _MAX_RECENT_EVENTS, recover_epoch: int | None = None,
+        restore_epoch: int | None = None,
     ) -> None:
         self.log_path = log_path
         self._index_path = log_path.with_name(f".{log_path.name}.sqlite3")
@@ -701,6 +702,8 @@ class RelayEventStore:
             # Refreshing against the temporary empty log would discard unimported callbacks.
             if recover_epoch is not None:
                 self.restore_history_clear(recover_epoch)
+            if restore_epoch is not None:
+                self.restore_history_restore(restore_epoch)
             if not self._refresh_index(index):
                 self._load_recent(index)
 
@@ -1030,6 +1033,197 @@ class RelayEventStore:
         self._fsync_log_parent()
         self._refresh_index(index)
 
+    def _history_restore_paths(self) -> tuple[Path, Path, Path]:
+        stem = f".{self.log_path.name}.history-restore"
+        return (
+            self.log_path.with_name(f"{stem}.json"),
+            self.log_path.with_name(f"{stem}.target"),
+            self.log_path.with_name(f"{stem}.previous"),
+        )
+
+    @staticmethod
+    def _normalized_restore_text(raw_bytes: bytes) -> tuple[str, int]:
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("invalid_relay_log_encoding") from exc
+        lines: list[str] = []
+        for line in text.split("\n"):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                item = json.loads(stripped)
+            except ValueError as exc:
+                raise ValueError("invalid_relay_log_json") from exc
+            if not isinstance(item, dict):
+                raise ValueError("invalid_relay_log_json")
+            lines.append(stripped + "\n")
+        return "".join(lines), len(lines)
+
+    @staticmethod
+    def _write_restore_manifest(
+        path: Path, epoch: int, state: str, previous_exists: bool, rollback_epoch: int = 0
+    ) -> None:
+        _atomic_write_text(
+            path,
+            json.dumps(
+                {
+                    "epoch": epoch, "state": state,
+                    "previous_exists": previous_exists, "rollback_epoch": rollback_epoch,
+                },
+                separators=(",", ":"),
+            ),
+            mode=0o600,
+            dir_mode=0o700,
+        )
+
+    def _read_restore_manifest(self, path: Path) -> dict[str, Any] | None:
+        if path.is_symlink():
+            raise OSError("invalid_relay_history_restore_manifest")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("invalid_relay_history_restore_manifest")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            raise OSError("invalid_relay_history_restore_manifest") from exc
+        if (
+            not isinstance(data, dict)
+            or type(data.get("epoch")) is not int
+            or data["epoch"] < 1
+            or data.get("state") not in {"commit", "rollback", "done"}
+            or type(data.get("previous_exists")) is not bool
+            or type(data.get("rollback_epoch", 0)) is not int
+        ):
+            raise OSError("invalid_relay_history_restore_manifest")
+        return data
+
+    @staticmethod
+    def _read_restore_stage(path: Path) -> str:
+        if path.is_symlink():
+            raise OSError("invalid_relay_history_restore_stage")
+        try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            raise OSError("missing_relay_history_restore_stage") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("invalid_relay_history_restore_stage")
+        try:
+            return path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise OSError("invalid_relay_history_restore_stage") from exc
+
+    def _cleanup_history_restore(self, paths: tuple[Path, Path, Path]) -> None:
+        manifest, target, previous = paths
+        for path in (target, previous, manifest):
+            if path.is_symlink():
+                raise OSError("invalid_relay_history_restore_stage")
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("invalid_relay_history_restore_stage")
+            path.unlink()
+        self._fsync_log_parent()
+
+    def stage_history_restore(self, epoch: int, raw_bytes: bytes) -> int:
+        """Durably stage both relay generations before the matching SQLite restore commits."""
+        if type(epoch) is not int or epoch < 1:
+            raise ValueError("invalid_history_restore_epoch")
+        target_text, count = self._normalized_restore_text(raw_bytes)
+        paths = self._history_restore_paths()
+        manifest, target, previous = paths
+        with self._lock:
+            if self._read_restore_manifest(manifest) is not None:
+                raise FileExistsError("history_restore_stage_exists")
+            self._cleanup_history_restore(paths)
+            old_bytes = self.snapshot_bytes()
+            previous_exists = old_bytes is not None
+            try:
+                _atomic_write_text(target, target_text, mode=0o600, dir_mode=0o700)
+                if old_bytes is not None:
+                    _atomic_write_text(previous, old_bytes.decode("utf-8"), mode=0o600, dir_mode=0o700)
+                self._write_restore_manifest(manifest, epoch, "commit", previous_exists)
+                self._fsync_log_parent()
+            except BaseException:
+                self._cleanup_history_restore(paths)
+                raise
+        return count
+
+    def publish_history_restore(self, epoch: int) -> int:
+        """Publish staged relay bytes while keeping the journal available for restart retries."""
+        paths = self._history_restore_paths()
+        with self._lock, closing(self._open_index()) as index:
+            data = self._read_restore_manifest(paths[0])
+            if data is None or data["epoch"] != epoch or data["state"] != "commit":
+                raise RuntimeError("history_restore_stage_mismatch")
+            text = self._read_restore_stage(paths[1])
+            self._replace_log(index, text, discard_pending=True)
+            return text.count("\n")
+
+    def mark_history_restore_rollback(self, epoch: int, rollback_epoch: int) -> None:
+        paths = self._history_restore_paths()
+        with self._lock:
+            data = self._read_restore_manifest(paths[0])
+            if data is None or data["epoch"] != epoch:
+                raise RuntimeError("history_restore_stage_mismatch")
+            self._write_restore_manifest(
+                paths[0], epoch, "rollback", data["previous_exists"], rollback_epoch
+            )
+            self._fsync_log_parent()
+
+    def finish_history_restore(self, epoch: int) -> None:
+        paths = self._history_restore_paths()
+        with self._lock:
+            data = self._read_restore_manifest(paths[0])
+            if data is None or data["epoch"] != epoch:
+                raise RuntimeError("history_restore_stage_mismatch")
+            self._write_restore_manifest(
+                paths[0], epoch, "done", data["previous_exists"], data.get("rollback_epoch", 0)
+            )
+            self._fsync_log_parent()
+            try:
+                self._cleanup_history_restore(paths)
+            except OSError:
+                # A completed generation is durable; startup can safely remove leftover staged bytes.
+                pass
+
+    def restore_history_restore(self, committed_epoch: int) -> None:
+        """Resolve an interrupted staged restore against SQLite's committed history generation."""
+        paths = self._history_restore_paths()
+        with self._lock, closing(self._open_index()) as index:
+            data = self._read_restore_manifest(paths[0])
+            if data is None:
+                self._cleanup_history_restore(paths)
+                return
+            epoch = data["epoch"]
+            state = data["state"]
+            if state == "done":
+                self._cleanup_history_restore(paths)
+                return
+            if state == "rollback" and committed_epoch >= data.get("rollback_epoch", epoch + 1):
+                if data["previous_exists"]:
+                    text = self._read_restore_stage(paths[2])
+                    self._replace_log(index, text, discard_pending=True)
+                else:
+                    self._replace_log(index, "", discard_pending=True)
+            elif committed_epoch == epoch:
+                text = self._read_restore_stage(paths[1])
+                self._replace_log(index, text, discard_pending=True)
+            elif committed_epoch >= epoch:
+                # A newer committed generation supersedes this stale restore journal.
+                pass
+            self._write_restore_manifest(
+                paths[0], epoch, "done", data["previous_exists"], data.get("rollback_epoch", 0)
+            )
+            self._fsync_log_parent()
+            self._cleanup_history_restore(paths)
+
     def _history_clear_path(self, epoch: int) -> Path:
         if type(epoch) is not int or epoch < 1:
             raise ValueError("invalid_history_clear_epoch")
@@ -1127,27 +1321,11 @@ class RelayEventStore:
 
     def restore_bytes(self, raw_bytes: bytes) -> int:
         """Replace the relay log with archived history without queueing it for import."""
-        try:
-            text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError("invalid_relay_log_encoding") from exc
-        restored_lines: list[str] = []
-        for line in text.split("\n"):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                item = json.loads(stripped)
-            except ValueError as exc:
-                raise ValueError("invalid_relay_log_json") from exc
-            if not isinstance(item, dict):
-                raise ValueError("invalid_relay_log_json")
-            restored_lines.append(stripped + "\n")
-
+        text, count = self._normalized_restore_text(raw_bytes)
         with self._lock, closing(self._open_index()) as index:
             self._refresh_index(index)
-            self._replace_log(index, "".join(restored_lines), discard_pending=True)
-            return len(restored_lines)
+            self._replace_log(index, text, discard_pending=True)
+            return count
 
 
 def _effective_ingest_token() -> str:
@@ -1380,7 +1558,10 @@ async def _lifespan(application: FastAPI):
         # Only the next generation can have been staged without a committed SQLite clear.
         recover_epoch = support_store.maintenance_epoch + 1
         await asyncio.to_thread(media_store.restore_history_clear, recover_epoch)
-        relay_store = await asyncio.to_thread(RelayEventStore, _LOG_PATH, recover_epoch=recover_epoch)
+        relay_store = await asyncio.to_thread(
+            RelayEventStore, _LOG_PATH, recover_epoch=recover_epoch,
+            restore_epoch=support_store.maintenance_epoch,
+        )
         application.state.relay_store = relay_store
         attach_log_store(support_store)
         install_stdlib_log_handler()

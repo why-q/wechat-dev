@@ -61,6 +61,7 @@ from .runtime_logs import (
     log_info,
     log_warning,
     mask_reader_id,
+    write_log_async,
 )
 from .templates import TemplateCatalog
 from .shared import MAX_CUSTOMER_MESSAGE_BYTES, truncate_utf8
@@ -606,7 +607,8 @@ class SupportResponder:
         batch_id = outcome.batch.batch_id
         source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
         if outcome.route_stage == "staff_case_appended":
-            log_debug(
+            await write_log_async(
+                log_debug,
                 "responder",
                 "triage.skipped_appended",
                 f"批次 #{batch_id} 已直追工单 #{outcome.staff_case_id}，跳过智能分诊",
@@ -648,7 +650,8 @@ class SupportResponder:
         with self._preset_lock:
             preset_catalog = self.preset_catalog
 
-        log_debug(
+        await write_log_async(
+            log_debug,
             "responder",
             "triage.start",
             f"开始分诊批次 #{batch_id}（text_len={len(merged_text)}，clarified={clarified_already}）",
@@ -668,7 +671,8 @@ class SupportResponder:
         # Tier 1a: Exact symmetric alias match against `1.` presets.
         exact_hit = preset_catalog.match_exact(merged_text)
         if exact_hit is not None:
-            log_info(
+            await write_log_async(
+                log_info,
                 "tier1",
                 "tier1a.exact_alias",
                 f"Tier 1a 精确别名命中固定答案：{exact_hit.preset_id}",
@@ -693,7 +697,8 @@ class SupportResponder:
                 consume_clarification=clarified_already,
             )
 
-        log_debug(
+        await write_log_async(
+            log_debug,
             "tier1",
             "tier1a.alias_miss",
             f"Tier 1a 精确别名未命中（batch #{batch_id}）",
@@ -709,7 +714,7 @@ class SupportResponder:
         learned_hit, learned_stage = learned_matcher.match_tier1(merged_text)
         onsite_hit = learned_hit is not None and learned_hit.target_kind == "onsite"
         if learned_hit is not None and not onsite_hit:
-            learned_plan = self._build_learned_hit_plan(
+            learned_plan = await self._build_learned_hit_plan(
                 learned_hit=learned_hit,
                 learned_stage=learned_stage,
                 preset_catalog=preset_catalog,
@@ -734,7 +739,8 @@ class SupportResponder:
                 closed_window_seconds=self.closed_reopen_window_seconds,
             )
         if active_case is not None:
-            log_debug(
+            await write_log_async(
+                log_debug,
                 "case",
                 "case.context_loaded",
                 f"加载关联工单上下文（case #{int(active_case['case_id'])}，status={active_case.get('status') or '-'}）",
@@ -756,7 +762,8 @@ class SupportResponder:
         # A pending conversation needs a relation decision, even for an approved exact phrase.
         if (onsite_hit and not active_case and not clarified_already and not new_topic
                 and outcome.batch.message_count == 1):
-            log_info(
+            await write_log_async(
+                log_info,
                 "tier1", "tier1a.learned_exact", f"现场处置精确词 #{learned_hit.rule_id} 命中",
                 flow_stage="自学习精确词 → 现场处置", seq=source_seq, batch_id=batch_id,
                 detail={"rule_id": learned_hit.rule_id, "target_kind": "onsite"}, store=self.store,
@@ -856,7 +863,8 @@ class SupportResponder:
                     dest = decision_route
 
                 active_case_id_opt = int(active_case["case_id"]) if active_case is not None else None
-                log_info(
+                await write_log_async(
+                    log_info,
                     "tier1",
                     "tier1b.decided",
                     f"Tier 1b 决策完成：route={decision_route}，preset={decision_preset_id}，case_relation={case_relation or '-'}",
@@ -875,7 +883,8 @@ class SupportResponder:
                     },
                     store=self.store,
                 )
-                log_debug(
+                await write_log_async(
+                    log_debug,
                     "tier1",
                     "tier1b.detail",
                     f"Tier 1b 决策详情（batch #{batch_id}）",
@@ -901,7 +910,8 @@ class SupportResponder:
             except DecisionClientError as exc:
                 decision_route = "timeout" if exc.reason_code == "timeout" else "error"
                 decision_error_code = exc.reason_code or decision_route
-                log_warning(
+                await write_log_async(
+                    log_warning,
                     "tier1",
                     "tier1b.degraded",
                     f"Tier 1b 决策异常（{exc.reason_code}），降级至 Tier 2",
@@ -912,7 +922,8 @@ class SupportResponder:
                     store=self.store,
                     also_stdlib=False,
                 )
-                _LOGGER.warning(
+                await write_log_async(
+                    _LOGGER.warning,
                     "Decision router failed, degrading to Tier 2: batch_id=%d reason=%s",
                     batch_id,
                     exc.reason_code,
@@ -921,7 +932,8 @@ class SupportResponder:
             except Exception as exc:
                 decision_route = "error"
                 decision_error_code = type(exc).__name__
-                log_error(
+                await write_log_async(
+                    log_error,
                     "tier1",
                     "tier1b.unexpected_error",
                     f"Tier 1b 决策发生未预期崩溃（{type(exc).__name__}），降级至 Tier 2",
@@ -932,7 +944,8 @@ class SupportResponder:
                     store=self.store,
                     also_stdlib=False,
                 )
-                _LOGGER.warning(
+                await write_log_async(
+                    _LOGGER.warning,
                     "Decision router unexpected failure, degrading to Tier 2: batch_id=%d reason=%s",
                     batch_id,
                     type(exc).__name__,
@@ -950,7 +963,8 @@ class SupportResponder:
 
         if decision_route == "emergency":
             if not self._route_conf_ok(route_confidence, self.route_emergency_min_confidence, decision_protocol):
-                log_warning(
+                await write_log_async(
+                    log_warning,
                     "responder",
                     "tier1b.low_confidence_degraded",
                     f"Tier 1b 紧急路由置信度未通过门控（{route_confidence!r}），降级普通人工待办（batch #{batch_id}）",
@@ -979,7 +993,8 @@ class SupportResponder:
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
                 )
-            log_info(
+            await write_log_async(
+                log_info,
                 "responder",
                 "triage.routed",
                 f"智能分诊判定紧急求助，准备建单并下发应急联系方式（batch #{batch_id}）",
@@ -1049,7 +1064,8 @@ class SupportResponder:
         if active_case is not None and case_relation:
             active_case_id = int(active_case["case_id"])
             if case_relation == "same_case_ack" and rel_conf_ok and active_status in ("open", "replied", "closed"):
-                log_info(
+                await write_log_async(
+                    log_info,
                     "responder",
                     "triage.routed",
                     f"读者致谢确认，准备检查工单 #{active_case_id} 是否可以结案",
@@ -1075,7 +1091,8 @@ class SupportResponder:
                     close_case_on_ack=(active_status in ("open", "replied")),
                 )
             if case_relation == "same_case_followup" and rel_conf_ok:
-                log_info(
+                await write_log_async(
+                    log_info,
                     "responder",
                     "triage.routed",
                     f"识别为原工单 #{active_case_id} 追问，继续提交馆员跟进",
@@ -1126,7 +1143,8 @@ class SupportResponder:
             )
             if is_same:
                 active_case_id = int(active_case["case_id"])
-                log_info(
+                await write_log_async(
+                    log_info,
                     "responder",
                     "triage.routed",
                     f"决策降级下保守规则命中原工单 #{active_case_id} 追问",
@@ -1160,7 +1178,8 @@ class SupportResponder:
                 allow_closed_case_reopen = False
 
         if decision_route == "staff_action":
-            log_info(
+            await write_log_async(
+                log_info,
                 "responder",
                 "triage.routed",
                 f"智能分诊判定需人工介入，转入馆员待办（batch #{batch_id}）",
@@ -1187,7 +1206,8 @@ class SupportResponder:
 
         if decision_route == "feedback":
             if self._route_conf_ok(route_confidence, self.route_feedback_min_confidence, decision_protocol):
-                log_info(
+                await write_log_async(
+                    log_info,
                     "responder",
                     "triage.routed",
                     f"智能分诊判定为读者意见反馈，准备登记并下发回执（batch #{batch_id}）",
@@ -1212,7 +1232,8 @@ class SupportResponder:
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
                 )
-            log_warning(
+            await write_log_async(
+                log_warning,
                 "responder",
                 "tier1b.low_confidence_degraded",
                 f"Tier 1b 意见反馈置信度未通过门控（{route_confidence!r}），降级 Tier 2（batch #{batch_id}）",
@@ -1230,7 +1251,8 @@ class SupportResponder:
 
         if decision_route == "greeting":
             if self._route_conf_ok(route_confidence, self.route_direct_min_confidence, decision_protocol):
-                log_info(
+                await write_log_async(
+                    log_info,
                     "responder",
                     "triage.routed",
                     f"智能分诊判定为读者问候，下发欢迎引导（batch #{batch_id}）",
@@ -1255,7 +1277,8 @@ class SupportResponder:
                     decision_has_active_case=(active_case is not None),
                     decision_protocol=decision_protocol,
                 )
-            log_warning(
+            await write_log_async(
+                log_warning,
                 "responder",
                 "tier1b.low_confidence_degraded",
                 f"Tier 1b 问候路由置信度未通过门控（{route_confidence!r}），降级 Tier 2（batch #{batch_id}）",
@@ -1273,7 +1296,8 @@ class SupportResponder:
 
         if decision_route == "vague_complaint":
             if self._route_conf_ok(route_confidence, self.route_direct_min_confidence, decision_protocol):
-                log_info(
+                await write_log_async(
+                    log_info,
                     "responder",
                     "triage.routed",
                     f"智能分诊判定为模糊抱怨，下发反馈引导模板（batch #{batch_id}）",
@@ -1298,7 +1322,8 @@ class SupportResponder:
                     decision_has_active_case=(active_case is not None),
                     decision_protocol=decision_protocol,
                 )
-            log_warning(
+            await write_log_async(
+                log_warning,
                 "responder",
                 "tier1b.low_confidence_degraded",
                 f"Tier 1b 模糊抱怨置信度未通过门控（{route_confidence!r}），降级 Tier 2（batch #{batch_id}）",
@@ -1316,7 +1341,8 @@ class SupportResponder:
 
         if decision_route == "unknown":
             if self._route_conf_ok(route_confidence, self.route_direct_min_confidence, decision_protocol):
-                log_info(
+                await write_log_async(
+                    log_info,
                     "responder",
                     "triage.routed",
                     f"智能分诊判定超出馆内咨询范围，下发引导模板（batch #{batch_id}）",
@@ -1341,7 +1367,8 @@ class SupportResponder:
                     decision_has_active_case=(active_case is not None),
                     decision_protocol=decision_protocol,
                 )
-            log_warning(
+            await write_log_async(
+                log_warning,
                 "responder",
                 "tier1b.low_confidence_degraded",
                 f"Tier 1b 超范围置信度未通过门控（{route_confidence!r}），降级 Tier 2（batch #{batch_id}）",
@@ -1359,7 +1386,8 @@ class SupportResponder:
 
         if decision_route == "clarify":
             if not self._route_conf_ok(route_confidence, self.route_clarify_min_confidence, decision_protocol):
-                log_warning(
+                await write_log_async(
+                    log_warning,
                     "responder",
                     "tier1b.low_confidence_degraded",
                     f"Tier 1b 澄清路由置信度未通过门控（{route_confidence!r}），降级人工待办（batch #{batch_id}）",
@@ -1389,7 +1417,8 @@ class SupportResponder:
                     decision_has_active_case=(active_case is not None),
                 )
             if clarified_already:
-                log_info(
+                await write_log_async(
+                    log_info,
                     "responder",
                     "triage.routed",
                     f"已达单轮澄清上限，升级转入馆员待办（batch #{batch_id}）",
@@ -1422,7 +1451,8 @@ class SupportResponder:
                     reopen_window_seconds=self.closed_reopen_window_seconds,
                 )
                 if recent_match is not None:
-                    log_info(
+                    await write_log_async(
+                        log_info,
                         "responder",
                         "triage.routed",
                         f"匹配近期已结案工单 #{recent_match[0]}，准备重开跟进",
@@ -1447,7 +1477,8 @@ class SupportResponder:
                         decision_has_active_case=(active_case is not None),
                     )
             clarify_q = await self._generate_clarify_question(combined_question)
-            log_info(
+            await write_log_async(
+                log_info,
                 "responder",
                 "triage.routed",
                 f"智能分诊发起单轮澄清引导（batch #{batch_id}）",
@@ -1478,7 +1509,8 @@ class SupportResponder:
             route_ok = self._route_conf_ok(route_confidence, self.route_preset_min_confidence, decision_protocol)
             confidence_ok = self._route_conf_ok(decision_confidence, self.preset_min_confidence, decision_protocol)
             if chosen_preset is not None and route_ok and confidence_ok:
-                log_info(
+                await write_log_async(
+                    log_info,
                     "responder",
                     "triage.routed",
                     f"Tier 1b 命中固定答案模板：{chosen_preset.preset_id}（batch #{batch_id}）",
@@ -1632,7 +1664,8 @@ class SupportResponder:
             cleaned = strip_model_urls(str(raw or ""))
             return cleaned[:120] if cleaned else default_clarify
         except Exception as exc:
-            log_warning(
+            await write_log_async(
+                log_warning,
                 "responder",
                 "clarify.fallback_default",
                 f"澄清提问生成失败（{type(exc).__name__}），回退默认话术",
@@ -1641,7 +1674,8 @@ class SupportResponder:
                 store=self.store,
                 also_stdlib=False,
             )
-            _LOGGER.warning(
+            await write_log_async(
+                _LOGGER.warning,
                 "Clarify question generation failed: reason=%s",
                 type(exc).__name__,
                 extra={"_runtime_log_recorded": True},
@@ -1689,7 +1723,8 @@ class SupportResponder:
             "decision_duration_ms": decision_duration_ms,
             "allow_closed_case_reopen": allow_closed_case_reopen,
         }
-        log_debug(
+        await write_log_async(
+            log_debug,
             "tier2",
             "tier2.start",
             f"进入 Tier 2 RAG 检索阶段（batch #{batch_id}）",
@@ -1704,7 +1739,8 @@ class SupportResponder:
             store=self.store,
         )
         if self.knowledge_responder is None:
-            log_warning(
+            await write_log_async(
+                log_warning,
                 "tier2",
                 "tier2.unavailable",
                 f"Tier 2 知识库未就绪（batch #{batch_id}），降级人工兜底",
@@ -1730,7 +1766,8 @@ class SupportResponder:
         except Exception as exc:
             if isinstance(exc, KnowledgeError):
                 tier2_error_code = exc.full_code
-                log_warning(
+                await write_log_async(
+                    log_warning,
                     "tier2",
                     "tier2.failed",
                     f"Tier 2 RAG 失败（code={exc.full_code}），降级人工兜底",
@@ -1745,7 +1782,8 @@ class SupportResponder:
                     store=self.store,
                     also_stdlib=False,
                 )
-                _LOGGER.warning(
+                await write_log_async(
+                    _LOGGER.warning,
                     "Tier 2 RAG failed: batch_id=%d code=%s",
                     batch_id,
                     exc.full_code,
@@ -1753,7 +1791,8 @@ class SupportResponder:
                 )
             else:
                 tier2_error_code = type(exc).__name__
-                log_error(
+                await write_log_async(
+                    log_error,
                     "tier2",
                     "tier2.unexpected_error",
                     f"Tier 2 RAG 发生未预期崩溃（{type(exc).__name__}），降级人工兜底",
@@ -1764,7 +1803,8 @@ class SupportResponder:
                     store=self.store,
                     also_stdlib=False,
                 )
-                _LOGGER.warning(
+                await write_log_async(
+                    _LOGGER.warning,
                     "Tier 2 RAG unexpected error: batch_id=%d reason=%s",
                     batch_id,
                     type(exc).__name__,
@@ -1778,7 +1818,8 @@ class SupportResponder:
             )
 
         if result.outcome == "emergency":
-            log_warning(
+            await write_log_async(
+                log_warning,
                 "tier2",
                 "tier2.emergency",
                 f"Tier 2 RAG 识别为突发紧急求助，下发急救热线并创建紧急待办（batch #{batch_id}）",
@@ -1808,7 +1849,8 @@ class SupportResponder:
 
         if result.outcome == "answered":
             stage = "tier2_long" if result.is_long_formatted else "tier2_short"
-            log_info(
+            await write_log_async(
+                log_info,
                 "tier2",
                 "tier2.completed",
                 f"Tier 2 RAG 检索答复完成（stage={stage}）",
@@ -1842,7 +1884,8 @@ class SupportResponder:
             )
 
         if result.outcome == "need_clarify" and allow_clarify and result.clarify_question:
-            log_info(
+            await write_log_async(
+                log_info,
                 "tier2",
                 "tier2.completed",
                 "Tier 2 RAG 判定需补充细节，发起澄清提问",
@@ -1872,7 +1915,8 @@ class SupportResponder:
             )
 
         if result.outcome == "staff_action":
-            log_info(
+            await write_log_async(
+                log_info,
                 "tier2",
                 "tier2.completed",
                 "Tier 2 RAG 判定需人工核实，升级馆员待办",
@@ -1893,7 +1937,8 @@ class SupportResponder:
                 **fallback_kwargs,
             )
 
-        log_info(
+        await write_log_async(
+            log_info,
             "tier2",
             "tier2.completed",
             f"Tier 2 RAG 无足够依据（outcome={result.outcome}），降级人工待办",
@@ -1937,7 +1982,8 @@ class SupportResponder:
             if outcome.route_stage != "ready_for_triage":
                 return
             merged_text = (outcome.batch.merged_text or "").strip()
-            log_warning(
+            await write_log_async(
+                log_warning,
                 "responder",
                 "triage.plan_missing",
                 f"提交阶段缺失分诊计划（batch #{outcome.batch.batch_id}），自动降级人工兜底",
@@ -1947,7 +1993,8 @@ class SupportResponder:
                 store=self.store,
                 also_stdlib=False,
             )
-            _LOGGER.warning(
+            await write_log_async(
+                _LOGGER.warning,
                 "Support triage plan missing on commit, escalating to staff fallback: batch_id=%d",
                 outcome.batch.batch_id,
                 extra={"_runtime_log_recorded": True},
@@ -2025,7 +2072,8 @@ class SupportResponder:
             ack_close_skipped = closed_case is None
             created_case_id = closed_case.case_id if closed_case is not None else plan.target_staff_case_id
             if closed_case is not None:
-                log_info(
+                await write_log_async(
+                    log_info,
                     "case",
                     "case.transition",
                     f"工单 #{created_case_id} 因读者确认致谢自动结案",
@@ -2046,7 +2094,8 @@ class SupportResponder:
             )
             created_case_id = appended_case.case_id if appended_case is not None else plan.target_staff_case_id
             reopened_existing = bool(plan.reply_text)
-            log_info(
+            await write_log_async(
+                log_info,
                 "case",
                 "case.transition",
                 f"工单 #{created_case_id} 已{'重开并' if reopened_existing else ''}追加读者追问",
@@ -2094,7 +2143,8 @@ class SupportResponder:
             if reopened is not None:
                 created_case_id = reopened.case_id
                 reopened_existing = True
-                log_info(
+                await write_log_async(
+                    log_info,
                     "case",
                     "case.transition",
                     f"匹配近期已结案工单 #{created_case_id} 并重开跟进",
@@ -2122,7 +2172,8 @@ class SupportResponder:
                     case_kind=plan.staff_case_kind,
                 )
                 created_case_id = case.case_id
-                log_info(
+                await write_log_async(
+                    log_info,
                     "case",
                     "case.transition",
                     f"创建人工工单 #{created_case_id}（kind={plan.staff_case_kind}）",
@@ -2153,7 +2204,8 @@ class SupportResponder:
                 event_seq=source_event_seq,
                 event_seqs=outcome.event_seqs,
             )
-            log_info(
+            await write_log_async(
+                log_info,
                 "responder",
                 "feedback.recorded",
                 f"智能分诊识别为意见反馈并登记（feedback #{created_feedback_id}）",
@@ -2255,9 +2307,13 @@ class SupportResponder:
             try:
                 await asyncio.to_thread(self._maybe_capture_learned_rule, outcome, plan, source_event_seq)
             except Exception as exc:
-                _LOGGER.debug("Learned rule capture skipped due to error: %s", type(exc).__name__)
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    await write_log_async(
+                        _LOGGER.debug, "Learned rule capture skipped due to error: %s", type(exc).__name__,
+                    )
 
-        log_debug(
+        await write_log_async(
+            log_debug,
             "responder",
             "triage.committed",
             f"分诊结果已提交落库（batch #{batch_id}，stage={stage_to_record}）",
@@ -2318,7 +2374,7 @@ class SupportResponder:
             and plan.stage_path in {"tier2_short", "tier2_long"}
             and reply_to_send
         ):
-            self._schedule_rag_preset_scan(
+            await self._schedule_rag_preset_scan(
                 question=plan.combined_question,
                 reply_text=reply_to_send,
                 source_event_seq=source_event_seq,
@@ -2331,7 +2387,7 @@ class SupportResponder:
             self._preset_scan_sem_loop = loop
         return self._preset_scan_sem
 
-    def _schedule_rag_preset_scan(
+    async def _schedule_rag_preset_scan(
         self,
         *,
         question: str,
@@ -2350,10 +2406,12 @@ class SupportResponder:
         if stale:
             self._preset_scan_tasks.difference_update(stale)
         if len(self._preset_scan_tasks) >= _MAX_PENDING_PRESET_SCANS:
-            _LOGGER.debug(
-                "RAG preset scan skipped: pending queue full (%d)",
-                len(self._preset_scan_tasks),
-            )
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                await write_log_async(
+                    _LOGGER.debug,
+                    "RAG preset scan skipped: pending queue full (%d)",
+                    len(self._preset_scan_tasks),
+                )
             return
         with self._preset_lock:
             catalog = self.preset_catalog
@@ -2383,7 +2441,10 @@ class SupportResponder:
                 cancel_event.set()
                 raise
             except Exception as exc:
-                _LOGGER.debug("RAG preset scan skipped due to error: %s", type(exc).__name__)
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    await write_log_async(
+                        _LOGGER.debug, "RAG preset scan skipped due to error: %s", type(exc).__name__,
+                    )
 
         task = loop.create_task(_run_scan(), name="support-rag-preset-scan")
         self._preset_scan_tasks.add(task)
@@ -2424,7 +2485,7 @@ class SupportResponder:
             return make_preset_llm_fn(router)
         return None
 
-    def _build_learned_hit_plan(
+    async def _build_learned_hit_plan(
         self,
         *,
         learned_hit: Any,
@@ -2461,7 +2522,8 @@ class SupportResponder:
         else:
             return None
 
-        log_info(
+        await write_log_async(
+            log_info,
             "tier1",
             f"tier1a.{learned_stage}",
             f"自学习规则 #{learned_hit.rule_id} 命中分流：{kind}({learned_hit.target_id})",

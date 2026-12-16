@@ -319,6 +319,163 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
         self.assertGreater(deleted["inbound_events"], 0)
         self.assertEqual(sum(self.store.history_table_counts().values()), 0)
 
+    def test_staff_send_history_waits_for_multimodal_and_other_readers_can_send(self) -> None:
+        backup = self.root / "before-replies.sqlite"
+        self.store.export_sqlite_backup(backup)
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x00" * 16
+
+        async def run(action: str) -> None:
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = threading.Event()
+            maintenance_entered = asyncio.Event()
+            statuses_at_maintenance: list[str] = []
+
+            def send_text(reader: str, _content: str) -> dict[str, bool]:
+                if reader == "reader-a":
+                    loop.call_soon_threadsafe(started.set)
+                    if not release.wait(3):
+                        raise TimeoutError("test did not release send")
+                return {"ok": True}
+
+            pipeline = SupportPipeline(self.store, send_text_fn=send_text, send_image_fn=lambda *_: {"ok": True})
+            cancel_inflight = pipeline._cancel_inflight_tasks_locked
+
+            async def at_maintenance() -> None:
+                await cancel_inflight()
+                maintenance_entered.set()
+
+            operation_name = "clear_operational_history" if action == "clear" else "restore_from_sqlite"
+            operation = getattr(self.store, operation_name)
+
+            def observe_history(*args: Any, **kwargs: Any) -> dict[str, int]:
+                statuses_at_maintenance.extend(reply["status"] for reply in self.store.list_outbound_replies())
+                return operation(*args, **kwargs)
+
+            with (
+                patch.object(pipeline, "_cancel_inflight_tasks_locked", side_effect=at_maintenance),
+                patch.object(self.store, operation_name, side_effect=observe_history),
+            ):
+                first = asyncio.create_task(pipeline.deliver_staff_multimodal_reply(
+                    account_id="library", reader_id="reader-a", trigger_ref_id=None,
+                    text="first", images=[("reply.png", png)],
+                ))
+                maintenance = None
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    other = await asyncio.wait_for(pipeline.deliver_staff_reply(
+                        account_id="library", reader_id="reader-b", trigger_ref_id=None, content="parallel",
+                    ), 2)
+                    self.assertTrue(other["ok"], other)
+                    args = () if action == "clear" else (backup,)
+                    maintenance = asyncio.create_task(getattr(pipeline, operation_name)(*args))
+                    await asyncio.wait_for(maintenance_entered.wait(), 2)
+                    blocked = await pipeline.deliver_staff_reply(
+                        account_id="library", reader_id="reader-b", trigger_ref_id=None, content="during maintenance",
+                    )
+                    self.assertFalse(blocked["ok"], blocked)
+                finally:
+                    release.set()
+                    reply = await asyncio.wait_for(first, 2)
+                    if maintenance is not None:
+                        await asyncio.wait_for(maintenance, 2)
+            self.assertEqual(reply["sent_count"], 2)
+            self.assertEqual(statuses_at_maintenance, ["sent", "sent", "sent"])
+            self.assertEqual(self.store.list_outbound_replies(), [])
+
+        for action in ("clear", "restore"):
+            with self.subTest(action=action):
+                asyncio.run(run(action))
+
+    def test_staff_send_history_rejects_queued_reply_after_restore(self) -> None:
+        backup = self.root / "before-queued-reply.sqlite"
+        self.store.export_sqlite_backup(backup)
+        sends: list[str] = []
+
+        def send(_reader: str, content: str) -> dict[str, bool]:
+            sends.append(content)
+            return {"ok": True}
+
+        pipeline = SupportPipeline(self.store, send_text_fn=send)
+
+        async def run() -> None:
+            queued = asyncio.Event()
+
+            async def reply(content: str) -> dict[str, Any]:
+                queued.set()
+                return await pipeline.deliver_staff_reply(
+                    account_id="library", reader_id="reader-a", trigger_ref_id=None, content=content,
+                )
+
+            async with pipeline.reader_reply_locks.acquire("library", "reader-a"):
+                old = asyncio.create_task(reply("queued before restore"))
+                await asyncio.wait_for(queued.wait(), 2)
+                await pipeline.restore_from_sqlite(backup)
+            result = await asyncio.wait_for(old, 2)
+            self.assertEqual(result["errmsg"], "stale_reply_context")
+            self.assertTrue((await reply("started after restore"))["ok"])
+            self.assertEqual(sends, ["started after restore"])
+
+        asyncio.run(run())
+
+    def test_staff_send_history_waits_for_cancelled_shadow_transport(self) -> None:
+        async def run() -> None:
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = threading.Event()
+            maintenance_entered = asyncio.Event()
+            observed: list[tuple[str, bool]] = []
+
+            def send_text(_reader: str, content: str) -> dict[str, bool]:
+                if content == "draft":
+                    loop.call_soon_threadsafe(started.set)
+                    if not release.wait(3):
+                        raise TimeoutError("test did not release send")
+                return {"ok": True}
+
+            pipeline = SupportPipeline(self.store, send_text_fn=send_text)
+            draft = {"account_id": "library", "reader_id": "reader-a", "trigger_kind": "preset_exact", "content": "draft"}
+            reply_id = self.store.record_outbound_reply(
+                **draft, trigger_ref_id=None, delivery_mode="shadow", status="shadow",
+            )
+            operation = self.store.clear_operational_history
+            cancel_inflight = pipeline._cancel_inflight_tasks_locked
+
+            async def at_maintenance() -> None:
+                await cancel_inflight()
+                maintenance_entered.set()
+
+            def observe_history() -> dict[str, int]:
+                observed.append((self.store.list_outbound_replies()[0]["status"], release.is_set()))
+                return operation()
+
+            with (
+                patch.object(pipeline, "_cancel_inflight_tasks_locked", side_effect=at_maintenance),
+                patch.object(self.store, "clear_operational_history", side_effect=observe_history),
+            ):
+                staff = asyncio.create_task(pipeline.deliver_shadow_reply(**draft, reply_id=reply_id))
+                maintenance = None
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    staff.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await staff
+                    self.assertEqual(self.store.list_outbound_replies()[0]["status"], "unknown")
+                    maintenance = asyncio.create_task(pipeline.clear_operational_history())
+                    await asyncio.wait_for(maintenance_entered.wait(), 2)
+                    blocked = await pipeline.deliver_staff_reply(
+                        account_id="library", reader_id="reader-b", trigger_ref_id=None, content="during maintenance",
+                    )
+                    self.assertFalse(blocked["ok"], blocked)
+                finally:
+                    release.set()
+                    if maintenance is not None:
+                        await asyncio.wait_for(maintenance, 2)
+            self.assertEqual(observed, [("unknown", True)])
+            self.assertEqual(self.store.list_outbound_replies(), [])
+
+        asyncio.run(run())
+
     def test_relay_event_store_snapshot_and_clear_all_keeps_seq_monotonic(self) -> None:
         log_path = self.root / "relay-events.jsonl"
         rstore = relay_receiver.RelayEventStore(log_path)
@@ -506,43 +663,50 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
                     raise OSError("disk write failed")
             fsync(fd)
 
-        with patch("support_backend.media.os.fsync", side_effect=fail_second_file):
-            with self.assertRaisesRegex(OSError, "disk write failed"):
-                self.store.restore_from_sqlite(backup_path, media_files=media_files)
-        self.assertEqual(self.store.get_media_attachment(live_id)["reader_id"], "live-reader")
-        self.assertEqual(media.read_bytes(live.storage_name), live_png)
-        self.assertEqual(self.store.maintenance_epoch, old_epoch)
-        staged_names = set(media.list_existing_files()) - {live.storage_name}
-        self.assertEqual([media.read_bytes(name) for name in staged_names], [backup_png])
+        unrelated = media.save_bytes(png_header + b"U" * 32)
+        original_paths = {media.root_dir / saved.storage_name for saved in (live, unrelated)}
 
-        crashed = subprocess.run(
-            [sys.executable, "-c", """
-import json
-import os
-import sqlite3
-import sys
-from support_backend.db import SupportStore
-
-def interrupt_commit(action, operation, *_):
-    if action == sqlite3.SQLITE_TRANSACTION and operation == 'COMMIT':
-        os._exit(76)
-    return sqlite3.SQLITE_OK
-
-with SupportStore(sys.argv[1]) as store:
-    store._conn.set_authorizer(interrupt_commit)
-    files = {name: bytes.fromhex(payload) for name, payload in json.loads(sys.argv[3]).items()}
-    store.restore_from_sqlite(sys.argv[2], media_files=files)
-""", str(self.store.db_path), str(backup_path),
-             json.dumps({name: payload.hex() for name, payload in media_files.items()})],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(crashed.returncode, 76, crashed.stderr)
-        self.assertEqual(media.read_bytes(extra.storage_name), extra_png)
-        self.assertCountEqual(media.list_existing_files(), staged_names | {live.storage_name, extra.storage_name})
-        with SupportStore(self.store.db_path) as reopened:
-            self.assertEqual(reopened.get_media_attachment(live_id)["reader_id"], "live-reader")
+        def assert_live_history(store: SupportStore) -> None:
+            self.assertEqual(store.get_media_attachment(live_id)["reader_id"], "live-reader")
             self.assertEqual(media.read_bytes(live.storage_name), live_png)
-            self.assertEqual(reopened.maintenance_epoch, old_epoch)
+            self.assertEqual(media.read_bytes(unrelated.storage_name), png_header + b"U" * 32)
+            self.assertEqual(store.maintenance_epoch, old_epoch)
+
+        with self.subTest(failure="file write"):
+            with patch("support_backend.media.os.fsync", side_effect=fail_second_file):
+                with self.assertRaisesRegex(OSError, "disk write failed"):
+                    self.store.restore_from_sqlite(backup_path, media_files=media_files)
+            assert_live_history(self.store)
+            self.assertCountEqual(media.root_dir.iterdir(), original_paths)
+
+        def deny_commit(action: int, operation: str, *_: object) -> int:
+            if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        with self.subTest(failure="commit refused"):
+            self.store._conn.set_authorizer(deny_commit)
+            try:
+                with self.assertRaisesRegex(ValueError, "corrupt_sqlite_backup"):
+                    self.store.restore_from_sqlite(backup_path, media_files=media_files)
+            finally:
+                self.store._conn.set_authorizer(None)
+                if self.store._conn.in_transaction:
+                    self.store._conn.rollback()
+            assert_live_history(self.store)
+            self.assertCountEqual(media.root_dir.iterdir(), original_paths)
+
+        with self.subTest(failure="process exit before commit"):
+            self._exit_during_media_restore(backup_path, media_files, "before")
+            replaced = media.root_dir / extra.storage_name
+            replacement_png = png_header + b"R" * 32
+            replaced.write_bytes(replacement_png)
+            for _ in range(2):
+                with SupportStore(self.store.db_path) as reopened:
+                    assert_live_history(reopened)
+                    self.assertEqual(media.read_bytes(extra.storage_name), replacement_png)
+                    self.assertCountEqual(media.root_dir.iterdir(), original_paths | {replaced})
+            replaced.unlink()
 
         for attempt in range(2):
             with self.subTest(attempt=attempt):
@@ -553,11 +717,71 @@ with SupportStore(sys.argv[1]) as store:
                 self.assertEqual(restored["fetch_status"], "ready")
                 name = restored["storage_name"]
                 if attempt == 0:
-                    self.assertIn(name, staged_names)
+                    self.assertNotEqual(name, live.storage_name)
                 self.assertEqual(media.read_bytes(name), backup_png)
-                self.assertEqual(media.read_bytes(extra.storage_name), extra_png)
-                self.assertCountEqual(media.list_existing_files(), [name, extra.storage_name])
-                self.assertEqual(stats, {"media_restored": 2, "media_expired": 0})
+                other = self.store.get_media_attachment(live_id + 1)["storage_name"]
+                self.assertEqual(media.read_bytes(other), extra_png)
+            self.assertCountEqual(media.list_existing_files(), [name, other])
+            self.assertEqual(stats, {"media_restored": 2, "media_expired": 0})
+
+    def _exit_during_media_restore(
+        self, backup_path: Path, media_files: dict[str, bytes], when: str,
+    ) -> None:
+        crashed = subprocess.run(
+            [sys.executable, "-c", """
+import json
+import os
+import sqlite3
+import sys
+from support_backend.db import SupportStore
+
+def exit_before_commit(action, operation, *_):
+    if action == sqlite3.SQLITE_TRANSACTION and operation == 'COMMIT':
+        os._exit(76)
+    return sqlite3.SQLITE_OK
+def exit_after_commit(*_args, **_kwargs):
+    os._exit(77)
+
+with SupportStore(sys.argv[1]) as store:
+    if sys.argv[4] == 'before':
+        store._conn.set_authorizer(exit_before_commit)
+    else:
+        store.media_store.publish_staged_restore_files = exit_after_commit
+    files = {name: bytes.fromhex(payload) for name, payload in json.loads(sys.argv[3]).items()}
+    store.restore_from_sqlite(sys.argv[2], media_files=files)
+""", str(self.store.db_path), str(backup_path),
+             json.dumps({name: payload.hex() for name, payload in media_files.items()}), when],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(crashed.returncode, 76 if when == "before" else 77, crashed.stderr)
+
+    def test_restore_media_reopen_keeps_committed_images_and_removes_unreferenced_writes(self) -> None:
+        media = self.store.media_store
+        assert media is not None
+        png = b"\x89PNG\r\n\x1a\n" + b"P" * 32
+        unrelated = media.save_bytes(png)
+        backup_path = self.root / "media-backup.sqlite"
+        name, extra = "1" * 32 + ".png", "2" * 32 + ".png"
+        with SupportStore(self.root / "backup-source" / "support.sqlite") as source:
+            saved = source.media_store.save_bytes(png, storage_name=name)
+            attachment = source.create_outbound_image_attachment(
+                account_id="official-acct", reader_id="backup-reader", mime_type=saved.mime_type,
+                byte_size=saved.byte_size, storage_name=saved.storage_name, sha256=saved.sha256,
+            )
+            source.export_sqlite_backup(backup_path)
+
+        old_epoch = self.store.maintenance_epoch
+        self._exit_during_media_restore(backup_path, {name: png, extra: png}, "after")
+        self.assertIsNone(media.read_bytes(extra))
+        for _ in range(2):
+            with SupportStore(self.store.db_path) as reopened:
+                row = reopened.get_media_attachment(attachment)
+                self.assertEqual(row["fetch_status"], "ready")
+                self.assertEqual(row["storage_name"], name)
+                self.assertEqual(reopened.maintenance_epoch, old_epoch + 1)
+                self.assertEqual(media.read_bytes(name), png)
+                self.assertEqual(media.read_bytes(unrelated.storage_name), png)
+                self.assertCountEqual(media.root_dir.iterdir(), [media.root_dir / key for key in (name, unrelated.storage_name)])
 
     def test_clear_history_reports_failed_unlink_and_retries_owned_files(self) -> None:
         media = self.store.media_store
@@ -966,7 +1190,7 @@ with SupportStore(sys.argv[1]) as store:
         #    must NOT be wiped or falsely expired, and restored pending attachment must become expired ('not_in_backup')
         live_restore_result: dict[str, Any] = {}
         live_restore_thread: list[threading.Thread] = []
-        orig_restore_files = self.store.media_store.restore_files
+        orig_stage_restore = self.store.media_store.stage_restore_files
         live_pipeline = SupportPipeline(
             self.store,
             send_image_fn=lambda _r, _b, _f, _m: {
@@ -991,15 +1215,15 @@ with SupportStore(sys.argv[1]) as store:
             )
             live_restore_result.update(res)
 
-        def _hooked_restore_files(files: Any, *, clear_existing: bool = True) -> int:
+        def _hooked_stage_restore(*args: Any, **kwargs: Any) -> tuple[dict[str, str], Path | None]:
             t = threading.Thread(target=_spawn_live_outbound_reply)
             live_restore_thread.append(t)
             t.start()
             time.sleep(0.05)
-            return orig_restore_files(files, clear_existing=clear_existing)
+            return orig_stage_restore(*args, **kwargs)
 
         media_stats: dict[str, int] = {}
-        with patch.object(self.store.media_store, "restore_files", side_effect=_hooked_restore_files):
+        with patch.object(self.store.media_store, "stage_restore_files", side_effect=_hooked_stage_restore):
             self.store.restore_from_sqlite(
                 backup_path,
                 media_files={keep_stored.storage_name: png_backup},
@@ -1355,6 +1579,148 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             headers["sec-fetch-site"] = "same-origin"
             headers["content-type"] = "application/x-www-form-urlencoded"
         return headers
+
+    def test_staff_send_history_rejects_request_started_before_maintenance_finishes(self) -> None:
+        question = "三楼漏水，请协助处理"
+        event = self.store.ingest_event(
+            {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "restore-case", "content": question},
+            FilterDecision(category="emergency", reason="urgent", normalized_text=question),
+        )
+        assert event.staff_case_id is not None
+        backup = self.root / "restore-case.sqlite"
+        self.store.export_sqlite_backup(backup)
+        sends: list[str] = []
+
+        def send_text(_reader: str, content: str) -> dict[str, bool]:
+            sends.append(content)
+            return {"ok": True}
+
+        self.pipeline.send_text_fn = send_text
+        path = f"/dashboard/librarian/cases/{event.staff_case_id}/reply"
+        headers = {**self._admin_headers(same_origin=True), "accept": "application/json"}
+        parse = dashboard_module._parse_librarian_reply_submission
+
+        async def run() -> None:
+            loop = asyncio.get_running_loop()
+            restored = asyncio.Event()
+            finish_restore = threading.Event()
+            parsed = asyncio.Event()
+            resume_request = threading.Event()
+
+            def restore() -> None:
+                self.store.restore_from_sqlite(backup)
+                loop.call_soon_threadsafe(restored.set)
+                if not finish_restore.wait(3):
+                    raise TimeoutError("test did not finish restore")
+
+            async def pause_submission(*args: Any, **kwargs: Any) -> Any:
+                result = await parse(*args, **kwargs)
+                loop.call_soon_threadsafe(parsed.set)
+                if not await asyncio.to_thread(resume_request.wait, 3):
+                    raise TimeoutError("test did not resume reply request")
+                return result
+
+            with patch.object(dashboard_module, "_parse_librarian_reply_submission", side_effect=pause_submission):
+                maintenance = asyncio.create_task(self.pipeline._run_history_maintenance(restore))
+                request = None
+                try:
+                    await asyncio.wait_for(restored.wait(), 2)
+                    request = asyncio.create_task(asyncio.to_thread(
+                        self.client.request, "POST", path, body=b"reply_text=stale", headers=headers,
+                    ))
+                    await asyncio.wait_for(parsed.wait(), 2)
+                    finish_restore.set()
+                    await asyncio.wait_for(maintenance, 2)
+                finally:
+                    finish_restore.set()
+                    resume_request.set()
+                    if request is not None:
+                        result = await asyncio.wait_for(request, 2)
+                self.assertEqual(result.status_code, 404, result.text)
+                self.assertEqual(sends, [])
+
+            fresh = await asyncio.to_thread(
+                self.client.request, "POST", path, body=b"reply_text=fresh", headers=headers,
+            )
+            self.assertEqual(fresh.status_code, 200, fresh.text)
+            self.assertEqual(sends, ["fresh"])
+
+        asyncio.run(run())
+
+    def test_staff_send_history_rejects_all_dashboard_requests_started_before_restore(self) -> None:
+        attrs = {"account_id": "library", "reader_id": "reader"}
+        question = "请问周末开放时间"
+        event = self.store.ingest_event(
+            {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "restore-target", "content": question},
+            FilterDecision(category="question", reason="normal", normalized_text=question),
+        )
+        case = self.store.create_staff_case(**attrs, summary=question, source_event_seq=event.seq)
+        assert event.batch is not None
+        reply_id = self.store.record_outbound_reply(
+            **attrs, trigger_kind="preset_exact", trigger_ref_id=event.batch.batch_id,
+            content="周末 22:00 闭馆。", delivery_mode="shadow", status="shadow",
+        )
+        self.assertIsNotNone(self.store.get_inbox_shadow_reply_target(event.seq, reply_id))
+        backup = self.root / "same-targets.sqlite"
+        self.store.export_sqlite_backup(backup)
+        sends: list[tuple[str, str]] = []
+
+        def send_text(reader: str, content: str) -> dict[str, bool]:
+            sends.append((reader, content))
+            return {"ok": True}
+
+        self.pipeline.send_text_fn = send_text
+        routes = (
+            (f"cases/{case.case_id}/reply", {"reply_text": "case reply"}, "_parse_librarian_reply_submission"),
+            (f"inbox/{event.seq}/reply", {"reply_text": "inbox reply"}, "_parse_librarian_reply_submission"),
+            (f"inbox/{event.seq}/shadow/{reply_id}/send", {"confirm": "yes"}, "_read_form"),
+            (f"inbox/{event.seq}/to-feedback", {"send_receipt": "yes"}, "_read_form"),
+        )
+
+        async def run() -> None:
+            loop = asyncio.get_running_loop()
+            headers = self._admin_headers(same_origin=True)
+            headers["accept"] = "application/json"
+            for path, fields, parser_name in routes:
+                with self.subTest(path=path):
+                    parsed = asyncio.Event()
+                    resume = threading.Event()
+                    parser = getattr(dashboard_module, parser_name)
+
+                    async def pause(*args: Any, **kwargs: Any) -> Any:
+                        result = await parser(*args, **kwargs)
+                        loop.call_soon_threadsafe(parsed.set)
+                        if not await asyncio.to_thread(resume.wait, 3):
+                            raise TimeoutError("test did not resume request")
+                        return result
+
+                    with patch.object(dashboard_module, parser_name, side_effect=pause):
+                        request = asyncio.create_task(asyncio.to_thread(
+                            self.client.request, "POST", f"/dashboard/librarian/{path}",
+                            body=urlencode(fields).encode(), headers=headers,
+                        ))
+                        try:
+                            await asyncio.wait_for(parsed.wait(), 2)
+                            await self.pipeline.restore_from_sqlite(backup)
+                        finally:
+                            resume.set()
+                            result = await asyncio.wait_for(request, 2)
+                    if path.endswith("/reply"):
+                        self.assertEqual(result.status_code, 404, result.text)
+                        self.assertEqual(json.loads(result.content)["result"], "not-found")
+                    else:
+                        self.assertEqual(result.status_code, 303)
+                        self.assertIn("result=not-found", result.headers["location"])
+                    self.assertEqual(sends, [])
+
+            fresh = await asyncio.to_thread(
+                self.client.request, "POST", f"/dashboard/librarian/cases/{case.case_id}/reply",
+                body=b"reply_text=fresh+reply", headers=headers,
+            )
+            self.assertEqual(fresh.status_code, 200, fresh.text)
+            self.assertEqual(sends, [("reader", "fresh reply")])
+
+        asyncio.run(run())
 
     def test_admin_page_renders_maintenance_panel_and_phrase(self) -> None:
         resp = self.client.request("GET", "/dashboard/admin", headers=self._admin_headers())
@@ -1725,7 +2091,9 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             {"confirm": "yes"}, ("backup_file", "history.zip", backup.content)
         )
         clear_body = urlencode({"confirm": "yes", "confirm_phrase": CLEAR_HISTORY_CONFIRM_PHRASE}).encode()
-        hook_names = {"backup": "snapshot_bytes", "clear": "stage_history_clear", "restore": "restore_bytes"}
+        hook_names = {
+            "backup": "snapshot_bytes", "clear": "stage_history_clear", "restore": "publish_history_restore",
+        }
         record = self.relay_store.record_and_ingest
         retained = {"msg_id": "live-before-rollback", "msg_type": "text", "from_user": "live-reader"}
 
@@ -1822,6 +2190,171 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
                 if action == "rollback":
                     self.assertIn(retained["msg_id"], live_ids)
                     self.assertIsNotNone(self.store.find_inbound_message(retained))
+
+    def test_zip_restore_recovers_relay_logs_after_process_exit(self) -> None:
+        archived = {
+            "msg_id": "archived", "msg_type": "text", "from_user": "archived-reader",
+            "content": "第一行\u2028第二行\u2029第三行\u0085结束",
+        }
+        archived_only = {**archived, "msg_id": "archived-log-only", "content": "only in relay"}
+        live = {"msg_id": "live", "msg_type": "text", "from_user": "live-reader"}
+        pending = {**live, "msg_id": "live-pending"}
+        archive_root = self.root / "archive"
+        archive_path = self.root / "history.zip"
+        archive_relay = relay_receiver.RelayEventStore(archive_root / "relay.jsonl")
+        archive_db = archive_root / "snapshot.sqlite"
+        with SupportStore(archive_root / "support.sqlite") as source:
+            archive_relay.record_and_ingest(SupportPipeline(source), archived, client_ip="127.0.0.1")
+            archive_relay.record_event(archived_only, client_ip="127.0.0.1")
+            source.export_sqlite_backup(archive_db)
+        archived_log = archive_relay.log_path.read_bytes()
+        with zipfile.ZipFile(archive_path, "w") as backup:
+            backup.write(archive_db, "support.sqlite")
+            backup.writestr("relay-events.jsonl", archived_log)
+
+        for boundary in ("before_commit", "after_commit", "after_rename", "after_rollback_commit"):
+            with self.subTest(boundary=boundary):
+                root = self.root / boundary
+                db_path = root / "support.sqlite"
+                relay = relay_receiver.RelayEventStore(root / "relay.jsonl")
+                with SupportStore(db_path) as store:
+                    pipeline = SupportPipeline(store)
+                    relay.record_and_ingest(pipeline, live, client_ip="127.0.0.1")
+                    with patch.object(pipeline, "ingest_sync", side_effect=sqlite3.OperationalError("busy")):
+                        with self.assertRaises(sqlite3.OperationalError):
+                            relay.record_and_ingest(pipeline, pending, client_ip="127.0.0.1")
+                live_log = relay.log_path.read_bytes()
+
+                crashed = subprocess.run(
+                    [sys.executable, "-c", """
+import os
+from pathlib import Path
+import sqlite3
+import sys
+from fastapi import FastAPI
+import relay_receiver
+from support_backend import SupportPipeline, SupportStore
+from support_backend.dashboard import create_dashboard_router
+from tests.test_dashboard import _ASGIClient, _basic_auth
+from tests.test_history_maintenance import HistoryMaintenanceRouteTests
+
+root, archive, boundary = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+app = FastAPI()
+app.include_router(create_dashboard_router(admin_password="admin-test-password",
+                                           public_origin="https://dashboard.example"))
+relay = relay_receiver.RelayEventStore(root / "relay.jsonl")
+app.state.relay_store = relay
+replace = os.replace
+renamed = False
+
+def intercept_rename(src, dst, *args, **kwargs):
+    global renamed
+    replace(src, dst, *args, **kwargs)
+    if Path(dst) == relay.log_path and not renamed:
+        renamed = True
+        if boundary == "after_rename":
+            os._exit(76)
+        if boundary == "after_rollback_commit":
+            raise OSError("publication interrupted")
+
+with SupportStore(root / "support.sqlite") as store:
+    app.state.support_pipeline = SupportPipeline(store)
+    restore = store.restore_from_sqlite
+    commits = 0
+
+    def intercept_restore(*args, **kwargs):
+        global commits
+        if boundary == "before_commit":
+            def on_transaction(action, operation, *_):
+                if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT":
+                    os._exit(76)
+                return sqlite3.SQLITE_OK
+            store._conn.set_authorizer(on_transaction)
+        result = restore(*args, **kwargs)
+        commits += 1
+        if boundary == "after_commit" or (boundary == "after_rollback_commit" and commits == 2):
+            os._exit(76)
+        return result
+
+    store.restore_from_sqlite = intercept_restore
+    os.replace = intercept_rename
+    body, content_type = HistoryMaintenanceRouteTests._multipart_body(
+        {"confirm": "yes"}, ("backup_file", "history.zip", archive.read_bytes())
+    )
+    response = _ASGIClient(app).request("POST", "/dashboard/admin/history/restore", headers={
+        "authorization": _basic_auth("admin", "admin-test-password"),
+        "origin": "https://dashboard.example", "sec-fetch-site": "same-origin",
+        "content-type": content_type,
+    }, body=body)
+    raise AssertionError(response.headers)
+""", str(root), str(archive_path), boundary],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(crashed.returncode, 76, crashed.stderr)
+                restored_archive = boundary in {"after_commit", "after_rename"}
+                expected_log = archived_log if restored_archive else live_log
+                messages = (archived, archived_only) if restored_archive else (live, pending)
+                expected_ids = {"archived"} if restored_archive else {"live", "live-pending"}
+                if boundary == "after_rollback_commit":
+                    expected_ids = {"live"}  # The rollback snapshot has no unimported callbacks.
+                epoch = {"before_commit": 0, "after_commit": 1, "after_rename": 1, "after_rollback_commit": 2}[boundary]
+
+                async def check_restarts() -> None:
+                    app = FastAPI()
+                    for _ in range(2):
+                        async with relay_receiver._lifespan(app):
+                            pipeline = app.state.support_pipeline
+                            relay_store = app.state.relay_store
+                            self.assertEqual(pipeline.store.maintenance_epoch, epoch)
+                            self.assertEqual({row["msg_id"] for row in pipeline.store.list_events()}, expected_ids)
+                            self.assertEqual(relay_store.log_path.read_bytes(), expected_log)
+                            if restored_archive:
+                                events = relay_store.recent_events()
+                                self.assertEqual(
+                                    [(event["msg_id"], event["content"]) for event in events],
+                                    [("archived-log-only", "only in relay"), ("archived", archived["content"])],
+                                )
+                            for restore_stage in relay_store._history_restore_paths():
+                                self.assertFalse(restore_stage.exists())
+                            for seq, payload in enumerate(messages, 1):
+                                duplicate, recovered_seq, result, _ = relay_store.record_and_ingest(
+                                    pipeline, payload, client_ip="127.0.0.1",
+                                )
+                                self.assertEqual((duplicate, recovered_seq, result), (True, seq, None))
+                            self.assertEqual(relay_store.log_path.read_bytes(), expected_log)
+
+                with (
+                    patch.multiple(
+                        relay_receiver, _LOG_PATH=relay.log_path, _SUPPORT_DB_PATH_RAW=str(db_path),
+                        _SUPPORT_CORPUS_DIR_RAW=str(root / "corpus-static"),
+                        _SUPPORT_ARTICLES_DIR_RAW=str(root / "articles"),
+                        _SUPPORT_MEDIA_DIR_RAW=str(root / "media"),
+                        _SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW=str(root / "staff-media"),
+                        _SUPPORT_INDEX_DIR_RAW=str(root / "index-static"),
+                        _SUPPORT_TIER2_ENABLED=False, _SUPPORT_MONITOR_ENABLED=False,
+                        _SUPPORT_AUTO_REPLY_ENABLED=False, _INGEST_TOKEN="history-test-ingest",
+                    ),
+                    patch.dict(os.environ, {"SUPPORT_SEED_ASSETS_DIR": str(root / "empty-seed")}),
+                ):
+                    asyncio.run(check_restarts())
+
+    def test_sqlite_restore_leaves_relay_history_unchanged(self) -> None:
+        backup = self.root / "history.sqlite"
+        archived = {"msg_id": "sqlite-archived", "msg_type": "text", "from_user": "archived-reader"}
+        with SupportStore(self.root / "sqlite-source" / "support.sqlite") as store:
+            SupportPipeline(store).ingest_sync(archived, client_ip="127.0.0.1")
+            store.export_sqlite_backup(backup)
+        live = self.relay_store.log_path.read_bytes()
+        body, content_type = self._multipart_body({"confirm": "yes"}, ("backup_file", backup.name, backup.read_bytes()))
+        headers = {**self._admin_headers(same_origin=True), "content-type": content_type}
+        response = self.client.request("POST", "/dashboard/admin/history/restore", body=body, headers=headers)
+        self.assertIn("result=history-restored", response.headers["location"])
+        self.assertEqual([row["msg_id"] for row in self.store.list_events()], ["sqlite-archived"])
+        duplicate, seq, result, _ = self.relay_store.record_and_ingest(
+            self.pipeline, {"msg_id": "relay-1"}, client_ip="127.0.0.1",
+        )
+        self.assertEqual((duplicate, seq, result), (True, 1, None))
+        self.assertEqual(self.relay_store.log_path.read_bytes(), live)
 
     def test_admin_restore_from_backup_zip_and_sqlite_rbac_csrf_and_validation(self) -> None:
         before_counts = self.store.history_table_counts()
@@ -1985,6 +2518,34 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 413)
         self.assertNotIn("content-disposition", response.headers)
 
+    def test_media_backup_counts_missing_files_and_never_bundles_a_new_generation(self) -> None:
+        media = self.store.media_store
+        assert media is not None
+        # The seeded attachment has a ready row but no file on disk.
+        (storage_name,) = self.store.list_retained_media_storage_names()
+        write = zipfile.ZipFile.write
+
+        def clear_after_snapshot(archive, *args, **kwargs):
+            write(archive, *args, **kwargs)
+            self.store.clear_operational_history()
+            media.save_bytes(b"\x89PNG\r\n\x1a\n" + b"N" * 32, storage_name=storage_name)
+
+        for mode in ("missing", "cleared"):
+            with self.subTest(mode=mode), patch.object(
+                zipfile.ZipFile, "write", clear_after_snapshot if mode == "cleared" else write,
+            ):
+                response = self.client.request(
+                    "POST", "/dashboard/admin/history/backup", body=b"include_media=yes",
+                    headers=self._admin_headers(same_origin=True),
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["x-backup-media-truncated"], "1")
+                with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                    self.assertNotIn(f"media/{storage_name}", archive.namelist())
+                    manifest = json.loads(archive.read("backup-manifest.json"))
+                    self.assertEqual(manifest["history_table_counts"]["media_attachments"], 1)
+                    self.assertEqual(manifest["media_omitted_count"], 1)
+
     def test_backup_with_media_enforces_restore_upload_ceiling_and_roundtrips(self) -> None:
         assert self.store.media_store is not None
         self.assertLessEqual(
@@ -2051,7 +2612,8 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             self.assertGreaterEqual(manifest["media_file_count"], 1)
             self.assertLess(manifest["media_file_count"], 3)
             self.assertTrue(manifest["media_truncated"])
-            self.assertEqual(manifest["media_omitted_count"], 3 - len(bundled_media))
+            # One seeded file is missing, in addition to the files over budget.
+            self.assertEqual(manifest["media_omitted_count"], 1 + len(att_ids) - len(bundled_media))
             self.assertEqual(
                 backup_resp.headers["x-backup-media-truncated"],
                 str(manifest["media_omitted_count"]),

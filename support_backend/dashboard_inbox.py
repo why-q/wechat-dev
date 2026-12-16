@@ -569,6 +569,7 @@ def _inbox_paging_href(
     hide_auto_replied: bool = False,
     inbox_filter: str | None = None,
     inbox_page: int = 1,
+    through_seq: int | None = None,
     cases_page: int = 1,
     emergency_page: int = 1,
     closed_page: int = 1,
@@ -593,7 +594,7 @@ def _inbox_paging_href(
     if closed_page > 1:
         params.append(f"closed_page={int(closed_page)}")
     if before is None and inbox_page > 1:
-        params.append(f"inbox_page={int(inbox_page)}")
+        params.append(f"inbox_page={inbox_page}:{through_seq}")
     if before is not None:
         return f"?{'&'.join(params)}"
     if params:
@@ -1082,6 +1083,7 @@ def render_inbox(
     *,
     before: int | None = None,
     page: int = 1,
+    through_seq: int | None = None,
     page_size: int = PAGE_SIZE,
     cases_page: int = 1,
     emergency_page: int = 1,
@@ -1099,10 +1101,15 @@ def render_inbox(
     view = active_view if active_view in _VALID_VIEWS else "all"
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_size = normalize_page_size(page_size)
+    requested_page = max(1, int(page)) if before is None else 1
+    if before is not None:
+        through_seq = None
+    elif through_seq is None:
+        through_seq = store.max_librarian_inbox_seq()
     resolved_total = (
         max(0, int(total_count))
         if total_count is not None
-        else store.count_librarian_inbox(inbox_filter=resolved_filter)
+        else store.count_librarian_inbox(inbox_filter=resolved_filter, through_seq=through_seq)
     )
     total_pages = max(1, (resolved_total + safe_size - 1) // safe_size)
 
@@ -1116,13 +1123,13 @@ def render_inbox(
         page_rows = rows[:safe_size]
         current_page = 1
     else:
-        current_page = max(1, min(max(1, int(page)), total_pages))
+        current_page = min(requested_page, total_pages)
         page_rows = store.list_librarian_inbox(
+            through_seq=through_seq,
             limit=safe_size,
             offset=(current_page - 1) * safe_size,
             inbox_filter=resolved_filter,
         )
-        has_older = current_page < total_pages
 
     latest_href = _inbox_paging_href(
         before=None,
@@ -1147,7 +1154,7 @@ def render_inbox(
     if not page_rows:
         latest = (
             f'<nav class="inbox-paging" aria-label="私信分页"><a href="{latest_href}">返回最新</a></nav>'
-            if (before is not None or current_page > 1)
+            if before is not None or requested_page > 1
             else ""
         )
         chip = "0 条"
@@ -1383,21 +1390,25 @@ def render_inbox(
             )
         else:
             paging = f'<nav class="inbox-paging" aria-label="私信分页"><a href="{latest_href}">返回最新</a></nav>'
-    elif total_pages > 1:
+    elif total_pages > 1 or requested_page > 1:
         nav_parts = [f'<span class="paging-meta">第 {current_page} / {total_pages} 页（共 {resolved_total} 条）</span>']
-        if current_page > 1:
-            prev_href = _inbox_paging_href(
-                before=None,
-                active_view=view,
-                show_closed=show_closed,
-                inbox_filter=resolved_filter,
-                inbox_page=current_page - 1,
-                cases_page=cases_page,
-                emergency_page=emergency_page,
-                closed_page=closed_page,
-                page_size=safe_size,
-            )
+        if requested_page > 1:
             nav_parts.append(f'<a href="{latest_href}">返回最新</a>')
+        if current_page > 1:
+            prev_href = latest_href
+            if current_page > 2:
+                prev_href = _inbox_paging_href(
+                    before=None,
+                    active_view=view,
+                    show_closed=show_closed,
+                    inbox_filter=resolved_filter,
+                    inbox_page=current_page - 1,
+                    through_seq=through_seq,
+                    cases_page=cases_page,
+                    emergency_page=emergency_page,
+                    closed_page=closed_page,
+                    page_size=safe_size,
+                )
             nav_parts.append(f'<a href="{prev_href}">上一页</a>')
         if current_page < total_pages:
             next_href = _inbox_paging_href(
@@ -1406,6 +1417,7 @@ def render_inbox(
                 show_closed=show_closed,
                 inbox_filter=resolved_filter,
                 inbox_page=current_page + 1,
+                through_seq=through_seq if requested_page > 1 else int(page_rows[0]["seq"]),
                 cases_page=cases_page,
                 emergency_page=emergency_page,
                 closed_page=closed_page,

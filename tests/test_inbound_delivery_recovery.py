@@ -136,6 +136,187 @@ class InboundDeliveryRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(attachment["fetch_status"], "ready")
                 self.assertEqual(after.store.media_store.read_bytes(attachment["storage_name"]), _PNG)
 
+    async def test_image_burst_uses_bounded_workers(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def fetch(media_id, url):
+            result = self._fetch(media_id, url)
+            loop.call_soon_threadsafe(started.set)
+            release.wait(timeout=5)
+            return result
+
+        backlog = [_image(f"startup-{i}") for i in range(4)]
+        live = [_image(f"callback-{i}") for i in range(8)]
+        with self._pipeline(fetch=fetch) as pipeline:
+            await self._acknowledge_without_running(pipeline, *backlog)
+            await pipeline.start()
+            requests = []
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                with (
+                    patch.object(relay_receiver, "_effective_ingest_token", return_value="test-ingest-token"),
+                    patch.object(relay_receiver, "_verify_cloud_headers"),
+                    patch.object(relay_receiver, "_get_store", return_value=self.relay_store),
+                    patch.object(relay_receiver, "_get_support_pipeline", return_value=pipeline),
+                ):
+                    requests = [asyncio.create_task(_async_asgi_request(
+                        relay_receiver.app, "POST", "/relay/wechat",
+                        headers={"authorization": "Bearer test-ingest-token", "content-type": "application/json"},
+                        body=json.dumps(payload).encode(),
+                    )) for payload in [*live, live[0]]]
+                    _, waiting = await asyncio.wait(requests, timeout=2)
+                    self.assertLessEqual(len(self.fetched), 2)
+                    self.assertFalse(waiting, "ASGI callbacks still waiting on media downloads")
+                    responses = [task.result() for task in requests]
+                self.assertTrue(all(status == 200 and json.loads(body)["accepted"] for status, body in responses))
+                self.assertEqual(sum(json.loads(body)["duplicate"] for _, body in responses), 1)
+                release.set()
+                await pipeline.wait_for_idle()
+                self.assertCountEqual(self.fetched, [(p["media_id"], _PIC_URL) for p in [*backlog, *live]])
+                with closing(sqlite3.connect(self.db_path)) as db:
+                    self.assertCountEqual(
+                        db.execute("SELECT wechat_media_id, fetch_status FROM media_attachments").fetchall(),
+                        [(p["media_id"], "ready") for p in [*backlog, *live]],
+                    )
+            finally:
+                release.set()
+                if requests:
+                    await asyncio.gather(*requests, return_exceptions=True)
+                await pipeline.stop()
+
+    async def test_image_backlog_survives_stop_and_restart(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        attempted = []
+
+        def fetch(media_id, _url):
+            attempted.append(media_id)
+            loop.call_soon_threadsafe(started.set)
+            release.wait(timeout=5)
+            return _PNG
+
+        images = [_image(f"stop-{i}") for i in range(5)]
+        with self._pipeline(fetch=fetch) as before:
+            queued = await self._acknowledge_without_running(before, *images)
+            await before.start()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                await asyncio.wait_for(before.stop(drain_timeout_seconds=0), timeout=2)
+                self.assertGreaterEqual(len(attempted), 1)
+                self.assertLessEqual(len(attempted), 2)
+                for _, result, _ in queued:
+                    self.assertEqual(
+                        before.store.get_media_attachment(result.pending_media_attachment_id)["fetch_status"], "pending"
+                    )
+            finally:
+                release.set()
+                await before.stop()
+
+        with self._pipeline() as restarted:
+            await self._recover(restarted)
+            self.assertCountEqual(self.fetched, [(p["media_id"], _PIC_URL) for p in images])
+            for _, result, _ in queued:
+                attachment = restarted.store.get_media_attachment(result.pending_media_attachment_id)
+                self.assertEqual(attachment["fetch_status"], "ready")
+                self.assertEqual(restarted.store.media_store.read_bytes(attachment["storage_name"]), _PNG)
+
+    async def test_stop_finishes_active_image_and_leaves_queued_image_for_restart(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def fetch(media_id, url):
+            result = self._fetch(media_id, url)
+            loop.call_soon_threadsafe(started.set)
+            release.wait(timeout=5)
+            return result
+
+        with self._pipeline(fetch=fetch) as pipeline:
+            [(_, active, _), (_, queued, _)] = await self._acknowledge_without_running(
+                pipeline, _image("active-on-stop"), _image("queued-on-stop"),
+            )
+            await pipeline.start()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                stopping = asyncio.create_task(pipeline.stop())
+                await asyncio.sleep(0)
+                release.set()
+                await asyncio.wait_for(stopping, timeout=2)
+                self.assertEqual(self.fetched, [("wx-active-on-stop", _PIC_URL)])
+                self.assertEqual(pipeline.store.get_media_attachment(active.pending_media_attachment_id)["fetch_status"], "ready")
+                self.assertEqual(pipeline.store.get_media_attachment(queued.pending_media_attachment_id)["fetch_status"], "pending")
+            finally:
+                release.set()
+                await pipeline.stop()
+
+        with self._pipeline() as restarted:
+            await self._recover(restarted)
+            self.assertEqual(self.fetched, [("wx-active-on-stop", _PIC_URL), ("wx-queued-on-stop", _PIC_URL)])
+            self.assertEqual(restarted.store.get_media_attachment(queued.pending_media_attachment_id)["fetch_status"], "ready")
+
+    async def test_failed_clear_keeps_claimed_image_available_without_restart(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def fetch(media_id, url):
+            loop.call_soon_threadsafe(started.set)
+            release.wait(timeout=5)
+            return self._fetch(media_id, url)
+
+        with self._pipeline(fetch=fetch) as pipeline:
+            [(_, image, _)] = await self._acknowledge_without_running(pipeline, _image("kept"))
+            await pipeline.start()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                with patch.object(pipeline.store, "clear_operational_history", side_effect=OSError("busy")):
+                    with self.assertRaisesRegex(OSError, "busy"):
+                        await pipeline.clear_operational_history()
+                release.set()
+                await pipeline.wait_for_idle()
+                attachment = pipeline.store.get_media_attachment(image.pending_media_attachment_id)
+                self.assertEqual(attachment["fetch_status"], "ready")
+                self.assertEqual(pipeline.store.media_store.read_bytes(attachment["storage_name"]), _PNG)
+            finally:
+                release.set()
+                await pipeline.stop()
+
+    async def test_new_image_waits_for_cancelled_download_to_release_worker(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def fetch(media_id, url):
+            result = self._fetch(media_id, url)
+            if media_id == "wx-old-active":
+                loop.call_soon_threadsafe(started.set)
+                release.wait(timeout=5)
+            return result
+
+        with self._pipeline(fetch=fetch) as pipeline:
+            await self._acknowledge_without_running(pipeline, _image("old-active"), _image("old-queued"))
+            await pipeline.start()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                await pipeline.clear_operational_history()
+                [(dispatch, result, payload)] = await self._acknowledge_without_running(pipeline, _image("new"))
+                await dispatch(result, payload)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await pipeline.wait_for_idle(timeout=0.05)
+                self.assertEqual(self.fetched, [("wx-old-active", _PIC_URL)])
+                release.set()
+                await pipeline.wait_for_idle()
+                self.assertEqual(self.fetched, [("wx-old-active", _PIC_URL), ("wx-new", _PIC_URL)])
+                attachment = pipeline.store.get_media_attachment(result.pending_media_attachment_id)
+                self.assertEqual(attachment["fetch_status"], "ready")
+                self.assertEqual(pipeline.store.media_store.list_existing_files(), [attachment["storage_name"]])
+            finally:
+                release.set()
+                await pipeline.stop()
+
     async def test_reply_waiting_for_executor_recovers_after_restart(self):
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))

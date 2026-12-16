@@ -888,6 +888,138 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_inbox_paging_survives_new_inbound_messages(self):
+        import json
+        from html import unescape
+        from urllib.parse import urlsplit
+
+        from fastapi import FastAPI
+
+        from support_backend import SupportPipeline
+        from support_backend.dashboard import create_dashboard_router
+        from tests.test_dashboard import _ASGIClient, _basic_auth
+
+        def row_seqs(html):
+            return [int(seq) for seq in re.findall(r'<li\b[^>]*data-inbox-seq="(\d+)"', html)]
+
+        def paging_link(html, label):
+            nav = re.search(r'<nav class="inbox-paging"[^>]*>(.*?)</nav>', html, re.S)
+            self.assertIsNotNone(nav)
+            link = re.search(rf'<a href="([^"]+)">{re.escape(label)}</a>', nav.group(1))
+            self.assertIsNotNone(link, label)
+            return unescape(link.group(1))
+
+        endpoints = (
+            "/dashboard/librarian",
+            "/dashboard/librarian/inbox-fragment",
+            "/dashboard/librarian/lists-fragment",
+        )
+        for endpoint in endpoints:
+            for mode in ("all", "unreplied", "hide_replied"):
+                with self.subTest(endpoint=endpoint, inbox_filter=mode), tempfile.TemporaryDirectory() as temp:
+                    with SupportStore(Path(temp) / "paging.db") as store:
+                        app = FastAPI()
+                        app.state.support_pipeline = SupportPipeline(store, auto_reply_enabled=False)
+                        app.include_router(create_dashboard_router(
+                            admin_password="paging-password", public_origin="https://dashboard.example",
+                        ))
+                        client = _ASGIClient(app)
+                        headers = {"authorization": _basic_auth("admin", "paging-password")}
+
+                        def request(target):
+                            parsed = urlsplit(target)
+                            response = client.request("GET", endpoint + "?" + parsed.query, headers=headers)
+                            self.assertEqual(response.status_code, 200, response.text)
+                            if endpoint.endswith("lists-fragment"):
+                                return json.loads(response.text)["inbox_html"]
+                            return response.text
+
+                        def ingest(message_id):
+                            return store.ingest_event(
+                                {
+                                    "msg_type": "text", "msg_id": message_id,
+                                    "to_user": "library", "from_user": "reader-" + message_id,
+                                    "content": "分页消息 " + message_id,
+                                },
+                                classify_message(msg_type="text", content="分页消息 " + message_id),
+                            ).seq
+
+                        original = [ingest(str(index)) for index in range(14)]
+                        store.ignore_inbox_event(original[2], ignored_by="admin")
+                        for index, kind in ((5, "greeting"), (9, "staff_dashboard_reply")):
+                            store.record_outbound_reply(
+                                account_id="library", reader_id=f"reader-{index}", trigger_kind=kind,
+                                trigger_ref_id=original[index], content="已回复", delivery_mode="direct_https",
+                                status="sent",
+                            )
+                        hidden = set()
+                        if mode != "all":
+                            hidden.update((original[2], original[5]))
+                        if mode == "hide_replied":
+                            hidden.add(original[9])
+                        expected = [seq for seq in reversed(original) if seq not in hidden]
+                        initial_url = f"/dashboard/librarian?view=inbox&show=all&page_size=5&inbox_filter={mode}"
+                        html = request(initial_url)
+                        visited = []
+                        newest = []
+                        for page_index in range((len(expected) + 4) // 5):
+                            current = expected[page_index * 5:(page_index + 1) * 5]
+                            self.assertEqual(row_seqs(html), current)
+                            self.assertIn(f'data-inbox-total="{len(expected)}"', html)
+                            visited.extend(row_seqs(html))
+                            if page_index:
+                                previous = request(paging_link(html, "上一页"))
+                                previous_seqs = expected[(page_index - 1) * 5:page_index * 5]
+                                if page_index == 1:
+                                    previous_seqs = [*reversed(newest), *expected][:5]
+                                self.assertEqual(row_seqs(previous), previous_seqs)
+                            if (page_index + 1) * 5 < len(expected):
+                                next_url = paging_link(html, "下一页（更早私信）")
+                                newest.extend(ingest(f"new-{page_index}-{index}") for index in range(3))
+                                html = request(next_url)
+                        self.assertEqual(visited, expected)
+                        self.assertNotIn("下一页（更早私信）", html)
+                        latest = request(paging_link(html, "返回最新"))
+                        self.assertEqual(row_seqs(latest), list(reversed(newest))[:5])
+                        self.assertEqual(row_seqs(request(initial_url)), list(reversed(newest))[:5])
+                        self.assertIn(f'data-inbox-total="{len(expected) + len(newest)}"', latest)
+                        filter_url = re.search(r'<a href="([^"]+)"[^>]*data-inbox-filter="all"', html)
+                        self.assertIsNotNone(filter_url)
+                        self.assertEqual(row_seqs(request(unescape(filter_url.group(1)))), list(reversed(newest))[:5])
+
+    def test_inbox_first_page_keeps_rows_and_count_at_same_sequence_bound(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "paging.db"
+            with SupportStore(path) as store, SupportStore(path) as writer:
+                def ingest(index):
+                    return writer.ingest_event(
+                        {"msg_type": "text", "msg_id": str(index), "from_user": "reader", "content": "你好"},
+                        classify_message(msg_type="text", content="你好"),
+                    ).seq
+
+                original = [ingest(index) for index in range(5)]
+                count_inbox = store.count_librarian_inbox
+
+                def count_then_receive(**kwargs):
+                    total = count_inbox(**kwargs)
+                    ingest(5)
+                    return total
+
+                with patch.object(store, "count_librarian_inbox", side_effect=count_then_receive):
+                    first = render_inbox(store, page_size=5)
+                self.assertEqual(
+                    re.findall(r'<li\b[^>]*data-inbox-seq="(\d+)"', first),
+                    [str(seq) for seq in reversed(original)],
+                )
+                self.assertIn('data-inbox-total="5"', first)
+
+                refreshed = render_inbox(store, page_size=5)
+                self.assertIn('data-inbox-total="6"', refreshed)
+                self.assertIn("下一页（更早私信）", refreshed)
+                self.assertNotIn(f'data-inbox-seq="{original[0]}"', refreshed)
+
     def test_custom_page_size_and_page_navigation(self):
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from concurrent.futures import Future
 import contextlib
+from contextvars import copy_context
+from functools import partial, wraps
 import inspect
 import logging
 import sqlite3
@@ -113,6 +116,26 @@ def _safe_token(value: str) -> str:
     return safe_token(value, allow_colon=True)
 
 
+def _guard_staff_send(deliver):
+    @wraps(deliver)
+    async def guarded(
+        self: SupportPipeline, *, account_id: str, reader_id: str,
+        expected_maintenance_epoch: int | None = None, **kwargs: Any,
+    ) -> dict[str, Any]:
+        async with self.staff_reply_context(account_id, reader_id, expected_maintenance_epoch) as epoch:
+            if epoch is None:
+                return {
+                    "ok": False, "status": "failed", "reply_id": None, "attachment_id": None,
+                    "errcode": None, "errmsg": "stale_reply_context",
+                }
+            return await deliver(
+                self, account_id=account_id, reader_id=reader_id,
+                expected_maintenance_epoch=epoch, **kwargs,
+            )
+
+    return guarded
+
+
 class SupportPipeline:
     """Coordinates Filter, debounce/immediate message dispatch, recovery, and async replies."""
 
@@ -142,6 +165,10 @@ class SupportPipeline:
     ) -> None:
         self.store = store
         self.reader_reply_locks = _ReaderReplyLockPool()
+        self._staff_send_guard = threading.Lock()
+        self._history_maintenance_active = False
+        self._staff_send_epochs: dict[tuple[asyncio.Task[Any] | None, str, str], int] = {}
+        self._pending_staff_sends: dict[Future[None], asyncio.Future[Any] | None] = {}
         # Serialize context reads through commit without blocking staff replies during model calls.
         self._batch_locks = _ReaderReplyLockPool()
         self.send_text_fn = send_text_fn
@@ -198,7 +225,11 @@ class SupportPipeline:
         # Only a cursor stays in memory when there are more eligible batches than slots.
         self._immediate_backlog: tuple[int, int, float | None] | None = None  # epoch, first ID, age cutoff
         self._draining_tasks: set[asyncio.Task[None]] = set()
+        # One worker keeps image bytes and executor submissions bounded; SQLite holds the backlog.
         self._media_tasks: set[asyncio.Task[None]] = set()
+        self._media_io: asyncio.Future[bool] | None = None
+        self._media_pending_epoch: int | None = None
+        self._media_paused = False
         self._pending_promoted_batches: set[int] = set()
         self._last_purge_epoch: float = 0.0
         self._last_stale_recovery_epoch: float = 0.0
@@ -350,16 +381,41 @@ class SupportPipeline:
         if self._flush_lock is None:
             self._flush_lock = asyncio.Lock()
         async with self._flush_lock:
-            await self._cancel_inflight_tasks_locked()
-            worker = asyncio.create_task(asyncio.to_thread(operation))
+            with self._staff_send_guard:
+                self._history_maintenance_active = True
+            self._media_paused = True
+            epoch = self.store.maintenance_epoch
             try:
-                return await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                # The worker still owns maintenance and may need the request's backup files to roll back.
-                await worker
-                raise
+                await self._cancel_inflight_tasks_locked()
+                while True:
+                    with self._staff_send_guard:
+                        pending_sends = tuple(self._pending_staff_sends)
+                    if not pending_sends:
+                        break
+                    await asyncio.wait([asyncio.wrap_future(send) for send in pending_sends])
+                worker = asyncio.create_task(asyncio.to_thread(operation))
+                try:
+                    return await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # Retain maintenance and backup files until the worker finishes, even on repeated cancellation.
+                    while not worker.done():
+                        try:
+                            await asyncio.wait((worker,))
+                        except asyncio.CancelledError:
+                            continue
+                    worker.result()
+                    raise
             finally:
-                self._defer_immediate_batches(epoch=self.store.maintenance_epoch)
+                with self._staff_send_guard:
+                    self._history_maintenance_active = False
+                current_epoch = self.store.maintenance_epoch
+                if self._loop is not None and current_epoch == epoch:
+                    self._media_pending_epoch = epoch
+                elif self._media_pending_epoch != current_epoch:
+                    self._media_pending_epoch = None
+                self._media_paused = False
+                self._start_inbound_media_worker()
+                self._defer_immediate_batches(epoch=current_epoch)
                 self.notify_scheduler()
 
     async def clear_operational_history(self) -> dict[str, int]:
@@ -463,10 +519,11 @@ class SupportPipeline:
         recovered_immediate = await self._refill_immediate_tasks()
         self._scheduler_task = self._loop.create_task(self._scheduler_loop(), name="support-merge-scheduler")
 
-        epoch, pending_inbound = await asyncio.to_thread(self.store.recover_pending_inbound_work)
-        if pending_inbound:
+        epoch, pending_replies = await asyncio.to_thread(self.store.recover_pending_inbound_work)
+        self._notify_inbound_media(epoch)
+        if pending_replies:
             recovery = self._loop.create_task(
-                self._recover_pending_inbound_work(pending_inbound, epoch),
+                self._recover_pending_inbound_replies(pending_replies, epoch),
                 name="support-inbound-recovery",
             )
             self._track_draining_task(recovery)
@@ -546,6 +603,7 @@ class SupportPipeline:
         self._immediate_backlog = None
         self._draining_tasks.clear()
         self._media_tasks.clear()
+        self._media_pending_epoch = None
         self._pending_promoted_batches.clear()
         self._wakeup = None
         self._loop = None
@@ -789,10 +847,16 @@ class SupportPipeline:
         category = result.filter_decision.category
         if category == "human_request" and result.preempted_batch_id is not None:
             self._cancel_batch_task(result.preempted_batch_id)
-        if result.pending_direct_reply or result.pending_media_attachment_id is not None:
-            epoch, pending = await asyncio.to_thread(self.store.pending_inbound_work, result.seq)
+        if result.pending_media_attachment_id is not None:
+            if self._loop is not None:
+                self._notify_inbound_media(result.maintenance_epoch)
+            else:
+                await self._download_inbound_media(result.seq, result.maintenance_epoch)
+            return
+        if result.pending_direct_reply:
+            epoch, pending = await asyncio.to_thread(self.store.pending_inbound_replies, result.seq)
             if pending and epoch == result.maintenance_epoch:
-                await self._process_pending_inbound_work(pending[0], epoch)
+                await self._process_pending_inbound_reply(pending[0], epoch)
             if result.maintenance_epoch != self.store.maintenance_epoch:
                 return
 
@@ -844,21 +908,14 @@ class SupportPipeline:
                     store=self.store,
                 )
 
-    async def _recover_pending_inbound_work(self, pending: list[sqlite3.Row], epoch: int) -> None:
+    async def _recover_pending_inbound_replies(self, pending: list[sqlite3.Row], epoch: int) -> None:
         for work in pending:
             if self._stop_requested or epoch != self.store.maintenance_epoch:
                 return
-            await self._process_pending_inbound_work(work, epoch)
+            await self._process_pending_inbound_reply(work, epoch)
 
-    async def _process_pending_inbound_work(self, work: sqlite3.Row, epoch: int) -> None:
+    async def _process_pending_inbound_reply(self, work: sqlite3.Row, epoch: int) -> None:
         seq = work["event_seq"]
-        if work["attachment_id"] is not None:
-            await self._download_inbound_media(
-                work["attachment_id"], work["wechat_media_id"], work["source_url"],
-                seq=seq, expected_epoch=epoch,
-            )
-            return
-
         kind = work["reply_kind"]
         trigger_kind = kind
         if kind in ("gray_enroll_added", "gray_enroll_removed"):
@@ -885,56 +942,102 @@ class SupportPipeline:
             inbound_epoch=epoch,
         )
 
-    async def _download_inbound_media(
-        self,
-        attachment_id: int,
-        wechat_media_id: str,
-        pic_url: str,
-        *,
-        seq: int,
-        expected_epoch: int,
-    ) -> None:
-        """Download and locally persist an inbound image attachment as a tracked task without raising."""
-        task = asyncio.create_task(
-            self._run_inbound_media_download(
-                attachment_id,
-                wechat_media_id,
-                pic_url,
-                seq=seq,
-                expected_epoch=expected_epoch,
-            ),
-            name=f"support-media-{attachment_id}",
-        )
+    def _notify_inbound_media(self, epoch: int) -> None:
+        self._media_pending_epoch = epoch
+        self._start_inbound_media_worker()
+
+    def _start_inbound_media_worker(self) -> None:
+        epoch = self._media_pending_epoch
+        if (
+            self._loop is not None and not self._stop_requested and not self._media_paused
+            and epoch is not None and not self._media_tasks and self._media_io is None
+        ):
+            self._start_media_task(epoch)
+
+    def _start_media_task(self, epoch: int, *, event_seq: int | None = None) -> asyncio.Task[None]:
+        task = asyncio.create_task(self._drain_inbound_media(epoch, event_seq), name="support-inbound-media")
         self._media_tasks.add(task)
-        task.add_done_callback(self._media_tasks.discard)
+        task.add_done_callback(self._media_task_done)
+        return task
+
+    def _media_task_done(self, task: asyncio.Task[None]) -> None:
+        self._media_tasks.discard(task)
+        self._start_inbound_media_worker()
+
+    async def _drain_inbound_media(self, epoch: int, event_seq: int | None) -> None:
+        try:
+            if event_seq is not None:
+                await self._run_inbound_media_download(epoch, event_seq=event_seq)
+                return
+            while not self._stop_requested:
+                if self._media_pending_epoch == epoch:
+                    self._media_pending_epoch = None
+                if not await self._run_inbound_media_download(epoch):
+                    return
+        except sqlite3.Error as exc:
+            _LOGGER.warning("Inbound media queue claim failed: reason=%s", type(exc).__name__)
+
+    async def _download_inbound_media(self, event_seq: int, expected_epoch: int) -> None:
+        """Run one committed download for a caller without a running scheduler."""
+        stop_requested = self._stop_requested
+        while self._media_tasks or self._media_io is not None:
+            waitables = self._media_tasks if self._media_tasks else (self._media_io,)
+            await asyncio.wait(waitables, return_when=asyncio.FIRST_COMPLETED)
+            if self._stop_requested != stop_requested or self.store.maintenance_epoch != expected_epoch:
+                return
+        if self._media_paused:
+            return
+
+        task = self._start_media_task(expected_epoch, event_seq=event_seq)
         try:
             await task
         except asyncio.CancelledError:
-            if not task.done():
-                self._track_draining_task(task)
-                task.cancel()
-                raise
             current = asyncio.current_task()
-            if current is not None and current.cancelling() > 0:
+            if current is not None and current.cancelling():
                 raise
-            return
 
-    async def _run_inbound_media_download(
-        self,
-        attachment_id: int,
-        wechat_media_id: str,
-        pic_url: str,
-        *,
-        seq: int,
-        expected_epoch: int,
-    ) -> None:
-        """Execute one tracked inbound media download guarded by maintenance epoch and attachment identity."""
+    async def _run_inbound_media_download(self, epoch: int, *, event_seq: int | None = None) -> bool:
+        cancelled = threading.Event()
+        self._media_io = asyncio.get_running_loop().run_in_executor(
+            None, self._consume_inbound_image, epoch, event_seq, cancelled,
+        )
+        self._media_io.add_done_callback(self._media_io_done)
+        try:
+            return await asyncio.shield(self._media_io)
+        except asyncio.CancelledError:
+            # A failed maintenance transaction keeps this claim. A committed one
+            # changes the epoch, so the worker will discard the old image.
+            if not self._media_paused or self._stop_requested:
+                cancelled.set()
+            raise
+
+    def _media_io_done(self, work: asyncio.Future[bool]) -> None:
+        self._media_io = None
+        if not work.cancelled():
+            work.exception()
+        self._start_inbound_media_worker()
+
+    def _consume_inbound_image(self, expected_epoch: int, event_seq: int | None, cancelled: threading.Event) -> bool:
+        with self.store._lock:
+            if cancelled.is_set() or (event_seq is None and self._stop_requested):
+                return False
+            work = self.store.claim_pending_inbound_image(expected_epoch, event_seq=event_seq)
+        if work is None:
+            return False
+        self._fetch_and_save_inbound_image(work, expected_epoch, cancelled)
+        return True
+
+    def _fetch_and_save_inbound_image(self, work: sqlite3.Row, expected_epoch: int, cancelled: threading.Event) -> None:
+        attachment_id = work["attachment_id"]
+        seq = work["event_seq"]
+        wechat_media_id = work["wechat_media_id"]
+        pic_url = work["source_url"]
         media_store = self.store.media_store
         fetch_media = self.fetch_media_fn
 
-        def _fetch_claimed_media() -> bytes | None:
-            if not self.store.claim_pending_inbound_work(seq, expected_epoch, attachment_id=attachment_id):
-                return None
+        try:
+            if cancelled.is_set() or self.store.maintenance_epoch != expected_epoch:
+                return
             if fetch_media is None or media_store is None:
                 self.store.update_media_attachment_fetched(
                     attachment_id,
@@ -944,51 +1047,40 @@ class SupportPipeline:
                     expected_event_seq=seq,
                     expected_wechat_media_id=wechat_media_id,
                 )
-                return None
+                return
             try:
-                return fetch_media(wechat_media_id, pic_url)
+                raw_bytes = fetch_media(wechat_media_id, pic_url)
             except (TimeoutError, ConnectionError):
                 # The WeChat client already retries its wrapped transport failures.
-                if self._stop_requested or self.store.maintenance_epoch != expected_epoch:
-                    return None
-                return fetch_media(wechat_media_id, pic_url)
+                if cancelled.is_set() or self._stop_requested or self.store.maintenance_epoch != expected_epoch:
+                    return
+                raw_bytes = fetch_media(wechat_media_id, pic_url)
 
-        try:
-            raw_bytes = await asyncio.to_thread(_fetch_claimed_media)
-            if raw_bytes is None or self.store.maintenance_epoch != expected_epoch:
-                return
-
-            def _save_and_commit() -> tuple[Any, bool]:
-                with self.store._lock:
-                    if self.store.maintenance_epoch != expected_epoch:
-                        return None, False
-                    stored_file = media_store.save_bytes(raw_bytes)
-                    updated = False
-                    try:
-                        updated = bool(
-                            self.store.update_media_attachment_fetched(
-                                attachment_id,
-                                status="ready",
-                                mime_type=stored_file.mime_type,
-                                byte_size=stored_file.byte_size,
-                                storage_name=stored_file.storage_name,
-                                sha256=stored_file.sha256,
-                                error="",
-                                expected_maintenance_epoch=expected_epoch,
-                                expected_event_seq=seq,
-                                expected_wechat_media_id=wechat_media_id,
-                            )
-                        )
-                    finally:
-                        if not updated:
-                            try:
-                                media_store.delete_files([stored_file.storage_name])
-                            except Exception:
-                                pass
-                    return stored_file, updated
-
-            stored, updated = await asyncio.to_thread(_save_and_commit)
-            if not updated or stored is None:
+            with self.store._lock:
+                if raw_bytes is None or cancelled.is_set() or self.store.maintenance_epoch != expected_epoch:
+                    return
+                stored = media_store.save_bytes(raw_bytes)
+                updated = False
+                try:
+                    updated = self.store.update_media_attachment_fetched(
+                        attachment_id,
+                        status="ready",
+                        mime_type=stored.mime_type,
+                        byte_size=stored.byte_size,
+                        storage_name=stored.storage_name,
+                        sha256=stored.sha256,
+                        error="",
+                        expected_maintenance_epoch=expected_epoch,
+                        expected_event_seq=seq,
+                        expected_wechat_media_id=wechat_media_id,
+                    )
+                finally:
+                    if not updated:
+                        try:
+                            media_store.delete_files([stored.storage_name])
+                        except Exception:
+                            pass
+            if not updated:
                 return
             log_info(
                 "pipeline",
@@ -1005,17 +1097,14 @@ class SupportPipeline:
                 store=self.store,
                 also_stdlib=False,
             )
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
-            if self.store.maintenance_epoch != expected_epoch:
-                return
             err_code = str(exc) if isinstance(exc, MediaValidationError) else type(exc).__name__
             updated = False
-            try:
-                updated = bool(
-                    await asyncio.to_thread(
-                        self.store.update_media_attachment_fetched,
+            with self.store._lock:
+                if cancelled.is_set() or self.store.maintenance_epoch != expected_epoch:
+                    return
+                try:
+                    updated = self.store.update_media_attachment_fetched(
                         attachment_id,
                         status="failed",
                         error=err_code,
@@ -1023,9 +1112,8 @@ class SupportPipeline:
                         expected_event_seq=seq,
                         expected_wechat_media_id=wechat_media_id,
                     )
-                )
-            except Exception:
-                pass
+                except Exception:
+                    pass
             if not updated:
                 return
             log_warning(
@@ -1080,7 +1168,8 @@ class SupportPipeline:
         while True:
             tasks = self._immediate_tasks | self._draining_tasks | self._media_tasks
             has_backlog = self._immediate_backlog is not None and not self._stop_requested
-            if not tasks and not has_backlog:
+            media_io = self._media_io if self._media_pending_epoch is not None and not self._media_paused else None
+            if not tasks and not has_backlog and media_io is None:
                 return
             remaining = deadline - loop.time()
             if remaining <= 0.0:
@@ -1088,8 +1177,11 @@ class SupportPipeline:
             if has_backlog and len(self._immediate_tasks) < self.max_concurrent_triage:
                 await asyncio.wait_for(self._refill_immediate_tasks(), timeout=remaining)
                 tasks = self._immediate_tasks | self._draining_tasks | self._media_tasks
-            if tasks:
-                await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED)
+            if tasks or media_io is not None:
+                await asyncio.wait(
+                    tasks if media_io is None else (*tasks, media_io),
+                    timeout=max(0.0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED,
+                )
 
     def _track_draining_task(self, task: asyncio.Task[None]) -> None:
         if task.done():
@@ -1837,6 +1929,66 @@ class SupportPipeline:
                 inbound_epoch=inbound_epoch,
             )
 
+    def staff_reply_epoch(self) -> int | None:
+        """Snapshot history for a new send only when maintenance is idle."""
+        with self._staff_send_guard:
+            return None if self._history_maintenance_active else self.store.maintenance_epoch
+
+    @contextlib.asynccontextmanager
+    async def staff_reply_context(
+        self, account_id: str, reader_id: str, expected_epoch: int | None = None,
+    ) -> AsyncIterator[int | None]:
+        """Hold the reader's send context through delivery and local settlement."""
+        key = (asyncio.current_task(), account_id, reader_id)
+        with self._staff_send_guard:
+            active_epoch = self._staff_send_epochs.get(key)
+        if active_epoch is not None:
+            yield active_epoch if expected_epoch in (None, active_epoch) else None
+            return
+        epoch = self.staff_reply_epoch()
+        if epoch is None or (expected_epoch is not None and expected_epoch != epoch):
+            yield None
+            return
+        async with self.reader_reply_locks.acquire(account_id, reader_id):
+            completion = None
+            with self._staff_send_guard:
+                if not self._history_maintenance_active and self.store.maintenance_epoch == epoch:
+                    completion = Future[None]()
+                    self._staff_send_epochs[key] = epoch
+                    self._pending_staff_sends[completion] = None
+            if completion is None:
+                yield None
+                return
+            try:
+                yield epoch
+            finally:
+                with self._staff_send_guard:
+                    del self._staff_send_epochs[key]
+                    del self._pending_staff_sends[completion]
+                completion.set_result(None)
+
+    async def _staff_send_in_thread(self, fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+        call = partial(copy_context().run, fn, *args, **kwargs)
+        worker = asyncio.get_running_loop().run_in_executor(None, call)
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # The request can record an unknown result, but the sender may still be running.
+            completion = Future[None]()
+            with self._staff_send_guard:
+                self._pending_staff_sends[completion] = worker
+
+            def finish(result: asyncio.Future[_T]) -> None:
+                if not result.cancelled():
+                    result.exception()
+                with self._staff_send_guard:
+                    del self._pending_staff_sends[completion]
+                completion.set_result(None)
+
+            worker.add_done_callback(finish)
+            raise
+
+    @_guard_staff_send
     async def deliver_staff_reply(
         self,
         *,
@@ -1917,7 +2069,7 @@ class SupportPipeline:
                 "errmsg": "send_client_unavailable",
             }
         try:
-            result = await asyncio.to_thread(sender, reader_id, content)
+            result = await self._staff_send_in_thread(sender, reader_id, content)
         except (Exception, asyncio.CancelledError) as exc:
             errmsg = type(exc).__name__
             recorded = self.store.finish_outbound_reply(reply_id, status="unknown", errmsg=errmsg, expected_epoch=epoch)
@@ -2037,6 +2189,7 @@ class SupportPipeline:
         )
         return delivery
 
+    @_guard_staff_send
     async def deliver_staff_image_reply(
         self,
         *,
@@ -2156,11 +2309,11 @@ class SupportPipeline:
 
         try:
             if "before_send" in inspect.signature(sender).parameters:
-                result = await asyncio.to_thread(
+                result = await self._staff_send_in_thread(
                     sender, reader_id, image_bytes, filename, mime_type, before_send=_before_send,
                 )
             elif _before_send():
-                result = await asyncio.to_thread(sender, reader_id, image_bytes, filename, mime_type)
+                result = await self._staff_send_in_thread(sender, reader_id, image_bytes, filename, mime_type)
             else:
                 result = {"ok": False, "errmsg": "stale_reply_context"}
         except (Exception, asyncio.CancelledError) as exc:
@@ -2285,7 +2438,7 @@ class SupportPipeline:
             )
         elif reply_id:
             if ok and media_store is not None:
-                reply_id, attachment_id = await asyncio.shield(asyncio.to_thread(_finish_image_reply, reply_id))
+                reply_id, attachment_id = await self._staff_send_in_thread(_finish_image_reply, reply_id)
             else:
                 reply_id, attachment_id = _finish_image_reply(reply_id)
         delivery = {
@@ -2388,55 +2541,46 @@ class SupportPipeline:
             image_items = [(image_filename or "reply.png", image_bytes)]
         else:
             image_items = []
-        has_images = bool(image_items)
-        if not has_text and not has_images:
-            return {
-                "ok": False,
-                "status": "failed",
-                "partial_sent": False,
-                "sent_count": 0,
-                "unknown_count": 0,
-                "expected_count": 0,
-                "text_result": None,
-                "image_result": None,
-                "image_results": [],
-                "errmsg": "empty_reply",
-            }
-
+        expected_count = (1 if has_text else 0) + len(image_items)
         text_result: dict[str, Any] | None = None
         image_results: list[dict[str, Any]] = []
-        epoch = self.store.maintenance_epoch
+        errs: list[str] = []
+        if not expected_count:
+            errs.append("empty_reply")
+        else:
+            async with self.staff_reply_context(account_id, reader_id) as epoch:
+                if epoch is None:
+                    errs.append("stale_reply_context")
+                else:
+                    if has_text:
+                        text_result = await self.deliver_staff_reply(
+                            account_id=account_id,
+                            reader_id=reader_id,
+                            trigger_ref_id=trigger_ref_id,
+                            content=clean_text,
+                            operator_username=operator_username,
+                            trigger_kind=trigger_kind,
+                            seq=seq,
+                            case_id=case_id,
+                            expected_department=expected_department,
+                            expected_maintenance_epoch=epoch,
+                        )
+                    for img_fname, img_data in image_items:
+                        img_res = await self.deliver_staff_image_reply(
+                            account_id=account_id,
+                            reader_id=reader_id,
+                            trigger_ref_id=trigger_ref_id,
+                            image_bytes=img_data,
+                            filename=img_fname,
+                            operator_username=operator_username,
+                            trigger_kind=trigger_kind,
+                            seq=seq,
+                            case_id=case_id,
+                            expected_department=expected_department,
+                            expected_maintenance_epoch=epoch,
+                        )
+                        image_results.append(img_res)
 
-        if has_text:
-            text_result = await self.deliver_staff_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_ref_id=trigger_ref_id,
-                content=clean_text,
-                operator_username=operator_username,
-                trigger_kind=trigger_kind,
-                seq=seq,
-                case_id=case_id,
-                expected_department=expected_department,
-                expected_maintenance_epoch=epoch,
-            )
-        for img_fname, img_data in image_items:
-            img_res = await self.deliver_staff_image_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_ref_id=trigger_ref_id,
-                image_bytes=img_data,
-                filename=img_fname,
-                operator_username=operator_username,
-                trigger_kind=trigger_kind,
-                seq=seq,
-                case_id=case_id,
-                expected_department=expected_department,
-                expected_maintenance_epoch=epoch,
-            )
-            image_results.append(img_res)
-
-        expected_count = (1 if has_text else 0) + len(image_items)
         sent_count = (
             (1 if (text_result is not None and text_result.get("ok")) else 0)
             + sum(1 for item in image_results if item.get("ok"))
@@ -2445,9 +2589,8 @@ class SupportPipeline:
             (1 if text_result is not None and text_result.get("status") == "unknown" else 0)
             + sum(1 for item in image_results if item.get("status") == "unknown")
         )
-        ok = sent_count == expected_count
+        ok = expected_count > 0 and sent_count == expected_count
         partial_sent = 0 < sent_count < expected_count
-        errs: list[str] = []
         if text_result is not None and not text_result.get("ok"):
             errs.append(str(text_result.get("errmsg") or "text_send_failed"))
         for item in image_results:
@@ -2466,6 +2609,7 @@ class SupportPipeline:
             "errmsg": "; ".join(e for e in errs if e),
         }
 
+    @_guard_staff_send
     async def deliver_shadow_reply(
         self,
         *,
@@ -2478,9 +2622,10 @@ class SupportPipeline:
         seq: int | None = None,
         batch_id: int | None = None,
         case_id: int | None = None,
+        expected_maintenance_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Claim a stored shadow reply before sending it through custom/send."""
-        epoch = self.store.maintenance_epoch
+        epoch = self.store.maintenance_epoch if expected_maintenance_epoch is None else expected_maintenance_epoch
         if trigger_kind == "campus_clarify" and case_id is not None:
             case = await asyncio.to_thread(self.store.get_recent_campus_case, account_id, reader_id)
             if case is None or case["case_id"] != case_id or case["campus"] is not None or case["campus_asked_at_epoch"] is not None:
@@ -2517,7 +2662,7 @@ class SupportPipeline:
         if not claimed:
             return {"ok": False, "reply_id": reply_id, "status": status, "errcode": None, "errmsg": "shadow_not_claimed"}
         try:
-            result = await asyncio.to_thread(send, reader_id, content)
+            result = await self._staff_send_in_thread(send, reader_id, content)
         except asyncio.CancelledError:
             self.store.finish_unsent_shadow_reply(reply_id, expected_epoch=epoch, errmsg="delivery_unconfirmed")
             raise

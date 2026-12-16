@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -1626,6 +1628,80 @@ class ImageSchemeAAndRetentionTests(unittest.TestCase):
         finally:
             store.close()
 
+
+    def test_purge_commit_failure_preserves_media(self) -> None:
+        db = self.root / "purge_commit_failure.sqlite"
+        with SupportStore(db, retention_seconds=10, clock=self.clock) as store:
+            media = store.media_store
+            assert media is not None
+            saved = media.save_bytes(_PNG_BYTES)
+            attachment_id = store.create_outbound_image_attachment(
+                account_id="account", reader_id="reader", mime_type=saved.mime_type,
+                byte_size=saved.byte_size, storage_name=saved.storage_name, sha256=saved.sha256,
+            )
+            self.clock.advance(11)
+
+            def deny_commit(action, operation, *_):
+                if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            store._conn.set_authorizer(deny_commit)
+            try:
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "not authorized"):
+                    store.purge_expired_events()
+            finally:
+                store._conn.set_authorizer(None)
+
+        with SupportStore(db, retention_seconds=10, clock=self.clock) as store:
+            self.assertEqual(store.get_media_attachment(attachment_id)["fetch_status"], "ready")
+            self.assertEqual(media.read_bytes(saved.storage_name), _PNG_BYTES)
+            store.purge_expired_events()
+            self.assertIsNone(store.get_media_attachment(attachment_id))
+            self.assertFalse(media.exists(saved.storage_name))
+
+    def test_purge_media_retry_after_restart(self) -> None:
+        for phase in ("before_unlink", "after_unlink"):
+            with self.subTest(phase=phase):
+                db = self.root / phase / "support.sqlite"
+                with SupportStore(db, retention_seconds=10, clock=self.clock) as store:
+                    media = store.media_store
+                    assert media is not None
+                    saved = media.save_bytes(_PNG_BYTES)
+                    attachment_id = store.create_outbound_image_attachment(
+                        account_id="account", reader_id="reader", mime_type=saved.mime_type,
+                        byte_size=saved.byte_size, storage_name=saved.storage_name, sha256=saved.sha256,
+                    )
+                crashed = subprocess.run(
+                    [sys.executable, "-c", """
+import os
+import sys
+from support_backend.db import SupportStore
+
+with SupportStore(sys.argv[1], retention_seconds=10) as store:
+    delete_files = store.media_store.delete_files
+    def interrupt(storage_names):
+        if sys.argv[3] == 'after_unlink':
+            delete_files(storage_names)
+        os._exit(76)
+    store.media_store.delete_files = interrupt
+    store.purge_expired_events(now_epoch=float(sys.argv[2]))
+""", str(db), str(self.clock() + 11), phase],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(crashed.returncode, 76, crashed.stderr)
+                self.assertEqual(media.exists(saved.storage_name), phase == "before_unlink")
+                with SupportStore(db, retention_seconds=0, clock=self.clock) as store:
+                    attachment = store.get_media_attachment(attachment_id)
+                    self.assertIsNotNone(attachment)
+                    self.assertTrue(attachment["fetch_error"].startswith("purge_pending:"))
+                    self.assertEqual(
+                        media.read_bytes(saved.storage_name),
+                        _PNG_BYTES if phase == "before_unlink" else None,
+                    )
+                    store.purge_expired_events()
+                    self.assertIsNone(store.get_media_attachment(attachment_id))
+                    self.assertFalse(media.exists(saved.storage_name))
 
     def test_purge_keeps_failed_media_for_retry_after_reopen(self) -> None:
         db = self.root / "retry_media.sqlite"

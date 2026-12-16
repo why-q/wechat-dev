@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -153,6 +154,30 @@ class DashboardRouteTests(unittest.TestCase):
 
     def _request_headers(self, role: str, password: str) -> dict[str, str]:
         return {"authorization": _basic_auth(role, password)}
+
+    def test_other_requests_can_progress_during_dashboard_analytics(self):
+        for role in ("admin", "librarian"):
+            method = f"dashboard_{role}_analytics"
+            analytics = getattr(self.store, method)
+            progressed = threading.Event()
+
+            async def serve(scope, receive, send):
+                loop = asyncio.get_running_loop()
+
+                def slow_analytics(*args, **kwargs):
+                    loop.call_soon_threadsafe(progressed.set)
+                    self.assertTrue(progressed.wait(2), "analytics blocked the request loop")
+                    return analytics(*args, **kwargs)
+
+                with mock.patch.object(self.store, method, slow_analytics):
+                    await self.app(scope, receive, send)
+
+            with self.subTest(role=role):
+                response = _ASGIClient(serve).request(
+                    "GET", f"/dashboard/{role}", headers=self._request_headers(role, f"{role}-test-password"),
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(progressed.is_set())
 
     def test_account_management_audits_successful_mutations(self):
         operator = "audit_admin"

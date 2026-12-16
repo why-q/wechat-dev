@@ -579,6 +579,17 @@ class SupportStore:
             with self._conn:
                 self._apply_history_retention()
             self._enforce_permissions()
+            if self.media_store is not None:
+                try:
+                    self.media_store.recover_staged_restore_files(
+                        self.list_retained_media_storage_names()
+                    )
+                except OSError as exc:
+                    log_warning(
+                        "storage", "history.restore_media_recovery_failed",
+                        "恢复图片暂存清理失败，将在下次启动重试",
+                        detail={"errno": exc.errno}, store=self,
+                    )
         except BaseException:
             self._conn.close()
             raise
@@ -1555,7 +1566,7 @@ class SupportStore:
             )
 
     def recover_pending_inbound_work(self) -> tuple[int, list[sqlite3.Row]]:
-        """Requeue unfinished downloads on startup, including previously claimed images."""
+        """Requeue unfinished downloads and return unstarted direct replies."""
         with self._lock:
             with self._conn:
                 self._conn.execute(
@@ -1567,42 +1578,52 @@ class SupportStore:
                     WHERE media.direction = 'inbound' AND media.fetch_status = 'pending'
                     """
                 )
-            return self.pending_inbound_work()
+            return self.pending_inbound_replies()
 
-    def pending_inbound_work(self, event_seq: int | None = None) -> tuple[int, list[sqlite3.Row]]:
-        """Return work that has not begun, together with its maintenance epoch."""
-        where = "" if event_seq is None else "WHERE work.event_seq = ?"
+    def pending_inbound_replies(self, event_seq: int | None = None) -> tuple[int, list[sqlite3.Row]]:
+        """Return direct replies that have not begun, together with their maintenance epoch."""
+        event_filter = "" if event_seq is None else "AND work.event_seq = ?"
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT work.*, event.account_id, event.reader_id, media.wechat_media_id, media.source_url
+                SELECT work.event_seq, work.reply_kind, work.reply_ref_id, event.account_id, event.reader_id
                 FROM pending_inbound_work AS work
                 JOIN inbound_events AS event ON event.seq = work.event_seq
-                LEFT JOIN media_attachments AS media ON media.attachment_id = work.attachment_id
-                {where}
+                WHERE work.attachment_id IS NULL {event_filter}
                 ORDER BY work.event_seq
                 """,
                 () if event_seq is None else (event_seq,),
             ).fetchall()
             return self._maintenance_epoch, rows
 
-    def claim_pending_inbound_work(
-        self, event_seq: int, expected_epoch: int, *, attachment_id: int | None = None,
-    ) -> bool:
-        """Consume the marker before an attempt whose result may never be recorded."""
+    def claim_pending_inbound_image(
+        self, expected_epoch: int, *, event_seq: int | None = None,
+    ) -> sqlite3.Row | None:
+        """Take one eligible image just before downloading; its attachment stays pending until completion."""
+        event_filter = "" if event_seq is None else "AND media.event_seq = ?"
         with self._lock, self._conn:
             if self._maintenance_epoch != expected_epoch:
-                return False
-            claim = self._conn.execute("DELETE FROM pending_inbound_work WHERE event_seq = ?", (event_seq,))
-            if claim.rowcount != 1:
-                return False
-            return attachment_id is None or self._conn.execute(
-                """
-                SELECT 1 FROM media_attachments
-                WHERE attachment_id = ? AND event_seq = ? AND direction = 'inbound' AND fetch_status = 'pending'
+                return None
+            claimed = self._conn.execute(
+                f"""
+                DELETE FROM pending_inbound_work WHERE event_seq = (
+                    SELECT media.event_seq
+                    FROM media_attachments AS media
+                    JOIN pending_inbound_work AS work
+                      ON work.event_seq = media.event_seq AND work.attachment_id = media.attachment_id
+                    WHERE media.direction = 'inbound' AND media.fetch_status = 'pending' {event_filter}
+                    ORDER BY media.event_seq
+                    LIMIT 1
+                ) RETURNING attachment_id
                 """,
-                (attachment_id, event_seq),
-            ).fetchone() is not None
+                () if event_seq is None else (event_seq,),
+            ).fetchone()
+            if claimed is None:
+                return None
+            return self._conn.execute(
+                "SELECT event_seq, attachment_id, wechat_media_id, source_url FROM media_attachments WHERE attachment_id = ?",
+                (claimed["attachment_id"],),
+            ).fetchone()
 
     def _find_active_staff_case_with_ts_for_media_locked(
         self,
@@ -4728,9 +4749,15 @@ class SupportStore:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def max_librarian_inbox_seq(self) -> int:
+        """Capture the sequence bound for an inbox page and its count."""
+        with self._lock:
+            return int(self._conn.execute("SELECT COALESCE(MAX(seq), 0) FROM inbound_events").fetchone()[0])
+
     def count_librarian_inbox(
         self,
         *,
+        through_seq: int | None = None,
         hide_auto_replied: bool = False,
         inbox_filter: str | None = None,
     ) -> int:
@@ -4739,12 +4766,14 @@ class SupportStore:
         with self._lock:
             revision = None
             if self.retention_seconds <= 0 and not self._conn.in_transaction:
-                # Explicit deadlines can still be written by another store with finite retention.
+                # Reuse the live count only when the bound covers all rows without explicit expiry.
                 revision = self._conn.execute(
                     """
                     SELECT value FROM schema_meta WHERE key = 'inbox_count_revision'
+                    AND NOT EXISTS (SELECT 1 FROM inbound_events WHERE seq > ?)
                     AND NOT EXISTS (SELECT 1 FROM inbound_events WHERE expires_at_epoch IS NOT NULL)
-                    """
+                    """,
+                    (through_seq,),
                 ).fetchone()
                 if revision is not None:
                     if revision[0] != self._inbox_count_revision:
@@ -4764,6 +4793,9 @@ class SupportStore:
             if self.retention_seconds > 0:
                 clauses.append("ie.received_at_epoch >= ?")
                 params.append(now - self.retention_seconds)
+            if through_seq is not None:
+                clauses.append("ie.seq <= ?")
+                params.append(through_seq)
             _append_inbox_filter_clauses(clauses, resolved_filter)
             row = self._conn.execute(
                 f"""
@@ -4782,6 +4814,7 @@ class SupportStore:
         self,
         *,
         before: int | None = None,
+        through_seq: int | None = None,
         limit: int = 50,
         offset: int = 0,
         hide_auto_replied: bool = False,
@@ -4806,6 +4839,9 @@ class SupportStore:
             if before is not None:
                 clauses.append("ie.seq < ?")
                 params.append(int(before))
+            if through_seq is not None:
+                clauses.append("ie.seq <= ?")
+                params.append(through_seq)
             _append_inbox_filter_clauses(clauses, resolved_filter)
             params.extend((bounded, safe_offset))
             rows = self._conn.execute(
@@ -6420,8 +6456,6 @@ class SupportStore:
 
     def purge_expired_events(self, *, now_epoch: float | None = None) -> int:
         """Purge expired history outside active batches and retain failed media for retry."""
-        if self.retention_seconds <= 0:
-            return 0
         failure: OSError | None = None
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -6429,30 +6463,38 @@ class SupportStore:
             att_map = {
                 int(row["attachment_id"]): str(row["storage_name"] or "")
                 for row in self._conn.execute(
-                    """
-                    SELECT ma.attachment_id, ma.storage_name
-                    FROM media_attachments AS ma
-                    LEFT JOIN inbound_events AS ie ON ie.seq = ma.event_seq
-                    WHERE ma.expires_at_epoch IS NOT NULL
-                      AND ma.expires_at_epoch <= ?
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM merge_batches AS mb
-                          WHERE mb.batch_id IN (ma.batch_id, ie.batch_id)
-                            AND mb.status IN ('open', 'processing', 'queued')
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM batch_messages AS bm
-                          JOIN merge_batches AS mb ON mb.batch_id = bm.batch_id
-                          WHERE bm.event_seq = ma.event_seq
-                            AND mb.status IN ('open', 'processing', 'queued')
-                      )
-                    """,
-                    (now_val,),
+                    "SELECT attachment_id, storage_name FROM media_attachments WHERE fetch_error GLOB 'purge_pending:*'"
                 )
             }
+            if self.retention_seconds > 0:
+                att_map.update({
+                    int(row["attachment_id"]): str(row["storage_name"] or "")
+                    for row in self._conn.execute(
+                        """
+                        SELECT ma.attachment_id, ma.storage_name
+                        FROM media_attachments AS ma
+                        LEFT JOIN inbound_events AS ie ON ie.seq = ma.event_seq
+                        WHERE ma.expires_at_epoch IS NOT NULL
+                          AND ma.expires_at_epoch <= ?
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM merge_batches AS mb
+                              WHERE mb.batch_id IN (ma.batch_id, ie.batch_id)
+                                AND mb.status IN ('open', 'processing', 'queued')
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM batch_messages AS bm
+                              JOIN merge_batches AS mb ON mb.batch_id = bm.batch_id
+                              WHERE bm.event_seq = ma.event_seq
+                                AND mb.status IN ('open', 'processing', 'queued')
+                          )
+                        """,
+                        (now_val,),
+                    )
+                })
             failed_names: set[str] = set()
+            candidate_names: set[str] = set()
             if self.media_store is not None:
                 candidate_names = {name for name in att_map.values() if name}
                 if candidate_names:
@@ -6463,13 +6505,19 @@ class SupportStore:
                             candidate_names.discard(row["storage_name"])
                         if not candidate_names:
                             break
-                for name in sorted(candidate_names):
-                    try:
-                        self.media_store.delete_files((name,))
-                    except OSError as exc:
-                        failed_names.add(name)
-                        if failure is None:
-                            failure = exc
+                if candidate_names:
+                    self._conn.executemany(
+                        """
+                        UPDATE media_attachments
+                        SET fetch_error = 'purge_pending:' || fetch_error
+                        WHERE attachment_id = ? AND fetch_error NOT GLOB 'purge_pending:*'
+                        """,
+                        ((att_id,) for att_id, name in att_map.items() if name in candidate_names),
+                    )
+                    # Commit retry state before unlinking, so interruption cannot orphan a still-ready attachment.
+                    self._conn.commit()
+                    failed_names, failure = self.media_store.delete_expired_files(sorted(candidate_names))
+                    self._conn.execute("BEGIN IMMEDIATE")
 
             att_ids_to_delete = [att_id for att_id, name in att_map.items() if name not in failed_names]
             for start in range(0, len(att_ids_to_delete), _PURGE_CHUNK_SIZE):
@@ -6488,34 +6536,36 @@ class SupportStore:
                     chunk,
                 )
 
-            expired_seqs = [
-                int(row["seq"])
-                for row in self._conn.execute(
-                    """
-                    SELECT ie.seq
-                    FROM inbound_events AS ie
-                    WHERE ie.expires_at_epoch IS NOT NULL
-                      AND ie.expires_at_epoch <= ?
-                      AND NOT EXISTS (
-                          SELECT 1 FROM media_attachments AS ma WHERE ma.event_seq = ie.seq
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM batch_messages AS bm
-                          JOIN merge_batches AS mb ON mb.batch_id = bm.batch_id
-                          WHERE bm.event_seq = ie.seq
-                            AND mb.status IN ('open', 'processing', 'queued')
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM merge_batches AS mb
-                          WHERE mb.batch_id = ie.batch_id
-                            AND mb.status IN ('open', 'processing', 'queued')
-                      )
-                    """,
-                    (now_val,),
-                )
-            ]
+            expired_seqs = []
+            if self.retention_seconds > 0:
+                expired_seqs = [
+                    int(row["seq"])
+                    for row in self._conn.execute(
+                        """
+                        SELECT ie.seq
+                        FROM inbound_events AS ie
+                        WHERE ie.expires_at_epoch IS NOT NULL
+                          AND ie.expires_at_epoch <= ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM media_attachments AS ma WHERE ma.event_seq = ie.seq
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM batch_messages AS bm
+                              JOIN merge_batches AS mb ON mb.batch_id = bm.batch_id
+                              WHERE bm.event_seq = ie.seq
+                                AND mb.status IN ('open', 'processing', 'queued')
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM merge_batches AS mb
+                              WHERE mb.batch_id = ie.batch_id
+                                AND mb.status IN ('open', 'processing', 'queued')
+                          )
+                        """,
+                        (now_val,),
+                    )
+                ]
             if expired_seqs:
                 has_preset_drafts = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'preset_drafts'"
@@ -6763,6 +6813,7 @@ class SupportStore:
         if header != _SQLITE_HEADER_MAGIC:
             raise ValueError("invalid_sqlite_header")
 
+        staged_restore_dir: Path | None = None
         src_conn = sqlite3.connect(str(src_file))
         try:
             src_conn.row_factory = sqlite3.Row
@@ -6958,7 +7009,9 @@ class SupportStore:
 
                     if should_sync_media:
                         if self.media_store is not None and media_files:
-                            restored_media_names = self.media_store.stage_restore_files(media_files, live_media_names)
+                            restored_media_names, staged_restore_dir = self.media_store.stage_restore_files(
+                                media_files, live_media_names,
+                            )
                             media_restored = len(restored_media_names)
                         ready_expired = self._reconcile_media_attachments_with_files_locked(
                             restored_media_names,
@@ -6972,9 +7025,21 @@ class SupportStore:
 
                 self._maintenance_epoch = next_epoch
                 if should_sync_media and self.media_store is not None:
-                    # Once the rows commit, only the restored names are live. A retry can also remove orphans.
+                    committed_media_names = set(self.list_retained_media_storage_names())
+                    if staged_restore_dir is not None:
+                        try:
+                            self.media_store.publish_staged_restore_files(
+                                staged_restore_dir, committed_media_names,
+                            )
+                            staged_restore_dir = None
+                        except OSError as exc:
+                            log_warning(
+                                "storage", "history.restore_media_publish_failed",
+                                "备份已恢复，图片暂存将在下次启动重试",
+                                detail={"errno": exc.errno}, store=self,
+                            )
                     try:
-                        self.media_store.clear_all_files(keep=set(restored_media_names.values()))
+                        self.media_store.clear_all_files(keep=committed_media_names)
                     except OSError as exc:
                         log_warning(
                             "storage", "history.restore_media_cleanup_failed",
@@ -6985,8 +7050,25 @@ class SupportStore:
                     media_stats["media_restored"] = media_restored
                     media_stats["media_expired"] = media_expired
             return restored_counts
-        except sqlite3.DatabaseError as exc:
-            raise ValueError("corrupt_sqlite_backup") from exc
+        except BaseException as exc:
+            if staged_restore_dir is not None and self.media_store is not None:
+                try:
+                    with self._lock:
+                        if self._conn.in_transaction:
+                            self._conn.rollback()
+                        current_media_names = set(self.list_retained_media_storage_names())
+                    self.media_store.publish_staged_restore_files(
+                        staged_restore_dir, current_media_names,
+                    )
+                except OSError as cleanup_error:
+                    log_warning(
+                        "storage", "history.restore_media_rollback_failed",
+                        "数据库恢复失败，图片暂存清理失败，将在下次启动重试",
+                        detail={"errno": cleanup_error.errno}, store=self,
+                    )
+            if isinstance(exc, sqlite3.DatabaseError):
+                raise ValueError("corrupt_sqlite_backup") from exc
+            raise
         finally:
             src_conn.close()
 
@@ -13906,38 +13988,36 @@ class SupportStore:
         only_if_submitter: str | None = None,
         only_if_open: bool = False,
     ) -> tuple[bool, list[str]]:
-        """Delete a staff feedback item (with optional ownership/open guards) and unlink disk files."""
+        """Delete feedback and its index only after all attachment files have been cleaned up."""
         fid = int(feedback_id)
         if fid < 1:
             return False, []
-        storage_names: list[str] = []
-        with self._lock:
-            with self._conn:
-                row = self._conn.execute(
-                    "SELECT submitter_username, status FROM staff_feedback_items WHERE feedback_id = ?",
-                    (fid,),
-                ).fetchone()
-                if row is None:
-                    return False, []
-                if only_if_submitter is not None and str(row["submitter_username"] or "") != str(only_if_submitter).strip():
-                    return False, []
-                if only_if_open and str(row["status"] or "") != "open":
-                    return False, []
-                att_rows = self._conn.execute(
-                    "SELECT storage_name FROM staff_feedback_attachments WHERE feedback_id = ?",
-                    (fid,),
-                ).fetchall()
-                storage_names = [
-                    str(r["storage_name"])
-                    for r in att_rows
-                    if str(r["storage_name"] or "").strip()
-                ]
-                self._conn.execute(
-                    "DELETE FROM staff_feedback_items WHERE feedback_id = ?",
-                    (fid,),
-                )
-            if storage_names and self.staff_feedback_media_store is not None:
-                self.staff_feedback_media_store.delete_files(storage_names)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT submitter_username, status FROM staff_feedback_items WHERE feedback_id = ?",
+                (fid,),
+            ).fetchone()
+            if row is None:
+                return False, []
+            if only_if_submitter is not None and str(row["submitter_username"] or "") != str(only_if_submitter).strip():
+                return False, []
+            if only_if_open and str(row["status"] or "") != "open":
+                return False, []
+            att_rows = self._conn.execute(
+                "SELECT storage_name FROM staff_feedback_attachments WHERE feedback_id = ? ORDER BY attachment_id",
+                (fid,),
+            ).fetchall()
+            storage_names = [r["storage_name"] for r in att_rows]
+            if storage_names:
+                media_store = self.staff_feedback_media_store
+                if media_store is None:
+                    raise OSError("staff_feedback_media_store_unavailable")
+                media_store.delete_files(storage_names, strict=True)
+            self._conn.execute(
+                "DELETE FROM staff_feedback_items WHERE feedback_id = ?",
+                (fid,),
+            )
         return True, storage_names
 
     def poll_staff_feedback_notifications(

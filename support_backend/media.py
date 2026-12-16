@@ -62,6 +62,9 @@ _EXT_TO_MIME: dict[str, str] = {
 }
 _SAFE_STORAGE_NAME_RE = re.compile(r"[a-f0-9]{32}\.(?:jpg|png|gif|webp)")
 _TEMP_STORAGE_NAME_RE = re.compile(r"\.tmp-[a-f0-9]{32}")
+_RESTORE_STAGE_NAME_RE = re.compile(r"\.restore-[a-f0-9]{32}")
+_RESTORE_STAGE_MARKER = ".owner"
+_RESTORE_STAGE_MARKER_BYTES = b"wechat-media-restore-stage-v1\n"
 _SAFE_STAFF_FEEDBACK_STORAGE_NAME_RE = re.compile(
     r"^[a-f0-9]{32}\.(?:jpg|png|gif|webp|mp4|webm|mov|mkv|pdf|txt|log|md|csv|json)$"
 )
@@ -549,6 +552,19 @@ class MediaStore:
                 continue
         return removed
 
+    def delete_expired_files(self, storage_names: Iterable[str]) -> tuple[set[str], OSError | None]:
+        """Try all expired files, returning failed names and the first error."""
+        failed: set[str] = set()
+        failure: OSError | None = None
+        for name in storage_names:
+            try:
+                self.delete_files((name,))
+            except OSError as exc:
+                failed.add(name)
+                if failure is None:
+                    failure = exc
+        return failed, failure
+
     def _history_clear_dir(self, epoch: int) -> Path:
         if type(epoch) is not int or epoch < 1:
             raise ValueError("invalid_history_clear_epoch")
@@ -728,8 +744,8 @@ class MediaStore:
 
     def stage_restore_files(
         self, files: Mapping[str, bytes], live_names: Collection[str],
-    ) -> dict[str, str]:
-        """Publish backup images without changing live images. Return backup-to-local names."""
+    ) -> tuple[dict[str, str], Path | None]:
+        """Write backup images to an owned durable stage without touching live files."""
         root = self._ensure_dir()
         names: dict[str, str] = {}
         aliases: set[str] = set()
@@ -740,7 +756,6 @@ class MediaStore:
             existing = self.read_bytes(name)
             if existing != payload and (name in live_names or os.path.lexists(root / name)):
                 ext = Path(name).suffix
-                # Reuse the same complete file on a retry after an interrupted restore.
                 digest = hashlib.sha256(name.encode("ascii"))
                 digest.update(payload)
                 local_name = f"{digest.hexdigest()[:32]}{ext}"
@@ -756,8 +771,137 @@ class MediaStore:
             names[name] = local_name
             if existing != payload:
                 to_write[local_name] = payload
-        self.restore_files(to_write, clear_existing=False)
-        return names
+
+        if not to_write:
+            return names, None
+        stage = root / f".restore-{uuid.uuid4().hex}"
+        created = False
+        try:
+            stage.mkdir(mode=0o700)
+            created = True
+            marker_fd = os.open(
+                stage / _RESTORE_STAGE_MARKER,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            with os.fdopen(marker_fd, "wb") as marker:
+                os.fchmod(marker.fileno(), 0o600)
+                marker.write(_RESTORE_STAGE_MARKER_BYTES)
+                marker.flush()
+                os.fsync(marker.fileno())
+            for name, payload in to_write.items():
+                self._write_new_file(stage / name, payload)
+            self._fsync_directory(stage)
+            self._fsync_directory(root)
+        except BaseException:
+            if created:
+                try:
+                    self._finish_restore_stage(stage, (), require_marker=False)
+                except OSError as cleanup_error:
+                    raise OSError("restore_media_rollback_failed") from cleanup_error
+            raise
+        return names, stage
+
+    def publish_staged_restore_files(
+        self, stage: Path, live_names: Collection[str],
+    ) -> int:
+        """Publish only staged files referenced by committed history; discard all other staged files."""
+        if not self._restore_stage_is_owned(stage):
+            return 0
+        removed = self._finish_restore_stage(stage, live_names)
+        if not removed:
+            raise OSError("invalid_restore_media_stage_contents")
+        return removed
+
+    def recover_staged_restore_files(self, live_names: Collection[str]) -> int:
+        """Finish or discard only owned restore stages after a process restart."""
+        try:
+            root_stat = self.root_dir.lstat()
+        except FileNotFoundError:
+            return 0
+        if not stat.S_ISDIR(root_stat.st_mode):
+            raise NotADirectoryError("invalid_media_directory")
+        keep = {name for name in live_names if is_safe_storage_name(name)}
+        removed = 0
+        for entry in self.root_dir.iterdir():
+            if not _RESTORE_STAGE_NAME_RE.fullmatch(entry.name):
+                continue
+            if not self._restore_stage_is_owned(entry):
+                continue
+            removed += self.publish_staged_restore_files(entry, keep)
+        return removed
+
+    def _restore_stage_is_owned(self, stage: Path) -> bool:
+        try:
+            if not _RESTORE_STAGE_NAME_RE.fullmatch(stage.name):
+                return False
+            if stage.parent.resolve() != self.root_dir.resolve():
+                return False
+            if not stat.S_ISDIR(stage.lstat().st_mode):
+                return False
+            marker = stage / _RESTORE_STAGE_MARKER
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                return False
+            return marker.read_bytes() == _RESTORE_STAGE_MARKER_BYTES
+        except OSError:
+            return False
+
+    def _finish_restore_stage(
+        self, stage: Path, live_names: Collection[str], *, require_marker: bool = True,
+    ) -> int:
+        if not self._restore_stage_is_owned(stage) and require_marker:
+            return 0
+        if stage.parent.resolve() != self.root_dir.resolve():
+            raise OSError("invalid_restore_media_stage")
+        keep = {name for name in live_names if is_safe_storage_name(name)}
+        removed = 0
+        changed_root = False
+        invalid_content = False
+        for entry in stage.iterdir():
+            if entry.name == _RESTORE_STAGE_MARKER:
+                continue
+            try:
+                mode = entry.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if _TEMP_STORAGE_NAME_RE.fullmatch(entry.name):
+                if stat.S_ISREG(mode):
+                    entry.unlink()
+                    removed += 1
+                else:
+                    invalid_content = True
+                continue
+            if not is_safe_storage_name(entry.name) or not stat.S_ISREG(mode):
+                invalid_content = True
+                continue
+            if entry.name in keep:
+                target = self.root_dir / entry.name
+                try:
+                    os.link(entry, target)
+                    self._fsync_directory(self.root_dir)
+                    changed_root = True
+                except FileExistsError:
+                    if self.read_bytes(entry.name) != entry.read_bytes():
+                        raise FileExistsError("restore_media_target_changed")
+                entry.unlink()
+                removed += 1
+            else:
+                entry.unlink()
+                removed += 1
+        self._fsync_directory(stage)
+        if changed_root:
+            self._fsync_directory(self.root_dir)
+        if invalid_content:
+            return 0
+        marker = stage / _RESTORE_STAGE_MARKER
+        if marker.exists() or marker.is_symlink():
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                return 0
+            marker.unlink()
+            removed += 1
+        stage.rmdir()
+        self._fsync_directory(self.root_dir)
+        return removed
 
 
 def sanitize_attachment_display_name(raw: str, *, fallback_ext: str = "") -> str:
@@ -784,7 +928,7 @@ def sanitize_attachment_display_name(raw: str, *, fallback_ext: str = "") -> str
 
 def is_safe_staff_feedback_storage_name(name: object) -> bool:
     """Return True iff `name` matches our strict flat UUID+ext grammar for staff feedback."""
-    return isinstance(name, str) and _SAFE_STAFF_FEEDBACK_STORAGE_NAME_RE.match(name) is not None
+    return isinstance(name, str) and _SAFE_STAFF_FEEDBACK_STORAGE_NAME_RE.fullmatch(name) is not None
 
 
 def detect_video_mime(data: bytes) -> tuple[str, str] | None:
@@ -978,16 +1122,32 @@ class StaffFeedbackMediaStore:
         except OSError:
             return b""
 
-    def delete_files(self, storage_names: Iterable[str]) -> int:
-        """Delete valid non-symlink attachment files inside `root_dir`."""
+    def delete_files(self, storage_names: Iterable[str], *, strict: bool = False) -> int:
+        """Unlink named regular attachments, raising on unsafe paths or I/O errors in strict mode."""
+        try:
+            directory_fd = os.open(self.root_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            if strict:
+                raise
+            return 0
         removed = 0
-        for name in storage_names:
-            path = self.resolve_safe_path(name, require_exists=True)
-            if path is None:
-                continue
-            try:
-                path.unlink()
-                removed += 1
-            except OSError:
-                continue
+        try:
+            for name in storage_names:
+                try:
+                    if not is_safe_staff_feedback_storage_name(name):
+                        raise OSError("invalid_staff_feedback_storage_name")
+                    if not stat.S_ISREG(os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_mode):
+                        raise OSError("invalid_staff_feedback_attachment_file")
+                    os.unlink(name, dir_fd=directory_fd)
+                    removed += 1
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    if strict:
+                        raise
+            if strict:
+                # A retry may need to sync unlinks from a previous failure.
+                os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
         return removed

@@ -270,6 +270,29 @@ class StaffFeedbackStoreTests(unittest.TestCase):
                     store.staff_feedback_media_store.resolve_safe_path(stored_vid.storage_name)
                 )
 
+    def test_delete_preserves_index_and_unrelated_files_for_unsafe_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td, SupportStore(Path(td) / "support.db") as store:
+            media_dir = Path(td) / "staff-feedback-media"
+            media_dir.mkdir()
+            unrelated = Path(td) / "other.txt"
+            unrelated.write_bytes(b"unrelated")
+            symlink = media_dir / ("a" * 32 + ".txt")
+            symlink.symlink_to(unrelated)
+            directory = media_dir / ("b" * 32 + ".txt")
+            directory.mkdir()
+            for name in ("../other.txt", symlink.name, directory.name):
+                with self.subTest(name=name):
+                    feedback = store.create_staff_feedback(
+                        category="bug", title="附件路径", content="反馈内容", submitter_username="lib_a",
+                        attachments=[{"kind": "file", "mime_type": "text/plain", "storage_name": name}],
+                    )
+                    with self.assertRaises(OSError):
+                        store.delete_staff_feedback(feedback["feedback_id"])
+                    self.assertEqual(store.get_staff_feedback(feedback["feedback_id"]), feedback)
+            self.assertEqual(unrelated.read_bytes(), b"unrelated")
+            self.assertTrue(symlink.is_symlink())
+            self.assertTrue(directory.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()
