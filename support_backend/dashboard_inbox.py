@@ -225,7 +225,7 @@ def render_reply_composer_html(
     meta_html = f'<div class="reply-composer-meta">{draft_hint_html}</div>' if draft_hint_html else ""
     return (
         '<div class="reply-composer">'
-        '<textarea class="form-control reply-textarea" name="reply_text" rows="2" maxlength="600" '
+        '<textarea class="form-control reply-textarea" name="reply_text" rows="4" maxlength="600" '
         f'placeholder="{escape_html(placeholder)}"></textarea>'
         '<div class="reply-media-preview" hidden>'
         '<span class="reply-media-list"></span>'
