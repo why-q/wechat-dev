@@ -94,6 +94,7 @@ flowchart TD
 部门归属独立于管理员、馆员角色和操作权限。持有 `view_workbench` 的馆员，包括未分配部门的账号，可查看全部读者私信、历史、附件、意见反馈与分流航图。`reply_reader` 允许在私信里回复，包括已转派的对话；只有当前承办部门及管理员可以更改关联工单。新工单默认归流通部，校区只标记事项。工单详情、内部备注、流转和通知按当前承办部门隔离，管理员保留全局权限。有 `draft_preset` 的馆员可生成草稿，公共模板不按部门隔离。旧数据库账号的部门由管理员在账号页分配；环境变量共用馆员账号如需承办工单，须由管理员创建并分配独立账号。
 
 ### Tier 1 与 Tier 2 分流（`presets.py` / `knowledge.py`）
+- 启动时若部分种子文件迁移失败，服务继续运行。系统日志 `assets.migration_failed` 会列出失败类别、数量及前 10 个文件名。修复源文件或目录权限后重启，服务会重试未完成的类别。
 - **运行时单一可写根目录**：首次启动通过幂等 Seed 迁移（`.seed-state.json`）将只读种子 `rag-poc/corpus/` 迁入 `/var/lib/private/wechat-relay/`。迁移后 `1.*` 卡片读取 `SUPPORT_DYNAMIC_PRESETS_DIR`（`presets/`），`0.*`/`9.*` 语料读取 `SUPPORT_DYNAMIC_CORPUS_DIR`（`corpus/`）；未迁移环境回退读取 `rag-poc/corpus/`。
 - **Tier 1a（精确别名与自学习直返）**：对问题与 `aliases` 执行对称归一化（`NFKC`、空白折叠、去句末标点、大小写折叠），按优先级匹配手工 `1.*.md` `aliases`（`exact_alias`）→ 已生效自学习精确词（`learned_exact`）→ 已审核锚定正则（`learned_regex`）。
 - **Tier 1b（决策路由）**：主选 `/v1/systemone`，故障时按 `models.json` 自动回退 `openai_chat` / `openai_responses` 结构化 JSON（见 [model-config.md](model-config.md)）。单次判定 `route`、`preset_id` 与 `case_relation`，并执行分级 `route_confidence` 门控（无置信度备用模型 `confidence=None` 透传放行）：

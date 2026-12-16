@@ -69,6 +69,20 @@ class RelayReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(sqlite3.OperationalError, "disk busy"):
                 await self._post(payload)
 
+    async def test_startup_reports_partial_seed_failure_and_retries_after_repair(self):
+        source = self.root / "static" / "0.bad.md"
+        source.parent.mkdir()
+        source.write_bytes(b"\xff")
+        async with self._start():
+            store = self.app.state.support_pipeline.store
+            [warning] = store.query_system_logs(level="warning", q="assets.migration_failed")["items"]
+            self.assertEqual(warning.detail["category"], "corpus")
+            self.assertEqual(warning.detail["files"], [source.name])
+        source.write_text("修复后的语料", encoding="utf-8")
+        async with self._start():
+            copied = self.root / "corpus" / source.name
+            self.assertEqual(copied.read_text(encoding="utf-8"), "修复后的语料")
+
     async def test_restart_after_db_failure_recovers_original_time_body_and_image(self):
         received = (datetime.now(timezone.utc) - timedelta(minutes=2)).replace(microsecond=0)
         raw_body = '{"MsgType":"image","Other":"原始内容"}'

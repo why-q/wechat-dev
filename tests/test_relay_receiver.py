@@ -197,6 +197,10 @@ class RelayReceiverTests(unittest.TestCase):
                         ensure_ascii=False,
                     ).encode("utf-8")
 
+                    prefix = b'{"FromUserName":"reader","MsgType":"text","MsgId":"pipe-002","Content":"'
+                    capacity = wechat_app.MAX_BODY_BYTES - len(prefix) - 2
+                    escaped = b"\\\\" * (capacity // 2) + b"x" * (capacity % 2)
+                    large_payload = prefix + escaped + b'"}'
                     with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(
                         wechat_app, "_TOKEN", ""
                     ):
@@ -208,27 +212,41 @@ class RelayReceiverTests(unittest.TestCase):
                             ):
                                 with patch.object(wechat_app, "_FORWARD_TOKEN", token):
                                     with patch.object(wechat_app, "_FORWARD_FAIL_OPEN", False):
-                                        res = cloud_client.request(
-                                            "POST",
-                                            "/wechat",
-                                            body=payload,
-                                            headers={
-                                                "x-wx-source": "cloudbase",
-                                                "content-type": "application/json",
-                                            },
-                                        )
-                    self.assertEqual((res.status_code, res.text), (200, "success"))
+                                        for body in (payload, large_payload):
+                                            res = cloud_client.request(
+                                                "POST",
+                                                "/wechat",
+                                                body=body,
+                                                headers={
+                                                    "x-wx-source": "cloudbase",
+                                                    "content-type": "application/json",
+                                                },
+                                            )
+                                            self.assertEqual((res.status_code, res.text), (200, "success"))
                 finally:
                     server.should_exit = True
                     thread.join(timeout=5.0)
 
         saved_lines = self.log_path.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(saved_lines), 1)
+        self.assertEqual(len(saved_lines), 2)
+        large_event = json.loads(saved_lines[1])
+        self.assertEqual(large_event["raw_body"].encode(), large_payload)
+        self.assertEqual(large_event["content"], json.loads(large_payload)["Content"])
         event = json.loads(saved_lines[0])
         self.assertEqual(event["msg_type"], "text")
         self.assertEqual(event["msg_id"], "pipe-001")
         self.assertEqual(event["content"], "云托管转发管道测试消息")
         self.assertEqual(event["wx_headers"], {"x-wx-source": "cloudbase"})
+
+    def test_oversized_forward_is_rejected_before_persistence(self):
+        with patch.object(relay_receiver, "_INGEST_TOKEN", "test-ingest"):
+            response = self.client.request(
+                "POST", "/relay/wechat",
+                headers={"authorization": "Bearer test-ingest"},
+                body=b" " * (relay_receiver.MAX_WECHAT_ENVELOPE_BYTES + 1),
+            )
+        self.assertEqual(response.status_code, 413)
+        self.assertFalse(relay_receiver.app.state.relay_store.recent_events())
 
     def test_send_test_resolves_seq_caches_token_and_retries_40001(self):
         first = json.dumps(

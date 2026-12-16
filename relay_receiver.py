@@ -193,6 +193,8 @@ _DIRECT_ECHO_TEXT = os.environ.get("RELAY_DIRECT_ECHO_TEXT", "").strip()
 _CLOUD_ECHO_TEXT = os.environ.get("RELAY_CLOUD_ECHO_TEXT", "").strip()
 
 MAX_BODY_BYTES = 512 * 1024
+# A 256 KiB callback can expand twice each in raw_body and parsed fields, plus headers.
+MAX_WECHAT_ENVELOPE_BYTES = 2 * 1024 * 1024
 MAX_ARTICLES_BODY_BYTES = 8 * 1024 * 1024
 MAX_UPSTREAM_RESPONSE_BYTES = 1 * 1024 * 1024
 MAX_TEST_REPLY_CHARS = 2000
@@ -1349,11 +1351,24 @@ async def _lifespan(application: FastAPI):
                 seed_assets_dir=seed_assets_dir if seed_assets_dir.is_dir() else None,
                 db_path=db_path,
             )
-            seeded_now = [
-                cat
-                for cat, info in (migration_report.get("categories") or {}).items()
-                if isinstance(info, dict) and info.get("seeded_now")
-            ]
+            seeded_now = []
+            for category, info in migration_report["categories"].items():
+                errors = info["errors"]
+                if errors:
+                    log_warning(
+                        "system",
+                        "assets.migration_failed",
+                        f"运行时资产迁移不完整（{category}，{len(errors)} 个文件失败）",
+                        flow_stage="系统启动 → 动态资产迁移异常",
+                        detail={
+                            "category": category,
+                            "failed_count": len(errors),
+                            "files": [error.partition(": ")[0] for error in errors[:10]],
+                        },
+                        store=support_store,
+                    )
+                elif info["seeded_now"]:
+                    seeded_now.append(category)
             if seeded_now:
                 log_info(
                     "system",
@@ -1746,7 +1761,7 @@ async def receive_forwarded_wechat(
     request: Request, background_tasks: BackgroundTasks
 ) -> JSONResponse:
     _verify_bearer_token(request, scope="ingest")
-    payload = await _read_json_object(request)
+    payload = await _read_json_object(request, max_bytes=MAX_WECHAT_ENVELOPE_BYTES)
     _verify_cloud_headers(payload)
 
     msg_type = payload.get("msg_type")
