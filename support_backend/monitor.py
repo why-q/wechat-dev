@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import threading
 import time
@@ -52,6 +53,8 @@ DEFAULT_MONITOR_INTERVAL_SECONDS = 300.0
 DEFAULT_MONITOR_RETENTION_DAYS = 14
 DEFAULT_PROBE_TIMEOUT_SECONDS = 6.0
 DEFAULT_DEEP_PROBE_TIMEOUT_SECONDS = 12.0
+MAX_BACKUP_SQLITE_BYTES = 256 * 1024 * 1024
+MAX_BACKUP_RELAY_BYTES = 64 * 1024 * 1024
 
 BUILTIN_SERVICE_KEYS: tuple[str, ...] = (
     "wechat_api",
@@ -2352,6 +2355,29 @@ class ServiceMonitor:
             detail={"endpoint": safe_endpoint},
         )
 
+    def _storage_warning(
+        self, key: str, mode: str, path: Path, size: int, limit: int,
+        detail: dict[str, Any], latency_ms: int | None,
+    ) -> dict[str, Any] | None:
+        try:
+            free = shutil.disk_usage(path.parent).free
+        except OSError:
+            code, summary = "disk_usage_unavailable", "无法读取存储目录的可用空间"
+        else:
+            detail["disk_free_bytes"] = free
+            if free < 512 * 1024 * 1024:
+                code, summary = "disk_space_low", f"磁盘仅剩 {free // (1024 * 1024)} MiB，请及时扩容或离线归档"
+            elif size * 10 >= limit * 9:
+                name = "数据库" if key == "sqlite_store" else "中继日志"
+                code = "backup_capacity_low"
+                summary = f"{name}已达在线备份上限的 {size * 100 // limit}%，请安排离线归档"
+            else:
+                return None
+        return self._make_result(
+            service_key=key, probe_mode=mode, status="degraded", latency_ms=latency_ms,
+            error_code=code, summary=summary, detail=detail,
+        )
+
     def _probe_sqlite_store(self, mode: str) -> dict[str, Any]:
         deep = mode == "deep"
         started = time.monotonic()
@@ -2386,6 +2412,13 @@ class ServiceMonitor:
                 summary=f"SQLite 自检失败（integrity={detail['integrity']}）",
                 detail=detail,
             )
+
+        warning = self._storage_warning(
+            "sqlite_store", mode, self.store.db_path, detail["db_size_bytes"],
+            MAX_BACKUP_SQLITE_BYTES, detail, latency_ms,
+        )
+        if warning:
+            return warning
 
         summary = (
             f"SQLite WAL 正常，quick_check 通过（schema v{detail['schema_version']}）"
@@ -2730,6 +2763,18 @@ class ServiceMonitor:
                 summary="中继日志文件或目录不可读写",
                 detail=detail,
             )
+
+        if self.relay_log_path is not None:
+            try:
+                size = self.relay_log_path.stat().st_size
+            except FileNotFoundError:
+                size = 0
+            detail["relay_log_bytes"] = size
+            warning = self._storage_warning(
+                "relay_pipeline", "light", self.relay_log_path, size, MAX_BACKUP_RELAY_BYTES, detail, latency_ms,
+            )
+            if warning:
+                return warning
 
         if backlog > 20:
             return self._make_result(

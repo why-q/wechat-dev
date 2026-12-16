@@ -466,6 +466,31 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 store.close()
 
+    async def test_local_capacity_warnings_do_not_remove_history(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch("support_backend.monitor.shutil.disk_usage") as usage:
+            store = SupportStore(Path(root) / "support.db")
+            try:
+                log = Path(root) / "relay.jsonl"
+                monitor = ServiceMonitor(store, env={}, relay_log_path=log)
+                usage.return_value.free = 512 * 1024 * 1024
+                self.assertEqual((await monitor.probe_one("relay_pipeline"))["status"], "ok")
+                log.write_bytes(b"{}\n" * 3)
+                with patch("support_backend.monitor.MAX_BACKUP_RELAY_BYTES", 10):
+                    result = await monitor.probe_one("relay_pipeline")
+                    self.assertEqual((result["status"], result["error_code"]), ("degraded", "backup_capacity_low"))
+                    self.assertEqual(result["detail"]["relay_log_bytes"], 9)
+                with patch("support_backend.monitor.MAX_BACKUP_SQLITE_BYTES", 1):
+                    self.assertEqual((await monitor.probe_one("sqlite_store"))["error_code"], "backup_capacity_low")
+                usage.return_value.free -= 1
+                for key in ("sqlite_store", "relay_pipeline"):
+                    result = await monitor.probe_one(key)
+                    self.assertEqual((result["status"], result["error_code"]), ("degraded", "disk_space_low"))
+                usage.side_effect = OSError
+                self.assertEqual((await monitor.probe_one("relay_pipeline"))["error_code"], "disk_usage_unavailable")
+                self.assertEqual(log.read_bytes(), b"{}\n" * 3)
+            finally:
+                store.close()
+
     async def test_local_runtime_probes_sqlite_rag_index_and_relay_pipeline(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)

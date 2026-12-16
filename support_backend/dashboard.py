@@ -245,6 +245,8 @@ from .model_config import CANONICAL_SLOTS, SLOT_PRESET_WORKFLOW, SLOT_RAG_EMBEDD
 from .monitor import (
     AI_DEEP_SERVICE_KEYS,
     BUILTIN_SERVICE_KEYS,
+    MAX_BACKUP_RELAY_BYTES,
+    MAX_BACKUP_SQLITE_BYTES,
     SERVICE_SPECS_BY_KEY,
     ServiceMonitor,
 )
@@ -318,8 +320,6 @@ _THEME_TTL_SECONDS = 365 * 24 * 3600
 _VALID_THEMES = frozenset({"system", "light", "dark"})
 _MAX_REPLY_UTF8_BYTES = 1800
 _MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024
-_MAX_BACKUP_SQLITE_BYTES = 256 * 1024 * 1024
-_MAX_BACKUP_RELAY_BYTES = 64 * 1024 * 1024
 _MAX_BACKUP_MEDIA_TOTAL_BYTES = _MAX_BACKUP_UPLOAD_BYTES
 _MAX_BACKUP_ASSETS_TOTAL_BYTES = 16 * 1024 * 1024
 _BACKUP_MULTIPART_HEADROOM_BYTES = 16 * 1024
@@ -3746,7 +3746,7 @@ def _build_history_backup_zip(
     relay_bytes: bytes | None = None
     snapshot_fn = getattr(relay_store, "snapshot_bytes", None)
     if callable(snapshot_fn):
-        raw_snap = snapshot_fn(max_bytes=_MAX_BACKUP_RELAY_BYTES)
+        raw_snap = snapshot_fn(max_bytes=MAX_BACKUP_RELAY_BYTES)
         if isinstance(raw_snap, (bytes, bytearray)):
             relay_bytes = bytes(raw_snap)
 
@@ -3764,7 +3764,7 @@ def _build_history_backup_zip(
         tmp_root = Path(tmpdir)
         sqlite_path = tmp_root / "support.sqlite"
         counts = store.export_sqlite_backup(sqlite_path)
-        if sqlite_path.stat().st_size > _MAX_BACKUP_SQLITE_BYTES:
+        if sqlite_path.stat().st_size > MAX_BACKUP_SQLITE_BYTES:
             raise ValueError("backup_too_large")
         zip_path = tmp_root / "backup.zip"
         with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -4013,12 +4013,12 @@ def _extract_backup_upload(
                     raise ValueError("invalid_backup_assets")
                 if empty_categories is not None:
                     empty_categories.update(empty)
-            sqlite_bytes = _read_zip_member_bounded(zf, sqlite_info, max_bytes=_MAX_BACKUP_SQLITE_BYTES)
+            sqlite_bytes = _read_zip_member_bounded(zf, sqlite_info, max_bytes=MAX_BACKUP_SQLITE_BYTES)
             if not sqlite_bytes.startswith(_SQLITE_MAGIC):
                 raise ValueError("invalid_sqlite_header")
             relay_bytes: bytes | None = None
             if relay_info is not None:
-                relay_bytes = _read_zip_member_bounded(zf, relay_info, max_bytes=_MAX_BACKUP_RELAY_BYTES)
+                relay_bytes = _read_zip_member_bounded(zf, relay_info, max_bytes=MAX_BACKUP_RELAY_BYTES)
                 _validate_relay_jsonl_bytes(relay_bytes)
             media_files: dict[str, bytes] = {}
             media_total_bytes = 0
@@ -4070,7 +4070,7 @@ def _extract_backup_upload(
 
     if not payload.startswith(_SQLITE_MAGIC):
         raise ValueError("invalid_backup_format")
-    if len(payload) > _MAX_BACKUP_SQLITE_BYTES:
+    if len(payload) > MAX_BACKUP_SQLITE_BYTES:
         raise ValueError("backup_too_large")
     sqlite_dest.write_bytes(payload)
     os.chmod(sqlite_dest, 0o600)
@@ -8205,7 +8205,7 @@ def create_dashboard_router(
                 if relay_bytes is not None and callable(restore_relay_fn):
                     snap_relay_fn = getattr(relay_store, "snapshot_bytes", None)
                     if callable(snap_relay_fn):
-                        prev_relay_bytes = await asyncio.to_thread(snap_relay_fn, max_bytes=_MAX_BACKUP_RELAY_BYTES)
+                        prev_relay_bytes = await asyncio.to_thread(snap_relay_fn, max_bytes=MAX_BACKUP_RELAY_BYTES)
                         has_relay_snapshot = True
 
                 def _reload_responder_cats(

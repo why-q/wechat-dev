@@ -1664,7 +1664,7 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         self.assertEqual(self.store.history_table_counts(), before_counts)
 
     def test_backup_rejects_relay_log_exceeding_uncompressed_import_limit(self) -> None:
-        with patch.object(dashboard_module, "_MAX_BACKUP_RELAY_BYTES", 1):
+        with patch.object(dashboard_module, "MAX_BACKUP_RELAY_BYTES", 1):
             response = self.client.request(
                 "POST", "/dashboard/admin/history/backup", headers=self._admin_headers(same_origin=True)
             )
