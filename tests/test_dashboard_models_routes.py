@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
 from support_backend.decision_client import DecisionAnswer
 from support_backend.llm_client import UnifiedModelRouter
-from support_backend.model_config import SLOT_TIER1_DECISION, SLOT_TIER2_RAG_CHAT, ModelRegistry
+from support_backend.model_config import SLOT_TIER1_DECISION, SLOT_TIER2_RAG_CHAT, ModelRegistry, SlotConfig
 
 PUBLIC_ORIGIN = "https://wechat-dev.997881.xyz"
 
@@ -189,6 +190,18 @@ class TestDashboardModelsRoutes(unittest.TestCase):
         self.assertEqual([m.id for m in rag_chain], ["m_chat_high"])
         self.assertEqual(rag_chain[0].model.reasoning_effort, "high")
 
+        before = self.registry.get_config().slots
+        r_clear = self.client.post(
+            "/dashboard/admin/models/slots",
+            headers=self.admin_headers,
+            data={"slot_tier2_rag_chat_primary": "", "slot_tier1_decision_fallback1": ""},
+            follow_redirects=False,
+        )
+        self.assertEqual(r_clear.status_code, 303)
+        self.assertIn("result=slots-saved", r_clear.headers["location"])
+        persisted_slots = ModelRegistry(self.cfg_path, env={}).get_config().slots
+        self.assertEqual(persisted_slots, {**before, SLOT_TIER2_RAG_CHAT: SlotConfig()})
+
         # 4. Probe model via UI button
         r_probe = self.client.post(
             "/dashboard/admin/models/probe",
@@ -209,6 +222,17 @@ class TestDashboardModelsRoutes(unittest.TestCase):
         self.assertIn("result=model-deleted", r_del.headers["location"])
         self.assertEqual([m.id for m in self.registry.resolve_slot(SLOT_TIER1_DECISION)], ["m_chat_high"])
 
+    def test_slot_save_requires_canonical_primary_field(self) -> None:
+        for data in ({}, {"slot_tier1_decision_fallback1": "model"}, {"slot_unknown_primary": "model"}):
+            with self.subTest(data=data):
+                resp = self.client.post(
+                    "/dashboard/admin/models/slots",
+                    headers={**self.admin_headers, "Content-Type": "application/x-www-form-urlencoded"},
+                    data=data,
+                    follow_redirects=False,
+                )
+                self.assertEqual(resp.status_code, 400)
+
     def test_unexpected_exception_sanitized_and_get_msg_truncated(self) -> None:
         from unittest import mock
 
@@ -224,9 +248,11 @@ class TestDashboardModelsRoutes(unittest.TestCase):
                 follow_redirects=False,
             )
         self.assertEqual(r_err.status_code, 303)
-        self.assertEqual(r_err.headers["location"], "/dashboard/admin/models?result=error&edit_slots=1")
+        self.assertEqual(r_err.headers["location"], "/dashboard/admin/models?result=error&edit_slot=tier1_decision")
         retry = self.client.get(r_err.headers["location"], headers=self.admin_headers)
-        self.assertRegex(retry.text, r'<dialog [^>]*id="slots-editor"[^>]*data-auto-open')
+        self.assertEqual(retry.status_code, 200)
+        auto_open_dialogs = r'<dialog [^>]*id="([^"]+)"[^>]*data-auto-open'
+        self.assertEqual(re.findall(auto_open_dialogs, retry.text), ["slot-editor-tier1_decision"])
         self.assertNotIn("/var/lib/secret", retry.text)
 
         # ValueError validation detail IS still surfaced
@@ -241,8 +267,20 @@ class TestDashboardModelsRoutes(unittest.TestCase):
                 data={"slot_tier1_decision_primary": ""},
                 follow_redirects=False,
             )
+            r_multi = self.client.post(
+                "/dashboard/admin/models/slots",
+                headers=self.admin_headers,
+                data={"slot_tier1_decision_primary": "", "slot_tier2_rag_chat_primary": ""},
+                follow_redirects=False,
+            )
         self.assertEqual(r_val.status_code, 303)
-        self.assertIn("msg=", r_val.headers["location"])
+        self.assertIn("edit_slot=tier1_decision&msg=", r_val.headers["location"])
+        self.assertEqual(r_multi.status_code, 303)
+        self.assertTrue(r_multi.headers["location"].startswith("/dashboard/admin/models?result=error&msg="))
+        multi_retry = self.client.get(r_multi.headers["location"], headers=self.admin_headers)
+        self.assertEqual(multi_retry.status_code, 200)
+        self.assertNotRegex(multi_retry.text, auto_open_dialogs)
+        self.assertIn('role="alert">槽位配置无效</p>', multi_retry.text)
 
         # GET ?msg= truncated to 200 chars
         long_msg = "M" * 260

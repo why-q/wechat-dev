@@ -211,7 +211,7 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertIn('action="/dashboard/admin/models/model/save"', html_out)
         self.assertIn('action="/dashboard/admin/models/provider/delete"', html_out)
         self.assertIn('action="/dashboard/admin/models/provider/save"', html_out)
-        self.assertIn("保存槽位组合并热生效", html_out)
+        self.assertIn("保存路由并热生效", html_out)
 
         # Special slot notes
         self.assertIn("支持主选 SystemOne，回退选普通 OpenAI Chat / Responses 模型实现跨协议 JSON 决策兜底", html_out)
@@ -264,7 +264,11 @@ class DashboardModelsRenderTests(unittest.TestCase):
         self.assertIn("openai_reasoning_effort", html_out)
         self.assertIn("继承 25s", html_out)
 
-        for editor in ("model-editor", "provider-editor", "slots-editor"):
+        routes = html_out.split('id="slots-section"', 1)[1]
+        self.assertNotIn("<details", routes)
+        visible_routes = re.sub(r"<dialog\b.*?</dialog>", "", routes, flags=re.S)
+        self.assertIn("主模型：SystemOne 路由主模型 · 回退：DeepSeek V3.2 主对话", visible_routes)
+        for editor in ("model-editor", "provider-editor", *(f"slot-editor-{slot}" for slot in CANONICAL_SLOTS)):
             self.assertIn(f'aria-controls="{editor}"', html_out)
             self.assertRegex(html_out, f'<dialog [^>]*id="{editor}"')
         self.assertNotIn('data-auto-open', html_out)
@@ -303,6 +307,9 @@ class DashboardModelsRenderTests(unittest.TestCase):
 
         self.assertRegex(html_out, r'<dialog [^>]*id="model-editor"[^>]*data-auto-open')
         self.assertRegex(html_out, r'<dialog [^>]*id="provider-editor"[^>]*data-auto-open')
+
+        self.assertIn('href="/dashboard/admin/models?new_model=1">新增模型</a>', html_out)
+        self.assertIn('href="/dashboard/admin/models?new_provider=1">新增自定义提供商</a>', html_out)
 
         # Model editor prefills
         self.assertIn('name="id" value="m_ds_chat"', html_out)
@@ -483,7 +490,6 @@ class DashboardModelsRenderTests(unittest.TestCase):
 
     def test_extra_css_uses_tokens_and_responsive_breakpoints(self) -> None:
         self.assertIn(".models-page", MODELS_EXTRA_CSS)
-        self.assertIn(".models-slots-grid", MODELS_EXTRA_CSS)
         self.assertIn("@media (max-width: 960px)", MODELS_EXTRA_CSS)
         self.assertIn("@media (max-width: 640px)", MODELS_EXTRA_CSS)
         self.assertIn("var(--green)", MODELS_EXTRA_CSS)

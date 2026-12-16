@@ -14073,7 +14073,7 @@ def create_dashboard_router(
             edit_model_id=edit_model,
             open_provider_editor=open_provider_editor,
             open_model_editor=open_model_editor,
-            open_slots_editor=request.query_params.get("edit_slots") == "1",
+            edit_slot=request.query_params.get("edit_slot", ""),
             notice=notice,
             notice_kind=notice_kind,
             current_username=principal.username,
@@ -14126,20 +14126,24 @@ def create_dashboard_router(
         form = await _read_form(request, max_bytes=_MAX_RICH_FORM_BYTES, max_fields=64)
         if form is None:
             return _plain_error(400, "invalid form")
-        reg, router_obj = _model_registry_and_router_from_request(request)
         raw_slots: dict[str, dict[str, Any]] = {}
         for slot_name in CANONICAL_SLOTS:
-            primary = form.get(f"slot_{slot_name}_primary", "").strip()
+            primary = form.get(f"slot_{slot_name}_primary")
+            if primary is None:
+                continue
+            primary = primary.strip()
             fb1 = form.get(f"slot_{slot_name}_fallback1", "").strip()
             fb2 = form.get(f"slot_{slot_name}_fallback2", "").strip()
             fallbacks = [x for x in (fb1, fb2) if x and x != primary]
             raw_slots[slot_name] = {"primary": primary, "fallbacks": fallbacks}
+        if not raw_slots:
+            return _plain_error(400, "invalid form")
+        reg, router_obj = _model_registry_and_router_from_request(request)
         try:
             await asyncio.to_thread(reg.update_slots, raw_slots)
-        except ValueError as exc:
-            return _redirect_models("error", msg=str(exc), editor=("edit_slots", "1"))
-        except Exception:
-            return _redirect_models("error", editor=("edit_slots", "1"))
+        except Exception as exc:
+            editor = ("edit_slot", next(iter(raw_slots))) if len(raw_slots) == 1 else None
+            return _redirect_models("error", msg=str(exc) if isinstance(exc, ValueError) else "", editor=editor)
         await _maybe_activate_tier2_knowledge(request, router_obj)
         log_info(
             "models",
