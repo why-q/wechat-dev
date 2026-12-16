@@ -809,7 +809,10 @@ def _build_forward_envelope(
     }
 
 
-def _forward_callback(envelope: dict[str, object]) -> tuple[bool, dict[str, object] | None]:
+_FORWARD_DEFINITE_REJECTION_STATUSES = frozenset({400, 401, 403, 404, 405, 413, 422})
+
+
+def _forward_callback(envelope: dict[str, object]) -> tuple[bool | None, dict[str, object] | None]:
     target_url = _validate_forward_url(_FORWARD_URL, env_name="WECHAT_FORWARD_URL")
     if not target_url:
         return True, None
@@ -838,7 +841,7 @@ def _forward_callback(envelope: dict[str, object]) -> tuple[bool, dict[str, obje
             exc.code,
             duration_ms,
         )
-        return False, None
+        return (False if exc.code in _FORWARD_DEFINITE_REJECTION_STATUSES else None), None
     except URLError as exc:
         duration_ms = round((time.monotonic() - started_at) * 1000)
         reason = exc.reason
@@ -850,7 +853,7 @@ def _forward_callback(envelope: dict[str, object]) -> tuple[bool, dict[str, obje
             reason_errno if type(reason_errno) is int else "-",
             duration_ms,
         )
-        return False, None
+        return None, None
     except Exception as exc:
         duration_ms = round((time.monotonic() - started_at) * 1000)
         _LOGGER.warning(
@@ -858,7 +861,7 @@ def _forward_callback(envelope: dict[str, object]) -> tuple[bool, dict[str, obje
             type(exc).__name__,
             duration_ms,
         )
-        return False, None
+        return None, None
 
     duration_ms = round((time.monotonic() - started_at) * 1000)
     if not (200 <= status < 300):
@@ -867,22 +870,36 @@ def _forward_callback(envelope: dict[str, object]) -> tuple[bool, dict[str, obje
             status,
             duration_ms,
         )
-        return False, None
+        return (False if status in _FORWARD_DEFINITE_REJECTION_STATUSES else None), None
     try:
         parsed_response = json.loads(response_body.decode("utf-8"))
     except ValueError:
         parsed_response = None
+    if (
+        isinstance(parsed_response, dict)
+        and parsed_response.get("accepted") is not True
+        and (
+            parsed_response.get("accepted") is False
+            or parsed_response.get("ok") is False
+        )
+    ):
+        _LOGGER.warning(
+            "WeChat callback forward rejected: status=%d error_type=RejectedReceipt duration_ms=%d",
+            status,
+            duration_ms,
+        )
+        return False, parsed_response
     if (
         not isinstance(parsed_response, dict)
         or parsed_response.get("ok") is not True
         or parsed_response.get("accepted") is not True
     ):
         _LOGGER.warning(
-            "WeChat callback forward failed: status=%d error_type=InvalidReceipt duration_ms=%d",
+            "WeChat callback forward uncertain: status=%d error_type=InvalidReceipt duration_ms=%d",
             status,
             duration_ms,
         )
-        return False, None
+        return None, None
     _LOGGER.info(
         "WeChat callback forward succeeded: status=%d duration_ms=%d",
         status,
@@ -1406,7 +1423,18 @@ async def verify_callback(request: Request) -> PlainTextResponse:
 _FORWARD_FALLBACK_MAX_RETRIES = 3
 _FORWARD_FAIL_TRACKER_MAX_SIZE = 500
 _FORWARD_FAIL_TRACKER_LOCK = threading.Lock()
-_FORWARD_FAIL_COUNTS: OrderedDict[str, int] = OrderedDict()
+
+
+@dataclass
+class _ForwardAttemptState:
+    failures: int = 0
+    in_flight: int = 0
+    unknown: bool = False
+    accepted: bool = False
+    maintenance_sent: bool = False
+
+
+_FORWARD_FAIL_COUNTS: OrderedDict[str, _ForwardAttemptState] = OrderedDict()
 _DEFAULT_FORWARD_MAINTENANCE_FALLBACK_REPLY = (
     "抱歉，图书馆智能客服系统当前正在维护或网络波动，暂时无法处理您的消息。\n"
     "请稍后重试，或直接致电人工咨询：\n"
@@ -1420,25 +1448,68 @@ _FORWARD_MAINTENANCE_FALLBACK_REPLY = (
 )
 
 
-def _record_forward_failure(message_id: str) -> int:
+def _begin_forward_attempt(message_id: str | None) -> bool | None:
     key = (message_id or "").strip()
     if not key:
-        return 1
+        return None
     with _FORWARD_FAIL_TRACKER_LOCK:
-        count = _FORWARD_FAIL_COUNTS.get(key, 0) + 1
-        _FORWARD_FAIL_COUNTS[key] = count
+        state = _FORWARD_FAIL_COUNTS.get(key)
+        if state is not None:
+            _FORWARD_FAIL_COUNTS.move_to_end(key)
+            if state.accepted or state.maintenance_sent:
+                return False
+            state.in_flight += 1
+            return True
+        if len(_FORWARD_FAIL_COUNTS) >= _FORWARD_FAIL_TRACKER_MAX_SIZE:
+            for old_key, old_state in _FORWARD_FAIL_COUNTS.items():
+                if (
+                    not old_state.in_flight
+                    and not old_state.unknown
+                    and not old_state.accepted
+                    and not old_state.maintenance_sent
+                ):
+                    del _FORWARD_FAIL_COUNTS[old_key]
+                    break
+            else:
+                return None
+        _FORWARD_FAIL_COUNTS[key] = _ForwardAttemptState(in_flight=1)
+        return True
+
+
+def _finish_forward_attempt(
+    message_id: str | None,
+    outcome: str,
+    *,
+    can_send_maintenance: bool = False,
+) -> int | None:
+    key = (message_id or "").strip()
+    if not key:
+        return None
+    with _FORWARD_FAIL_TRACKER_LOCK:
+        state = _FORWARD_FAIL_COUNTS.get(key)
+        if state is None:
+            return None
+        state.in_flight -= 1
         _FORWARD_FAIL_COUNTS.move_to_end(key)
-        while len(_FORWARD_FAIL_COUNTS) > _FORWARD_FAIL_TRACKER_MAX_SIZE:
-            _FORWARD_FAIL_COUNTS.popitem(last=False)
-        return count
-
-
-def _clear_forward_failure(message_id: str) -> None:
-    key = (message_id or "").strip()
-    if not key:
-        return
-    with _FORWARD_FAIL_TRACKER_LOCK:
-        _FORWARD_FAIL_COUNTS.pop(key, None)
+        if outcome == "accepted":
+            state.accepted = True
+            return None
+        if state.accepted or state.maintenance_sent:
+            return None
+        if outcome == "unknown":
+            state.unknown = True
+            return None
+        if state.unknown:
+            return None
+        state.failures += 1
+        if (
+            state.failures >= _FORWARD_FALLBACK_MAX_RETRIES
+            and can_send_maintenance
+            and not state.in_flight
+        ):
+            state.maintenance_sent = True
+            return state.failures
+        return None
 
 
 async def _send_forward_maintenance_reply(to_user: str) -> None:
@@ -1508,6 +1579,9 @@ async def receive_callback(
         "cloud" if cloud_push else "signed",
     )
     if _FORWARD_URL:
+        tracked_attempt = _begin_forward_attempt(message_id) if not _FORWARD_FAIL_OPEN else None
+        if tracked_attempt is False:
+            return PlainTextResponse("success", headers=_HEADERS)
         envelope = _build_forward_envelope(
             raw_body=raw_body,
             parsed=parsed_fields,
@@ -1515,16 +1589,23 @@ async def receive_callback(
             request=request,
         )
         forwarded, forward_response = await asyncio.to_thread(_forward_callback, envelope)
-        if forwarded:
-            _clear_forward_failure(message_id)
+        if forwarded is True:
+            if tracked_attempt:
+                _finish_forward_attempt(message_id, "accepted")
         elif not _FORWARD_FAIL_OPEN:
-            fail_count = _record_forward_failure(message_id)
+            fail_count = None
+            if tracked_attempt:
+                fail_count = _finish_forward_attempt(
+                    message_id,
+                    "rejected" if forwarded is False else "unknown",
+                    can_send_maintenance=msg_type == "text" and bool(from_user),
+                )
             if (
-                fail_count >= _FORWARD_FALLBACK_MAX_RETRIES
+                fail_count is not None
+                and fail_count >= _FORWARD_FALLBACK_MAX_RETRIES
                 and msg_type == "text"
                 and from_user
             ):
-                _clear_forward_failure(message_id)
                 _LOGGER.warning(
                     "WeChat forward failed %d times; sending static maintenance fallback",
                     fail_count,

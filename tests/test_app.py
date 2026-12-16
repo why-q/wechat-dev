@@ -1356,7 +1356,7 @@ class CallbackDashboardTests(unittest.TestCase):
             patch.object(wechat_app, "urlopen", return_value=OversizedResponse(b"a" * 100)),
         ):
             ok, parsed = wechat_app._forward_callback({"msg_type": "text", "transport": "cloud"})
-        self.assertFalse(ok)
+        self.assertIsNone(ok)
         self.assertIsNone(parsed)
 
         with (

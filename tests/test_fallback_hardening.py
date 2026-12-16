@@ -9,10 +9,12 @@ import json
 import os
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from fastapi.testclient import TestClient
 
@@ -278,7 +280,6 @@ class FallbackHardeningTests(unittest.TestCase):
             import app as app_mod
 
             app_mod = importlib.reload(app_mod)
-            app_mod._FORWARD_FAIL_COUNTS.clear()
             sent_replies: list[tuple[str, str]] = []
 
             def fake_send(to_user, content):
@@ -329,7 +330,6 @@ class FallbackHardeningTests(unittest.TestCase):
                 import app as app_mod
 
                 app_mod = importlib.reload(app_mod)
-                app_mod._FORWARD_FAIL_COUNTS.clear()
                 self.assertTrue(app_mod._CLOUD_PUSH_ENABLED)
                 self.assertFalse(app_mod._WECHAT_OPEN_API_ENABLED)
                 self.assertEqual(app_mod._APP_ID, "")
@@ -392,6 +392,143 @@ class FallbackHardeningTests(unittest.TestCase):
                     importlib.reload(app_mod)
                 elif not was_loaded:
                     sys.modules.pop("app", None)
+
+    def test_cloud_forward_maintenance_depends_on_all_receipts_for_message(self):
+        relay = "https://relay.example.com/relay/wechat"
+        rejected = HTTPError(relay, 403, "Forbidden", None, None)
+        gateway_error = HTTPError(relay, 502, "Bad Gateway", None, None)
+        timeout = TimeoutError("timed out")
+        cases = (
+            ("rejected", [rejected] * 6, [502, 502, 200, 200, 200, 200], 1, 3),
+            ("timeout", [timeout] * 3, [502] * 3, 0, 3),
+            ("wrapped timeout", [URLError(timeout)] + [rejected] * 3, [502] * 4, 0, 4),
+            ("gateway error", [gateway_error] + [rejected] * 3, [502] * 4, 0, 4),
+            ("invalid receipt", [io.BytesIO(b"<html>")] + [rejected] * 3, [502] * 4, 0, 4),
+            ("accepted", [io.BytesIO(b'{"ok":true,"accepted":true}')] + [rejected] * 3, [200, 200, 200, 200], 0, 1),
+            ("no MsgId", [rejected] * 3, [502] * 3, 0, 3),
+        )
+        with patch.dict(os.environ, {"WECHAT_TOKEN": "test-only-token"}, clear=False):
+            import app as app_mod
+
+        with (
+            patch.object(app_mod, "_CLOUD_PUSH_ENABLED", True),
+            patch.object(app_mod, "_TOKEN", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_SOURCE", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_ENV", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_APPID", ""),
+            patch.object(app_mod, "_FORWARD_URL", relay),
+            patch.object(app_mod, "_FORWARD_FAIL_OPEN", False),
+            patch.object(app_mod, "_AUTO_REPLY_ENABLED", False),
+        ):
+            client = TestClient(app_mod.app)
+            for name, receipts, expected_statuses, expected_sends, expected_forwards in cases:
+                with self.subTest(case=name):
+                    payload = {"FromUserName": "test-reader", "MsgType": "text", "Content": "test"}
+                    if name != "no MsgId":
+                        payload["MsgId"] = f"test-maintenance-{name}"
+                    with (
+                        patch.object(app_mod, "urlopen", side_effect=receipts) as forward,
+                        patch.object(app_mod, "_send_customer_message", return_value=True) as send,
+                    ):
+                        statuses = [
+                            client.post("/wechat", json=payload, headers={"x-wx-source": "other"}).status_code
+                            for _ in expected_statuses
+                        ]
+                    self.assertEqual(statuses, expected_statuses)
+                    self.assertEqual(send.call_count, expected_sends)
+                    self.assertEqual(forward.call_count, expected_forwards)
+
+    def test_cloud_forward_maintenance_is_text_only(self):
+        import app as app_mod
+
+        with (
+            patch.object(app_mod, "_CLOUD_PUSH_ENABLED", True),
+            patch.object(app_mod, "_TOKEN", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_SOURCE", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_ENV", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_APPID", ""),
+            patch.object(app_mod, "_FORWARD_URL", "https://relay.example.com/relay/wechat"),
+            patch.object(app_mod, "_FORWARD_FAIL_OPEN", False),
+            patch.object(app_mod, "_AUTO_REPLY_ENABLED", False),
+            patch.object(app_mod, "_forward_callback", return_value=(False, None)),
+            patch.object(app_mod, "_send_customer_message", return_value=True) as send,
+        ):
+            client = TestClient(app_mod.app)
+            payload = {
+                "FromUserName": "test-reader",
+                "MsgType": "event",
+                "Event": "subscribe",
+                "MsgId": "test-maintenance-event-only",
+            }
+            statuses = [
+                client.post("/wechat", json=payload, headers={"x-wx-source": "other"}).status_code
+                for _ in range(4)
+            ]
+        self.assertEqual(statuses, [502] * 4)
+        send.assert_not_called()
+
+    def test_cloud_forward_maintenance_waits_for_in_flight_receipt(self):
+        with patch.dict(os.environ, {"WECHAT_TOKEN": "test-only-token"}, clear=False):
+            import app as app_mod
+
+        relay = "https://relay.example.com/relay/wechat"
+        release = threading.Event()
+        calls = 0
+
+        started = threading.Event()
+        calls_lock = threading.Lock()
+
+        def forward(*args, **kwargs):
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+                attempt = calls
+            if attempt == 3:
+                started.set()
+                release.wait(timeout=2)
+                raise TimeoutError("timed out")
+            raise HTTPError(relay, 403, "Forbidden", None, None)
+
+        with (
+            patch.object(app_mod, "_CLOUD_PUSH_ENABLED", True),
+            patch.object(app_mod, "_TOKEN", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_SOURCE", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_ENV", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_APPID", ""),
+            patch.object(app_mod, "_FORWARD_URL", relay),
+            patch.object(app_mod, "_FORWARD_FAIL_OPEN", False),
+            patch.object(app_mod, "_AUTO_REPLY_ENABLED", False),
+            patch.object(app_mod, "urlopen", side_effect=forward),
+            patch.object(app_mod, "_send_customer_message", return_value=True) as send,
+        ):
+            client = TestClient(app_mod.app)
+
+            def callback():
+                return client.post(
+                    "/wechat",
+                    json={
+                        "FromUserName": "test-reader",
+                        "MsgType": "text",
+                        "Content": "test",
+                        "MsgId": "test-maintenance-in-flight",
+                    },
+                    headers={"x-wx-source": "other"},
+                )
+
+            self.assertEqual(callback().status_code, 502)
+            self.assertEqual(callback().status_code, 502)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(callback)
+                try:
+                    self.assertTrue(started.wait(timeout=2))
+                    concurrent = callback()
+                finally:
+                    release.set()
+                    unknown = pending.result(timeout=2)
+            self.assertEqual((concurrent.status_code, unknown.status_code), (502, 502))
+            self.assertEqual(callback().status_code, 502)
+            self.assertEqual(calls, 5)
+            send.assert_not_called()
 
     def test_6_escalate_failed_batch_sends_fallback_reply_after_creating_case(self):
         store = SupportStore(self.db_path, merge_enabled=False)
