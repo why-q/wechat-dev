@@ -544,12 +544,6 @@ class _WeChatDirectClient:
                     f"https://api.weixin.qq.com/cgi-bin/message/custom/send?{query}",
                     payload,
                 )
-            except (TimeoutError, URLError, OSError, http.client.HTTPException) as exc:
-                if attempt == 0:
-                    if self._TRANSIENT_SEND_RETRY_DELAY_SECONDS > 0:
-                        time.sleep(self._TRANSIENT_SEND_RETRY_DELAY_SECONDS)
-                    continue
-                raise WeChatTransportError(type(exc).__name__) from None
             except Exception as exc:
                 raise WeChatTransportError(type(exc).__name__) from None
             errcode = result.get("errcode")

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import tempfile
 import unittest
 
 from support_backend.db import SupportStore
-from support_backend.decision_client import DecisionAnswer
+from support_backend.decision_client import DecisionAnswer, DecisionClientError
 from support_backend.filters import GREETING_REPLY, classify_message
+from support_backend.llm_client import UnifiedModelRouter
+from support_backend.model_config import ModelRegistry
 from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog, write_dynamic_preset
 from support_backend.responder import (
@@ -111,6 +114,73 @@ class LearnedRulesRuntimeTests(unittest.TestCase):
             assert store.get_learned_rule(active[0].rule_id).hit_count == 1
         finally:
             store.close()
+
+    def test_chat_fallback_routes_without_learning_from_distinct_readers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            registry = ModelRegistry(tmp_path / "models.json", env={
+                "SUPPORT_DECISION_BASE_URL": "https://dec.example.com",
+                "SUPPORT_DECISION_API_KEY": "test-systemone-key",
+                "RAG_LLM_API_BASE": "https://chat.example.com/v1",
+                "RAG_LLM_API_KEY": "test-chat-key",
+                "RAG_LLM_MODEL": "test-chat-model",
+            })
+            choices = {"route": "public_qa", "preset_id": "preset_opening_hours", "campus": "none"}
+            chat_output = json.dumps({
+                qid: {"choice": choice, "confidence": 0.96} for qid, choice in choices.items()
+            })
+            systemone_available = False
+
+            def systemone(resolved, *, state, questions):
+                if not systemone_available:
+                    raise DecisionClientError("http_502", status_code=502)
+                return {qid: DecisionAnswer(choice=choice, confidence=0.96) for qid, choice in choices.items()}, 12
+
+            router = UnifiedModelRouter(
+                registry, systemone_caller=systemone, chat_caller=lambda *_args, **_kwargs: chat_output,
+            )
+            with SupportStore(tmp_path / "support.db", merge_enabled=True) as store:
+                responder = SupportResponder(
+                    store=store, preset_catalog=_make_catalog(tmp_path), model_router=router,
+                    auto_learn_enabled=True, learn_auto_min_readers=2,
+                )
+                replies: list[str] = []
+
+                async def deliver(**kwargs):
+                    replies.append(kwargs["content"])
+                    return len(replies)
+
+                async def ask(reader_id: str):
+                    text = "啥时候开馆"
+                    store.ingest_event(
+                        {"to_user": "acc1", "from_user": reader_id, "msg_id": reader_id,
+                         "msg_type": "text", "content": text},
+                        classify_message("text", text),
+                    )
+                    outcome = store.flush_due_batches(now_epoch=store.now() + 30.0)[0]
+                    plan = await responder.triage(outcome)
+                    await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=deliver)
+                    self.assertEqual(plan.stage_path, "decision_preset")
+                    return plan
+
+                chat_plan1 = asyncio.run(ask("r1"))
+                chat_plan2 = asyncio.run(ask("r2"))
+                self.assertEqual(chat_plan1.decision_protocol, "openai_chat")
+                self.assertEqual(chat_plan2.decision_protocol, "openai_chat")
+                self.assertEqual(chat_plan1.decision_confidence, 0.96)
+                self.assertEqual(replies, ["每天 8:00-22:00 开放。"] * 2)
+                self.assertEqual(store.list_learned_rules(status="candidate"), [])
+                self.assertEqual(store.list_learned_rules(status="active"), [])
+
+                systemone_available = True
+                systemone_plan1 = asyncio.run(ask("r3"))
+                self.assertEqual(systemone_plan1.decision_protocol, "systemone")
+                self.assertEqual(len(store.list_learned_rules(status="candidate")), 1)
+                asyncio.run(ask("r4"))
+                self.assertEqual(
+                    [rule.target_id for rule in store.list_learned_rules(status="active")],
+                    ["preset_opening_hours"],
+                )
 
     def test_runtime_greeting_route_confidence_and_filter_zero_latency(self) -> None:
         tmpdir = tempfile.TemporaryDirectory()

@@ -13,10 +13,11 @@ import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from .decision_client import DecisionAnswer, DecisionClientError, SystemOneClient
+from .decision_client import DecisionAnswer, DecisionClientError, SystemOneClient, _parse_retry_after_header
 from .model_config import (
     CHAT_COMPATIBLE_PROTOCOLS,
     DEFAULT_PROVIDER_MAX_CONCURRENCY,
+    PROTOCOL_OPENAI_CHAT,
     PROTOCOL_OPENAI_RESPONSES,
     SLOT_RAG_EMBEDDING,
     SLOT_TIER1_DECISION,
@@ -42,23 +43,13 @@ def _is_network_retryable_code(code: str) -> bool:
 
 
 def _parse_retry_after_seconds(exc: BaseException) -> float | None:
-    """Extract numeric Retry-After seconds from DecisionClientError or OpenAI/httpx response headers."""
+    """Get the Retry-After delay from a decision error or an SDK response."""
     if isinstance(exc, DecisionClientError):
         val = exc.retry_after
         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0:
             return float(val)
         return None
-    headers = getattr(getattr(exc, "response", None), "headers", None)
-    if headers is None or not hasattr(headers, "get"):
-        return None
-    raw = headers.get("Retry-After") or headers.get("retry-after")
-    if raw is None:
-        return None
-    try:
-        parsed = float(str(raw).strip())
-    except (TypeError, ValueError):
-        return None
-    return parsed if math.isfinite(parsed) and parsed > 0 else None
+    return _parse_retry_after_header(getattr(getattr(exc, "response", None), "headers", None))
 
 
 def _compute_backoff_delay(
@@ -579,6 +570,8 @@ def _build_chat_decision_prompts(
 def _parse_chat_decision_json(
     parsed: Mapping[str, Any],
     questions: dict[str, dict[str, Any]],
+    *,
+    protocol: str = PROTOCOL_OPENAI_CHAT,
 ) -> dict[str, DecisionAnswer]:
     """Validate and coerce an OpenAI Chat JSON response into DecisionAnswer map."""
     answers: dict[str, DecisionAnswer] = {}
@@ -609,7 +602,7 @@ def _parse_chat_decision_json(
                     conf_val = max(0.0, min(1.0, parsed_conf))
         if allowed and choice_val not in allowed:
             raise ValueError(f"invalid choice for {qid}: {choice_val!r}")
-        answers[qid] = DecisionAnswer(choice=choice_val, confidence=conf_val)
+        answers[qid] = DecisionAnswer(choice=choice_val, confidence=conf_val, protocol=protocol)
     return answers
 
 
@@ -1291,8 +1284,14 @@ class UnifiedModelRouter:
                             temperature=0.0,
                             timeout_seconds=resolved.effective_timeout_seconds,
                         )
-                    parsed = extract_json_object(raw)
-                    answers = _parse_chat_decision_json(parsed, questions)
+                    try:
+                        parsed = extract_json_object(raw)
+                    except (ValueError, OverflowError):
+                        raise DecisionClientError("llm_invalid_json") from None
+                    try:
+                        answers = _parse_chat_decision_json(parsed, questions, protocol=resolved.protocol)
+                    except (ValueError, OverflowError):
+                        raise DecisionClientError("llm_invalid_decision") from None
                     duration_ms = int(round((time.monotonic() - t0) * 1000))
                     log_debug(
                         "llm",

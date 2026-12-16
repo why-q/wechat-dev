@@ -5,6 +5,10 @@
 - **微信云托管（`app.py`）**：仅接收 `/wechat` 回调并在 5 秒窗口内同步转发至自建后端，不运行模型、不存读者数据。同 `MsgId` 转发失败第 1-2 次返回 `502` 触发微信重试，第 3 次对文本消息下发静态维护与人工电话提示（可通过 `WECHAT_MAINTENANCE_FALLBACK_REPLY` 覆盖）并返回 `200`。
 - **自建服务器（`relay_receiver.py` + `support_backend/`）**：仓库中的 `wechat-relay.service` 与 Nginx 配置样例指向 `wechat-dev.997881.xyz`，由该服务代码承载前置过滤、调度合批、分层问答、工单流转、直连 `custom/send` 回发与 Web 管理后台。
 
+### 旧单机应急回切
+
+`restart-wechat-dev-test.sh` 只重启本机 8000 端口的旧服务，不会切换微信流量。切换前保存公众号当前接入设置，确认旧服务采用签名回调、已关闭转发、已开启本地自动回复并成功加载索引。用专用测试账号验证 HTTPS `/wechat` 的签名校验与实际回复，再将公众号消息接入切换到该地址。云托管的 `/relay/wechat` 使用不同的请求格式，不能直接转到旧服务。恢复时先验证中继收发，再恢复原接入设置，用测试账号确认仅收到一条回复。
+
 ## 整体流程
 
 ```mermaid
@@ -109,7 +113,7 @@ flowchart TD
 ## 4. Fallback 加固、多模态边界与出站灰度
 
 - **先建单再发信**：需人工介入的分支先写 `staff_cases` 再发信；`_escalate_failed_batch` 崩溃建单后 best-effort 补发兜底模板。
-- **微信直连重试与补单**：`_WeChatDirectClient.send_text` 与 `send_image`（先 `cgi-bin/media/upload?type=image` 后 `custom/send`）遇瞬态网络/超时重试 1 次（`0.5s`），遇 token 失效（`40001`/`40014`/`42001`）自动刷新重发；自动问答出站失败且无关联工单时自动补建 `staff_todo`（不二次发信防循环）。
+- **微信直连重试与补单**：`_WeChatDirectClient.send_text` 与 `send_image` 的 `custom/send` 仅对明确拒绝的 token 错误（`40001`/`40014`/`42001`）刷新令牌并重试；超时等结果不确定时不重发。图片 `media/upload` 仍在瞬态网络错误或超时后重试 1 次（`0.5s`）。自动问答出站失败且无关联工单时自动补建 `staff_todo`（不二次发送原回复，避免循环）。
 - **多模态边界（`media.py`，AI 不接触图片）**：
   - 微信云托管无需改动：`raw_body` 完整转发，后端直接解析 XML/JSON 中的 `link`（`Title`/`Description`/`Url`，仅放行 `http(s)`，不抓取外网正文）与 `image`（`MediaId`/`PicUrl`）。
   - 表情包以 `MsgType=text` 固定占位文本（`[收到不支持的消息类型，暂无法显示]` / `【…】` / 英文变体）送达，前置归为 `invalid` 静默入库。

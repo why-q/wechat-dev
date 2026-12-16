@@ -495,12 +495,15 @@ def _parse_regex_list(
     field_name: str,
     errors: list[str],
     default: Sequence[str] = (),
+    required: bool = False,
 ) -> list[str]:
-    if value is None:
+    if value is None and not required:
         return list(default)
     if not isinstance(value, list):
         errors.append(f"字段 {field_name} 必须为正则字符串列表")
         return []
+    if required and not value:
+        errors.append(f"字段 {field_name} 不能为空列表")
     result: list[str] = []
     for idx, item in enumerate(value):
         if isinstance(item, bool) or not isinstance(item, str):
@@ -521,12 +524,15 @@ def _parse_str_list(
     errors: list[str],
     default: Sequence[str] = (),
     lowercase: bool = False,
+    required: bool = False,
 ) -> list[str]:
-    if value is None:
+    if value is None and not required:
         return list(default)
     if not isinstance(value, list):
         errors.append(f"字段 {field_name} 必须为字符串列表")
         return []
+    if required and not value:
+        errors.append(f"字段 {field_name} 不能为空列表")
     result: list[str] = []
     for idx, item in enumerate(value):
         if isinstance(item, bool) or not isinstance(item, str):
@@ -615,19 +621,22 @@ def _validate_learned_guardrails_config(
         errors=errors,
     )
     personal_case_patterns = _parse_regex_list(
-        meta.get("personal_case_patterns"),
+        meta.get("personal_case_patterns", spec_default["personal_case_patterns"]),
         field_name="personal_case_patterns",
         errors=errors,
+        required=True,
     )
     hard_safety_block_patterns = _parse_regex_list(
-        meta.get("hard_safety_block_patterns"),
+        meta.get("hard_safety_block_patterns", spec_default["hard_safety_block_patterns"]),
         field_name="hard_safety_block_patterns",
         errors=errors,
+        required=True,
     )
     incident_or_error_block_patterns = _parse_regex_list(
-        meta.get("incident_or_error_block_patterns"),
+        meta.get("incident_or_error_block_patterns", spec_default["incident_or_error_block_patterns"]),
         field_name="incident_or_error_block_patterns",
         errors=errors,
+        required=True,
     )
     return {
         "min_pattern_len": min_pattern_len,
@@ -643,6 +652,7 @@ def _validate_preset_redaction_config(
     meta: Mapping[str, object],
     errors: list[str],
 ) -> dict[str, Any]:
+    spec_default = SYSTEM_POLICY_MAP["preset_and_redaction_guardrails"].default_config
     official_phone_patterns = _parse_regex_list(
         meta.get("official_phone_patterns"),
         field_name="official_phone_patterns",
@@ -707,9 +717,10 @@ def _validate_preset_redaction_config(
         official_email_domain_prefixes.append(f"{prefix}@{domain}")
 
     one_off_phrases = _parse_str_list(
-        meta.get("one_off_phrases"),
+        meta.get("one_off_phrases", spec_default["one_off_phrases"]),
         field_name="one_off_phrases",
         errors=errors,
+        required=True,
     )
     return {
         "official_phone_patterns": official_phone_patterns,

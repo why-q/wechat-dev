@@ -243,6 +243,95 @@ class PolicyCatalogTests(unittest.TestCase):
             [r"(?<!\d)8650\d{4}(?!\d)"],
         )
 
+    def test_missing_required_policy_lists_keep_builtin_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = _copy_seed_dir(Path(tmp))
+            for policy_id, config in (
+                ("learned_guardrails", "max_regex_len: 99\n"),
+                ("preset_and_redaction_guardrails", 'official_emails:\n  - "custom@example.org"\n'),
+            ):
+                raw = f'---\nid: {policy_id}\ntitle: "策略"\n{config}---\n'
+                ok, validation, _ = save_policy_markdown(pdir, raw, allow_overwrite=True)
+                self.assertTrue(ok, validation.errors)
+
+            catalog = PolicyCatalog.from_dir(pdir)
+            self.assertEqual(catalog.load_errors, ())
+            learned = catalog.learned_guardrails
+            self.assertEqual(learned.max_regex_len, 99)
+            self.assertTrue(learned.matches_personal_case("帮我查一下借书记录"))
+            self.assertTrue(learned.matches_hard_safety_block("阅览室有人晕倒了"))
+            self.assertTrue(learned.matches_incident_or_error_block("门禁报错了"))
+            self.assertTrue(
+                catalog.preset_and_redaction_guardrails.is_official_email("custom@example.org")
+            )
+            reasons = preset_workflow.preset_pii_and_oneoff_guardrails(
+                title="借阅说明",
+                aliases=(),
+                applicability="图书借阅",
+                body="已帮您处理借阅记录。",
+                policy_catalog=catalog,
+            )
+            self.assertTrue(any("已帮您" in reason for reason in reasons), reasons)
+
+    def test_required_policy_lists_reject_explicit_empty_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = _copy_seed_dir(Path(tmp))
+            for policy_id, fields in (
+                ("learned_guardrails", (
+                    "personal_case_patterns",
+                    "hard_safety_block_patterns",
+                    "incident_or_error_block_patterns",
+                )),
+                ("preset_and_redaction_guardrails", ("one_off_phrases",)),
+            ):
+                path = pdir / f"{policy_id}.md"
+                original = path.read_text(encoding="utf-8")
+                for field in fields:
+                    for value in (" []", " null", "", ' ""', ' " "', '\n  - ""', '\n  - " "'):
+                        with self.subTest(field=field, value=value):
+                            raw = f'---\nid: {policy_id}\ntitle: "策略"\n{field}:{value}\n---\n'
+                            ok, validation, written = save_policy_markdown(
+                                pdir, raw, allow_overwrite=True
+                            )
+                            self.assertFalse(ok)
+                            self.assertIsNone(written)
+                            self.assertTrue(
+                                any(field in error for error in validation.errors),
+                                validation.errors,
+                            )
+                            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+            path = pdir / "preset_and_redaction_guardrails.md"
+            path.write_text(
+                '---\nid: preset_and_redaction_guardrails\ntitle: "策略"\none_off_phrases: []\n---\n',
+                encoding="utf-8",
+            )
+            catalog = PolicyCatalog.from_dir(pdir)
+            self.assertEqual([error.filename for error in catalog.load_errors], [path.name])
+            self.assertIn("one_off_phrases", catalog.load_errors[0].error)
+            self.assertIn("已帮您", catalog.preset_and_redaction_guardrails.one_off_phrases)
+
+    def test_optional_policy_lists_accept_explicit_empty_lists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = _copy_seed_dir(Path(tmp))
+            raw = render_policy_markdown(
+                policy_id="preset_and_redaction_guardrails",
+                title="预设与脱敏护栏",
+                config={
+                    "eval_preserve_phone_patterns": [],
+                    "official_emails": [],
+                    "one_off_phrases": ["为您特办"],
+                },
+            )
+            ok, validation, _ = save_policy_markdown(pdir, raw, allow_overwrite=True)
+            self.assertTrue(ok, validation.errors)
+            catalog = PolicyCatalog.from_dir(pdir)
+            self.assertEqual(catalog.load_errors, ())
+            cfg = catalog.preset_and_redaction_guardrails
+            self.assertEqual(cfg.eval_preserve_phone_regexes, ())
+            self.assertFalse(cfg.is_official_email("lib@stu.edu.cn"))
+            self.assertEqual(cfg.one_off_phrases, ("为您特办",))
+
     def test_parity_with_obsidian_cleaner_and_articles(self) -> None:
         catalog = PolicyCatalog.from_dir(SEED_POLICIES_DIR)
         cfg = catalog.article_cleaning_rules

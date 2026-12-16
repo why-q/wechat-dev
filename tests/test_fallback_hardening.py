@@ -47,36 +47,45 @@ class FallbackHardeningTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_1a_wechat_direct_client_retries_once_on_transient_network_error(self):
+    def test_1a_wechat_direct_client_retries_explicit_token_rejection_only(self):
         import relay_receiver
 
         client = relay_receiver._WeChatDirectClient()
-        client._TRANSIENT_SEND_RETRY_DELAY_SECONDS = 0.0
-        calls = {"n": 0}
+        calls = []
+        responses = iter([
+            {"errcode": 40001, "errmsg": "invalid credential"},
+            {"errcode": 0, "errmsg": "ok"},
+        ])
 
         def fake_request_json(url, payload):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise TimeoutError("timed out")
-            return {"errcode": 0, "errmsg": "ok"}
+            calls.append(url)
+            return next(responses)
 
-        with patch.object(client, "_get_access_token", return_value="tok_123"):
-            with patch.object(relay_receiver, "_request_json", side_effect=fake_request_json):
-                res = client.send_text("o_reader_1", "hello")
-        self.assertTrue(res["ok"])
-        self.assertEqual(calls["n"], 2)
+        with (
+            patch.object(client, "_get_access_token", side_effect=["old-token", "new-token"]),
+            patch.object(relay_receiver, "_request_json", side_effect=fake_request_json),
+        ):
+            result = client.send_text("o_reader_1", "hello")
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("access_token=old-token", calls[0])
+        self.assertIn("access_token=new-token", calls[1])
 
-        calls["n"] = 0
+        for error in (TimeoutError("timed out"), URLError("reset")):
+            with self.subTest(error=type(error).__name__):
+                calls = []
 
-        def always_url_error(url, payload):
-            calls["n"] += 1
-            raise URLError("reset")
+                def fail_request(url, payload):
+                    calls.append(url)
+                    raise error
 
-        with patch.object(client, "_get_access_token", return_value="tok_123"):
-            with patch.object(relay_receiver, "_request_json", side_effect=always_url_error):
-                with self.assertRaises(relay_receiver.WeChatTransportError):
-                    client.send_text("o_reader_1", "hello")
-        self.assertEqual(calls["n"], 2)
+                with (
+                    patch.object(client, "_get_access_token", return_value="tok_123"),
+                    patch.object(relay_receiver, "_request_json", side_effect=fail_request),
+                ):
+                    with self.assertRaises(relay_receiver.WeChatTransportError):
+                        client.send_text("o_reader_1", "hello")
+                self.assertEqual(len(calls), 1)
 
     def test_1b_pipeline_failed_outbound_escalates_to_staff_todo_once(self):
         store = SupportStore(self.db_path, merge_enabled=False)

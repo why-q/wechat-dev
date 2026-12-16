@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
 from support_backend.decision_client import (
     _MAX_RESPONSE_BYTES,
@@ -591,6 +593,40 @@ class TestUnifiedModelRouter(unittest.TestCase):
             self.assertAlmostEqual(answers["route"].confidence or 0.0, 0.92)
             self.assertEqual(answers["preset_id"].choice, "preset_opening_hours")
             self.assertGreaterEqual(dur_ms, 0)
+
+    def test_chat_decision_invalid_json_falls_back_and_reports_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = self._make_registry(tmp)
+            reg.update_slots({
+                SLOT_TIER1_DECISION: {"primary": "m_sys1", "fallbacks": ["m_chat_1", "m_chat_2"]},
+            })
+            malformed_output = "private model output with no JSON"
+            backup_output = '{"route": "public_qa"}'
+
+            def systemone(resolved, *, state, questions):
+                raise DecisionClientError("http_401", status_code=401)
+
+            def chat(resolved, *_args, **_kwargs):
+                return malformed_output if resolved.id == "m_chat_1" else backup_output
+
+            router = UnifiedModelRouter(reg, systemone_caller=systemone, chat_caller=chat)
+            questions = {"route": {"type": "choice", "criteria": {"public_qa": "qa"}}}
+            with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+                answers, _ = router.evaluate_decision(state={}, questions=questions)
+            self.assertEqual(answers["route"].choice, "public_qa")
+            report = "\n".join(logs.output)
+            self.assertIn("reason=llm_invalid_json", report)
+            self.assertNotIn(malformed_output, report)
+
+            backup_output = "private backup output without JSON"
+            with self.assertRaises(DecisionClientError) as ctx:
+                router.evaluate_decision(state={}, questions=questions)
+            self.assertEqual(ctx.exception.reason_code, "llm_invalid_json")
+
+            backup_output = '{"route": "invalid_route"}'
+            with self.assertRaises(DecisionClientError) as ctx:
+                router.evaluate_decision(state={}, questions=questions)
+            self.assertEqual(ctx.exception.reason_code, "llm_invalid_decision")
 
     def test_chat_raises_model_router_error_when_all_candidates_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1432,6 +1468,51 @@ class TestUnifiedModelRouter(unittest.TestCase):
                 router_401.chat_text(SLOT_TIER2_RAG_CHAT, [{"role": "user", "content": "hi"}])
             self.assertEqual(ctx_401.exception.code, "http_401")
             self.assertEqual(auth_sleeps, [])
+
+    def test_retry_after_http_date_respects_backoff_cap(self) -> None:
+        import httpx
+        from openai import RateLimitError
+
+        now = 1_800_000_000
+        with tempfile.TemporaryDirectory() as tmp, patch("support_backend.decision_client.time.time", return_value=now):
+            reg = self._make_registry(tmp)
+            reg.update_slots({
+                SLOT_TIER1_DECISION: {"primary": "m_sys1", "fallbacks": []},
+                SLOT_TIER2_RAG_CHAT: {"primary": "m_chat_1", "fallbacks": []},
+            })
+            for header, delay in (
+                (formatdate(now + 3, usegmt=True), 3.0),
+                (formatdate(now - 1, usegmt=True), 1.5),
+                ("not a date", 1.5),
+            ):
+                with self.subTest(retry_after=header):
+                    sleeps: list[float] = []
+                    response = httpx.Response(
+                        429, headers={"retry-after": header},
+                        request=httpx.Request("POST", "https://primary.example.com/v1/chat/completions"),
+                    )
+                    limited = RateLimitError("rate limited", response=response, body=None)
+                    router = UnifiedModelRouter(
+                        reg, chat_caller=MagicMock(side_effect=[limited, "recovered"]), sleep_fn=sleeps.append,
+                    )
+                    result = router.chat_text(SLOT_TIER2_RAG_CHAT, [{"role": "user", "content": "hi"}])
+                    self.assertEqual(result.content, "recovered")
+                    self.assertEqual(sleeps, [delay])
+
+            limited = HTTPError(
+                "https://sys1.example.com/v1/systemone", 429, "rate limited",
+                {"Retry-After": formatdate(now + 9, usegmt=True)}, None,
+            )
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = b'{"answers": {"route": {"choice": "public_qa"}}}'
+            sleeps = []
+            router = UnifiedModelRouter(reg, sleep_fn=sleeps.append)
+            with patch("support_backend.decision_client._NO_REDIRECT_OPENER.open", side_effect=[limited, response]):
+                answers, _ = router.evaluate_decision(
+                    state={}, questions={"route": {"type": "choice", "criteria": {"public_qa": "qa"}}},
+                )
+            self.assertEqual(answers["route"].choice, "public_qa")
+            self.assertEqual(sleeps, [4.0])
 
     def test_openai_responses_protocol_caller_reasoning_degradation_and_failover(self) -> None:
         class _StatusErr(Exception):

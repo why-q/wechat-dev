@@ -1427,6 +1427,41 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertEqual(len(captured_wx_headers), 32)
         self.assertTrue(all(len(val) <= 512 for val in captured_wx_headers.values()))
 
+    def test_fallback_article_sync_uses_independent_config(self):
+        ingest_url = "https://articles.invalid/relay/articles/ingest"
+        article = {
+            "article_id": "article-1",
+            "content": {"news_item": [{"title": "测试通知", "content": "<p>正文</p>"}]},
+        }
+        page = io.BytesIO(json.dumps({"total_count": 1, "item": [article]}).encode("utf-8"))
+        receipt = io.BytesIO(b'{"ok":true,"created":1,"total_stored":1}')
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-token"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_URL", ingest_url),
+            patch.object(wechat_app, "_ARTICLE_INGEST_TOKEN", "article-ingest-token"),
+            patch.object(wechat_app, "_FORWARD_URL", "https://callbacks.invalid/relay/wechat"),
+            patch.object(wechat_app, "_FORWARD_TOKEN", "callback-token"),
+            patch.object(wechat_app, "urlopen", side_effect=[page, receipt]) as upstream,
+        ):
+            response = self.client.request(
+                "POST", "/sync/articles", body=b'{"use_open_api":true}',
+                headers={"authorization": "Bearer sync-token"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        summary = json.loads(response.text)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["articles_fetched"], 1)
+        self.assertEqual(summary["batches_forwarded"], 1)
+        self.assertEqual(summary["created"], 1)
+        self.assertEqual(summary["total_stored"], 1)
+
+        fetch, ingest = (call.args[0] for call in upstream.call_args_list)
+        self.assertEqual(fetch.full_url, "http://api.weixin.qq.com/cgi-bin/freepublish/batchget")
+        self.assertEqual(ingest.full_url, ingest_url)
+        self.assertEqual(ingest.get_header("Authorization"), "Bearer article-ingest-token")
+        self.assertEqual(json.loads(ingest.data)["items"], [article])
+
     def test_sync_articles_rejects_a_negative_ingest_receipt(self):
         receipt = io.BytesIO(b'{"ok":false}')
         receipt.status = 200

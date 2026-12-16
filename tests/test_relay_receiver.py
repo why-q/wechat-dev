@@ -624,6 +624,23 @@ class RelayReceiverTests(unittest.TestCase):
 
         asyncio.run(run_checks())
 
+    def test_direct_client_does_not_resend_after_lost_response(self):
+        client = relay_receiver._WeChatDirectClient()
+        for error in (TimeoutError, ConnectionResetError):
+            with (
+                self.subTest(error=error.__name__),
+                patch.object(client, "_get_access_token", return_value="test-token"),
+                patch.object(relay_receiver, "urlopen") as upstream,
+            ):
+                upstream.return_value.__enter__.return_value.read.side_effect = error
+                with self.assertRaisesRegex(relay_receiver.WeChatTransportError, error.__name__):
+                    client.send_text("reader", "hi")
+
+                upstream.assert_called_once()
+                request = upstream.call_args.args[0]
+                self.assertEqual(request.get_method(), "POST")
+                self.assertEqual(json.loads(request.data)["text"]["content"], "hi")
+
     def test_direct_client_retries_40014_and_42001_and_invalidate_if_matches(self):
         for errcode in (40001, 40014, 42001):
             client = relay_receiver._WeChatDirectClient()
@@ -718,6 +735,8 @@ class RelayReceiverTests(unittest.TestCase):
             }
 
         with (
+            contextlib.chdir(self.tmpdir.name),
+            patch.object(sb_main, "load_env_map", return_value={}),
             patch.object(sb_main, "load_eval_cases", return_value=[]),
             patch.object(sb_main, "run_retrieval_eval", side_effect=fake_retrieval),
             patch.object(sb_main, "write_eval_report"),

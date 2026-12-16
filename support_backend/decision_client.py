@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 import json
 import math
@@ -35,18 +37,24 @@ _NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True)
 
 
 def _parse_retry_after_header(headers: Any) -> float | None:
-    if headers is None:
+    """Get the positive delay from a Retry-After delta or HTTP date."""
+    if headers is None or not hasattr(headers, "get"):
         return None
-    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
     if raw is None:
         return None
+    value = str(raw).strip()
     try:
-        val = float(str(raw).strip())
-    except (TypeError, ValueError):
-        return None
-    if math.isfinite(val) and val > 0:
-        return val
-    return None
+        delay = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            delay = retry_at.timestamp() - time.time()
+        except (ValueError, OverflowError):
+            return None
+    return delay if math.isfinite(delay) and delay > 0 else None
 
 
 class DecisionClientError(RuntimeError):
@@ -67,13 +75,14 @@ class DecisionClientError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class DecisionAnswer:
-    """Normalized answer returned by one question inside `/v1/systemone`."""
+    """Normalized per-question answer with protocol set by the adapter, not the model."""
 
     choice: str | None = None
     confidence: float | None = None
     probabilities: dict[str, float] | None = None
     probability: float | None = None
     score: float | None = None
+    protocol: str = "systemone"
 
 
 def build_systemone_url(base_url: str, *, allow_private: bool | None = None) -> str:
@@ -196,7 +205,7 @@ class SystemOneClient:
                 except TypeError:
                     raw_bytes = resp.read()
         except HTTPError as exc:
-            retry_after = _parse_retry_after_header(getattr(exc, "headers", None))
+            retry_after = _parse_retry_after_header(exc.headers)
             try:
                 exc.close()
             except Exception:
