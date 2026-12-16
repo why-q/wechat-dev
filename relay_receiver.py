@@ -700,6 +700,14 @@ class RelayEventStore:
                     maintenance_epoch INTEGER NOT NULL,
                     relay_id TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS restore_pending_ingest (
+                    seq TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    client_ip TEXT NOT NULL,
+                    received_at_epoch REAL NOT NULL,
+                    maintenance_epoch INTEGER NOT NULL,
+                    relay_id TEXT NOT NULL
+                );
             """)
             # Refreshing against the temporary empty log would discard unimported callbacks.
             if recover_epoch is not None:
@@ -1022,7 +1030,7 @@ class RelayEventStore:
                 return None
 
     def _replace_log(self, index: sqlite3.Connection, text: str, *, discard_pending: bool) -> None:
-        # Only an intentional compaction may carry pending entries onto a replacement file.
+        # Retain pending entries only when the replacement contains their log generation.
         with index:
             index.execute("UPDATE log_checkpoint SET discard_on_replace=?", (discard_pending,))
         try:
@@ -1064,21 +1072,8 @@ class RelayEventStore:
         return "".join(lines), len(lines)
 
     @staticmethod
-    def _write_restore_manifest(
-        path: Path, epoch: int, state: str, previous_exists: bool, rollback_epoch: int = 0
-    ) -> None:
-        _atomic_write_text(
-            path,
-            json.dumps(
-                {
-                    "epoch": epoch, "state": state,
-                    "previous_exists": previous_exists, "rollback_epoch": rollback_epoch,
-                },
-                separators=(",", ":"),
-            ),
-            mode=0o600,
-            dir_mode=0o700,
-        )
+    def _write_restore_manifest(path: Path, data: dict[str, Any]) -> None:
+        _atomic_write_text(path, json.dumps(data, separators=(",", ":")), mode=0o600, dir_mode=0o700)
 
     def _read_restore_manifest(self, path: Path) -> dict[str, Any] | None:
         if path.is_symlink():
@@ -1100,6 +1095,7 @@ class RelayEventStore:
             or data.get("state") not in {"commit", "rollback", "done"}
             or type(data.get("previous_exists")) is not bool
             or type(data.get("rollback_epoch", 0)) is not int
+            or type(data.get("replace_log", True)) is not bool
         ):
             raise OSError("invalid_relay_history_restore_manifest")
         return data
@@ -1119,7 +1115,9 @@ class RelayEventStore:
         except (OSError, UnicodeDecodeError) as exc:
             raise OSError("invalid_relay_history_restore_stage") from exc
 
-    def _cleanup_history_restore(self, paths: tuple[Path, Path, Path]) -> None:
+    def _cleanup_history_restore(self, index: sqlite3.Connection, paths: tuple[Path, Path, Path]) -> None:
+        with index:
+            index.execute("DELETE FROM restore_pending_ingest")
         manifest, target, previous = paths
         for path in (target, previous, manifest):
             if path.is_symlink():
@@ -1133,27 +1131,46 @@ class RelayEventStore:
             path.unlink()
         self._fsync_log_parent()
 
-    def stage_history_restore(self, epoch: int, raw_bytes: bytes) -> int:
-        """Durably stage both relay generations before the matching SQLite restore commits."""
+    def stage_history_restore(self, epoch: int, raw_bytes: bytes | None) -> int:
+        """Stage rollback state before SQLite commits. None leaves the live JSONL in place."""
         if type(epoch) is not int or epoch < 1:
             raise ValueError("invalid_history_restore_epoch")
-        target_text, count = self._normalized_restore_text(raw_bytes)
+        target_text, count = (
+            self._normalized_restore_text(raw_bytes) if raw_bytes is not None else (None, 0)
+        )
         paths = self._history_restore_paths()
         manifest, target, previous = paths
-        with self._lock:
+        with self._lock, closing(self._open_index()) as index:
             if self._read_restore_manifest(manifest) is not None:
                 raise FileExistsError("history_restore_stage_exists")
-            self._cleanup_history_restore(paths)
-            old_bytes = self.snapshot_bytes()
-            previous_exists = old_bytes is not None
+            self._cleanup_history_restore(index, paths)
+            self._refresh_index(index)
+            old_bytes = self.snapshot_bytes() if target_text is not None else None
             try:
-                _atomic_write_text(target, target_text, mode=0o600, dir_mode=0o700)
-                if old_bytes is not None:
-                    _atomic_write_text(previous, old_bytes.decode("utf-8"), mode=0o600, dir_mode=0o700)
-                self._write_restore_manifest(manifest, epoch, "commit", previous_exists)
+                if target_text is not None:
+                    _atomic_write_text(target, target_text, mode=0o600, dir_mode=0o700)
+                    if old_bytes is not None:
+                        _atomic_write_text(previous, old_bytes.decode("utf-8"), mode=0o600, dir_mode=0o700)
+                # Publishing another log clears the live queue. Keep its committed callbacks for rollback.
+                with index:
+                    index.execute(
+                        """
+                        INSERT INTO restore_pending_ingest
+                        SELECT seq, payload, client_ip, received_at_epoch, maintenance_epoch, relay_id
+                        FROM pending_ingest
+                        WHERE maintenance_epoch = ? AND EXISTS (
+                            SELECT 1 FROM log_entries WHERE log_entries.seq = pending_ingest.seq
+                        ) ORDER BY rowid
+                        """,
+                        (epoch - 1,),
+                    )
+                self._write_restore_manifest(manifest, {
+                    "epoch": epoch, "state": "commit", "previous_exists": old_bytes is not None,
+                    "rollback_epoch": 0, "replace_log": target_text is not None,
+                })
                 self._fsync_log_parent()
             except BaseException:
-                self._cleanup_history_restore(paths)
+                self._cleanup_history_restore(index, paths)
                 raise
         return count
 
@@ -1164,6 +1181,8 @@ class RelayEventStore:
             data = self._read_restore_manifest(paths[0])
             if data is None or data["epoch"] != epoch or data["state"] != "commit":
                 raise RuntimeError("history_restore_stage_mismatch")
+            if not data.get("replace_log", True):
+                return 0
             text = self._read_restore_stage(paths[1])
             self._replace_log(index, text, discard_pending=True)
             return text.count("\n")
@@ -1174,25 +1193,23 @@ class RelayEventStore:
             data = self._read_restore_manifest(paths[0])
             if data is None or data["epoch"] != epoch:
                 raise RuntimeError("history_restore_stage_mismatch")
-            self._write_restore_manifest(
-                paths[0], epoch, "rollback", data["previous_exists"], rollback_epoch
-            )
+            data.update(state="rollback", rollback_epoch=rollback_epoch)
+            self._write_restore_manifest(paths[0], data)
             self._fsync_log_parent()
 
     def finish_history_restore(self, epoch: int) -> None:
         paths = self._history_restore_paths()
-        with self._lock:
+        with self._lock, closing(self._open_index()) as index:
             data = self._read_restore_manifest(paths[0])
             if data is None or data["epoch"] != epoch:
                 raise RuntimeError("history_restore_stage_mismatch")
-            self._write_restore_manifest(
-                paths[0], epoch, "done", data["previous_exists"], data.get("rollback_epoch", 0)
-            )
+            data["state"] = "done"
+            self._write_restore_manifest(paths[0], data)
             self._fsync_log_parent()
             try:
-                self._cleanup_history_restore(paths)
-            except OSError:
-                # A completed generation is durable; startup can safely remove leftover staged bytes.
+                self._cleanup_history_restore(index, paths)
+            except (OSError, sqlite3.Error):
+                # A completed generation is durable; startup can safely remove leftover staged state.
                 pass
 
     def restore_history_restore(self, committed_epoch: int) -> None:
@@ -1200,31 +1217,41 @@ class RelayEventStore:
         paths = self._history_restore_paths()
         with self._lock, closing(self._open_index()) as index:
             data = self._read_restore_manifest(paths[0])
-            if data is None:
-                self._cleanup_history_restore(paths)
-                return
-            epoch = data["epoch"]
-            state = data["state"]
-            if state == "done":
-                self._cleanup_history_restore(paths)
-                return
-            if state == "rollback" and committed_epoch >= data.get("rollback_epoch", epoch + 1):
-                if data["previous_exists"]:
-                    text = self._read_restore_stage(paths[2])
-                    self._replace_log(index, text, discard_pending=True)
-                else:
-                    self._replace_log(index, "", discard_pending=True)
-            elif committed_epoch == epoch:
-                text = self._read_restore_stage(paths[1])
-                self._replace_log(index, text, discard_pending=True)
-            elif committed_epoch >= epoch:
-                # A newer committed generation supersedes this stale restore journal.
-                pass
-            self._write_restore_manifest(
-                paths[0], epoch, "done", data["previous_exists"], data.get("rollback_epoch", 0)
-            )
-            self._fsync_log_parent()
-            self._cleanup_history_restore(paths)
+            if data is not None and data["state"] != "done":
+                epoch = data["epoch"]
+                replace_log = data.get("replace_log", True)
+                if data["state"] == "rollback" and committed_epoch == data.get("rollback_epoch", epoch + 1):
+                    legacy = "replace_log" not in data
+                    if replace_log:
+                        text = self._read_restore_stage(paths[2]) if data["previous_exists"] else ""
+                        self._replace_log(index, text, discard_pending=not legacy)
+                    else:
+                        self._refresh_index(index)
+                    with index:
+                        if legacy:
+                            # Older journals have only the pending entries that survived publication.
+                            index.execute(
+                                "UPDATE pending_ingest SET maintenance_epoch = ? WHERE maintenance_epoch = ?",
+                                (committed_epoch, epoch - 1),
+                            )
+                        else:
+                            index.execute(
+                                """
+                                INSERT OR REPLACE INTO pending_ingest
+                                SELECT seq, payload, client_ip, received_at_epoch, ?, relay_id
+                                FROM restore_pending_ingest
+                                WHERE maintenance_epoch = ? AND EXISTS (
+                                    SELECT 1 FROM log_entries WHERE log_entries.seq = restore_pending_ingest.seq
+                                ) ORDER BY rowid
+                                """,
+                                (committed_epoch, epoch - 1),
+                            )
+                elif committed_epoch == epoch and replace_log:
+                    self._replace_log(index, self._read_restore_stage(paths[1]), discard_pending=True)
+                data["state"] = "done"
+                self._write_restore_manifest(paths[0], data)
+                self._fsync_log_parent()
+            self._cleanup_history_restore(index, paths)
 
     def _history_clear_path(self, epoch: int) -> Path:
         if type(epoch) is not int or epoch < 1:

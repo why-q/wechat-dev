@@ -515,6 +515,76 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
             rstore.restore_bytes(b"not-valid-json\n")
         self.assertEqual(len(rstore.recent_events()), 3)
 
+    def test_relay_restore_without_log_recovers_pending_only_on_rollback(self) -> None:
+        archived = {"msg_id": "archived", "msg_type": "text", "from_user": "archive-reader"}
+        pending = {"msg_id": "live-pending", "msg_type": "text", "from_user": "live-reader"}
+        backup = self.root / "history.sqlite"
+        SupportPipeline(self.store).ingest_sync(archived, client_ip="127.0.0.1")
+        self.store.export_sqlite_backup(backup)
+
+        for outcome in ("uncommitted", "committed", "finished", "rolled_back", "superseded"):
+            with self.subTest(outcome=outcome):
+                root = self.root / outcome
+                relay = relay_receiver.RelayEventStore(root / "relay.jsonl")
+                db_path = root / "support.sqlite"
+                previous = root / "previous.sqlite"
+                with SupportStore(db_path) as store:
+                    pipeline = SupportPipeline(store)
+                    with patch.object(pipeline, "ingest_sync", side_effect=sqlite3.OperationalError("busy")):
+                        with self.assertRaises(sqlite3.OperationalError):
+                            relay.record_and_ingest(pipeline, pending, client_ip="127.0.0.1")
+                    live_log = relay.log_path.read_bytes()
+                    store.export_sqlite_backup(previous)
+                    epoch = store.maintenance_epoch + 1
+                    relay.stage_history_restore(epoch, None)
+                    if outcome != "uncommitted":
+                        store.restore_from_sqlite(backup)
+                    if outcome in {"rolled_back", "superseded"}:
+                        relay.mark_history_restore_rollback(epoch, epoch + 1)
+                        store.restore_from_sqlite(previous)
+                        if outcome == "superseded":
+                            store.restore_from_sqlite(backup)
+                    elif outcome == "finished":
+                        relay.finish_history_restore(epoch)
+
+                with SupportStore(db_path) as store:
+                    pipeline = SupportPipeline(store)
+                    relay = relay_receiver.RelayEventStore(relay.log_path, restore_epoch=store.maintenance_epoch)
+                    relay.recover_pending(pipeline)
+                    expected_id = "live-pending" if outcome in {"uncommitted", "rolled_back"} else "archived"
+                    self.assertEqual([row["msg_id"] for row in store.list_events()], [expected_id])
+                    duplicate, seq, result, _ = relay.record_and_ingest(pipeline, pending, client_ip="127.0.0.1")
+                    self.assertEqual((duplicate, seq, result), (True, 1, None))
+                    self.assertEqual(relay.log_path.read_bytes(), live_log)
+                    relay.record_and_ingest(pipeline, {**pending, "msg_id": "fresh"}, client_ip="127.0.0.1")
+                    self.assertCountEqual([row["msg_id"] for row in store.list_events()], [expected_id, "fresh"])
+
+    def test_relay_restore_recovers_pending_from_legacy_rollback_journal(self) -> None:
+        relay = relay_receiver.RelayEventStore(self.root / "relay.jsonl")
+        pipeline = SupportPipeline(self.store)
+        pending = {"msg_id": "live-pending", "msg_type": "text", "from_user": "live-reader"}
+        with patch.object(pipeline, "ingest_sync", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(sqlite3.OperationalError):
+                relay.record_and_ingest(pipeline, pending, client_ip="127.0.0.1")
+        live_log = relay.log_path.read_bytes()
+        backup = self.root / "history.sqlite"
+        self.store.export_sqlite_backup(backup)
+        manifest, target, previous = relay._history_restore_paths()
+        target.write_bytes(b"")
+        previous.write_bytes(live_log)
+        manifest.write_text(json.dumps({
+            "epoch": 1, "state": "rollback", "previous_exists": True, "rollback_epoch": 2,
+        }), encoding="utf-8")
+        self.store.restore_from_sqlite(backup)
+        self.store.restore_from_sqlite(backup)
+
+        relay = relay_receiver.RelayEventStore(relay.log_path, restore_epoch=self.store.maintenance_epoch)
+        relay.recover_pending(pipeline)
+        self.assertEqual(relay.log_path.read_bytes(), live_log)
+        duplicate, seq, result, _ = relay.record_and_ingest(pipeline, pending, client_ip="127.0.0.1")
+        self.assertEqual((duplicate, seq, result), (True, 1, None))
+        self.assertEqual([row["msg_id"] for row in self.store.list_events()], ["live-pending"])
+
     def test_store_restore_roundtrip_neutralizes_active_batches_and_validates_schema(self) -> None:
         seeded = _seed_full_store(self.store)
         before_counts = self.store.history_table_counts()
@@ -2212,7 +2282,7 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             backup.write(archive_db, "support.sqlite")
             backup.writestr("relay-events.jsonl", archived_log)
 
-        for boundary in ("before_commit", "after_commit", "after_rename", "after_rollback_commit"):
+        for boundary in ("before_commit", "after_commit", "after_rename", "after_rollback_commit", "after_rollback_rename"):
             with self.subTest(boundary=boundary):
                 root = self.root / boundary
                 db_path = root / "support.sqlite"
@@ -2245,17 +2315,24 @@ app.include_router(create_dashboard_router(admin_password="admin-test-password",
 relay = relay_receiver.RelayEventStore(root / "relay.jsonl")
 app.state.relay_store = relay
 replace = os.replace
-renamed = False
+renames = 0
 
 def intercept_rename(src, dst, *args, **kwargs):
-    global renamed
+    global renames
     replace(src, dst, *args, **kwargs)
-    if Path(dst) == relay.log_path and not renamed:
-        renamed = True
-        if boundary == "after_rename":
-            os._exit(76)
-        if boundary == "after_rollback_commit":
-            raise OSError("publication interrupted")
+    if Path(dst) != relay.log_path:
+        return
+    renames += 1
+    if (renames == 1 and boundary == "after_rename") or (renames == 2 and boundary == "after_rollback_rename"):
+        os._exit(76)
+
+publish = relay.publish_history_restore
+
+def intercept_publish(epoch):
+    count = publish(epoch)
+    if boundary in {"after_rollback_commit", "after_rollback_rename"}:
+        raise OSError("restore interrupted after publication")
+    return count
 
 with SupportStore(root / "support.sqlite") as store:
     app.state.support_pipeline = SupportPipeline(store)
@@ -2277,6 +2354,7 @@ with SupportStore(root / "support.sqlite") as store:
         return result
 
     store.restore_from_sqlite = intercept_restore
+    relay.publish_history_restore = intercept_publish
     os.replace = intercept_rename
     body, content_type = HistoryMaintenanceRouteTests._multipart_body(
         {"confirm": "yes"}, ("backup_file", "history.zip", archive.read_bytes())
@@ -2294,10 +2372,8 @@ with SupportStore(root / "support.sqlite") as store:
                 restored_archive = boundary in {"after_commit", "after_rename"}
                 expected_log = archived_log if restored_archive else live_log
                 messages = (archived, archived_only) if restored_archive else (live, pending)
-                expected_ids = {"archived"} if restored_archive else {"live", "live-pending"}
-                if boundary == "after_rollback_commit":
-                    expected_ids = {"live"}  # The rollback snapshot has no unimported callbacks.
-                epoch = {"before_commit": 0, "after_commit": 1, "after_rename": 1, "after_rollback_commit": 2}[boundary]
+                expected_ids = ["archived"] if restored_archive else ["live", "live-pending"]
+                epoch = 1 if restored_archive else (0 if boundary == "before_commit" else 2)
 
                 async def check_restarts() -> None:
                     app = FastAPI()
@@ -2306,7 +2382,7 @@ with SupportStore(root / "support.sqlite") as store:
                             pipeline = app.state.support_pipeline
                             relay_store = app.state.relay_store
                             self.assertEqual(pipeline.store.maintenance_epoch, epoch)
-                            self.assertEqual({row["msg_id"] for row in pipeline.store.list_events()}, expected_ids)
+                            self.assertCountEqual([row["msg_id"] for row in pipeline.store.list_events()], expected_ids)
                             self.assertEqual(relay_store.log_path.read_bytes(), expected_log)
                             if restored_archive:
                                 events = relay_store.recent_events()
