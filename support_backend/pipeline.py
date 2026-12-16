@@ -713,11 +713,13 @@ class SupportPipeline:
 
     async def process_ingest_side_effects(self, result: IngestResult, payload: dict[str, Any]) -> None:
         """Execute post-commit actions: contact/feedback replies, pre-flushes, or merge/preempt."""
+        # The HTTP response may have waited in the queue across a clear or restore.
+        if result.duplicate or result.maintenance_epoch != self.store.maintenance_epoch:
+            return
         for pre in result.pre_flushed:
             await self._dispatch_debounced(pre)
-
-        if result.duplicate:
-            return
+            if result.maintenance_epoch != self.store.maintenance_epoch:
+                return
 
         if result.pending_media_attachment_id is not None:
             await self._download_inbound_media(
@@ -726,6 +728,8 @@ class SupportPipeline:
                 result.pending_media_pic_url,
                 seq=result.seq,
             )
+            if result.maintenance_epoch != self.store.maintenance_epoch:
+                return
 
         category = result.filter_decision.category
         account_id = payload.get("to_user") if isinstance(payload.get("to_user"), str) else "default"
@@ -1531,8 +1535,10 @@ class SupportPipeline:
                 pass
 
     async def _dispatch_debounced(self, outcome: FlushOutcome) -> None:
+        epoch = self.store.maintenance_epoch
         async with self._batch_locks.acquire(outcome.batch.account_id, outcome.batch.reader_id):
-            await self._dispatch_flushed_outcome(outcome, run_triage=True)
+            if epoch == self.store.maintenance_epoch:
+                await self._dispatch_flushed_outcome(outcome, run_triage=True)
 
     async def _dispatch_flushed_outcome(
         self,
@@ -1542,6 +1548,7 @@ class SupportPipeline:
         triage_result: Any = None,
         triage_failed: bool = False,
     ) -> None:
+        epoch = self.store.maintenance_epoch
         source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
         safe_reason = _safe_token(outcome.same_case_reason) or "-"
         log_info(
@@ -1614,6 +1621,8 @@ class SupportPipeline:
                         outcome.batch.account_id,
                         outcome.batch.reader_id,
                     )
+            if epoch != self.store.maintenance_epoch:
+                return
             commit_failed = False
             if self.commit_handler is not None and not handoff_won:
                 try:
@@ -2420,6 +2429,7 @@ class SupportPipeline:
         case_id: int | None = None,
         seq: int | None = None,
     ) -> int:
+        epoch = self.store.maintenance_epoch
         if trigger_kind == "campus_clarify" and case_id is not None:
             case = await asyncio.to_thread(self.store.get_recent_campus_case, account_id, reader_id)
             if case is None or case["case_id"] != case_id or case["campus"] is not None or case["campus_asked_at_epoch"] is not None:
@@ -2471,6 +2481,8 @@ class SupportPipeline:
             store=self.store,
         )
 
+        if epoch != self.store.maintenance_epoch:
+            return 0
         if shadow_reason is not None:
             reply_id = self.store.record_outbound_reply(
                 account_id=account_id,
@@ -2513,6 +2525,8 @@ class SupportPipeline:
         try:
             result = await asyncio.to_thread(self.send_text_fn, reader_id, content)
         except Exception as exc:
+            if epoch != self.store.maintenance_epoch:
+                return 0
             reply_id = self.store.record_outbound_reply(
                 account_id=account_id,
                 reader_id=reader_id,
@@ -2562,6 +2576,8 @@ class SupportPipeline:
             )
             return reply_id
 
+        if epoch != self.store.maintenance_epoch:
+            return 0
         ok = bool(result.get("ok"))
         errcode = result.get("errcode") if type(result.get("errcode")) is int else None
         errmsg = _safe_errmsg(result.get("errmsg"))

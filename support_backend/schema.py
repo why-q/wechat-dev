@@ -174,6 +174,7 @@ class IngestResult:
     pending_media_attachment_id: int | None = None
     pending_media_wechat_id: str = ""
     pending_media_pic_url: str = ""
+    maintenance_epoch: int = 0
 
 
 @dataclass(frozen=True, slots=True)

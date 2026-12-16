@@ -259,6 +259,40 @@ class HistoryMaintenanceStoreTests(unittest.TestCase):
         self.assertNotIn("account_id", items[0])
         self.assertIn("东海岸馆", items[0]["content"])
 
+    def test_delayed_callback_does_not_reply_after_clear_or_restore(self) -> None:
+        sent = []
+        pipeline = SupportPipeline(self.store, auto_reply_enabled=True,
+                                   send_text_fn=lambda *args: sent.append(args) or {"ok": True})
+        backup = self.root / "empty.sqlite"
+        self.store.export_sqlite_backup(backup)
+
+        async def run() -> None:
+            for action in ("clear", "restore", "current"):
+                payload = {"msg_id": action, "to_user": "lib", "from_user": "reader",
+                           "msg_type": "text", "content": "人工"}
+                result = pipeline.ingest_sync(payload)
+                if action == "clear":
+                    await pipeline.clear_operational_history()
+                elif action == "restore":
+                    await pipeline.restore_from_sqlite(backup)
+                await pipeline.process_ingest_side_effects(result, payload)
+                expected = int(action == "current")
+                self.assertEqual(len(sent), expected)
+                self.assertEqual(self.store.history_table_counts()["outbound_replies"], expected)
+
+        asyncio.run(run())
+
+    def test_late_wechat_result_does_not_repopulate_cleared_history(self) -> None:
+        def send(reader, text):
+            self.store.clear_operational_history()
+            return {"ok": True}
+
+        pipeline = SupportPipeline(self.store, auto_reply_enabled=True, send_text_fn=send)
+        payload = {"msg_id": "late", "to_user": "lib", "from_user": "reader",
+                   "msg_type": "text", "content": "人工"}
+        asyncio.run(pipeline.process_ingest_side_effects(pipeline.ingest_sync(payload), payload))
+        self.assertEqual(sum(self.store.history_table_counts().values()), 0)
+
     def test_pipeline_clear_operational_history_cancels_inflight_tasks(self) -> None:
         _seed_full_store(self.store)
         pipeline = SupportPipeline(self.store)

@@ -872,6 +872,7 @@ class SupportStore:
                     )
                     return IngestResult(
                         duplicate=True,
+                        maintenance_epoch=self._maintenance_epoch,
                         seq=int(existing["seq"]),
                         received_at_epoch=now_epoch,
                         filter_decision=FilterDecision(
@@ -1403,6 +1404,7 @@ class SupportStore:
                 self._enforce_permissions()
             return IngestResult(
                 duplicate=False,
+                maintenance_epoch=self._maintenance_epoch,
                 seq=seq,
                 received_at_epoch=now_epoch,
                 filter_decision=effective_decision,
