@@ -1,6 +1,7 @@
 """Synthetic route tests for department ownership and handoff."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import tempfile
 import threading
 import unittest
@@ -521,6 +522,41 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 self.case.case_id, expected_department="circulation", target_department=self.department,
                 actor="circulation_user",
             ))
+
+    async def test_queued_case_actions_expire_when_history_is_restored(self):
+        self.store.mark_staff_case_replied(self.case.case_id, "reply before backup", operator_username="admin")
+        event = self.pipeline.ingest_sync({"to_user": "library", "from_user": "reader-2", "msg_type": "text",
+                                           "msg_id": "later", "content": "预约系统怎么用？"})
+        backup = Path(self.tmp.name) / "history.sqlite"
+        self.store.export_sqlite_backup(backup)
+        acquire = self.pipeline.reader_reply_locks.acquire
+        transfer = {"target_department": self.department, "expected_department": "circulation", "expected_version": "0"}
+        for route, data in (
+            (f"cases/{self.case.case_id}/transfer", transfer),
+            (f"inbox/{event.seq}/transfer", transfer),
+            (f"inbox/{event.seq}/to-staff", {"view": "inbox"}),
+            (f"cases/{self.case.case_id}/draft-preset", {"view": "cases"}),
+        ):
+            with self.subTest(route=route):
+                queued = asyncio.Event()
+
+                @asynccontextmanager
+                async def observe(*args):
+                    queued.set()
+                    async with acquire(*args):
+                        yield
+
+                reader = "reader-1" if route.startswith("cases/") else "reader-2"
+                async with acquire("library", reader):
+                    with patch.object(self.pipeline.reader_reply_locks, "acquire", observe):
+                        pending = asyncio.create_task(self.request("admin", "POST", f"/dashboard/librarian/{route}", data=data))
+                        await asyncio.wait_for(queued.wait(), 2)
+                        await asyncio.wait_for(self.pipeline.restore_from_sqlite(backup), 2)
+                result = await asyncio.wait_for(pending, 2)
+                self.assertIn("result=not-found", result.headers["location"])
+                self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["department"], "circulation")
+                self.assertIsNone(self.store.get_inbox_event_target(event.seq)["staff_case_id"])
+                self.assertEqual(self.store.list_preset_drafts(status="draft"), [])
 
     async def test_transfer_waits_for_inflight_reply(self):
         started = asyncio.Event()

@@ -5957,10 +5957,12 @@ def create_dashboard_router(
         )
 
     async def _auto_scan_authorized(
-        *, pipeline: Any, principal: DashboardPrincipal, account_id: str, reader_id: str, **kwargs: Any
+        *, pipeline: Any, principal: DashboardPrincipal, account_id: str, reader_id: str, epoch: int, **kwargs: Any
     ) -> None:
         store = kwargs["store"]
-        async with pipeline.reader_reply_locks.acquire(account_id, reader_id):
+        async with pipeline.staff_reply_context(account_id, reader_id, epoch) as admitted:
+            if admitted is None:
+                return
             if not principal.is_admin:
                 department = principal.department or ""
                 case_id = kwargs.get("source_case_id")
@@ -7002,6 +7004,7 @@ def create_dashboard_router(
             background_tasks.add_task(
                 _auto_scan_authorized,
                 pipeline=pipeline,
+                epoch=admitted_epoch,
                 principal=principal,
                 account_id=target["account_id"],
                 reader_id=target["reader_id"],
@@ -7026,6 +7029,8 @@ def create_dashboard_router(
 
     @router.post("/dashboard/librarian/cases/{case_id}/draft-preset")
     async def draft_preset_from_case(request: Request, case_id: int) -> Response:
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        epoch = pipeline.staff_reply_epoch() if pipeline is not None else None
         principal, error = await _auth(
             request,
             required_permission=PERM_DRAFT_PRESET,
@@ -7044,11 +7049,15 @@ def create_dashboard_router(
         redir_kw = _librarian_redirect_kwargs(form, request.query_params)
         if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
             return _redirect_librarian("invalid", **redir_kw)
+        if epoch is None:
+            return _redirect_librarian("not-found", **redir_kw)
         target = store.get_staff_case_target(case_id)
         if target is None or (not principal.is_admin and not store.can_access_case(case_id, principal.department or "")):
             return _redirect_librarian("not-found", **redir_kw)
 
-        async with request.app.state.support_pipeline.reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+        async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted:
+            if admitted is None:
+                return _redirect_librarian("not-found", **redir_kw)
             if not principal.is_admin and not store.can_access_case(case_id, principal.department or ""):
                 return _plain_error(404, "not found")
             matched = await asyncio.to_thread(store.get_staff_case_with_messages, case_id)
@@ -7438,6 +7447,7 @@ def create_dashboard_router(
             background_tasks.add_task(
                 _auto_scan_authorized,
                 pipeline=pipeline,
+                epoch=admitted_epoch,
                 principal=principal,
                 account_id=target["account_id"],
                 reader_id=target["reader_id"],
@@ -7553,6 +7563,8 @@ def create_dashboard_router(
         return _redirect_librarian("shadow-sent", **redir_kw)
 
     async def _transfer(request: Request, identifier: int, *, inbox: bool) -> Response:
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        epoch = pipeline.staff_reply_epoch() if pipeline is not None else None
         principal, error = await _auth(request, required_permission=PERM_CLOSE_CASE)
         if error is not None or principal is None:
             return error or _plain_error(403, "permission denied")
@@ -7576,10 +7588,14 @@ def create_dashboard_router(
             or source not in DEPARTMENT_LABELS or not 0 <= expected_version <= _MAX_SQLITE_INTEGER
             or not _valid_resolution_note(reason)):
             return _redirect_librarian("invalid", **redir_kw)
+        if epoch is None:
+            return _redirect_librarian("not-found", **redir_kw)
         target = store.get_inbox_event_target(identifier) if inbox else store.get_staff_case_target(identifier)
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
-        async with request.app.state.support_pipeline.reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+        async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted:
+            if admitted is None:
+                return _redirect_librarian("not-found", **redir_kw)
             target = store.get_inbox_event_target(identifier) if inbox else store.get_staff_case_target(identifier)
             if target is None:
                 return _redirect_librarian("not-found", **redir_kw)
@@ -7911,6 +7927,8 @@ def create_dashboard_router(
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/to-staff")
     async def escalate_inbox_to_staff(request: Request, event_seq: int) -> Response:
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        epoch = pipeline.staff_reply_epoch() if pipeline is not None else None
         principal, error = await _auth(
             request,
             required_permission=PERM_CLOSE_CASE,
@@ -7930,10 +7948,14 @@ def create_dashboard_router(
         if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
             return _redirect_librarian("invalid", **redir_kw)
 
+        if epoch is None:
+            return _redirect_librarian("not-found", **redir_kw)
         target = store.get_inbox_event_target(event_seq)
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
-        async with request.app.state.support_pipeline.reader_reply_locks.acquire(target["account_id"], target["reader_id"]):
+        async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted:
+            if admitted is None:
+                return _redirect_librarian("not-found", **redir_kw)
             if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
                 return _plain_error(404, "not found")
             escalated = await asyncio.to_thread(
