@@ -244,6 +244,40 @@ class RagPromotionPipelineTests(unittest.TestCase):
         exported = export_dynamic_corpus(self.dynamic_corpus_dir, export_dir)
         self.assertEqual(len(exported), 1)
 
+    def test_export_corpus_skips_symlinks_at_source_and_destination(self):
+        root = Path(self.tmpdir.name)
+        outside = root / "outside.md"
+        outside.write_text("private fixture", encoding="utf-8")
+        source = self.dynamic_corpus_dir
+        (source / "0. document.md").write_text("public corpus", encoding="utf-8")
+        (source / "9. existing.md").write_text("new text", encoding="utf-8")
+        (source / "9. linked.md").symlink_to(outside)
+        (source / "0. blocked.md").write_text("do not copy", encoding="utf-8")
+        (source / "0. dangling.md").write_text("do not create", encoding="utf-8")
+        target = root / "exported"
+        target.mkdir()
+        (target / "9. existing.md").write_text("longer old text", encoding="utf-8")
+        (target / "0. blocked.md").symlink_to(outside)
+        missing = root / "missing.md"
+        (target / "0. dangling.md").symlink_to(missing)
+
+        self.assertEqual(
+            export_dynamic_corpus(source, target),
+            [target / "0. document.md", target / "9. existing.md"],
+        )
+        self.assertEqual((target / "0. document.md").read_text(encoding="utf-8"), "public corpus")
+        self.assertEqual((target / "9. existing.md").read_text(encoding="utf-8"), "new text")
+        self.assertFalse((target / "9. linked.md").exists())
+        self.assertEqual(outside.read_text(encoding="utf-8"), "private fixture")
+        self.assertFalse(missing.exists())
+
+        alias = root / "corpus-alias"
+        alias.symlink_to(source, target_is_directory=True)
+        self.assertEqual(export_dynamic_corpus(alias, target), [])
+        with self.assertRaises(NotADirectoryError):
+            export_dynamic_corpus(source, alias / "nested-target")
+        self.assertFalse((source / "nested-target").exists())
+
     def test_manual_rebuild_endpoint_requires_csrf_and_rebuilds(self):
         no_csrf = self.client.https_request(
             "POST",

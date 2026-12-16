@@ -223,22 +223,33 @@ def load_api_config(env: Mapping[str, str], *, require_llm: bool) -> ApiConfig:
 
 
 def supported_corpus_files(corpus_dir: Path) -> list[Path]:
+    absolute = corpus_dir.absolute()
+    if any(parent.is_symlink() for parent in reversed(absolute.parents)) or absolute.is_symlink():
+        raise PoCError(f"语料目录不能经过符号链接：{corpus_dir}")
     if not corpus_dir.is_dir():
         raise PoCError(f"语料目录不存在或不是目录：{corpus_dir}")
-    files = sorted(
-        path
-        for path in corpus_dir.rglob("*")
-        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
-    )
-    if not files:
-        if any(path.is_file() for path in corpus_dir.rglob("*")):
-            raise PoCError(
-                f"语料目录没有受支持的文件；仅支持可抽取文本的 PDF、TXT、Markdown：{corpus_dir}"
-            )
+    tier2_only = Path(os.path.abspath(corpus_dir)) == DEFAULT_CORPUS_DIR
+    files: list[Path] = []
+    has_regular_file = False
+    for directory, _, names in os.walk(corpus_dir, followlinks=False):
+        for name in names:
+            path = Path(directory) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            has_regular_file = True
+            if path.suffix.lower() in SUPPORTED_SUFFIXES and (not tier2_only or name.startswith("0.")):
+                files.append(path)
+    if files:
+        return sorted(files)
+    if tier2_only:
+        raise PoCError(f"项目语料目录中没有受支持的 `0.` 开头文件：{corpus_dir}")
+    if has_regular_file:
         raise PoCError(
-            f"语料目录为空：{corpus_dir}。请先添加公开 PDF、TXT 或 Markdown 文档。"
+            f"语料目录没有受支持的文件；仅支持可抽取文本的 PDF、TXT、Markdown：{corpus_dir}"
         )
-    return files
+    raise PoCError(
+        f"语料目录为空：{corpus_dir}。请先添加公开 PDF、TXT 或 Markdown 文档。"
+    )
 
 
 def validate_chunk_settings(chunk_size: int, chunk_overlap: int) -> None:
@@ -845,7 +856,10 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     index_parser = subparsers.add_parser("index", help="读取 PDF/TXT/Markdown 并离线持久化向量索引")
-    index_parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS_DIR)
+    index_parser.add_argument(
+        "--corpus", type=Path, default=DEFAULT_CORPUS_DIR,
+        help="语料目录。项目 corpus/ 只收录 0.*，独立目录无需该前缀。",
+    )
     index_parser.add_argument("--index-dir", type=Path, default=DEFAULT_INDEX_DIR)
     index_parser.add_argument("--chunk-size", type=_positive_int, default=DEFAULT_CHUNK_SIZE)
     index_parser.add_argument("--chunk-overlap", type=int, default=DEFAULT_CHUNK_OVERLAP)

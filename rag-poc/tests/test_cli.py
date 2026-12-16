@@ -456,6 +456,49 @@ class OfflineHelperTests(unittest.TestCase):
                 [pdf, markdown],
             )
 
+    def test_index_uses_only_tier2_in_project_corpus_and_keeps_custom_corpus_generic(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            project = root / "corpus"
+            custom = root / "custom"
+            nested = custom / "nested"
+            project.mkdir()
+            nested.mkdir(parents=True)
+            public = project / "0. public.md"
+            guide = nested / "guide.TXT"
+            for path in (public, guide, project / "1. preset.md", project / "9. background.md"):
+                path.write_text("synthetic corpus fixture", encoding="utf-8")
+            outside = root / "outside"
+            outside.mkdir()
+            private = outside / "0. outside.md"
+            private.write_text("private fixture", encoding="utf-8")
+            for directory in (project, custom):
+                (directory / "0. linked.md").symlink_to(private)
+                (directory / "outside").symlink_to(outside, target_is_directory=True)
+
+            with (
+                patch("rag_poc.cli.DEFAULT_CORPUS_DIR", project),
+                patch("rag_poc.cli.load_dotenv"),
+                patch("rag_poc.cli.load_api_config"),
+                patch("rag_poc.cli.configure_nltk_data_cache"),
+                patch("rag_poc.cli._embedding_model"),
+                patch("llama_index.core.SimpleDirectoryReader") as reader,
+                patch("llama_index.core.node_parser.SentenceSplitter"),
+                patch("llama_index.core.VectorStoreIndex"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                index_dir = root / "index"
+                self.assertEqual(main(["index", "--index-dir", str(index_dir)]), 0)
+                self.assertEqual(reader.call_args.kwargs["input_files"], [str(public)])
+                self.assertEqual(main(["index", "--corpus", str(custom), "--index-dir", str(index_dir)]), 0)
+                self.assertEqual(reader.call_args.kwargs["input_files"], [str(guide)])
+
+            alias = root / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            for directory in (custom / "outside", alias / "custom"):
+                with self.assertRaisesRegex(PoCError, "符号链接"):
+                    supported_corpus_files(directory)
+
     def test_chunk_overlap_must_be_smaller_than_chunk(self):
         validate_chunk_settings(512, 80)
         with self.assertRaisesRegex(PoCError, "--chunk-overlap"):

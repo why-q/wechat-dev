@@ -38,10 +38,16 @@ uv run --locked python -m rag_poc.cli check-config --live
 
 ## 离线建库、查询与测试
 
+项目 `corpus/` 只收录文件名以 `0.` 开头的公开语料。用 `--corpus` 指定独立目录时，会递归收录支持的文件，无需 `0.` 前缀。语料发现会跳过符号链接，也不接受经过符号链接的语料根路径。
+
 ```bash
-# 默认读取 corpus/、写入 index/（分块 512 / 重叠 80，检索 top-k=4 / 阈值 0.2）
+# 默认读取 corpus/ 中的 0.*，写入 index/（分块 512 / 重叠 80，检索 top-k=4 / 阈值 0.2）
 uv run --locked python -m rag_poc.cli index --chunk-size 512 --chunk-overlap 80
 uv run --locked python -m rag_poc.cli query "合成问题：开放时间是什么？" --top-k 4 --min-score 0.2
+
+# 用独立公开语料构建并查询单独的索引，避免覆盖默认索引
+uv run --locked python -m rag_poc.cli index --corpus /path/to/public-docs --index-dir /path/to/public-index
+uv run --locked python -m rag_poc.cli query "合成问题：开放时间是什么？" --corpus /path/to/public-docs --index-dir /path/to/public-index
 
 # 运行本目录单元测试
 uv run --locked python -m unittest discover -s tests -v

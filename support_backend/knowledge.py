@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import json
 import logging
 import math
@@ -11,10 +13,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import unicodedata
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .campus import campus_from_text
 from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
@@ -143,6 +146,49 @@ def strip_model_urls(text: str) -> str:
     return _RAW_URL_RE.sub("[链接已核对省略]", cleaned).strip()
 
 
+@contextmanager
+def _open_corpus_directory(path: Path, *, create: bool = False) -> Iterator[int]:
+    """Pin a directory without following symlinks in any path component."""
+    root, *parts = path.absolute().parts
+    directory_flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    traverse_flags = directory_flags | getattr(os, "O_PATH", os.O_RDONLY)
+    fd = os.open(root, traverse_flags if parts else directory_flags)
+    try:
+        for index, part in enumerate(parts):
+            flags = traverse_flags if index < len(parts) - 1 else directory_flags
+            try:
+                child_fd = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child_fd
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _open_corpus_file(
+    directory_fd: int, name: str, flags: int = os.O_RDONLY, mode: int = 0o644,
+) -> int | None:
+    # Nonblocking open avoids hanging if a regular file was replaced with a FIFO.
+    try:
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode, dir_fd=directory_fd)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ELOOP}:
+            return None
+        raise
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    return None
+
+
 def list_tier2_source_files(
     corpus_dir: Path,
     dynamic_corpus_dir: Path | None = None,
@@ -150,24 +196,36 @@ def list_tier2_source_files(
     """Return strictly `0.`-prefixed Markdown/text files across static + optional dynamic corpus dirs."""
     corpus_path = Path(corpus_dir)
     dyn_path = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
-    same_dir = (
-        dyn_path is not None
-        and corpus_path.is_dir()
-        and dyn_path.is_dir()
-        and corpus_path.resolve() == dyn_path.resolve()
-    )
     by_name: dict[str, Path] = {}
-    if corpus_path.is_dir():
-        for path in sorted(corpus_path.iterdir()):
-            if path.is_file() and path.name.startswith("0.") and path.suffix.lower() in {".md", ".txt"}:
-                by_name[path.name] = path
-    if dyn_path is not None and not same_dir and dyn_path.is_dir():
-        for path in sorted(dyn_path.iterdir()):
-            if path.is_file() and path.name.startswith("0.") and path.suffix.lower() in {".md", ".txt"}:
-                by_name[path.name] = path
+    seen_dirs: set[tuple[int, int]] = set()
+    for directory in (corpus_path, dyn_path):
+        if directory is None:
+            continue
+        try:
+            with _open_corpus_directory(directory) as directory_fd:
+                info = os.fstat(directory_fd)
+                identity = (info.st_dev, info.st_ino)
+                if identity in seen_dirs:
+                    continue
+                seen_dirs.add(identity)
+                with os.scandir(directory_fd) as entries:
+                    for entry in entries:
+                        path = directory / entry.name
+                        if (
+                            not path.name.startswith("0.")
+                            or path.suffix.lower() not in {".md", ".txt"}
+                        ):
+                            continue
+                        if entry.is_symlink():
+                            raise KnowledgeError(
+                                "corpus_symlink", f"Tier 2 语料不能是符号链接：{path}"
+                            )
+                        if entry.is_file(follow_symlinks=False):
+                            by_name[path.name] = path
+        except (FileNotFoundError, NotADirectoryError):
+            continue
     if not by_name:
-        has_any_dir = corpus_path.is_dir() or (dyn_path is not None and dyn_path.is_dir())
-        if not has_any_dir:
+        if not seen_dirs:
             raise KnowledgeError("corpus_missing", f"语料目录不存在：{corpus_path}")
         raise KnowledgeError("corpus_empty", f"语料目录中没有 `0.` 开头的公开资料：{corpus_path}")
     return [by_name[name] for name in sorted(by_name)]
@@ -299,7 +357,15 @@ def build_chunks_from_corpus(
 
     all_chunks: list[ChunkPreview] = []
     for file_path in files:
-        raw = file_path.read_text(encoding="utf-8")
+        try:
+            with _open_corpus_directory(file_path.parent) as directory_fd:
+                fd = _open_corpus_file(directory_fd, file_path.name)
+                if fd is None:
+                    continue
+                with os.fdopen(fd, encoding="utf-8") as source:
+                    raw = source.read()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         meta, body = split_frontmatter(raw)
         if not body:
             continue

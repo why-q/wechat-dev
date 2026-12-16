@@ -11,6 +11,7 @@ Promotes staged Markdown documents from ``SUPPORT_ARTICLES_DIR`` into:
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
@@ -40,7 +41,7 @@ from .articles import (
 from .assets_migration import resolve_active_corpus_dirs
 from .dashboard_rag import _has_real_staged_body, mark_staged_files_promoted
 from .db import SupportStore
-from .knowledge import KnowledgeError, build_tier2_index
+from .knowledge import KnowledgeError, _open_corpus_directory, _open_corpus_file, build_tier2_index
 from .preset_workflow import generate_preset_proposal
 from .presets import PresetCatalog, split_frontmatter
 from .runtime_logs import format_exception_detail, log_error, log_info
@@ -1226,17 +1227,33 @@ def export_dynamic_corpus(dynamic_corpus_dir: Path, target_corpus_dir: Path) -> 
     """Copy runtime-promoted `0.*.md` and `9.*.md` documents into the Git corpus directory."""
     src_dir = Path(dynamic_corpus_dir)
     dst_dir = Path(target_corpus_dir)
-    if not src_dir.is_dir():
-        return []
-    dst_dir.mkdir(parents=True, exist_ok=True)
     exported: list[Path] = []
-    for path in sorted(src_dir.iterdir()):
-        if (
-            path.is_file()
-            and path.suffix.lower() == ".md"
-            and (path.name.startswith("0.") or path.name.startswith("9."))
-        ):
-            dst = dst_dir / path.name
-            shutil.copyfile(path, dst)
-            exported.append(dst)
+    with ExitStack() as stack:
+        try:
+            src_dir_fd = stack.enter_context(_open_corpus_directory(src_dir))
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        dst_dir_fd = stack.enter_context(_open_corpus_directory(dst_dir, create=True))
+        with os.scandir(src_dir_fd) as entries:
+            names = sorted(
+                entry.name
+                for entry in entries
+                if entry.name.startswith(("0.", "9."))
+                and entry.name.lower().endswith(".md")
+                and entry.is_file(follow_symlinks=False)
+            )
+        for name in names:
+            src_fd = _open_corpus_file(src_dir_fd, name)
+            if src_fd is None:
+                continue
+            with os.fdopen(src_fd, "rb") as source:
+                dst_fd = _open_corpus_file(dst_dir_fd, name, os.O_WRONLY | os.O_CREAT, 0o644)
+                if dst_fd is None:
+                    continue
+                with os.fdopen(dst_fd, "wb") as target:
+                    if os.path.samestat(os.fstat(src_fd), os.fstat(dst_fd)):
+                        raise shutil.SameFileError(src_dir / name, dst_dir / name)
+                    target.truncate(0)
+                    shutil.copyfileobj(source, target)
+            exported.append(dst_dir / name)
     return exported
