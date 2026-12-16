@@ -7,11 +7,14 @@ import json
 import os
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from textwrap import dedent
 from unittest.mock import patch
 
 import uvicorn
@@ -1085,6 +1088,90 @@ class RelayReceiverTests(unittest.TestCase):
         self.assertIsNone(getattr(relay_receiver.app.state, "support_pipeline", None))
         self.assertIsNone(getattr(relay_receiver.app.state, "service_monitor", None))
         self.assertIsNone(getattr(relay_receiver.app.state, "relay_store", None))
+
+    def test_lifespan_recovers_runtime_index_after_interrupted_publish(self):
+        from llama_index.core import Settings
+        from llama_index.core.embeddings import MockEmbedding
+
+        from support_backend import knowledge, rag_pipeline
+
+        root = Path(self.tmpdir.name) / "recovery"
+        corpus_dir = root / "sources"
+        corpus_dir.mkdir(parents=True)
+        source = corpus_dir / "0. 借阅.md"
+        source.write_text("## 借阅规则\n\n每人可以借 20 册。\n", encoding="utf-8")
+        runtime_dir = root / "runtime-index"
+        baseline_dir = root / "bundled-index"
+        baseline_dir.mkdir()
+        (baseline_dir / "docstore.json").write_text("{}", encoding="utf-8")
+
+        with (
+            patch.object(knowledge, "_configure_nltk_if_present"),
+            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(Settings, "_embed_model", None),
+        ):
+            knowledge.build_tier2_index(corpus_dir=corpus_dir, index_dir=runtime_dir)
+            source.write_text("## 借阅规则\n\n每人可以借 30 册。\n", encoding="utf-8")
+            crash = subprocess.run(
+                [sys.executable, "-B", "-c", dedent("""\
+                    import os
+                    import sys
+                    from pathlib import Path
+                    from unittest.mock import patch
+                    from llama_index.core.embeddings import MockEmbedding
+                    from support_backend import knowledge
+
+                    corpus, target = map(Path, sys.argv[1:])
+                    rename = Path.rename
+
+                    def interrupt_publish(src, dest):
+                        if Path(dest) == target and src.name.startswith('.index-stage-'):
+                            os._exit(73)
+                        return rename(src, dest)
+
+                    with (
+                        patch.object(knowledge, '_configure_nltk_if_present'),
+                        patch.object(knowledge, '_resolve_knowledge_config', return_value=knowledge.KnowledgeApiConfig('', '', '')),
+                        patch.object(knowledge, '_build_embed_model', return_value=MockEmbedding(embed_dim=3)),
+                        patch.object(Path, 'rename', interrupt_publish),
+                    ):
+                        knowledge.build_tier2_index(corpus_dir=corpus, index_dir=target)
+                """), str(corpus_dir), str(runtime_dir)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(crash.returncode, 73, crash.stderr)
+            self.assertFalse(runtime_dir.exists())
+
+            async def restart():
+                async with relay_receiver._lifespan(relay_receiver.app):
+                    loaded = relay_receiver.app.state.support_responder.knowledge_responder
+                    self.assertIsNotNone(loaded)
+                    self.assertEqual(loaded.index_dir, runtime_dir)
+                    nodes = loaded._retriever.retrieve("借阅规则")
+                    self.assertIn("每人可以借 20 册", nodes[0].node.get_content())
+                    self.assertEqual(stat.S_IMODE(runtime_dir.stat().st_mode), 0o700)
+
+            with (
+                patch.dict(os.environ, {"SUPPORT_RUNTIME_INDEX_DIR": str(runtime_dir)}),
+                patch.object(relay_receiver, "_AUTH_TOKEN", "lifespan-token"),
+                patch.object(relay_receiver, "_INGEST_TOKEN", ""),
+                patch.object(relay_receiver, "_ADMIN_TOKEN", ""),
+                patch.object(relay_receiver, "_LOG_PATH", self.log_path),
+                patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(root / "support.db")),
+                patch.object(relay_receiver, "_SUPPORT_CORPUS_DIR_RAW", str(corpus_dir)),
+                patch.object(relay_receiver, "_SUPPORT_INDEX_DIR_RAW", str(baseline_dir)),
+                patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", True),
+                patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+                patch.object(rag_pipeline, "build_tier2_index") as rebuild,
+            ):
+                asyncio.run(restart())
+                legacy_backup = runtime_dir.rename(root / ".index-prev-123-456")
+                asyncio.run(restart())
+                self.assertFalse(legacy_backup.exists())
+                rebuild.assert_not_called()
 
     def test_lifespan_retains_baseline_index_dir_and_tier2_enabled_after_cold_start_skip(self):
         root = Path(self.tmpdir.name) / "cold-tier2"

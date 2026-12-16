@@ -64,6 +64,7 @@ from support_backend.assets_migration import (
 )
 from support_backend.dashboard import router as _dashboard_router
 from support_backend.filter_rules import FilterRuleCatalog
+from support_backend.knowledge import recover_tier2_index
 from support_backend.llm_client import UnifiedModelRouter
 from support_backend.media import (
     DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
@@ -1410,6 +1411,11 @@ async def _lifespan(application: FastAPI):
 
         knowledge_responder: Tier2KnowledgeResponder | None = None
         baseline_index_dir = Path(_SUPPORT_INDEX_DIR_RAW)
+        try:
+            recover_tier2_index(runtime_index_dir, allow_legacy_backup=True)
+            recover_tier2_index(baseline_index_dir)
+        except OSError as exc:
+            _LOGGER.warning("Tier 2 index recovery failed: reason=%s", type(exc).__name__)
         index_dir = (
             runtime_index_dir
             if (runtime_index_dir / "docstore.json").is_file()

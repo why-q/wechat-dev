@@ -363,6 +363,90 @@ class RagPromotionPipelineTests(unittest.TestCase):
             restarted = Tier2KnowledgeResponder(index_dir=self.runtime_index_dir, model_router=object())
             self.assertEqual(restarted.query(question).outcome, "unsupported")
 
+    def test_direct_load_and_failed_rebuild_recover_interrupted_index(self):
+        from llama_index.core import Settings
+        from llama_index.core.embeddings import MockEmbedding
+
+        from support_backend import knowledge
+
+        target = self.runtime_index_dir
+        backup = target.with_name(f".{target.name}.index-prev")
+        build_kwargs = {"corpus_dir": self.corpus_dir, "index_dir": target}
+        with (
+            patch.object(knowledge, "_configure_nltk_if_present"),
+            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(Settings, "_embed_model", None),
+        ):
+            knowledge.build_tier2_index(**build_kwargs)
+            target.rename(backup)
+            config_error = knowledge.KnowledgeError("rag_config_missing", "缺少 Embedding 配置")
+            with (
+                patch.object(knowledge, "_resolve_knowledge_config", side_effect=config_error),
+                self.assertRaisesRegex(knowledge.KnowledgeError, "rag_config_missing"),
+            ):
+                knowledge.build_tier2_index(**build_kwargs)
+
+            # A separate reader can find the restored index even though the rebuild failed.
+            self.assertTrue((target / "docstore.json").is_file())
+            target.rename(backup)
+            loaded = knowledge.Tier2KnowledgeResponder(index_dir=target, model_router=object())
+            nodes = loaded._retriever.retrieve("借阅")
+            self.assertIn("最多借 20 册", nodes[0].node.get_content())
+
+    def test_failed_publish_or_reload_keeps_last_queryable_index(self):
+        from llama_index.core import Settings
+        from llama_index.core.embeddings import MockEmbedding
+
+        from support_backend import knowledge
+
+        index_dir = self.runtime_index_dir
+        source = self.corpus_dir / "0. 常见问题.md"
+        build_kwargs = {"corpus_dir": self.corpus_dir, "index_dir": index_dir}
+        with (
+            patch.object(knowledge, "_configure_nltk_if_present"),
+            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(Settings, "_embed_model", None),
+        ):
+            knowledge.build_tier2_index(**build_kwargs)
+            docstore = index_dir / "docstore.json"
+            original_docstore = docstore.read_bytes()
+            source.write_text("## 借阅\n\n最多借 30 册。\n", encoding="utf-8")
+
+            rename = Path.rename
+
+            def fail_publish(src, dest):
+                if dest == index_dir and src.name.startswith(".index-stage-"):
+                    raise OSError("publish failed")
+                return rename(src, dest)
+
+            with patch.object(Path, "rename", fail_publish):
+                with self.assertRaisesRegex(OSError, "publish failed"):
+                    knowledge.build_tier2_index(**build_kwargs)
+            self.assertEqual(docstore.read_bytes(), original_docstore)
+
+            def reject_reload(target):
+                new_index = knowledge.Tier2KnowledgeResponder(index_dir=target, model_router=object())
+                nodes = new_index._retriever.retrieve("借阅")
+                self.assertIn("最多借 30 册", nodes[0].node.get_content())
+                return False
+
+            manager = RagPromotionManager(
+                corpus_dir=self.corpus_dir,
+                dynamic_corpus_dir=self.dynamic_corpus_dir,
+                runtime_index_dir=index_dir,
+                staged_dir=self.staged_dir,
+                reload_index_fn=reject_reload,
+            )
+            status = manager.trigger_index_rebuild(synchronous=True)
+            self.assertEqual(status.state, "failed")
+            self.assertIn("热加载", status.error_message)
+            restarted = knowledge.Tier2KnowledgeResponder(index_dir=index_dir, model_router=object())
+            nodes = restarted._retriever.retrieve("借阅")
+            self.assertIn("最多借 20 册", nodes[0].node.get_content())
+            self.assertEqual(docstore.read_bytes(), original_docstore)
+
     def test_reload_index_returning_false_marks_rebuild_failed(self):
         fail_manager = RagPromotionManager(
             corpus_dir=self.corpus_dir,

@@ -295,6 +295,7 @@ class RagPromotionManager:
         self.runtime_index_dir = Path(runtime_index_dir)
         self.staged_dir = Path(staged_dir)
         self._build_index_fn = build_index_fn or build_tier2_index
+        self._uses_default_builder = build_index_fn is None
         self._reload_index_fn = reload_index_fn
         self._model_router = model_router
         self._lock = threading.Lock()
@@ -369,8 +370,10 @@ class RagPromotionManager:
                                 build_kwargs["model_router"] = router
                         except (TypeError, ValueError):
                             pass
+                    if self._uses_default_builder:
+                        build_kwargs["reload_index_fn"] = self._reload_index_fn
                     doc_count, chunk_count = self._build_index_fn(**build_kwargs)
-                    if self._reload_index_fn is not None:
+                    if not self._uses_default_builder and self._reload_index_fn is not None:
                         reloaded = self._reload_index_fn(self.runtime_index_dir)
                         if reloaded is False:
                             raise KnowledgeError(

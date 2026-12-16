@@ -779,6 +779,38 @@ def _configure_nltk_if_present() -> None:
         pass
 
 
+_INDEX_SWAP_LOCK = threading.Lock()
+_LEGACY_INDEX_BACKUP = re.compile(r"\.index-prev-\d+-\d+")
+
+
+def _index_backup_dir(index_dir: Path) -> Path:
+    return index_dir.with_name(f".{index_dir.name}.index-prev")
+
+
+def recover_tier2_index(index_dir: Path, *, allow_legacy_backup: bool = False) -> None:
+    """Restore the previous directory if publication stopped between renames."""
+    with _INDEX_SWAP_LOCK:
+        if index_dir.exists() or index_dir.is_symlink():
+            return
+        backup_dir = _index_backup_dir(index_dir)
+        if backup_dir.is_dir() and not backup_dir.is_symlink():
+            backup_dir.rename(index_dir)
+        elif allow_legacy_backup:
+            # Older backups omit the target name. Only the configured runtime index can claim them.
+            candidates = (
+                path for path in index_dir.parent.glob(".index-prev-*-*")
+                if _LEGACY_INDEX_BACKUP.fullmatch(path.name)
+                and not path.is_symlink()
+                and (path / "docstore.json").is_file()
+                and (path / "graph_store.json").is_file()
+                and (path / "index_store.json").is_file()
+                and (path / "default__vector_store.json").is_file()
+            )
+            legacy_backup = max(candidates, key=lambda path: path.stat().st_ctime_ns, default=None)
+            if legacy_backup is not None:
+                legacy_backup.rename(index_dir)
+
+
 def build_tier2_index(
     *,
     corpus_dir: Path,
@@ -788,8 +820,11 @@ def build_tier2_index(
     model_router: UnifiedModelRouter | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    reload_index_fn: Callable[[Path], bool] | None = None,
 ) -> tuple[int, int]:
-    """Build and atomically persist the `0.`-only vector index using section + paragraph chunks."""
+    """Build and persist the `0.`-only vector index using section + paragraph chunks."""
+    index_path = Path(index_dir)
+    recover_tier2_index(index_path)
     env_map = os.environ if env is None else env
     config = _resolve_knowledge_config(env_map, model_router=model_router, require_llm=False)
     _configure_nltk_if_present()
@@ -830,10 +865,11 @@ def build_tier2_index(
         )
         for item in previews
     ]
-    index_path = Path(index_dir)
     index_path.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=".index-stage-", dir=str(index_path.parent)))
-    backup_dir: Path | None = None
+    backup_dir = _index_backup_dir(index_path)
+    backed_up = False
+    published = False
     try:
         # Keep empty indexes distinguishable from a corrupt docstore in monitoring.
         docstore = SimpleDocumentStore.from_dict({"docstore/data": {}}) if not nodes else None
@@ -845,25 +881,34 @@ def build_tier2_index(
             show_progress=False,
         )
         index.storage_context.persist(persist_dir=str(stage_dir))
-        if index_path.exists():
-            backup_dir = index_path.parent / f".index-prev-{os.getpid()}-{id(stage_dir)}"
-            if backup_dir.exists():
-                shutil.rmtree(backup_dir, ignore_errors=True)
-            index_path.rename(backup_dir)
-        stage_dir.rename(index_path)
+        with _INDEX_SWAP_LOCK:
+            if index_path.exists():
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+                index_path.rename(backup_dir)
+                backed_up = True
+            stage_dir.rename(index_path)
+            published = True
+        if reload_index_fn is not None and reload_index_fn(index_path) is False:
+            raise KnowledgeError(
+                "index_reload_failed",
+                "向量索引已重建，但热加载到在线检索器失败，请检查索引目录与 Embedding 配置",
+            )
     except Exception:
-        if backup_dir is not None and backup_dir.exists() and not index_path.exists():
-            try:
-                backup_dir.rename(index_path)
-            except OSError:
-                pass
-        if stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        if backed_up:
+            with _INDEX_SWAP_LOCK:
+                try:
+                    if published:
+                        index_path.rename(stage_dir)
+                    backup_dir.rename(index_path)
+                except OSError:
+                    pass
         raise
     else:
-        if backup_dir is not None and backup_dir.exists():
+        if backed_up:
             shutil.rmtree(backup_dir, ignore_errors=True)
     finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
         _close_http_client_quietly(embed_http_client)
 
     doc_files = len({item.file_name for item in previews})
@@ -980,6 +1025,7 @@ class Tier2KnowledgeResponder:
         self.long_threshold = int(long_threshold)
         self._lock = threading.Lock()
 
+        recover_tier2_index(self.index_dir)
         if not self.index_dir.is_dir() or not any(self.index_dir.iterdir()):
             raise KnowledgeError("index_missing", f"Tier 2 索引目录为空或不存在：{self.index_dir}")
 
@@ -1064,6 +1110,7 @@ class Tier2KnowledgeResponder:
     def reload_from_dir(self, index_dir: Path | None = None) -> None:
         """Thread-safely reload the vector retriever and refresh embedding config if changed."""
         target = Path(index_dir) if index_dir is not None else self.index_dir
+        recover_tier2_index(target)
         if not target.is_dir() or not any(target.iterdir()):
             raise KnowledgeError("index_missing", f"Tier 2 索引目录为空或不存在：{target}")
         from llama_index.core import Settings, StorageContext, load_index_from_storage

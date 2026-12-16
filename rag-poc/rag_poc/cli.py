@@ -1,4 +1,5 @@
 import argparse
+import fcntl
 import logging
 import os
 import re
@@ -7,6 +8,7 @@ import stat
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -530,6 +532,65 @@ def check_config(*, live: bool = False) -> None:
             + "\n".join(f"- {failure}" for failure in failures)
         )
 
+@contextmanager
+def _index_parent_lock(index_dir: Path):
+    # A writer can exit between renames, but the parent inode stays available.
+    try:
+        fd = os.open(index_dir.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _recover_index_backup(index_dir: Path):
+    if index_dir.exists() or index_dir.is_symlink():
+        return None
+
+    # Rename updates directory ctime, while mtime describes its contents.
+    prefix = f".{index_dir.name}-old-"
+    try:
+        with os.scandir(index_dir.parent) as entries:
+            backups = [
+                (entry.stat(follow_symlinks=False).st_ctime_ns, entry.name)
+                for entry in entries
+                if entry.name.startswith(prefix) and entry.is_dir(follow_symlinks=False)
+            ]
+    except FileNotFoundError:
+        return None
+    if not backups:
+        return None
+
+    from llama_index.core import StorageContext
+    from llama_index.core.data_structs.data_structs import IndexDict
+
+    for _, name in sorted(backups, reverse=True):
+        backup = index_dir.parent / name
+        try:
+            if any(not stat.S_ISREG(item.lstat().st_mode) for item in backup.iterdir()):
+                continue
+            storage = StorageContext.from_defaults(persist_dir=str(backup))
+            indexes = storage.index_store.index_structs()
+            if len(indexes) != 1 or not isinstance(indexes[0], IndexDict):
+                continue
+            nodes = indexes[0].nodes_dict
+            vectors = storage.vector_store.data.embedding_dict
+            if not nodes or any(
+                not vectors.get(vector_id) or not storage.docstore.document_exists(node_id)
+                for vector_id, node_id in nodes.items()
+            ):
+                continue
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            continue
+        os.replace(backup, index_dir)
+        return storage
+    return None
+
+
 def build_index(
     corpus_dir: Path,
     index_dir: Path,
@@ -537,12 +598,15 @@ def build_index(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
 ) -> None:
-    validate_chunk_settings(chunk_size, chunk_overlap)
-    files = supported_corpus_files(corpus_dir)
-    config = load_api_config(os.environ, require_llm=False)
-    configure_nltk_data_cache()
-
+    target_dir = Path(index_dir)
     try:
+        with _index_parent_lock(target_dir):
+            _recover_index_backup(target_dir)
+        validate_chunk_settings(chunk_size, chunk_overlap)
+        files = supported_corpus_files(corpus_dir)
+        config = load_api_config(os.environ, require_llm=False)
+        configure_nltk_data_cache()
+
         from llama_index.core import SimpleDirectoryReader, StorageContext, VectorStoreIndex
         from llama_index.core.node_parser import SentenceSplitter
         from llama_index.core.vector_stores import SimpleVectorStore
@@ -568,20 +632,12 @@ def build_index(
             embed_model=_embedding_model(config),
             show_progress=False,
         )
-        target_dir = Path(index_dir)
         target_dir.parent.mkdir(parents=True, exist_ok=True)
-        target_mode = (
-            stat.S_IMODE(target_dir.stat().st_mode)
-            if target_dir.exists() and not target_dir.is_symlink()
-            else 0o755
-        )
         stage_dir = Path(
             tempfile.mkdtemp(prefix=f".{target_dir.name}-stage-", dir=target_dir.parent)
         )
-        backup_dir: Path | None = None
         try:
             index.storage_context.persist(persist_dir=str(stage_dir))
-            os.chmod(stage_dir, target_mode)
             for item in stage_dir.rglob("*"):
                 if item.is_symlink():
                     continue
@@ -589,27 +645,36 @@ def build_index(
                     os.chmod(item, 0o755)
                 elif item.is_file():
                     os.chmod(item, 0o644)
-            if target_dir.exists() or target_dir.is_symlink():
-                backup_dir = Path(
-                    tempfile.mkdtemp(prefix=f".{target_dir.name}-old-", dir=target_dir.parent)
+            with _index_parent_lock(target_dir):
+                _recover_index_backup(target_dir)
+                target_mode = (
+                    stat.S_IMODE(target_dir.stat().st_mode)
+                    if target_dir.exists() and not target_dir.is_symlink()
+                    else 0o755
                 )
-                backup_dir.rmdir()
-                os.replace(target_dir, backup_dir)
-            try:
-                os.replace(stage_dir, target_dir)
-            except BaseException:
-                if (
-                    backup_dir is not None
-                    and (backup_dir.exists() or backup_dir.is_symlink())
-                    and not (target_dir.exists() or target_dir.is_symlink())
-                ):
-                    os.replace(backup_dir, target_dir)
-                raise
-            if backup_dir is not None:
-                if backup_dir.is_symlink():
-                    backup_dir.unlink()
-                elif backup_dir.exists():
-                    shutil.rmtree(backup_dir)
+                os.chmod(stage_dir, target_mode)
+                backup_dir: Path | None = None
+                if target_dir.exists() or target_dir.is_symlink():
+                    backup_dir = Path(
+                        tempfile.mkdtemp(prefix=f".{target_dir.name}-old-", dir=target_dir.parent)
+                    )
+                    backup_dir.rmdir()
+                    os.replace(target_dir, backup_dir)
+                try:
+                    os.replace(stage_dir, target_dir)
+                except BaseException:
+                    if (
+                        backup_dir is not None
+                        and (backup_dir.exists() or backup_dir.is_symlink())
+                        and not (target_dir.exists() or target_dir.is_symlink())
+                    ):
+                        os.replace(backup_dir, target_dir)
+                    raise
+                if backup_dir is not None:
+                    if backup_dir.is_symlink():
+                        backup_dir.unlink()
+                    elif backup_dir.exists():
+                        shutil.rmtree(backup_dir)
         finally:
             if stage_dir.exists():
                 shutil.rmtree(stage_dir)
@@ -625,19 +690,24 @@ def build_index(
 
 
 def load_index(index_dir: Path, embedding_model):
-    if not index_dir.is_dir() or not any(index_dir.iterdir()):
-        raise RagStageError(
-            "index_missing",
-            f"索引不存在：{index_dir}。请先运行 index 命令生成本地索引。",
-        )
     try:
-        from llama_index.core import StorageContext, load_index_from_storage
+        with _index_parent_lock(index_dir):
+            storage_context = _recover_index_backup(index_dir)
+            if storage_context is None:
+                if not index_dir.is_dir() or not any(index_dir.iterdir()):
+                    raise RagStageError(
+                        "index_missing",
+                        f"索引不存在：{index_dir}。请先运行 index 命令生成本地索引。",
+                    )
+                from llama_index.core import StorageContext
 
-        storage_context = StorageContext.from_defaults(persist_dir=str(index_dir))
-        return load_index_from_storage(
-            storage_context,
-            embed_model=embedding_model,
-        )
+                storage_context = StorageContext.from_defaults(persist_dir=str(index_dir))
+
+        from llama_index.core import load_index_from_storage
+
+        return load_index_from_storage(storage_context, embed_model=embedding_model)
+    except RagStageError:
+        raise
     except Exception as exc:
         raise RagStageError(
             "index_load_failed",
