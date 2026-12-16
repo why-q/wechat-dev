@@ -898,6 +898,49 @@ class OfflineHelperTests(unittest.TestCase):
             else:
                 os.environ["NLTK_DATA"] = prior_env
 
+    def test_configure_nltk_data_cache_repairs_missing_resource_in_partial_directory(self):
+        import shutil
+
+        from llama_index.core import Document
+        from llama_index.core.node_parser import SentenceSplitter
+        from llama_index.core.utils import globals_helper
+        from nltk import data as nltk_data
+
+        prior_env = os.environ.get("NLTK_DATA")
+        prior_nltk_paths = list(nltk_data.path)
+        prior_helper_state = (
+            globals_helper._nltk_data_dir,
+            globals_helper._stopwords,
+            globals_helper._punkt_tokenizer,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as temporary_dir:
+                cache = Path(temporary_dir) / "nltk_data"
+                configure_nltk_data_cache(cache)
+                shutil.rmtree(cache / "tokenizers" / "punkt_tab")
+
+                configure_nltk_data_cache(cache)
+
+                self.assertTrue((cache / "corpora" / "stopwords").is_dir())
+                self.assertTrue((cache / "tokenizers" / "punkt_tab" / "english").is_dir())
+                nodes = SentenceSplitter(
+                    chunk_size=128, chunk_overlap=0
+                ).get_nodes_from_documents(
+                    [Document(text="The library opens at nine. It closes at five.")],
+                    show_progress=False,
+                )
+                self.assertTrue(nodes)
+        finally:
+            nltk_data.path[:] = prior_nltk_paths
+            (
+                globals_helper._nltk_data_dir,
+                globals_helper._stopwords,
+                globals_helper._punkt_tokenizer,
+            ) = prior_helper_state
+            if prior_env is None:
+                os.environ.pop("NLTK_DATA", None)
+            else:
+                os.environ["NLTK_DATA"] = prior_env
     def test_main_restores_logging_disable_level(self):
         logging.disable(logging.NOTSET)
         with patch("rag_poc.cli.load_dotenv"), patch.dict(os.environ, {}, clear=True):

@@ -75,7 +75,8 @@ def configure_nltk_data_cache(cache_dir: Path | None = None) -> None:
             raise PoCError("本地分词资源缓存目录不是当前用户拥有的普通目录。")
         path.chmod(0o700)
 
-    def validate_tree(root: Path) -> None:
+    def validate_tree(root: Path) -> list[Path]:
+        missing = []
         for relative in resources:
             resource_root = root / relative
             directories = [root]
@@ -83,11 +84,19 @@ def configure_nltk_data_cache(cache_dir: Path | None = None) -> None:
                 root / Path(*relative.parts[:index])
                 for index in range(1, len(relative.parts) + 1)
             )
+            resource_missing = False
             for directory in directories:
-                info = directory.lstat()
+                try:
+                    info = directory.lstat()
+                except FileNotFoundError:
+                    resource_missing = True
+                    continue
                 if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
                     raise PoCError("本地分词资源缓存包含不安全的目录。")
                 directory.chmod(0o700)
+            if resource_missing:
+                missing.append(relative)
+                continue
             for item in resource_root.rglob("*"):
                 info = item.lstat()
                 if info.st_uid != os.geteuid():
@@ -98,19 +107,21 @@ def configure_nltk_data_cache(cache_dir: Path | None = None) -> None:
                     item.chmod(0o600)
                 else:
                     raise PoCError("本地分词资源缓存包含不安全的文件。")
+        return missing
 
     try:
         secure_directory(cache_parent)
         needs_populate = True
+        missing_resources = list(resources)
         if cache_dir.exists() or cache_dir.is_symlink():
             secure_directory(cache_dir)
             if any(cache_dir.iterdir()):
-                validate_tree(cache_dir)
-                needs_populate = False
+                missing_resources = validate_tree(cache_dir)
+                needs_populate = bool(missing_resources)
         if needs_populate:
             stage = Path(tempfile.mkdtemp(prefix=".nltk-data-", dir=cache_parent))
             try:
-                for relative in resources:
+                for relative in missing_resources:
                     source = package_cache / relative
                     if not source.is_dir() or source.is_symlink():
                         raise PoCError("LlamaIndex 安装中缺少所需的本地分词资源。")
@@ -125,8 +136,10 @@ def configure_nltk_data_cache(cache_dir: Path | None = None) -> None:
                         cache_dir.rmdir()
                         stage.rename(cache_dir)
                     except OSError:
-                        for child in stage.iterdir():
-                            child.rename(cache_dir / child.name)
+                        for relative in missing_resources:
+                            target = cache_dir / relative
+                            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                            (stage / relative).rename(target)
                         validate_tree(cache_dir)
                 else:
                     stage.rename(cache_dir)
