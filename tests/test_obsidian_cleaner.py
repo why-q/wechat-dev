@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -13,6 +17,7 @@ from support_backend.obsidian_cleaner import (
     clean_obsidian_path,
     main as cli_main,
 )
+from support_backend.policies import SYSTEM_POLICY_MAP, write_policy_file
 
 
 def _split_fm(md: str) -> tuple[dict, str]:
@@ -146,6 +151,61 @@ Read more
 
             rc = cli_main([str(in_dir), "--out", str(out_dir), "--dry-run"])
             self.assertEqual(rc, 0)
+
+    def test_obsidian_cleaner_cli_uses_runtime_policy(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, clear=True), redirect_stdout(StringIO()):
+            root = Path(tmp)
+            source = root / "notice.md"
+            source.write_text(
+                "---\ntitle: 开放通知\n---\n\n正文段落内容。\n\nCUSTOM_CHROME_LINE\n\nRead more\n",
+                encoding="utf-8",
+            )
+            policies = root / "policies"
+            write_policy_file(
+                policies,
+                policy_id="article_cleaning_rules",
+                title="定制清洗规则",
+                config={
+                    **SYSTEM_POLICY_MAP["article_cleaning_rules"].default_config,
+                    "chrome_patterns": ["^CUSTOM_CHROME_LINE$"],
+                },
+            )
+            env_file = root / "relay.env"
+            env_file.write_text(f"SUPPORT_POLICIES_DIR={policies}\n", encoding="utf-8")
+            db_env_file = root / "db.env"
+            db_env_file.write_text(f"SUPPORT_DB_PATH={root / 'support.db'}\n", encoding="utf-8")
+            output = root / "out"
+            command = [str(source), "--out", str(output), "--keep-name"]
+
+            self.assertEqual(cli_main(command), 0)
+            _, legacy_body = _split_fm((output / source.name).read_text(encoding="utf-8"))
+            self.assertIn("CUSTOM_CHROME_LINE", legacy_body)
+            self.assertNotIn("Read more", legacy_body)
+
+            policy_options = (
+                ["--env-file", str(env_file)],
+                ["--env-file", str(db_env_file)],
+                ["--policies-dir", str(policies)],
+            )
+            for options in policy_options:
+                with self.subTest(options=options):
+                    self.assertEqual(cli_main([*command, *options]), 0)
+                    _, body = _split_fm((output / source.name).read_text(encoding="utf-8"))
+                    self.assertIn("正文段落内容。", body)
+                    self.assertNotIn("CUSTOM_CHROME_LINE", body)
+
+    def test_obsidian_cleaner_cli_rejects_missing_env_file_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(StringIO()) as stderr:
+            root = Path(tmp)
+            source = root / "notice.md"
+            source.write_text("正文段落内容。\n", encoding="utf-8")
+            output = root / "out"
+            missing = root / "missing.env"
+            with self.assertRaises(SystemExit) as caught:
+                cli_main([str(source), "--out", str(output), "--env-file", str(missing)])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn(f"Env file not found: {missing}", stderr.getvalue())
+            self.assertFalse(output.exists())
 
     def test_directory_cli_preserves_distinct_clips_with_matching_title_and_date(self):
         with tempfile.TemporaryDirectory() as tmp:

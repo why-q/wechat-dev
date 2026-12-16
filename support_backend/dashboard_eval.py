@@ -1612,6 +1612,7 @@ def _render_runs_tab(
         job_split = str(running_job.get("split") or "").strip()
         job_started = str(running_job.get("started_at_utc8") or "").strip()
         job_status = str(running_job.get("status") or "running").strip().lower()
+        interrupted = bool(running_job.get("interrupted"))
         job_error = str(running_job.get("error") or "").strip()
         job_total = max(0, _safe_int(running_job.get("total_cases"), 0))
         job_done = max(0, _safe_int(running_job.get("completed"), 0))
@@ -1625,7 +1626,7 @@ def _render_runs_tab(
         job_eta_raw = running_job.get("eta_seconds")
         eta_text = (
             f"预计剩余约 {max(0.0, _safe_float(job_eta_raw)):.0f}s"
-            if job_eta_raw is not None
+            if is_running and job_eta_raw is not None
             else ("计算预计耗时中…" if is_running else "")
         )
         cur_cid = str(running_job.get("current_case_id") or "").strip()
@@ -1634,7 +1635,7 @@ def _render_runs_tab(
         last_text = (
             f"{cur_cid} · {cur_q}（{last_stage or '处理中'}）"
             if cur_cid
-            else "正在初始化模型客户端与隔离临时 SQLite…"
+            else ("正在初始化模型客户端与隔离临时 SQLite…" if is_running else "—")
         )
 
         recent_raw = running_job.get("recent_events")
@@ -1657,19 +1658,18 @@ def _render_runs_tab(
                     f'<li class="eval-progress-feed-item">'
                     f'{compact_item(feed_summary, feed_detail, key=f"eval-recent-{ev_cid}")}</li>'
                 )
-        feed_html = (
-            f'<ul class="eval-progress-feed" id="eval-prog-feed">{"".join(feed_lis)}</ul>'
-            if feed_lis
-            else '<ul class="eval-progress-feed" id="eval-prog-feed"><li class="panel-note">等待首道题目完成…</li></ul>'
-        )
+        if is_running and not feed_lis:
+            feed_lis.append('<li class="panel-note">等待首道题目完成…</li>')
+        feed_html = f'<ul class="eval-progress-feed" id="eval-prog-feed">{"".join(feed_lis)}</ul>' if feed_lis else ""
         card_cls = "eval-progress-card eval-progress-card--failed" if job_status == "failed" else "eval-progress-card"
-        head_title = "后台评测任务异常中断" if job_status == "failed" else "后台评测任务运行中"
-        spinner_html = "" if job_status == "failed" else '<span class="eval-spinner" aria-hidden="true"></span>'
-        err_html = (
-            f'<p class="form-notice form-notice--error" role="alert">执行异常：{_esc(job_error)}</p>'
-            if job_error
-            else ""
-        )
+        head_title = "后台评测任务运行中" if is_running else "后台评测任务异常中断"
+        spinner_html = '<span class="eval-spinner" aria-hidden="true"></span>' if is_running else ""
+        err_html = ""
+        if interrupted:
+            head_title = "后台评测任务因服务退出中断"
+            err_html = '<p class="panel-note">已保留最后进度。任务未自动重跑，如有需要可手动发起评测。</p>'
+        elif job_error:
+            err_html = f'<p class="form-notice form-notice--error" role="alert">执行异常：{_esc(job_error)}</p>'
         running_banner = (
             f'<div class="{card_cls}" id="eval-live-progress" data-running="{"1" if is_running else "0"}" role="status">'
             '<div class="eval-progress-head">'
@@ -1678,7 +1678,7 @@ def _render_runs_tab(
             f"<strong>{_esc(head_title)}</strong>"
             f'<code class="eval-code">{_esc(job_id or "job")}</code>'
             f'<span>{_esc(_LAYER_LABELS.get(job_layer, job_layer))} · {_esc(_SPLIT_LABELS.get(job_split, job_split))}</span>'
-            f'<span class="badge {"urgent" if job_status == "failed" else "ochre"}" id="eval-prog-status">{_esc(job_status)}</span>'
+            f'<span class="badge {"urgent" if job_status == "failed" else "ochre"}" id="eval-prog-status">{_esc("中断" if interrupted else job_status)}</span>'
             f'{f"<span>开始于 {_esc(job_started)}</span>" if job_started else ""}'
             "</div>"
             '<a class="button button--quiet button--xs" href="/dashboard/eval?tab=runs">刷新进度</a>'

@@ -528,6 +528,36 @@ if (!question.required) throw Error('text messages must require a question');
         self.assertIn("fetch('/dashboard/eval/status'", page.text)
         self.assertIn("sha256-", page.headers.get("content-security-policy", ""))
 
+    def test_eval_status_recovers_checkpoint_as_interrupted_and_shows_last_progress(self) -> None:
+        self.workspace._save_job_checkpoint(
+            {
+                "job_id": "job_restart_1",
+                "layer": "e2e",
+                "split": "dev",
+                "started_at_utc8": "2026-12-15 11:30:00",
+                "status": "running",
+                "total_cases": 20,
+                "completed": 7,
+                "pct": 35.0,
+                "passed": 5,
+                "failed": 2,
+                "infra_errors": 0,
+                "elapsed_seconds": 30.0,
+            }
+        )
+        status = self.client.get("/dashboard/eval/status", headers=self.admin_headers)
+        self.assertEqual(status.status_code, 200)
+        self.assertFalse(status.json()["running"])
+        self.assertTrue(status.json()["job"]["interrupted"])
+        self.assertEqual(status.json()["job"]["completed"], 7)
+
+        page = self.client.get("/dashboard/eval?tab=runs", headers=self.admin_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("后台评测任务因服务退出中断", page.text)
+        self.assertIn('id="eval-live-progress" data-running="0"', page.text)
+        self.assertIn("已完成 7 / 20 题（35.0%）", page.text)
+        self.assertIn("任务未自动重跑", page.text)
+
     def test_eval_validation_skipped_off_cases_tab_sandbox_prefill_index_refresh_and_msg_sanitization(self) -> None:
         from types import SimpleNamespace
         from unittest import mock

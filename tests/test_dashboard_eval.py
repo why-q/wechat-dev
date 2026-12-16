@@ -305,6 +305,28 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertIn("job_20261130_01", html_out)
         self.assertIn("刷新进度", html_out)
 
+    def test_runs_tab_shows_interrupted_checkpoint_without_live_polling(self) -> None:
+        html_out = render_eval_workbench(
+            active_tab="runs",
+            running_job={
+                "job_id": "job_abcd",
+                "layer": "retrieval",
+                "split": "dev",
+                "started_at_utc8": "2026-12-15 11:30:00",
+                "status": "failed",
+                "interrupted": True,
+                "completed": 4,
+                "total_cases": 10,
+                "pct": 40.0,
+            },
+        )
+        self.assertIn("后台评测任务因服务退出中断", html_out)
+        self.assertIn('id="eval-prog-status">中断</span>', html_out)
+        self.assertIn('id="eval-live-progress" data-running="0"', html_out)
+        self.assertIn("已完成 4 / 10 题（40.0%）", html_out)
+        self.assertIn("任务未自动重跑", html_out)
+        self.assertNotIn("eval-spinner", html_out)
+
     def test_runs_tab_deterministic_and_retrieval_report_shapes(self) -> None:
         det_report = {
             "layer": "deterministic",

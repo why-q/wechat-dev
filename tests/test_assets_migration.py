@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+import fcntl
+from io import StringIO
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from support_backend import assets_migration, knowledge
 from support_backend.assets_migration import (
     ASSET_CATEGORIES,
     SEED_STATE_FILENAME,
@@ -29,6 +36,35 @@ from support_backend.db import SupportStore
 from support_backend.knowledge import KnowledgeError, list_tier2_source_files
 from support_backend.presets import PresetCatalog, delete_dynamic_preset, split_frontmatter
 from support_backend.rag_pipeline import RagPromotionManager
+
+
+def _migrate_with_seed_state_barrier(options, ready, resume, result) -> None:
+    read_seed_state = assets_migration.read_seed_state
+    flock = fcntl.flock
+
+    def pause_once() -> None:
+        if ready.is_set():
+            return
+        ready.set()
+        if not resume.wait(10):
+            raise TimeoutError("first migration did not resume")
+
+    def read_state(runtime_root):
+        state = read_seed_state(runtime_root)
+        pause_once()
+        return state
+
+    def acquire_lock(fd, operation):
+        pause_once()
+        return flock(fd, operation)
+
+    # Pause before taking the lock or after reading the old state if there is no lock.
+    with (
+        result,
+        patch.object(assets_migration, "read_seed_state", read_state),
+        patch.object(fcntl, "flock", acquire_lock),
+    ):
+        result.send(migrate_runtime_assets(**options)["categories"]["corpus"])
 
 
 class AssetsMigrationTests(unittest.TestCase):
@@ -323,6 +359,105 @@ class AssetsMigrationTests(unittest.TestCase):
         self.assertFalse(is_category_seeded(self.runtime_root, "templates"))
         self.assertFalse(is_category_seeded(self.runtime_root, "filters"))
 
+    def test_seed_migration_preserves_concurrently_created_assets(self) -> None:
+        self._create_seed_templates_and_filters()
+        filenames = {
+            "corpus": "0. 咨询台.md",
+            "presets": "1. 图书预约.md",
+            "templates": "greeting.md",
+            "filters": "02-emergency.md",
+            "prompts": "clarify_question.md",
+            "policies": "site_branding.md",
+            "eval": "cases.jsonl",
+        }
+        targets = {self.runtime_root / category / name for category, name in filenames.items()}
+        admin_content = "管理员内容\n"
+
+        def race_at_commit(publish):
+            def publish_with_race(src, dst, *args, **kwargs):
+                if Path(dst) in targets:
+                    subprocess.run(
+                        [sys.executable, "-c", "import sys; from pathlib import Path; "
+                         "open(Path(sys.argv[1]), 'x', encoding='utf-8').write(sys.argv[2])",
+                         str(dst), admin_content],
+                        check=True,
+                        timeout=5,
+                    )
+                return publish(src, dst, *args, **kwargs)
+
+            return publish_with_race
+
+        db_path = self.root / "overrides.db"
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("CREATE TABLE builtin_template_overrides (template_id TEXT, body TEXT)")
+            conn.execute("INSERT INTO builtin_template_overrides VALUES ('greeting', '旧问候文案')")
+            conn.commit()
+
+        with (
+            patch.object(os, "replace", race_at_commit(os.replace)),
+            patch.object(os, "link", race_at_commit(os.link)),
+        ):
+            results = migrate_runtime_assets(
+                runtime_root=self.runtime_root,
+                static_corpus_dir=self.static_corpus,
+                seed_assets_dir=self.seed_assets,
+                db_path=db_path,
+            )["categories"]
+
+        for category, name in filenames.items():
+            with self.subTest(category=category):
+                self.assertEqual(
+                    (self.runtime_root / category / name).read_text(encoding="utf-8"),
+                    admin_content,
+                )
+                result = results[category]
+                self.assertEqual(result["skipped_existing"], [name])
+                self.assertNotIn(name, result["copied"])
+                self.assertEqual(result["inherited_overrides"], [])
+                self.assertEqual(result["errors"], [])
+                self.assertTrue(is_category_seeded(self.runtime_root, category))
+        fallback = self.runtime_root / "templates" / "fallback.md"
+        self.assertEqual(results["templates"]["copied"], [fallback.name])
+        self.assertEqual(fallback.read_bytes(), (self.seed_assets / "templates" / fallback.name).read_bytes())
+
+    def test_overlapping_seed_migrations_share_committed_seed_state(self) -> None:
+        options = {
+            "runtime_root": self.runtime_root,
+            "static_corpus_dir": self.static_corpus,
+            "categories": ("corpus",),
+        }
+        ctx = multiprocessing.get_context("spawn")
+        ready, resume = ctx.Event(), ctx.Event()
+        receive, send = ctx.Pipe(duplex=False)
+        process = ctx.Process(target=_migrate_with_seed_state_barrier, args=(options, ready, resume, send))
+        atomic_write_text = assets_migration.atomic_write_text
+
+        def publish(path, content, **kwargs):
+            if path.name == SEED_STATE_FILENAME:
+                process.start()
+                send.close()
+                self.assertTrue(ready.wait(10), "second migration never reached the seed state")
+                resume.set()
+            return atomic_write_text(path, content, **kwargs)
+
+        with receive, send:
+            try:
+                with patch.object(assets_migration, "atomic_write_text", publish):
+                    first = migrate_runtime_assets(**options)["categories"]["corpus"]
+                self.assertTrue(first["seeded_now"])
+                self.assertTrue(receive.poll(10), "second migration did not finish")
+                second = receive.recv()
+                self.assertTrue(second["already_seeded"])
+                self.assertEqual(second["copied"], [])
+            finally:
+                if process.pid is not None:
+                    resume.set()
+                    process.join(1)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(1)
+                process.close()
+
     def test_deleted_files_never_resurrect_after_seed(self) -> None:
         self._create_seed_templates_and_filters()
         first = migrate_runtime_assets(
@@ -550,6 +685,64 @@ class AssetsMigrationTests(unittest.TestCase):
         with self.assertRaises(KnowledgeError) as ctx:
             list_tier2_source_files(self.root / "missing_dir", None)
         self.assertEqual(ctx.exception.code, "corpus_missing")
+
+    def test_build_index_cli_respects_corpus_seed_state(self) -> None:
+        from llama_index.core.embeddings import MockEmbedding
+        from nltk import data as nltk_data
+
+        dynamic = self.runtime_root / "corpus"
+        dynamic.mkdir(parents=True)
+        added = "0. 新增指南.md"
+        deleted = "0. 常见问题.md"
+        other_seed = "0. 咨询台.md"
+        (dynamic / added).write_text("# 新增指南\n\n开放时间以现场公告为准。\n", encoding="utf-8")
+        index_dir = self.root / "index"
+        env_file = self.root / "relay.env"
+        env_file.write_text(
+            f"SUPPORT_CORPUS_DIR={self.static_corpus}\nSUPPORT_DYNAMIC_CORPUS_DIR={dynamic}\n",
+            encoding="utf-8",
+        )
+        command = ["build-index", "--index-dir", str(index_dir)]
+
+        def indexed_files(*options: str) -> set[str]:
+            self.assertEqual(knowledge.main([*command, *options]), 0)
+            store = json.loads((index_dir / "docstore.json").read_text(encoding="utf-8"))
+            return {node["__data__"]["metadata"]["file_name"] for node in store["docstore/data"].values()}
+
+        with (
+            patch.dict(os.environ, {"RAG_NLTK_DATA_DIR": str(self.root / "nltk_data")}, clear=True),
+            patch.object(nltk_data, "path", nltk_data.path.copy()),
+            patch.object(knowledge, "_configure_nltk_if_present"),
+            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            redirect_stdout(StringIO()),
+        ):
+            self.assertEqual(indexed_files("--corpus", str(self.static_corpus)), {deleted, other_seed})
+            self.assertEqual(
+                indexed_files("--corpus", str(self.static_corpus), "--env-file", str(env_file)),
+                {added, deleted, other_seed},
+            )
+
+            migrate_runtime_assets(
+                runtime_root=self.runtime_root,
+                static_corpus_dir=self.static_corpus,
+                dynamic_corpus_dir=dynamic,
+                categories=("corpus",),
+            )
+            (dynamic / deleted).unlink()
+            self.assertEqual(indexed_files("--env-file", str(env_file)), {added, other_seed})
+            env_file.write_text(
+                f"SUPPORT_CORPUS_DIR={self.static_corpus}\nSUPPORT_DB_PATH={self.runtime_root / 'support.db'}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(indexed_files("--env-file", str(env_file)), {added, other_seed})
+
+            (dynamic / other_seed).unlink()
+            (dynamic / added).unlink()
+            self.assertEqual(indexed_files("--env-file", str(env_file)), set())
+            self.assertEqual(
+                indexed_files("--corpus", str(self.static_corpus), "--dynamic-corpus", str(dynamic)), set()
+            )
 
     def test_write_create_corpus_document_and_seeded_rebuild_behavior(self) -> None:
         dyn_corpus = self.runtime_root / "corpus"

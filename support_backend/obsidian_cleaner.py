@@ -37,7 +37,8 @@ from .articles import (
     _normalize_article_url,
     _normalize_title_compare,
 )
-from .shared import FRONTMATTER_RE, atomic_write_text
+from .policies import PolicyCatalog
+from .shared import FRONTMATTER_RE, atomic_write_text, load_env_map
 
 # Obsidian Web Clipper WeChat byline: "汕头大学图书馆 *Nov 12, 2026, 2:57 PM*"
 _WECHAT_BYLINE_EN_RE = re.compile(
@@ -619,12 +620,33 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Analyze and print summary without writing files",
     )
+    parser.add_argument(
+        "--policies-dir",
+        type=Path,
+        help="Runtime policy directory (default: SUPPORT_POLICIES_DIR or policies beside the configured DB/log)",
+    )
+    parser.add_argument("--env-file", type=Path, help="Optional .env file for policy settings")
     args = parser.parse_args(argv)
+    try:
+        env_map = load_env_map(args.env_file)
+    except (OSError, UnicodeError) as exc:
+        parser.error(str(exc))
+    policies_dir = args.policies_dir
+    if policies_dir is not None and not policies_dir.is_dir():
+        parser.error(f"--policies-dir is not a directory: {policies_dir}")
+    if policies_dir is None:
+        policies_raw = env_map.get("SUPPORT_POLICIES_DIR", "").strip()
+        runtime_file = env_map.get("SUPPORT_DB_PATH", "").strip() or env_map.get("RELAY_LOG_PATH", "").strip()
+        if policies_raw:
+            policies_dir = Path(policies_raw)
+        elif runtime_file:
+            policies_dir = Path(runtime_file).parent / "policies"
     results = clean_obsidian_path(
         Path(args.input),
         Path(args.out),
         keep_name=args.keep_name,
         dry_run=args.dry_run,
+        policy_catalog=PolicyCatalog.from_dir(policies_dir) if policies_dir is not None else None,
     )
     print(json.dumps({"count": len(results), "files": results}, ensure_ascii=False, indent=2))
     return 0

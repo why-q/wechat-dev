@@ -33,6 +33,8 @@ rag-poc/.venv/bin/python -m support_backend eval --layer e2e --split dev --concu
 - **统一单一真源（`eval/cases.jsonl`）**：取消旧三层拆分与隐式动态顶替。仓库 [data/seed-assets/eval/cases.jsonl](../data/seed-assets/eval/cases.jsonl) 仅作只读初始种子（68 道基线题；运行期总题数会随迁移和人工增删变化）；首次启动或 `migrate-assets` 幂等迁入 `SUPPORT_EVAL_DIR/cases.jsonl`（`/var/lib/private/wechat-relay/eval/cases.jsonl`）并在 `.seed-state.json` 登记，同时自动合并历史 `custom_cases.jsonl`（另支持 `--legacy-dynamic-cases` 一次性合入）。此后网页端 `/dashboard/eval`、CLI `eval`（可用 `--eval-dir` / `--cases` 覆写）与高危过滤规则回归门控共用同一份运行时 `cases.jsonl`。
 - **题库维护与语料缺口提醒（`corpus_gap`）**：网页「基准题库」页签支持对全量题目直接**新增、编辑（保留未展出的元数据字段）、删除（真删除不复活）与导出（`GET /dashboard/eval/cases/export`）**；删改 `0.*` 语料后若题库出处失效会直接校验报错，当新语料覆盖原 `corpus_gap` 关键词时给出「升级为可答题」快捷提醒；`intent_group` 严格隔离 `dev` 与 `holdout`。
 
+后台评测中途停服后，重新打开评测工作台可查看最后保存的进度。任务会显示中断，不会自动重发模型请求。重新运行前请核对已生成的报告和模型用量。
+
 ## 3. 线上异常样本只读回流与网页端
 
 候选样本仍按读者私信保管。自动遮蔽无法识别所有姓名、宿舍门牌、住址或求助细节。合入题库或对外分享前，请逐条核对问题、上下文和建议动作，删除身份线索，必要时改用虚构示例。未经复核的导出文件不得放进公开仓库。

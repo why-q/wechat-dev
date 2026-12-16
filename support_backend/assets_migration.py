@@ -7,12 +7,15 @@ Migrates static/seed Markdown assets into a single writable runtime directory
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 import threading
 from typing import Any
 
@@ -47,6 +50,30 @@ def _ensure_dir(path: Path, mode: int) -> None:
             os.chmod(path, mode)
         except OSError:
             pass
+
+
+@contextmanager
+def _lock_seed_migration(root: Path, dir_mode: int) -> Iterator[None]:
+    _ensure_dir(root, dir_mode)
+    # Keep this lock separate from the index and log locks on directory inodes.
+    fd = os.open(root / ".seed-migration.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _create_seed_file(target: Path, content: str, *, mode: int, dir_mode: int) -> bool:
+    _ensure_dir(target.parent, dir_mode)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".seed-") as staging:
+        staged = Path(staging) / target.name
+        atomic_write_text(staged, content, mode=mode, dir_mode=dir_mode)
+        try:
+            os.link(staged, target)
+        except FileExistsError:
+            return False
+    return True
 
 
 def _normalize_categories(categories: Sequence[str] | None) -> tuple[str, ...]:
@@ -351,9 +378,10 @@ def _migrate_corpus_category(
             continue
         try:
             content = src_file.read_text(encoding="utf-8")
-            if not dry_run:
-                atomic_write_text(dst_file, content, mode=file_mode, dir_mode=dir_mode)
-            copied.append(src_file.name)
+            if dry_run or _create_seed_file(dst_file, content, mode=file_mode, dir_mode=dir_mode):
+                copied.append(src_file.name)
+            else:
+                skipped_existing.append(src_file.name)
         except (OSError, UnicodeDecodeError) as exc:
             errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
 
@@ -448,11 +476,12 @@ def _migrate_presets_category(
             continue
 
         try:
-            if not dry_run:
-                atomic_write_text(dst_file, raw, mode=file_mode, dir_mode=dir_mode)
-            copied.append(src_file.name)
-            existing_preset_ids.add(preset_id)
-            existing_filenames.add(src_file.name)
+            if dry_run or _create_seed_file(dst_file, raw, mode=file_mode, dir_mode=dir_mode):
+                copied.append(src_file.name)
+                existing_preset_ids.add(preset_id)
+                existing_filenames.add(src_file.name)
+            else:
+                skipped_existing.append(src_file.name)
         except OSError as exc:
             errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
 
@@ -531,12 +560,14 @@ def _migrate_templates_category(
             override_body = overrides.get(template_id, "") if template_id else ""
             if override_body:
                 content = _replace_markdown_body_preserving_frontmatter(raw, override_body)
-                inherited_overrides.append(template_id)
             else:
                 content = raw
-            if not dry_run:
-                atomic_write_text(dst_file, content, mode=file_mode, dir_mode=dir_mode)
-            copied.append(src_file.name)
+            if dry_run or _create_seed_file(dst_file, content, mode=file_mode, dir_mode=dir_mode):
+                copied.append(src_file.name)
+                if override_body:
+                    inherited_overrides.append(template_id)
+            else:
+                skipped_existing.append(src_file.name)
         except Exception as exc:
             errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
 
@@ -608,9 +639,10 @@ def _migrate_plain_markdown_category(
             continue
         try:
             content = src_file.read_text(encoding="utf-8")
-            if not dry_run:
-                atomic_write_text(dst_file, content, mode=file_mode, dir_mode=dir_mode)
-            copied.append(src_file.name)
+            if dry_run or _create_seed_file(dst_file, content, mode=file_mode, dir_mode=dir_mode):
+                copied.append(src_file.name)
+            else:
+                skipped_existing.append(src_file.name)
         except (OSError, UnicodeDecodeError) as exc:
             errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
 
@@ -669,7 +701,8 @@ def _migrate_eval_category(
     )
 
     dst_file = dst_dir / EVAL_CASES_FILENAME
-    if dst_file.exists() or dst_file.is_symlink():
+
+    def existing_result() -> dict[str, Any]:
         existing_count = len(_list_matching_files(dst_dir, "eval"))
         seeded_now = False
         if not dry_run:
@@ -694,6 +727,9 @@ def _migrate_eval_category(
             "seeded_now": seeded_now,
             "errors": [],
         }
+
+    if dst_file.exists() or dst_file.is_symlink():
+        return existing_result()
 
     seed_file = (src_dir / EVAL_CASES_FILENAME) if src_dir is not None else None
     if seed_file is None or seed_file.is_symlink() or not seed_file.is_file():
@@ -805,13 +841,13 @@ def _migrate_eval_category(
 
     seeded_now = False
     if not dry_run:
-        _ensure_dir(dst_dir, dir_mode)
-        atomic_write_text(
+        if not _create_seed_file(
             dst_file,
             serialize_eval_cases_jsonl(unified_cases),
             mode=file_mode,
             dir_mode=dir_mode,
-        )
+        ):
+            return existing_result()
         mark_category_seeded(
             root,
             "eval",
@@ -891,72 +927,73 @@ def migrate_runtime_assets(
     }
 
     category_results: dict[str, dict[str, Any]] = {}
-    for cat in requested:
-        dst_dir = target_by_cat[cat]
-        if is_category_seeded(root, cat):
-            category_results[cat] = {
-                "already_seeded": True,
-                "copied": [],
-                "skipped_existing": [],
-                "inherited_overrides": [],
-                "final_count": len(_list_matching_files(dst_dir, cat)),
-                "seeded_now": False,
-                "errors": [],
-            }
-        elif cat == "corpus":
-            category_results[cat] = _migrate_corpus_category(
-                root=root,
-                src_dir=static_src,
-                dst_dir=dst_dir,
-                dry_run=dry_run,
-                file_mode=file_mode,
-                dir_mode=dir_mode,
-            )
-        elif cat == "presets":
-            category_results[cat] = _migrate_presets_category(
-                root=root,
-                src_dir=static_src,
-                dst_dir=dst_dir,
-                dry_run=dry_run,
-                file_mode=file_mode,
-                dir_mode=dir_mode,
-            )
-        elif cat == "templates":
-            category_results[cat] = _migrate_templates_category(
-                root=root,
-                src_dir=templates_src,
-                dst_dir=dst_dir,
-                db_path=db_path,
-                dry_run=dry_run,
-                file_mode=file_mode,
-                dir_mode=dir_mode,
-            )
-        elif cat in plain_src_by_cat:
-            category_results[cat] = _migrate_plain_markdown_category(
-                root=root,
-                category=cat,
-                src_dir=plain_src_by_cat[cat],
-                dst_dir=dst_dir,
-                dry_run=dry_run,
-                file_mode=file_mode,
-                dir_mode=dir_mode,
-            )
-        elif cat == "eval":
-            category_results[cat] = _migrate_eval_category(
-                root=root,
-                src_dir=eval_src,
-                dst_dir=dst_dir,
-                static_corpus_dir=static_src,
-                dynamic_corpus_dir=corpus_dst,
-                legacy_dynamic_cases_path=legacy_dynamic_cases_path,
-                dry_run=dry_run,
-                file_mode=file_mode,
-                dir_mode=dir_mode,
-            )
+    with nullcontext() if dry_run or not requested else _lock_seed_migration(root, dir_mode):
+        for cat in requested:
+            dst_dir = target_by_cat[cat]
+            if is_category_seeded(root, cat):
+                category_results[cat] = {
+                    "already_seeded": True,
+                    "copied": [],
+                    "skipped_existing": [],
+                    "inherited_overrides": [],
+                    "final_count": len(_list_matching_files(dst_dir, cat)),
+                    "seeded_now": False,
+                    "errors": [],
+                }
+            elif cat == "corpus":
+                category_results[cat] = _migrate_corpus_category(
+                    root=root,
+                    src_dir=static_src,
+                    dst_dir=dst_dir,
+                    dry_run=dry_run,
+                    file_mode=file_mode,
+                    dir_mode=dir_mode,
+                )
+            elif cat == "presets":
+                category_results[cat] = _migrate_presets_category(
+                    root=root,
+                    src_dir=static_src,
+                    dst_dir=dst_dir,
+                    dry_run=dry_run,
+                    file_mode=file_mode,
+                    dir_mode=dir_mode,
+                )
+            elif cat == "templates":
+                category_results[cat] = _migrate_templates_category(
+                    root=root,
+                    src_dir=templates_src,
+                    dst_dir=dst_dir,
+                    db_path=db_path,
+                    dry_run=dry_run,
+                    file_mode=file_mode,
+                    dir_mode=dir_mode,
+                )
+            elif cat in plain_src_by_cat:
+                category_results[cat] = _migrate_plain_markdown_category(
+                    root=root,
+                    category=cat,
+                    src_dir=plain_src_by_cat[cat],
+                    dst_dir=dst_dir,
+                    dry_run=dry_run,
+                    file_mode=file_mode,
+                    dir_mode=dir_mode,
+                )
+            elif cat == "eval":
+                category_results[cat] = _migrate_eval_category(
+                    root=root,
+                    src_dir=eval_src,
+                    dst_dir=dst_dir,
+                    static_corpus_dir=static_src,
+                    dynamic_corpus_dir=corpus_dst,
+                    legacy_dynamic_cases_path=legacy_dynamic_cases_path,
+                    dry_run=dry_run,
+                    file_mode=file_mode,
+                    dir_mode=dir_mode,
+                )
 
-        result = category_results[cat]
-        if not dry_run and (result["already_seeded"] or result["seeded_now"]):
-            ensure_external_seed_state(root, dst_dir, cat, file_mode=file_mode, dir_mode=dir_mode)
+            result = category_results[cat]
+            if not dry_run and (result["already_seeded"] or result["seeded_now"]):
+                ensure_external_seed_state(root, dst_dir, cat, file_mode=file_mode, dir_mode=dir_mode)
 
     return {
         "runtime_root": str(root),

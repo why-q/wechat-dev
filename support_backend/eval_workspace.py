@@ -5,13 +5,16 @@ from __future__ import annotations
 from _thread import RLock
 import asyncio
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
 import threading
 import time
 from typing import Any, Mapping
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from .assets_migration import (
@@ -57,6 +60,10 @@ _UTC8 = timezone(timedelta(hours=8))
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
 _REPORT_SUFFIX_RE = re.compile(r"^(.*)-(\d+)$")
 DEFAULT_MAX_REPORTS = 100
+_JOB_CHECKPOINT_FIELDS = (
+    "job_id", "layer", "split", "started_at_utc8", "status", "interrupted", "report_id",
+    "total_cases", "completed", "pct", "passed", "failed", "infra_errors", "elapsed_seconds",
+)
 _CASE_BANK_LOCKS: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
 _CASE_BANK_LOCKS_GUARD = threading.Lock()
 
@@ -126,6 +133,7 @@ class EvalWorkspace:
         self.max_reports = max(1, int(max_reports))
         self.case_bank_lock = eval_case_bank_lock(self.runtime_dir)
         self._lock = threading.RLock()
+        self._job_path = self.runtime_dir / ".job.json"
         self._running_job: dict[str, Any] | None = None
         self._last_finished_report_id: str = ""
 
@@ -299,14 +307,59 @@ class EvalWorkspace:
                 continue
         return None
 
+    def _try_job_lock(self) -> int | None:
+        # The directory inode stays stable while the checkpoint is replaced atomically.
+        fd = os.open(self.runtime_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException as exc:
+            os.close(fd)
+            if isinstance(exc, BlockingIOError):
+                return None
+            raise
+        return fd
+
+    def _read_job_checkpoint(self) -> dict[str, Any] | None:
+        try:
+            job = json.loads(self._job_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return None
+        return job if isinstance(job, dict) else None
+
+    def _save_job_checkpoint(self, job: Mapping[str, Any]) -> None:
+        checkpoint = {key: job[key] for key in _JOB_CHECKPOINT_FIELDS if key in job}
+        atomic_write_text(self._job_path, json.dumps(checkpoint))
+
+    def _recover_job_checkpoint(self) -> dict[str, Any] | None:
+        job = self._read_job_checkpoint()
+        if job is None or job.get("status") != "running":
+            return job
+        report_id = job.get("report_id")
+        report = self.load_report(report_id) if report_id else None
+        if report and report.get("job_id") == job["job_id"]:
+            self._job_path.unlink()
+            return None
+        # The existing poller treats failed jobs as terminal and opens the runs page.
+        job.update(status="failed", interrupted=True)
+        self._save_job_checkpoint(job)
+        return job
+
     def get_running_job(self) -> dict[str, Any] | None:
         with self._lock:
-            if self._running_job is None:
-                return None
-            copy = dict(self._running_job)
-            if "recent_events" in copy and isinstance(copy["recent_events"], list):
-                copy["recent_events"] = [dict(ev) for ev in copy["recent_events"]]
-            return copy
+            live = self._running_job
+            if live is not None and live.get("status") == "running":
+                return {**live, "recent_events": [dict(ev) for ev in live.get("recent_events", [])]}
+            job = self._read_job_checkpoint()
+            if job and job.get("status") == "running":
+                fd = self._try_job_lock()
+                if fd is not None:
+                    try:
+                        job = self._recover_job_checkpoint()
+                    finally:
+                        os.close(fd)
+            if job and live is not None and live["job_id"] == job.get("job_id"):
+                return {**live, "recent_events": [dict(ev) for ev in live.get("recent_events", [])]}
+            return job
 
     def get_job_status_snapshot(self) -> dict[str, Any]:
         """Return JSON-safe live progress snapshot for `/dashboard/eval/status` polling."""
@@ -348,7 +401,9 @@ class EvalWorkspace:
             except OSError:
                 pass
 
-    def _save_report_with_meta(self, report: dict[str, Any], *, layer: str, split: str) -> str:
+    def _save_report_with_meta(
+        self, report: dict[str, Any], *, layer: str, split: str, job: dict[str, Any] | None = None,
+    ) -> str:
         with self._lock:
             self._ensure_dirs()
             now_utc8 = datetime.now(_UTC8)
@@ -360,6 +415,11 @@ class EvalWorkspace:
                 enriched["report_id"] = report_id
                 enriched["split"] = split
                 enriched["created_at_utc8"] = now_utc8.strftime("%Y-%m-%d %H:%M:%S")
+                if job is not None:
+                    # Match the committed report even if the process dies before clearing the checkpoint.
+                    job["report_id"] = report_id
+                    self._save_job_checkpoint(job)
+                    enriched["job_id"] = job["job_id"]
                 write_eval_report(enriched, target_path)
             self._prune_old_reports(keep_path=target_path)
             return report_id
@@ -383,7 +443,8 @@ class EvalWorkspace:
         bank_cases = self.load_cases()
         if layer == "deterministic":
             with self._lock:
-                if self._running_job is not None and self._running_job.get("status") == "running":
+                job = self.get_running_job()
+                if job and job.get("status") == "running":
                     raise RuntimeError("已有评测任务正在运行，请等待完成后再发起新任务。")
             with override_log_store(None):
                 summary = run_deterministic_eval(
@@ -398,8 +459,15 @@ class EvalWorkspace:
             report_id = self._save_report_with_meta(report, layer=layer, split=split)
             with self._lock:
                 self._last_finished_report_id = report_id
-                if self._running_job is not None and self._running_job.get("status") == "failed":
-                    self._running_job = None
+                fd = self._try_job_lock()
+                if fd is not None:
+                    try:
+                        job = self._read_job_checkpoint()
+                        if job and job.get("status") == "failed" and not job.get("interrupted"):
+                            self._job_path.unlink()
+                            self._running_job = None
+                    finally:
+                        os.close(fd)
             return report_id, None
 
         expected_total = sum(
@@ -408,34 +476,29 @@ class EvalWorkspace:
             and (layer == "e2e" or (case.expected_action == "answer" and case.evidence_refs))
         )
 
-        with self._lock:
-            if self._running_job is not None and self._running_job.get("status") == "running":
-                raise RuntimeError("已有评测任务正在运行，请等待完成后再发起新任务。")
-            now_utc8 = datetime.now(_UTC8)
-            job_id = f"job-{now_utc8.strftime('%H%M%S')}"
-            job_info: dict[str, Any] = {
-                "job_id": job_id,
-                "layer": layer,
-                "split": split,
-                "total_cases": expected_total,
-                "completed": 0,
-                "pct": 0.0,
-                "passed": 0,
-                "failed": 0,
-                "infra_errors": 0,
-                "elapsed_seconds": 0.0,
-                "eta_seconds": None,
-                "current_case_id": "",
-                "current_question": "",
-                "last_status": "",
-                "last_stage_path": "",
-                "last_duration_ms": None,
-                "recent_events": [],
-                "started_at_utc8": now_utc8.strftime("%Y-%m-%d %H:%M:%S"),
-                "status": "running",
-                "error": "",
-            }
-            self._running_job = job_info
+        job_id = f"job-{uuid4().hex}"
+        job_info: dict[str, Any] = {
+            "job_id": job_id,
+            "layer": layer,
+            "split": split,
+            "total_cases": expected_total,
+            "completed": 0,
+            "pct": 0.0,
+            "passed": 0,
+            "failed": 0,
+            "infra_errors": 0,
+            "elapsed_seconds": 0.0,
+            "eta_seconds": None,
+            "current_case_id": "",
+            "current_question": "",
+            "last_status": "",
+            "last_stage_path": "",
+            "last_duration_ms": None,
+            "recent_events": [],
+            "started_at_utc8": datetime.now(_UTC8).strftime("%Y-%m-%d %H:%M:%S"),
+            "status": "running",
+            "error": "",
+        }
 
         def _on_progress(prog: Mapping[str, Any]) -> None:
             completed = int(prog.get("completed") or 0)
@@ -484,8 +547,11 @@ class EvalWorkspace:
                         "recent_events": recent,
                     }
                 )
+                self._save_job_checkpoint(job_info)
 
         def _worker() -> None:
+            report_id = None
+            error = "评测后台任务异常中断"
             try:
                 with override_log_store(None):
                     cases = validated_eval_cases_for_split(
@@ -529,41 +595,41 @@ class EvalWorkspace:
                             model_router=self.model_router,
                             on_progress=_on_progress,
                         )
-                    report_id = self._save_report_with_meta(report, layer=layer, split=split)
-                    with self._lock:
-                        self._last_finished_report_id = report_id
-                        if self._running_job is not None and self._running_job.get("job_id") == job_id:
-                            self._running_job = None
+                    report_id = self._save_report_with_meta(report, layer=layer, split=split, job=job_info)
             except Exception as exc:
-                with self._lock:
-                    if self._running_job is not None and self._running_job.get("job_id") == job_id:
-                        self._running_job = {
-                            **self._running_job,
-                            "status": "failed",
-                            "error": _safe_eval_error(exc),
-                        }
+                error = _safe_eval_error(exc)
             finally:
                 with self._lock:
-                    if (
-                        self._running_job is not None
-                        and self._running_job.get("job_id") == job_id
-                        and self._running_job.get("status") == "running"
-                    ):
-                        self._running_job = {
-                            **self._running_job,
-                            "status": "failed",
-                            "error": "评测后台任务异常中断",
-                        }
+                    try:
+                        if report_id is None:
+                            job_info.update(status="failed", error=error)
+                            self._save_job_checkpoint(job_info)
+                        else:
+                            self._last_finished_report_id = report_id
+                            self._running_job = None
+                            self._job_path.unlink()
+                    finally:
+                        os.close(job_fd)
 
         thread = threading.Thread(target=_worker, name=f"eval-{job_id}", daemon=True)
-        try:
-            thread.start()
-        except BaseException:
-            with self._lock:
-                if self._running_job is not None and self._running_job.get("job_id") == job_id:
-                    self._running_job = None
-            raise
-        return None, dict(job_info)
+        with self._lock:
+            self.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            job_fd = self._try_job_lock()
+            if job_fd is None:
+                raise RuntimeError("已有评测任务正在运行，请等待完成后再发起新任务。")
+            try:
+                self._save_job_checkpoint(job_info)
+                self._running_job = job_info
+                thread.start()
+            except BaseException:
+                try:
+                    if self._running_job is job_info:
+                        self._running_job = None
+                        self._job_path.unlink()
+                finally:
+                    os.close(job_fd)
+                raise
+            return None, dict(job_info)
 
     def run_sandbox_probe(
         self,

@@ -27,6 +27,7 @@
 - **查看与编辑**：列表行末用图标打开原文、预览和管理操作。Markdown 原文弹窗显示全文；从资产列表或预览可进入编辑弹窗，保存后保留当前筛选和权限限制。
 - **`1.*.md` 直发与双审并存**：管理员直接上传规范 `1.*.md` 经确定性护栏校验（YAML 结构、`preset_id` 唯一、别名无冲突、正文 ≤ 1800 UTF-8 字节、无隐私/个案措辞）后立即热发布生效；暂存区「AI 生成草稿 → 双审」流程同步保留。
 - **批量导入导出与墓碑保护**：支持多 `.md` 与 `.zip` 上传（可选目标层：`暂存区` / `智能识别自动导入` / 指定类别）及 `GET /dashboard/admin/rag/export?scope=...` 导出；暂存清单 `manifest.json` 记录 `rejected`/`promoted` 墓碑防回流。
+- 维护前先备份运行目录。`build-index --dynamic-corpus <运行语料目录>` 按线上迁移状态选择语料，已完成迁移的目录即使清空，也不会重新加入已删种子。`clean-obsidian --policies-dir <运行策略目录>` 使用与后台一致的清洗规则。两个命令都支持 `--env-file`。执行批量迁移时请避开在线编辑时段。
 - **CLI 工具**：提供 `python -m support_backend migrate-assets [--dry-run] [--json]` 幂等迁移与 `python -m support_backend export-assets --to <dir>` 全量导出（保留 `export-corpus` / `export-presets` 兼容命令）。
 
 ## 3. Obsidian Web Clipper 本地清洗（主用采集）

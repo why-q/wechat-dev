@@ -7,6 +7,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -448,6 +450,124 @@ class TestEvalWorkspace(unittest.TestCase):
                     self.assertEqual(ws.load_report(prior_id), prior_report)
                     self.assertEqual([report["report_id"] for report in ws.list_reports()], [prior_id])
                     self.assertEqual(ws.cases_path.read_text(encoding="utf-8"), bank)
+
+    def test_job_checkpoint_survives_graceful_and_hard_process_exit(self) -> None:
+        script = r'''
+import os
+import sys
+import threading
+from pathlib import Path
+from unittest.mock import patch
+from support_backend import eval_workspace as module
+from support_backend.eval_workspace import EvalWorkspace
+runtime = Path(sys.argv[1])
+mode = sys.argv[2]
+ws = EvalWorkspace(runtime_dir=runtime, corpus_dir=runtime, index_dir=runtime, env_map={})
+ws.load_cases = lambda: []
+ready = threading.Event()
+def run_eval(cases, *, on_progress, **kwargs):
+    on_progress({"completed": 3, "total": 10, "passed": 2, "failed": 1,
+                 "current_case_id": "secret-case", "current_question": "private question",
+                 "last_stage_path": "private/stage"})
+    with (runtime / "calls").open("a", encoding="utf-8") as calls:
+        calls.write("called\n")
+        calls.flush()
+        os.fsync(calls.fileno())
+    if mode == "report":
+        return {"layer": "retrieval", "passed": True}
+    if mode == "hard":
+        os._exit(71)
+    ready.set()
+    threading.Event().wait()
+original_write = module.write_eval_report
+def exit_after_report(report, path):
+    original_write(report, path)
+    os._exit(72)
+with patch("support_backend.eval_workspace.validated_eval_cases_for_split", return_value=[]), \
+     patch("support_backend.eval_workspace.run_retrieval_eval", side_effect=run_eval):
+    if mode == "report":
+        with patch("support_backend.eval_workspace.write_eval_report", side_effect=exit_after_report):
+            ws.run_sync_or_start_job(layer="retrieval", split="dev")
+    else:
+        ws.run_sync_or_start_job(layer="retrieval", split="dev")
+        if not ready.wait(5):
+            raise RuntimeError("worker did not reach checkpoint")
+        sys.exit(0)
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode, expected_code in (("graceful", 0), ("hard", 71)):
+                with self.subTest(mode=mode):
+                    runtime = Path(tmp) / mode
+                    result = subprocess.run(
+                        [sys.executable, "-c", script, str(runtime), mode],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(result.returncode, expected_code, result.stderr)
+                    reopened = EvalWorkspace(
+                        runtime_dir=runtime, corpus_dir=runtime, index_dir=runtime, env_map={},
+                    )
+                    job = reopened.get_running_job()
+                    self.assertTrue(job["interrupted"])
+                    self.assertEqual(job["status"], "failed")
+                    self.assertEqual(job["completed"], 3)
+                    self.assertEqual(job["total_cases"], 10)
+                    checkpoint = (runtime / ".job.json").read_text(encoding="utf-8")
+                    self.assertNotIn("secret-case", checkpoint)
+                    self.assertNotIn("private question", checkpoint)
+                    self.assertNotIn("private/stage", checkpoint)
+                    self.assertEqual((runtime / "calls").read_text(encoding="utf-8").splitlines(), ["called"])
+                    with patch("support_backend.eval_workspace.run_retrieval_eval") as rerun:
+                        self.assertTrue(reopened.get_job_status_snapshot()["job"]["interrupted"])
+                        rerun.assert_not_called()
+
+    def test_report_committed_before_exit_is_not_recovered_as_interrupted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "eval_rt"
+            script = r'''
+import os
+import sys
+import threading
+from pathlib import Path
+from unittest.mock import patch
+from support_backend import eval_workspace as module
+from support_backend.eval_workspace import EvalWorkspace
+runtime = Path(sys.argv[1])
+ws = EvalWorkspace(runtime_dir=runtime, corpus_dir=runtime, index_dir=runtime, env_map={})
+ws.load_cases = lambda: []
+def run_eval(cases, *, on_progress, **kwargs):
+    on_progress({"completed": 10, "total": 10, "passed": 10})
+    return {"layer": "retrieval", "passed": True}
+original_write = module.write_eval_report
+def exit_after_report(report, path):
+    original_write(report, path)
+    os._exit(72)
+original_start = threading.Thread.start
+started_threads = []
+def capture_start(thread):
+    original_start(thread)
+    started_threads.append(thread)
+with patch.object(threading.Thread, "start", capture_start), \
+     patch("support_backend.eval_workspace.validated_eval_cases_for_split", return_value=[]), \
+     patch("support_backend.eval_workspace.run_retrieval_eval", side_effect=run_eval), \
+     patch("support_backend.eval_workspace.write_eval_report", side_effect=exit_after_report):
+    ws.run_sync_or_start_job(layer="retrieval", split="dev")
+    started_threads[0].join()
+'''
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(runtime)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 72, result.stderr)
+            reopened = EvalWorkspace(
+                runtime_dir=runtime, corpus_dir=runtime, index_dir=runtime, env_map={},
+            )
+            self.assertIsNone(reopened.get_running_job())
+            self.assertEqual(len(reopened.list_reports()), 1)
+            self.assertFalse((runtime / ".job.json").exists())
 
     def test_error_redaction_and_thread_start_failure_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
