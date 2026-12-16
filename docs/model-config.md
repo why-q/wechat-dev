@@ -29,7 +29,7 @@
   - 多候选槽位优先切换备用候选。全部候选失败后，对遇到 `429`、`502`、`503` 或 `504` 的候选在锁外退避重试。`Retry-After` 支持秒数和 HTTP 日期，仍受退避上限约束。
   - 单候选槽位遇 `timeout` / 传输异常增加 1 次短退避重试（决策 `0.5s`、对话与向量 `1.0s`）。
 - **精准错误码透出**：全链路保留上游原因码（`DecisionClientError.reason_code`、`KnowledgeError.full_code`、`TriagePlan.*_error_code`），供日志与评测诊断区分真实业务兜底与上游异常。
-  Chat 决策输出无法解析为 JSON 时，候选失败记为 `llm_invalid_json`；JSON 有效但选项无效时，记为 `llm_invalid_decision`。
+  分诊时，漏答或选项不在题目范围内会触发候选回退。SystemOne 分别记录 `missing_answers`、`invalid_choice`。Chat 和 Responses 可以省略置信度，提供时必须是 0 到 1 之间的有限数值（含两端，允许数字字符串）。决策输出无法解析为 JSON 时记录 `llm_invalid_json`，漏答、选项或置信度无效时记录 `llm_invalid_decision`。
 
 ## 3. 安全护栏
 

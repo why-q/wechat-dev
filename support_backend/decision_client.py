@@ -246,8 +246,12 @@ class SystemOneClient:
         if not isinstance(raw_answers, dict):
             raise DecisionClientError("missing_answers")
 
-        answers = {
-            qid: _parse_answer(raw_answers.get(qid))
-            for qid in questions
-        }
+        answers = {}
+        for qid, question in questions.items():
+            if qid not in raw_answers:
+                raise DecisionClientError("missing_answers")
+            answer = _parse_answer(raw_answers[qid])
+            if question.get("type", "choice") == "choice" and answer.choice not in question["criteria"]:
+                raise DecisionClientError("invalid_choice")
+            answers[qid] = answer
         return answers, duration_ms

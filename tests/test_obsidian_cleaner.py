@@ -16,6 +16,7 @@ from support_backend.obsidian_cleaner import (
     clean_obsidian_clipper_markdown,
     clean_obsidian_path,
     main as cli_main,
+    safe_obsidian_output_filename,
 )
 from support_backend.policies import SYSTEM_POLICY_MAP, write_policy_file
 
@@ -61,6 +62,38 @@ tags:
         self.assertNotIn("Nov 12, 2026", body)
         self.assertNotIn("![Image]", body)
         self.assertTrue(body.startswith("# 图书馆开放24小时阅览区\n\n期末考试复习期间"))
+
+    def test_publication_date_calendar(self):
+        cases = (
+            ("正文。\n2024年2月29日", "2024-02-29"),
+            ("正文。\n2025年2月29日", ""),
+            ("正文。\n2026年13月99日", ""),
+            ("正文。\n2026年0月12日", ""),
+            ("正文。\n2026年1月0日", ""),
+            ("正文。\n2026年4月31日", ""),
+            ("正文。\n2024年2月29日\n2025年2月29日", "2024-02-29"),
+            ("作者 *Feb 29, 2024*\n\n正文。", "2024-02-29"),
+            ("作者 *Feb 29, 2025*\n\n正文。", ""),
+            ("作者 *2024/2/29*\n\n正文。", "2024-02-29"),
+            ("作者 *2025/2/29*\n\n正文。", ""),
+            ('---\npublished: "2024-02-29"\n---\n正文。\n2024年3月1日', "2024-02-29"),
+            ('---\npublished: "2025-02-29"\n---\n正文。', ""),
+            ("---\npublished: 2025-02-29\n---\n正文。\n2024年2月29日", "2024-02-29"),
+            (
+                '---\ncreated: "2024-02-29T13:00:00+08:00"\n---\n正文。',
+                "2024-02-29T13:00:00+08:00",
+            ),
+            ("---\npublished: !!timestamp 2025-02\ncreated: 2024-02-29\n---\n正文。", "2024-02-29"),
+            ('---\ncreated: "2025-02-29"\n---\n正文。', ""),
+            ("---\ncreated: 2024-02-29\n---\n正文。\n2025年2月29日", "2024-02-29"),
+            ("---\ncreated: 2025-02-29\n---\n正文。", ""),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                res = clean_obsidian_clipper_markdown(raw)
+                fm, _ = _split_fm(res.markdown_text)
+                prefix = safe_obsidian_output_filename(res).partition("_")[0]
+                self.assertEqual((fm["published"], prefix), (expected, expected[:10] or "undated"))
 
     def test_cleans_step_headers_escaped_email_credits_and_read_more(self):
         raw = """---

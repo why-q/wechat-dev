@@ -148,6 +148,19 @@ class _NoAliasSafeLoader(yaml.SafeLoader):
             raise yaml.YAMLError("YAML aliases are not allowed in frontmatter")
         return super().compose_node(parent, index)
 
+    def construct_yaml_timestamp(self, node: yaml.Node) -> date | str:
+        if isinstance(node, yaml.ScalarNode) and not self.timestamp_regexp.match(node.value):
+            return node.value
+        try:
+            return super().construct_yaml_timestamp(node)
+        except ValueError:
+            return self.construct_scalar(node)
+
+
+_NoAliasSafeLoader.add_constructor(
+    "tag:yaml.org,2002:timestamp", _NoAliasSafeLoader.construct_yaml_timestamp
+)
+
 
 def _stringify_yaml_scalar(
     value: object,
@@ -172,8 +185,23 @@ def _stringify_yaml_scalar(
     return " ".join(_ZERO_WIDTH_RE.sub("", str(value)).replace("\xa0", " ").split()).strip()
 
 
+def _parse_cn_date(raw: str) -> str:
+    match = _CN_DATE_RE.fullmatch(raw)
+    if not match:
+        return ""
+    year, month, day = map(int, match.groups())
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError:
+        return ""
+
+
 def _parse_en_or_iso_date(raw: str) -> str:
     cleaned = raw.strip()
+    try:
+        return datetime.fromisoformat(cleaned).date().isoformat()
+    except ValueError:
+        pass
     for fmt in (
         "%b %d, %Y, %I:%M %p",
         "%B %d, %Y, %I:%M %p",
@@ -189,6 +217,18 @@ def _parse_en_or_iso_date(raw: str) -> str:
             return datetime.strptime(cleaned, fmt).date().isoformat()
         except ValueError:
             continue
+    return ""
+
+
+def _parse_frontmatter_date(value: object) -> str:
+    if isinstance(value, date):
+        return _stringify_yaml_scalar(value)
+    if isinstance(value, str):
+        text = _stringify_yaml_scalar(value)
+        if text:
+            parsed = _parse_cn_date(text) or _parse_en_or_iso_date(text)
+            # Keep valid ISO timestamps stable for existing archive fingerprints.
+            return text if parsed and text.startswith(parsed) else parsed
     return ""
 
 
@@ -285,8 +325,8 @@ def clean_obsidian_clipper_markdown(
     title = _stringify_yaml_scalar(fm.get("title")) or _stringify_yaml_scalar(fallback_title)
     source = _normalize_article_url(fm.get("source"))
     author = _stringify_yaml_scalar(fm.get("author"))
-    published = _stringify_yaml_scalar(fm.get("published"))
-    created = _stringify_yaml_scalar(fm.get("created"))
+    published = _parse_frontmatter_date(fm.get("published"))
+    created = _parse_frontmatter_date(fm.get("created"))
     description = _stringify_yaml_scalar(fm.get("description"))
 
     text = raw_body.replace("\r\n", "\n").replace("\r", "\n")
@@ -388,9 +428,8 @@ def clean_obsidian_clipper_markdown(
     if not published:
         tail_non_empty = [line.strip() for line in cleaned_lines if line.strip()][-4:]
         for tail_line in reversed(tail_non_empty):
-            m = _CN_DATE_RE.match(tail_line)
-            if m:
-                published = f"{int(m.group('y')):04d}-{int(m.group('m')):02d}-{int(m.group('d')):02d}"
+            published = _parse_cn_date(tail_line)
+            if published:
                 break
 
     # Detect template-wide bold

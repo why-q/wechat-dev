@@ -606,18 +606,13 @@ def _parse_chat_decision_json(
             raw_c = entry.get("choice") or entry.get("answer") or entry.get("label")
             if isinstance(raw_c, str):
                 choice_val = raw_c.strip()
-            raw_conf = entry.get("confidence")
-            if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
-                parsed_conf = float(raw_conf)
-                if math.isfinite(parsed_conf):
-                    conf_val = max(0.0, min(1.0, parsed_conf))
-            elif isinstance(raw_conf, str) and raw_conf.strip():
-                try:
-                    parsed_conf = float(raw_conf.strip())
-                except ValueError:
-                    parsed_conf = math.nan
-                if math.isfinite(parsed_conf):
-                    conf_val = max(0.0, min(1.0, parsed_conf))
+            if "confidence" in entry:
+                raw_conf = entry["confidence"]
+                if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float, str)):
+                    raise ValueError(f"invalid confidence for {qid}")
+                conf_val = float(raw_conf)
+                if not 0.0 <= conf_val <= 1.0:
+                    raise ValueError(f"invalid confidence for {qid}")
         if allowed and choice_val not in allowed:
             raise ValueError(f"invalid choice for {qid}: {choice_val!r}")
         answers[qid] = DecisionAnswer(choice=choice_val, confidence=conf_val, protocol=protocol)

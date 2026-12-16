@@ -620,6 +620,13 @@ class TestUnifiedModelRouter(unittest.TestCase):
                         self.assertEqual(answers["route"].confidence, expected)
                 chat.assert_not_called()
 
+                for raw_answers in ({}, {"route": None}, {"route": "other"}, {"route": {"label": "other"}}):
+                    with self.subTest(answers=raw_answers):
+                        body.return_value = json.dumps({"answers": raw_answers}).encode()
+                        answers, _ = router.evaluate_decision(state={}, questions=questions)
+                        self.assertEqual(answers["route"].choice, "public_qa")
+                        self.assertEqual(answers["route"].protocol, "openai_chat")
+
                 for bad in (-0.1, 2, 10**400, float("nan"), float("inf"), True, "0.9", "bad"):
                     with self.subTest(bad=bad):
                         route = {"choice": "unknown", "confidence": bad}
@@ -655,6 +662,16 @@ class TestUnifiedModelRouter(unittest.TestCase):
             self.assertIn("reason=llm_invalid_json", report)
             self.assertNotIn(malformed_output, report)
 
+            for bad in (-0.1, 1.5, 10**400, True, None, [], "", "bad", "NaN", "inf"):
+                with self.subTest(confidence=bad):
+                    malformed_output = json.dumps({"route": {"choice": "public_qa", "confidence": bad}})
+                    with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+                        answers, _ = router.evaluate_decision(state={}, questions=questions)
+                    self.assertIn("reason=llm_invalid_decision", "\n".join(logs.output))
+                    self.assertEqual(answers["route"].choice, "public_qa")
+                    self.assertIsNone(answers["route"].confidence)
+
+            malformed_output = "private model output with no JSON"
             backup_output = "private backup output without JSON"
             with self.assertRaises(DecisionClientError) as ctx:
                 router.evaluate_decision(state={}, questions=questions)
@@ -804,15 +821,15 @@ class TestUnifiedModelRouter(unittest.TestCase):
         parsed = _parse_chat_decision_json(
             {
                 "r1": {"choice": "yes", "confidence": "0.87"},
-                "r2": {"choice": "no", "confidence": float("nan")},
-                "r3": {"choice": "yes", "confidence": "inf"},
-                "r4": {"choice": "no", "confidence": 1.5},
+                "r2": {"choice": "no"},
+                "r3": {"choice": "yes", "confidence": 0},
+                "r4": {"choice": "no", "confidence": 1},
             },
             questions,
         )
         self.assertAlmostEqual(parsed["r1"].confidence or 0.0, 0.87)
         self.assertIsNone(parsed["r2"].confidence)
-        self.assertIsNone(parsed["r3"].confidence)
+        self.assertEqual(parsed["r3"].confidence, 0.0)
         self.assertEqual(parsed["r4"].confidence, 1.0)
 
         # is_slot_ready enforces protocol compatibility per slot
