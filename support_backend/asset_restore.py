@@ -263,7 +263,13 @@ def pending_corpus_index_mutation(db_path: Path) -> str | None:
     except FileNotFoundError:
         return None
     with _lock_corpus_rebuild_request(db_path):
-        request = _read_corpus_index_mutation(db_path)
+        try:
+            request = _read_corpus_index_mutation(db_path)
+        except OSError:
+            request = uuid.uuid4().hex
+            path = _corpus_index_mutation_path(db_path)
+            atomic_write_text(path, f"{request}\n", mode=0o600, dir_mode=0o700)
+            fsync_asset_directory(path.parent)
         if request is not None and request.startswith("!"):
             request = uuid.uuid4().hex
             path = _corpus_index_mutation_path(db_path)

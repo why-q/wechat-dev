@@ -592,13 +592,16 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
         self.assertEqual(manifest["articles"]["freepublish:pub-prom:0"]["state"], "promoted")
         self.assertEqual(self.store.list_articles()["total_count"], 0)
 
-        # Re-syncing (even with updated upstream content) must NOT resurrect either article.
+        # Deleted articles stay suppressed; promoted articles accept changed upstream versions.
         batch["items"][0]["content"]["news_item"][0]["content"] = "<p>上游更新后的正文一</p>"
         batch["items"][1]["content"]["news_item"][0]["content"] = "<p>上游更新后的正文二</p>"
         resync = self.store.ingest_payload(batch)
-        self.assertEqual((resync.created, resync.updated, resync.unchanged, resync.skipped), (0, 0, 0, 2))
-        self.assertEqual(resync.total_stored, 0)
-        self.assertEqual(list(self.articles_dir.glob("*.md")), [])
+        self.assertEqual((resync.created, resync.updated, resync.unchanged, resync.skipped), (0, 1, 0, 1))
+        self.assertEqual(resync.total_stored, 1)
+        self.assertEqual(len(list(self.articles_dir.glob("*.md"))), 1)
+        self.assertIn("上游更新后的正文二", next(self.articles_dir.glob("*.md")).read_text(encoding="utf-8"))
+        manifest = self.store.load_manifest()
+        self.assertEqual(manifest["freepublish:pub-prom:0"]["state"], "staged")
 
     def test_edited_article_is_preserved_on_resync_even_when_upstream_changes(self):
         batch = {

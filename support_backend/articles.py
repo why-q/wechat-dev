@@ -1060,14 +1060,14 @@ class ArticleArchiveStore:
                 existing = manifest.get(raw_article.doc_key)
                 if existing is not None:
                     existing_state = str(existing.get("state") or MANIFEST_STATE_STAGED).strip().lower()
-                    if existing_state in _TOMBSTONE_STATES:
+                    if existing_state == MANIFEST_STATE_DELETED:
                         skipped += 1
                         processed.append(
                             {
                                 "doc_key": raw_article.doc_key,
                                 "title": raw_article.title or str(existing.get("title") or ""),
                                 "filename": str(existing.get("filename") or ""),
-                                "status": f"skipped_{existing_state}",
+                                "status": "skipped_deleted",
                             }
                         )
                         continue
@@ -1092,6 +1092,22 @@ class ArticleArchiveStore:
                 )
                 filename = safe_article_filename(cleaned)
                 target_path = self.root_dir / filename
+
+                if (
+                    existing is not None
+                    and str(existing.get("state") or "").strip().lower() == MANIFEST_STATE_PROMOTED
+                    and existing.get("content_sha256") == cleaned.content_sha256
+                ):
+                    skipped += 1
+                    processed.append(
+                        {
+                            "doc_key": cleaned.doc_key,
+                            "title": cleaned.title,
+                            "filename": str(existing.get("filename") or filename),
+                            "status": "skipped_promoted",
+                        }
+                    )
+                    continue
 
                 if (
                     existing is not None
@@ -1120,6 +1136,7 @@ class ArticleArchiveStore:
                     if backup_path is not None:
                         _remove_archive_file(backup_path)
                     raise
+
                 if backup_path is None:
                     rollback.callback(_remove_archive_file, target_path)
                 else:

@@ -780,12 +780,19 @@ class RagPromotionManager:
                         promoted_from=clean_name,
                     )
                     dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    with _lock_corpus_writes(
-                        dest_path.parent.resolve(),
-                        db_path=self.db_path,
-                        index_mutation=clean_target == "tier2",
-                    ):
-                        _atomic_create_new_text(dest_path, rendered, mode=0o600, dir_mode=0o700)
+                    with archive_store.locked():
+                        current_file = self._validate_staged_file(clean_name)
+                        if current_file is None or markdown_edit_revision(
+                            current_file.read_text(encoding="utf-8")
+                        ) != markdown_edit_revision(raw_text):
+                            errors.append(f"暂存文件已更新，保留新版待分流：{clean_name}")
+                            continue
+                        with _lock_corpus_writes(
+                            dest_path.parent.resolve(),
+                            db_path=self.db_path,
+                            index_mutation=clean_target == "tier2",
+                        ):
+                            _atomic_create_new_text(dest_path, rendered, mode=0o600, dir_mode=0o700)
                 except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
                     errors.append(f"写入目标目录失败：{clean_name}（{type(exc).__name__}）")
                     continue

@@ -1749,6 +1749,18 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertIsNone(snapshot_message)
         self.assertEqual(greeting.read_bytes(), asset_before_restore)
 
+    def test_history_backup_rejects_excess_asset_file_count(self) -> None:
+        from support_backend import dashboard
+
+        with patch.object(dashboard, "_MAX_BACKUP_ASSET_FILES", 1):
+            (self.dynamic_corpus_dir / "0. backup-limit-a.md").write_text("a", encoding="utf-8")
+            (self.dynamic_corpus_dir / "9. backup-limit-b.md").write_text("b", encoding="utf-8")
+            response = self.client.https_request(
+                "POST", "/dashboard/admin/history/backup", body=b"include_assets=yes",
+                headers=self.admin_post_headers,
+            )
+        self.assertEqual(response.status_code, 413)
+
     def test_history_backup_rejects_unrestorable_sizes(self) -> None:
         for setting in ("MAX_BACKUP_SQLITE_BYTES", "_MAX_BACKUP_UPLOAD_BYTES",
                         "MAX_UPLOAD_FILE_BYTES", "_MAX_BACKUP_ASSETS_TOTAL_BYTES"):

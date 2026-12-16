@@ -399,6 +399,18 @@ class RagPromotionPipelineTests(unittest.TestCase):
             self.assertFalse(marker.exists())
             restarted_manager.wait_for_idle(timeout=5.0)
 
+    def test_invalid_corpus_index_mutation_marker_is_replaced_for_recovery(self):
+        from support_backend.asset_restore import pending_corpus_index_mutation
+
+        self.manager.db_path = self.store.db_path
+        marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")
+        marker.symlink_to(self.staged_dir / "missing-marker-target")
+        request = pending_corpus_index_mutation(self.store.db_path)
+        self.assertIsNotNone(request)
+        self.assertEqual(len(request or ""), 32)
+        self.assertFalse(marker.is_symlink())
+        self.assertEqual(marker.read_text(encoding="ascii").strip(), request)
+
     def test_background_corpus_changes_do_not_create_index_request(self):
         self.manager.db_path = self.store.db_path
         marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")
@@ -570,8 +582,9 @@ class RagPromotionPipelineTests(unittest.TestCase):
 
         self.assertFalse(worker.is_alive())
         self.assertEqual(failures, [])
-        self.assertEqual(outcomes[0].promoted_count, 1)
+        self.assertEqual(outcomes[0].promoted_count, 0)
         self.assertIn("v2新版内容", (self.staged_dir / filename).read_text(encoding="utf-8"))
+        self.assertFalse(list(self.dynamic_corpus_dir.glob("0.*.md")))
         self.assertEqual(archive.load_manifest()["freepublish:promotion-sync-race:0"]["state"], "staged")
 
     def test_promotion_preserves_old_target_and_publishes_new_body_version(self):

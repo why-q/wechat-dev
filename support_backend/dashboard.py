@@ -336,6 +336,7 @@ _MAX_REPLY_UTF8_BYTES = 1800
 _MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024
 _MAX_BACKUP_MEDIA_TOTAL_BYTES = _MAX_BACKUP_UPLOAD_BYTES
 _MAX_BACKUP_ASSETS_TOTAL_BYTES = 16 * 1024 * 1024
+_MAX_BACKUP_ASSET_FILES = 10_000
 _BACKUP_MULTIPART_HEADROOM_BYTES = 16 * 1024
 _BACKUP_ZIP_MANIFEST_RESERVE_BYTES = 4 * 1024
 _MAX_REPLY_IMAGES = 5
@@ -3785,9 +3786,11 @@ def _collect_backup_asset_entries(
         for source in sources:
             if source is None or not source.is_dir():
                 continue
-            for path in sorted(source.iterdir()):
+            for path in source.iterdir():
                 if (not path.name.startswith(".") and not path.is_symlink() and path.is_file()
                         and _is_backup_asset_file(cat, path.name)):
+                    if len(entries) >= _MAX_BACKUP_ASSET_FILES:
+                        raise ValueError("backup_too_large")
                     entries[f"assets/{cat}/{path.name}"] = path
         if len(entries) == before and directory is not None and directory.is_dir():
             empty_categories.append(cat)
@@ -4070,6 +4073,8 @@ def _extract_backup_upload(
                         raise ValueError("unsafe_assets_zip_path")
                     if rel_key in asset_infos:
                         raise ValueError("duplicate_assets_zip_entry")
+                    if len(asset_infos) >= _MAX_BACKUP_ASSET_FILES:
+                        raise ValueError("backup_too_large")
                     asset_infos[rel_key] = info
                 elif "/" not in name and "\\" not in name and name.lower().endswith((".sqlite", ".db")):
                     flat_sqlites.append(info)
