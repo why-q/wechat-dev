@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import json
 from typing import Final
 
 from .filters import is_wechat_unsupported_placeholder
@@ -54,7 +55,7 @@ NOTIFICATION_LEVELS: Final[tuple[tuple[int, str, str, str], ...]] = (
         NOTIFICATION_LEVEL_MANUAL,
         "L2 人工",
         "需人工",
-        "需人工（默认）：仅在智能客服未能解答、需人工跟进、读者追问、紧急事项或服务异常时提醒",
+        "需人工（默认）会提醒待人工处理的消息、读者追问、紧急求助和服务异常。公告和馆员反馈动态也会提醒。",
     ),
     (
         NOTIFICATION_LEVEL_EMERGENCY,
@@ -99,8 +100,10 @@ def should_notify_for_level(*, level: object, item_kind: str, reason_code: str =
     lv = normalize_notification_level(level)
     kind = (item_kind or "").strip().lower()
     reason = (reason_code or "").strip().lower()
-    if kind in ("monitor_alert", "announcement", "staff_feedback"):
+    if kind == "monitor_alert":
         return True
+    if kind in ("announcement", "staff_feedback"):
+        return lv != NOTIFICATION_LEVEL_EMERGENCY
     if kind == "manual_reply":
         if lv == NOTIFICATION_LEVEL_EMERGENCY:
             return reason == "emergency"
@@ -530,8 +533,7 @@ NOTICE_TOAST_SCRIPT: Final[str] = (
     "if(!res.ok){return res.text().then(function(t){throw new Error('HTTP '+res.status+(t?('：'+String(t).trim().slice(0,120)):''));},function(){throw new Error('HTTP '+res.status);});}"
     "var fname=parseDispositionName(res.headers&&res.headers.get?res.headers.get('content-disposition'):'');"
     "var rawOmitted=String((res.headers&&res.headers.get?res.headers.get('x-backup-media-truncated'):'')||'').trim();"
-    "var omitted=/^\\d+$/.test(rawOmitted)?parseInt(rawOmitted,10):0;"
-    "if(!isFinite(omitted))omitted=0;"
+    "var omitted=/^\\d+$/.test(rawOmitted)?Number(rawOmitted):NaN;"
     "return res.blob().then(function(blob){return {blob:blob,fname:fname,omitted:omitted};});"
     "}).then(function(pack){"
     "form.removeAttribute('data-feedback-submitting');"
@@ -543,7 +545,9 @@ NOTICE_TOAST_SCRIPT: Final[str] = (
     "if(typeof a.click==='function')a.click();"
     "if(a.parentNode)a.parentNode.removeChild(a);"
     "setTimeout(function(){try{window.URL.revokeObjectURL(url);}catch(e){}},5000);"
-    "if(pack.omitted>0){"
+    "if(!Number.isSafeInteger(pack.omitted)){"
+    "enqueueResult('warn','备份已下载，图片完整性待核对','无法确认备份文件（'+pack.fname+'）中是否缺少图片。清空历史前，请核对压缩包内的 backup-manifest.json 和图片文件。',[]);"
+    "}else if(pack.omitted>0){"
     "enqueueResult('warn','备份已下载（部分图片已略过）','备份文件（'+pack.fname+'）中有 '+pack.omitted+' 张图片未打包，可能因超过 64 MB 上限、文件不可读或备份期间历史发生变更。清空历史前请核对并另行留存。',[]);"
     "}else{"
     "enqueueResult('success','备份已打包并开始下载','备份文件（'+pack.fname+'）已生成，浏览器已自动开始下载。',[]);"
@@ -611,6 +615,16 @@ NOTICE_TOAST_SCRIPT_SHA256: Final[str] = base64.b64encode(
 ).decode("ascii")
 
 
+_NOTIFICATION_LEVEL_META: Final[str] = json.dumps(
+    {str(level): {"short": short, "name": name, "desc": desc} for level, short, name, desc in NOTIFICATION_LEVELS},
+    ensure_ascii=False,
+)
+_NOTIFICATION_LEVELS_BY_KIND: Final[str] = json.dumps({
+    kind: [str(level) for level, *_ in NOTIFICATION_LEVELS if should_notify_for_level(level=level, item_kind=kind)]
+    for kind in ("announcement", "staff_feedback")
+})
+
+
 NOTIFICATION_SCRIPT: Final[str] = (
     "(function(){"
     "var bar=document.getElementById('dashboard-notif-bar');"
@@ -633,11 +647,8 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var INB_CURSOR_KEY='library_dashboard_notif_inbound_cursor_v1'+scopeSuffix;"
     "var ANN_CURSOR_KEY='library_dashboard_notif_announcement_cursor_v1'+scopeSuffix;"
     "var STAFF_FB_CURSOR_KEY='library_dashboard_staff_fb_cursor_v1'+scopeSuffix;"
-    "var LEVEL_META={"
-    "'1':{short:'L1 全部',name:'全部消息',desc:'全部消息：有读者发来新消息时立即提醒（含自动回复、人工工单、紧急求助与服务异常）'},"
-    "'2':{short:'L2 人工',name:'需人工',desc:'需人工（默认）：仅在智能客服未能解答、需人工跟进、读者追问、紧急事项或服务异常时提醒'},"
-    "'3':{short:'L3 紧急',name:'仅紧急',desc:'仅紧急：仅在紧急求助私信或系统服务异常时提醒'}"
-    "};"
+    f"var notificationLevelsByKind={_NOTIFICATION_LEVELS_BY_KIND};"
+    f"var LEVEL_META={_NOTIFICATION_LEVEL_META};"
     "var baseTitle=document.title;"
     "var pollTimer=null;"
     "var lastPollAt=0;"
@@ -940,17 +951,19 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "}"
     "}"
     """
-    function checkMyFeedback(d){
+    function checkMyFeedback(d,canNotify){
       const revision=d.staff_feedback_revision;
       if(!Number.isSafeInteger(revision))return;
       const unread=d.staff_feedback_unread_reply_count>0;
       const last=readIntCursor(feedbackKey);
       if(unread && revision>0 && (last===null || revision>last) && feedbackRevision!==revision){
         writeStore(feedbackKey,revision);
-        const title='问题反馈有更新',body='管理员已回复或更新处理状态，请查看我的反馈记录。';
-        const target='/dashboard/staff-feedback';
-        fireNativeNotification(title,body,{tag:feedbackKey,targetUrl:target});
-        showToast({kind:'inbound',badgeText:'问题反馈',title:title,body:body,targetUrl:target,linkText:'查看反馈 →'});
+        if(canNotify){
+          const title='问题反馈有更新',body='管理员已回复或更新处理状态，请查看我的反馈记录。';
+          const target='/dashboard/staff-feedback';
+          fireNativeNotification(title,body,{tag:feedbackKey,targetUrl:target});
+          showToast({kind:'inbound',badgeText:'问题反馈',title:title,body:body,targetUrl:target,linkText:'查看反馈 →'});
+        }
       }
       const panel=document.querySelector('.sfb-list-panel');
       if(!panel || (feedbackRevision===null && !unread)){
@@ -1255,7 +1268,7 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "annHadFresh=true;"
     "var lastFreshAnn=freshAnns[freshAnns.length-1];"
     "if(lastFreshAnn){annLatestTitle=String(lastFreshAnn.title||'');annLatestId=lastFreshAnn.announcement_id||null;}"
-    "notifyAnnouncements(freshAnns);"
+    "if(notificationLevelsByKind.announcement.includes(curLevel)){notifyAnnouncements(freshAnns);}"
     "}"
     "}"
     "}"
@@ -1269,11 +1282,12 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "if(annLatestId===null&&d.announcement_latest_id!==undefined&&d.announcement_latest_id!==null){annLatestId=d.announcement_latest_id;}"
     "try{window.dispatchEvent(new CustomEvent('dashboard:announcement-state',{detail:{unreadCount:unreadCnt,totalCount:totCnt,latestSeq:latSeq,hasNew:annHadFresh,latestTitle:annLatestTitle,latestId:annLatestId}}));}catch(e){}"
     "}"
+    "var canNotifyStaffFeedback=notificationLevelsByKind.staff_feedback.includes(curLevel);"
     "if(typeof d.staff_feedback_open_count==='number'||typeof d.staff_feedback_open_count==='string'){"
     "updateStaffFeedbackBadge(d.staff_feedback_open_count);"
     "}else if(typeof d.staff_feedback_unread_reply_count==='number'||typeof d.staff_feedback_unread_reply_count==='string'){"
     "updateStaffFeedbackBadge(d.staff_feedback_unread_reply_count);"
-    "checkMyFeedback(d);"
+    "checkMyFeedback(d,canNotifyStaffFeedback);"
     "}"
     "if(typeof d.staff_feedback_latest_id==='number'||typeof d.staff_feedback_latest_id==='string'){"
     "var latestFb=parseInt(d.staff_feedback_latest_id,10);"
@@ -1296,7 +1310,10 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var maxFb=fbTruncated?maxFbItem:(latestFb>maxFbItem?latestFb:maxFbItem);"
     "staffFbCursor=maxFb;"
     "writeStore(STAFF_FB_CURSOR_KEY,staffFbCursor);"
-    "if(freshFb.length){hasNewActivity=true;notifyStaffFeedbackItems(freshFb);}"
+    "if(freshFb.length){"
+    "hasNewActivity=true;"
+    "if(canNotifyStaffFeedback){notifyStaffFeedbackItems(freshFb);}"
+    "}"
     "}"
     "}"
     "}"

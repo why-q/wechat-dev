@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -754,6 +756,36 @@ class ExportEvalCandidatesTests(unittest.TestCase):
         parsed = json.loads(buf.getvalue())
         self.assertEqual(parsed["exported_count"], 0)
         self.assertEqual(stat.S_IMODE(out_cli.stat().st_mode), 0o600)
+
+    def test_invalid_cli_leaves_output_unchanged(self) -> None:
+        db_path = self._create_full_db()
+        missing_db = self.tmp_dir / "missing.db"
+        existing_out = self.tmp_dir / "existing.jsonl"
+        missing_out = self.tmp_dir / "missing.jsonl"
+        original = b'{"question":"keep this"}\n'
+        existing_out.write_bytes(original)
+
+        for entry in (("support_backend", "export-eval-candidates"), ("support_backend.eval_export",)):
+            for db, options, diagnostic in (
+                (db_path, ("--days", "0"), "days must be positive"),
+                (db_path, ("--limit", "0"), "limit must be positive"),
+                (missing_db, (), f"SQLite database not found: {missing_db}"),
+            ):
+                for out in (existing_out, missing_out):
+                    with self.subTest(entry=entry, db=db, options=options, out=out):
+                        result = subprocess.run(
+                            [sys.executable, "-B", "-m", *entry, "--db", str(db), "--out", str(out), *options],
+                            cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                        )
+                        self.assertEqual(existing_out.read_bytes(), original)
+                        self.assertFalse(missing_out.exists())
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn(f"error: {diagnostic}", result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertEqual(result.stdout, "")
 
     def test_min_confidence_range_validation(self) -> None:
         db_path = self._create_full_db()

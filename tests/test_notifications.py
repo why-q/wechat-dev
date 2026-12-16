@@ -1731,22 +1731,24 @@ function flushDownload() {
     submittingCleared: backupForm.getAttribute('data-feedback-submitting') === null,
   };
 
-  // 4c) Invalid X-Backup-Media-Truncated -> safely falls back to success modal
-  nextFetchResponse = {
-    ok: true,
-    status: 200,
-    headers: makeHeaders({
-      'Content-Disposition': 'attachment; filename="backup-invalid-hdr.zip"',
-      'X-Backup-Media-Truncated': '-2',
-    }),
-    blob: () => Promise.resolve({ size: 64 }),
-  };
-  dispatchWin('submit', { target: backupForm });
-  await flushDownload();
-  const afterDlInvalidHdr = {
-    title: head.children[1].children[0].textContent,
-    className: dlg.className,
-  };
+  // 4c) Unknown counts still allow downloads, but must not imply all images were saved.
+  const afterDlInvalidHdr = [];
+  for (const value of [null, '-2', '3x', '9007199254740993']) {
+    const fields = {'Content-Disposition': 'attachment; filename="backup-invalid-hdr.zip"'};
+    if (value !== null) fields['X-Backup-Media-Truncated'] = value;
+    nextFetchResponse = {
+      ok: true, status: 200, headers: makeHeaders(fields),
+      blob: () => Promise.resolve({ size: 64 }),
+    };
+    const before = downloaded.length;
+    dispatchWin('submit', { target: backupForm });
+    await flushDownload();
+    afterDlInvalidHdr.push({
+      value, downloaded: downloaded.slice(before),
+      message: dBody.children[0].textContent,
+      className: dlg.className,
+    });
+  }
 
   // 5) Public API: loading -> error transition
   window.__dashboardFeedback.showLoading('正在发送微信回复', '请稍候');
@@ -1824,8 +1826,14 @@ function flushDownload() {
         self.assertIn("历史发生变更", warning)
         self.assertIn("清空历史前", warning)
         self.assertTrue(out["afterDlTruncated"]["submittingCleared"])
-        self.assertEqual(out["afterDlInvalidHdr"]["title"], "备份已打包并开始下载")
-        self.assertEqual(out["afterDlInvalidHdr"]["className"], "feedback-dialog feedback-dialog--success")
+        self.assertEqual(len(out["afterDlInvalidHdr"]), 4)
+        for result in out["afterDlInvalidHdr"]:
+            with self.subTest(header=result["value"]):
+                self.assertEqual([f["download"] for f in result["downloaded"]], ["backup-invalid-hdr.zip"])
+                self.assertEqual(result["className"], "feedback-dialog feedback-dialog--warn")
+                self.assertIn("无法确认", result["message"])
+                self.assertIn("backup-manifest.json", result["message"])
+                self.assertIn("清空历史前", result["message"])
         self.assertTrue(out["apiLoadingBusy"])
         self.assertEqual(out["apiErrorRole"], "alertdialog")
         self.assertEqual(out["apiErrorMsg"], "微信接口返回超时")
@@ -2438,6 +2446,87 @@ function runMonScenario(initialMon, responses, onFetch) {
             [(it["service_key"], it["error_code"]) for it in r5["items"]],
             [("decision_api", "uncovered_again")],
         )
+
+    def test_l3_silences_announcements_and_staff_feedback_without_hiding_unread(self):
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to execute NOTIFICATION_SCRIPT level tests")
+        harness = r"""
+const vm = require('node:vm');
+const script = require('node:fs').readFileSync(0, 'utf8');
+const levelKey = 'library_dashboard_notif_level_v1';
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const element = () => ({
+  children: [], getAttribute() { return null; }, setAttribute() {}, addEventListener() {},
+  appendChild(child) { this.children.push(child); },
+});
+
+async function poll(level, admin) {
+  const storage = new Map([
+    [levelKey, level],
+    ['library_dashboard_notif_announcement_cursor_v1', '1'],
+    ['library_dashboard_staff_fb_cursor_v1', '1'],
+  ]);
+  const bar = element(), toasts = element(), badge = element();
+  const notifications = [], unread = [];
+  const payload = admin ? {
+    announcement_latest_seq: 2, announcement_unread_count: 1, announcement_total_count: 2,
+    announcement_items: [{ announcement_id: 2, publish_seq: 2, title: '合成公告', is_pinned: true }],
+    staff_feedback_latest_id: 2, staff_feedback_open_count: 2,
+    staff_feedback_items: [{ feedback_id: 2, category: 'bug', title: '合成反馈' }],
+  } : { staff_feedback_revision: 2, staff_feedback_unread_reply_count: 3 };
+  const Notification = function(title, opts) { notifications.push(opts.tag); };
+  Notification.permission = 'granted';
+  let nextPoll;
+  vm.runInNewContext(script, {
+    window: {
+      Notification,
+      localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) },
+      addEventListener() {},
+      dispatchEvent(ev) { if (ev.type === 'dashboard:announcement-state') unread.push(ev.detail); },
+    },
+    document: {
+      getElementById: id => ({ 'dashboard-notif-bar': bar, 'dashboard-notif-toasts': toasts })[id],
+      querySelector: sel => sel === '[data-notif-staff-feedback-badge]' ? badge : null,
+      addEventListener() {}, createElement: element,
+    },
+    fetch: async () => ({ ok: true, json: async () => payload }),
+    setTimeout(fn, delay) { if (delay === 5000) nextPoll = fn; },
+    clearTimeout() {},
+    CustomEvent: function(type, opts) { this.type = type; this.detail = opts?.detail; },
+  });
+  await flush();
+  storage.set(levelKey, '2');
+  nextPoll();
+  await flush();
+  return { notifications, unread, badge: badge.textContent, toasts: toasts.children.length };
+}
+
+(async () => {
+  const results = {};
+  for (const level of ['1', '2', '3']) {
+    results[level] = [await poll(level, true), await poll(level, false)];
+  }
+  console.log(JSON.stringify(results));
+})();
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness], input=NOTIFICATION_SCRIPT, text=True,
+            capture_output=True, check=True, timeout=10,
+        )
+        for level, (admin, staff) in json.loads(proc.stdout).items():
+            with self.subTest(level=level):
+                enabled = level != "3"
+                for kind in ("announcement", "staff_feedback"):
+                    self.assertEqual(should_notify_for_level(level=level, item_kind=kind), enabled)
+                self.assertEqual(admin["notifications"], ["library-announcement-2-2", "library-staff-fb-2"] if enabled else [])
+                self.assertEqual(staff["notifications"], ["library_feedback_update_null"] if enabled else [])
+                self.assertEqual((admin["toasts"], staff["toasts"]), (2, 1) if enabled else (0, 0))
+                self.assertEqual((admin["badge"], staff["badge"]), ("2", "3"))
+                self.assertEqual([state["unreadCount"] for state in admin["unread"]], [1, 1])
+                self.assertEqual([state["hasNew"] for state in admin["unread"]], [True, False])
 
     def test_notification_client_js_levels_filtering_dedup_and_switching(self) -> None:
         import shutil

@@ -746,13 +746,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Include triage_runs with decision_confidence below this threshold (0–1, default: 0.75)",
     )
     args = parser.parse_args(argv)
-    summary = export_eval_candidates(
-        db_path=Path(args.db),
-        out_path=Path(args.out),
-        days=args.days,
-        limit=args.limit,
-        min_confidence_threshold=args.min_confidence,
-    )
+    try:
+        summary = export_eval_candidates(
+            db_path=Path(args.db),
+            out_path=Path(args.out),
+            days=args.days,
+            limit=args.limit,
+            min_confidence_threshold=args.min_confidence,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        parser.error(str(exc))
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
