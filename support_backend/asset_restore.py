@@ -249,6 +249,16 @@ def acknowledge_corpus_index_rebuild(db_path: Path, generation: int) -> bool:
         return True
 
 
+def _quarantine_invalid_marker(path: Path) -> None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    quarantine = path.with_name(f"{path.name}.invalid-{uuid.uuid4().hex}")
+    path.rename(quarantine)
+    fsync_asset_directory(path.parent)
+
+
 def _read_corpus_index_mutation(db_path: Path) -> str | None:
     path = _corpus_index_mutation_path(db_path)
     try:
@@ -274,8 +284,19 @@ def pending_corpus_index_mutation(db_path: Path) -> str | None:
         try:
             request = _read_corpus_index_mutation(db_path)
         except OSError:
-            request = uuid.uuid4().hex
+            rebuild_path = _corpus_rebuild_request_path(db_path)
+            try:
+                generation = _read_corpus_rebuild_request(db_path)
+            except OSError:
+                _quarantine_invalid_marker(rebuild_path)
+                generation = None
+            atomic_write_text(
+                rebuild_path, f"{(generation or 0) + 1}\n", mode=0o600, dir_mode=0o700,
+            )
+            fsync_asset_directory(rebuild_path.parent)
             path = _corpus_index_mutation_path(db_path)
+            _quarantine_invalid_marker(path)
+            request = uuid.uuid4().hex
             atomic_write_text(path, f"{request}\n", mode=0o600, dir_mode=0o700)
             fsync_asset_directory(path.parent)
         if request is not None and request.startswith("!"):

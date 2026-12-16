@@ -411,6 +411,30 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.assertFalse(marker.is_symlink())
         self.assertEqual(marker.read_text(encoding="ascii").strip(), request)
 
+    def test_directory_corpus_index_marker_is_quarantined_and_rebuilt(self):
+        from support_backend.asset_restore import pending_corpus_index_mutation, pending_corpus_index_rebuild
+
+        self.manager.db_path = self.store.db_path
+        marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")
+        marker.mkdir()
+        payload = marker / "evidence"
+        payload.write_text("preserve", encoding="utf-8")
+
+        request = pending_corpus_index_mutation(self.store.db_path)
+
+        self.assertIsNotNone(request)
+        self.assertTrue(marker.is_file())
+        self.assertEqual(marker.read_text(encoding="ascii").strip(), request)
+        quarantined = list(marker.parent.glob(f"{marker.name}.invalid-*"))
+        self.assertEqual(len(quarantined), 1)
+        self.assertEqual((quarantined[0] / "evidence").read_text(encoding="utf-8"), "preserve")
+        self.assertIsNotNone(pending_corpus_index_rebuild(self.store.db_path))
+
+        self.manager.resume_pending_index_rebuild(reason="test_invalid_directory_marker")
+        status = self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(status.state, "succeeded")
+        self.assertFalse(marker.exists())
+
     def test_background_corpus_changes_do_not_create_index_request(self):
         self.manager.db_path = self.store.db_path
         marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")
