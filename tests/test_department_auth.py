@@ -523,6 +523,70 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 actor="circulation_user",
             ))
 
+    async def test_cancelled_auto_draft_keeps_reader_until_worker_finishes(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        owners = []
+
+        def scan(**kwargs):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(5):
+                raise TimeoutError("scan did not resume")
+            owners.append(self.store.get_staff_case_target(self.case.case_id)["department"])
+
+        self.pipeline.send_text_fn = lambda reader, text: {"ok": True}
+        with patch("support_backend.dashboard._auto_scan_preset_draft_sync", scan):
+            reply = asyncio.create_task(self.request(
+                "admin", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply",
+                data={"reply_text": "synthetic staff reply"},
+            ))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                reply.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await reply
+                waiting = asyncio.Event()
+                acquire = self.pipeline.reader_reply_locks.acquire
+
+                @asynccontextmanager
+                async def observe(*args):
+                    waiting.set()
+                    async with acquire(*args):
+                        yield
+
+                with patch.object(self.pipeline.reader_reply_locks, "acquire", observe):
+                    transfer = asyncio.create_task(self.transfer("admin", self.department))
+                    await asyncio.wait_for(waiting.wait(), 2)
+            finally:
+                release.set()
+            result = await asyncio.wait_for(transfer, 2)
+            self.assertIn("result=transferred", result.headers["location"])
+            self.assertEqual(owners, ["circulation"])
+
+    async def test_admin_draft_cannot_import_old_content_after_restore(self):
+        run_id = self.store.record_triage_run(
+            batch_id=self.event.batch.batch_id, account_id="library", reader_id="reader-1",
+            generation=1, clarified_already=False, stage_path="tier2_error_fallback",
+            reply_preview="old reply", staff_case_id=self.case.case_id,
+        )
+        backup = Path(self.tmp.name) / "triage.sqlite"
+        self.store.export_sqlite_backup(backup)
+        from support_backend.dashboard import generate_preset_proposal
+
+        def restore_during_generation(**kwargs):
+            self.store.restore_from_sqlite(backup)
+            return generate_preset_proposal(**kwargs)
+
+        path = f"/dashboard/admin/triage/{run_id}/draft-preset"
+        with patch("support_backend.dashboard.generate_preset_proposal", restore_during_generation):
+            stale = await self.request("admin", "POST", path)
+        self.assertIn("result=not-found", stale.headers["location"])
+        self.assertEqual(self.store.list_preset_drafts(status="draft"), [])
+        fresh = await self.request("admin", "POST", path)
+        self.assertIn("result=saved", fresh.headers["location"])
+        self.assertEqual(self.store.list_preset_drafts(status="draft")[0]["staff_reply"], "old reply")
+
     async def test_queued_case_actions_expire_when_history_is_restored(self):
         self.store.mark_staff_case_replied(self.case.case_id, "reply before backup", operator_username="admin")
         event = self.pipeline.ingest_sync({"to_user": "library", "from_user": "reader-2", "msg_type": "text",

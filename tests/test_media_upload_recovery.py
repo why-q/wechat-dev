@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
 from dataclasses import asdict
 import os
 from pathlib import Path
@@ -28,7 +28,7 @@ _CRASH_CODE = 77
 _PARTIAL_BYTES = len(_PNG_1X1) // 2
 _METHOD = {
     "inbound": "update_media_attachment_fetched",
-    "outbound": "create_outbound_image_attachment",
+    "outbound": "finish_outbound_reply",
     "feedback": "create_staff_feedback",
 }
 
@@ -55,7 +55,12 @@ def _crash_upload(root: Path, kind: str, cut: str) -> None:
         def interrupt_commit(*args, **kwargs):
             if kind == "inbound" and kwargs["status"] != "ready":
                 return attach(*args, **kwargs)
-            name = kwargs["attachments"][0]["storage_name"] if kind == "feedback" else kwargs["storage_name"]
+            if kind == "feedback":
+                name = kwargs["attachments"][0]["storage_name"]
+            elif kind == "outbound":
+                name = kwargs["outbound_image"]["storage_name"]
+            else:
+                name = kwargs["storage_name"]
             target = _media_root(root, kind) / name
             with SupportStore(db):
                 # Opening another connection cannot collect this in-flight upload.
@@ -234,6 +239,13 @@ _crash_upload(Path(sys.argv[2]), sys.argv[3], sys.argv[4])
             for target in unknown:
                 self.assertEqual(target.read_bytes(), b"unrelated")
             self.assertEqual(store.media_store.read_bytes(restore_name), _PNG_1X1)
+            with closing(sqlite3.connect(self.db)) as conn:
+                linked = conn.execute(
+                    "SELECT a.storage_name, r.status FROM media_attachments a JOIN outbound_replies r "
+                    "ON a.reply_id = r.reply_id AND r.attachment_id = a.attachment_id "
+                    "WHERE r.reader_id = 'outbound-after_commit'"
+                ).fetchall()
+            self.assertEqual(linked, [(live[1].name, "sent")])
 
     async def test_restart_preserves_feedback_when_both_stores_share_a_directory(self) -> None:
         media_root = self.root / "media"

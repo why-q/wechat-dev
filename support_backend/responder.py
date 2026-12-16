@@ -1966,18 +1966,8 @@ class SupportResponder:
         *,
         deliver_reply_fn: DeliverReplyFn,
     ) -> None:
-        """Apply durable DB side effects (clarification/staff todo/triage audit) and deliver reply."""
-        if await asyncio.to_thread(
-            self.store.has_open_explicit_handoff,
-            outcome.batch.account_id,
-            outcome.batch.reader_id,
-        ):
-            return
-        current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
-        if current_batch is not None and current_batch.route_stage == "staff_case_appended":
-            return
+        """Commit current triage effects together, then deliver any durable reply intent."""
         source_event_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
-        expected_maintenance_epoch = self.store.maintenance_epoch
         if plan is None:
             if outcome.route_stage != "ready_for_triage":
                 return
@@ -2011,89 +2001,79 @@ class SupportResponder:
                 create_staff_todo=True,
                 consume_clarification=True,
             )
+
         account_id = outcome.batch.account_id
         reader_id = outcome.batch.reader_id
         batch_id = outcome.batch.batch_id
+        expected_epoch = outcome.batch.maintenance_epoch
+        if expected_epoch is None:
+            expected_epoch = self.store.maintenance_epoch
 
-        if plan.consume_clarification and reader_id:
-            await asyncio.to_thread(self.store.consume_active_clarification, account_id, reader_id)
+        fallback_reply = self.get_builtin_reply("fallback") or FALLBACK_TEMPLATE_REPLY
+        reopened_reply = self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY
+        replace_reopened_reply = plan.reply_text in (FALLBACK_TEMPLATE_REPLY, fallback_reply)
 
-        if plan.set_clarification_prompt and reader_id:
-            await asyncio.to_thread(
-                self.store.set_active_clarification,
-                account_id=account_id,
-                reader_id=reader_id,
-                original_batch_id=batch_id,
-                original_question=plan.combined_question,
-                clarify_prompt=plan.set_clarification_prompt,
-                ttl_seconds=self.clarify_ttl_seconds,
-            )
+        def format_reply(text: str) -> str:
+            if plan.stage_path not in {"tier2_short", "tier2_long"} or not text:
+                return text
+            footer = "\n\n" + self.get_builtin_reply("ai_disclosure")
+            return truncate_utf8(text, MAX_CUSTOMER_MESSAGE_BYTES - len(footer.encode("utf-8"))) + footer
 
-        created_case_id: int | None = outcome.staff_case_id
-        created_feedback_id: int | None = None
-        reopened_existing = False
-        ack_close_skipped = False
-
-        if plan.campus_issue and plan.target_staff_case_id is not None and reader_id:
-            case = await asyncio.to_thread(
-                self.store.append_campus_followup, plan.target_staff_case_id,
-                account_id=account_id, reader_id=reader_id, merged_text=plan.combined_question,
-                campus=plan.campus, source_batch_id=batch_id, source_event_seq=source_event_seq,
-                expected_generation=outcome.batch.generation,
-            )
-            if case is None:
-                return
-            created_case_id = case.case_id
-        elif plan.campus_issue and reader_id:
-            case = await asyncio.to_thread(
-                self.store.create_campus_case,
-                account_id=account_id,
-                reader_id=reader_id,
-                summary=plan.combined_question[:120],
-                latest_message=plan.combined_question,
-                source_batch_id=batch_id,
-                expected_generation=outcome.batch.generation,
-                source_event_seq=source_event_seq,
-                campus=plan.campus,
-                needs_campus=True,
-            )
-            if case is None:
-                return
-            created_case_id = case.case_id
-
-        elif plan.close_case_on_ack and plan.target_staff_case_id is not None and reader_id:
-            closed_case = await asyncio.to_thread(
-                self.store.close_replied_staff_case_on_ack,
-                plan.target_staff_case_id,
-                ack_text=plan.combined_question,
-                source_batch_id=batch_id,
-                source_event_seq=source_event_seq,
-            )
-            ack_close_skipped = closed_case is None
-            created_case_id = closed_case.case_id if closed_case is not None else plan.target_staff_case_id
-            if closed_case is not None:
-                await write_log_async(
-                    log_info,
-                    "case",
-                    "case.transition",
-                    f"工单 #{created_case_id} 因读者确认致谢自动结案",
-                    flow_stage="工单流转 → 致谢自动结案",
-                    seq=source_event_seq,
-                    batch_id=batch_id,
-                    case_id=created_case_id,
-                    detail={"action": "auto_close_on_ack", "stage_path": plan.stage_path},
-                    store=self.store,
+        reply_preview = format_reply(plan.reply_text)
+        reopened_reply_preview = format_reply(reopened_reply) if replace_reopened_reply else None
+        delivery_pipeline = getattr(deliver_reply_fn, "__self__", None)
+        shadow_reason_fn = getattr(delivery_pipeline, "auto_reply_shadow_reason", None)
+        persist_outbound = bool(reply_preview and reader_id and callable(shadow_reason_fn))
+        shadow_reasons: dict[str, str | None] = {}
+        if persist_outbound:
+            for trigger_kind in dict.fromkeys((plan.trigger_kind, "staff_case_reopened")):
+                shadow_reasons[trigger_kind] = await shadow_reason_fn(
+                    account_id=account_id, reader_id=reader_id, trigger_kind=trigger_kind,
                 )
-        elif plan.append_to_staff_case and plan.target_staff_case_id is not None and reader_id:
-            appended_case = await asyncio.to_thread(
-                self.store.append_followup_to_staff_case,
-                plan.target_staff_case_id,
-                merged_text=plan.combined_question,
-                source_batch_id=batch_id,
-                source_event_seq=source_event_seq,
+
+        committed = await asyncio.to_thread(
+            self.store.commit_triage_plan,
+            outcome=outcome,
+            plan=plan,
+            expected_maintenance_epoch=expected_epoch,
+            stage_path=plan.stage_path,
+            reply_preview=reply_preview,
+            reopened_reply_preview=reopened_reply_preview,
+            clarify_ttl_seconds=self.clarify_ttl_seconds,
+            closed_reopen_window_seconds=self.closed_reopen_window_seconds,
+            persist_outbound=persist_outbound,
+            shadow_reasons=shadow_reasons,
+        )
+        if committed is None:
+            return
+
+        created_case_id = committed["case_id"]
+        created_feedback_id = committed["feedback_id"]
+        reopened_existing = committed["reopened_existing"]
+        ack_close_skipped = committed["ack_close_skipped"]
+        stage_to_record = committed["stage_path"]
+        delivery_trigger_kind = committed["delivery_trigger_kind"]
+        trigger_ref_id = committed["trigger_ref_id"]
+        run_id = committed["run_id"]
+        outbound_reply = committed["reply_preview"]
+        reply_to_send = "" if ack_close_skipped else (
+            reopened_reply if reopened_existing and replace_reopened_reply else plan.reply_text
+        )
+
+        if plan.close_case_on_ack and not ack_close_skipped and created_case_id is not None:
+            await write_log_async(
+                log_info,
+                "case",
+                "case.transition",
+                f"工单 #{created_case_id} 因读者确认致谢自动结案",
+                flow_stage="工单流转 → 致谢自动结案",
+                seq=source_event_seq,
+                batch_id=batch_id,
+                case_id=created_case_id,
+                detail={"action": "auto_close_on_ack", "stage_path": plan.stage_path},
+                store=self.store,
             )
-            created_case_id = appended_case.case_id if appended_case is not None else plan.target_staff_case_id
-            reopened_existing = bool(plan.reply_text)
+        elif plan.append_to_staff_case and plan.target_staff_case_id is not None and reader_id:
             await write_log_async(
                 log_info,
                 "case",
@@ -2109,101 +2089,32 @@ class SupportResponder:
                 },
                 store=self.store,
             )
-        elif plan.create_staff_todo and reader_id:
-            # Prefer reopening a recently closed matching case to preserve continuous conversation context.
-            reopened = None
-            if plan.staff_case_kind == "staff_todo" and plan.allow_closed_case_reopen:
-                match_text = (outcome.batch.merged_text or "").strip() or plan.combined_question
-                if match_text != plan.combined_question:
-                    matched = await asyncio.to_thread(
-                        self.store.find_recent_closed_matching_case,
-                        account_id=account_id,
-                        reader_id=reader_id,
-                        merged_text=match_text,
-                        reopen_window_seconds=self.closed_reopen_window_seconds,
-                    )
-                    if matched is not None:
-                        reopened = await asyncio.to_thread(
-                            self.store.append_followup_to_staff_case,
-                            matched[0],
-                            merged_text=plan.combined_question,
-                            source_batch_id=batch_id,
-                            source_event_seq=source_event_seq,
-                        )
-                else:
-                    reopened = await asyncio.to_thread(
-                        self.store.reopen_recent_closed_staff_case_if_matching,
-                        account_id=account_id,
-                        reader_id=reader_id,
-                        merged_text=plan.combined_question,
-                        source_batch_id=batch_id,
-                        source_event_seq=source_event_seq,
-                        reopen_window_seconds=self.closed_reopen_window_seconds,
-                    )
-            if reopened is not None:
-                created_case_id = reopened.case_id
-                reopened_existing = True
-                await write_log_async(
-                    log_info,
-                    "case",
-                    "case.transition",
-                    f"匹配近期已结案工单 #{created_case_id} 并重开跟进",
-                    flow_stage="工单流转 → 重开近期结案工单",
-                    seq=source_event_seq,
-                    batch_id=batch_id,
-                    case_id=created_case_id,
-                    detail={
-                        "action": "reopen_closed",
-                        "case_kind": plan.staff_case_kind,
-                        "stage_path": plan.stage_path,
-                    },
-                    store=self.store,
-                )
-            else:
-                # Always create staff to-do BEFORE outbound send so delivery failure never loses follow-up.
-                case = await asyncio.to_thread(
-                    self.store.create_staff_case,
-                    account_id=account_id,
-                    reader_id=reader_id,
-                    summary=plan.staff_summary or plan.combined_question[:120],
-                    latest_message=plan.combined_question,
-                    source_batch_id=batch_id,
-                    source_event_seq=source_event_seq,
-                    case_kind=plan.staff_case_kind,
-                )
-                created_case_id = case.case_id
-                await write_log_async(
-                    log_info,
-                    "case",
-                    "case.transition",
-                    f"创建人工工单 #{created_case_id}（kind={plan.staff_case_kind}）",
-                    flow_stage=(
-                        "工单流转 → 创建紧急工单"
-                        if plan.staff_case_kind == "emergency"
-                        else "工单流转 → 创建馆员待办"
-                    ),
-                    seq=source_event_seq,
-                    batch_id=batch_id,
-                    case_id=created_case_id,
-                    detail={
-                        "action": "created",
-                        "case_kind": plan.staff_case_kind,
-                        "stage_path": plan.stage_path,
-                    },
-                    store=self.store,
-                )
-        elif plan.target_staff_case_id is not None:
-            created_case_id = plan.target_staff_case_id
-
-        if plan.record_feedback and reader_id:
-            created_feedback_id = await asyncio.to_thread(
-                self.store.create_feedback_record,
-                account_id=account_id,
-                reader_id=reader_id,
-                content=plan.combined_question,
-                event_seq=source_event_seq,
-                event_seqs=outcome.event_seqs,
+        elif plan.create_staff_todo and reader_id and created_case_id is not None:
+            await write_log_async(
+                log_info,
+                "case",
+                "case.transition",
+                (
+                    f"匹配近期已结案工单 #{created_case_id} 并重开跟进"
+                    if reopened_existing else
+                    f"创建人工工单 #{created_case_id}（kind={plan.staff_case_kind}）"
+                ),
+                flow_stage=(
+                    "工单流转 → 重开近期结案工单" if reopened_existing else
+                    "工单流转 → 创建紧急工单" if plan.staff_case_kind == "emergency" else
+                    "工单流转 → 创建馆员待办"
+                ),
+                seq=source_event_seq,
+                batch_id=batch_id,
+                case_id=created_case_id,
+                detail={
+                    "action": "reopen_closed" if reopened_existing else "created",
+                    "case_kind": plan.staff_case_kind,
+                    "stage_path": plan.stage_path,
+                },
+                store=self.store,
             )
+        if created_feedback_id is not None:
             await write_log_async(
                 log_info,
                 "responder",
@@ -2215,88 +2126,6 @@ class SupportResponder:
                 detail={"feedback_id": created_feedback_id, "stage_path": plan.stage_path},
                 store=self.store,
             )
-
-        fallback_reply = self.get_builtin_reply("fallback") or FALLBACK_TEMPLATE_REPLY
-        reopened_reply = self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY
-        reply_to_send = (
-            "" if ack_close_skipped else (
-                reopened_reply
-                if reopened_existing and plan.reply_text in (FALLBACK_TEMPLATE_REPLY, fallback_reply)
-                else plan.reply_text
-            )
-        )
-
-        outbound_reply = reply_to_send
-        if plan.stage_path in {"tier2_short", "tier2_long"} and reply_to_send:
-            footer = "\n\n" + self.get_builtin_reply("ai_disclosure")
-            body_limit = MAX_CUSTOMER_MESSAGE_BYTES - len(footer.encode("utf-8"))
-            outbound_reply = truncate_utf8(reply_to_send, body_limit) + footer
-        stage_to_record = (
-            "decision_case_ack_not_closed"
-            if ack_close_skipped else
-            "reopened_closed_case_followup"
-            if reopened_existing and plan.create_staff_todo and plan.stage_path != "reopened_closed_case_followup"
-            else plan.stage_path
-        )
-        trigger_ref_id = (
-            created_feedback_id
-            if created_feedback_id is not None
-            else (created_case_id if created_case_id is not None else batch_id)
-        )
-        delivery_trigger_kind = "staff_case_reopened" if reopened_existing else plan.trigger_kind
-
-        # Do not persist a send intent when current routing would produce only a shadow.
-        delivery_pipeline = getattr(deliver_reply_fn, "__self__", None)
-        shadow_reason_fn = getattr(delivery_pipeline, "auto_reply_shadow_reason", None)
-        outbound = None
-        if outbound_reply and reader_id and callable(shadow_reason_fn):
-            shadow_reason = await shadow_reason_fn(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind=delivery_trigger_kind,
-            )
-            if shadow_reason is None:
-                outbound = (delivery_trigger_kind, trigger_ref_id, source_event_seq)
-
-        latest_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
-        if (
-            latest_batch is not None
-            and latest_batch.route_stage == "staff_case_appended"
-            and not (
-                reopened_existing
-                and created_case_id is not None
-                and latest_batch.staff_case_id == created_case_id
-            )
-        ):
-            return
-        if await asyncio.to_thread(
-            self.store.has_open_explicit_handoff, account_id, reader_id
-        ):
-            return
-
-        run_id = await asyncio.to_thread(
-            self.store.record_triage_run,
-            batch_id=batch_id,
-            account_id=account_id,
-            reader_id=reader_id,
-            generation=outcome.batch.generation,
-            clarified_already=plan.clarified_already,
-            stage_path=stage_to_record,
-            decision_route=plan.decision_route,
-            decision_preset_id=plan.decision_preset_id,
-            decision_confidence=plan.decision_confidence,
-            decision_duration_ms=plan.decision_duration_ms,
-            preset_id=plan.preset_id,
-            source_url=plan.source_url,
-            section_title=plan.section_title,
-            reply_preview=outbound_reply,
-            staff_case_id=created_case_id,
-            learned_rule_id=plan.learned_rule_id,
-            outbound=outbound,
-            expected_maintenance_epoch=expected_maintenance_epoch,
-        )
-        if run_id == 0:
-            return
 
         if plan.learned_rule_id is not None:
             try:
@@ -2332,7 +2161,29 @@ class SupportResponder:
             store=self.store,
         )
 
-        if outbound_reply and reader_id:
+        if committed["outbound_status"] == "shadow":
+            await write_log_async(
+                log_info,
+                "outbound",
+                "outbound.shadow",
+                f"自动回复影子模式留存（reply #{committed['reply_id']}，trigger={delivery_trigger_kind}，reason={committed['shadow_reason'] or 'shadow'}）",
+                flow_stage="自动回复 → 影子模式留存",
+                seq=source_event_seq,
+                batch_id=batch_id,
+                case_id=created_case_id,
+                reply_id=committed["reply_id"],
+                detail={
+                    "trigger_kind": delivery_trigger_kind,
+                    "trigger_ref_id": trigger_ref_id,
+                    "shadow_reason": committed["shadow_reason"] or "shadow",
+                    "reply_len": len(outbound_reply),
+                    "reader_hash": mask_reader_id(reader_id),
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+
+        if outbound_reply and reader_id and committed["outbound_status"] != "shadow":
             deliver_kwargs: dict[str, Any] = {
                 "account_id": account_id,
                 "reader_id": reader_id,
@@ -2350,7 +2201,7 @@ class SupportResponder:
                 deliver_kwargs["case_id"] = created_case_id
             if "seq" in deliver_params:
                 deliver_kwargs["seq"] = source_event_seq
-            if outbound is not None and "outbox_run_id" in deliver_params:
+            if committed["outbound_status"] == "pending" and "outbox_run_id" in deliver_params:
                 deliver_kwargs["outbox_run_id"] = run_id
             latest_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
             if (
@@ -2363,17 +2214,11 @@ class SupportResponder:
                 )
             ):
                 return
-            if await asyncio.to_thread(
-                self.store.has_open_explicit_handoff, account_id, reader_id
-            ):
+            if await asyncio.to_thread(self.store.has_open_explicit_handoff, account_id, reader_id):
                 return
             await deliver_reply_fn(**deliver_kwargs)
 
-        if (
-            self.rag_preset_scan_enabled
-            and plan.stage_path in {"tier2_short", "tier2_long"}
-            and reply_to_send
-        ):
+        if self.rag_preset_scan_enabled and plan.stage_path in {"tier2_short", "tier2_long"} and reply_to_send:
             await self._schedule_rag_preset_scan(
                 question=plan.combined_question,
                 reply_text=reply_to_send,

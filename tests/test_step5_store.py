@@ -11,6 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from support_backend import SupportPipeline
 from support_backend.auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEFAULT_LIBRARIAN_PERMISSIONS,
@@ -1572,10 +1573,10 @@ class Step5StoreTests(unittest.TestCase):
             self.assertEqual(b2_after.status, "queued")
             self.assertEqual(b3_after.status, "open")
 
-            # 4) Once B3 flushes, recover_immediate_batches can safely promote B2.
+            # 4) Once B3 flushes, the startup recovery page can safely promote B2.
             flushed_b3 = store.flush_batch(b3_id)
             self.assertIsNotNone(flushed_b3)
-            recovered = store.recover_immediate_batches()
+            recovered = SupportPipeline(store)._load_immediate_page(store.maintenance_epoch, 0, None, (), 4)
             self.assertEqual([b.batch_id for b in recovered], [b2_id])
             self.assertEqual(recovered[0].status, "processing")
 

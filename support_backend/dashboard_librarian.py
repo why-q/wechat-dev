@@ -33,7 +33,7 @@ from .dashboard_inbox import (
     render_reply_composer_html,
     render_reply_media_bar_html,
 )
-from .db import INBOX_FILTER_ALL, normalize_inbox_filter
+from .db import DEFAULT_FEEDBACK_EXPORT_LIMIT, INBOX_FILTER_ALL, normalize_inbox_filter
 from .filters import is_wechat_unsupported_placeholder
 from .shared import escape_html, render_notice_html
 
@@ -1501,11 +1501,17 @@ def _render_feedback_panel(
         '<div class="panel-head-actions">'
         f'<span class="period-chip">{count_label}</span>'
         '<a class="button button--xs button--quiet" href="/dashboard/feedback/export?format=md" '
-        'download title="导出全部意见反馈为文本记录（已隐去读者隐私信息）">导出文档</a>'
+        'download aria-describedby="feedback-export-note">导出文档</a>'
         '<a class="button button--xs button--quiet" href="/dashboard/feedback/export?format=csv" '
-        'download title="导出全部意见反馈为表格文件（已隐去读者隐私信息）">导出表格</a>'
+        'download aria-describedby="feedback-export-note">导出表格</a>'
         "</div>"
         "</div>"
+        '<p class="panel-note" id="feedback-export-note">'
+        f'每次最多导出最新 {DEFAULT_FEEDBACK_EXPORT_LIMIT} 条。'
+        f'超出上限时，文档提示仅导出最新 {DEFAULT_FEEDBACK_EXPORT_LIMIT} 条；'
+        '表格文件名标注「已截断」和导出条数。'
+        '只省略单独存储的读者标识和账号标识。'
+        '反馈正文和馆员备注可能含个人信息，分享前请人工核对。</p>'
     )
     if not recent_feedbacks:
         return (

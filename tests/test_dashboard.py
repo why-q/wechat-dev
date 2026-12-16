@@ -2407,6 +2407,7 @@ eval(src);
                     self.assertIn('class="view-tabs rag-tabs"', res.text)
                     self.assertIn("view-tab-count", res.text)
                 if path == "/dashboard/librarian":
+                    self.assertIn('<h1 id="page-title" tabindex="-1">待办咨询</h1>', res.text)
                     self.assertIn(".panel--queue-main .case-filter-toggle a[href]", res.text)
 
         css_res = self.client.request("GET", "/dashboard/static/dashboard.css", headers=headers)
@@ -2687,7 +2688,7 @@ const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
 const softNavSrc = payload.softNav;
 const libSrc = payload.librarian;
 
-function runScenario(startView) {
+function runScenario(startView, preserveFocus) {
   function mkClassList(initial) {
     const set = new Set(initial || []);
     return {
@@ -2795,6 +2796,7 @@ function runScenario(startView) {
         const idx = this.children.indexOf(c);
         if (idx >= 0) this.children.splice(idx, 1);
         c.parentNode = null;
+        if (c.contains(document.activeElement)) document.activeElement = document.body;
         return c;
       },
       getAttribute(k) {
@@ -2842,7 +2844,11 @@ function runScenario(startView) {
         })(this);
         return out;
       },
-      focus() { this.focused = true; },
+      focus() {
+        this.focused = true;
+        document.activeElement = this;
+        (docListeners.focusin || []).forEach((fn) => fn({ type: 'focusin', target: this }));
+      },
       showModal() { this.open = true; },
       close() { this.open = false; this._fire('close', {}); },
       scrollIntoView() {},
@@ -2854,6 +2860,7 @@ function runScenario(startView) {
   function buildWorkbenchMain(view, marker) {
     const main = mkNode('main', { id: 'main-content' });
     const head = mkNode('section', { classes: ['page-head'] });
+    head.appendChild(mkNode('h1', { id: 'page-title', attrs: { tabindex: '-1' } }));
     head.appendChild(mkNode('div', { classes: ['page-meta'], innerHTML: 'meta-' + view }));
     main.appendChild(head);
 
@@ -2927,11 +2934,12 @@ function runScenario(startView) {
   const swappedUrls = [];
   let abortedCount = 0;
 
-  function dispatchBubbleClick(target) {
+  function dispatchBubbleClick(target, detail = 1) {
     const ev = {
       type: 'click',
       target,
       button: 0,
+      detail,
       metaKey: false,
       ctrlKey: false,
       shiftKey: false,
@@ -3104,10 +3112,15 @@ function runScenario(startView) {
       const resolveStaleAuto = typeof holdPendingAutoResolve === 'function' ? holdPendingAutoResolve : null;
       holdPendingAutoResolve = null;
 
-      // 1) Click "读者私信" tab -> soft-nav swaps #main-content to view=inbox
+      // 1) Activate "读者私信" with the keyboard and switch to view=inbox.
       const inboxTab = rootMain.querySelector('.view-tabs a[href*="view=inbox"]');
-      dispatchBubbleClick(inboxTab);
+      inboxTab.focus();
+      dispatchBubbleClick(inboxTab, 0);
+      const focusDuringNav = preserveFocus ? mkNode('button') : null;
+      if (focusDuringNav) { body.appendChild(focusDuringNav); focusDuringNav.focus(); }
       await flush();
+      const headingFocused = document.activeElement === rootMain.querySelector('#page-title');
+      const asyncFocusPreserved = !!focusDuringNav && document.activeElement === focusDuringNav;
 
       // Resolve stale pre-swap autoRefresh response; it must NOT clobber new view or leave autoInFlight stuck
       if (resolveStaleAuto) {
@@ -3155,6 +3168,8 @@ function runScenario(startView) {
       return {
         swappedUrls,
         abortedCount,
+        headingFocused,
+        asyncFocusPreserved,
         historyFetchTriggered: fetched.some((u) => u === '/dashboard/librarian/inbox/42/history'),
         historyDlgOpen,
         historyDlgClosedOnSwap,
@@ -3206,8 +3221,9 @@ function runScenario(startView) {
 
 (async () => {
   const fromCases = await runScenario('cases');
+  const focusPreserved = await runScenario('cases', true);
   const fromInbox = await runScenario('inbox');
-  console.log(JSON.stringify({ fromCases, fromInbox }));
+  console.log(JSON.stringify({ fromCases, focusPreserved, fromInbox }));
 })();
 """
         raw = subprocess.run(
@@ -3231,6 +3247,8 @@ function runScenario(startView) {
             ["/dashboard/librarian?view=inbox", "/dashboard/librarian"],
         )
         self.assertGreaterEqual(from_cases["abortedCount"], 1)
+        self.assertTrue(from_cases["headingFocused"])
+        self.assertTrue(out["focusPreserved"]["asyncFocusPreserved"])
         self.assertTrue(from_cases["historyFetchTriggered"])
         self.assertTrue(from_cases["historyDlgOpen"])
         self.assertTrue(from_cases["historyDlgClosedOnSwap"])

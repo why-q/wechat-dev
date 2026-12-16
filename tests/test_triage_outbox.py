@@ -132,13 +132,13 @@ class TriageOutboxTests(unittest.IsolatedAsyncioTestCase):
                     before, send_text_fn=send_text, auto_reply_enabled=True,
                     auto_reply_allowlist=(reader,),
                 )
-                record = before.record_triage_run
+                commit = before.commit_triage_plan
 
                 def exit_after_commit(**kwargs):
-                    record(**kwargs)
+                    commit(**kwargs)
                     raise SystemExit
 
-                with patch.object(before, "record_triage_run", side_effect=exit_after_commit):
+                with patch.object(before, "commit_triage_plan", side_effect=exit_after_commit):
                     with self.assertRaises(SystemExit):
                         await responder.apply_committed_plan(
                             outcome, plan, deliver_reply_fn=pipeline.deliver_reply,

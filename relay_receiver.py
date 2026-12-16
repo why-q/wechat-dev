@@ -1915,7 +1915,7 @@ async def _lifespan(application: FastAPI):
         )
         application.state.service_monitor = service_monitor
         await asyncio.to_thread(relay_store.recover_pending, pipeline)
-        await pipeline.start()
+        await pipeline.start(wait_for_recovery=False)
         await service_monitor.start()
         effective_allowlist_count = len(
             support_store.active_static_readers(pipeline.auto_reply_allowlist) | support_store.allowlist_reader_ids()

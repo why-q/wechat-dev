@@ -1,0 +1,223 @@
+"""Business state and outbound drafts survive triage commit as one unit."""
+
+import asyncio
+from contextlib import closing, contextmanager
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+from unittest.mock import patch
+
+from support_backend import PresetCatalog, SupportPipeline, SupportResponder, SupportStore
+from support_backend.filters import classify_message
+from support_backend.responder import TriagePlan
+
+
+class TriageAtomicCommitTests(unittest.IsolatedAsyncioTestCase):
+    def new_store(self, *, merge_enabled=False):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = SupportStore(
+            Path(directory.name) / "support.sqlite", merge_enabled=merge_enabled,
+            defer_case_routing_to_triage=True,
+        )
+        self.addCleanup(store.close)
+        return store
+
+    @staticmethod
+    def ingest(store, key, text="预约系统提示账号异常"):
+        return store.ingest_event(
+            {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": key, "content": text},
+            classify_message("text", text),
+        )
+
+    def flushed(self, store, key):
+        inbound = self.ingest(store, key)
+        batch = inbound.batch
+        if batch.status == "processing":
+            outcome, _ = store.commit_batch_generation(batch.batch_id, batch.generation, route_stage="ready_for_triage")
+        else:
+            outcome = store.flush_batch(batch.batch_id)
+        self.assertIsNotNone(outcome)
+        return outcome
+
+    @staticmethod
+    def fallback(outcome):
+        return TriagePlan(
+            stage_path="decision_staff", clarified_already=False, combined_question=outcome.batch.merged_text,
+            create_staff_todo=True, allow_closed_case_reopen=False, consume_clarification=True,
+            reply_text="已登记馆员跟进", trigger_kind="fallback_staff",
+        )
+
+    @staticmethod
+    def feedback(outcome):
+        return TriagePlan(
+            stage_path="decision_feedback", clarified_already=False, combined_question=outcome.batch.merged_text,
+            record_feedback=True, reply_text="已登记您的反馈", trigger_kind="feedback",
+        )
+
+    @staticmethod
+    def responder(store):
+        return SupportResponder(store=store, preset_catalog=PresetCatalog([]))
+
+    @contextmanager
+    def pause_before_write(self, store, previous_method):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        if hasattr(store, "commit_triage_plan"):
+            previous_method = "commit_triage_plan"
+
+        def pause(write):
+            def gated(*args, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(2):
+                    raise TimeoutError("test did not release the triage write")
+                return write(*args, **kwargs)
+            return gated
+
+        with patch.object(store, previous_method, side_effect=pause(getattr(store, previous_method))), patch.object(
+            store, "record_triage_run", side_effect=pause(store.record_triage_run),
+        ):
+            try:
+                yield entered, release
+            finally:
+                release.set()
+
+    async def test_reply_insert_failure_rolls_back_case_clarification_and_audit(self):
+        for mode in ("pending", "shadow"):
+            with self.subTest(mode=mode):
+                store = self.new_store()
+                outcome = self.flushed(store, "fault")
+                store.set_active_clarification(
+                    account_id="library", reader_id="reader", original_batch_id=outcome.batch.batch_id,
+                    original_question="预约", clarify_prompt="预约哪项服务？", ttl_seconds=60,
+                )
+                responder = self.responder(store)
+                sent = []
+                pipeline = SupportPipeline(
+                    store, send_text_fn=lambda reader, text: sent.append((reader, text)) or {"ok": True},
+                    auto_reply_enabled=mode == "pending",
+                )
+                with closing(sqlite3.connect(store.db_path)) as conn:
+                    conn.execute(f"""CREATE TRIGGER interrupt_reply BEFORE INSERT ON outbound_replies
+                        WHEN NEW.status = '{mode}'
+                        BEGIN SELECT RAISE(ABORT, 'interrupted reply'); END""")
+                    conn.commit()
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted reply"):
+                    await responder.apply_committed_plan(outcome, self.fallback(outcome), deliver_reply_fn=pipeline.deliver_reply)
+
+                self.assertEqual(store.list_staff_cases(), [])
+                self.assertEqual(store.list_triage_runs(), [])
+                self.assertEqual(store.list_outbound_replies(), [])
+                self.assertIsNone(store.get_batch(outcome.batch.batch_id).staff_case_id)
+                self.assertIsNotNone(store.get_active_clarification("library", "reader"))
+                self.assertEqual(sent, [])
+
+                with closing(sqlite3.connect(store.db_path)) as conn:
+                    conn.execute("DROP TRIGGER interrupt_reply")
+                    conn.commit()
+                await responder.apply_committed_plan(outcome, self.fallback(outcome), deliver_reply_fn=pipeline.deliver_reply)
+                [case] = store.list_staff_cases()
+                [run] = store.list_triage_runs()
+                [reply] = store.list_outbound_replies()
+                self.assertEqual(run["staff_case_id"], case["case_id"])
+                self.assertEqual(reply["trigger_ref_id"], case["case_id"])
+                self.assertEqual(reply["status"], "sent" if mode == "pending" else "shadow")
+                self.assertEqual(sent, [("reader", "已登记馆员跟进")] if mode == "pending" else [])
+                self.assertIsNone(store.get_active_clarification("library", "reader"))
+
+    async def test_repeated_commit_does_not_duplicate_audit_or_outbound(self):
+        store = self.new_store()
+        outcome = self.flushed(store, "repeat")
+        responder = self.responder(store)
+        sent = []
+        pipeline = SupportPipeline(
+            store, send_text_fn=lambda reader, text: sent.append((reader, text)) or {"ok": True},
+            auto_reply_enabled=True, auto_reply_allowlist=("reader",),
+        )
+        plan = TriagePlan(
+            stage_path="exact_alias", clarified_already=False,
+            combined_question=outcome.batch.merged_text, reply_text="已确认开放时间", trigger_kind="preset_exact",
+        )
+        await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=pipeline.deliver_reply)
+        await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=pipeline.deliver_reply)
+        self.assertEqual(len(store.list_triage_runs()), 1)
+        self.assertEqual(len(store.list_outbound_replies()), 1)
+        self.assertEqual(sent, [("reader", "已确认开放时间")])
+
+    async def test_old_immediate_feedback_cannot_write_after_clear(self):
+        store = self.new_store()
+        outcome = self.flushed(store, "clear")
+        responder = self.responder(store)
+        pipeline = SupportPipeline(store)
+        with self.pause_before_write(store, "create_feedback_record") as (entered, release):
+            task = asyncio.create_task(responder.apply_committed_plan(
+                outcome, self.feedback(outcome), deliver_reply_fn=pipeline.deliver_reply,
+            ))
+            await asyncio.wait_for(entered.wait(), 2)
+            store.clear_operational_history()
+            release.set()
+            with self.subTest("worker result"):
+                await task
+        self.assertEqual(store.list_feedbacks(), [])
+        self.assertEqual(store.list_triage_runs(), [])
+        self.assertEqual(store.list_outbound_replies(), [])
+
+        fresh = self.flushed(store, "fresh")
+        await responder.apply_committed_plan(fresh, self.feedback(fresh), deliver_reply_fn=pipeline.deliver_reply)
+        [feedback] = store.list_feedbacks()
+        self.assertEqual(feedback["event_seq"], fresh.event_seqs[-1])
+        self.assertEqual(store.list_outbound_replies()[0]["trigger_ref_id"], feedback["feedback_id"])
+
+    async def test_old_immediate_ticket_cannot_write_into_restored_batch_with_same_ids(self):
+        store = self.new_store()
+        outcome = self.flushed(store, "restore")
+        responder = self.responder(store)
+        pipeline = SupportPipeline(store)
+        backup = store.db_path.with_name("backup.sqlite")
+        store.export_sqlite_backup(backup)
+        with self.pause_before_write(store, "create_staff_case") as (entered, release):
+            task = asyncio.create_task(responder.apply_committed_plan(
+                outcome, self.fallback(outcome), deliver_reply_fn=pipeline.deliver_reply,
+            ))
+            await asyncio.wait_for(entered.wait(), 2)
+            store.restore_from_sqlite(backup)
+            restored = store.get_batch(outcome.batch.batch_id)
+            self.assertEqual(restored.generation, outcome.batch.generation)
+            self.assertEqual([event["seq"] for event in store.list_events()], list(outcome.event_seqs))
+            release.set()
+            await task
+        self.assertEqual(store.list_staff_cases(), [])
+        self.assertIsNone(store.get_batch(outcome.batch.batch_id).staff_case_id)
+        self.assertEqual(store.list_triage_runs(), [])
+        self.assertEqual(store.list_outbound_replies(), [])
+
+        # A delayed call that only starts after restore still holds the old batch snapshot.
+        await responder.apply_committed_plan(outcome, self.fallback(outcome), deliver_reply_fn=pipeline.deliver_reply)
+        self.assertEqual(store.list_staff_cases(), [])
+        self.assertEqual(store.list_triage_runs(), [])
+
+    async def test_explicit_handoff_wins_before_case_write(self):
+        store = self.new_store()
+        outcome = self.flushed(store, "handoff")
+        responder = self.responder(store)
+        pipeline = SupportPipeline(store)
+        with self.pause_before_write(store, "create_staff_case") as (entered, release):
+            task = asyncio.create_task(responder.apply_committed_plan(
+                outcome, self.fallback(outcome), deliver_reply_fn=pipeline.deliver_reply,
+            ))
+            await asyncio.wait_for(entered.wait(), 2)
+            handoff = self.ingest(store, "human", "人工")
+            release.set()
+            await task
+        cases = store.list_staff_cases()
+        self.assertEqual(len(cases), 1)
+        case = cases[0]
+        self.assertEqual(case["case_id"], handoff.staff_case_id)
+        self.assertEqual(store.get_batch(outcome.batch.batch_id).staff_case_id, handoff.staff_case_id)
+        timeline = store.get_staff_case_with_messages(handoff.staff_case_id)["messages"]
+        self.assertEqual([entry["content"] for entry in timeline], [outcome.batch.merged_text, "人工"])
+        self.assertEqual(store.list_triage_runs(), [])
+        self.assertEqual(store.list_outbound_replies(), [])

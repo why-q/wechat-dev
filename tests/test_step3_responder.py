@@ -80,6 +80,29 @@ async def _asgi_req(
     return code, b"".join(chunks).decode("utf-8")
 
 
+def _commit_ready_for_triage(store, outcome):
+    store.defer_case_routing_to_triage = True
+    batch = store.get_batch(outcome.batch.batch_id)
+    if batch is None:
+        raise AssertionError("triage test batch disappeared")
+    if batch.status == "processing":
+        committed, _ = store.commit_batch_generation(
+            batch.batch_id, batch.generation, route_stage="ready_for_triage",
+        )
+    elif batch.status == "open":
+        committed = store.flush_batch(batch.batch_id)
+    elif batch.status == "flushed":
+        committed = outcome.__class__(
+            batch=batch, event_seqs=outcome.event_seqs, route_stage=batch.route_stage,
+            staff_case_id=batch.staff_case_id, same_case_reason=outcome.same_case_reason,
+        )
+    else:
+        committed = None
+    if committed is None or committed.route_stage != "ready_for_triage":
+        raise AssertionError("triage test batch did not reach ready_for_triage")
+    return committed
+
+
 class FakeTier2Responder:
     def __init__(self, handler):
         self.handler = handler
@@ -1497,7 +1520,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertTrue(plan.create_staff_todo)
             self.assertEqual(plan.staff_case_kind, "emergency")
 
-            asyncio.run(responder.apply_committed_plan(outcome, plan, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, outcome), plan, deliver_reply_fn=fake_deliver))
 
             open_cases = store.list_staff_cases(status="open")
             self.assertEqual(len(open_cases), 1)
@@ -1600,7 +1623,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                     self.assertFalse(plan.close_case_on_ack)
                     self.assertEqual(tier2_calls, [])
 
-                    asyncio.run(responder.apply_committed_plan(outcome, plan, deliver_reply_fn=fake_deliver))
+                    asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, outcome), plan, deliver_reply_fn=fake_deliver))
 
                     emergency_cases = [
                         c for c in store.list_staff_cases(status="open") if c["case_kind"] == "emergency"
@@ -1696,7 +1719,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                     self.assertFalse(plan.create_staff_todo)
                     self.assertEqual(tier2_calls, [])
 
-                    asyncio.run(responder.apply_committed_plan(outcome, plan, deliver_reply_fn=fake_deliver))
+                    asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, outcome), plan, deliver_reply_fn=fake_deliver))
 
                     self.assertEqual(delivered, [])
                     self.assertEqual(store.list_staff_cases(status="open"), [])
@@ -1890,7 +1913,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 self.assertEqual(plan_ack.reply_text, "")
                 self.assertFalse(plan_ack.close_case_on_ack)
                 self.assertFalse(plan_ack.create_staff_todo)
-                asyncio.run(responder.apply_committed_plan(out_ack, plan_ack, deliver_reply_fn=fake_deliver))
+                asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out_ack), plan_ack, deliver_reply_fn=fake_deliver))
                 self.assertEqual(len(delivered), 0)
                 self.assertEqual(len(store.list_staff_cases(status="open")), 0)
 
@@ -1919,7 +1942,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 self.assertTrue(plan_fu.append_to_staff_case)
                 self.assertEqual(plan_fu.reply_text, REOPENED_CASE_FOLLOWUP_REPLY)
                 self.assertEqual(plan_fu.trigger_kind, "staff_case_reopened")
-                asyncio.run(responder.apply_committed_plan(out_fu, plan_fu, deliver_reply_fn=fake_deliver))
+                asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out_fu), plan_fu, deliver_reply_fn=fake_deliver))
                 open_cases = store.list_staff_cases(status="open")
                 self.assertEqual([c["case_id"] for c in open_cases], [closed_case.case_id])
                 self.assertEqual(delivered[-1]["content"], REOPENED_CASE_FOLLOWUP_REPLY)
@@ -1964,7 +1987,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 classify_message("text", "静音舱"),
             )
             out_np = FlushOutcome(batch=res_np.batch, event_seqs=(res_np.seq,), route_stage="ready_for_triage")
-            asyncio.run(responder.apply_committed_plan(out_np, None, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out_np), None, deliver_reply_fn=fake_deliver))
             self.assertIsNone(store.get_active_clarification("gh_lib", "o_null_plan"))
         finally:
             store.close()
@@ -2057,7 +2080,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertEqual(plan1.stage_path, "decision_clarify")
             self.assertFalse(plan1.create_staff_todo)
             self.assertFalse(plan1.allow_closed_case_reopen)
-            asyncio.run(responder.apply_committed_plan(out1, plan1, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out1), plan1, deliver_reply_fn=fake_deliver))
             self.assertEqual(delivered[-1]["content"], "请问您想预约图书还是研习室空间？")
             self.assertIsNotNone(store.get_active_clarification("gh_lib", "o_nt_clarify"))
             assert_closed_case_untouched(case_clarify)
@@ -2072,7 +2095,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertEqual(plan2.stage_path, "clarify_limit_fallback")
             self.assertTrue(plan2.create_staff_todo)
             self.assertFalse(plan2.allow_closed_case_reopen)
-            asyncio.run(responder.apply_committed_plan(out2, plan2, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out2), plan2, deliver_reply_fn=fake_deliver))
             self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
             assert_closed_case_untouched(case_clarify)
             clarify_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_nt_clarify"]
@@ -2097,7 +2120,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertEqual(plan3.stage_path, "decision_staff")
             self.assertTrue(plan3.create_staff_todo)
             self.assertFalse(plan3.allow_closed_case_reopen)
-            asyncio.run(responder.apply_committed_plan(out3, plan3, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out3), plan3, deliver_reply_fn=fake_deliver))
             self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
             assert_closed_case_untouched(case_staff)
             staff_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_nt_staff"]
@@ -2126,7 +2149,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertEqual(plan4.stage_path, "tier2_staff")
             self.assertTrue(plan4.create_staff_todo)
             self.assertFalse(plan4.allow_closed_case_reopen)
-            asyncio.run(responder.apply_committed_plan(out4, plan4, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out4), plan4, deliver_reply_fn=fake_deliver))
             self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
             assert_closed_case_untouched(case_tier2)
             tier2_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_nt_tier2"]
@@ -2149,7 +2172,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             out5 = FlushOutcome(batch=res5.batch, event_seqs=(res5.seq,), route_stage="ready_for_triage")
             plan5 = asyncio.run(responder.triage(out5))
             self.assertTrue(plan5.allow_closed_case_reopen)
-            asyncio.run(responder.apply_committed_plan(out5, plan5, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out5), plan5, deliver_reply_fn=fake_deliver))
             self.assertEqual(delivered[-1]["content"], REOPENED_CASE_FOLLOWUP_REPLY)
             reopened = store.get_staff_case_with_messages(case_low_conf)
             assert reopened is not None
@@ -2256,7 +2279,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 self.assertEqual(plan.stage_path, "decision_clarify")
                 self.assertFalse(plan.create_staff_todo)
                 self.assertFalse(plan.allow_closed_case_reopen)
-                asyncio.run(responder.apply_committed_plan(out, plan, deliver_reply_fn=fake_deliver))
+                asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out), plan, deliver_reply_fn=fake_deliver))
                 self.assertEqual(delivered[-1]["content"], "请问您想预约图书还是研习室空间？")
                 assert_closed_untouched(closed_id)
                 active_snap = store.get_staff_case_with_messages(active_id)
@@ -2288,7 +2311,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 self.assertEqual(plan.stage_path, "decision_staff")
                 self.assertTrue(plan.create_staff_todo)
                 self.assertFalse(plan.allow_closed_case_reopen)
-                asyncio.run(responder.apply_committed_plan(out, plan, deliver_reply_fn=fake_deliver))
+                asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out), plan, deliver_reply_fn=fake_deliver))
                 self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
                 assert_closed_untouched(closed_id)
                 new_open = [
@@ -2387,7 +2410,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertEqual(plan1.stage_path, "tier2_fallback")
             self.assertTrue(plan1.create_staff_todo)
             self.assertFalse(plan1.allow_closed_case_reopen)
-            asyncio.run(responder.apply_committed_plan(out1, plan1, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out1), plan1, deliver_reply_fn=fake_deliver))
             self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
             assert_closed_untouched(case_timeout)
             to_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_t2_to"]
@@ -2412,7 +2435,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertEqual(plan2.stage_path, "clarify_limit_fallback")
             self.assertTrue(plan2.create_staff_todo)
             self.assertTrue(plan2.allow_closed_case_reopen)
-            asyncio.run(responder.apply_committed_plan(out2, plan2, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out2), plan2, deliver_reply_fn=fake_deliver))
             self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
             assert_closed_untouched(case_lowconf_new)
             lc_new_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_t2_lc_new"]
@@ -2434,7 +2457,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             out3 = FlushOutcome(batch=res3.batch, event_seqs=(res3.seq,), route_stage="ready_for_triage")
             plan3 = asyncio.run(responder.triage(out3))
             self.assertTrue(plan3.allow_closed_case_reopen)
-            asyncio.run(responder.apply_committed_plan(out3, plan3, deliver_reply_fn=fake_deliver))
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out3), plan3, deliver_reply_fn=fake_deliver))
             self.assertEqual(delivered[-1]["content"], REOPENED_CASE_FOLLOWUP_REPLY)
             reopened = store.get_staff_case_with_messages(case_lowconf_real)
             assert reopened is not None
@@ -4073,7 +4096,7 @@ class RagPresetAutoScanTests(unittest.TestCase):
             with patch.object(responder, "_schedule_rag_preset_scan", side_effect=lambda **kwargs: scanned.append(kwargs)):
                 asyncio.run(
                     responder.apply_committed_plan(
-                        outcome,
+                        _commit_ready_for_triage(store, outcome),
                         TriagePlan(
                             stage_path="tier2_short",
                             clarified_already=False,
@@ -4116,7 +4139,7 @@ class RagPresetAutoScanTests(unittest.TestCase):
                 event = store.ingest_event(payload, classify_message("text", question))
                 outcome = FlushOutcome(batch=event.batch, event_seqs=(event.seq,), route_stage="ready_for_triage")
                 asyncio.run(responder.apply_committed_plan(
-                    outcome,
+                    _commit_ready_for_triage(store, outcome),
                     TriagePlan(stage_path=stage, clarified_already=False, combined_question=question,
                                reply_text="答" * 1000 if index == 0 else "固定回复"),
                     deliver_reply_fn=deliver,

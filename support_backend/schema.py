@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -113,6 +113,7 @@ class BatchSnapshot:
     generation: int = 1
     preempt_count: int = 0
     preempt_locked: bool = False
+    maintenance_epoch: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -528,7 +529,8 @@ CREATE TABLE IF NOT EXISTS outbound_replies (
     outbox_case_context TEXT NOT NULL DEFAULT '',
     outbox_case_id INTEGER,
     outbox_expected_department TEXT,
-    outbox_clear_ignored_seq INTEGER
+    outbox_clear_ignored_seq INTEGER,
+    outbox_reader_event_seq INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS media_attachments (

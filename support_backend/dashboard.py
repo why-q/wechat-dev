@@ -2034,7 +2034,8 @@ _SOFT_NAV_SCRIPT = ACTION_DIALOG_SCRIPT + (
     "if(!window.fetch||!window.DOMParser)return;"
     "var LINK_SEL='.view-tabs a[href],.rag-tabs a[href],.case-filter-toggle a[href],.logs-kpi-strip a[href],.logs-paging a[href],.logs-trace-banner a[href],.log-corr-chip[href],.eval-history-link[href],.eval-filter-bar a[href],.rag-search-form a[href],.inbox-paging a[href],a[data-soft-nav]';"
     "var FORM_SEL='form.logs-filter-form,form.eval-filter-bar,form.rag-search-form,form[data-soft-nav]';"
-    "var cache=Object.create(null),cacheOrder=[],reqId=0,ctrl=null,enterTimer=0;"
+    "var cache=Object.create(null),cacheOrder=[],reqId=0,ctrl=null,enterTimer=0,focusVersion=0;"
+    "document.addEventListener('focusin',function(){focusVersion+=1;});"
     "function clearCache(){cache=Object.create(null);cacheOrder=[];}"
     "function putCache(k,html){"
     "if(!cache[k])cacheOrder.push(k);"
@@ -2063,7 +2064,7 @@ _SOFT_NAV_SCRIPT = ACTION_DIALOG_SCRIPT + (
     "});"
     "}"
     "}"
-    "function swapMain(html,url,push){"
+    "function swapMain(html,url,push,focusVersionAtNavigation){"
     "var cur=document.getElementById('main-content');"
     "if(!cur)return false;"
     "var doc=new DOMParser().parseFromString(html,'text/html');"
@@ -2094,10 +2095,12 @@ _SOFT_NAV_SCRIPT = ACTION_DIALOG_SCRIPT + (
     "animTargets.forEach(function(el){el.classList.add('view-swap-enter');});"
     "if(animTargets.length){enterTimer=setTimeout(function(){animTargets.forEach(function(el){el.classList.remove('view-swap-enter');});},180);}"
     "if(push&&history.pushState)history.pushState({softNav:true},'',url);"
+    "if(focusVersionAtNavigation!==null&&focusVersionAtNavigation===focusVersion){var title=document.getElementById('page-title');if(title&&title.focus)title.focus({preventScroll:true});}"
     "try{window.dispatchEvent(new CustomEvent('dashboard:content-swapped',{detail:{url:url}}));}catch(e){}"
     "return true;"
     "}"
-    "function navigate(url,push){"
+    "function navigate(url,push,keyboard){"
+    "var focusVersionAtNavigation=keyboard?focusVersion:null;"
     "var cur=document.getElementById('main-content');"
     "if(!cur){location.assign(url);return;}"
     "var key=normUrl(url);"
@@ -2105,7 +2108,7 @@ _SOFT_NAV_SCRIPT = ACTION_DIALOG_SCRIPT + (
     "var cacheable=location.pathname!=='/dashboard/staff-feedback';"
     "var hit=cacheable&&cache[key];"
     "if(hit&&Date.now()-hit.ts<15000){"
-    "if(swapMain(hit.html,key,push))return;"
+    "if(swapMain(hit.html,key,push,focusVersionAtNavigation))return;"
     "}"
     "cur.classList.add('view-swap-loading');"
     "cur.setAttribute('aria-busy','true');"
@@ -2121,7 +2124,7 @@ _SOFT_NAV_SCRIPT = ACTION_DIALOG_SCRIPT + (
     "}).then(function(html){"
     "if(html===null||myId!==reqId)return;"
     "if(cacheable)putCache(key,html);"
-    "if(!swapMain(html,key,push))location.assign(key);"
+    "if(!swapMain(html,key,push,focusVersionAtNavigation))location.assign(key);"
     "}).catch(function(err){"
     "if(err&&err.name==='AbortError')return;"
     "if(myId!==reqId)return;"
@@ -2140,7 +2143,7 @@ _SOFT_NAV_SCRIPT = ACTION_DIALOG_SCRIPT + (
     "var cur=document.getElementById('main-content');"
     "if(target===normUrl(location.href)&&(!cur||!cur.classList.contains('view-swap-loading')))return;"
     "optimisticActive(a);"
-    "navigate(target,true);"
+    "navigate(target,true,e.detail===0);"
     "});"
     "document.addEventListener('submit',function(e){"
     "if(e.defaultPrevented)return;"
@@ -3452,7 +3455,7 @@ def _compact_page_head(
     return (
         '<section class="page-head page-head--compact" aria-labelledby="page-title">'
         '<div class="page-title-group">'
-        f'<h1 id="page-title">{escape_html(title)}</h1>'
+        f'<h1 id="page-title" tabindex="-1">{escape_html(title)}</h1>'
         f"{sub_html}"
         "</div>"
         f"{meta_html}"
@@ -3697,16 +3700,21 @@ def _format_feedback_export(
             )
         return ("\ufeff" + buf.getvalue()).encode("utf-8"), "text/csv; charset=utf-8"
 
-    count_text = f"{len(items)} 条（已达到单次导出上限）" if truncated else f"{len(items)} 条"
     lines = [
         "# 图书馆智能客服 · 读者意见反馈文档",
         "",
         f"- **导出时间**：{exported_utc8} (UTC+8)",
         f"- **导出人**：{operator or 'staff'}",
-        f"- **反馈条数**：{count_text}",
-        "- **隐私说明**：本导出文档已自动剥离读者 OpenID 与账户标识。",
-        "",
+        f"- **反馈条数**：{len(items)} 条",
+        "- **隐私说明**：只省略单独存储的读者标识和账号标识。"
+        "反馈正文和馆员备注可能含个人信息，分享前请人工核对。",
     ]
+    if truncated:
+        lines.append(
+            f"- **导出已截断**：超出每次 {DEFAULT_FEEDBACK_EXPORT_LIMIT} 条上限，"
+            f"仅导出最新 {len(items)} 条，更早的记录未导出。"
+        )
+    lines.append("")
     if not items:
         lines.append("当前暂无读者意见反馈记录。")
         lines.append("")
@@ -4348,6 +4356,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "inbox-already-staff": ("该条私信已关联人工工单（若原工单已忽略则已恢复）。", "info"),
     "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或 24 小时无追问将自动结案）；系统将自动检查是否可整理为常用模板。", "info"),
     "replied-campus-pending": ("微信回复已发送，工单仍待校区确认。", "info"),
+    "reply-sent-followup": ("微信回复已发送；读者有新消息，工单仍待跟进。", "info"),
     "reply-sent-closed": ("微信回复已发送，工单仍为「已结案」。", "info"),
     "shadow-sent": ("已将智能客服的参考回复通过微信发送给读者。", "info"),
     "shadow-already-sent": ("该条参考回复已发送给读者，无需重复发送。", "info"),
@@ -4366,6 +4375,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
 _LIBRARIAN_REPLY_JSON_STATUS_MAP: dict[str, int] = {
     "replied": 200,
     "replied-campus-pending": 200,
+    "reply-sent-followup": 200,
     "reply-sent-closed": 200,
     "invalid": 400,
     "image-invalid": 400,
@@ -5501,6 +5511,8 @@ def _librarian_reply_success_code(store: SupportStore, case_id: int | None) -> s
             return "reply-sent-closed"
         if case["status"] == "open" and case["needs_campus"] and not case["campus"]:
             return "replied-campus-pending"
+        if case["status"] == "open":
+            return "reply-sent-followup"
     return "replied"
 
 
@@ -5968,7 +5980,7 @@ def create_dashboard_router(
                 case_id = kwargs.get("source_case_id")
                 if case_id is not None and not store.can_access_case(case_id, department):
                     return
-            await asyncio.to_thread(_auto_scan_preset_draft_sync, **kwargs)
+            await pipeline.run_staff_action_in_thread(_auto_scan_preset_draft_sync, **kwargs)
 
     @router.get("/dashboard/static/dashboard.css")
     async def dashboard_stylesheet(request: Request) -> Response:
@@ -7101,8 +7113,13 @@ def create_dashboard_router(
             )
         return _redirect_librarian("draft-created", **redir_kw)
 
+    def _triage_epoch(request: Request) -> int | None:
+        pipeline = getattr(request.app.state, "support_pipeline", None)
+        return pipeline.staff_reply_epoch() if pipeline is not None else None
+
     @router.post("/dashboard/admin/triage/{run_id}/feedback")
     async def save_triage_feedback(request: Request, run_id: int) -> Response:
+        epoch = _triage_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7121,8 +7138,8 @@ def create_dashboard_router(
         note = form.get("note", "").strip()
         if expected_route not in _VALID_TRIAGE_FEEDBACK_ROUTES or len(note) > _MAX_NOTE_LENGTH:
             return _redirect_admin("invalid")
-        saved = store.upsert_triage_feedback(
-            run_id=run_id,
+        saved = store.apply_to_history(
+            epoch, store.upsert_triage_feedback, run_id=run_id,
             expected_route=expected_route,
             note=note,
             operator_username=principal.username,
@@ -7137,6 +7154,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/triage/{run_id}/draft-preset")
     async def draft_preset_from_triage(request: Request, run_id: int) -> Response:
+        epoch = _triage_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7148,7 +7166,7 @@ def create_dashboard_router(
         if run_id < 1 or run_id > _MAX_SQLITE_INTEGER:
             return _redirect_admin("invalid")
 
-        run = store.get_triage_run(run_id)
+        run = store.apply_to_history(epoch, store.get_triage_run, run_id)
         if run is None:
             return _redirect_admin("not-found")
         question = str(run.get("reader_text") or "").strip()
@@ -7171,7 +7189,8 @@ def create_dashboard_router(
             llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
             **proposal_extra,
         )
-        store.create_preset_draft(
+        draft = store.apply_to_history(
+            epoch, store.create_preset_draft,
             source_case_id=run.get("staff_case_id"),
             source_question=question,
             staff_reply=staff_reply,
@@ -7185,10 +7204,13 @@ def create_dashboard_router(
             ai_generation_note=proposal.note,
             created_by=principal.username,
         )
+        if draft is None:
+            return _redirect_admin("not-found")
         return _redirect_presets("saved", tab="draft")
 
     @router.post("/dashboard/admin/triage/{run_id}/to-feedback")
     async def convert_triage_to_feedback(request: Request, run_id: int) -> Response:
+        epoch = _triage_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7200,7 +7222,7 @@ def create_dashboard_router(
         if run_id < 1 or run_id > _MAX_SQLITE_INTEGER:
             return _redirect_admin("invalid")
         converted = await asyncio.to_thread(
-            store.convert_triage_run_to_feedback,
+            store.apply_to_history, epoch, store.convert_triage_run_to_feedback,
             run_id,
             operator_username=principal.username,
         )
@@ -7216,6 +7238,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/triage/{run_id}/to-staff")
     async def escalate_triage_to_staff(request: Request, run_id: int) -> Response:
+        epoch = _triage_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7227,7 +7250,7 @@ def create_dashboard_router(
         if run_id < 1 or run_id > _MAX_SQLITE_INTEGER:
             return _redirect_admin("invalid")
         escalated = await asyncio.to_thread(
-            store.escalate_triage_run_to_staff_case,
+            store.apply_to_history, epoch, store.escalate_triage_run_to_staff_case,
             run_id,
             operator_username=principal.username,
         )
@@ -7243,6 +7266,7 @@ def create_dashboard_router(
 
     @router.post("/dashboard/admin/triage/{run_id}/learn-rule")
     async def learn_rule_from_triage(request: Request, run_id: int) -> Response:
+        epoch = _triage_epoch(request)
         principal, error = await _auth(request, require_admin=True)
         if error is not None or principal is None:
             return error or _plain_error(403, "admin access required")
@@ -7256,7 +7280,7 @@ def create_dashboard_router(
             return _plain_error(503, "dashboard data unavailable")
         if run_id < 1 or run_id > _MAX_SQLITE_INTEGER:
             return _redirect_admin("invalid")
-        run = await asyncio.to_thread(store.get_triage_run, run_id)
+        run = await asyncio.to_thread(store.apply_to_history, epoch, store.get_triage_run, run_id)
         if run is None:
             return _redirect_admin("not-found")
 
@@ -7299,20 +7323,6 @@ def create_dashboard_router(
         if not ok:
             return _redirect_admin("triage-learn-blocked", reason=block_reason)
 
-        try:
-            await asyncio.to_thread(
-                store.create_manual_learned_rule,
-                target_kind=target_kind,
-                target_id=target_id,
-                match_type="exact",
-                pattern=pattern,
-                operator_username=principal.username,
-            )
-        except ValueError as exc:
-            if "duplicate_pattern" in str(exc):
-                return _redirect_admin("triage-rule-conflict")
-            return _redirect_admin("invalid")
-
         route_map = {
             "preset": "tier1_preset",
             "greeting": "greeting",
@@ -7323,13 +7333,24 @@ def create_dashboard_router(
         mapped_route = route_map.get(target_kind, "ok")
         existing_fb = run.get("audit_feedback") if isinstance(run.get("audit_feedback"), Mapping) else None
         existing_note = str(existing_fb.get("note") or "").strip() if existing_fb else ""
-        await asyncio.to_thread(
-            store.upsert_triage_feedback,
-            run_id=run_id,
-            expected_route=mapped_route,
-            note=existing_note,
-            operator_username=principal.username,
-        )
+
+        def learn() -> dict[str, Any] | None:
+            store.create_manual_learned_rule(
+                target_kind=target_kind, target_id=target_id, match_type="exact",
+                pattern=pattern, operator_username=principal.username,
+            )
+            return store.upsert_triage_feedback(
+                run_id=run_id, expected_route=mapped_route, note=existing_note,
+                operator_username=principal.username,
+            )
+
+        try:
+            if await asyncio.to_thread(store.apply_to_history, epoch, learn) is None:
+                return _redirect_admin("not-found")
+        except ValueError as exc:
+            if "duplicate_pattern" in str(exc):
+                return _redirect_admin("triage-rule-conflict")
+            return _redirect_admin("invalid")
         if responder is not None and hasattr(responder, "reload_learned_rules"):
             await asyncio.to_thread(responder.reload_learned_rules)
         return _redirect_admin("triage-rule-learned")
@@ -7879,7 +7900,7 @@ def create_dashboard_router(
         send_receipt = form.get("send_receipt", "").strip().lower() == "yes"
         if send_receipt and not principal.has_permission(PERM_REPLY_READER):
             return _plain_error(403, "reply permission required")
-        if send_receipt and epoch is None:
+        if epoch is None:
             return _redirect_librarian("not-found", **redir_kw)
 
         target = store.get_inbox_event_target(event_seq)
@@ -7893,36 +7914,59 @@ def create_dashboard_router(
         async with reply_context as admitted_epoch:
             if send_receipt and admitted_epoch is None:
                 return _redirect_librarian("not-found", **redir_kw)
+            receipt_text = ""
+            if send_receipt:
+                tpl_cat = _active_template_catalog(request, store)
+                receipt_text = (
+                    (tpl_cat.get_reply("feedback") if tpl_cat is not None else "")
+                    or store.get_builtin_template_overrides().get("feedback")
+                    or FEEDBACK_RECEIVED_REPLY
+                )
             converted = await asyncio.to_thread(
                 store.convert_inbound_event_to_feedback,
                 event_seq,
                 operator_username=principal.username,
+                receipt_text=receipt_text or None,
+                expected_maintenance_epoch=admitted_epoch if send_receipt else epoch,
             )
             if converted is None:
                 return _redirect_librarian("not-found", **redir_kw)
-            if converted.get("already_existed"):
-                return _redirect_librarian("inbox-already-feedback", **redir_kw)
+            batch_id = converted.get("batch_id")
+            if batch_id is not None:
+                if converted.get("status") == "open":
+                    pipeline.notify_scheduler()
+                elif converted.get("status") == "processing":
+                    pipeline._cancel_batch_task(int(batch_id))
+                    pipeline._defer_immediate_batches(
+                        epoch=store.maintenance_epoch, first_id=int(batch_id),
+                    )
             if not send_receipt:
-                return _redirect_librarian("inbox-to-feedback", **redir_kw)
-            tpl_cat = _active_template_catalog(request, store)
-            receipt_text = (
-                (tpl_cat.get_reply("feedback") if tpl_cat is not None else "")
-                or store.get_builtin_template_overrides().get("feedback")
-                or FEEDBACK_RECEIVED_REPLY
-            )
-            quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
-            if not quota.get("can_reply"):
+                return _redirect_librarian(
+                    "inbox-already-feedback" if converted.get("already_existed") else "inbox-to-feedback",
+                    **redir_kw,
+                )
+            receipt_reply_id = converted.get("receipt_reply_id")
+            receipt_status = converted.get("receipt_status")
+            if receipt_reply_id is None:
+                return _redirect_librarian("inbox-already-feedback", **redir_kw)
+            if receipt_status == "sent":
+                return _redirect_librarian(
+                    "inbox-already-feedback" if converted.get("already_existed") else "inbox-to-feedback-sent",
+                    **redir_kw,
+                )
+            if receipt_status in {"unknown", "sending"}:
+                return _redirect_librarian("send-unknown", **redir_kw)
+            if receipt_status == "failed":
                 return _redirect_librarian("inbox-feedback-receipt-failed", **redir_kw)
-            delivery = await pipeline.deliver_staff_reply(
-                account_id=target["account_id"],
-                reader_id=target["reader_id"],
-                trigger_ref_id=event_seq,
-                content=receipt_text,
-                operator_username=principal.username,
-                seq=event_seq,
+            delivery = await pipeline.deliver_pending_feedback_receipt(
+                int(receipt_reply_id), expected_maintenance_epoch=admitted_epoch,
             )
             if not delivery.get("ok"):
-                return _redirect_librarian("inbox-feedback-receipt-failed", **redir_kw)
+                return _redirect_librarian(
+                    "send-unknown" if delivery.get("status") == "unknown"
+                    else "inbox-feedback-receipt-failed",
+                    **redir_kw,
+                )
         return _redirect_librarian("inbox-to-feedback-sent", **redir_kw)
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/to-staff")
@@ -8487,6 +8531,11 @@ def create_dashboard_router(
         stamp = datetime.fromtimestamp(float(now_epoch), tz=_UTC8).strftime("%Y%m%d-%H%M%S")
         ext = "csv" if fmt == "csv" else "md"
         filename = f"library-feedback-{stamp}.{ext}"
+        disposition = f'attachment; filename="{filename}"'
+        if ext == "csv" and truncated:
+            fallback = f"library-feedback-{stamp}-truncated-latest-{exported_count}.csv"
+            marked = quote(f"已截断-仅最新{exported_count}条-{filename}", safe="")
+            disposition = f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{marked}'
         log_info(
             "dashboard",
             "feedback.exported",
@@ -8502,7 +8551,7 @@ def create_dashboard_router(
         )
         headers = {
             **_SECURITY_HEADERS,
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": disposition,
             "X-Export-Count": str(exported_count),
             "X-Export-Truncated": "true" if truncated else "false",
         }

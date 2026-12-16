@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 import contextlib
 from contextvars import copy_context
 from functools import partial, wraps
 import inspect
+import json
 import logging
 import sqlite3
 import threading
@@ -54,6 +56,7 @@ BatchFlushedHook = Callable[[FlushOutcome], Awaitable[Any] | Any]
 CommitHandlerHook = Callable[[FlushOutcome, Any], Awaitable[None] | None]
 OnPurgeHook = Callable[[], Awaitable[Any] | Any]
 _T = TypeVar("_T")
+_RecoveryWork = deque[tuple[tuple[str, str], tuple[list[sqlite3.Row], list[FlushOutcome]]]]
 
 _LOGGER = logging.getLogger("uvicorn.error")
 DEFAULT_MAX_CONCURRENT_TRIAGE = 4
@@ -73,6 +76,23 @@ class _ReaderReplyLockPool:
         self._guard = threading.Lock()
         self._entries: dict[tuple[int, str, str], tuple[asyncio.Lock, int]] = {}
         self._owners: dict[tuple[int, str, str], asyncio.Task[Any] | None] = {}
+        self._deferred: dict[tuple[int, str, str], Future[None]] = {}
+
+    def defer_release(self, account_id: str, reader_id: str, completion: Future[None]) -> None:
+        key = (id(asyncio.get_running_loop()), account_id, reader_id)
+        with self._guard:
+            if self._owners.get(key) is asyncio.current_task():
+                self._deferred[key] = completion
+
+    def _release_entry(self, key: tuple[int, str, str], lock: asyncio.Lock) -> None:
+        with self._guard:
+            current = self._entries.get(key)
+            if current is not None and current[0] is lock:
+                if current[1] <= 1:
+                    self._entries.pop(key, None)
+                else:
+                    self._entries[key] = (lock, current[1] - 1)
+            lock.release()
 
     @contextlib.asynccontextmanager
     async def acquire(self, account_id: str, reader_id: str):
@@ -91,25 +111,31 @@ class _ReaderReplyLockPool:
             else:
                 lock, count = entry
                 self._entries[key] = (lock, count + 1)
+        acquired = False
         try:
-            async with lock:
-                with self._guard:
-                    self._owners[key] = task
-                try:
-                    yield
-                finally:
-                    with self._guard:
-                        self._owners.pop(key, None)
-        finally:
+            await lock.acquire()
+            acquired = True
             with self._guard:
-                current = self._entries.get(key)
-                if current is not None:
-                    cur_lock, count = current
-                    if cur_lock is lock:
-                        if count <= 1:
+                self._owners[key] = task
+            try:
+                yield
+            finally:
+                with self._guard:
+                    self._owners.pop(key, None)
+                    deferred = self._deferred.pop(key, None)
+                if deferred is not None:
+                    deferred.add_done_callback(lambda _result: self._release_entry(key, lock))
+                else:
+                    self._release_entry(key, lock)
+        finally:
+            if not acquired:
+                with self._guard:
+                    current = self._entries.get(key)
+                    if current is not None and current[0] is lock:
+                        if current[1] <= 1:
                             self._entries.pop(key, None)
                         else:
-                            self._entries[key] = (cur_lock, count - 1)
+                            self._entries[key] = (lock, current[1] - 1)
 
 
 def _safe_token(value: str) -> str:
@@ -168,8 +194,11 @@ class SupportPipeline:
         self._staff_send_guard = threading.Lock()
         self._history_maintenance_active = False
         self._history_maintenance_lock: asyncio.Lock | None = None
-        self._debounced_dispatches: set[asyncio.Task[Any]] = set()
-        self._staff_send_epochs: dict[tuple[asyncio.Task[Any] | None, str, str], int] = {}
+        self._debounced_dispatches: dict[asyncio.Future[None], tuple[str, str]] = {}
+        self._scheduled_debounces: dict[asyncio.Task[None], tuple[str, str]] = {}
+        self._staff_send_epochs: dict[
+            tuple[asyncio.Task[Any] | None, str, str], tuple[int, Future[None]]
+        ] = {}
         self._pending_staff_sends: dict[Future[None], asyncio.Future[Any] | None] = {}
         # Serialize context reads through commit without blocking staff replies during model calls.
         self._batch_locks = _ReaderReplyLockPool()
@@ -219,6 +248,8 @@ class SupportPipeline:
         self._wakeup: asyncio.Event | None = None
         self._stop_requested = False
         self._scheduler_task: asyncio.Task[None] | None = None
+        self._startup_recovery_done: asyncio.Future[None] | None = None
+        self._startup_recovery_readers: dict[tuple[str, str], asyncio.Future[None] | None] = {}
         self._flush_lock: asyncio.Lock | None = None
         self._triage_sem: asyncio.Semaphore | None = None
         self._triage_sem_loop: asyncio.AbstractEventLoop | None = None
@@ -393,7 +424,7 @@ class SupportPipeline:
                 async with self._flush_lock:
                     await self._cancel_inflight_tasks_locked()
                 while self._debounced_dispatches:
-                    await asyncio.gather(*tuple(self._debounced_dispatches), return_exceptions=True)
+                    await asyncio.gather(*(asyncio.shield(finished) for finished in self._debounced_dispatches))
                 while True:
                     with self._staff_send_guard:
                         pending_sends = tuple(self._pending_staff_sends)
@@ -472,37 +503,35 @@ class SupportPipeline:
                 except Exception as exc:
                     _LOGGER.warning("Post-restore %s failed: reason=%s", name, type(exc).__name__)
 
-    async def start(self) -> list[FlushOutcome]:
-        """Start background scheduler and recover batches and unstarted inbound work."""
+    async def start(self, *, wait_for_recovery: bool = True) -> list[FlushOutcome]:
+        """Start the scheduler and optionally wait for the initial batch and reply recovery."""
         self._loop = asyncio.get_running_loop()
         self._wakeup = asyncio.Event()
         self._flush_lock = asyncio.Lock()
         self._stop_requested = False
 
         epoch, pending_replies = await asyncio.to_thread(self.store.recover_pending_outbound_replies)
+        recovered_flushed = (
+            await asyncio.to_thread(self.store.recover_uncommitted_flushed_batches)
+            if self.commit_handler is not None else []
+        )
+        by_reader: defaultdict[tuple[str, str], tuple[list[sqlite3.Row], list[FlushOutcome]]] = defaultdict(
+            lambda: ([], []),
+        )
         for row in pending_replies:
-            if self._stop_requested or self.store.maintenance_epoch != epoch:
-                break
-            async with self.reader_reply_locks.acquire(row["account_id"], row["reader_id"]):
-                await self._deliver_reply(
-                    account_id=row["account_id"], reader_id=row["reader_id"],
-                    trigger_kind=row["trigger_kind"], trigger_ref_id=row["trigger_ref_id"],
-                    content=row["content"], seq=row["outbox_event_seq"], batch_id=row["batch_id"],
-                    case_id=row["staff_case_id"], outbox_run_id=row["outbox_run_id"], recovery_epoch=epoch,
-                )
-
-        recovered_flushed: list[FlushOutcome] = []
-        if self.commit_handler is not None:
-            uncommitted = await asyncio.to_thread(
-                self.store.recover_uncommitted_flushed_batches
-            )
-            for outcome in uncommitted:
-                if self._stop_requested:
-                    break
-                recovered_flushed.append(outcome)
-                await self._dispatch_debounced(outcome, expected_maintenance_epoch=epoch)
-
-        recovered_open = await self.flush_due_now()
+            by_reader[row["account_id"], row["reader_id"]][0].append(row)
+        for outcome in recovered_flushed:
+            batch = outcome.batch
+            by_reader[batch.account_id, batch.reader_id][1].append(outcome)
+        recovery = deque(by_reader.items())
+        recovered_open = []
+        if wait_for_recovery:
+            recovered_open = await self._drain_due_batches(recovery=recovery, recovery_epoch=epoch)
+        else:
+            self._startup_recovery_done = self._loop.create_future()
+            self._startup_recovery_readers = dict.fromkeys(by_reader)
+        if self._stop_requested:
+            return [*recovered_flushed, *recovered_open] if wait_for_recovery else []
         try:
             await self.purge_expired_now()
         except Exception as exc:
@@ -523,9 +552,12 @@ class SupportPipeline:
         now_epoch = self.store.now()
         self._last_purge_epoch = now_epoch
         self._last_stale_recovery_epoch = now_epoch
+        self._start_recovery_readers(recovery, epoch)
         self._defer_immediate_batches(epoch=self.store.maintenance_epoch)
         recovered_immediate = await self._refill_immediate_tasks()
-        self._scheduler_task = self._loop.create_task(self._scheduler_loop(), name="support-merge-scheduler")
+        self._scheduler_task = self._loop.create_task(
+            self._scheduler_loop(recovery, epoch), name="support-merge-scheduler",
+        )
 
         epoch, pending_replies = await asyncio.to_thread(self.store.recover_pending_inbound_work)
         self._notify_inbound_media(epoch)
@@ -566,7 +598,7 @@ class SupportPipeline:
             str(bool(self.gray_enroll_keyword)).lower(),
             extra={"_runtime_log_recorded": True},
         )
-        return [*recovered_flushed, *recovered_open]
+        return [*recovered_flushed, *recovered_open] if wait_for_recovery else []
 
     async def stop(self, *, drain_timeout_seconds: float = 5.0) -> None:
         """Stop timers, briefly drain scheduler and in-flight tasks within timeout, and cancel pending."""
@@ -584,6 +616,7 @@ class SupportPipeline:
             tasks_to_drain.add(task)
         tasks_to_drain.update(self._draining_tasks)
         tasks_to_drain.update(self._immediate_tasks)
+        tasks_to_drain.update(self._scheduled_debounces)
         for task in self._media_tasks:
             if not task.done() and task.get_loop() is loop:
                 tasks_to_drain.add(task)
@@ -606,6 +639,14 @@ class SupportPipeline:
                 await bg_res
 
         self._scheduler_task = None
+        if self._startup_recovery_done is not None:
+            self._startup_recovery_done.set_result(None)
+            self._startup_recovery_done = None
+        self._scheduled_debounces.clear()
+        for waiting in self._startup_recovery_readers.values():
+            if waiting is not None:
+                waiting.set_result(None)
+        self._startup_recovery_readers.clear()
         self._active_tasks.clear()
         self._immediate_tasks.clear()
         self._immediate_backlog = None
@@ -842,18 +883,31 @@ class SupportPipeline:
         )
         return result
 
+    async def _wait_for_history_epoch(self, epoch: int) -> bool:
+        while self._history_maintenance_active:
+            lock = self._history_maintenance_lock
+            assert lock is not None
+            async with lock:
+                pass
+        return epoch == self.store.maintenance_epoch
+
     async def process_ingest_side_effects(self, result: IngestResult, payload: dict[str, Any]) -> None:
         """Execute post-commit actions: contact/feedback replies, pre-flushes, or merge/preempt."""
         # The HTTP response may have waited in the queue across a clear or restore.
-        if (
-            result.duplicate
-            or result.maintenance_epoch != self.store.maintenance_epoch
-            or self._history_maintenance_active
-        ):
+        if result.duplicate or not await self._wait_for_history_epoch(result.maintenance_epoch):
             return
         for pre in result.pre_flushed:
+            reader = (pre.batch.account_id, pre.batch.reader_id)
+            if reader in self._startup_recovery_readers:
+                recovered = self._startup_recovery_readers[reader]
+                if recovered is None:
+                    recovered = asyncio.get_running_loop().create_future()
+                    self._startup_recovery_readers[reader] = recovered
+                await asyncio.shield(recovered)
+                if self._stop_requested:
+                    return
             await self._dispatch_debounced(pre, expected_maintenance_epoch=result.maintenance_epoch)
-            if result.maintenance_epoch != self.store.maintenance_epoch:
+            if not await self._wait_for_history_epoch(result.maintenance_epoch):
                 return
 
         category = result.filter_decision.category
@@ -867,9 +921,9 @@ class SupportPipeline:
             return
         if result.pending_direct_reply:
             epoch, pending = await asyncio.to_thread(self.store.pending_inbound_replies, result.seq)
-            if pending and epoch == result.maintenance_epoch:
+            if pending and epoch == result.maintenance_epoch and await self._wait_for_history_epoch(epoch):
                 await self._process_pending_inbound_reply(pending[0], epoch)
-            if result.maintenance_epoch != self.store.maintenance_epoch:
+            if not await self._wait_for_history_epoch(result.maintenance_epoch):
                 return
 
         if category == "question" and result.batch is not None:
@@ -1148,48 +1202,110 @@ class SupportPipeline:
             )
 
     async def flush_due_now(self) -> list[FlushOutcome]:
-        """Flush all open debounce batches whose deadline has arrived and run downstream hooks."""
+        """Flush open debounce batches due now and wait for their downstream hooks."""
+        return await self._drain_due_batches()
+
+    def _busy_debounce_readers(
+        self, dispatches: Mapping[asyncio.Task[None], tuple[str, str]],
+    ) -> tuple[tuple[str, str], ...]:
+        readers = set(self._debounced_dispatches.values())
+        readers.update(dispatches.values())
+        if dispatches is not self._scheduled_debounces:
+            readers.update(self._scheduled_debounces.values())
+        return tuple(readers)
+
+    def _background_slots(self) -> int:
+        return self.max_concurrent_triage - len(self._scheduled_debounces) - len(self._immediate_tasks)
+
+    async def _start_due_batches(
+        self, dispatches: dict[asyncio.Task[None], tuple[str, str]], cutoff: float,
+    ) -> list[FlushOutcome]:
+        if self._stop_requested or self._history_maintenance_active:
+            return []
         if self._flush_lock is None:
             self._flush_lock = asyncio.Lock()
-        if self._history_maintenance_active:
-            return []
+        epoch = self.store.maintenance_epoch
+        async with self._flush_lock:
+            if self._stop_requested or self._history_maintenance_active or epoch != self.store.maintenance_epoch:
+                return []
+            if dispatches is self._scheduled_debounces:
+                slots = self._background_slots()
+            else:
+                slots = self.max_concurrent_triage - len(dispatches)
+                if self._startup_recovery_done is not None:
+                    slots = min(slots, self._background_slots())
+            if slots <= 0:
+                return []
+            outcomes = await asyncio.to_thread(
+                self.store.flush_due_batches, now_epoch=cutoff, limit=slots,
+                blocked_readers=self._busy_debounce_readers(dispatches),
+            )
+            if not self._stop_requested:
+                for outcome in outcomes:
+                    batch = outcome.batch
+                    task = asyncio.create_task(self._dispatch_debounced(outcome, expected_maintenance_epoch=epoch))
+                    dispatches[task] = (batch.account_id, batch.reader_id)
+                    task.add_done_callback(self._wake_after_debounce)
+        return outcomes
+
+    def _wake_after_debounce(self, _task: asyncio.Task[None]) -> None:
+        self.notify_scheduler()
+
+    def _start_recovery_readers(self, recovery: _RecoveryWork, epoch: int) -> None:
+        if not recovery or self._stop_requested or self._history_maintenance_active:
+            return
+        if epoch != self.store.maintenance_epoch:
+            for reader, _ in recovery:
+                self._release_startup_reader(reader)
+            recovery.clear()
+            return
+        while recovery and self._background_slots() > 0:
+            reader, (pending, flushed) = recovery.popleft()
+            task = asyncio.create_task(self._recover_reader_work(pending, flushed, epoch))
+            self._scheduled_debounces[task] = reader
+            task.add_done_callback(partial(self._startup_reader_done, reader, epoch))
+
+    def _release_startup_reader(self, reader: tuple[str, str]) -> None:
+        recovered = self._startup_recovery_readers.pop(reader, None)
+        if recovered is not None:
+            recovered.set_result(None)
+
+    def _startup_reader_done(self, reader: tuple[str, str], epoch: int, _task: asyncio.Task[None]) -> None:
+        if reader in self._startup_recovery_readers:
+            self._release_startup_reader(reader)
+            if not self._stop_requested and not self._history_maintenance_active and epoch == self.store.maintenance_epoch:
+                self._defer_immediate_batches(epoch=epoch)
+                return
+        self.notify_scheduler()
+
+    async def _drain_due_batches(
+        self, *, recovery: _RecoveryWork | None = None, recovery_epoch: int = 0,
+    ) -> list[FlushOutcome]:
         cutoff = self.store.now()
         outcomes: list[FlushOutcome] = []
-        dispatches: set[asyncio.Task[None]] = set()
+        dispatches = self._scheduled_debounces if recovery is not None else {}
         dispatch_error: BaseException | None = None
         try:
             while True:
-                while (
-                    not self._stop_requested
-                    and not self._history_maintenance_active
-                    and len(dispatches) < self.max_concurrent_triage
-                ):
-                    epoch = self.store.maintenance_epoch
-                    async with self._flush_lock:
-                        if (
-                            self._stop_requested or self._history_maintenance_active
-                            or epoch != self.store.maintenance_epoch
-                        ):
-                            break
-                        batch_outcomes = await asyncio.to_thread(
-                            self.store.flush_due_batches,
-                            now_epoch=cutoff,
-                            limit=self.max_concurrent_triage - len(dispatches),
-                        )
-                    if not batch_outcomes:
-                        break
-                    outcomes.extend(batch_outcomes)
-                    dispatches.update(
-                        asyncio.create_task(
-                            self._dispatch_debounced(outcome, expected_maintenance_epoch=epoch)
-                        )
-                        for outcome in batch_outcomes
-                    )
+                if recovery:
+                    await self._wait_for_history_epoch(recovery_epoch)
+                    self._start_recovery_readers(recovery, recovery_epoch)
+                outcomes.extend(await self._start_due_batches(dispatches, cutoff))
                 if not dispatches:
-                    break
+                    if self._stop_requested or self._history_maintenance_active or not self._debounced_dispatches:
+                        break
+                    active = tuple(self._debounced_dispatches.items())
+                    readers_due = await asyncio.to_thread(
+                        self.store.due_open_readers, cutoff, tuple({reader for _, reader in active}),
+                    )
+                    blockers = [finished for finished, reader in active if reader in readers_due]
+                    if not blockers:
+                        break
+                    await asyncio.wait(blockers, return_when=asyncio.FIRST_COMPLETED)
+                    continue
                 done, _ = await asyncio.wait(dispatches, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
-                    dispatches.remove(task)
+                    dispatches.pop(task, None)
                     try:
                         task.result()
                     except BaseException as exc:
@@ -1198,19 +1314,43 @@ class SupportPipeline:
             if dispatch_error is not None:
                 raise dispatch_error
             return outcomes
-        except asyncio.CancelledError:
+        finally:
             for task in dispatches:
                 task.cancel()
             if dispatches:
                 await asyncio.gather(*dispatches, return_exceptions=True)
-            raise
+                dispatches.clear()
+
+    async def _recover_reader_work(
+        self, pending: list[sqlite3.Row], flushed: list[FlushOutcome], epoch: int,
+    ) -> None:
+        for row in pending:
+            if self._stop_requested or not await self._wait_for_history_epoch(epoch):
+                return
+            if row["trigger_kind"] == "staff_feedback_receipt":
+                await self.deliver_pending_feedback_receipt(row["reply_id"], expected_maintenance_epoch=epoch)
+                continue
+            async with self.reader_reply_locks.acquire(row["account_id"], row["reader_id"]):
+                await self._deliver_reply(
+                    account_id=row["account_id"], reader_id=row["reader_id"],
+                    trigger_kind=row["trigger_kind"], trigger_ref_id=row["trigger_ref_id"],
+                    content=row["content"], seq=row["outbox_event_seq"], batch_id=row["batch_id"],
+                    case_id=row["staff_case_id"], outbox_run_id=row["outbox_run_id"], recovery_epoch=epoch,
+                )
+        for outcome in flushed:
+            if self._stop_requested:
+                return
+            await self._dispatch_debounced(outcome, expected_maintenance_epoch=epoch)
 
     async def wait_for_idle(self, timeout: float = 5.0) -> None:
-        """Await immediate backlog, running generations, and draining or media tasks (for testing/shutdown)."""
+        """Await startup recovery and active background work (for testing/shutdown)."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
             tasks = self._immediate_tasks | self._draining_tasks | self._media_tasks
+            tasks.update(self._scheduled_debounces)
+            if self._startup_recovery_done is not None:
+                tasks.add(self._startup_recovery_done)
             has_backlog = self._immediate_backlog is not None and not self._stop_requested
             media_io = self._media_io if self._media_pending_epoch is not None and not self._media_paused else None
             if not tasks and not has_backlog and media_io is None:
@@ -1218,9 +1358,9 @@ class SupportPipeline:
             remaining = deadline - loop.time()
             if remaining <= 0.0:
                 raise asyncio.TimeoutError("Timed out waiting for immediate tasks")
-            if has_backlog and len(self._immediate_tasks) < self.max_concurrent_triage:
+            if has_backlog and self._background_slots() > 0:
                 await asyncio.wait_for(self._refill_immediate_tasks(), timeout=remaining)
-                tasks = self._immediate_tasks | self._draining_tasks | self._media_tasks
+                tasks.update(self._immediate_tasks)
             if tasks or media_io is not None:
                 await asyncio.wait(
                     tasks if media_io is None else (*tasks, media_io),
@@ -1263,8 +1403,10 @@ class SupportPipeline:
             self._cancel_batch_task(batch_id)
             self._defer_immediate_batches(epoch=epoch, first_id=batch_id)
             return False
-        if len(self._immediate_tasks) >= self.max_concurrent_triage or (
-            not from_backlog and (
+        if (
+            (batch.account_id, batch.reader_id) in self._startup_recovery_readers
+            or self._background_slots() <= 0
+            or not from_backlog and (
                 self._immediate_backlog is not None or (self._flush_lock is not None and self._flush_lock.locked())
             )
         ):
@@ -1280,6 +1422,7 @@ class SupportPipeline:
         return True
 
     def _immediate_task_done(self, batch_id: int, epoch: int, task: asyncio.Task[None]) -> None:
+        slots_were_full = self._background_slots() <= 0
         self._immediate_tasks.discard(task)
         tracked = self._active_tasks.get(batch_id)
         if tracked is not None and tracked[1] is task:
@@ -1288,14 +1431,21 @@ class SupportPipeline:
             return
         if task.cancelled():
             self._defer_immediate_batches(epoch=epoch, first_id=batch_id)
-        elif self._immediate_backlog is not None:
+        elif slots_were_full or self._immediate_backlog is not None:
             self.notify_scheduler()
 
     def _load_immediate_page(
-        self, epoch: int, first_id: int, cutoff: float | None, excluded: tuple[int, ...], limit: int
+        self, epoch: int, first_id: int, cutoff: float | None, excluded: tuple[int, ...], limit: int,
+        *, blocked_readers: tuple[tuple[str, str], ...] = (),
     ) -> list[BatchSnapshot]:
         store = self.store
         placeholders = ", ".join("?" for _ in excluded)
+        reader_filter = """
+            AND (b.account_id, b.reader_id) NOT IN (
+                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+            )
+        """ if blocked_readers else ""
+        reader_params = (json.dumps(blocked_readers),) if blocked_readers else ()
         with store._lock, store._conn:
             if store.maintenance_epoch != epoch:
                 return []
@@ -1304,6 +1454,7 @@ class SupportPipeline:
                 SELECT b.* FROM merge_batches AS b
                 WHERE b.batch_id >= ? AND (? IS NULL OR b.last_received_at_epoch <= ?)
                   AND b.batch_id NOT IN ({placeholders})
+                  {reader_filter}
                   AND (b.status = 'processing' OR (
                       b.status = 'queued' AND NOT EXISTS (
                           SELECT 1 FROM merge_batches AS active
@@ -1313,7 +1464,7 @@ class SupportPipeline:
                   ))
                 ORDER BY b.batch_id ASC LIMIT ?
                 """,
-                (first_id, cutoff, cutoff, *excluded, limit),
+                (first_id, cutoff, cutoff, *excluded, *reader_params, limit),
             ).fetchall()
             for i, row in enumerate(rows):
                 if row["status"] == "queued":
@@ -1341,12 +1492,13 @@ class SupportPipeline:
             if epoch != self.store.maintenance_epoch:
                 self._immediate_backlog = None
                 return 0
-            slots = self.max_concurrent_triage - len(self._immediate_tasks)
+            slots = self._background_slots()
             if slots <= 0:
                 return 0
             excluded = tuple(self._active_tasks.keys() | self._pending_promoted_batches)
             page = await self._call_store_with_sqlite_retry(
                 self._load_immediate_page, epoch, first_id, cutoff, excluded, slots,
+                blocked_readers=tuple(self._startup_recovery_readers),
             )
             if self._stop_requested or epoch != self.store.maintenance_epoch:
                 return 0
@@ -1648,15 +1800,27 @@ class SupportPipeline:
                 extra={"_runtime_log_recorded": True},
             )
 
-    async def _scheduler_loop(self) -> None:
+    async def _scheduler_loop(self, recovery: _RecoveryWork, recovery_epoch: int) -> None:
         assert self._wakeup is not None
         backoff = min(1.0, self.poll_interval_seconds)
         while not self._stop_requested:
             flush_failed = False
             made_progress = False
             try:
-                outcomes = await self.flush_due_now()
+                for task in tuple(self._scheduled_debounces):
+                    if task.done():
+                        del self._scheduled_debounces[task]
+                        if not task.cancelled():
+                            task.result()
+                self._start_recovery_readers(recovery, recovery_epoch)
+                outcomes = await self._start_due_batches(self._scheduled_debounces, self.store.now())
                 made_progress = bool(outcomes)
+                if (
+                    self._startup_recovery_done is not None and not recovery and not self._scheduled_debounces
+                    and not self._history_maintenance_active
+                ):
+                    self._startup_recovery_done.set_result(None)
+                    self._startup_recovery_done = None
             except Exception as exc:
                 flush_failed = True
                 log_error(
@@ -1743,7 +1907,12 @@ class SupportPipeline:
             deadline_failed = False
             next_deadline: float | None = None
             try:
-                next_deadline = await asyncio.to_thread(self.store.next_open_deadline)
+                if self._background_slots() > 0 and not self._history_maintenance_active:
+                    blocked = self._busy_debounce_readers(self._scheduled_debounces)
+                    if blocked:
+                        next_deadline = await asyncio.to_thread(self.store._next_eligible_open_deadline, blocked)
+                    else:
+                        next_deadline = await asyncio.to_thread(self.store.next_open_deadline)
             except Exception as exc:
                 deadline_failed = True
                 log_error(
@@ -1780,7 +1949,7 @@ class SupportPipeline:
                     )
                     delay = next_stale_delay if delay is None else min(delay, next_stale_delay)
 
-            if immediate_failed:
+            if immediate_failed or flush_failed:
                 delay = backoff if delay is None else min(delay, backoff)
             if delay is None:
                 await self._wakeup.wait()
@@ -1799,28 +1968,44 @@ class SupportPipeline:
             except asyncio.TimeoutError:
                 pass
 
-    async def _dispatch_debounced(
-        self, outcome: FlushOutcome, *, expected_maintenance_epoch: int | None = None,
-    ) -> None:
-        epoch = self.store.maintenance_epoch if expected_maintenance_epoch is None else expected_maintenance_epoch
-        while self._history_maintenance_active:
-            maintenance_lock = self._history_maintenance_lock
-            if maintenance_lock is None:
-                return
-            async with maintenance_lock:
-                pass
-        if epoch != self.store.maintenance_epoch:
+    async def _dispatch_debounced(self, outcome: FlushOutcome, *, expected_maintenance_epoch: int) -> None:
+        epoch = expected_maintenance_epoch
+        if not await self._wait_for_history_epoch(epoch):
             return
-        task = asyncio.current_task()
-        if task is not None:
-            self._debounced_dispatches.add(task)
+        finished = asyncio.get_running_loop().create_future()
+        reader = (outcome.batch.account_id, outcome.batch.reader_id)
+        self._debounced_dispatches[finished] = reader
         try:
-            async with self._batch_locks.acquire(outcome.batch.account_id, outcome.batch.reader_id):
-                if epoch == self.store.maintenance_epoch:
+            async with self._batch_locks.acquire(*reader):
+                if epoch != self.store.maintenance_epoch:
+                    return
+                # The next callback can arrive before an earlier batch's callback or scheduler task.
+                last_attempted = 0
+                while True:
+                    page = await asyncio.to_thread(
+                        self.store.recover_uncommitted_flushed_batches, through=outcome.batch, limit=1,
+                    )
+                    if not page:
+                        break
+                    pending = page[0]
+                    batch_id = pending.batch.batch_id
+                    if batch_id == last_attempted:
+                        return
+                    own_batch = batch_id == outcome.batch.batch_id
+                    if own_batch and pending.batch.generation == outcome.batch.generation:
+                        pending = outcome
+                    completed = await self._dispatch_flushed_outcome(pending, run_triage=True)
+                    if completed:
+                        await asyncio.to_thread(self.store.finish_debounce_dispatch, pending.batch, epoch)
+                    if own_batch:
+                        return
+                    last_attempted = batch_id
+                if outcome.route_stage != "ready_for_triage":
                     await self._dispatch_flushed_outcome(outcome, run_triage=True)
         finally:
-            if task is not None:
-                self._debounced_dispatches.discard(task)
+            del self._debounced_dispatches[finished]
+            finished.set_result(None)
+            self.notify_scheduler()
 
     async def _dispatch_flushed_outcome(
         self,
@@ -1829,7 +2014,7 @@ class SupportPipeline:
         run_triage: bool,
         triage_result: Any = None,
         triage_failed: bool = False,
-    ) -> None:
+    ) -> bool:
         epoch = self.store.maintenance_epoch
         source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
         safe_reason = _safe_token(outcome.same_case_reason) or "-"
@@ -1904,7 +2089,7 @@ class SupportPipeline:
                         outcome.batch.reader_id,
                     )
             if epoch != self.store.maintenance_epoch:
-                return
+                return False
             commit_failed = False
             if self.commit_handler is not None and not handoff_won:
                 try:
@@ -1956,10 +2141,15 @@ class SupportPipeline:
                     extra={"_runtime_log_recorded": True},
                 )
 
+        return not (triage_failed or commit_failed)
+
+    def _auto_reply_uses_allowlist(self, trigger_kind: str) -> bool:
+        return trigger_kind != "gray_enroll" and bool(self.auto_reply_allowlist or self.gray_enroll_keyword)
+
     async def auto_reply_shadow_reason(self, account_id: str, reader_id: str, trigger_kind: str) -> str | None:
         if not self.auto_reply_enabled or self.send_text_fn is None:
             return "disabled"
-        if trigger_kind != "gray_enroll" and (self.auto_reply_allowlist or self.gray_enroll_keyword):
+        if self._auto_reply_uses_allowlist(trigger_kind):
             allowed = await asyncio.to_thread(
                 self.store.is_allowlisted, account_id, reader_id, static_member=reader_id in self.auto_reply_allowlist
             )
@@ -2007,8 +2197,9 @@ class SupportPipeline:
         """Hold the reader's send context through delivery and local settlement."""
         key = (asyncio.current_task(), account_id, reader_id)
         with self._staff_send_guard:
-            active_epoch = self._staff_send_epochs.get(key)
-        if active_epoch is not None:
+            active = self._staff_send_epochs.get(key)
+        if active is not None:
+            active_epoch, _completion = active
             yield active_epoch if expected_epoch in (None, active_epoch) else None
             return
         epoch = self.staff_reply_epoch()
@@ -2020,7 +2211,7 @@ class SupportPipeline:
             with self._staff_send_guard:
                 if not self._history_maintenance_active and self.store.maintenance_epoch == epoch:
                     completion = Future[None]()
-                    self._staff_send_epochs[key] = epoch
+                    self._staff_send_epochs[key] = (epoch, completion)
                     self._pending_staff_sends[completion] = None
             if completion is None:
                 yield None
@@ -2029,11 +2220,16 @@ class SupportPipeline:
                 yield epoch
             finally:
                 with self._staff_send_guard:
-                    del self._staff_send_epochs[key]
-                    del self._pending_staff_sends[completion]
-                completion.set_result(None)
+                    pending = self._pending_staff_sends.get(completion)
+                    self._staff_send_epochs.pop(key, None)
+                    if pending is None:
+                        self._pending_staff_sends.pop(completion, None)
+                if pending is not None:
+                    self.reader_reply_locks.defer_release(account_id, reader_id, completion)
+                elif not completion.done():
+                    completion.set_result(None)
 
-    async def _staff_send_in_thread(
+    async def run_staff_action_in_thread(
         self, fn: Callable[..., _T], /, *args: Any,
         on_cancelled_finish: Callable[[], object] | None = None, **kwargs: Any,
     ) -> _T:
@@ -2042,9 +2238,12 @@ class SupportPipeline:
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
-            # The request can record an unknown result, but the sender may still be running.
-            completion = Future[None]()
+            # Keep the active reader context until the transport and cancellation settlement finish.
+            task = asyncio.current_task()
             with self._staff_send_guard:
+                active_key = next((key for key in self._staff_send_epochs if key[0] is task), None)
+                active = self._staff_send_epochs.get(active_key) if active_key is not None else None
+                completion = active[1] if active is not None else Future[None]()
                 self._pending_staff_sends[completion] = worker
 
             def finish(result: asyncio.Future[_T]) -> None:
@@ -2056,11 +2255,32 @@ class SupportPipeline:
                         on_cancelled_finish()
                 finally:
                     with self._staff_send_guard:
-                        del self._pending_staff_sends[completion]
+                        self._pending_staff_sends.pop(completion, None)
                     completion.set_result(None)
 
             worker.add_done_callback(finish)
             raise
+
+    async def deliver_pending_feedback_receipt(
+        self, reply_id: int, *, expected_maintenance_epoch: int,
+    ) -> dict[str, Any]:
+        """Claim and send one durable feedback receipt through the staff direct-reply path."""
+        pending = await asyncio.to_thread(self.store.get_feedback_receipt_reply, reply_id)
+        if pending is None:
+            return {"ok": False, "status": "failed", "reply_id": None, "errmsg": "receipt_not_found"}
+        status = str(pending["status"])
+        if status != "pending":
+            return {
+                "ok": status == "sent", "status": status, "reply_id": int(reply_id),
+                "errmsg": "" if status == "sent" else str(pending.get("errmsg") or status),
+            }
+        return await self.deliver_staff_reply(
+            account_id=str(pending["account_id"]), reader_id=str(pending["reader_id"]),
+            trigger_ref_id=int(pending["trigger_ref_id"]), content=str(pending["content"]),
+            operator_username=str(pending["operator_username"] or ""),
+            trigger_kind="staff_feedback_receipt", seq=int(pending["outbox_event_seq"]),
+            expected_maintenance_epoch=expected_maintenance_epoch, pending_reply_id=int(reply_id),
+        )
 
     @_guard_staff_send
     async def deliver_staff_reply(
@@ -2076,6 +2296,8 @@ class SupportPipeline:
         case_id: int | None = None,
         expected_department: str | None = None,
         expected_maintenance_epoch: int | None = None,
+        reader_event_snapshot: int | None = None,
+        pending_reply_id: int | None = None,
     ) -> dict[str, Any]:
         """Send an explicit librarian reply directly via custom/send, bypassing auto-reply allowlist gating."""
         resolved_case_id = (
@@ -2099,25 +2321,54 @@ class SupportPipeline:
         reader_hash = mask_reader_id(reader_id)
         epoch = self.store.maintenance_epoch if expected_maintenance_epoch is None else expected_maintenance_epoch
         sender = self.send_text_fn
-        reply_id = self.store.record_outbound_reply(
-            account_id=account_id,
-            reader_id=reader_id,
-            trigger_kind=trigger_kind,
-            trigger_ref_id=trigger_ref_id,
-            content=content,
-            delivery_mode="direct_https",
-            status="sending" if sender is not None else "failed",
-            errmsg="" if sender is not None else "send_client_unavailable",
-            operator_username=operator_username,
-            expected_maintenance_epoch=epoch,
-            outbox_event_seq=resolved_seq,
-            outbox_case_id=resolved_case_id,
-            outbox_expected_department=expected_department,
-            outbox_clear_ignored_seq=resolved_seq,
-        )
+        if pending_reply_id is None:
+            if reader_event_snapshot is None:
+                reader_event_snapshot = self.store.latest_reader_event_seq(account_id, reader_id)
+            reply_id = self.store.record_outbound_reply(
+                account_id=account_id,
+                reader_id=reader_id,
+                trigger_kind=trigger_kind,
+                trigger_ref_id=trigger_ref_id,
+                content=content,
+                delivery_mode="direct_https",
+                status="sending" if sender is not None else "failed",
+                errmsg="" if sender is not None else "send_client_unavailable",
+                operator_username=operator_username,
+                expected_maintenance_epoch=epoch,
+                outbox_event_seq=resolved_seq,
+                outbox_case_id=resolved_case_id,
+                outbox_expected_department=expected_department,
+                outbox_clear_ignored_seq=resolved_seq,
+                outbox_reader_event_seq=reader_event_snapshot,
+            )
+        else:
+            claimed = self.store.claim_feedback_receipt(pending_reply_id, epoch)
+            if claimed is None:
+                current = self.store.get_feedback_receipt_reply(pending_reply_id)
+                current_status = str(current["status"]) if current is not None else "failed"
+                return {
+                    "ok": current_status == "sent", "status": current_status,
+                    "reply_id": pending_reply_id if current is not None else None,
+                    "errcode": None,
+                    "errmsg": "" if current_status == "sent" else str(current.get("errmsg") or current_status) if current else "receipt_not_found",
+                }
+            reply_id = int(claimed["reply_id"])
+            if claimed["status"] != "sending":
+                return {
+                    "ok": False, "status": str(claimed["status"]), "reply_id": reply_id,
+                    "errcode": None, "errmsg": str(claimed.get("errmsg") or claimed["status"]),
+                }
+            content = str(claimed["content"])
+            trigger_ref_id = int(claimed["trigger_ref_id"])
+            operator_username = str(claimed["operator_username"] or "")
+            resolved_seq = int(claimed["outbox_event_seq"])
         if not reply_id:
             return {"ok": False, "status": "failed", "reply_id": None, "errcode": None, "errmsg": "stale_reply_context"}
         if sender is None:
+            if pending_reply_id is not None:
+                self.store.finish_outbound_reply(
+                    reply_id, status="failed", errmsg="send_client_unavailable", expected_epoch=epoch,
+                )
             log_error(
                 "outbound",
                 "outbound.failed",
@@ -2143,7 +2394,7 @@ class SupportPipeline:
                 "errmsg": "send_client_unavailable",
             }
         try:
-            result = await self._staff_send_in_thread(sender, reader_id, content)
+            result = await self.run_staff_action_in_thread(sender, reader_id, content)
         except (Exception, asyncio.CancelledError) as exc:
             errmsg = type(exc).__name__
             recorded = self.store.finish_outbound_reply(reply_id, status="unknown", errmsg=errmsg, expected_epoch=epoch)
@@ -2278,6 +2529,7 @@ class SupportPipeline:
         case_id: int | None = None,
         expected_department: str | None = None,
         expected_maintenance_epoch: int | None = None,
+        reader_event_snapshot: int | None = None,
     ) -> dict[str, Any]:
         """Validate, deliver via WeChat custom/send image API, and locally persist a staff image reply."""
         resolved_case_id = (
@@ -2312,6 +2564,8 @@ class SupportPipeline:
                 "reply_id": None,
                 "attachment_id": None,
             }
+        if reader_event_snapshot is None:
+            reader_event_snapshot = self.store.latest_reader_event_seq(account_id, reader_id)
 
         def _record_reply(
             status: str, *, errmsg: str = "", errcode: int | None = None,
@@ -2335,6 +2589,7 @@ class SupportPipeline:
                 outbox_case_id=resolved_case_id,
                 outbox_expected_department=expected_department,
                 outbox_clear_ignored_seq=resolved_seq,
+                outbox_reader_event_seq=reader_event_snapshot,
             )
 
         sender = self.send_image_fn
@@ -2383,11 +2638,11 @@ class SupportPipeline:
 
         try:
             if "before_send" in inspect.signature(sender).parameters:
-                result = await self._staff_send_in_thread(
+                result = await self.run_staff_action_in_thread(
                     sender, reader_id, image_bytes, filename, mime_type, before_send=_before_send,
                 )
             elif _before_send():
-                result = await self._staff_send_in_thread(sender, reader_id, image_bytes, filename, mime_type)
+                result = await self.run_staff_action_in_thread(sender, reader_id, image_bytes, filename, mime_type)
             else:
                 result = {"ok": False, "errmsg": "stale_reply_context"}
         except (Exception, asyncio.CancelledError) as exc:
@@ -2454,7 +2709,8 @@ class SupportPipeline:
             with self.store._lock:
                 if self.store.maintenance_epoch != epoch:
                     return None, None
-                att_id: int | None = None
+                image_attachment: dict[str, Any] | None = None
+                storage_names: tuple[str, ...] = ()
                 if ok and media_store is not None:
                     wechat_media_id = ""
                     for media_key in ("wechat_media_id", "media_id"):
@@ -2465,21 +2721,13 @@ class SupportPipeline:
                     try:
                         stored = media_store.save_bytes(image_bytes, outbound_wechat_only=True, pending=True)
                         storage_names = (stored.storage_name,)
-                        try:
-                            att_id = self.store.create_outbound_image_attachment(
-                                account_id=account_id,
-                                reader_id=reader_id,
-                                mime_type=stored.mime_type,
-                                byte_size=stored.byte_size,
-                                storage_name=stored.storage_name,
-                                sha256=stored.sha256,
-                                wechat_media_id=wechat_media_id,
-                                fetch_status="ready",
-                            )
-                        except Exception:
-                            finish_pending_uploads(media_store.root_dir, storage_names, committed=False)
-                            raise
-                        finish_pending_uploads(media_store.root_dir, storage_names, committed=True)
+                        image_attachment = {
+                            "mime_type": stored.mime_type,
+                            "byte_size": stored.byte_size,
+                            "storage_name": stored.storage_name,
+                            "sha256": stored.sha256,
+                            "wechat_media_id": wechat_media_id,
+                        }
                     except Exception as exc:
                         log_warning(
                             "outbound",
@@ -2499,9 +2747,18 @@ class SupportPipeline:
                     errcode=errcode,
                     errmsg=errmsg,
                     duration_ms=duration_ms,
-                    attachment_id=att_id,
                     expected_epoch=epoch,
+                    outbound_image=image_attachment,
                 )
+                att_id: int | None = None
+                if storage_names:
+                    if recorded:
+                        row = self.store._conn.execute(
+                            "SELECT attachment_id FROM media_attachments WHERE reply_id = ? AND direction = 'outbound'",
+                            (rep_id,),
+                        ).fetchone()
+                        att_id = int(row["attachment_id"]) if row is not None else None
+                    finish_pending_uploads(media_store.root_dir, storage_names, committed=recorded)
                 return (rep_id, att_id) if recorded else (None, None)
 
         attachment_id = None
@@ -2511,7 +2768,7 @@ class SupportPipeline:
             )
         elif reply_id:
             if ok and media_store is not None:
-                reply_id, attachment_id = await self._staff_send_in_thread(_finish_image_reply, reply_id)
+                reply_id, attachment_id = await self.run_staff_action_in_thread(_finish_image_reply, reply_id)
             else:
                 reply_id, attachment_id = _finish_image_reply(reply_id)
         delivery = {
@@ -2621,6 +2878,7 @@ class SupportPipeline:
         if not expected_count:
             errs.append("empty_reply")
         else:
+            reader_event_snapshot = self.store.latest_reader_event_seq(account_id, reader_id)
             async with self.staff_reply_context(account_id, reader_id) as epoch:
                 if epoch is None:
                     errs.append("stale_reply_context")
@@ -2637,6 +2895,7 @@ class SupportPipeline:
                             case_id=case_id,
                             expected_department=expected_department,
                             expected_maintenance_epoch=epoch,
+                            reader_event_snapshot=reader_event_snapshot,
                         )
                     for img_fname, img_data in image_items:
                         img_res = await self.deliver_staff_image_reply(
@@ -2651,6 +2910,7 @@ class SupportPipeline:
                             case_id=case_id,
                             expected_department=expected_department,
                             expected_maintenance_epoch=epoch,
+                            reader_event_snapshot=reader_event_snapshot,
                         )
                         image_results.append(img_res)
 
@@ -2743,7 +3003,7 @@ class SupportPipeline:
             if campus_case_id is not None else None
         )
         try:
-            result = await self._staff_send_in_thread(send, reader_id, content, on_cancelled_finish=cancelled_finish)
+            result = await self.run_staff_action_in_thread(send, reader_id, content, on_cancelled_finish=cancelled_finish)
         except asyncio.CancelledError:
             if cancelled_finish is None:
                 self.store.finish_unsent_shadow_reply(reply_id, expected_epoch=epoch, errmsg="delivery_unconfirmed")
@@ -2946,58 +3206,35 @@ class SupportPipeline:
         if epoch != self.store.maintenance_epoch:
             return 0
 
+        def should_shadow() -> bool:
+            nonlocal shadow_reason
+            if self.store.is_allowlisted(account_id, reader_id, static_member=reader_id in self.auto_reply_allowlist):
+                return False
+            shadow_reason = "not_in_allowlist"
+            return True
+
+        recheck = should_shadow if shadow_reason is None and self._auto_reply_uses_allowlist(trigger_kind) else None
+
         def claim() -> int:
             if outbox_run_id is not None:
                 return self.store.claim_triage_reply(
                     outbox_run_id, epoch, recovering=recovery_epoch is not None, shadow=shadow_reason is not None,
+                    should_shadow=recheck,
                 )
             return self.store.record_outbound_reply(
                 account_id=account_id, reader_id=reader_id, trigger_kind=trigger_kind,
                 trigger_ref_id=trigger_ref_id, content=content, expected_maintenance_epoch=epoch,
                 consume_inbound_event_seq=seq if inbound_epoch is not None else None,
                 delivery_mode="shadow" if shadow_reason else "direct_https",
-                status="shadow" if shadow_reason else "sending",
+                status="shadow" if shadow_reason else "sending", should_shadow=recheck,
             )
-
-        if shadow_reason is not None:
-            reply_id = await asyncio.to_thread(claim)
-            if not reply_id:
-                return 0
-            log_info(
-                "outbound",
-                "outbound.shadow",
-                f"自动回复影子模式留存（reply #{reply_id}，trigger={trigger_kind}，reason={shadow_reason}）",
-                flow_stage="自动回复 → 影子模式留存",
-                seq=seq,
-                batch_id=batch_id,
-                case_id=case_id,
-                reply_id=reply_id,
-                detail={
-                    "trigger_kind": trigger_kind,
-                    "trigger_ref_id": trigger_ref_id,
-                    "shadow_reason": shadow_reason,
-                    "reply_len": len(content),
-                    "reader_hash": reader_hash,
-                },
-                store=self.store,
-                also_stdlib=False,
-            )
-            _LOGGER.info(
-                "Support reply recorded in shadow mode: reply_id=%d trigger=%s ref_id=%s reason=%s",
-                reply_id,
-                trigger_kind,
-                trigger_ref_id if trigger_ref_id is not None else "-",
-                shadow_reason,
-                extra={"_runtime_log_recorded": True},
-            )
-            return reply_id
 
         reply_id = 0
 
         def send_claimed() -> dict[str, Any] | None:
             nonlocal reply_id
             reply_id = claim()
-            if not reply_id:
+            if not reply_id or shadow_reason is not None:
                 return None
             return self.send_text_fn(reader_id, content)
 
@@ -3005,7 +3242,7 @@ class SupportPipeline:
             result = await asyncio.to_thread(send_claimed)
             if not reply_id:
                 return 0
-            if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            if shadow_reason is None and (not isinstance(result, dict) or type(result.get("ok")) is not bool):
                 raise ValueError("missing delivery receipt")
         except Exception as exc:
             if not reply_id:
@@ -3056,6 +3293,36 @@ class SupportPipeline:
 
         if epoch != self.store.maintenance_epoch:
             return 0
+        if shadow_reason is not None:
+            log_info(
+                "outbound",
+                "outbound.shadow",
+                f"自动回复影子模式留存（reply #{reply_id}，trigger={trigger_kind}，reason={shadow_reason}）",
+                flow_stage="自动回复 → 影子模式留存",
+                seq=seq,
+                batch_id=batch_id,
+                case_id=case_id,
+                reply_id=reply_id,
+                detail={
+                    "trigger_kind": trigger_kind,
+                    "trigger_ref_id": trigger_ref_id,
+                    "shadow_reason": shadow_reason,
+                    "reply_len": len(content),
+                    "reader_hash": reader_hash,
+                },
+                store=self.store,
+                also_stdlib=False,
+            )
+            _LOGGER.info(
+                "Support reply recorded in shadow mode: reply_id=%d trigger=%s ref_id=%s reason=%s",
+                reply_id,
+                trigger_kind,
+                trigger_ref_id if trigger_ref_id is not None else "-",
+                shadow_reason,
+                extra={"_runtime_log_recorded": True},
+            )
+            return reply_id
+
         ok = bool(result.get("ok"))
         errcode = result.get("errcode") if type(result.get("errcode")) is int else None
         errmsg = _safe_errmsg(result.get("errmsg"))

@@ -6,6 +6,7 @@ import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import csv
 import io
 import json
 import os
@@ -21,7 +22,7 @@ import time
 from typing import Any
 import unittest
 from unittest.mock import patch
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote, urlencode
 import zipfile
 
 from fastapi import FastAPI
@@ -3124,10 +3125,75 @@ with SupportStore(root / "support.sqlite") as store:
         self.assertEqual(lib_page.status_code, 200)
         self.assertIn("/dashboard/feedback/export?format=md", lib_page.text)
         self.assertIn("/dashboard/feedback/export?format=csv", lib_page.text)
+        self.assertIn(f"每次最多导出最新 {dashboard_module.DEFAULT_FEEDBACK_EXPORT_LIMIT} 条", lib_page.text)
+        self.assertIn("反馈正文和馆员备注可能含个人信息，分享前请人工核对", lib_page.text)
+        self.assertIn("只省略单独存储的读者标识和账号标识", lib_page.text)
         self.assertIn("近期 20 / 共 25 条", lib_page.text)
 
         export_logs = self.store.query_system_logs(q="意见反馈文档")["items"]
         self.assertTrue(any(item.event == "feedback.exported" for item in export_logs))
+
+    def test_feedback_export_distinguishes_exact_limit_from_truncation(self) -> None:
+        content = "合成反馈：请联系 TEST-READER\n此处保留换行"
+        note = "合成馆员备注，包含 TEST-NOTE"
+        with closing(sqlite3.connect(self.root / "support.sqlite")) as conn, conn:
+            conn.executemany(
+                """INSERT INTO feedback_records
+                    (feedback_id, account_id, reader_id, created_at_epoch, created_at_utc, content, staff_note)
+                    VALUES (?, 'hidden-export-account', 'hidden-export-reader', 0, '1970-01-01', ?, ?)""",
+                ((i, content, note) for i in range(2, 10_002)),
+            )
+            conn.execute("DELETE FROM feedback_records WHERE feedback_id = 10001")
+
+        for total in (10_000, 10_001):
+            truncated = total > 10_000
+            if truncated:
+                with closing(sqlite3.connect(self.root / "support.sqlite")) as conn, conn:
+                    conn.execute(
+                        """INSERT INTO feedback_records
+                            (feedback_id, account_id, reader_id, created_at_epoch, created_at_utc, content, staff_note)
+                            SELECT 10001, account_id, reader_id, created_at_epoch, created_at_utc, content, staff_note
+                            FROM feedback_records WHERE feedback_id = 10000"""
+                    )
+            for fmt in ("csv", "md"):
+                with self.subTest(total=total, fmt=fmt):
+                    resp = self.client.request(
+                        "GET", f"/dashboard/feedback/export?format={fmt}", headers=self._admin_headers(),
+                    )
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertEqual(resp.headers["x-export-count"], "10000")
+                    self.assertEqual(resp.headers["x-export-truncated"], str(truncated).lower())
+                    self.assertNotIn("hidden-export-", resp.text)
+                    if fmt == "csv":
+                        disposition = unquote(resp.headers["content-disposition"])
+                        if truncated:
+                            self.assertIn("-truncated-latest-10000.csv", disposition)
+                            self.assertIn("filename*=UTF-8''已截断-仅最新10000条-", disposition)
+                        else:
+                            self.assertNotIn("truncated", disposition)
+                            self.assertNotIn("已截断", disposition)
+                        rows = csv.reader(io.StringIO(resp.content.decode("utf-8-sig"), newline=""))
+                        self.assertEqual(next(rows), ["反馈编号", "提交时间(UTC+8)", "状态", "反馈内容", "馆员备注"])
+                        newest = next(rows)
+                        self.assertEqual(newest, [str(total), "1970-01-01 08:00:00", "已记录", content, note])
+                        self.assertEqual([row[0] for row in rows if len(row) == 5],
+                                         [str(i) for i in range(total - 1, total - 10_000, -1)])
+                    else:
+                        self.assertEqual(resp.text.count("\n## "), 10_000)
+                        self.assertIn(f"## 1. 反馈 #{total}（", resp.text)
+                        self.assertIn(f"## 10000. 反馈 #{total - 9_999}（", resp.text)
+                        self.assertIn("只省略单独存储的读者标识和账号标识", resp.text)
+                        self.assertIn("反馈正文和馆员备注可能含个人信息，分享前请人工核对", resp.text)
+                        self.assertIn("> 合成反馈：请联系 TEST-READER\n> 此处保留换行", resp.text)
+                        self.assertIn(f"- **馆员备注**：{note}", resp.text)
+                        warning = (
+                            "**导出已截断**：超出每次 10000 条上限，"
+                            "仅导出最新 10000 条，更早的记录未导出。"
+                        )
+                        if truncated:
+                            self.assertIn(warning, resp.text.partition("\n## ")[0])
+                        else:
+                            self.assertNotIn("导出已截断", resp.text)
 
     def test_admin_inline_script_phrase_unlock_logic_and_csp(self) -> None:
         node_bin = shutil.which("node")

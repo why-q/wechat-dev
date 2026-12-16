@@ -909,15 +909,15 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                 delivered.append(kwargs)
                 return 1
 
-            record_triage_run = store.record_triage_run
+            commit_triage_plan = store.commit_triage_plan
 
-            def record_then_handoff(*args, **kwargs):
-                recorded = record_triage_run(*args, **kwargs)
+            def commit_then_handoff(*args, **kwargs):
+                committed = commit_triage_plan(*args, **kwargs)
                 handoff = {"to_user": "gh_lib", "from_user": "reply_handoff", "msg_type": "text", "msg_id": "reply-handoff", "content": "人工"}
                 store.ingest_event(handoff, classify_message("text", handoff["content"]))
-                return recorded
+                return committed
 
-            with patch.object(store, "record_triage_run", side_effect=record_then_handoff):
+            with patch.object(store, "commit_triage_plan", side_effect=commit_then_handoff):
                 asyncio.run(
                     responder.apply_committed_plan(
                         outcome,
@@ -2722,7 +2722,7 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
             self.assertEqual(store.count_librarian_inbox(), 0)
             self.assertEqual(store.list_librarian_inbox(), [])
 
-            # 5. recover_immediate_batches does NOT promote queued batch when an open batch exists for same reader
+            # 5. The startup recovery page keeps queued batches behind an open batch for the same reader.
             # Create open batch in debounce mode + manually insert a queued batch for same reader
             store.ingest_event(
                 {"to_user": "gh_lib", "from_user": "o_rec", "msg_type": "text", "msg_id": "rec1", "content": "开放批次"},
@@ -2740,7 +2740,7 @@ class ExpiryPurgeAndDashboardAnalyticsTests(unittest.TestCase):
                     """,
                     (clock.now, clock.now, clock.now, clock.now + 10.0, clock.now),
                 )
-            recovered = store.recover_immediate_batches()
+            recovered = SupportPipeline(store)._load_immediate_page(store.maintenance_epoch, 0, None, (), 4)
             self.assertEqual(recovered, [])
             queued_still = store.list_batches(status="queued")
             self.assertEqual(len(queued_still), 1)

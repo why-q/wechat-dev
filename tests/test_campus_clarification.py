@@ -374,10 +374,18 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cases()[0]["status"], "open")
 
     async def test_declined_ack_close_neither_sends_receipt_nor_records_closure(self):
-        initial = await self.message(EXAMPLE)
+        await self.message(EXAMPLE)
         case_id = self.cases()[0]["case_id"]
-        batch = self.store.get_batch(initial.batch.batch_id)
-        outcome = FlushOutcome(batch=batch, event_seqs=(initial.seq,), route_stage="ready_for_triage")
+        ack = "问题已经解决，谢谢老师，原来是预约页面需要重新登录"
+        inbound = self.store.ingest_event(
+            {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "ack", "content": ack},
+            classify_message("text", ack),
+        )
+        self.assertIsNotNone(inbound.batch)
+        outcome, _ = self.store.commit_batch_generation(
+            inbound.batch.batch_id, inbound.batch.generation, route_stage="ready_for_triage",
+        )
+        self.assertIsNotNone(outcome)
         plan = TriagePlan(
             stage_path="decision_case_ack_close", clarified_already=False,
             combined_question="谢谢", reply_text="工单已结案",
