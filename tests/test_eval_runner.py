@@ -190,6 +190,30 @@ class TestRetrievalEval(unittest.TestCase):
             ),
         ]
 
+    def test_eval_limits_bound_retrieval_retries(self) -> None:
+        cases = self._make_cases()[:1]
+
+        def unavailable(_query: str):
+            raise KnowledgeError("embedding_failed", "test embedding unavailable")
+
+        retriever = _StubRetriever(unavailable)
+        with self.assertRaisesRegex(ValueError, r"retry_errors.*2"):
+            run_retrieval_eval(
+                cases, index_dir=Path("unused"), retriever=retriever,
+                retry_errors=3, retry_backoff_seconds=0,
+            )
+        self.assertEqual(retriever.queries, [])
+
+        for retries in (0, 2):
+            with self.subTest(retries=retries):
+                retriever = _StubRetriever(unavailable)
+                report = run_retrieval_eval(
+                    cases, index_dir=Path("unused"), retriever=retriever,
+                    retry_errors=retries, retry_backoff_seconds=0,
+                )
+                self.assertEqual(retriever.queries, [cases[0].question] * (retries + 1))
+                self.assertEqual(report["cases"][0]["status"], "infra_error")
+
     def test_retrieval_hit_at_k_mrr_and_normalized_section_matching(self) -> None:
         cases = self._make_cases()
 
@@ -343,6 +367,17 @@ class TestRetrievalEval(unittest.TestCase):
 
 
 class TestE2EEval(unittest.TestCase):
+    def test_eval_limits_reject_e2e_over_limit(self) -> None:
+        for option, value, maximum in (("concurrency", 5, 4), ("retry_errors", 3, 2)):
+            with self.subTest(option=option):
+                progress = []
+                with self.assertRaisesRegex(ValueError, rf"{option}.*{maximum}"):
+                    run_e2e_eval(
+                        [], corpus_dir=Path("unused"), index_dir=Path("unused"),
+                        env={}, on_progress=progress.append, **{option: value},
+                    )
+                self.assertEqual(progress, [])
+
     def test_filter_emergency_todo_is_counted_in_e2e_gate(self) -> None:
         case = EvalCase(
             case_id="emergency_todo",

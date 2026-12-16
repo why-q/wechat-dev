@@ -463,7 +463,7 @@ def _resolve_open_api_mode(override: bool | None = None) -> bool:
     return False
 
 
-def _send_customer_message(to_user: str, content: str) -> bool:
+def _send_customer_message(to_user: str, content: str) -> bool | None:
     payload = {
         "touser": to_user,
         "msgtype": "text",
@@ -477,18 +477,16 @@ def _send_customer_message(to_user: str, content: str) -> bool:
     result: dict[str, object] = {}
     for attempt in range(max_attempts):
         access_token = ""
+        send_started = False
         try:
             if use_open_api:
-                result = _request_json(
-                    "http://api.weixin.qq.com/cgi-bin/message/custom/send", payload
-                )
+                url = "http://api.weixin.qq.com/cgi-bin/message/custom/send"
             else:
                 access_token = _get_access_token()
                 query = urlencode({"access_token": access_token})
-                result = _request_json(
-                    f"https://api.weixin.qq.com/cgi-bin/message/custom/send?{query}",
-                    payload,
-                )
+                url = f"https://api.weixin.qq.com/cgi-bin/message/custom/send?{query}"
+            send_started = True
+            result = _request_json(url, payload)
         except Exception as exc:
             _LOGGER.warning(
                 "WeChat delayed reply failed: reason=api_request_error mode=%s error_type=%s duration_ms=%d",
@@ -496,7 +494,7 @@ def _send_customer_message(to_user: str, content: str) -> bool:
                 type(exc).__name__,
                 round((time.monotonic() - request_started_at) * 1000),
             )
-            return False
+            return None if send_started else False
         errcode = result.get("errcode")
         if (
             not use_open_api
@@ -519,13 +517,13 @@ def _send_customer_message(to_user: str, content: str) -> bool:
                 errmsg or "-",
                 duration_ms,
             )
-        else:
-            _LOGGER.warning(
-                "WeChat delayed reply failed: reason=invalid_errcode mode=%s duration_ms=%d",
-                mode,
-                duration_ms,
-            )
-        return False
+            return False
+        _LOGGER.warning(
+            "WeChat delayed reply failed: reason=invalid_errcode mode=%s duration_ms=%d",
+            mode,
+            duration_ms,
+        )
+        return None
     _LOGGER.info(
         "WeChat customer message API accepted: errcode=0 mode=%s duration_ms=%d",
         mode,
@@ -1490,6 +1488,7 @@ async def verify_callback(request: Request) -> PlainTextResponse:
     return PlainTextResponse(echoes[0], headers=_HEADERS)
 
 
+_FORWARD_CALLBACK_BUDGET_SECONDS = 4.8  # Leave time to write the callback response.
 _FORWARD_FALLBACK_MAX_RETRIES = 3
 _FORWARD_FAIL_TRACKER_MAX_SIZE = 500
 _FORWARD_RECEIPT_TTL_SECONDS = 300
@@ -1502,7 +1501,7 @@ class _ForwardAttemptState:
     in_flight: int = 0
     unknown: bool = False
     accepted: bool = False
-    maintenance_sent: bool = False
+    maintenance: str | None = None
     finished_at: float = 0.0
 
 
@@ -1528,16 +1527,18 @@ def _begin_forward_attempt(message_id: str | None) -> bool | None:
         state = _FORWARD_FAIL_COUNTS.get(key)
         if state is not None:
             _FORWARD_FAIL_COUNTS.move_to_end(key)
-            if state.accepted or state.maintenance_sent:
+            if state.accepted or state.maintenance == "sent":
                 return False
-            state.in_flight += 1
+            if state.in_flight or state.maintenance is not None:
+                raise HTTPException(502, "callback receipt not confirmed")
+            state.in_flight = 1
             return True
         if len(_FORWARD_FAIL_COUNTS) >= _FORWARD_FAIL_TRACKER_MAX_SIZE:
             cutoff = time.monotonic() - _FORWARD_RECEIPT_TTL_SECONDS
             for old_key, old_state in _FORWARD_FAIL_COUNTS.items():
-                if old_state.in_flight:
+                if old_state.in_flight or old_state.maintenance == "sending":
                     continue
-                protected = old_state.unknown or old_state.accepted or old_state.maintenance_sent
+                protected = old_state.unknown or old_state.accepted or old_state.maintenance is not None
                 if not protected or old_state.finished_at <= cutoff:
                     del _FORWARD_FAIL_COUNTS[old_key]
                     break
@@ -1566,7 +1567,7 @@ def _finish_forward_attempt(
         if outcome == "accepted":
             state.accepted = True
             return None
-        if state.accepted or state.maintenance_sent:
+        if state.accepted:
             return None
         if outcome == "unknown":
             state.unknown = True
@@ -1579,30 +1580,39 @@ def _finish_forward_attempt(
             and can_send_maintenance
             and not state.in_flight
         ):
-            state.maintenance_sent = True
+            state.maintenance = "sending"
             return state.failures
         return None
 
 
-async def _send_forward_maintenance_reply(to_user: str) -> None:
+def _send_forward_maintenance_reply(message_id: str, to_user: str) -> bool:
     reply_text = (
         os.environ.get("WECHAT_MAINTENANCE_FALLBACK_REPLY", "").strip()
         or _FORWARD_MAINTENANCE_FALLBACK_REPLY
     )
+    sent = None
     try:
-        sent = await asyncio.to_thread(
-            _send_customer_message, to_user, reply_text
-        )
+        sent = _send_customer_message(to_user, reply_text)
     except Exception as exc:
         _LOGGER.warning(
             "WeChat forward maintenance fallback failed: error_type=%s",
             type(exc).__name__,
         )
-        return
+    finally:
+        key = message_id.strip()
+        with _FORWARD_FAIL_TRACKER_LOCK:
+            state = _FORWARD_FAIL_COUNTS[key]
+            if sent is False:
+                state.maintenance = None
+            else:
+                state.maintenance = "sent" if sent is True else "unknown"
+            state.finished_at = time.monotonic()
+            _FORWARD_FAIL_COUNTS.move_to_end(key)
     _LOGGER.info(
         "WeChat forward maintenance fallback finished: sent=%s",
-        str(sent).lower(),
+        "unknown" if sent is None else str(sent).lower(),
     )
+    return sent is True
 
 
 async def _send_forward_test_reply(to_user: str, content: str) -> None:
@@ -1621,6 +1631,8 @@ async def _send_forward_test_reply(to_user: str, content: str) -> None:
 async def receive_callback(
     request: Request, background_tasks: BackgroundTasks
 ) -> PlainTextResponse:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _FORWARD_CALLBACK_BUDGET_SECONDS
     # Only a trusted Cloud Hosting gateway may supply unsigned callbacks.
     cloud_push = _CLOUD_PUSH_ENABLED and not _TOKEN and bool(request.headers.get("x-wx-source"))
     if not cloud_push:
@@ -1654,11 +1666,30 @@ async def receive_callback(
             cloud_push=cloud_push,
             request=request,
         )
+        forward_task = asyncio.create_task(asyncio.to_thread(_forward_callback, envelope))
+
+        def finish_late_forward(task: asyncio.Task, finish_receipt: bool = bool(tracked_attempt)) -> None:
+            try:
+                late_forwarded, _ = task.result()
+            except BaseException:
+                outcome = "unknown"
+            else:
+                outcome = "accepted" if late_forwarded is True else "rejected" if late_forwarded is False else "unknown"
+            if finish_receipt:
+                _finish_forward_attempt(message_id, outcome)
+
         try:
-            forwarded, forward_response = await asyncio.to_thread(_forward_callback, envelope)
+            async with asyncio.timeout_at(deadline):
+                forwarded, forward_response = await asyncio.shield(forward_task)
+        except TimeoutError:
+            if tracked_attempt:
+                forward_task.add_done_callback(finish_late_forward)
+                tracked_attempt = None
+            forwarded, forward_response = None, None
         except BaseException:
             if tracked_attempt:
-                _finish_forward_attempt(message_id, "unknown")
+                forward_task.add_done_callback(finish_late_forward)
+                tracked_attempt = None
             raise
         if forwarded is True:
             if tracked_attempt:
@@ -1669,20 +1700,26 @@ async def receive_callback(
                 fail_count = _finish_forward_attempt(
                     message_id,
                     "rejected" if forwarded is False else "unknown",
-                    can_send_maintenance=msg_type == "text" and bool(from_user),
+                    can_send_maintenance=(
+                        msg_type == "text" and bool(from_user) and loop.time() < deadline
+                    ),
                 )
-            if (
-                fail_count is not None
-                and fail_count >= _FORWARD_FALLBACK_MAX_RETRIES
-                and msg_type == "text"
-                and from_user
-            ):
+            if fail_count is not None:
+                assert message_id is not None
                 _LOGGER.warning(
                     "WeChat forward failed %d times; sending static maintenance fallback",
                     fail_count,
                 )
-                background_tasks.add_task(_send_forward_maintenance_reply, from_user)
-                return PlainTextResponse("success", headers=_HEADERS)
+                # The send must record its receipt even if the callback stops waiting.
+                send = loop.run_in_executor(
+                    None, _send_forward_maintenance_reply, message_id, from_user
+                )
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        if await asyncio.shield(send):
+                            return PlainTextResponse("success", headers=_HEADERS)
+                except TimeoutError:
+                    pass
             raise HTTPException(502, "callback forward failed")
         if (
             forwarded

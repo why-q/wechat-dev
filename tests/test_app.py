@@ -1,6 +1,8 @@
 """Consumer-facing tests for the plaintext callback and local dashboard."""
 
 import asyncio
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 import hashlib
 import io
@@ -612,6 +614,13 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertEqual(open_url.call_args.kwargs["timeout"], 5)
         self.assertEqual(result, {"errcode": 0})
 
+    def test_customer_message_transport_error_is_unknown(self):
+        with (
+            patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
+            patch.object(wechat_app, "_request_json", side_effect=TimeoutError("timed out")),
+        ):
+            self.assertIsNone(wechat_app._send_customer_message("synthetic-reader", "reply"))
+
     def test_customer_message_requires_errcode_zero(self):
         with patch.object(wechat_app, "_get_access_token", return_value="test-access-token"):
             with patch.object(wechat_app, "_request_json", return_value={"errcode": 40003}):
@@ -1013,6 +1022,61 @@ class CallbackDashboardTests(unittest.TestCase):
                                 )
                         self.assertEqual((r2.status_code, r2.text), (200, "success"))
                         send_dup.assert_not_called()
+
+    def test_maintenance_receipt_honors_callback_deadline(self):
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            sending = asyncio.Event()
+            send_finished = asyncio.Event()
+            finish_send = threading.Event()
+            owner = _ASGIClient(wechat_app.app)
+            body = _message_xml("text", message_id="maintenance-deadline")
+            query = _signed_query()
+            real_send = wechat_app._send_forward_maintenance_reply
+
+            def reject(_envelope):
+                return False, None
+
+            def send_reply(_to_user, _content):
+                loop.call_soon_threadsafe(sending.set)
+                finish_send.wait(timeout=2)
+                return True
+
+            def tracked_send(message_id, to_user):
+                result = real_send(message_id, to_user)
+                loop.call_soon_threadsafe(send_finished.set)
+                return result
+
+            async def callback(client):
+                return await client.async_request("POST", "/wechat", query=query, body=body)
+
+            with (
+                patch.object(wechat_app, "_FORWARD_CALLBACK_BUDGET_SECONDS", 0.05),
+                patch.object(wechat_app, "_TOKEN", _TOKEN),
+                patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"),
+                patch.object(wechat_app, "_FORWARD_FAIL_OPEN", False),
+                patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False),
+                patch.object(wechat_app, "_FORWARD_FAIL_COUNTS", OrderedDict()),
+                patch.object(wechat_app, "_forward_callback", side_effect=reject) as forward,
+                patch.object(wechat_app, "_send_customer_message", side_effect=send_reply) as send,
+                patch.object(wechat_app, "_send_forward_maintenance_reply", side_effect=tracked_send),
+            ):
+                self.assertEqual((await callback(self.client)).status_code, 502)
+                self.assertEqual((await callback(self.client)).status_code, 502)
+                self.assertEqual((await callback(owner)).status_code, 502)
+                await asyncio.wait_for(sending.wait(), timeout=1)
+                self.assertTrue(owner.response_body_sent)
+                concurrent = await asyncio.wait_for(callback(self.client), timeout=1)
+                self.assertEqual(concurrent.status_code, 502)
+                self.assertEqual(forward.call_count, 3)
+                finish_send.set()
+                await asyncio.wait_for(send_finished.wait(), timeout=1)
+                self.assertEqual((await callback(self.client)).status_code, 200)
+                self.assertEqual(forward.call_count, 3)
+                send.assert_called_once()
+
+        asyncio.run(exercise())
 
     def test_forward_url_error_logs_safe_reason_type_and_errno(self):
         body = json.dumps(

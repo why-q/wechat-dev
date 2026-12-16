@@ -408,6 +408,40 @@ class TestEvalWorkspace(unittest.TestCase):
             self.assertEqual(id3, "20261201-120000-dev-deterministic-3")
             self.assertEqual(ws.load_report(id2)["report_id"], id2)
 
+    def test_eval_limits_preserve_workspace_clamping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = EvalWorkspace(
+                static_cases_path=root / "seed.jsonl", runtime_dir=root,
+                corpus_dir=root, index_dir=root / "index", env_map={},
+            )
+            ws.save_case(EvalCase(
+                case_id="emergency", split="dev", category="filter_guard",
+                intent_group="emergency_fire", question="图书馆起火了！",
+                expected_action="emergency",
+            ))
+            for layer in ("e2e", "retrieval"):
+                with self.subTest(layer=layer), patch(
+                    f"support_backend.eval_workspace.run_{layer}_eval",
+                    return_value={"layer": layer, "passed": True},
+                ) as run:
+                    _, started = ws.run_sync_or_start_job(
+                        layer=layer, concurrency=100, retry_errors=100,
+                    )
+                    for _ in range(100):
+                        snapshot = ws.get_job_status_snapshot()
+                        if not snapshot["running"]:
+                            break
+                        time.sleep(0.01)
+                    self.assertFalse(snapshot["running"])
+                    report = ws.load_report(snapshot["latest_report_id"])
+                    self.assertEqual(report["job_id"], started["job_id"])
+                    self.assertEqual(run.call_args.kwargs["retry_errors"], 2)
+                    if layer == "e2e":
+                        self.assertEqual(run.call_args.kwargs["concurrency"], 4)
+                    else:
+                        self.assertNotIn("concurrency", run.call_args.kwargs)
+
     def test_model_jobs_fail_on_intent_leakage_across_splits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

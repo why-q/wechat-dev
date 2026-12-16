@@ -18,6 +18,8 @@ from .assets_migration import (
 from .db import SupportStore
 from .eval_export import main as export_eval_candidates_main
 from .eval_runner import (
+    MAX_EVAL_CONCURRENCY,
+    MAX_EVAL_RETRY_ERRORS,
     format_scorecard_markdown,
     load_env_map,
     run_e2e_eval,
@@ -432,8 +434,13 @@ def _eval_cli(argv: list[str]) -> int:
         parser.error("--delay must be a finite number >= 0")
     if args.concurrency <= 0:
         parser.error("--concurrency must be greater than 0")
+    if args.layer == "e2e" and args.concurrency > MAX_EVAL_CONCURRENCY:
+        parser.error(f"--concurrency must be <= {MAX_EVAL_CONCURRENCY}")
     if args.retry_errors < 0:
         parser.error("--retry-errors must be >= 0")
+    if args.layer in {"retrieval", "e2e"} and args.retry_errors > MAX_EVAL_RETRY_ERRORS:
+        parser.error(f"--retry-errors must be <= {MAX_EVAL_RETRY_ERRORS}")
+
     if args.models_config is not None and not args.models_config.is_file():
         parser.error(f"--models-config file not found: {args.models_config}")
     if args.layer == "deterministic":

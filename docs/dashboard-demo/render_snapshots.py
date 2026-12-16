@@ -226,15 +226,21 @@ class _Client:
             "state": {},
         }
         body = bytearray()
+        response_status: int | None = None
 
         async def receive():
             return {"type": "http.request", "body": b"", "more_body": False}
 
         async def send(message):
-            if message["type"] == "http.response.body":
+            nonlocal response_status
+            if message["type"] == "http.response.start":
+                response_status = message["status"]
+            elif message["type"] == "http.response.body":
                 body.extend(message.get("body", b""))
 
         asyncio.run(self.app(scope, receive, send))
+        if response_status is None or not 200 <= response_status < 300:
+            raise RuntimeError(f"HTTP {response_status} for {target}")
         return body.decode("utf-8")
 
 
@@ -245,8 +251,7 @@ def _basic(user: str, pw: str) -> str:
 def main() -> None:
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".tmp" / "snapshots")
     out.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp:
-        store = SupportStore(Path(tmp) / "s.sqlite")
+    with tempfile.TemporaryDirectory() as tmp, SupportStore(Path(tmp) / "s.sqlite") as store:
         _seed(store)
         app = FastAPI()
         app.include_router(
@@ -270,6 +275,8 @@ def main() -> None:
             "login": "/dashboard/login",
         }
         for name, target in pages.items():
+            snapshot = out / f"{name}.html"
+            snapshot.unlink(missing_ok=True)
             html = client.get(target, admin)
             # file:// snapshots cannot reach server routes; point fonts & assets at repo copies.
             html = html.replace(
@@ -280,7 +287,7 @@ def main() -> None:
                 "/dashboard/static/assets/",
                 (ROOT / "support_backend" / "assets").as_uri() + "/",
             )
-            (out / f"{name}.html").write_text(html, encoding="utf-8")
+            snapshot.write_text(html, encoding="utf-8")
             print(name, len(html))
 
 

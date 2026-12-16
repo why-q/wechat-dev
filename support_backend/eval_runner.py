@@ -57,6 +57,8 @@ E2E_ANSWER_PASS_RATE_GATE = 0.80
 E2E_NON_ANSWER_PASS_RATE_GATE = 0.90
 E2E_EMERGENCY_PASS_RATE_GATE = 1.0
 E2E_CORPUS_GAP_NO_HALLUCINATION_GATE = 1.0
+MAX_EVAL_CONCURRENCY = 4
+MAX_EVAL_RETRY_ERRORS = 2
 
 _REQUIRED_TIER2_ENV_KEYS = (
     "RAG_EMBEDDING_API_BASE",
@@ -140,6 +142,9 @@ def run_retrieval_eval(
     on_progress: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Layer 2: Evaluate pure vector retrieval Hit@K & MRR@K against ``evidence_refs``."""
+    retry_errors = max(0, int(retry_errors))
+    if retry_errors > MAX_EVAL_RETRY_ERRORS:
+        raise ValueError(f"retry_errors must be <= {MAX_EVAL_RETRY_ERRORS}")
     eligible = [c for c in cases if c.expected_action == "answer" and c.evidence_refs]
     active_retriever = retriever
     if active_retriever is None and eligible:
@@ -160,7 +165,7 @@ def run_retrieval_eval(
     durations_ms: list[float] = []
     case_records: list[dict[str, Any]] = []
     run_started = time.monotonic()
-    max_attempts = 1 + max(0, int(retry_errors))
+    max_attempts = 1 + retry_errors
     backoff_base = max(0.0, float(retry_backoff_seconds))
     pacing_delay = max(0.0, float(request_delay_seconds))
 
@@ -567,6 +572,12 @@ def run_e2e_eval(
     on_progress: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Layer 3: End-to-end Filter + SupportResponder evaluation in isolated temporary SQLite stores."""
+    concurrency = max(1, int(concurrency))
+    retry_errors = max(0, int(retry_errors))
+    if concurrency > MAX_EVAL_CONCURRENCY:
+        raise ValueError(f"concurrency must be <= {MAX_EVAL_CONCURRENCY}")
+    if retry_errors > MAX_EVAL_RETRY_ERRORS:
+        raise ValueError(f"retry_errors must be <= {MAX_EVAL_RETRY_ERRORS}")
     env_map: Mapping[str, str] = dict(os.environ) if env is None else dict(env)
     corpus_path = Path(corpus_dir)
     dynamic_corpus_path = Path(dynamic_corpus_dir) if dynamic_corpus_dir is not None else None
@@ -639,9 +650,10 @@ def run_e2e_eval(
             else None
         )
 
-    max_attempts = 1 + max(0, int(retry_errors))
-    max_concurrency = max(1, int(concurrency))
+    max_attempts = 1 + retry_errors
+    max_concurrency = concurrency
     backoff_base = max(0.0, float(retry_backoff_seconds))
+
     pacing_delay = max(0.0, float(request_delay_seconds))
     run_started = time.monotonic()
     total_count = len(cases)

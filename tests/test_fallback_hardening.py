@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
@@ -396,7 +397,6 @@ class FallbackHardeningTests(unittest.TestCase):
                     sys.modules.pop("app", None)
 
     def test_forward_receipts_release_capacity_without_evicting_inflight_requests(self):
-        from collections import OrderedDict
         with patch.dict(os.environ, {"WECHAT_TOKEN": "test-only-token"}):
             import app as cloud
         with (
@@ -417,6 +417,31 @@ class FallbackHardeningTests(unittest.TestCase):
                 self.assertEqual(result, expected)
             cloud._finish_forward_attempt("in-flight", "accepted")
             self.assertIs(cloud._begin_forward_attempt("in-flight"), False)
+
+    def test_maintenance_receipt_reserves_capacity_until_send_finishes(self):
+        with patch.dict(os.environ, {"WECHAT_TOKEN": "test-only-token"}):
+            import app as cloud
+
+        for receipt in (True, False, None):
+            with (
+                self.subTest(receipt=receipt),
+                patch.object(cloud, "_FORWARD_FAIL_COUNTS", OrderedDict()),
+                patch.object(cloud, "_FORWARD_FAIL_TRACKER_MAX_SIZE", 1),
+                patch.object(cloud.time, "monotonic", return_value=1000.0) as clock,
+                patch.object(cloud, "_send_customer_message", return_value=receipt),
+            ):
+                for _ in range(3):
+                    self.assertTrue(cloud._begin_forward_attempt("pending"))
+                    cloud._finish_forward_attempt("pending", "rejected", can_send_maintenance=True)
+                clock.return_value += cloud._FORWARD_RECEIPT_TTL_SECONDS
+                self.assertIsNone(cloud._begin_forward_attempt("new"))
+                self.assertIs(cloud._send_forward_maintenance_reply("pending", "reader"), receipt is True)
+                if receipt is False:
+                    self.assertTrue(cloud._begin_forward_attempt("new"))
+                else:
+                    self.assertIsNone(cloud._begin_forward_attempt("new"))
+                    clock.return_value += cloud._FORWARD_RECEIPT_TTL_SECONDS
+                    self.assertTrue(cloud._begin_forward_attempt("new"))
 
     def test_cloud_forward_maintenance_depends_on_all_receipts_for_message(self):
         relay = "https://relay.example.com/relay/wechat"
@@ -462,6 +487,51 @@ class FallbackHardeningTests(unittest.TestCase):
                     self.assertEqual(statuses, expected_statuses)
                     self.assertEqual(send.call_count, expected_sends)
                     self.assertEqual(forward.call_count, expected_forwards)
+
+    def test_cloud_maintenance_receipt_controls_callback_retry(self):
+        with patch.dict(os.environ, {"WECHAT_TOKEN": "test-only-token"}):
+            import app as app_mod
+
+        cases = (
+            ("accepted", io.BytesIO(b'{"errcode":0}'), [502, 502, 200, 200, 200], 3),
+            ("rejected", io.BytesIO(b'{"errcode":45015}'), [502, 502, 502, 200, 200], 4),
+            ("timeout", TimeoutError("timed out"), [502] * 5, 3),
+            ("missing code", io.BytesIO(b'{}'), [502] * 5, 3),
+            ("invalid code", io.BytesIO(b'{"errcode":false}'), [502] * 5, 3),
+        )
+        with (
+            patch.object(app_mod, "_CLOUD_PUSH_ENABLED", True),
+            patch.object(app_mod, "_TOKEN", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_SOURCE", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_ENV", ""),
+            patch.object(app_mod, "_CLOUD_EXPECTED_APPID", ""),
+            patch.object(app_mod, "_WECHAT_OPEN_API_ENABLED", True),
+            patch.object(app_mod, "_FORWARD_URL", "https://relay.example.com/relay/wechat"),
+            patch.object(app_mod, "_FORWARD_FAIL_OPEN", False),
+            patch.object(app_mod, "_FORWARD_FAIL_COUNTS", OrderedDict()),
+            patch.object(app_mod, "_AUTO_REPLY_ENABLED", False),
+        ):
+            client = TestClient(app_mod.app)
+            for name, receipt, expected_statuses, expected_forwards in cases:
+                with self.subTest(receipt=name):
+                    payload = {
+                        "FromUserName": "test-reader",
+                        "MsgType": "text",
+                        "Content": "test",
+                        "MsgId": f"maintenance-receipt-{name}",
+                    }
+                    receipts = [(False, None)] * 3 + [(True, {"ok": True, "accepted": True})]
+                    with (
+                        patch.object(app_mod, "_forward_callback", side_effect=receipts) as forward,
+                        patch.object(app_mod, "urlopen", side_effect=[receipt]) as send,
+                    ):
+                        statuses = [
+                            client.post("/wechat", json=payload, headers={"x-wx-source": "other"}).status_code
+                            for _ in expected_statuses
+                        ]
+                    self.assertEqual(statuses, expected_statuses)
+                    self.assertEqual(forward.call_count, expected_forwards)
+                    send.assert_called_once()
 
     def test_cloud_forward_maintenance_is_text_only(self):
         import app as app_mod
@@ -552,7 +622,7 @@ class FallbackHardeningTests(unittest.TestCase):
                     unknown = pending.result(timeout=2)
             self.assertEqual((concurrent.status_code, unknown.status_code), (502, 502))
             self.assertEqual(callback().status_code, 502)
-            self.assertEqual(calls, 5)
+            self.assertEqual(calls, 4)
             send.assert_not_called()
 
     def test_6_escalate_failed_batch_sends_fallback_reply_after_creating_case(self):

@@ -31,6 +31,43 @@ class TestEvalCLI(unittest.TestCase):
         clock = self.enterContext(patch.object(cli, "datetime"))
         clock.now.return_value = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 
+    def test_eval_limits_reject_over_limit_before_reading_cases(self) -> None:
+        missing_cases = self.root / "missing.jsonl"
+        out = self.root / "existing-report.json"
+        out.write_text('{"previous": true}', encoding="utf-8")
+        for layer, flag, value, maximum in (
+            ("e2e", "--concurrency", "5", 4),
+            ("e2e", "--retry-errors", "3", 2),
+            ("retrieval", "--retry-errors", "3", 2),
+        ):
+            with self.subTest(layer=layer, flag=flag):
+                with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                    cli.main([
+                        "eval", "--layer", layer, "--cases", str(missing_cases),
+                        "--out", str(out), flag, value,
+                    ])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"{flag} must be <= {maximum}", stderr.getvalue())
+                self.assertEqual(out.read_text(encoding="utf-8"), '{"previous": true}')
+
+    def test_eval_limits_accept_inclusive_maxima(self) -> None:
+        cases_path = self.root / "cases.jsonl"
+        cases_path.write_text(serialize_eval_cases_jsonl([
+            EvalCase(
+                case_id="emergency", split="dev", category="filter_guard",
+                intent_group="emergency_fire", question="图书馆起火了！",
+                expected_action="emergency",
+            ),
+        ]), encoding="utf-8")
+        out = self.root / "report.json"
+        self.assertEqual(cli.main([
+            *self.args, "--layer", "e2e", "--concurrency", "4", "--retry-errors", "2",
+            "--out", str(out), "--json",
+        ]), 0)
+        report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(report["concurrency"], 4)
+        self.assertEqual(report["cases"][0]["status"], "pass")
+
     def test_model_layers_reject_intent_leakage_before_overwriting_report(self) -> None:
         cases = [
             EvalCase(

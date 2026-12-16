@@ -25,6 +25,8 @@ from .assets_migration import (
 from .db import BatchSnapshot, FlushOutcome, SupportStore
 from .eval_export import export_eval_candidates
 from .eval_runner import (
+    MAX_EVAL_CONCURRENCY,
+    MAX_EVAL_RETRY_ERRORS,
     _maybe_build_decision_client,
     _maybe_build_knowledge_responder,
     _safe_error_tag,
@@ -569,7 +571,7 @@ class EvalWorkspace:
                             index_dir=active_idx,
                             env=env_map,
                             model_router=self.model_router,
-                            retry_errors=max(0, min(2, int(retry_errors))),
+                            retry_errors=max(0, min(MAX_EVAL_RETRY_ERRORS, int(retry_errors))),
                             request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
                             on_progress=_on_progress,
                         )
@@ -588,8 +590,8 @@ class EvalWorkspace:
                             filter_rule_catalog=self._load_active_filter_catalog(),
                             prompt_catalog=self._load_active_prompt_catalog(),
                             policy_catalog=self._load_active_policy_catalog(),
-                            concurrency=max(1, min(4, int(concurrency))),
-                            retry_errors=max(0, min(2, int(retry_errors))),
+                            concurrency=max(1, min(MAX_EVAL_CONCURRENCY, int(concurrency))),
+                            retry_errors=max(0, min(MAX_EVAL_RETRY_ERRORS, int(retry_errors))),
                             request_delay_seconds=max(0.0, min(5.0, float(request_delay_seconds))),
                             use_judge=bool(use_judge),
                             model_router=self.model_router,
