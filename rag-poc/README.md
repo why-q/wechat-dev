@@ -1,7 +1,7 @@
 # 公众号馆藏 RAG 离线 PoC（归档参考）
 
 > [!NOTE]
-> 当前线上主服务 `wechat-relay.service` 使用仓库根的 [support_backend](../support_backend/)，通过 `rag-poc/.venv` 构建并加载仅收录 `0.*` 文档的索引 `rag-poc/index_v2/`（详见 [系统架构](../docs/architecture.md) 与 [模型配置](../docs/model-config.md)）。本目录仅保留离线 PoC CLI（`rag_poc.cli` -> 默认 `rag-poc/index/`）及旧单机回滚路径。
+> 仓库主服务由 [support_backend](../support_backend/) 提供，`wechat-relay.service` 配置使用 `rag-poc/.venv` 构建并加载仅收录 `0.*` 文档的索引 `rag-poc/index_v2/`（详见 [系统架构](../docs/architecture.md) 与 [模型配置](../docs/model-config.md)）。本目录只保留离线 PoC CLI（`rag_poc.cli` -> 默认 `rag-poc/index/`）及旧单机回滚路径。这些仓库文件不证明线上服务当前状态。
 
 ## 概述
 

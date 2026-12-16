@@ -4,7 +4,7 @@
 
 本项目由汕头大学图书馆数字化建设方向主导，为微信服务号打造智能客服与馆员协同工作台，减少因读者不熟悉规章引发的重复咨询与投诉。
 
-前期梳理了近一个月脱敏私信样本 [data/Questions.md](data/Questions.md)（86 条）。当前系统已全面落地并进入白名单灰度真机运行，形成「微信云托管极简转发 + 自建服务器全栈处理」完整闭环：覆盖 Filter 分流与默认防抖合批调度、Tier 1 别名/自学习词库/多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、四态工单与 72h 语义续聊、RBAC 独立账号与多图直连回复、`1.*` 模板 AI 双审热重载、6 类动态 Markdown 资产与 9 页签「知识与规则」资产库、多提供商 `models.json` 与并发限流、三层评测工作台、内置依赖健康监控、四级脱敏日志、分级桌面通知、分流航图、公告板及馆员问题反馈页面。
+前期梳理了近一个月脱敏私信样本 [data/Questions.md](data/Questions.md)（86 条）。仓库代码覆盖微信云托管转发、自建消息处理、RAG、工单协同与管理后台。本文保留项目背景与演进记录；历史表中的「上线」「真机测试」只表示当时记录的状态，不能证明当前生产服务、灰度名单或云托管配置仍在运行。
 
 | 渠道 | 现状 | 本项目范围 |
 |---|---|---|
@@ -21,16 +21,16 @@
   - `0.*.md`（基线 5 份：`咨询台`、`常见问题`、`服务项目`、`联系我们`、`规章制度`）：唯一进入 Tier 2 向量索引（`index_v2`）。
   - `9.*.md`（基线 3 份：`学科馆员`、`本馆简介`、`机构设置`）：背景资料，不纳入检索。
 - **服务边界**：自动客服仅处理通用规章与公开自助指引；个人核查、投诉处置、对规定有异议等诉求一律生成馆员待办转人工（`0.*` 对储物柜、饮水机、密集书库、座位预约等业务尚有语料缺口，见 [待办清单](docs/backlog.md)）。
-- **隐私红线**：`inbound_events` 与 `relay-events.jsonl` 均以 `0600` 权限落盘并执行 7 天过期清理（保留明文回调记录供管理员热备份与 `/relay/events`、`/relay/send-test` 排障回放，仅限 `admin` Token 与管理员后台访问）；运行日志、监控与评测导出严禁泄露明文 OpenID、读者原文与凭据。
+- **隐私红线**：`inbound_events`、读者图片元数据与文件，以及 `relay-events.jsonl` 默认不设自动过期，只有管理员手动清空历史时才删除，旧库与恢复后的记录也按此规则保留。数据库、回调日志和媒体文件均受限权限保护；`/relay/events` 与 `/relay/send-test` 仅限管理员 Token 访问。运行日志、监控与评测导出不得含明文 OpenID、读者原文或凭据。
 
 ## 3. 运行与测试环境
 
-- **部署架构**：自建服务器开发并推送至 GitHub（`master -> origin/main`）。微信云托管仅同步 [app.py](app.py)（配置 `WECHAT_FORWARD_URL` 与 `WECHAT_FORWARD_TOKEN` 两项变量）；业务服务与配置统一驻留自有服务器 `wechat-relay.service`、Nginx（`wechat-dev.997881.xyz`）、`/etc/wechat-relay.env`（`0600`）与 `/var/lib/private/wechat-relay/models.json`（`0600`）。
-- **测试验证**：除自动化单测（`tests/`、`rag-poc/tests/`）与三层离线/在线评测外，通过正式服务号 + 白名单（静态 `SUPPORT_AUTO_REPLY_ALLOWLIST` 与口令动态入组）开展受控真机测试，非白名单读者保持全流程 `shadow` 记录。
+- **仓库部署配置与历史推送路径**：仓库提供 `wechat-relay.service`、Nginx 与 [环境变量模板](deploy/wechat-relay.env.example)。服务单元通过绝对 `BindReadOnlyPaths` 挂载代码，部署前需按服务器 checkout 路径核对；云托管入口为 [app.py](app.py)，配置 `WECHAT_FORWARD_URL` 与 `WECHAT_FORWARD_TOKEN`。历史记录曾使用 `master -> origin/main` 推送路径，仅说明当时流程，不代表当前分支策略或发布流程。实际 `/etc/wechat-relay.env`、`models.json` 与云托管控制台配置不在仓库中，本页不能确认线上当前状态。
+- **历史测试记录**：项目记录包含 `tests/`、`rag-poc/tests/` 自动化与三层评测，也记有正式服务号白名单真机测试；这些是当时的验证记录，不代表当前服务和白名单配置仍在运行。
 
 ## 4. 关键演进与决策记录
 
-跨部门协作：有工作台权限的馆员在私信与聊天历史中共享承办部门和工单状态，避免重复跟进。工单编号、内部记录、办理权限和工单通知仍限承办部门及管理员。
+跨部门协作：有工作台权限的馆员可查看共享的读者私信、对话历史及其附件，并看到承办部门与工单状态。工单编号、内部记录、办理权限和工单通知仅当前承办部门及管理员可见。
 
 | 日期 | 里程碑与核心决策 | 详述文档 |
 |---|---|---|
@@ -52,7 +52,8 @@
 | 2026-12-11 | Tier 2 回复披露 AI 生成并提供「反馈：具体问题」反馈口令，提示文案可在固定模板中编辑；「人工」直转 `staff_todo`，开放工单后续消息不再重复回执，且抢占未完成 AI 批次。 | [architecture.md](docs/architecture.md) |
 | 2026-12-11 | **方案讨论/待确认**：记录流通部首接、校区分队、部门流转及校区知识范围方案；AI 已答消息是否进入人工待办仍待用户确认，尚未实现或上线。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md) |
 | 2026-12-11 | **方案修订**：用户确定校区只作事项标签，不按校区分队列；流通部可查 AI 已答私信且不自动生成待办。新版取代上一行的校区分队及待确认提案，具体流转和权限边界仍属拟议，尚未实现或上线。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md) |
-| 2026-12-11 | **已实现，待最后验证，未部署**：Schema 升至 16，含 13 张读者业务历史表；增加部门归属、工单范围与原子转派/退回；加入校区标记、现场事项同单续接和基于动态检索证据的服务台联系方式直答。旧数据库账号可由管理员显式分配部门；环境变量共用馆员账号须先创建独立馆员账号；管理员保留全局访问。最终发布状态待复核后更新。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md)、[librarian-guide.md](docs/librarian-guide.md)、[dashboard.md](docs/dashboard.md)、[architecture.md](docs/architecture.md) |
+| 2026-12-11 | **已实现，待最后验证（当日尚未部署）**：Schema 升至 16，含 13 张读者业务历史表；增加部门归属、工单范围与原子转派/退回；加入校区标记、现场事项同单续接和基于动态检索证据的服务台联系方式直答。旧数据库账号可由管理员显式分配部门；环境变量共用馆员账号须先创建独立馆员账号；管理员保留全局访问。次日部署与健康检查记录见下行。 | [circulation-and-campus-design.md](docs/circulation-and-campus-design.md)、[librarian-guide.md](docs/librarian-guide.md)、[dashboard.md](docs/dashboard.md)、[architecture.md](docs/architecture.md) |
+| 2026-12-12 | **已部署并通过当日健康检查**：部署提交 `df82375`；按私有备份副本完成迁移与完整性校验，重启后的服务当时处于运行状态。记录仅说明当日验证，不代表当前线上状态。详见 [circulation_campus_deployed](PROGRESS.jsonl) 与 [流通工单与校区知识方案](docs/circulation-and-campus-design.md)。 |
 
 - **校区常识**：用 `BASE.md` 帮助模型理解本部、新校区、口语与错别字，不把读者的不同写法逐一列成关键词。图书预约两校区通用，不追问校区。只有公开资料和标准答复能作为业务答案的依据。
 - **现场问题识别**：先匹配馆员批准的自学习整句精确词，未命中时由 AI 结合语境判断。不再用场所和冷热等词的组合硬判。只学现场处置意图，不学读者校区，不自动批准。校区明确就直接登记，不明才追问。
@@ -66,6 +67,6 @@
 - [微信接收事件推送](https://developers.weixin.qq.com/doc/subscription/guide/product/message/Receiving_event_pushes.html)
 - [微信发送客服消息 API](https://developers.weixin.qq.com/doc/service/api/customer/message/api_sendcustommessage)
 
-2026-12-15 起，普通提问默认静默 5 秒后合并分诊，首条起最多等待 15 秒。工单关联阈值降至 0.5，减少分开发送书名和问题时的上下文丢失。
+2026-12-15 起，读者连续发消息时，等 5 秒没有新消息再一起处理。从第一条算起，最多等 15 秒。工单关联阈值为 0.5，减少分开发送书名和问题时的上下文丢失。
 
 2026-12-15，读者私信、收发图片和回调记录改为永久保存，只有管理员手动清空历史记录时才删除。升级和恢复旧备份时，仍在库中的记录也按新规则保存。微信的 48 小时回复限制、对话上下文范围和运行日志保留期不变。

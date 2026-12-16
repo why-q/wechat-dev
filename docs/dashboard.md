@@ -86,7 +86,8 @@
 ## 10. 「阅览室」视觉规范与宋体子集
 
 - **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`228px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
-- **样式与字体挂载**：样式位于 [docs/dashboard-demo/dashboard.css](dashboard-demo/dashboard.css)，自托管 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）位于 `docs/dashboard-demo/fonts/`，由 `wechat-relay.service` 只读挂载至 `/srv/wechat-relay/`。动态读者文本强制使用无衬线字体，避免缺字混排。
+- **后台运行时样式与字体**：服务端后台加载 [dashboard.css](dashboard-demo/dashboard.css) 与 `fonts/` 中自托管的 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）。`wechat-relay.service` 将两者只读挂载到 `/srv/wechat-relay/`，后台通过 `/dashboard/static/dashboard.css` 和 `/dashboard/static/fonts/{name}` 提供。动态读者文本强制使用无衬线字体，避免缺字混排。
+- **静态演示页范围**：`index.html` 与 `librarian.html` 标注快照 `2026-11-27 16:20`，`eval.html` 是带示例数据的 DEMO，页面数据标记为 `2026-11-30`。这些 HTML 页面各自内嵌样式，不是服务端渲染后台，也不会随后台界面自动更新。仓库 Nginx 示例配置将 `/demo/` 单独映射到 `/var/www/wechat-dashboard-demo/`；只在需要维护静态演示时同步 HTML。后台实际使用 `dashboard.css` 和 `fonts/`，这两项需与当前界面保持一致。
 - **维护命令**：
   ```bash
   # 新增标题文案后重建字体子集

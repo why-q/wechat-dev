@@ -30,7 +30,7 @@ rag-poc/.venv/bin/python -m support_backend eval --layer e2e --split dev --concu
 
 - **上游异常硬隔离（`infra_error`）**：凡命中 `tier2_error_fallback`、`tier2_unavailable_fallback` 或决策超时/报错，强制归入独立 `infra_error` 桶并透出精准上游错误码，绝不伪装成正常 `staff`/`abstain` 通过。
 - **确定性三道门控**：动作与工单标记正确 → 出处匹配（`evidence_refs` 在检索层为 OR 命中；自动剥离小节标题末尾动态计数，校验无裸链与 `>220` 字长答引用格式）→ `must_include_any` 事实词组全命中且零 `must_not_include` 禁词（跨文档题须逐组声明）。可选 `--judge` 调用 `eval_judge` 槽位复核语义。
-- **统一单一真源（`eval/cases.jsonl`）**：取消旧三层拆分与隐式动态顶替。仓库 [data/seed-assets/eval/cases.jsonl](../data/seed-assets/eval/cases.jsonl) 仅作只读初始种子（68 道基线题）；首次启动或 `migrate-assets` 幂等迁入 `SUPPORT_EVAL_DIR/cases.jsonl`（`/var/lib/private/wechat-relay/eval/cases.jsonl`）并在 `.seed-state.json` 登记，同时自动合并历史 `custom_cases.jsonl`（另支持 `--legacy-dynamic-cases` 一次性合入）。此后网页端 `/dashboard/eval`、CLI `eval`（可用 `--eval-dir` / `--cases` 覆写）与高危过滤规则回归门控共用同一份运行时 `cases.jsonl`。
+- **统一单一真源（`eval/cases.jsonl`）**：取消旧三层拆分与隐式动态顶替。仓库 [data/seed-assets/eval/cases.jsonl](../data/seed-assets/eval/cases.jsonl) 仅作只读初始种子（68 道基线题；运行期总题数会随迁移和人工增删变化）；首次启动或 `migrate-assets` 幂等迁入 `SUPPORT_EVAL_DIR/cases.jsonl`（`/var/lib/private/wechat-relay/eval/cases.jsonl`）并在 `.seed-state.json` 登记，同时自动合并历史 `custom_cases.jsonl`（另支持 `--legacy-dynamic-cases` 一次性合入）。此后网页端 `/dashboard/eval`、CLI `eval`（可用 `--eval-dir` / `--cases` 覆写）与高危过滤规则回归门控共用同一份运行时 `cases.jsonl`。
 - **题库维护与语料缺口提醒（`corpus_gap`）**：网页「基准题库」页签支持对全量题目直接**新增、编辑（保留未展出的元数据字段）、删除（真删除不复活）与导出（`GET /dashboard/eval/cases/export`）**；删改 `0.*` 语料后若题库出处失效会直接校验报错，当新语料覆盖原 `corpus_gap` 关键词时给出「升级为可答题」快捷提醒；`intent_group` 严格隔离 `dev` 与 `holdout`。
 
 ## 3. 线上异常样本只读回流与网页端
@@ -42,3 +42,4 @@ rag-poc/.venv/bin/python -m support_backend eval --layer e2e --split dev --concu
     --out /tmp/eval-candidates.jsonl
   ```
 - **网页工作台（`/dashboard/eval`，仅管理员）**：提供「评测报告 / 基准题库（统一运行期题库 CRUD 与 `.jsonl` 导出）/ 单题试跑（零生产写入沙盒）/ 异常样本（只读脱敏回流）」四个页签，与 CLI 共享同一校验器、运行时索引与题库文件。
+- **列表操作**：历史报告可从行尾图标直接切换查看；题库行尾提供编辑、沙盒试跑和删除，删除需要确认。候选样本的「转为评测题」按钮只会把已脱敏文本和建议动作带入题目编辑表单；管理员核对并提交后才写入运行期题库，扫描源 SQLite 保持只读。题目详情分别显示预期与实际动作。

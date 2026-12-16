@@ -3,7 +3,7 @@
 系统采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
 
 - **微信云托管（`app.py`）**：仅接收 `/wechat` 回调并在 5 秒窗口内同步转发至自建后端，不运行模型、不存读者数据。同 `MsgId` 转发失败第 1-2 次返回 `502` 触发微信重试，第 3 次对文本消息下发静态维护与人工电话提示（可通过 `WECHAT_MAINTENANCE_FALLBACK_REPLY` 覆盖）并返回 `200`。
-- **自建服务器（`relay_receiver.py` + `support_backend/`）**：运行于 `wechat-relay.service`（Nginx HTTPS 域名 `wechat-dev.997881.xyz`），承载前置过滤、调度合批、分层问答、工单流转、直连 `custom/send` 回发与 Web 管理后台。
+- **自建服务器（`relay_receiver.py` + `support_backend/`）**：仓库中的 `wechat-relay.service` 与 Nginx 配置样例指向 `wechat-dev.997881.xyz`，由该服务代码承载前置过滤、调度合批、分层问答、工单流转、直连 `custom/send` 回发与 Web 管理后台。
 
 ## 整体流程
 
@@ -11,7 +11,7 @@
 flowchart TD
     A([收到消息或事件]) --> B{前置过滤 filters.py}
     B -->|unsupported / invalid| IGN([仅入库审计])
-    B -->|gray_enroll| ENR[写入动态白名单并回执]
+    B -->|gray_enroll| ENR[切换灰度名单状态并回执（含静态名单）]
     B -->|greeting| GRT[零延迟直返问候语]
     B -->|emergency| EMG[建 emergency 工单 + 热线回复]
     B -->|feedback| FB[写 feedback_records + 回执]
@@ -62,7 +62,7 @@ flowchart TD
 | `unsupported` | 非文本（`event:VIEW`、图片、语音等）或孤立链接（纯 URL / `MsgType=link`）；图片静默入收件箱并待关联，孤立链接在 `SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内自动并入后续文字分诊，已有活跃批次/澄清/工单时直接追加 | 仅入库审计 / 上下文关联 |
 | `invalid` | 空白、纯标点/Emoji（含变体选择符与 ZWJ）、微信表情包等不支持占位文本（`[收到不支持的消息类型，暂无法显示]` / `【…】` / 英文变体）、自学习无效短句与测试词 | 仅入库审计（不触发模板/AI/工单） |
 | `greeting` | 孤立问候（`你好`、`在吗`、`hi` 等，含自学习问候词） | 零延迟直返问候语，不建单 |
-| `gray_enroll` | 整句匹配服务端环境变量 `SUPPORT_GRAY_ENROLL_KEYWORD`（未设默认关闭） | 原子写入 `auto_reply_allowlist` 并回执 |
+| `gray_enroll` | 整句匹配服务端环境变量 `SUPPORT_GRAY_ENROLL_KEYWORD`（未设默认关闭） | 名单外加入、名单内退出；静态名单成员也可退出并重新加入，同一微信消息重试不会重复切换 |
 | `emergency` | 无歧义硬正则（火情、爆管、急救、人身被困，排除找书/储物柜/校园卡等） | 建 `emergency` 工单并立即回复热线 |
 | `feedback` | 非紧急建议、表扬；发送 `反馈：具体问题` 或 `反馈:具体问题` 时优先登记反馈，即使说明含问句，紧急情况仍优先 | 写入 `feedback_records` 并回执，不进入 AI 分诊 |
 | `human_request` | 用户发送「人工」等明确转人工口令 | 直接登记 `staff_todo`，绕过 AI；新显式请求回执一次，开放工单后续消息并入工单且不重复回执。私信时间线包含首次请求前 48 小时内仍保留、且在其他工单最后一条消息之后的同账号同读者记录及其回复。 |
@@ -72,7 +72,7 @@ flowchart TD
 
 - **去重**：按 `(account_id, MsgId)` 幂等去重；线上分诊受 `SUPPORT_MAX_CONCURRENT_TRIAGE`（默认 `4`）并发限流。
 - **即时抢占模式（可选，`SUPPORT_MERGE_ENABLED=false`）**：首条 `question` 立即启动分诊；提交前同读者连发消息且未超 `SUPPORT_IMMEDIATE_MAX_PREEMPTS`（默认 `2`，即单轮最多 3 条）与 `15s` 上限时，追加文本、递增 `generation` 并取消旧任务重跑；通过 `commit_batch_generation` 提交屏障防双发；超限后锁批并将后续消息排入 `queued` 接力。
-- **防抖合并模式（默认，`SUPPORT_MERGE_ENABLED=true`）**：`3s` 静默 / `15s` 上限统一到期冲刷。
+- **防抖合并模式（默认，`SUPPORT_MERGE_ENABLED=true`）**：读者连续发消息时，等 5 秒没有新消息再一起处理。从第一条算起，最多等 15 秒。
 - **停机与重启恢复**：优雅停机等待在途任务最多 10 秒；重启后自动恢复 `processing`/`queued` 及已 `flushed` 但缺失 `triage_runs` 的批次。
 - **显式转人工**：原子创建 `staff_todo`，将未完成的提问批次并入工单，取消可取消的在途任务并阻止过期提交；已启动的模型请求可能无法撤回。
 
@@ -118,7 +118,7 @@ flowchart TD
 - **测试名单口令**：向同一服务号发送口令，名单外加入，名单内退出，再发可重新加入。每条新消息切换一次，微信重试同一消息不会重复切换。静态名单也可退出，重启后仍生效。灰度模式下退出回执仍可送达，后续自动回复只保留参考草稿。馆员仍可手动回复。
 - **灰度控制与额度**：`SUPPORT_AUTO_REPLY_ENABLED=true` 且 `SUPPORT_AUTO_REPLY_ALLOWLIST` 或 `SUPPORT_GRAY_ENROLL_KEYWORD` 任一非空时，仅白名单（静态 + 动态入组）实发 `custom/send`，其余读者记为 `outbound_replies(status='shadow')`。微信服务号 48h 内 `custom/send` 限 5 条，单条上限 1800 UTF-8 字节。
 
-## 5. SQLite 存储与留存（`SCHEMA_VERSION = 16`）
+## 5. SQLite 存储与留存（`SCHEMA_VERSION = 17`）
 
 默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；媒体附件分存同级 `media/`（`SUPPORT_MEDIA_DIR`）与 `staff-feedback-media/`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`），目录 `0700`、文件 `0600`。`staff_cases` 保存承办部门、可选校区及待确认状态；部门归属不由校区推断：
 

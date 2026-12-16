@@ -314,3 +314,5 @@
 {"date":"2026-12-16","event":"model_probe_icon","change":"模型行尾在编辑和删除之间显示连通测试脉冲图标，保留测试进度和结果提示。","environment":"本地独立工作树、临时数据库和合成模型配置"}
 {"date":"2026-12-16","event":"librarian_reply_height","change":"馆员工作台发送回复框默认从两行增至四行。","environment":"本地浏览器预览"}
 {"date":"2026-12-16","event":"librarian_history_reply_height","change":"上次只调整了内嵌表单。工单和消息打开的会话弹窗单独创建回复框，默认高度同步改为四行。","environment":"本地 Chromium、临时数据库和合成消息"}
+{"date":"2026-12-16","event":"docs_reconciliation","change":"按用户需求从独立 detached worktree 基于 1c4c5a6 核对项目文档与代码、仓库配置、脚本和界面，处理续接阈值、合批等待、模型路由交互、dashboard-demo 范围、消息留存、部署配置与历史方案表述，并检查文档命令/API、链接、中文标点、JSONL 和空白。","environment":"仅改文档与 PROGRESS.jsonl，未改业务代码或数据。线上主机配置不在仓库，未据此声明部署状态。"}
+{"date":"2026-12-16","event":"history_reconciliation","change":"原 tip 1c4c5a6 留于 refs/archive/local-master-before-ui-squash。origin/main 上方 125 笔合为 88 笔。新 tip cda2df6 与旧 tip 文件树相同，未推送。47 个旧工作树已全部清理，独有版本归档在 refs/archive/。本地保留 master 和两个 vibe/rag-* 分支，stash 为 0。","environment":"本地 Git 仓库，按提交树、工作树和归档引用核对。"}
