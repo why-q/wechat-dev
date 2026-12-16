@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import re
 import unicodedata
 
@@ -23,7 +24,8 @@ def campus_from_text(text: str) -> str | None:
 
 
 def campus_reply(
-    text: str, existing_campus: str | None = None, case_summary: str = "", *, allow_explanation: bool = True,
+    text: str, existing_campus: str | None = None, case_summary: str = "", *,
+    allow_explanation: bool = True, explanation_allowed: Callable[[str, str], bool] | None = None,
 ) -> str | None:
     """Allow additional context after a location when answering a pending campus question."""
     normalized = unicodedata.normalize("NFKC", text).strip()
@@ -32,7 +34,10 @@ def campus_reply(
         return None
     if match.end() < len(normalized):
         # Only the pending-ticket path has context. Keep standalone filter matches strict.
-        if not allow_explanation or not case_summary or existing_campus or has_explicit_new_topic(normalized):
+        if (
+            not allow_explanation or not case_summary or existing_campus or has_explicit_new_topic(normalized)
+            or (explanation_allowed is not None and not explanation_allowed(normalized, case_summary))
+        ):
             return None
         if campus_from_text(normalized) is None:
             return None

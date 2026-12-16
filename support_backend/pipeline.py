@@ -23,12 +23,14 @@ from .db import (
 )
 from .filters import (
     DEFAULT_GRAY_ENROLL_KEYWORD,
+    _ACTIVE_INCIDENT_OR_QUESTION_RE,
     EMERGENCY_CONTACT_REPLY,
     FEEDBACK_RECEIVED_REPLY,
     GRAY_ENROLL_ADDED_REPLY,
     GRAY_ENROLL_REMOVED_REPLY,
     GREETING_REPLY,
     classify_message,
+    default_same_case_matcher,
     HUMAN_HANDOFF_REPLY,
 )
 from .media import MediaValidationError, validate_image_bytes
@@ -51,6 +53,13 @@ OnPurgeHook = Callable[[], Awaitable[Any] | Any]
 
 _LOGGER = logging.getLogger("uvicorn.error")
 DEFAULT_MAX_CONCURRENT_TRIAGE = 4
+_INBOUND_REPLY_TEMPLATES = {
+    "emergency": EMERGENCY_CONTACT_REPLY,
+    "feedback": FEEDBACK_RECEIVED_REPLY,
+    "greeting": GREETING_REPLY,
+    "gray_enroll_added": GRAY_ENROLL_ADDED_REPLY,
+    "gray_enroll_removed": GRAY_ENROLL_REMOVED_REPLY,
+}
 
 
 class _ReaderReplyLockPool:
@@ -149,10 +158,22 @@ class SupportPipeline:
         self.on_batch_flushed = on_batch_flushed
         self.on_purge = on_purge
         self.responder = responder if responder is not None else getattr(triage_fn, "__self__", None)
+        def allow_fallback_explanation(text: str, summary: str) -> bool:
+            if getattr(self.responder, "has_decision_router", False) or not _ACTIVE_INCIDENT_OR_QUESTION_RE.search(text):
+                return True
+            same_case, _ = default_same_case_matcher(
+                text, {"summary": summary}, now_epoch=self.store.now(), continuation_window_seconds=0,
+                rule_catalog=self.responder.get_filter_rule_catalog()
+                if self.responder is not None and hasattr(self.responder, "get_filter_rule_catalog") else None,
+            )
+            return same_case
+
         # Leave free-form explanations to semantic routing when available.
         self.store.set_campus_reply_parser(
             lambda text, existing, summary: campus_reply(
-                text, existing, summary, allow_explanation=not getattr(self.responder, "has_decision_router", False),
+                text, existing, summary,
+                allow_explanation=not getattr(self.responder, "has_decision_router", False),
+                explanation_allowed=allow_fallback_explanation,
             )
         )
         self.purge_interval_seconds = float(purge_interval_seconds)
@@ -377,7 +398,7 @@ class SupportPipeline:
         return restored
 
     async def start(self) -> list[FlushOutcome]:
-        """Start background scheduler and recover overdue debounce or interrupted immediate batches."""
+        """Start background scheduler and recover batches and unstarted inbound work."""
         self._loop = asyncio.get_running_loop()
         self._wakeup = asyncio.Event()
         self._flush_lock = asyncio.Lock()
@@ -420,6 +441,14 @@ class SupportPipeline:
         pending_immediate = await asyncio.to_thread(self.store.recover_immediate_batches)
         for batch in pending_immediate:
             self._spawn_immediate_task(batch)
+
+        epoch, pending_inbound = await asyncio.to_thread(self.store.pending_inbound_work)
+        if pending_inbound:
+            recovery = self._loop.create_task(
+                self._recover_pending_inbound_work(pending_inbound, epoch),
+                name="support-inbound-recovery",
+            )
+            self._track_draining_task(recovery)
 
         next_deadline = self.store.next_open_deadline()
         log_info(
@@ -521,7 +550,10 @@ class SupportPipeline:
                 pass
         return fallback_const
 
-    def ingest_sync(self, payload: dict[str, Any], *, client_ip: str = "") -> IngestResult:
+    def ingest_sync(
+        self, payload: dict[str, Any], *, client_ip: str = "", received_at_epoch: float | None = None,
+        relay_id: str = "",
+    ) -> IngestResult:
         """Synchronously classify and commit one inbound payload to SQLite."""
         msg_type = payload.get("msg_type") if isinstance(payload.get("msg_type"), str) else ""
         content = payload.get("content") if isinstance(payload.get("content"), str) else ""
@@ -550,7 +582,8 @@ class SupportPipeline:
             rule_catalog=rule_catalog,
         )
         result = self.store.ingest_event(
-            payload, decision, client_ip=client_ip, static_member=reader_id.strip() in self.auto_reply_allowlist
+            payload, decision, client_ip=client_ip, received_at_epoch=received_at_epoch, relay_id=relay_id,
+            static_member=reader_id.strip() in self.auto_reply_allowlist,
         )
         if (
             not result.duplicate
@@ -721,83 +754,17 @@ class SupportPipeline:
             if result.maintenance_epoch != self.store.maintenance_epoch:
                 return
 
-        if result.pending_media_attachment_id is not None:
-            await self._download_inbound_media(
-                result.pending_media_attachment_id,
-                result.pending_media_wechat_id,
-                result.pending_media_pic_url,
-                seq=result.seq,
-            )
+        category = result.filter_decision.category
+        if category == "human_request" and result.preempted_batch_id is not None:
+            self._cancel_batch_task(result.preempted_batch_id)
+        if result.pending_direct_reply or result.pending_media_attachment_id is not None:
+            epoch, pending = await asyncio.to_thread(self.store.pending_inbound_work, result.seq)
+            if pending and epoch == result.maintenance_epoch:
+                await self._process_pending_inbound_work(pending[0], epoch)
             if result.maintenance_epoch != self.store.maintenance_epoch:
                 return
 
-        category = result.filter_decision.category
-        account_id = payload.get("to_user") if isinstance(payload.get("to_user"), str) else "default"
-        reader_id = payload.get("from_user") if isinstance(payload.get("from_user"), str) else ""
-
-        if category == "human_request" and reader_id:
-            if result.preempted_batch_id is not None:
-                self._cancel_batch_task(result.preempted_batch_id)
-            if result.filter_decision.reason == "explicit_human_request":
-                await self._deliver_reply(
-                    account_id=account_id,
-                    reader_id=reader_id,
-                    trigger_kind="fallback_staff",
-                    trigger_ref_id=result.staff_case_id,
-                    content=HUMAN_HANDOFF_REPLY,
-                    case_id=result.staff_case_id,
-                    seq=result.seq,
-                )
-        elif category == "emergency" and reader_id:
-            await self._deliver_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind="emergency",
-                trigger_ref_id=result.staff_case_id,
-                content=self._resolve_template_reply("emergency", EMERGENCY_CONTACT_REPLY),
-                case_id=result.staff_case_id,
-                seq=result.seq,
-            )
-        elif category == "feedback" and reader_id:
-            await self._deliver_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind="feedback",
-                trigger_ref_id=result.feedback_id,
-                content=self._resolve_template_reply("feedback", FEEDBACK_RECEIVED_REPLY),
-                seq=result.seq,
-            )
-        elif category == "greeting" and reader_id:
-            await self._deliver_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind="greeting",
-                trigger_ref_id=result.seq,
-                content=self._resolve_template_reply("greeting", GREETING_REPLY),
-                seq=result.seq,
-            )
-        elif category == "gray_enroll" and reader_id:
-            enrolled = bool(result.allowlist_enrolled)
-            log_info(
-                "filter", "gray.allowlist_updated",
-                "已加入自动回复白名单" if enrolled else "已退出自动回复白名单",
-                flow_stage="灰度口令 → 名单更新", seq=result.seq,
-                detail={"enrolled": enrolled, "reader_hash": mask_reader_id(reader_id)},
-                store=self.store, also_stdlib=False,
-            )
-            await self._deliver_reply(
-                account_id=account_id,
-                reader_id=reader_id,
-                trigger_kind="gray_enroll",
-                trigger_ref_id=result.seq,
-                content=(
-                    self._resolve_template_reply("gray_enroll_added", GRAY_ENROLL_ADDED_REPLY)
-                    if enrolled
-                    else self._resolve_template_reply("gray_enroll_removed", GRAY_ENROLL_REMOVED_REPLY)
-                ),
-                seq=result.seq,
-            )
-        elif category == "question" and result.batch is not None:
+        if category == "question" and result.batch is not None:
             if result.batch.status == "open":
                 log_debug(
                     "pipeline",
@@ -845,13 +812,55 @@ class SupportPipeline:
                     store=self.store,
                 )
 
+    async def _recover_pending_inbound_work(self, pending: list[sqlite3.Row], epoch: int) -> None:
+        for work in pending:
+            if self._stop_requested or epoch != self.store.maintenance_epoch:
+                return
+            await self._process_pending_inbound_work(work, epoch)
+
+    async def _process_pending_inbound_work(self, work: sqlite3.Row, epoch: int) -> None:
+        seq = work["event_seq"]
+        if work["attachment_id"] is not None:
+            await self._download_inbound_media(
+                work["attachment_id"], work["wechat_media_id"], work["source_url"],
+                seq=seq, expected_epoch=epoch,
+            )
+            return
+
+        kind = work["reply_kind"]
+        trigger_kind = kind
+        if kind in ("gray_enroll_added", "gray_enroll_removed"):
+            trigger_kind = "gray_enroll"
+            enrolled = kind == "gray_enroll_added"
+            log_info(
+                "filter", "gray.allowlist_updated",
+                "已加入自动回复白名单" if enrolled else "已退出自动回复白名单",
+                flow_stage="灰度口令 → 名单更新", seq=seq,
+                detail={"enrolled": enrolled, "reader_hash": mask_reader_id(work["reader_id"])},
+                store=self.store, also_stdlib=False,
+            )
+        ref_id = work["reply_ref_id"]
+        await self._deliver_reply(
+            account_id=work["account_id"],
+            reader_id=work["reader_id"],
+            trigger_kind=trigger_kind,
+            trigger_ref_id=ref_id,
+            content=HUMAN_HANDOFF_REPLY if kind == "fallback_staff" else self._resolve_template_reply(
+                kind, _INBOUND_REPLY_TEMPLATES[kind],
+            ),
+            case_id=ref_id if kind in ("fallback_staff", "emergency") else None,
+            seq=seq,
+            inbound_epoch=epoch,
+        )
+
     async def _download_inbound_media(
         self,
         attachment_id: int,
         wechat_media_id: str,
         pic_url: str,
         *,
-        seq: int | None = None,
+        seq: int,
+        expected_epoch: int,
     ) -> None:
         """Download and locally persist an inbound image attachment as a tracked task without raising."""
         task = asyncio.create_task(
@@ -860,6 +869,7 @@ class SupportPipeline:
                 wechat_media_id,
                 pic_url,
                 seq=seq,
+                expected_epoch=expected_epoch,
             ),
             name=f"support-media-{attachment_id}",
         )
@@ -883,54 +893,42 @@ class SupportPipeline:
         wechat_media_id: str,
         pic_url: str,
         *,
-        seq: int | None = None,
+        seq: int,
+        expected_epoch: int,
     ) -> None:
         """Execute one tracked inbound media download guarded by maintenance epoch and attachment identity."""
-        expected_epoch = getattr(self.store, "maintenance_epoch", None)
-        expected_media_id = str(wechat_media_id or "").strip()[:256]
-        media_store = getattr(self.store, "media_store", None)
-        if self.fetch_media_fn is None or media_store is None:
-            try:
-                await asyncio.to_thread(
-                    self.store.update_media_attachment_fetched,
+        media_store = self.store.media_store
+        fetch_media = self.fetch_media_fn
+
+        def _fetch_claimed_media() -> bytes | None:
+            if not self.store.claim_pending_inbound_work(seq, expected_epoch, attachment_id=attachment_id):
+                return None
+            if fetch_media is None or media_store is None:
+                self.store.update_media_attachment_fetched(
                     attachment_id,
                     status="failed",
                     error="media_fetch_unavailable",
                     expected_maintenance_epoch=expected_epoch,
                     expected_event_seq=seq,
-                    expected_wechat_media_id=expected_media_id,
+                    expected_wechat_media_id=wechat_media_id,
                 )
-            except Exception:
-                pass
-            return
-
-        get_att_fn = getattr(self.store, "get_media_attachment", None)
-        if callable(get_att_fn):
-            existing = await asyncio.to_thread(get_att_fn, attachment_id)
-            if (
-                existing is None
-                or existing.get("direction") != "inbound"
-                or existing.get("fetch_status") != "pending"
-                or (seq is not None and existing.get("event_seq") != seq)
-                or str(existing.get("wechat_media_id") or "") != expected_media_id
-            ):
-                return
+                return None
+            try:
+                return fetch_media(wechat_media_id, pic_url)
+            except (TimeoutError, ConnectionError):
+                # The WeChat client already retries its wrapped transport failures.
+                if self._stop_requested or self.store.maintenance_epoch != expected_epoch:
+                    return None
+                return fetch_media(wechat_media_id, pic_url)
 
         try:
-            raw_bytes = await asyncio.to_thread(self.fetch_media_fn, wechat_media_id, pic_url)
-            if (
-                expected_epoch is not None
-                and getattr(self.store, "maintenance_epoch", None) != expected_epoch
-            ):
+            raw_bytes = await asyncio.to_thread(_fetch_claimed_media)
+            if raw_bytes is None or self.store.maintenance_epoch != expected_epoch:
                 return
 
             def _save_and_commit() -> tuple[Any, bool]:
-                lock = getattr(self.store, "_lock", None)
-                with (lock if lock is not None else contextlib.nullcontext()):
-                    if (
-                        expected_epoch is not None
-                        and getattr(self.store, "maintenance_epoch", None) != expected_epoch
-                    ):
+                with self.store._lock:
+                    if self.store.maintenance_epoch != expected_epoch:
                         return None, False
                     stored_file = media_store.save_bytes(raw_bytes)
                     updated = False
@@ -946,7 +944,7 @@ class SupportPipeline:
                                 error="",
                                 expected_maintenance_epoch=expected_epoch,
                                 expected_event_seq=seq,
-                                expected_wechat_media_id=expected_media_id,
+                                expected_wechat_media_id=wechat_media_id,
                             )
                         )
                     finally:
@@ -978,10 +976,7 @@ class SupportPipeline:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if (
-                expected_epoch is not None
-                and getattr(self.store, "maintenance_epoch", None) != expected_epoch
-            ):
+            if self.store.maintenance_epoch != expected_epoch:
                 return
             err_code = str(exc) if isinstance(exc, MediaValidationError) else type(exc).__name__
             updated = False
@@ -994,7 +989,7 @@ class SupportPipeline:
                         error=err_code,
                         expected_maintenance_epoch=expected_epoch,
                         expected_event_seq=seq,
-                        expected_wechat_media_id=expected_media_id,
+                        expected_wechat_media_id=wechat_media_id,
                     )
                 )
             except Exception:
@@ -2428,8 +2423,9 @@ class SupportPipeline:
         batch_id: int | None = None,
         case_id: int | None = None,
         seq: int | None = None,
+        inbound_epoch: int | None = None,
     ) -> int:
-        epoch = self.store.maintenance_epoch
+        epoch = self.store.maintenance_epoch if inbound_epoch is None else inbound_epoch
         if trigger_kind == "campus_clarify" and case_id is not None:
             case = await asyncio.to_thread(self.store.get_recent_campus_case, account_id, reader_id)
             if case is None or case["case_id"] != case_id or case["campus"] is not None or case["campus_asked_at_epoch"] is not None:
@@ -2484,6 +2480,10 @@ class SupportPipeline:
         if epoch != self.store.maintenance_epoch:
             return 0
         if shadow_reason is not None:
+            if inbound_epoch is not None:
+                assert seq is not None
+                if not self.store.claim_pending_inbound_work(seq, epoch):
+                    return 0
             reply_id = self.store.record_outbound_reply(
                 account_id=account_id,
                 reader_id=reader_id,
@@ -2523,7 +2523,19 @@ class SupportPipeline:
             return reply_id
 
         try:
-            result = await asyncio.to_thread(self.send_text_fn, reader_id, content)
+            if inbound_epoch is None:
+                result = await asyncio.to_thread(self.send_text_fn, reader_id, content)
+            else:
+                assert seq is not None
+
+                def _send_claimed_reply() -> dict[str, Any] | None:
+                    if not self.store.claim_pending_inbound_work(seq, epoch):
+                        return None
+                    return self.send_text_fn(reader_id, content)
+
+                result = await asyncio.to_thread(_send_claimed_reply)
+                if result is None:
+                    return 0
         except Exception as exc:
             if epoch != self.store.maintenance_epoch:
                 return 0

@@ -225,6 +225,89 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.cases()), 1)
         self.assertIsNone(self.store.get_active_clarification("library", "reader"))
 
+    async def test_independent_campus_questions_without_model_reach_triage(self):
+        questions = []
+
+        class Booking:
+            def query(self, question, *, clarification_context="", allow_clarify=True):
+                questions.append(question)
+                return Tier2Result(outcome="answered", reply_text="请在检索系统提交预约。")
+
+        class UnavailableDecision:
+            def evaluate(self, *, state, questions):
+                raise TimeoutError
+
+        self.responder.knowledge_responder = Booking()
+        for reader, text, router in (
+            ("no-router", "东海岸校区怎么预约", None),
+            ("question-mark", "东海岸校区，怎么预约？", None),
+            ("book-title", "东海岸图书怎么预约", None),
+            ("unavailable-router", "东海岸校区怎么预约", UnavailableDecision()),
+        ):
+            with self.subTest(reader=reader):
+                self.responder.decision_client = CampusDecision("onsite_unknown")
+                await self.message(EXAMPLE, reader)
+                case_id = self.cases()[-1]["case_id"]
+                original = self.store.get_staff_case_with_messages(case_id)
+                self.responder.decision_client = router
+                questions.clear()
+                result = await self.message(text, reader)
+                self.assertIsNotNone(result.batch)
+                self.assertEqual(questions, [text])
+                self.assertIn("提交预约", self.sent[-1][1])
+                saved = self.store.get_staff_case_with_messages(case_id)
+                self.assertIsNone(saved["campus"])
+                self.assertEqual(saved["messages"], original["messages"])
+
+    async def test_campus_fallback_keeps_followup_context_but_not_new_questions(self):
+        self.responder.decision_client = None
+        answers = []
+
+        class Booking:
+            def query(self, question, *, clarification_context="", allow_clarify=True):
+                answers.append(question)
+                return Tier2Result(outcome="answered", reply_text="请在检索系统提交预约。")
+
+        self.responder.knowledge_responder = Booking()
+        supplements = (
+            "东海岸三楼，暖气还是太热",
+            "桑浦山校区，二楼。现在已经解决了，谢谢。",
+            "桑浦山校区二楼，刚才是系统测试，无需现场处理。",
+        )
+        for index, text in enumerate(supplements):
+            reader = f"fallback-context-{index}"
+            original_text = "图书馆里温度太高了，请馆员帮忙处理。"
+            case = self.store.create_campus_case(
+                account_id="library", reader_id=reader, summary=original_text, latest_message=original_text,
+            )
+            result = await self.message(text, reader)
+            self.assertIsNone(result.batch)
+            self.assertEqual(result.staff_case_id, case.case_id)
+            saved = self.store.get_staff_case_with_messages(case.case_id)
+            self.assertEqual(saved["campus"], "east_coast" if index == 0 else "sangpushan")
+            self.assertEqual(saved["messages"][-1]["content"], text)
+
+        for index, text in enumerate((
+            "东海岸校区怎么预约",
+            "东海岸校区，怎么预约？",
+            "东海岸图书怎么预约",
+        )):
+            reader = f"fallback-new-topic-{index}"
+            original_text = "图书馆太热了"
+            case = self.store.create_campus_case(
+                account_id="library", reader_id=reader, summary=original_text, latest_message=original_text,
+            )
+            result = await self.message(text, reader)
+            self.assertIsNotNone(result.batch)
+            self.assertEqual(answers, [
+                "东海岸校区怎么预约",
+                "东海岸校区，怎么预约？",
+                "东海岸图书怎么预约",
+            ][:index + 1])
+            saved = self.store.get_staff_case_with_messages(case.case_id)
+            self.assertIsNone(saved["campus"])
+            self.assertEqual(saved["messages"][-1]["content"], original_text)
+
     async def test_pending_campus_accepts_location_and_full_explanation(self):
         self.pipeline.auto_reply_allowlist = frozenset({"another-reader"})
         for reader, text in enumerate((
