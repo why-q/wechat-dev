@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlencode
 import zipfile
 
@@ -1105,6 +1106,62 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         )
         self.assertEqual(r_sym.status_code, 303)
         self.assertIn("result=upload-unsafe-zip", r_sym.headers["location"])
+
+    def test_history_backup_rejects_unrestorable_sizes(self) -> None:
+        for setting in ("_MAX_BACKUP_SQLITE_BYTES", "_MAX_BACKUP_UPLOAD_BYTES",
+                        "MAX_UPLOAD_FILE_BYTES", "_MAX_BACKUP_ASSETS_TOTAL_BYTES"):
+            with self.subTest(setting=setting), patch(f"support_backend.dashboard.{setting}", 100):
+                response = self.client.https_request(
+                    "POST", "/dashboard/admin/history/backup", body=b"include_assets=yes",
+                    headers=self.admin_post_headers,
+                )
+                self.assertEqual(response.status_code, 413)
+                self.assertNotIn("content-disposition", response.headers)
+
+    def test_restore_empty_corpus_and_presets_removes_new_files_and_refreshes_index(self) -> None:
+        for directory in (self.dynamic_corpus_dir, self.dynamic_presets_dir):
+            for path in directory.glob("*.md"):
+                path.unlink()
+        backup = self.client.https_request(
+            "POST", "/dashboard/admin/history/backup", body=b"include_assets=yes",
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(backup.status_code, 200)
+        corpus = self.dynamic_corpus_dir / "0. 新资料.md"
+        preset = self.dynamic_presets_dir / "1. 新模板.md"
+        for path in (corpus, preset):
+            path.write_text("新增内容", encoding="utf-8")
+        body, content_type = _multipart_body(
+            {"confirm": "yes", "restore_assets": "yes"}, [("backup_file", "backup.zip", backup.body)]
+        )
+        result = self.client.https_request(
+            "POST", "/dashboard/admin/history/restore", body=body,
+            headers={**self.admin_post_headers, "content-type": content_type},
+        )
+        self.assertIn("result=history-restored", result.headers["location"])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertFalse(corpus.exists())
+        self.assertFalse(preset.exists())
+        self.assertEqual(len(self.rebuild_calls), 1)
+
+    def test_truncated_legacy_assets_do_not_replace_live_files(self) -> None:
+        database = self.root / "backup.sqlite"
+        self.store.export_sqlite_backup(database)
+        archive = _make_zip_bytes({
+            "support.sqlite": database.read_bytes(),
+            "assets/corpus/9. 本馆简介.md": b"background",
+            "backup-manifest.json": b'{"asset_truncated":true,"asset_omitted_count":1}',
+        })
+        for restore_assets, expected in (("yes", "history-restore-corrupt"), ("no", "history-restored")):
+            body, content_type = _multipart_body(
+                {"confirm": "yes", "restore_assets": restore_assets}, [("backup_file", "old.zip", archive)]
+            )
+            result = self.client.https_request(
+                "POST", "/dashboard/admin/history/restore", body=body,
+                headers={**self.admin_post_headers, "content-type": content_type},
+            )
+            self.assertIn(f"result={expected}", result.headers["location"])
+            self.assertTrue((self.dynamic_corpus_dir / "0. 常见问题.md").exists())
 
     def test_history_backup_and_restore_assets_round_trip(self) -> None:
         # 1) Customize a template and verify admin panel exposes both asset checkboxes.

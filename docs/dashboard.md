@@ -66,6 +66,10 @@
 
 ## 7. 历史数据维护、备份与反馈导出
 
+清空历史前，请确认备份已经下载。数据库超过 256 MiB、中继日志超过 64 MiB、单个知识或规则文件（含题库）超过 512 KiB、资产合计超过 16 MiB，或压缩包加上传表单超过 64 MiB 时，在线备份会报错。请先另行完整备份。图片超限仍会略过，下载后会提示数量。
+
+恢复时，勾选资产会让各类资料回到备份时的状态，包括当时已清空的目录。旧备份若标明漏存了资产，只能取消勾选资产后恢复历史。
+
 - **一键热备份（仅管理员，`POST /dashboard/admin/history/backup`）**：通过 `sqlite3.Connection.backup` 原子打包 `support.sqlite`、`backup-manifest.json` 与 `relay-events.jsonl` 为 ZIP；支持勾选 `include_media=yes` 打包本地图片与 `include_assets=yes` 打包全部 7 类运行期资产（含 6 类 Markdown 资产与统一评测题库 `eval/cases.jsonl`）。
 - **导入恢复（仅管理员，`POST /dashboard/admin/history/restore`）**：Nginx 放宽至 `64m`（解压上限 `256 MB` 防 Zip Bomb），支持 `.zip`/`.sqlite`；在单事务内按外键安全顺序还原 13 张读者业务表与 `relay-events.jsonl`，可选同步还原图片、白名单/草稿/自学习词库与 7 类资产（含 `eval/cases.jsonl` Schema 校验）并热重载建库；始终保留账号、会话、日志、探活与馆员反馈，自动归档原未完结合批并保持自增序列单调。
 - **一键清空历史（仅管理员，`POST /dashboard/admin/history/clear`）**：需二次确认并完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录`；排空在途任务后清空 13 张读者业务表、读者图片与 `relay-events.jsonl`，严格保留账号、配置规则、资产库、日志、探活与馆员反馈且不重置自增序列。

@@ -1497,6 +1497,14 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         self.assertEqual(r_trunc.status_code, 400)
         self.assertEqual(self.store.history_table_counts(), before_counts)
 
+    def test_backup_rejects_relay_log_exceeding_uncompressed_import_limit(self) -> None:
+        with patch.object(dashboard_module, "_MAX_BACKUP_RELAY_BYTES", 1):
+            response = self.client.request(
+                "POST", "/dashboard/admin/history/backup", headers=self._admin_headers(same_origin=True)
+            )
+        self.assertEqual(response.status_code, 413)
+        self.assertNotIn("content-disposition", response.headers)
+
     def test_backup_with_media_enforces_restore_upload_ceiling_and_roundtrips(self) -> None:
         assert self.store.media_store is not None
         self.assertLessEqual(

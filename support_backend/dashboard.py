@@ -3636,122 +3636,43 @@ def _format_feedback_export(
 
 
 def _collect_backup_asset_entries(
-    asset_dirs: Mapping[str, Path | None] | None,
-) -> list[tuple[str, bytes]]:
-    """Collect active Markdown asset entries (`assets/<cat>/<name>`) and `.seed-state.json`."""
-    if not asset_dirs:
-        return []
-    entries: list[tuple[str, bytes]] = []
-    seen_arcs: set[str] = set()
-
-    static_corpus = asset_dirs.get("static_corpus")
-    dyn_corpus = asset_dirs.get("corpus")
-    if static_corpus is not None or dyn_corpus is not None:
-        eff_corpus, eff_dyn_corpus = (
-            resolve_active_corpus_dirs(Path(static_corpus), Path(dyn_corpus) if dyn_corpus is not None else None)
-            if static_corpus is not None
-            else (Path(dyn_corpus), None)  # type: ignore[arg-type]
-        )
-        merged_corpus: dict[str, Path] = {}
-        for directory in (eff_corpus, eff_dyn_corpus):
-            if directory is None or not Path(directory).is_dir():
-                continue
-            for path in sorted(Path(directory).iterdir()):
-                if (
-                    not path.is_symlink()
-                    and path.is_file()
-                    and path.suffix.lower() == ".md"
-                    and (path.name.startswith("0.") or path.name.startswith("9."))
-                ):
-                    merged_corpus[path.name] = path
-        for name in sorted(merged_corpus):
-            try:
-                raw = merged_corpus[name].read_bytes()
-            except OSError:
-                continue
-            arc = f"assets/corpus/{name}"
-            if arc not in seen_arcs and len(raw) <= MAX_UPLOAD_FILE_BYTES:
-                seen_arcs.add(arc)
-                entries.append((arc, raw))
-
-    static_presets = asset_dirs.get("static_presets") or static_corpus
-    dyn_presets = asset_dirs.get("presets")
-    if static_presets is not None or dyn_presets is not None:
-        eff_sp, eff_dp = resolve_active_presets_dirs(
-            Path(static_presets) if static_presets is not None else None,
-            Path(dyn_presets) if dyn_presets is not None else None,
-        )
-        merged_presets: dict[str, Path] = {}
-        for directory in (eff_sp, eff_dp):
-            if directory is None or not Path(directory).is_dir():
-                continue
-            for path in sorted(Path(directory).iterdir()):
-                if (
-                    not path.is_symlink()
-                    and path.is_file()
-                    and path.suffix.lower() == ".md"
-                    and path.name.startswith("1.")
-                ):
-                    merged_presets[path.name] = path
-        for name in sorted(merged_presets):
-            try:
-                raw = merged_presets[name].read_bytes()
-            except OSError:
-                continue
-            arc = f"assets/presets/{name}"
-            if arc not in seen_arcs and len(raw) <= MAX_UPLOAD_FILE_BYTES:
-                seen_arcs.add(arc)
-                entries.append((arc, raw))
-
-    for cat in ("templates", "filters", "prompts", "policies"):
-        cat_dir = asset_dirs.get(cat)
-        if cat_dir is None or not Path(cat_dir).is_dir():
+    asset_dirs: Mapping[str, Path | None],
+) -> tuple[dict[str, Path], list[str]]:
+    """Resolve active assets, distinguishing an empty category from one not backed up."""
+    entries: dict[str, Path] = {}
+    empty_categories: list[str] = []
+    static = asset_dirs.get("static_corpus")
+    dynamic = asset_dirs.get("corpus")
+    root = asset_dirs.get("runtime_root")
+    for cat in ASSET_CATEGORIES:
+        directory = asset_dirs.get(cat)
+        if cat == "eval":
+            if directory is not None:
+                path = resolve_active_eval_cases_path(DEFAULT_EVAL_CASES_PATH, directory, runtime_root=root)
+                if not path.is_symlink() and path.is_file():
+                    entries[f"assets/eval/{EVAL_CASES_FILENAME}"] = path
             continue
-        for path in sorted(Path(cat_dir).iterdir()):
-            if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".md":
+        if cat == "corpus" and static is not None:
+            sources = resolve_active_corpus_dirs(static, dynamic)
+        elif cat == "presets":
+            sources = resolve_active_presets_dirs(asset_dirs.get("static_presets") or static, directory)
+        else:
+            sources = (directory, None)
+        before = len(entries)
+        for source in sources:
+            if source is None or not source.is_dir():
                 continue
-            try:
-                raw = path.read_bytes()
-            except OSError:
-                continue
-            arc = f"assets/{cat}/{path.name}"
-            if arc not in seen_arcs and len(raw) <= MAX_UPLOAD_FILE_BYTES:
-                seen_arcs.add(arc)
-                entries.append((arc, raw))
-
-    runtime_root = asset_dirs.get("runtime_root")
-    eval_dir = asset_dirs.get("eval")
-    if eval_dir is not None:
-        eval_file = resolve_active_eval_cases_path(
-            DEFAULT_EVAL_CASES_PATH,
-            Path(eval_dir),
-            runtime_root=Path(runtime_root) if runtime_root is not None else None,
-        )
-        if not eval_file.is_symlink() and eval_file.is_file():
-            raw_eval: bytes | None = None
-            try:
-                raw_eval = eval_file.read_bytes()
-            except OSError:
-                raw_eval = None
-            if raw_eval is not None and len(raw_eval) <= MAX_UPLOAD_FILE_BYTES:
-                arc = f"assets/eval/{EVAL_CASES_FILENAME}"
-                if arc not in seen_arcs:
-                    seen_arcs.add(arc)
-                    entries.append((arc, raw_eval))
-
-    if runtime_root is not None:
-        seed_state_path = Path(runtime_root) / SEED_STATE_FILENAME
-        if not seed_state_path.is_symlink() and seed_state_path.is_file():
-            try:
-                raw_state = seed_state_path.read_bytes()
-            except OSError:
-                raw_state = b""
-            if raw_state and len(raw_state) <= 64 * 1024:
-                arc = f"assets/{SEED_STATE_FILENAME}"
-                seen_arcs.add(arc)
-                entries.append((arc, raw_state))
-
-    return entries
+            for path in sorted(source.iterdir()):
+                if (not path.name.startswith(".") and not path.is_symlink() and path.is_file()
+                        and _is_backup_asset_file(cat, path.name)):
+                    entries[f"assets/{cat}/{path.name}"] = path
+        if len(entries) == before and directory is not None and directory.is_dir():
+            empty_categories.append(cat)
+    if root is not None:
+        state = root / SEED_STATE_FILENAME
+        if not state.is_symlink() and state.is_file():
+            entries[f"assets/{SEED_STATE_FILENAME}"] = state
+    return entries, empty_categories
 
 
 def _build_history_backup_zip(
@@ -3783,12 +3704,16 @@ def _build_history_backup_zip(
     media_omitted_count = 0
     asset_count = 0
     asset_bytes_total = 0
-    asset_omitted_count = 0
+    empty_categories: list[str] = []
+    if relay_log_bytes > _MAX_BACKUP_RELAY_BYTES:
+        raise ValueError("backup_too_large")
 
     with tempfile.TemporaryDirectory(prefix="wechat-support-backup-") as tmpdir:
         tmp_root = Path(tmpdir)
         sqlite_path = tmp_root / "support.sqlite"
         counts = store.export_sqlite_backup(sqlite_path)
+        if sqlite_path.stat().st_size > _MAX_BACKUP_SQLITE_BYTES:
+            raise ValueError("backup_too_large")
         zip_path = tmp_root / "backup.zip"
         with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(sqlite_path, arcname="support.sqlite")
@@ -3801,33 +3726,15 @@ def _build_history_backup_zip(
                 relay_bytes = None
 
             if include_assets and asset_dirs:
-                asset_entries = _collect_backup_asset_entries(asset_dirs)
-                central_dir_bytes = 22 + sum(
-                    46 + len(info.filename.encode("utf-8")) + len(info.extra) + len(info.comment)
-                    for info in zf.infolist()
-                )
-                for arcname, raw_asset in asset_entries:
-                    arcname_len = len(arcname.encode("utf-8"))
-                    current_written = zf.fp.tell() if zf.fp is not None else 0
-                    base_zip_bytes = (
-                        current_written
-                        + central_dir_bytes
-                        + _BACKUP_ZIP_MANIFEST_RESERVE_BYTES
-                        + 76
-                        + 2 * arcname_len
-                    )
-                    remaining_zip_budget = max_zip_bytes - base_zip_bytes
-                    remaining_asset_budget = _MAX_BACKUP_ASSETS_TOTAL_BYTES - asset_bytes_total
-                    if (
-                        remaining_zip_budget <= 0
-                        or remaining_asset_budget <= 0
-                        or len(raw_asset) > remaining_zip_budget
-                        or len(raw_asset) > remaining_asset_budget
-                    ):
-                        asset_omitted_count += 1
-                        continue
+                asset_entries, empty_categories = _collect_backup_asset_entries(asset_dirs)
+                for arcname, path in asset_entries.items():
+                    limit = 64 * 1024 if path.name == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
+                    limit = min(limit, _MAX_BACKUP_ASSETS_TOTAL_BYTES - asset_bytes_total)
+                    with path.open("rb") as source:
+                        raw_asset = source.read(limit + 1)
+                    if len(raw_asset) > limit:
+                        raise ValueError("backup_too_large")
                     zf.writestr(arcname, raw_asset)
-                    central_dir_bytes += 46 + arcname_len
                     asset_count += 1
                     asset_bytes_total += len(raw_asset)
 
@@ -3893,18 +3800,20 @@ def _build_history_backup_zip(
                 "includes_assets": bool(include_assets and asset_count > 0),
                 "asset_file_count": asset_count,
                 "asset_total_bytes": asset_bytes_total,
-                "asset_truncated": bool(asset_omitted_count > 0),
-                "asset_omitted_count": asset_omitted_count,
+                "empty_asset_categories": empty_categories,
+                "asset_truncated": False,
+                "asset_omitted_count": 0,
             }
             zf.writestr(
                 "backup-manifest.json",
                 json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
             )
+        if zip_path.stat().st_size > max_zip_bytes:
+            raise ValueError("backup_too_large")
         zip_bytes = zip_path.read_bytes()
     if asset_stats is not None:
         asset_stats["asset_file_count"] = asset_count
         asset_stats["asset_total_bytes"] = asset_bytes_total
-        asset_stats["asset_omitted_count"] = asset_omitted_count
     return zip_bytes, counts, includes_relay, media_count, media_omitted_count
 
 
@@ -3940,7 +3849,7 @@ def _validate_relay_jsonl_bytes(raw_bytes: bytes) -> None:
             raise ValueError("invalid_relay_log_json")
 
 
-_BACKUP_ASSET_CATEGORIES = frozenset(ASSET_CATEGORIES) | {"prompts", "policies", "eval"}
+_BACKUP_ASSET_CATEGORIES = frozenset(ASSET_CATEGORIES)
 
 
 def _filter_supported_kwargs(fn: Any, candidates: Mapping[str, Any]) -> dict[str, Any]:
@@ -3961,6 +3870,7 @@ def _extract_backup_upload(
     tmpdir: Path,
     *,
     extracted_assets: dict[str, bytes] | None = None,
+    empty_categories: set[str] | None = None,
 ) -> tuple[Path, bytes | None, dict[str, bytes]]:
     """Validate and unpack an uploaded backup ZIP or standalone SQLite file into `tmpdir`."""
     if not payload:
@@ -3995,8 +3905,12 @@ def _extract_backup_upload(
             for info in infos:
                 name = info.filename
                 if name == "support.sqlite":
+                    if sqlite_info is not None:
+                        raise ValueError("duplicate_backup_sqlite")
                     sqlite_info = info
                 elif name == "relay-events.jsonl":
+                    if relay_info is not None:
+                        raise ValueError("duplicate_relay_log")
                     relay_info = info
                 elif name.startswith("media/"):
                     parts = PurePosixPath(name).parts
@@ -4032,6 +3946,21 @@ def _extract_backup_upload(
                     sqlite_info = flat_sqlites[0]
                 else:
                     raise ValueError("missing_backup_sqlite")
+            if extracted_assets is not None and "backup-manifest.json" in zf.namelist():
+                manifest = json.loads(_read_zip_member_bounded(
+                    zf, zf.getinfo("backup-manifest.json"), max_bytes=64 * 1024
+                ))
+                if (not isinstance(manifest, dict) or manifest.get("asset_truncated")
+                        or manifest.get("asset_omitted_count")
+                        or manifest.get("asset_file_count", len(asset_infos)) != len(asset_infos)):
+                    raise ValueError("incomplete_backup_assets")
+                empty = manifest.get("empty_asset_categories", [])
+                if not isinstance(empty, list) or any(
+                    cat not in ASSET_CATEGORIES or cat == "eval" for cat in empty
+                ):
+                    raise ValueError("invalid_backup_assets")
+                if empty_categories is not None:
+                    empty_categories.update(empty)
             sqlite_bytes = _read_zip_member_bounded(zf, sqlite_info, max_bytes=_MAX_BACKUP_SQLITE_BYTES)
             if not sqlite_bytes.startswith(_SQLITE_MAGIC):
                 raise ValueError("invalid_sqlite_header")
@@ -4281,7 +4210,6 @@ def _write_validated_backup_assets(
     }
     restored_count = 0
     restored_categories: set[str] = set()
-    has_tier2_corpus = False
 
     for cat, files_map in by_category.items():
         dst_dir = target_dirs.get(cat)
@@ -4303,8 +4231,6 @@ def _write_validated_backup_assets(
         for leaf, content in sorted(files_map.items()):
             atomic_write_text(dst_dir / leaf, content, mode=0o600, dir_mode=0o700)
             restored_count += 1
-            if cat == "corpus" and leaf.startswith("0."):
-                has_tier2_corpus = True
         restored_categories.add(cat)
 
     eff_root = runtime_root or resolve_runtime_root(
@@ -4331,7 +4257,8 @@ def _write_validated_backup_assets(
             assert dst_dir is not None
             ensure_external_seed_state(eff_root, dst_dir, cat)
 
-    return restored_count, restored_categories, has_tier2_corpus
+    # Restoring only background files or an empty corpus also removes indexed documents.
+    return restored_count, restored_categories, "corpus" in restored_categories
 
 
 _ADMIN_RESULT_NOTICES = {
@@ -8126,20 +8053,24 @@ def create_dashboard_router(
             }
         relay_store = getattr(request.app.state, "relay_store", None)
         now_epoch = store.now()
-        zip_bytes, counts, includes_relay, media_count, media_omitted_count = await asyncio.to_thread(
-            _build_history_backup_zip,
-            store,
-            relay_store=relay_store,
-            operator=principal.username,
-            now_epoch=now_epoch,
-            include_media=include_media,
-            include_assets=include_assets,
-            asset_dirs=asset_dirs,
-            asset_stats=asset_stats,
-        )
+        try:
+            zip_bytes, counts, includes_relay, media_count, media_omitted_count = await asyncio.to_thread(
+                _build_history_backup_zip,
+                store,
+                relay_store=relay_store,
+                operator=principal.username,
+                now_epoch=now_epoch,
+                include_media=include_media,
+                include_assets=include_assets,
+                asset_dirs=asset_dirs,
+                asset_stats=asset_stats,
+            )
+        except ValueError as exc:
+            if str(exc) != "backup_too_large":
+                raise
+            return _plain_error(413, "数据超过在线恢复上限，请另行完整备份后再清空历史。")
         total_rows = sum(counts.values())
         asset_count = int(asset_stats.get("asset_file_count", 0))
-        asset_omitted_count = int(asset_stats.get("asset_omitted_count", 0))
         stamp = datetime.fromtimestamp(float(now_epoch), tz=_UTC8).strftime("%Y%m%d-%H%M%S")
         filename = f"wechat-support-backup-{stamp}.zip"
         extra_parts: list[str] = []
@@ -8165,7 +8096,7 @@ def create_dashboard_router(
                 "media_omitted_count": media_omitted_count,
                 "includes_assets": bool(include_assets and asset_count > 0),
                 "asset_file_count": asset_count,
-                "asset_omitted_count": asset_omitted_count,
+                "asset_omitted_count": 0,
                 "zip_bytes": len(zip_bytes),
                 "operator": principal.username,
             },
@@ -8207,6 +8138,7 @@ def create_dashboard_router(
         relay_store = getattr(request.app.state, "relay_store", None)
         try:
             extracted_assets: dict[str, bytes] = {}
+            empty_categories: set[str] = set()
             with tempfile.TemporaryDirectory(prefix="wechat-support-restore-") as tmpdir:
                 tmp_root = Path(tmpdir)
                 sqlite_path, relay_bytes, media_files = await asyncio.to_thread(
@@ -8214,11 +8146,16 @@ def create_dashboard_router(
                     filename,
                     payload,
                     tmp_root,
-                    extracted_assets=extracted_assets,
+                    extracted_assets=extracted_assets if restore_assets else None,
+                    empty_categories=empty_categories,
                 )
                 validated_assets: tuple[dict[str, dict[str, str]], str | None] | None = None
-                if restore_assets and extracted_assets:
+                if restore_assets and (extracted_assets or empty_categories):
                     validated_assets = await asyncio.to_thread(_validate_backup_assets, extracted_assets)
+                    for cat in empty_categories:
+                        if cat in validated_assets[0]:
+                            raise ValueError("invalid_backup_assets")
+                        validated_assets[0][cat] = {}
 
                 restore_pipeline_fn = getattr(pipeline, "restore_from_sqlite", None)
                 restore_relay_fn = getattr(relay_store, "restore_bytes", None)
