@@ -435,6 +435,36 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.assertEqual(status.state, "succeeded")
         self.assertFalse(marker.exists())
 
+    def test_recovery_request_generation_exceeds_published_index_after_marker_crash(self):
+        from support_backend.asset_restore import (
+            pending_corpus_index_mutation,
+            pending_corpus_index_rebuild,
+        )
+        from support_backend.knowledge import tier2_index_restore_generation
+
+        self.manager.db_path = self.store.db_path
+        self.manager._build_index_fn(
+            corpus_dir=self.corpus_dir,
+            index_dir=self.runtime_index_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+        )
+        generation_file = self.runtime_index_dir / ".corpus-restore-generation"
+        generation_file.write_text("1\n", encoding="ascii")
+        (self.dynamic_corpus_dir / "0. 新增规则.md").write_text(
+            "---\ntitle: 新增规则\n---\n\n待恢复索引内容。\n", encoding="utf-8",
+        )
+        marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")
+        marker.mkdir()
+
+        pending_corpus_index_mutation(self.store.db_path, published_generation=1)
+
+        self.assertEqual(pending_corpus_index_rebuild(self.store.db_path), 2)
+        marker.unlink()
+        self.manager.resume_pending_index_rebuild(reason="test_marker_crash_gap")
+        self.assertEqual(self.manager.wait_for_idle(timeout=5.0).state, "succeeded")
+        self.assertEqual(tier2_index_restore_generation(self.runtime_index_dir), 2)
+        self.assertIn("待恢复索引内容", self._index_text(self.runtime_index_dir))
+
     def test_background_corpus_changes_do_not_create_index_request(self):
         self.manager.db_path = self.store.db_path
         marker = self.store.db_path.with_name(f".{self.store.db_path.name}.corpus-index-dirty")

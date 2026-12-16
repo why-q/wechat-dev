@@ -401,7 +401,12 @@ class RagPromotionManager:
                         pending_corpus_index_rebuild(self.db_path) if self.db_path is not None else None
                     )
                     mutation_request = (
-                        pending_corpus_index_mutation(self.db_path) if self.db_path is not None else None
+                        pending_corpus_index_mutation(
+                            self.db_path,
+                            published_generation=tier2_index_restore_generation(self.runtime_index_dir) or 0,
+                        )
+                        if self.db_path is not None
+                        else None
                     )
                     try:
                         sig = inspect.signature(self._build_index_fn)

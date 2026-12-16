@@ -275,7 +275,9 @@ def _read_corpus_index_mutation(db_path: Path) -> str | None:
     return request
 
 
-def pending_corpus_index_mutation(db_path: Path) -> str | None:
+def pending_corpus_index_mutation(
+    db_path: Path, *, published_generation: int = 0,
+) -> str | None:
     try:
         _corpus_index_mutation_path(db_path).lstat()
     except FileNotFoundError:
@@ -291,7 +293,10 @@ def pending_corpus_index_mutation(db_path: Path) -> str | None:
                 _quarantine_invalid_marker(rebuild_path)
                 generation = None
             atomic_write_text(
-                rebuild_path, f"{(generation or 0) + 1}\n", mode=0o600, dir_mode=0o700,
+                rebuild_path,
+                f"{max(generation or 0, published_generation) + 1}\n",
+                mode=0o600,
+                dir_mode=0o700,
             )
             fsync_asset_directory(rebuild_path.parent)
             path = _corpus_index_mutation_path(db_path)
