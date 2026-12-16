@@ -3768,13 +3768,19 @@ def _collect_backup_asset_entries(
     static = asset_dirs.get("static_corpus")
     dynamic = asset_dirs.get("corpus")
     root = asset_dirs.get("runtime_root")
+
+    def add_entry(name: str, path: Path) -> None:
+        if name not in entries and len(entries) >= _MAX_BACKUP_ASSET_FILES:
+            raise ValueError("backup_too_large")
+        entries[name] = path
+
     for cat in ASSET_CATEGORIES:
         directory = asset_dirs.get(cat)
         if cat == "eval":
             if directory is not None:
                 path = resolve_active_eval_cases_path(DEFAULT_EVAL_CASES_PATH, directory, runtime_root=root)
                 if not path.is_symlink() and path.is_file():
-                    entries[f"assets/eval/{EVAL_CASES_FILENAME}"] = path
+                    add_entry(f"assets/eval/{EVAL_CASES_FILENAME}", path)
             continue
         if cat == "corpus" and static is not None:
             sources = resolve_active_corpus_dirs(static, dynamic)
@@ -3789,15 +3795,13 @@ def _collect_backup_asset_entries(
             for path in source.iterdir():
                 if (not path.name.startswith(".") and not path.is_symlink() and path.is_file()
                         and _is_backup_asset_file(cat, path.name)):
-                    if len(entries) >= _MAX_BACKUP_ASSET_FILES:
-                        raise ValueError("backup_too_large")
-                    entries[f"assets/{cat}/{path.name}"] = path
+                    add_entry(f"assets/{cat}/{path.name}", path)
         if len(entries) == before and directory is not None and directory.is_dir():
             empty_categories.append(cat)
     if root is not None:
         state = root / SEED_STATE_FILENAME
         if not state.is_symlink() and state.is_file():
-            entries[f"assets/{SEED_STATE_FILENAME}"] = state
+            add_entry(f"assets/{SEED_STATE_FILENAME}", state)
     return entries, empty_categories
 
 

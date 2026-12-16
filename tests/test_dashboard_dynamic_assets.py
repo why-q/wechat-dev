@@ -1749,6 +1749,42 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertIsNone(snapshot_message)
         self.assertEqual(greeting.read_bytes(), asset_before_restore)
 
+    def test_history_restore_rejects_symlinked_asset_directory(self) -> None:
+        from support_backend.asset_restore import snapshot_backup_asset_targets
+
+        target = self.root / "asset-target"
+        target.mkdir()
+        keep = target / "0. keep.md"
+        remove = target / "0. remove.md"
+        keep.write_text("keep", encoding="utf-8")
+        remove.write_text("remove", encoding="utf-8")
+        linked = self.root / "asset-link"
+        linked.symlink_to(target, target_is_directory=True)
+
+        with self.assertRaisesRegex(OSError, "unsafe_asset_path"):
+            snapshot_backup_asset_targets(
+                ("corpus",), {"corpus": linked}, self.root / "runtime",
+            )
+
+        self.assertEqual(keep.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(remove.read_text(encoding="utf-8"), "remove")
+
+    def test_backup_asset_count_includes_eval_and_seed_files(self) -> None:
+        from support_backend import dashboard
+        from support_backend.assets_migration import EVAL_CASES_FILENAME, SEED_STATE_FILENAME
+
+        eval_file = self.root / EVAL_CASES_FILENAME
+        seed_file = self.root / SEED_STATE_FILENAME
+        eval_file.write_text("{}", encoding="utf-8")
+        seed_file.write_text("{}", encoding="utf-8")
+        asset_dirs = {"eval": self.root, "runtime_root": self.root}
+        with (
+            patch.object(dashboard, "_MAX_BACKUP_ASSET_FILES", 1),
+            patch.object(dashboard, "resolve_active_eval_cases_path", return_value=eval_file),
+            self.assertRaisesRegex(ValueError, "backup_too_large"),
+        ):
+            dashboard._collect_backup_asset_entries(asset_dirs)
+
     def test_history_backup_rejects_excess_asset_file_count(self) -> None:
         from support_backend import dashboard
 

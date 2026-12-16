@@ -44,7 +44,13 @@ def fsync_asset_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _reject_asset_directory_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise OSError("unsafe_asset_path")
+
+
 def _ensure_asset_directory(path: Path) -> None:
+    _reject_asset_directory_symlink(path)
     if not path.is_dir():
         _ensure_asset_directory(path.parent)
         path.mkdir(mode=0o700, exist_ok=True)
@@ -121,6 +127,7 @@ def snapshot_backup_asset_targets(
         dst_dir = target_dirs.get(cat)
         if dst_dir is None:
             continue
+        _reject_asset_directory_symlink(dst_dir)
         files = {
             path.name: path.read_bytes() for path in sorted(dst_dir.iterdir())
             if not path.is_symlink() and path.is_file()
@@ -135,6 +142,7 @@ def snapshot_backup_asset_targets(
 def restore_backup_asset_targets(snapshot: AssetSnapshot) -> None:
     """Restore the exact previous files, including the seed markers."""
     for cat, (dst_dir, existed, prev_files) in snapshot.categories.items():
+        _reject_asset_directory_symlink(dst_dir)
         if dst_dir.is_dir():
             for path in sorted(dst_dir.iterdir()):
                 if path.is_symlink() or not path.is_file():
