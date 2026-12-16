@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import closing
+from html import unescape
 import json
 from pathlib import Path
+import re
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -480,6 +484,181 @@ class StaffFeedbackRoutesTests(unittest.TestCase):
         self.assertEqual(adm_del.status_code, 303)
         self.assertIn("result=deleted", adm_del.headers.get("location", ""))
         self.assertIsNone(self.store.get_staff_feedback(bob_fid))
+
+    def _seed_feedback(
+        self,
+        title: str,
+        *,
+        username: str = "lib_alice",
+        category: str = "suggestion",
+        status: str = "resolved",
+        reply: str = "处理结果",
+    ) -> int:
+        feedback = self.store.create_staff_feedback(
+            category=category,
+            title=title,
+            content="馆员反馈测试",
+            submitter_username=username,
+            now_epoch=1_800_000_000,
+        )
+        fid = feedback["feedback_id"]
+        self.store.update_staff_feedback_admin(
+            fid, status=status, admin_reply=reply, operator_username="admin",
+            now_epoch=1_800_000_001,
+        )
+        return fid
+
+    def _unread_replies(self, headers: dict[str, str]) -> int:
+        result = self.client.request("GET", "/dashboard/staff-feedback/updates", headers=headers)
+        self.assertEqual(result.status_code, 200)
+        return json.loads(result.text)["staff_feedback_unread_reply_count"]
+
+    def test_filtered_page_only_marks_displayed_replies_seen(self) -> None:
+        self._seed_feedback("当前筛选内的回复", reply="这条回复应标为已读")
+        self._seed_feedback("筛选状态之外的回复", status="closed")
+        self._seed_feedback("筛选类型之外的回复", category="permission")
+        self._seed_feedback("其他馆员的回复", username="lib_bob")
+        url = "/dashboard/staff-feedback?status=resolved&category=suggestion"
+
+        admin_page = self.client.request("GET", url, headers=self.admin_headers)
+        self.assertIn("当前筛选内的回复", admin_page.text)
+        self.assertIn("其他馆员的回复", admin_page.text)
+        self.assertEqual(self._unread_replies(self.alice_headers), 3)
+
+        empty = self.client.request(
+            "GET", "/dashboard/staff-feedback?status=open", headers=self.alice_headers,
+        )
+        self.assertNotIn('class="sfb-item sfb-item--unread"', empty.text)
+        self.assertEqual(self._unread_replies(self.alice_headers), 3)
+
+        visible = self.client.request("GET", url, headers=self.alice_headers)
+        self.assertIn("这条回复应标为已读", visible.text)
+        self.assertIn('class="sfb-item sfb-item--unread"', visible.text)
+        self.assertNotIn("筛选状态之外的回复", visible.text)
+        self.assertNotIn("筛选类型之外的回复", visible.text)
+        self.assertNotIn("其他馆员的回复", visible.text)
+        self.assertEqual(self._unread_replies(self.alice_headers), 2)
+        self.assertEqual(self._unread_replies(self.bob_headers), 1)
+
+        seen = self.client.request("GET", url, headers=self.alice_headers)
+        self.assertIn("这条回复应标为已读", seen.text)
+        self.assertNotIn('class="sfb-item sfb-item--unread"', seen.text)
+        self.assertEqual(self._unread_replies(self.alice_headers), 2)
+
+    def test_background_refresh_and_prefetch_keep_replies_unread(self) -> None:
+        self._seed_feedback("后台刷新时收到回复", reply="请查阅新回复")
+        url = "/dashboard/staff-feedback?status=resolved"
+        for request_headers in (
+            {"x-requested-with": "staff-feedback-refresh"},
+            {"sec-purpose": "prefetch;prerender"},
+        ):
+            page = self.client.request("GET", url, headers={**self.alice_headers, **request_headers})
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("请查阅新回复", page.text)
+            self.assertIn('class="sfb-item sfb-item--unread"', page.text)
+            self.assertIn('data-notif-staff-feedback-badge>1</span>', page.text)
+            self.assertEqual(self._unread_replies(self.alice_headers), 1)
+
+        opened = self.client.request(
+            "GET", url, headers={**self.alice_headers, "x-requested-with": "fetch"},
+        )
+        self.assertIn("请查阅新回复", opened.text)
+        self.assertIn('class="sfb-item sfb-item--unread"', opened.text)
+        self.assertEqual(self._unread_replies(self.alice_headers), 0)
+
+    def test_pagination_keeps_filters_and_only_marks_the_current_page(self) -> None:
+        oldest_id = self._seed_feedback("第201条的回复", reply="翻页后才显示的处理结果")
+        for idx in range(200):
+            self._seed_feedback(f"较新的反馈 {idx}", reply="")
+        self._seed_feedback("另一个类型的反馈", category="permission", reply="")
+        url = "/dashboard/staff-feedback?status=resolved&category=suggestion"
+
+        first = self.client.request("GET", url, headers=self.alice_headers)
+        self.assertIn("较新的反馈 199", first.text)
+        self.assertIn("较新的反馈 0", first.text)
+        self.assertNotIn("第201条的回复", first.text)
+        self.assertNotIn("另一个类型的反馈", first.text)
+        self.assertEqual(self._unread_replies(self.alice_headers), 2)
+        self.assertIn('data-notif-staff-feedback-badge>2</span>', first.text)
+        next_link = re.search(r'href="([^"]+)"[^>]*>下一页</a>', first.text)
+        self.assertIsNotNone(next_link)
+        second_url = unescape(next_link.group(1))
+        second = self.client.request("GET", second_url, headers=self.alice_headers)
+        self.assertIn("翻页后才显示的处理结果", second.text)
+        self.assertIn('class="sfb-item sfb-item--unread"', second.text)
+        self.assertNotIn("较新的反馈 0", second.text)
+        self.assertNotIn("另一个类型的反馈", second.text)
+        self.assertNotIn(">下一页</a>", second.text)
+        prev_link = re.search(r'href="([^"]+)"[^>]*>上一页</a>', second.text)
+        self.assertIsNotNone(prev_link)
+        self.assertEqual(unescape(prev_link.group(1)), url)
+        self.assertEqual(self._unread_replies(self.alice_headers), 1)
+        self.assertIn('data-notif-staff-feedback-badge>1</span>', second.text)
+
+        out_of_range = self.client.request("GET", f"{url}&page=99999", headers=self.alice_headers)
+        self.assertIn("第201条的回复", out_of_range.text)
+        self.assertNotIn(">下一页</a>", out_of_range.text)
+
+        notifications = self.client.request(
+            "GET", "/dashboard/notifications/poll?after_staff_feedback_id=0", headers=self.admin_headers,
+        )
+        self.assertEqual(notifications.status_code, 200)
+        oldest_alert = json.loads(notifications.text)["staff_feedback_items"][0]
+        self.assertEqual(oldest_alert["feedback_id"], oldest_id)
+        notified_page = self.client.request("GET", oldest_alert["target_url"], headers=self.admin_headers)
+        self.assertIn("第201条的回复", notified_page.text)
+
+        updated = self.client.request(
+            "POST", f"/dashboard/admin/staff-feedback/{oldest_id}/update",
+            body=urlencode({
+                "status": "closed", "admin_reply": "管理员处理旧反馈后的回复",
+                "filter_status": "resolved", "filter_category": "suggestion",
+            }).encode(),
+            headers=self.admin_headers,
+        )
+        self.assertEqual(updated.status_code, 303)
+        admin_page = self.client.request("GET", updated.headers["location"], headers=self.admin_headers)
+        self.assertIn("管理员处理旧反馈后的回复", admin_page.text)
+        self.assertNotIn("另一个类型的反馈", admin_page.text)
+
+    def test_reply_written_after_page_snapshot_stays_unread(self) -> None:
+        fid = self._seed_feedback("同条反馈有新回复", reply="读取前已存在的回复")
+        with closing(SupportStore(self.db_path)) as writer:
+            writer._conn.execute("PRAGMA busy_timeout = 0")
+            hydrate = self.store._hydrate_staff_feedback_rows_locked
+            write_was_blocked = False
+
+            def write_new_reply() -> None:
+                writer.update_staff_feedback_admin(
+                    fid, status="resolved", admin_reply="读取后到达的回复",
+                    operator_username="admin", now_epoch=1_800_000_001,
+                )
+
+            def write_after_snapshot(rows):
+                nonlocal write_was_blocked
+                snapshot = hydrate(rows)
+                try:
+                    write_new_reply()
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                        raise
+                    write_was_blocked = True
+                return snapshot
+
+            with mock.patch.object(
+                self.store, "_hydrate_staff_feedback_rows_locked", side_effect=write_after_snapshot,
+            ):
+                page = self.client.request("GET", "/dashboard/staff-feedback", headers=self.alice_headers)
+            if write_was_blocked:
+                write_new_reply()
+
+        self.assertIn("读取前已存在的回复", page.text)
+        self.assertNotIn("读取后到达的回复", page.text)
+        self.assertEqual(self._unread_replies(self.alice_headers), 1)
+        refreshed = self.client.request("GET", "/dashboard/staff-feedback", headers=self.alice_headers)
+        self.assertIn("读取后到达的回复", refreshed.text)
+        self.assertIn('class="sfb-item sfb-item--unread"', refreshed.text)
+        self.assertEqual(self._unread_replies(self.alice_headers), 0)
 
     def test_upload_cap_and_rate_limiter(self) -> None:
         # 413 when exceeding _MAX_STAFF_FEEDBACK_MULTIPART_BYTES

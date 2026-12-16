@@ -12621,6 +12621,37 @@ class SupportStore:
             out["feedback_status"] = str(row["feedback_status"] or "")
             return out
 
+    @staticmethod
+    def _staff_feedback_where(
+        status: str, category: str, submitter_username: str | None,
+    ) -> tuple[str, list[str]]:
+        clauses: list[str] = []
+        params: list[str] = []
+        if status in STAFF_FEEDBACK_STATUSES:
+            clauses.append("status = ?")
+            params.append(status)
+        if category in STAFF_FEEDBACK_CATEGORIES:
+            clauses.append("category = ?")
+            params.append(category)
+        if submitter_username is not None:
+            clauses.append("submitter_username = ?")
+            params.append(str(submitter_username).strip())
+        return (f"WHERE {' AND '.join(clauses)}" if clauses else "WHERE 1"), params
+
+    def _list_staff_feedback_locked(
+        self, where_sql: str, params: Sequence[str], limit: int, offset: int,
+    ) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            f"""
+            SELECT * FROM staff_feedback_items
+            {where_sql}
+            ORDER BY created_at_epoch DESC, feedback_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+        return self._hydrate_staff_feedback_rows_locked(rows)
+
     def list_staff_feedback(
         self,
         *,
@@ -12631,33 +12662,62 @@ class SupportStore:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """List staff feedback items filtered by status, category, and optional submitter."""
-        clean_status = str(status or "all").strip().lower()
-        clean_category = str(category or "all").strip().lower()
-        safe_limit = max(1, min(int(limit), 500))
-        safe_offset = max(0, int(offset))
-        clauses: list[str] = []
-        params: list[Any] = []
-        if clean_status != "all" and clean_status in STAFF_FEEDBACK_STATUSES:
-            clauses.append("status = ?")
-            params.append(clean_status)
-        if clean_category != "all" and clean_category in STAFF_FEEDBACK_CATEGORIES:
-            clauses.append("category = ?")
-            params.append(clean_category)
-        if submitter_username is not None:
-            clauses.append("submitter_username = ?")
-            params.append(str(submitter_username).strip())
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where_sql, params = self._staff_feedback_where(
+            str(status or "all").strip().lower(),
+            str(category or "all").strip().lower(),
+            submitter_username,
+        )
         with self._lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT * FROM staff_feedback_items
-                {where_sql}
-                ORDER BY created_at_epoch DESC, feedback_id DESC
-                LIMIT ? OFFSET ?
-                """,
-                (*params, safe_limit, safe_offset),
-            ).fetchall()
-            return self._hydrate_staff_feedback_rows_locked(rows)
+            return self._list_staff_feedback_locked(
+                where_sql, params, max(1, min(int(limit), 500)), max(0, int(offset)),
+            )
+
+    def load_staff_feedback_page(
+        self,
+        *,
+        status: str,
+        category: str,
+        submitter_username: str | None,
+        page: int,
+        mark_replies_seen: bool,
+        focus_id: int | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, int], int, int]:
+        """Load a filtered page and acknowledge displayed replies on active visits."""
+        page_size = 200
+        seen_by = submitter_username if mark_replies_seen else None
+        where_sql, params = self._staff_feedback_where(status, category, submitter_username)
+        with self._lock, self._conn:
+            # Another connection must not write a reply between the page snapshot and acknowledgment.
+            self._conn.execute("BEGIN IMMEDIATE" if seen_by is not None else "BEGIN")
+            counts = self.count_staff_feedback(submitter_username=submitter_username)
+            if category in STAFF_FEEDBACK_CATEGORIES:
+                total = self._conn.execute(
+                    f"SELECT COUNT(*) FROM staff_feedback_items {where_sql}", params,
+                ).fetchone()[0]
+            else:
+                total = counts[status if status in STAFF_FEEDBACK_STATUSES else "total"]
+            page_count = max(1, (total + page_size - 1) // page_size)
+            page = min(max(1, page), page_count)
+            if focus_id is not None:
+                target = self._conn.execute(
+                    f"SELECT created_at_epoch, feedback_id FROM staff_feedback_items {where_sql} AND feedback_id = ?",
+                    (*params, focus_id),
+                ).fetchone()
+                if target is not None:
+                    preceding = self._conn.execute(
+                        f"SELECT COUNT(*) FROM staff_feedback_items {where_sql}"
+                        " AND (created_at_epoch, feedback_id) > (?, ?)",
+                        (*params, *target),
+                    ).fetchone()[0]
+                    page = preceding // page_size + 1
+
+            rows = self._list_staff_feedback_locked(where_sql, params, page_size, (page - 1) * page_size)
+            if seen_by is not None:
+                unread_ids = [row["feedback_id"] for row in rows if row["submitter_unread_reply"]]
+                counts["unread_reply"] -= self._mark_staff_feedback_replies_seen_locked(
+                    seen_by.strip(), feedback_ids=unread_ids,
+                )
+            return rows, counts, page, page_count
 
     def count_staff_feedback(
         self,
@@ -12792,22 +12852,29 @@ class SupportStore:
                 "staff_feedback_revision": int((row[1] or 0) * 1_000_000),
             }
 
+    def _mark_staff_feedback_replies_seen_locked(
+        self, submitter_username: str, *, feedback_ids: Sequence[int] | None = None,
+    ) -> int:
+        scope_sql = ""
+        params: tuple[str | int, ...] = (submitter_username,)
+        if feedback_ids is not None:
+            if not feedback_ids:
+                return 0
+            scope_sql = f" AND feedback_id IN ({','.join('?' for _ in feedback_ids)})"
+            params = (*params, *feedback_ids)
+        return self._conn.execute(
+            "UPDATE staff_feedback_items SET submitter_unread_reply = 0"
+            " WHERE submitter_username = ? AND submitter_unread_reply = 1" + scope_sql,
+            params,
+        ).rowcount
+
     def mark_staff_feedback_replies_seen(self, submitter_username: str) -> int:
-        """Clear unread admin reply flags when the submitting librarian opens the feedback page."""
+        """Mark all existing admin replies for one submitter seen."""
         clean_user = str(submitter_username or "").strip()
         if not clean_user:
             return 0
-        with self._lock:
-            with self._conn:
-                cur = self._conn.execute(
-                    """
-                    UPDATE staff_feedback_items
-                    SET submitter_unread_reply = 0
-                    WHERE submitter_username = ? AND submitter_unread_reply = 1
-                    """,
-                    (clean_user,),
-                )
-                return max(0, int(cur.rowcount or 0))
+        with self._lock, self._conn:
+            return self._mark_staff_feedback_replies_seen_locked(clean_user)
 
     def delete_staff_feedback(
         self,

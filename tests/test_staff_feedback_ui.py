@@ -439,6 +439,18 @@ function runScenario(mode) {
   const nativeCalls = [];
   const staffBadge = { hidden: true, textContent: '' };
   const openBadge = { hidden: true, textContent: '', classList: { toggle() {}, remove() {} } };
+  const filtered = mode === 'filtered';
+  const pageUrl = 'https://dashboard.example/dashboard/staff-feedback?status=resolved&page=2';
+  let refreshedUnread = '0';
+  const refreshedPanel = { getAttribute: key => key === 'data-unread-reply-count' ? refreshedUnread : null };
+  let refreshed = false;
+  let onPageSwap;
+  const panel = {
+    isConnected: true,
+    querySelectorAll() { return []; },
+    replaceWith(next) { refreshed = next === refreshedPanel; },
+  };
+  const tabs = { replaceWith() {} };
   const bar = {
     attrs: {
       'data-poll-url': '/dashboard/notifications/poll',
@@ -478,7 +490,7 @@ function runScenario(mode) {
           { open_count: 0, emergency_count: 0, latest_id: 1, items: [], staff_feedback_latest_id: 6, staff_feedback_open_count: 2, staff_feedback_has_more: false, staff_feedback_items: [{ feedback_id: 6, category: 'bug', title: '录制测试', content_preview: '无法发送', submitter_name: '陈馆员', created_hm: '10:05', target_url: '/dashboard/staff-feedback#staff-feedback-6' }] },
         ]
       : [
-          { open_count: 0, emergency_count: 0, latest_id: 1, items: [], staff_feedback_unread_reply_count: 3 },
+          { open_count: 0, emergency_count: 0, latest_id: 1, items: [], staff_feedback_unread_reply_count: 3, ...(filtered ? { staff_feedback_revision: 1 } : {}) },
         ];
 
   let nextTimerFn = null;
@@ -490,10 +502,20 @@ function runScenario(mode) {
     clearTimeout() {},
     Date,
     Math,
-    fetch(url) {
+    fetch(url, options) {
       fetches.push(url);
+      if (filtered && url === pageUrl) {
+        refreshedUnread = options?.headers?.['X-Requested-With'] === 'staff-feedback-refresh' ? '2' : '0';
+        return Promise.resolve({ ok: true, text: () => Promise.resolve('refreshed feedback') });
+      }
       const body = responses[Math.min(pollIdx++, responses.length - 1)];
       return Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve(body) });
+    },
+    DOMParser: class {
+      parseFromString(text) {
+        if (text !== 'refreshed feedback') throw new Error('wrong page response');
+        return { querySelector(sel) { return sel === '.sfb-list-panel' ? refreshedPanel : {}; } };
+      }
     },
     document: {
       title: '测试页',
@@ -506,6 +528,11 @@ function runScenario(mode) {
       querySelector(sel) {
         if (sel === '[data-notif-open-badge]') return openBadge;
         if (sel === '[data-notif-staff-feedback-badge]') return staffBadge;
+        if (filtered && sel === '.sfb-list-panel') return panel;
+        if (filtered && sel === 'nav[aria-label="反馈状态筛选"]') return tabs;
+        if (filtered && sel === '.sfb-list-panel[data-unread-reply-count]') {
+          return { getAttribute: key => key === 'data-unread-reply-count' ? '1' : null };
+        }
         return null;
       },
       createElement: makeElem,
@@ -514,13 +541,15 @@ function runScenario(mode) {
     window: {
       Notification: FakeNotif,
       isSecureContext: true,
-      location: { href: 'https://dashboard.example/dashboard/admin', hash: '' },
+      location: { href: filtered ? pageUrl : 'https://dashboard.example/dashboard/admin', hash: '' },
       localStorage: {
         getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
         setItem(k, v) { store[k] = String(v); },
         removeItem(k) { delete store[k]; },
       },
-      addEventListener() {},
+      addEventListener(event, handler) {
+        if (event === 'dashboard:content-swapped') onPageSwap = handler;
+      },
       dispatchEvent() {},
     },
   };
@@ -530,11 +559,11 @@ function runScenario(mode) {
   vm.runInNewContext(script, sandbox);
   return new Promise(resolve => {
     setTimeout(() => {
-      if (nextTimerFn && mode !== 'librarian') {
+      if (nextTimerFn && mode !== 'librarian' && !filtered) {
         nextTimerFn();
         setTimeout(() => resolve({ fetches, staffBadge, nativeCalls, toasts }), 20);
       } else {
-        resolve({ fetches, staffBadge, nativeCalls, toasts });
+        resolve({ fetches, staffBadge, nativeCalls, toasts, refreshed, swapPage: () => onPageSwap?.() });
       }
     }, 20);
   });
@@ -558,6 +587,15 @@ function runScenario(mode) {
   const lib = await runScenario('librarian');
   if (lib.staffBadge.textContent !== '3' || lib.staffBadge.hidden !== false) {
     throw new Error('librarian unread reply badge not updated');
+  }
+  const filtered = await runScenario('filtered');
+  if (!filtered.refreshed) throw new Error('filtered feedback page was not refreshed');
+  if (filtered.staffBadge.textContent !== '2' || filtered.staffBadge.hidden !== false) {
+    throw new Error('refresh lost unread replies outside the current page');
+  }
+  filtered.swapPage();
+  if (filtered.staffBadge.textContent !== '1' || filtered.staffBadge.hidden !== false) {
+    throw new Error('page navigation did not apply the remaining unread count');
   }
   console.log('NOTIF_SFB_OK');
 })().catch(e => { console.error(e); process.exit(1); });

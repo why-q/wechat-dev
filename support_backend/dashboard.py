@@ -1151,9 +1151,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}).then(function(res){"
     "if(res.status===401||res.status===403){return {ok:false,message:'登录状态已过期或无回复权限，请刷新页面后重试。'};}"
     "return res.json().then(function(d){"
-    "return {ok:!!(d&&d.ok&&res.ok),message:(d&&d.message)||(res.ok?'微信回复已发送。':'发送失败，请稍后重试。'),result:(d&&d.result)||''};"
-    "},function(){"
-    "return {ok:res.ok,message:res.ok?'微信回复已发送。':'发送失败，请稍后重试。',result:''};"
+    "if(!d||typeof d.ok!=='boolean'||(d.ok&&!res.ok))throw new Error('invalid reply receipt');"
+    "return d;"
     "});"
     "}).then(function(out){"
     "histReplying=false;"
@@ -1184,15 +1183,15 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(typeof onStateChange==='function')onStateChange();"
     "var failMsg=(out&&out.message)||'发送失败，请稍后重试。';"
     "setReplyStatus(statusEl,'error',failMsg);"
-    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('微信回复发送失败',failMsg);"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError(out.result==='send-unknown'?'微信回复结果未确认':'微信回复发送失败',failMsg);"
     "}).catch(function(){"
     "histReplying=false;"
     "if(seqNum!==histSeq){if(window.__dashboardFeedback)window.__dashboardFeedback.close(true);return;}"
     "if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送微信回复';}"
     "if(typeof onStateChange==='function')onStateChange();"
-    "var netMsg='网络异常，发送失败，请稍后重试。';"
+    "var netMsg='未收到发送回执，请先核对微信记录，避免重复发送。';"
     "setReplyStatus(statusEl,'error',netMsg);"
-    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('微信回复发送失败',netMsg);"
+    "if(window.__dashboardFeedback)window.__dashboardFeedback.showError('微信回复结果未确认',netMsg);"
     "});"
     "}"
     "function addTemplatePicker(fm,ta,onInput){"
@@ -2043,7 +2042,9 @@ _SOFT_NAV_SCRIPT = ACTION_DIALOG_SCRIPT + (
     "var cur=document.getElementById('main-content');"
     "if(!cur){location.assign(url);return;}"
     "var key=normUrl(url);"
-    "var hit=cache[key];"
+    # Viewing a feedback page acknowledges the replies in its response.
+    "var cacheable=location.pathname!=='/dashboard/staff-feedback';"
+    "var hit=cacheable&&cache[key];"
     "if(hit&&Date.now()-hit.ts<15000){"
     "if(swapMain(hit.html,key,push))return;"
     "}"
@@ -2060,7 +2061,7 @@ _SOFT_NAV_SCRIPT = ACTION_DIALOG_SCRIPT + (
     "return res.text();"
     "}).then(function(html){"
     "if(html===null||myId!==reqId)return;"
-    "putCache(key,html);"
+    "if(cacheable)putCache(key,html);"
     "if(!swapMain(html,key,push))location.assign(key);"
     "}).catch(function(err){"
     "if(err&&err.name==='AbortError')return;"
@@ -4739,11 +4740,28 @@ def _redirect_announcements(
     )
 
 
+def _staff_feedback_filters(
+    values: Mapping[str, str], *, prefix: str = "",
+) -> tuple[str, str, int]:
+    status = values.get(f"{prefix}status", "all").strip().lower()
+    category = values.get(f"{prefix}category", "all").strip().lower()
+    try:
+        page = max(1, int(values.get(f"{prefix}page", "1")))
+    except ValueError:
+        page = 1
+    return (
+        status if status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all",
+        category if category in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS else "all",
+        page,
+    )
+
+
 def _staff_feedback_redirect_url(
     result: str,
     *,
     status: str = "all",
     category: str = "all",
+    page: int = 1,
     anchor_id: int | None = None,
 ) -> str:
     params: list[str] = []
@@ -4753,8 +4771,13 @@ def _staff_feedback_redirect_url(
         params.append(f"category={quote(category, safe='')}")
     if result:
         params.append(f"result={quote(result, safe='-_')}")
+    anchor = ""
+    if anchor_id and anchor_id > 0:
+        params.append(f"focus={anchor_id}")
+        anchor = f"#staff-feedback-{anchor_id}"
+    elif page > 1:
+        params.append(f"page={page}")
     query = f"?{'&'.join(params)}" if params else ""
-    anchor = f"#staff-feedback-{int(anchor_id)}" if anchor_id and anchor_id > 0 else ""
     return f"/dashboard/staff-feedback{query}{anchor}"
 
 
@@ -4763,6 +4786,7 @@ def _redirect_staff_feedback(
     *,
     status: str = "all",
     category: str = "all",
+    page: int = 1,
     anchor_id: int | None = None,
 ) -> RedirectResponse:
     return RedirectResponse(
@@ -4770,6 +4794,7 @@ def _redirect_staff_feedback(
             result,
             status=status,
             category=category,
+            page=page,
             anchor_id=anchor_id,
         ),
         status_code=303,
@@ -12112,36 +12137,26 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_status = request.query_params.get("status", "all").strip().lower()
-        active_status = (
-            raw_status if raw_status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all"
+        active_status, active_category, page = _staff_feedback_filters(request.query_params)
+        try:
+            focus_id = int(request.query_params.get("focus", ""))
+        except ValueError:
+            focus_id = 0
+        items, counts, page, page_count = await asyncio.to_thread(
+            store.load_staff_feedback_page,
+            status=active_status,
+            category=active_category,
+            submitter_username=None if principal.is_admin else principal.username,
+            page=page,
+            mark_replies_seen=(
+                request.headers.get("x-requested-with") != "staff-feedback-refresh"
+                and "prefetch" not in request.headers.get("sec-purpose", "")
+            ),
+            focus_id=focus_id if 1 <= focus_id <= _MAX_SQLITE_INTEGER else None,
         )
-        raw_cat = request.query_params.get("category", "all").strip().lower()
-        active_category = (
-            raw_cat if raw_cat in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS else "all"
-        )
-
-        def _load_and_mark() -> tuple[list[dict[str, Any]], dict[str, int], frozenset[int]]:
-            submitter_filter = None if principal.is_admin else principal.username
-            rows = store.list_staff_feedback(
-                status=active_status,
-                category=active_category,
-                submitter_username=submitter_filter,
-                limit=200,
-            )
-            counts = store.count_staff_feedback(submitter_username=submitter_filter)
-            unread_ids: frozenset[int] = frozenset()
-            if not principal.is_admin:
-                unread_ids = frozenset(
-                    int(r["feedback_id"])
-                    for r in rows
-                    if r.get("submitter_unread_reply")
-                )
-                if counts.get("unread_reply", 0) > 0:
-                    store.mark_staff_feedback_replies_seen(principal.username)
-            return rows, counts, unread_ids
-
-        items, counts, unread_ids = await asyncio.to_thread(_load_and_mark)
+        unread_ids = frozenset(
+            row["feedback_id"] for row in items if row["submitter_unread_reply"]
+        ) if not principal.is_admin else frozenset()
         notice, notice_kind = STAFF_FEEDBACK_RESULT_NOTICES.get(
             request.query_params.get("result", "").strip().lower(),
             ("", "info"),
@@ -12168,16 +12183,14 @@ def create_dashboard_router(
                 current_username=principal.username,
                 active_status=active_status,
                 active_category=active_category,
+                page=page,
+                page_count=page_count,
                 notice=notice,
                 notice_kind=notice_kind,
                 unread_reply_ids=unread_ids,
             )
         )
-        badge_cnt = (
-            max(0, int(counts.get("open", 0) or 0))
-            if principal.is_admin
-            else 0
-        )
+        badge_cnt = counts["open" if principal.is_admin else "unread_reply"]
         resp = _response(
             _page_frame(
                 principal=principal,
@@ -12450,21 +12463,14 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_status = form.get("filter_status", "all").strip().lower()
-        filter_status = (
-            raw_status if raw_status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all"
-        )
-        raw_cat = form.get("filter_category", "all").strip().lower()
-        filter_cat = (
-            raw_cat if raw_cat in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS else "all"
-        )
+        filter_status, filter_cat, filter_page = _staff_feedback_filters(form, prefix="filter_")
         if feedback_id < 1 or feedback_id > _MAX_SQLITE_INTEGER:
             return _redirect_staff_feedback(
-                "not-found", status=filter_status, category=filter_cat
+                "not-found", status=filter_status, category=filter_cat, page=filter_page,
             )
         if form.get("confirm", "").strip().lower() != "yes":
             return _redirect_staff_feedback(
-                "invalid", status=filter_status, category=filter_cat
+                "invalid", status=filter_status, category=filter_cat, page=filter_page,
             )
 
         deleted, _ = await asyncio.to_thread(
@@ -12475,7 +12481,7 @@ def create_dashboard_router(
         )
         if not deleted:
             return _redirect_staff_feedback(
-                "not-found", status=filter_status, category=filter_cat
+                "not-found", status=filter_status, category=filter_cat, page=filter_page,
             )
         log_info(
             "dashboard",
@@ -12489,6 +12495,7 @@ def create_dashboard_router(
             "deleted" if principal.is_admin else "withdrawn",
             status=filter_status,
             category=filter_cat,
+            page=filter_page,
         )
 
     @router.post("/dashboard/admin/staff-feedback/{feedback_id}/update")
@@ -12506,22 +12513,15 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_status = form.get("filter_status", "all").strip().lower()
-        filter_status = (
-            raw_status if raw_status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all"
-        )
-        raw_cat = form.get("filter_category", "all").strip().lower()
-        filter_cat = (
-            raw_cat if raw_cat in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS else "all"
-        )
+        filter_status, filter_cat, filter_page = _staff_feedback_filters(form, prefix="filter_")
         if feedback_id < 1 or feedback_id > _MAX_SQLITE_INTEGER:
             return _redirect_staff_feedback(
-                "not-found", status=filter_status, category=filter_cat
+                "not-found", status=filter_status, category=filter_cat, page=filter_page,
             )
         new_status = form.get("status", "").strip().lower()
         if new_status not in VALID_STAFF_FEEDBACK_STATUSES:
             return _redirect_staff_feedback(
-                "invalid", status=filter_status, category=filter_cat
+                "invalid", status=filter_status, category=filter_cat, page=filter_page,
             )
         try:
             updated = await asyncio.to_thread(
@@ -12534,11 +12534,11 @@ def create_dashboard_router(
             )
         except ValueError:
             return _redirect_staff_feedback(
-                "invalid", status=filter_status, category=filter_cat
+                "invalid", status=filter_status, category=filter_cat, page=filter_page,
             )
         if updated is None:
             return _redirect_staff_feedback(
-                "not-found", status=filter_status, category=filter_cat
+                "not-found", status=filter_status, category=filter_cat, page=filter_page,
             )
         log_info(
             "dashboard",
@@ -12578,26 +12578,19 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        raw_status = form.get("filter_status", "all").strip().lower()
-        filter_status = (
-            raw_status if raw_status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all"
-        )
-        raw_cat = form.get("filter_category", "all").strip().lower()
-        filter_cat = (
-            raw_cat if raw_cat in VALID_STAFF_FEEDBACK_CATEGORY_FILTERS else "all"
-        )
+        filter_status, filter_cat, filter_page = _staff_feedback_filters(form, prefix="filter_")
         if feedback_id < 1 or feedback_id > _MAX_SQLITE_INTEGER:
             return _redirect_staff_feedback(
-                "not-found", status=filter_status, category=filter_cat
+                "not-found", status=filter_status, category=filter_cat, page=filter_page,
             )
         if form.get("confirm", "").strip().lower() != "yes":
             return _redirect_staff_feedback(
-                "invalid", status=filter_status, category=filter_cat
+                "invalid", status=filter_status, category=filter_cat, page=filter_page,
             )
         deleted, _ = await asyncio.to_thread(store.delete_staff_feedback, feedback_id)
         if not deleted:
             return _redirect_staff_feedback(
-                "not-found", status=filter_status, category=filter_cat
+                "not-found", status=filter_status, category=filter_cat, page=filter_page,
             )
         log_info(
             "dashboard",
@@ -12608,7 +12601,7 @@ def create_dashboard_router(
             store=store,
         )
         return _redirect_staff_feedback(
-            "deleted", status=filter_status, category=filter_cat
+            "deleted", status=filter_status, category=filter_cat, page=filter_page,
         )
 
     @router.get("/dashboard/admin/users")

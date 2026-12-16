@@ -2559,6 +2559,24 @@ eval(src);
         self.assertEqual(out["swappedEvents"][2], "/dashboard/eval?tab=cases")
         self.assertEqual(out["title"], "评测工作台 · 题库")
 
+        feedback_harness = (
+            harness.replace("/dashboard/eval", "/dashboard/staff-feedback")
+            .replace("?tab=runs", "?status=resolved")
+            .replace("?tab=cases", "?status=resolved&page=2")
+        )
+        feedback = json.loads(subprocess.run(
+            [node_bin, "-e", feedback_harness],
+            input=dashboard_module._SOFT_NAV_SCRIPT,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        ).stdout)
+        page_one = "/dashboard/staff-feedback?status=resolved"
+        page_two = f"{page_one}&page=2"
+        self.assertEqual([r["url"] for r in feedback["fetched"]], [page_two, page_one, page_two])
+        self.assertEqual(feedback["swappedEvents"], [page_two, page_one, page_two])
+
     def test_librarian_script_rebinds_after_soft_nav_from_filtered_views(self) -> None:
         import json
         import shutil

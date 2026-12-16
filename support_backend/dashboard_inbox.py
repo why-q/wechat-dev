@@ -45,6 +45,13 @@ _NON_TEXT_TYPES = {
     "link": "链接消息",
     "file": "文件消息",
 }
+_UNSENT_LABELS = {
+    "pending": "待发送",
+    "sending": "发送中",
+    "unknown": "发送结果未确认",
+    "cancelled": "已取消发送",
+    "failed": "发送失败",
+}
 _AUTO_REPLY_KIND_LABELS = {
     "preset_exact": "常用模板",
     "preset_learned": "快捷词库",
@@ -414,9 +421,9 @@ def format_inbox_history_payload(
         elif role == "auto":
             tkind = str(entry.get("trigger_kind") or "").strip().lower()
             sub_label = _AUTO_REPLY_KIND_LABELS.get(tkind, "智能回复")
-            if status == "failed":
-                role_label = "智能客服（发送失败）"
-                badge_tone = "urgent"
+            if status in _UNSENT_LABELS:
+                role_label = f"智能客服（{_UNSENT_LABELS[status]}）"
+                badge_tone = "urgent" if status in ("failed", "unknown") else "muted"
             else:
                 role_label = (
                     f"智能客服（{_format_operator_identity_label(entry)} 确认发送）"
@@ -428,9 +435,9 @@ def format_inbox_history_payload(
                 content = "[图片回复]"
         else:
             role_label = f"馆员（{_format_operator_identity_label(entry)}）"
-            if status == "failed":
-                sub_label = "发送失败"
-                badge_tone = "urgent"
+            if status in _UNSENT_LABELS:
+                sub_label = _UNSENT_LABELS[status]
+                badge_tone = "urgent" if status in ("failed", "unknown") else "muted"
             elif status == "note":
                 sub_label = "结案备注"
                 badge_tone = "muted"
@@ -791,9 +798,9 @@ def _render_auto_replies(
                     'data-fill-shadow="1">填入回复框</button>'
                     "</div>"
                 )
-        elif status == "failed":
-            cls = "inbox-auto-reply inbox-auto-reply--failed"
-            who = "智能客服（发送失败）"
+        elif status in _UNSENT_LABELS:
+            cls = "inbox-auto-reply inbox-auto-reply--failed" if status in ("failed", "unknown") else "inbox-auto-reply"
+            who = f"智能客服（{_UNSENT_LABELS[status]}）"
         else:
             cls = "inbox-auto-reply inbox-auto-reply--sent"
             who = (
@@ -823,9 +830,9 @@ def _render_auto_replies(
     elif visible_statuses == {"shadow"}:
         label = "智能客服参考草稿"
         badge_class = "ochre"
-    elif visible_statuses == {"failed"}:
-        label = "智能客服发送失败"
-        badge_class = "urgent"
+    elif len(visible_statuses) == 1 and status in _UNSENT_LABELS:
+        label = "智能客服" + _UNSENT_LABELS[status]
+        badge_class = "urgent" if status in ("failed", "unknown") else "muted"
     else:
         label = "智能客服回复记录"
         badge_class = "muted"
@@ -855,7 +862,7 @@ def _render_staff_replies(row: Mapping[str, object]) -> str:
         hm = _format_reply_hm(rep.get("created_hm") or rep.get("created_at_utc") or "")
         who = f"{operator} {hm}" if hm else operator
         status = str(rep.get("status") or "").strip().lower()
-        prefix = "发送失败" if status == "failed" else "已回复"
+        prefix = _UNSENT_LABELS.get(status, "已回复")
         if attachment is not None:
             body_text = "" if content in _IMAGE_PLACEHOLDER_TEXTS else content
             img_tag = "[动图]" if attachment.get("is_gif") else "[图片]"

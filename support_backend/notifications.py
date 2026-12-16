@@ -194,9 +194,9 @@ def build_announcement_target_url(announcement_id: int) -> str:
 
 
 def build_staff_feedback_target_url(feedback_id: int) -> str:
-    """Build a staff feedback board URL anchored to a specific feedback item."""
+    """Open the page containing the notification's feedback item."""
     fid = int(feedback_id)
-    return f"/dashboard/staff-feedback#staff-feedback-{fid}"
+    return f"/dashboard/staff-feedback?focus={fid}#staff-feedback-{fid}"
 
 
 def render_notification_sidebar_control(
@@ -956,7 +956,11 @@ NOTIFICATION_SCRIPT: Final[str] = (
       if(document.hidden || refreshingFeedback || feedbackRevision===revision)return;
       refreshingFeedback=true;
       const url=location.href;
-      fetch(url,{credentials:'same-origin',cache:'no-store'}).then(r=>r.ok?r.text():null).then(text=>{
+      fetch(url,{
+        credentials:'same-origin',
+        cache:'no-store',
+        headers:{'X-Requested-With':'staff-feedback-refresh'},
+      }).then(r=>r.ok?r.text():null).then(text=>{
         if(!text || url!==location.href || !panel.isConnected)return;
         const next=new DOMParser().parseFromString(text,'text/html');
         const list=next.querySelector('.sfb-list-panel');
@@ -969,9 +973,13 @@ NOTIFICATION_SCRIPT: Final[str] = (
         panel.replaceWith(list);
         document.querySelector('nav[aria-label="反馈状态筛选"]').replaceWith(tabs);
         feedbackRevision=revision;
-        updateStaffFeedbackBadge(0);
+        updateStaffFeedbackBadge(list.getAttribute('data-unread-reply-count'));
       }).catch(()=>{}).finally(()=>{refreshingFeedback=false;});
     }
+    window.addEventListener('dashboard:content-swapped',()=>{
+      const panel=document.querySelector('.sfb-list-panel[data-unread-reply-count]');
+      if(panel)updateStaffFeedbackBadge(panel.getAttribute('data-unread-reply-count'));
+    });
     """
     "function notifyStaffFeedbackItems(items){"
     "if(!Array.isArray(items)||!items.length)return;"
@@ -983,14 +991,14 @@ NOTIFICATION_SCRIPT: Final[str] = (
     "var title='【馆员反馈 · '+catTxt+'】'+(it.title||'新反馈');"
     "var who=it.submitter_name||'馆员';"
     "var body=(it.created_hm?(it.created_hm+' · '):'')+who+'：'+(it.content_preview||'请前往馆员反馈查看详情');"
-    "var target=it.target_url||('/dashboard/staff-feedback#staff-feedback-'+it.feedback_id);"
+    "var target=it.target_url||('/dashboard/staff-feedback?focus='+it.feedback_id+'#staff-feedback-'+it.feedback_id);"
     "fireNativeNotification(title,body,{tag:'library-staff-fb-'+it.feedback_id,targetUrl:target});"
     "showToast({urgent:false,kind:it.category==='bug'?'fallback':'inbound',badgeText:catTxt,timeText:it.created_hm||'',title:title,body:body,targetUrl:target,linkText:'查看馆员反馈 →'});"
     "}else{"
     "var title='收到 '+items.length+' 条新馆员反馈';"
     "var whoL=latest.submitter_name||'馆员';"
     "var body='最新（'+whoL+'）：'+(latest.title||latest.content_preview||'请前往馆员反馈查看详情');"
-    "var target=latest.target_url||('/dashboard/staff-feedback#staff-feedback-'+latest.feedback_id);"
+    "var target=latest.target_url||('/dashboard/staff-feedback?focus='+latest.feedback_id+'#staff-feedback-'+latest.feedback_id);"
     "fireNativeNotification(title,body,{tag:'library-staff-fb-batch-'+latest.feedback_id,targetUrl:target});"
     "showToast({urgent:false,kind:'inbound',badgeText:'馆员反馈',timeText:latest.created_hm||'',title:title,body:body,targetUrl:target,linkText:'查看馆员反馈 →'});"
     "}"

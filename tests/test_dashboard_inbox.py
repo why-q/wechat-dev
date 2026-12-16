@@ -833,6 +833,28 @@ class InboxProjectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_unconfirmed_and_unsent_replies_are_not_labeled_as_sent(self):
+        for status, label in (("pending", "待发送"), ("sending", "发送中"),
+                              ("cancelled", "已取消发送"), ("unknown", "发送结果未确认")):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temp, SupportStore(Path(temp) / "inbox.db") as store:
+                event = store.ingest_event(
+                    {"msg_type": "text", "msg_id": "1", "to_user": "lib", "from_user": "reader", "content": "你好"},
+                    classify_message(msg_type="text", content="你好"),
+                )
+                for kind in ("greeting", "staff_dashboard_reply"):
+                    store.record_outbound_reply(
+                        account_id="lib", reader_id="reader", trigger_kind=kind, trigger_ref_id=event.seq,
+                        content="您好！", delivery_mode="direct_https", status=status,
+                    )
+                html = render_inbox(store, can_reply=False)
+                self.assertIn("智能客服" + label, html)
+                self.assertIn(label + "（", html)
+                self.assertNotIn("已回复（", html)
+                history = format_inbox_history_payload(store.get_inbox_message_history(event.seq))
+                by_role = {entry["role"]: entry for entry in history["items"]}
+                self.assertIn(label, by_role["auto"]["role_label"])
+                self.assertEqual(by_role["staff"]["sub_label"], label)
+
     def test_readonly_shows_history_and_staff_replies_and_handles_malformed_timestamp_and_total_count(self):
         from unittest import mock
 
@@ -3290,6 +3312,9 @@ global.window = {
   fetch(url, opts) {
     calls.push({ url, method: (opts && opts.method) || 'GET', body: (opts && opts.body) || '' });
     if (opts && opts.method === 'POST') {
+      if (postMode === 'offline') return Promise.reject(new Error('connection lost'));
+      if (postMode === 'html') return Promise.resolve({ok:true, status:200, json:()=>Promise.reject(new SyntaxError())});
+      if (postMode === 'empty') return Promise.resolve({ok:true, status:200, json:()=>Promise.resolve({})});
       if (postMode === 'fail') {
         return Promise.resolve({
           ok: false,
@@ -3407,6 +3432,13 @@ function clickTrig(t) {
   const draftPreserved = ta1.value;
   const failStatus = replyBox.querySelector('.inbox-history-reply-status').textContent;
 
+  const uncertain = [];
+  for (postMode of ['offline', 'html', 'empty']) {
+    form1.dispatch('submit', { preventDefault() {} });
+    await flush();
+    uncertain.push([ta1.value, replyBox.querySelector('.inbox-history-reply-status').textContent]);
+  }
+
   // Successful POST refreshes history, adds staff bubble, scrolls to bottom, shows confirmation
   postMode = 'ok';
   form1.dispatch('submit', { preventDefault() {} });
@@ -3438,6 +3470,7 @@ function clickTrig(t) {
     emptyDidPost,
     draftPreserved,
     failStatus,
+    uncertain,
     okStatus,
     scrolledToBottom,
     renderedTexts,
@@ -3473,8 +3506,11 @@ function clickTrig(t) {
                     self.assertEqual(js_res["renderedTexts"], ["请问几点闭馆？", "晚上十点闭馆。"])
                     self.assertFalse(js_res["blockedHasForm"])
                     self.assertIn("48 小时", js_res["blockedNote"])
-                    self.assertEqual(len(js_res["postCalls"]), 2)
-                    self.assertIn("reply_text=", js_res["postCalls"][1]["body"])
+                    for draft, message in js_res["uncertain"]:
+                        self.assertEqual(draft, "晚上十点闭馆。")
+                        self.assertIn("核对微信记录", message)
+                    self.assertEqual(len(js_res["postCalls"]), 5)
+                    self.assertIn("reply_text=", js_res["postCalls"][-1]["body"])
             finally:
                 store.close()
 

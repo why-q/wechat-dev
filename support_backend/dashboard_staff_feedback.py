@@ -143,13 +143,15 @@ def _safe_feedback_id(raw: object) -> str:
         return ""
 
 
-def _build_filter_href(*, status: str, category: str) -> str:
+def _build_filter_href(*, status: str, category: str, page: int = 1) -> str:
     params: list[str] = []
     if status != "all":
         params.append(f"status={quote(status, safe='')}")
     if category != "all":
         params.append(f"category={quote(category, safe='')}")
-    return "/dashboard/staff-feedback" + (f"?{'&'.join(params)}" if params else "")
+    if page > 1:
+        params.append(f"page={page}")
+    return "/dashboard/staff-feedback" + (f"?{'&amp;'.join(params)}" if params else "")
 
 
 def _render_status_tabs(
@@ -359,8 +361,7 @@ def _render_feedback_card(
     item: Mapping[str, Any],
     *,
     is_admin: bool,
-    active_status: str,
-    active_category: str,
+    filter_inputs: str,
     is_unread_reply: bool,
 ) -> str:
     fid = _safe_feedback_id(item.get("feedback_id"))
@@ -425,8 +426,7 @@ def _render_feedback_card(
         )
         triage_form = (
             f'<form class="sfb-admin-triage-form" method="post" action="/dashboard/admin/staff-feedback/{fid}/update">'
-            f'<input type="hidden" name="filter_status" value="{escape_html(active_status)}">'
-            f'<input type="hidden" name="filter_category" value="{escape_html(active_category)}">'
+            f"{filter_inputs}"
             '<label class="sfb-inline-field"><span>状态</span>'
             f'<select class="form-control" name="status">{status_opts}</select>'
             "</label>"
@@ -443,8 +443,7 @@ def _render_feedback_card(
         delete_form = (
             f'<form method="post" action="/dashboard/admin/staff-feedback/{fid}/delete">'
             '<input type="hidden" name="confirm" value="yes">'
-            f'<input type="hidden" name="filter_status" value="{escape_html(active_status)}">'
-            f'<input type="hidden" name="filter_category" value="{escape_html(active_category)}">'
+            f"{filter_inputs}"
             '<span class="trash-confirm-label">确认删除该反馈及全部附件？</span>'
             '<button class="button button--danger button--xs" type="submit">确认删除</button>'
             "</form>"
@@ -463,6 +462,7 @@ def _render_feedback_card(
             '<summary class="button button--danger-quiet button--xs">撤回反馈</summary>'
             f'<form class="trash-confirm-popover" method="post" action="/dashboard/staff-feedback/{fid}/delete">'
             '<input type="hidden" name="confirm" value="yes">'
+            f"{filter_inputs}"
             '<span class="trash-confirm-label">仅待处理状态可撤回，确认撤回？</span>'
             '<button class="button button--danger button--xs" type="submit">确认撤回</button>'
             "</form>"
@@ -506,6 +506,8 @@ def render_staff_feedback_page(
     current_username: str = "",
     active_status: str = "all",
     active_category: str = "all",
+    page: int = 1,
+    page_count: int = 1,
     notice: str = "",
     notice_kind: str = "info",
     unread_reply_ids: frozenset[int] = frozenset(),
@@ -545,33 +547,52 @@ def render_staff_feedback_page(
     if not rows:
         empty_msg = (
             "当前筛选条件下暂无馆员反馈记录。"
-            if is_admin
+            if is_admin or clean_status != "all" or clean_cat != "all"
             else "您还没有提交过问题反馈；有 BUG、权限需求或改进建议欢迎随时提交。"
         )
         list_body = f'<p class="panel-note sfb-empty">{escape_html(empty_msg)}</p>'
     else:
+        filter_inputs = (
+            f'<input type="hidden" name="filter_status" value="{escape_html(clean_status)}">'
+            f'<input type="hidden" name="filter_category" value="{escape_html(clean_cat)}">'
+            f'<input type="hidden" name="filter_page" value="{page}">'
+        )
         cards = [
             _render_feedback_card(
                 item,
                 is_admin=is_admin,
-                active_status=clean_status,
-                active_category=clean_cat,
+                filter_inputs=filter_inputs,
                 is_unread_reply=(_int(item.get("feedback_id")) in unread_reply_ids),
             )
             for item in rows
         ]
         list_body = f'<ol class="sfb-list">{"".join(cards)}</ol>'
 
+    pager = ""
+    if page_count > 1:
+        links: list[str] = []
+        if page > 1:
+            prev_href = _build_filter_href(status=clean_status, category=clean_cat, page=page - 1)
+            links.append(f'<a href="{prev_href}">上一页</a>')
+        if page < page_count:
+            next_href = _build_filter_href(status=clean_status, category=clean_cat, page=page + 1)
+            links.append(f'<a href="{next_href}">下一页</a>')
+        pager = (
+            '<nav class="inbox-paging" aria-label="反馈分页">'
+            f'<span class="paging-meta">第 {page} / {page_count} 页</span>{"".join(links)}</nav>'
+        )
+
     list_title = "馆员反馈列表" if is_admin else "我的反馈记录"
     list_head = cat_filters_html or f'<h2>{list_title}</h2>'
     list_badge = f"当前显示 {len(rows)} 条"
+    unread_attr = "" if is_admin else f' data-unread-reply-count="{_int(counts_map.get("unread_reply"))}"'
     list_panel = (
-        f'<section class="panel panel--span-12 sfb-list-panel" aria-label="{list_title}">'
+        f'<section class="panel panel--span-12 sfb-list-panel" aria-label="{list_title}"{unread_attr}>'
         '<div class="panel-head">'
         f"{list_head}"
         f'<span class="period-chip">{escape_html(list_badge)}</span>'
         "</div>"
-        f"{list_body}"
+        f"{list_body}{pager}"
         "</section>"
     )
 
