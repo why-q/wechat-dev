@@ -163,6 +163,8 @@ _ARTICLE_SYNC_TIMEOUT_SECONDS = _env_float(
 _ARTICLE_API_TIMEOUT_SECONDS = _env_float(
     "WECHAT_ARTICLE_API_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=60.0
 )
+# The relay and its Nginx route both cap article ingest bodies at 8 MiB.
+_MAX_ARTICLE_INGEST_BODY_BYTES = 8 * 1024 * 1024
 _RAG_DEBUG_TOKEN = os.environ.get("RAG_DEBUG_TOKEN", "")
 _SIGNATURE_MAX_AGE_SECONDS = _env_int(
     "WECHAT_SIGNATURE_MAX_AGE_SECONDS", 300, min_value=0, max_value=86400
@@ -1105,11 +1107,13 @@ class _WeChatArticleSyncError(RuntimeError):
         code: str = "article_sync_error",
         status_code: int = 502,
         errcode: int | None = None,
+        next_offset: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
         self.errcode = errcode
+        self.next_offset = next_offset
 
 
 def _resolve_article_ingest_url() -> str:
@@ -1213,6 +1217,10 @@ def _fetch_wechat_articles_page(
     )
 
 
+def _encode_article_json(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[str, object]:
     headers = {
         "Content-Type": "application/json; charset=utf-8",
@@ -1222,7 +1230,7 @@ def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[
     ingest_token = _ARTICLE_INGEST_TOKEN or _FORWARD_TOKEN
     if ingest_token:
         headers["Authorization"] = f"Bearer {ingest_token}"
-    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    data = _encode_article_json(payload)
     req = URLRequest(target_url, data=data, headers=headers, method="POST")
     try:
         with _forward_urlopen(req, timeout=_ARTICLE_SYNC_TIMEOUT_SECONDS) as response:
@@ -1366,27 +1374,53 @@ def _sync_wechat_articles(
         items_fetched += len(items)
         articles_fetched += _count_news_items(items)
 
-        if not dry_run:
-            for chunk_start in range(0, len(items), forward_batch_size):
-                chunk = items[chunk_start : chunk_start + forward_batch_size]
-                batch_payload: dict[str, object] = {
-                    "schema_version": 1,
-                    "origin_source": source,
-                    "sync_run_id": sync_run_id,
-                    "page_offset": offset + chunk_start,
-                    "total_count": total_count,
-                    "items": chunk,
-                }
-                if bounded_wx_headers:
-                    batch_payload["wx_headers"] = bounded_wx_headers
+        item_sizes = [len(_encode_article_json(item)) for item in items]
+        chunk_end = 0
+        while chunk_end < len(items):
+            chunk_start = chunk_end
+            batch_offset = offset + chunk_start
+            batch_payload: dict[str, object] = {
+                "schema_version": 1,
+                "origin_source": source,
+                "sync_run_id": sync_run_id,
+                "page_offset": batch_offset,
+                "total_count": total_count,
+                "items": [],
+            }
+            if bounded_wx_headers:
+                batch_payload["wx_headers"] = bounded_wx_headers
+            # The envelope already includes the list brackets. Only items and commas are missing.
+            body_bytes = len(_encode_article_json(batch_payload))
+            count_limit = min(chunk_start + forward_batch_size, len(items))
+            while chunk_end < count_limit:
+                candidate_bytes = body_bytes + item_sizes[chunk_end] + (chunk_end > chunk_start)
+                if candidate_bytes > _MAX_ARTICLE_INGEST_BODY_BYTES:
+                    if chunk_end == chunk_start:
+                        raise _WeChatArticleSyncError(
+                            f"WeChat article item at offset {batch_offset} needs {candidate_bytes} bytes "
+                            f"but archive requests are limited to {_MAX_ARTICLE_INGEST_BODY_BYTES} bytes",
+                            code="article_item_too_large",
+                            next_offset=batch_offset,
+                        )
+                    break
+                body_bytes = candidate_bytes
+                chunk_end += 1
+
+            if dry_run:
+                continue
+            batch_payload["items"] = items[chunk_start:chunk_end]
+            try:
                 ingest_result = _forward_article_batch(ingest_url, batch_payload)
-                batches_forwarded += 1
-                created += _int_counter(ingest_result, "created")
-                updated += _int_counter(ingest_result, "updated")
-                unchanged += _int_counter(ingest_result, "unchanged")
-                skipped += _int_counter(ingest_result, "skipped")
-                if type(ingest_result.get("total_stored")) is int:
-                    total_stored = ingest_result["total_stored"]
+            except _WeChatArticleSyncError as exc:
+                exc.next_offset = batch_offset
+                raise
+            batches_forwarded += 1
+            created += _int_counter(ingest_result, "created")
+            updated += _int_counter(ingest_result, "updated")
+            unchanged += _int_counter(ingest_result, "unchanged")
+            skipped += _int_counter(ingest_result, "skipped")
+            if type(ingest_result.get("total_stored")) is int:
+                total_stored = ingest_result["total_stored"]
 
         offset += len(items)
         if total_count and offset >= total_count:
@@ -1630,6 +1664,8 @@ async def sync_wechat_articles(request: Request) -> JSONResponse:
         detail: dict[str, object] = {"code": exc.code, "message": str(exc)}
         if exc.errcode is not None:
             detail["errcode"] = exc.errcode
+        if exc.next_offset is not None:
+            detail["next_offset"] = exc.next_offset
         raise HTTPException(exc.status_code, detail) from None
 
     return JSONResponse(summary, headers=_HEADERS)

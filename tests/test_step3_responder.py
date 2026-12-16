@@ -2871,7 +2871,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         async def scenario():
             root = Path(self.tmpdir.name)
 
-            # 1) Merge mode: two due batches; stop() cancels batch #1 mid-triage.
+            # 1) Merge mode: two due batches but only one slot; stop() cancels batch #1 mid-triage.
             # Batch #2 must stay `open` (not prematurely marked flushed), and restart must recover both once.
             now_m = [1_765_000_000.0]
             merge_db = root / "recover_merge.db"
@@ -2900,6 +2900,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 pipe_m1 = SupportPipeline(
                     store_m1,
                     triage_fn=hanging_merge_triage,
+                    max_concurrent_triage=1,
                     purge_interval_seconds=0.0,
                     poll_interval_seconds=0.02,
                 )

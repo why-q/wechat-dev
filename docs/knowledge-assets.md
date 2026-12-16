@@ -52,6 +52,7 @@ rag-poc/.venv/bin/python -m support_backend clean-obsidian examples --out data/c
 
 - 每个云托管进程同时只执行一次同步，试运行也计入。收到 `409` 时请等当前任务结束再试。客户端断开后，正在运行的同步仍会继续。
 - 微信返回的分页数据缺少文章列表或列表格式错误时，同步会报错。已经归档的批次仍然保留，可重新发起同步。
+- 试运行和正式同步都按文章条数和完整请求的 8 MiB 上限拆包。归档失败时，可从响应的 `next_offset` 续跑。单条超限时，响应会给出位置和所需字节数，需先处理该条内容。
 - **云托管侧**：需显式配置独立 `WECHAT_ARTICLE_SYNC_TOKEN` 后启用（不复用 `WECHAT_FORWARD_TOKEN`），分页拉取 `freepublish/batchget` 或 `material`。
 - **向后端归档**时，若已拆分令牌，在云托管配置 `WECHAT_ARTICLE_INGEST_TOKEN`，值与后端 `RELAY_ADMIN_TOKEN` 一致。缺省时会沿用 `WECHAT_FORWARD_TOKEN`，仅有回调写入权限的令牌不能归档文章。
 - **自建后端侧**：`POST /relay/articles/ingest`（单包上限 `8 MiB`，需管理 Bearer Token）剥离媒体与噪音转为纯文本 GFM Markdown，注入 YAML frontmatter 后按 `content_sha256` 幂等落盘至 `SUPPORT_ARTICLES_DIR`；`GET /relay/articles` 可查归档列表。

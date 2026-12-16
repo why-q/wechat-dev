@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import socket
@@ -13,6 +14,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import uvicorn
 import yaml
@@ -827,6 +829,147 @@ class CloudArticleSyncTests(unittest.TestCase):
                     self.assertFalse(summary["has_more"])
                     self.assertEqual(summary["items_fetched"], 0)
             forward.assert_not_called()
+
+    def test_sync_splits_pages_by_encoded_body_size_and_dry_run_keeps_offsets(self):
+        start_offset = 98
+        items = [
+            {
+                "article_id": f"a-{offset}",
+                "content": {"news_item": [{"title": "通知", "content": "文" * size + '"\\\n'}]},
+            }
+            for offset, size in enumerate((75, 1, 1, 75, 75), start_offset)
+        ]
+        headers = {"authorization": "Bearer sync-secret-token", "x-wx-env": "test-env"}
+        byte_limit = len(json.dumps({
+            "schema_version": 1,
+            "origin_source": "freepublish",
+            "sync_run_id": "sync-20000101T000000Z-00000",
+            "page_offset": 102,
+            "total_count": 103,
+            "items": [items[-1]],
+            "wx_headers": {"x-wx-env": "test-env"},
+        }, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        fetch_offsets = []
+        forwarded = []
+        wire_sizes = []
+
+        def fetch_page(url, body, *, timeout):
+            offset = body["offset"]
+            fetch_offsets.append(offset)
+            index = offset - start_offset
+            return {"total_count": 103, "item": items[index:index + body["count"]]}
+
+        def archive(request, *, timeout):
+            wire_sizes.append(len(request.data))
+            if wire_sizes[-1] > byte_limit:
+                raise HTTPError(request.full_url, 413, "too large", {}, None)
+            payload = json.loads(request.data)
+            forwarded.append((payload["page_offset"], payload["items"]))
+            return io.BytesIO(json.dumps({"ok": True, "created": len(payload["items"])}).encode())
+
+        params = {"start_offset": start_offset, "page_size": 4, "forward_batch_size": 20, "use_open_api": True}
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
+            patch.object(wechat_app, "_MAX_ARTICLE_INGEST_BODY_BYTES", byte_limit),
+            patch.object(wechat_app, "_request_json", side_effect=fetch_page),
+            patch.object(wechat_app, "_forward_urlopen", side_effect=archive) as send,
+        ):
+            dry = self.cloud_client.request(
+                "POST", "/sync/articles", body=json.dumps(dict(params, dry_run=True)).encode(), headers=headers,
+            )
+            self.assertEqual(dry.status_code, 200, dry.text)
+            dry_offsets = fetch_offsets.copy()
+            send.assert_not_called()
+            fetch_offsets.clear()
+            live = self.cloud_client.request(
+                "POST", "/sync/articles", body=json.dumps(params).encode(), headers=headers,
+            )
+
+        self.assertEqual(live.status_code, 200, live.text)
+        self.assertEqual(fetch_offsets, [98, 102])
+        self.assertEqual(dry_offsets, fetch_offsets)
+        self.assertEqual(forwarded, [(98, items[:1]), (99, items[1:3]), (101, items[3:4]), (102, items[4:])])
+        self.assertEqual(wire_sizes[-1], byte_limit)
+        dry_summary, live_summary = json.loads(dry.text), json.loads(live.text)
+        for key in ("next_offset", "has_more", "pages_fetched", "items_fetched", "articles_fetched"):
+            self.assertEqual(dry_summary[key], live_summary[key])
+        self.assertEqual(live_summary["next_offset"], 103)
+        self.assertFalse(live_summary["has_more"])
+        self.assertEqual(live_summary["created"], 5)
+        self.assertEqual(live_summary["batches_forwarded"], 4)
+        self.assertEqual(dry_summary["batches_forwarded"], 0)
+        self.assertEqual(dry_summary["created"], 0)
+
+    def test_sync_rejects_unsplittable_item_at_same_offset_in_dry_run(self):
+        items = [{"article_id": "first"}, {"article_id": "too-big", "content": "文" * 256}, {"article_id": "last"}]
+        headers = {"authorization": "Bearer sync-secret-token"}
+        params = {"start_offset": 9, "use_open_api": True}
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
+            patch.object(wechat_app, "_MAX_ARTICLE_INGEST_BODY_BYTES", 512),
+            patch.object(wechat_app, "_request_json", return_value={"total_count": 12, "item": items}),
+            patch.object(wechat_app, "_forward_urlopen", return_value=io.BytesIO(b'{"ok":true}')) as send,
+        ):
+            dry = self.cloud_client.request(
+                "POST", "/sync/articles", body=json.dumps(dict(params, dry_run=True)).encode(), headers=headers,
+            )
+            send.assert_not_called()
+            live = self.cloud_client.request(
+                "POST", "/sync/articles", body=json.dumps(params).encode(), headers=headers,
+            )
+
+        self.assertEqual(dry.status_code, 502, dry.text)
+        self.assertEqual(live.status_code, 502, live.text)
+        detail = json.loads(live.text)["detail"]
+        self.assertEqual(json.loads(dry.text)["detail"], detail)
+        self.assertEqual(detail["code"], "article_item_too_large")
+        self.assertEqual(detail["next_offset"], 10)
+        self.assertRegex(detail["message"], r"offset 10 needs [89]\d\d bytes.*512 bytes")
+        send.assert_called_once()
+        self.assertEqual(json.loads(send.call_args.args[0].data)["items"], items[:1])
+
+    def test_sync_reports_retry_offset_after_an_ingest_batch_fails(self):
+        items = [{"article_id": "first"}, {"article_id": "second"}, {"article_id": "third"}]
+        headers = {"authorization": "Bearer sync-secret-token"}
+        archived = []
+
+        def fetch_page(url, body, *, timeout):
+            return {"total_count": 43, "item": items[body["offset"] - 40:]}
+
+        def archive(request, *, timeout):
+            payload = json.loads(request.data)
+            if payload["page_offset"] == 41 and len(archived) == 1 and not retrying:
+                raise HTTPError(request.full_url, 503, "unavailable", {}, None)
+            archived.extend(payload["items"])
+            return io.BytesIO(b'{"ok":true,"created":1}')
+
+        retrying = False
+        params = {"start_offset": 40, "forward_batch_size": 1, "use_open_api": True}
+        with (
+            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
+            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
+            patch.object(wechat_app, "_request_json", side_effect=fetch_page),
+            patch.object(wechat_app, "_forward_urlopen", side_effect=archive),
+        ):
+            failure = self.cloud_client.request(
+                "POST", "/sync/articles", body=json.dumps(params).encode(), headers=headers,
+            )
+            self.assertEqual(failure.status_code, 502, failure.text)
+            detail = json.loads(failure.text)["detail"]
+            self.assertEqual(detail["code"], "backend_ingest_http_error")
+            self.assertEqual(detail["next_offset"], 41)
+            self.assertEqual(archived, items[:1])
+            retrying = True
+            resumed = self.cloud_client.request(
+                "POST", "/sync/articles", body=json.dumps(dict(params, start_offset=detail["next_offset"])).encode(),
+                headers=headers,
+            )
+
+        self.assertEqual(resumed.status_code, 200, resumed.text)
+        self.assertEqual(json.loads(resumed.text)["next_offset"], 43)
+        self.assertEqual(archived, items)
 
     def test_end_to_end_cloud_sync_paginates_and_writes_cleaned_markdown_on_backend(self):
         port = _free_tcp_port()

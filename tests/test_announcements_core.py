@@ -935,10 +935,11 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
 
 
 class AnnouncementNotificationHelperAndJsTests(unittest.TestCase):
-    def test_target_url_and_all_level_notification_policy(self) -> None:
+    def test_target_url_and_announcement_notification_levels(self) -> None:
         self.assertEqual(build_announcement_target_url(42), "/dashboard/announcements#announcement-42")
-        for lv in (NOTIFICATION_LEVEL_ALL, NOTIFICATION_LEVEL_MANUAL, NOTIFICATION_LEVEL_EMERGENCY):
+        for lv in (NOTIFICATION_LEVEL_ALL, NOTIFICATION_LEVEL_MANUAL):
             self.assertTrue(should_notify_for_level(level=lv, item_kind="announcement"), msg=f"level={lv}")
+        self.assertFalse(should_notify_for_level(level=NOTIFICATION_LEVEL_EMERGENCY, item_kind="announcement"))
 
     def test_notification_client_js_announcements_bootstrap_toasts_pagination_and_storage_sync(self) -> None:
         node_bin = shutil.which("node")
@@ -1092,10 +1093,10 @@ function runAnnScenario(initialStorage, responses, opts) {
 }
 
 (async () => {
-  // 1) Bootstrap + pinned + resent (even at L3!) + multi-item batch + self-skip + cross-tab storage sync
-  const lifecycle = await runAnnScenario(
+  // 1) Bootstrap + pinned + resent + multi-item batch + self-skip + cross-tab storage sync
+  const runLifecycle = (level) => runAnnScenario(
     {
-      library_dashboard_notif_level_v1: '3',
+      library_dashboard_notif_level_v1: level,
       library_dashboard_notif_cursor_v1: '0',
     },
     [
@@ -1165,6 +1166,9 @@ function runAnnScenario(initialStorage, responses, opts) {
     },
   );
 
+  const lifecycle = await runLifecycle('2');
+  const emergency = await runLifecycle('3');
+
   // 2) Truncated pagination + multi-tab no-rewind
   const multiTabNoRewind = await runAnnScenario(
     {
@@ -1205,7 +1209,7 @@ function runAnnScenario(initialStorage, responses, opts) {
     ],
   );
 
-  console.log(JSON.stringify({ lifecycle, multiTabNoRewind, dbReset }));
+  console.log(JSON.stringify({ lifecycle, emergency, multiTabNoRewind, dbReset }));
 })();
 """
         proc = subprocess.run(
@@ -1233,6 +1237,10 @@ function runAnnScenario(initialStorage, responses, opts) {
         self.assertEqual(lc["finalAnnCursor"], "25")
         self.assertEqual(lc["newMsgEvents"], 3)
         self.assertEqual(len(lc["nativeCalls"]), 3)
+        self.assertEqual(out["emergency"]["nativeCalls"], [])
+        self.assertEqual(out["emergency"]["toasts"], [])
+        self.assertEqual(out["emergency"]["newMsgEvents"], 3)
+        self.assertEqual(out["emergency"]["fetchedUrls"], lc["fetchedUrls"])
 
         # Call 1: pinned announcement
         self.assertEqual(lc["nativeCalls"][0]["title"], "【置顶公告】寒假开馆安排")
@@ -1244,7 +1252,7 @@ function runAnnScenario(initialStorage, responses, opts) {
         self.assertEqual(lc["toasts"][0]["linkHref"], "/dashboard/announcements#announcement-10")
         self.assertEqual(lc["toasts"][0]["linkText"], "查看公告板 →")
 
-        # Call 2: resent unpinned announcement (fired even at L3!)
+        # Call 2: resent unpinned announcement
         self.assertEqual(lc["nativeCalls"][1]["title"], "【公告更新】值班表更新")
         self.assertEqual(lc["nativeCalls"][1]["tag"], "library-announcement-11-7")
         self.assertFalse(lc["nativeCalls"][1]["requireInteraction"])
