@@ -6808,10 +6808,15 @@ class SupportStore:
                 return True
             return False
 
-    def export_sqlite_backup(self, dest_path: str | Path) -> dict[str, int]:
-        """Write a consistent WAL-safe SQLite snapshot to `dest_path` and return history table counts."""
+    def export_sqlite_backup(self, dest_path: str | Path, *, max_bytes: int | None = None) -> dict[str, int]:
+        """Write a WAL-safe snapshot, rejecting oversized downloads before copying."""
         target = Path(dest_path)
         with self._lock:
+            if max_bytes is not None:
+                pages = self._conn.execute("PRAGMA page_count").fetchone()[0]
+                page_size = self._conn.execute("PRAGMA page_size").fetchone()[0]
+                if pages * page_size > max_bytes:
+                    raise ValueError("backup_too_large")
             counts = self._history_table_counts_locked()
             dst = sqlite3.connect(str(target))
             try:

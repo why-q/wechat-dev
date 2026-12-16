@@ -368,3 +368,4 @@
 {"date":"2026-12-16","event":"audit_article_bytes_and_regressions","change":"文章归档与试运行都按完整请求字节数和条数拆包。保留 L2 公告生命周期测试，增加 L3 同批静默断言。重启恢复用一个分诊槽位验证排队批次。","environment":"隔离工作树、本地 Python 3.13、Node 和合成文章。","checks":"b23a9bf 主服务 1259 项中 3 条旧断言失败，离线 40 项、种子题 68 题通过。更新后公告和应答 65 项通过，文章归档定向 37 项通过。"}
 {"date":"2026-12-16","event":"audit_late_fallback","change":"自动回复和分诊失败后补建工单时，在数据库写锁内核对原任务所属的历史代次。","environment":"本地 Python 3.13、隔离工作树、临时 SQLite 和合成传输结果。","checks":"微信拒收、超时和分诊异常三种场景在 b23a9bf 复现误建工单。修复后 18 项定向测试通过。"}
 {"date":"2026-12-16","event":"audit_pending_ingest_rollback","change":"中继日志恢复前保存待入库回调，回滚后绑定到补偿代次。成功恢复时仍隔离旧回调。","environment":"本地 Python 3.13、临时中继日志与 SQLite、子进程中断。","checks":"旧版复现两处进程退出和一处旧日志恢复故障。中继维护 6 项与启动恢复 8 项通过。"}
+{"date":"2026-12-16","event":"audit_backup_size_preflight","change":"下载备份在复制前按 SQLite 页数与页大小拒绝超限库。内部恢复补偿备份沿用完整快照。","environment":"本地 Python 3.13、临时 SQLite、隔离对照工作树，无线上操作。","checks":"b23a9bf 复现超限库仍进入复制。修复后容量精确上限、低一字节拒绝、内部备份和下载往返共 6 项通过。"}

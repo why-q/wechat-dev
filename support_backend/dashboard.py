@@ -3803,7 +3803,7 @@ def _build_history_backup_zip(
             if callable(snapshot_fn):
                 relay_bytes = snapshot_fn(max_bytes=MAX_BACKUP_RELAY_BYTES)
             with store._lock:
-                counts = store.export_sqlite_backup(sqlite_path)
+                counts = store.export_sqlite_backup(sqlite_path, max_bytes=MAX_BACKUP_SQLITE_BYTES)
                 media_epoch = store.maintenance_epoch
                 media_names = store.list_retained_media_storage_names() if include_media else ()
         if sqlite_path.stat().st_size > MAX_BACKUP_SQLITE_BYTES:
