@@ -167,6 +167,8 @@ class SupportPipeline:
         self.reader_reply_locks = _ReaderReplyLockPool()
         self._staff_send_guard = threading.Lock()
         self._history_maintenance_active = False
+        self._history_maintenance_lock: asyncio.Lock | None = None
+        self._debounced_dispatches: set[asyncio.Task[Any]] = set()
         self._staff_send_epochs: dict[tuple[asyncio.Task[Any] | None, str, str], int] = {}
         self._pending_staff_sends: dict[Future[None], asyncio.Future[Any] | None] = {}
         # Serialize context reads through commit without blocking staff replies during model calls.
@@ -380,31 +382,37 @@ class SupportPipeline:
     async def _run_history_maintenance(self, operation: Callable[[], _T]) -> _T:
         if self._flush_lock is None:
             self._flush_lock = asyncio.Lock()
-        async with self._flush_lock:
+        if self._history_maintenance_lock is None:
+            self._history_maintenance_lock = asyncio.Lock()
+        async with self._history_maintenance_lock:
             with self._staff_send_guard:
                 self._history_maintenance_active = True
             self._media_paused = True
             epoch = self.store.maintenance_epoch
             try:
-                await self._cancel_inflight_tasks_locked()
+                async with self._flush_lock:
+                    await self._cancel_inflight_tasks_locked()
+                while self._debounced_dispatches:
+                    await asyncio.gather(*tuple(self._debounced_dispatches), return_exceptions=True)
                 while True:
                     with self._staff_send_guard:
                         pending_sends = tuple(self._pending_staff_sends)
                     if not pending_sends:
                         break
                     await asyncio.wait([asyncio.wrap_future(send) for send in pending_sends])
-                worker = asyncio.create_task(asyncio.to_thread(operation))
-                try:
-                    return await asyncio.shield(worker)
-                except asyncio.CancelledError:
-                    # Retain maintenance and backup files until the worker finishes, even on repeated cancellation.
-                    while not worker.done():
-                        try:
-                            await asyncio.wait((worker,))
-                        except asyncio.CancelledError:
-                            continue
-                    worker.result()
-                    raise
+                async with self._flush_lock:
+                    worker = asyncio.create_task(asyncio.to_thread(operation))
+                    try:
+                        return await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        # Retain maintenance and backup files until the worker finishes, even on repeated cancellation.
+                        while not worker.done():
+                            try:
+                                await asyncio.wait((worker,))
+                            except asyncio.CancelledError:
+                                continue
+                        worker.result()
+                        raise
             finally:
                 with self._staff_send_guard:
                     self._history_maintenance_active = False
@@ -492,7 +500,7 @@ class SupportPipeline:
                 if self._stop_requested:
                     break
                 recovered_flushed.append(outcome)
-                await self._dispatch_debounced(outcome)
+                await self._dispatch_debounced(outcome, expected_maintenance_epoch=epoch)
 
         recovered_open = await self.flush_due_now()
         try:
@@ -837,10 +845,14 @@ class SupportPipeline:
     async def process_ingest_side_effects(self, result: IngestResult, payload: dict[str, Any]) -> None:
         """Execute post-commit actions: contact/feedback replies, pre-flushes, or merge/preempt."""
         # The HTTP response may have waited in the queue across a clear or restore.
-        if result.duplicate or result.maintenance_epoch != self.store.maintenance_epoch:
+        if (
+            result.duplicate
+            or result.maintenance_epoch != self.store.maintenance_epoch
+            or self._history_maintenance_active
+        ):
             return
         for pre in result.pre_flushed:
-            await self._dispatch_debounced(pre)
+            await self._dispatch_debounced(pre, expected_maintenance_epoch=result.maintenance_epoch)
             if result.maintenance_epoch != self.store.maintenance_epoch:
                 return
 
@@ -1139,25 +1151,59 @@ class SupportPipeline:
         """Flush all open debounce batches whose deadline has arrived and run downstream hooks."""
         if self._flush_lock is None:
             self._flush_lock = asyncio.Lock()
-        async with self._flush_lock:
-            if self._stop_requested:
-                return []
-            cutoff = self.store.now()
-            outcomes: list[FlushOutcome] = []
-            while not self._stop_requested:
-                batch_outcomes = await asyncio.to_thread(
-                    self.store.flush_due_batches,
-                    now_epoch=cutoff,
-                    limit=1,
-                )
-                if not batch_outcomes:
+        if self._history_maintenance_active:
+            return []
+        cutoff = self.store.now()
+        outcomes: list[FlushOutcome] = []
+        dispatches: set[asyncio.Task[None]] = set()
+        dispatch_error: BaseException | None = None
+        try:
+            while True:
+                while (
+                    not self._stop_requested
+                    and not self._history_maintenance_active
+                    and len(dispatches) < self.max_concurrent_triage
+                ):
+                    epoch = self.store.maintenance_epoch
+                    async with self._flush_lock:
+                        if (
+                            self._stop_requested or self._history_maintenance_active
+                            or epoch != self.store.maintenance_epoch
+                        ):
+                            break
+                        batch_outcomes = await asyncio.to_thread(
+                            self.store.flush_due_batches,
+                            now_epoch=cutoff,
+                            limit=self.max_concurrent_triage - len(dispatches),
+                        )
+                    if not batch_outcomes:
+                        break
+                    outcomes.extend(batch_outcomes)
+                    dispatches.update(
+                        asyncio.create_task(
+                            self._dispatch_debounced(outcome, expected_maintenance_epoch=epoch)
+                        )
+                        for outcome in batch_outcomes
+                    )
+                if not dispatches:
                     break
-                for outcome in batch_outcomes:
-                    outcomes.append(outcome)
-                    await self._dispatch_debounced(outcome)
-                    if self._stop_requested:
-                        return outcomes
+                done, _ = await asyncio.wait(dispatches, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    dispatches.remove(task)
+                    try:
+                        task.result()
+                    except BaseException as exc:
+                        if dispatch_error is None:
+                            dispatch_error = exc
+            if dispatch_error is not None:
+                raise dispatch_error
             return outcomes
+        except asyncio.CancelledError:
+            for task in dispatches:
+                task.cancel()
+            if dispatches:
+                await asyncio.gather(*dispatches, return_exceptions=True)
+            raise
 
     async def wait_for_idle(self, timeout: float = 5.0) -> None:
         """Await immediate backlog, running generations, and draining or media tasks (for testing/shutdown)."""
@@ -1282,11 +1328,14 @@ class SupportPipeline:
             return [store._row_to_batch(row) for row in rows]
 
     async def _refill_immediate_tasks(self) -> int:
-        if self._immediate_backlog is None or self._stop_requested or self._flush_lock is None:
+        if (
+            self._immediate_backlog is None or self._stop_requested
+            or self._history_maintenance_active or self._flush_lock is None
+        ):
             return 0
         async with self._flush_lock:
             backlog = self._immediate_backlog
-            if backlog is None or self._stop_requested:
+            if backlog is None or self._stop_requested or self._history_maintenance_active:
                 return 0
             epoch, first_id, cutoff = backlog
             if epoch != self.store.maintenance_epoch:
@@ -1748,11 +1797,28 @@ class SupportPipeline:
             except asyncio.TimeoutError:
                 pass
 
-    async def _dispatch_debounced(self, outcome: FlushOutcome) -> None:
-        epoch = self.store.maintenance_epoch
-        async with self._batch_locks.acquire(outcome.batch.account_id, outcome.batch.reader_id):
-            if epoch == self.store.maintenance_epoch:
-                await self._dispatch_flushed_outcome(outcome, run_triage=True)
+    async def _dispatch_debounced(
+        self, outcome: FlushOutcome, *, expected_maintenance_epoch: int | None = None,
+    ) -> None:
+        epoch = self.store.maintenance_epoch if expected_maintenance_epoch is None else expected_maintenance_epoch
+        while self._history_maintenance_active:
+            maintenance_lock = self._history_maintenance_lock
+            if maintenance_lock is None:
+                return
+            async with maintenance_lock:
+                pass
+        if epoch != self.store.maintenance_epoch:
+            return
+        task = asyncio.current_task()
+        if task is not None:
+            self._debounced_dispatches.add(task)
+        try:
+            async with self._batch_locks.acquire(outcome.batch.account_id, outcome.batch.reader_id):
+                if epoch == self.store.maintenance_epoch:
+                    await self._dispatch_flushed_outcome(outcome, run_triage=True)
+        finally:
+            if task is not None:
+                self._debounced_dispatches.discard(task)
 
     async def _dispatch_flushed_outcome(
         self,

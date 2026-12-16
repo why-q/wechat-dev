@@ -678,6 +678,216 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_preflush_respects_history_maintenance(self):
+        from support_backend.responder import TriagePlan
+
+        async def scenario(store, clock, mode, backup):
+            responder = SupportResponder(store=store, preset_catalog=PresetCatalog([]), auto_learn_enabled=False)
+            commit_started = asyncio.Event()
+            release_commit = asyncio.Event()
+            maintenance_started = asyncio.Event()
+            sent = []
+
+            async def commit(outcome, plan):
+                if outcome.batch.reader_id == "old_reader":
+                    commit_started.set()
+                    await release_commit.wait()
+                await responder.apply_committed_plan(
+                    outcome,
+                    TriagePlan(
+                        stage_path="staff_fallback", clarified_already=False,
+                        combined_question=outcome.batch.merged_text or "",
+                        reply_text="已登记，等待馆员跟进", create_staff_todo=True,
+                    ),
+                    deliver_reply_fn=pipeline.deliver_reply,
+                )
+
+            pipeline = SupportPipeline(
+                store, commit_handler=commit, gray_enroll_keyword="", auto_reply_enabled=True,
+                send_text_fn=lambda reader, _text: sent.append((reader, store.maintenance_epoch)) or {"ok": True},
+            )
+
+            async def maintain():
+                maintenance_started.set()
+                if mode == "clear":
+                    await pipeline.clear_operational_history()
+                else:
+                    await pipeline.restore_from_sqlite(backup)
+
+            first = {"to_user": "lib", "from_user": "old_reader", "msg_type": "text",
+                     "msg_id": "old-1", "content": "第一条未解决的问题"}
+            pipeline.ingest_sync(first)
+            clock.advance(6)
+            second = {**first, "msg_id": "old-2", "content": "第二条未解决的问题"}
+            result = pipeline.ingest_sync(second)
+            callback = asyncio.create_task(pipeline.process_ingest_side_effects(result, second))
+            maintenance = None
+            try:
+                await asyncio.wait_for(commit_started.wait(), 2)
+                maintenance = asyncio.create_task(maintain())
+                await maintenance_started.wait()
+                await asyncio.wait((maintenance,), timeout=0.3)
+                self.assertFalse(maintenance.done())
+            finally:
+                release_commit.set()
+                await asyncio.wait_for(callback, 2)
+                if maintenance is not None:
+                    await asyncio.wait_for(maintenance, 2)
+
+            self.assertEqual({case["summary"] for case in store.list_staff_cases()},
+                             {"备份中的工单"} if mode == "restore" else set())
+            self.assertEqual(store.list_triage_runs(), [])
+            self.assertEqual(store.list_outbound_replies(), [])
+            self.assertEqual(sent, [("old_reader", result.maintenance_epoch)])
+
+            fresh = {**first, "from_user": "new_reader", "msg_id": "new", "content": "维护后的新问题"}
+            pipeline.ingest_sync(fresh)
+            clock.advance(6)
+            await asyncio.wait_for(pipeline.flush_due_now(), 2)
+            self.assertEqual(sent[-1], ("new_reader", store.maintenance_epoch))
+            self.assertEqual([run["reader_id"] for run in store.list_triage_runs()], ["new_reader"])
+
+        for mode in ("clear", "restore"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                clock = FakeClock()
+                with SupportStore(Path(tmp) / "live.db", clock=clock) as store:
+                    backup = Path(tmp) / "backup.db"
+                    if mode == "restore":
+                        store.create_staff_case(account_id="lib", reader_id="backup_reader", summary="备份中的工单")
+                        store.export_sqlite_backup(backup)
+                    asyncio.run(scenario(store, clock, mode, backup))
+
+    def test_due_batches_dispatch_across_readers(self):
+        async def scenario(store, clock, startup):
+            started = asyncio.Queue()
+            first_release = asyncio.Event()
+            second_release = asyncio.Event()
+            committed = []
+
+            async def triage(outcome):
+                reader = outcome.batch.reader_id
+                started.put_nowait(reader)
+                if reader == "first":
+                    await first_release.wait()
+                elif reader == "second":
+                    await second_release.wait()
+
+            def commit(outcome, _plan):
+                committed.append(outcome.batch.reader_id)
+
+            pipeline = SupportPipeline(store, triage_fn=triage, commit_handler=commit, max_concurrent_triage=2)
+            for reader in ("first", "second", "third"):
+                pipeline.ingest_sync({"to_user": "lib", "from_user": reader, "msg_type": "text",
+                                      "msg_id": reader, "content": "请问静音舱怎么预约"})
+            clock.advance(6)
+            flush = asyncio.create_task(pipeline.start() if startup else pipeline.flush_due_now())
+            try:
+                self.assertEqual({await asyncio.wait_for(started.get(), 2) for _ in range(2)}, {"first", "second"})
+                self.assertTrue(started.empty())
+                second_release.set()
+                self.assertEqual(await asyncio.wait_for(started.get(), 2), "third")
+                self.assertIn("second", committed)
+                self.assertNotIn("first", committed)
+            finally:
+                first_release.set()
+                second_release.set()
+                try:
+                    outcomes = await asyncio.wait_for(flush, 2)
+                finally:
+                    if startup:
+                        await pipeline.stop()
+            self.assertEqual([outcome.batch.reader_id for outcome in outcomes], ["first", "second", "third"])
+            self.assertCountEqual(committed, ["first", "second", "third"])
+
+        for startup in (False, True):
+            with self.subTest(startup=startup), tempfile.TemporaryDirectory() as tmp:
+                clock = FakeClock()
+                with SupportStore(Path(tmp) / "due.db", clock=clock) as store:
+                    asyncio.run(scenario(store, clock, startup))
+
+    def test_due_batches_keep_reader_order(self):
+        async def scenario(store, clock):
+            release_first = asyncio.Event()
+            first_started = asyncio.Event()
+            other_committed = asyncio.Event()
+            seen_case = []
+            committed = []
+
+            async def triage(outcome):
+                text = outcome.batch.merged_text
+                if text == "第一条消息":
+                    first_started.set()
+                    await release_first.wait()
+                elif text == "后来的补充问题":
+                    seen_case.append(store.get_latest_active_staff_case("lib", "reader") is not None)
+                return text
+
+            def commit(outcome, text):
+                if text == "第一条消息":
+                    store.create_staff_case(account_id="lib", reader_id="reader", summary=text,
+                                            source_batch_id=outcome.batch.batch_id)
+                committed.append(text)
+                if outcome.batch.reader_id == "other":
+                    other_committed.set()
+
+            pipeline = SupportPipeline(store, triage_fn=triage, commit_handler=commit, max_concurrent_triage=2)
+            first = {"to_user": "lib", "from_user": "reader", "msg_type": "text",
+                     "msg_id": "first", "content": "第一条消息"}
+            pipeline.ingest_sync(first)
+            clock.advance(6)
+            second = {**first, "msg_id": "second", "content": "后来的补充问题"}
+            delayed = pipeline.ingest_sync(second)
+            preflush = asyncio.create_task(pipeline.process_ingest_side_effects(delayed, second))
+            try:
+                await asyncio.wait_for(first_started.wait(), 2)
+                pipeline.ingest_sync({**first, "from_user": "other", "msg_id": "other", "content": "其他读者的问题"})
+                clock.advance(6)
+                flush = asyncio.create_task(pipeline.flush_due_now())
+                await asyncio.wait_for(other_committed.wait(), 2)
+                self.assertEqual(seen_case, [])
+            finally:
+                release_first.set()
+                await asyncio.wait_for(preflush, 2)
+                if "flush" in locals():
+                    await asyncio.wait_for(flush, 2)
+            self.assertEqual(seen_case, [True])
+            self.assertEqual(committed, ["其他读者的问题", "第一条消息", "后来的补充问题"])
+
+        clock = FakeClock()
+        with SupportStore(self.db_path, clock=clock, defer_case_routing_to_triage=True) as store:
+            asyncio.run(scenario(store, clock))
+
+    def test_due_batch_failure_preserves_other_readers(self):
+        async def scenario(store, clock):
+            async def triage(outcome):
+                if outcome.batch.reader_id == "triage_error":
+                    raise RuntimeError("synthetic triage failure")
+                return outcome.batch.merged_text
+
+            async def commit(outcome, plan):
+                if outcome.batch.reader_id == "commit_error":
+                    raise RuntimeError("synthetic commit failure")
+                if plan is not None:
+                    await pipeline.deliver_reply(
+                        account_id="lib", reader_id=outcome.batch.reader_id, trigger_kind="tier1_preset",
+                        trigger_ref_id=outcome.batch.batch_id, content=plan, batch_id=outcome.batch.batch_id,
+                    )
+
+            pipeline = SupportPipeline(store, triage_fn=triage, commit_handler=commit, max_concurrent_triage=2)
+            for reader in ("triage_error", "commit_error", "healthy"):
+                pipeline.ingest_sync({"to_user": "lib", "from_user": reader, "msg_type": "text",
+                                      "msg_id": reader, "content": "请问静音舱怎么预约"})
+            clock.advance(6)
+            await asyncio.wait_for(pipeline.flush_due_now(), 2)
+            self.assertEqual({case["reader_id"] for case in store.list_staff_cases()}, {"triage_error", "commit_error"})
+            self.assertEqual({reply["reader_id"]: reply["trigger_kind"] for reply in store.list_outbound_replies()}, {
+                "triage_error": "fallback_tier2_error", "commit_error": "fallback_tier2_error", "healthy": "tier1_preset",
+            })
+
+        clock = FakeClock()
+        with SupportStore(self.db_path, clock=clock) as store:
+            asyncio.run(scenario(store, clock))
+
     def test_handoff_arriving_before_reply_delivery_suppresses_ai_reply(self):
         from support_backend.responder import TriagePlan
 
