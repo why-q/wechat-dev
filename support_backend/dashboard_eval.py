@@ -103,6 +103,10 @@ EVAL_EXTRA_CSS: str = """
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
+.eval-kpi-strip .metric-top {
+  flex-wrap: wrap;
+}
+
 .eval-kpi-card--good {
   border-color: var(--green-border);
   background: linear-gradient(180deg, var(--green-soft) 0%, var(--surface) 44%);
@@ -227,6 +231,25 @@ EVAL_EXTRA_CSS: str = """
   overflow-y: auto;
 }
 
+:is(.eval-history-list, .eval-diag-list, .eval-case-list) .compact-item > summary::before {
+  display: none;
+}
+
+.eval-history-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.eval-history-list .icon-btn {
+  margin: 4px;
+  border: 0;
+  background: transparent;
+}
+
+.eval-history-list .icon-btn:hover {
+  color: var(--ink);
+}
+
 .eval-history-sub {
   margin: 0;
   color: var(--muted);
@@ -283,22 +306,41 @@ EVAL_EXTRA_CSS: str = """
 
 .eval-kv-chips {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 6px 12px;
   font-size: 12px;
   color: var(--muted);
 }
 
-.eval-kv-chips code,
-.eval-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
-  color: var(--ink);
-  padding: 1px 5px;
+main:has(#eval-page-title) :is(.badge, .eval-code, .draft-id, .period-chip, .view-tab-count) {
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 22px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-width: 1px;
+  border-style: solid;
   border-radius: 4px;
-  background: var(--surface);
-  border: 1px solid var(--rule);
+  font: 600 12px/16px var(--font-sans);
+  letter-spacing: normal;
+  text-align: center;
+  vertical-align: middle;
+  white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.eval-code, .eval-case-list .draft-id {
+  color: var(--ink);
+  background: var(--surface);
+}
+
+main:has(#eval-page-title) :is(.eval-code, .draft-id, .period-chip, .view-tab-count) {
+  border-color: var(--rule);
 }
 
 .eval-pre {
@@ -451,16 +493,40 @@ EVAL_EXTRA_CSS: str = """
   min-width: 0;
 }
 
+.eval-case-list > li { position: relative; }
+.eval-case-list summary { padding-right: 40px; }
+.eval-bank summary { padding-right: 108px; }
+.eval-case-list .compact-body { display: grid; gap: 12px; }
+.eval-case-list .eval-case-question { line-height: 1.8; }
+.eval-bank .eval-kv-chips { gap: 10px 16px; line-height: 1.8; }
+
 .eval-case-ops {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+  position: absolute;
+  top: 3px;
+  right: 0;
+  display: flex;
+  gap: 2px;
 }
 
-.eval-case-ops form {
-  margin: 0;
+.eval-case-ops > :is(a, button),
+.eval-bank-title > button[data-action-open] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--body-ink);
+  border-radius: var(--radius-small);
 }
+
+.eval-case-ops > button[data-action-open] { color: var(--rust); }
+.eval-case-ops > :is(a, button):hover,
+.eval-bank-title > button[data-action-open]:hover { background: var(--surface-hover); }
+.eval-bank-title { display: flex; align-items: center; gap: 4px; }
 
 .eval-case-question {
   margin: 0;
@@ -589,7 +655,8 @@ EVAL_EXTRA_CSS: str = """
 .eval-candidate-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  align-items: center;
+  gap: 6px;
 }
 
 .eval-candidate-foot {
@@ -1777,9 +1844,16 @@ def _render_runs_tab(
                 f'<p class="eval-history-sub">{_esc(rid or "report")} · {_esc(h_layer or "eval")} · {_esc(h_split or "all")}</p>'
                 f'<p class="eval-history-sub">{_esc(h_summary or created or "点击查看该次评测明细")}</p>'
                 f'{f"<span class=\"queue-time\">{_esc(created)}</span>" if (created and h_summary) else ""}'
-                f'<a class="button button--quiet button--xs" href="{_esc(href)}"{current_attr}>查看报告</a>'
             )
-            h_lis.append(f'<li>{compact_item(h_title, h_body)}</li>')
+            h_lis.append(
+                f'<li>{compact_item(h_title, h_body)}'
+                f'<a class="icon-btn" href="{_esc(href)}"{current_attr} '
+                f'aria-label="查看报告 {_esc(rid)}" title="查看报告">'
+                '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+                'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+                '<path d="M3 1.5h6l4 4v9H3zM9 1.5v4h4M5.5 8.5h5M5.5 11.5h3"/>'
+                '</svg></a></li>'
+            )
         history_body = f'<ul class="eval-history-list">{"".join(h_lis)}</ul>'
     else:
         history_body = '<p class="panel-note">暂无历史评测报告记录。</p>'
@@ -1955,7 +2029,8 @@ def _render_runs_tab(
                 f"{reasons_html}"
                 '<div class="eval-kv-chips">'
                 f'<span>题号：<code class="eval-code">{_esc(cid)}</code></span>{status_badge}'
-                f'<span>预期 → 实际：<code class="eval-code">{_esc(exp_act)}</code> → <code class="eval-code">{_esc(act_act)}</code></span>'
+                f'<span>预期：<code class="eval-code">{_esc(exp_act)}</code></span>'
+                f'<span>实际：<code class="eval-code">{_esc(act_act)}</code></span>'
                 f'{gap_badge}<span>耗时：{_esc(ms_str)}</span>'
                 f'<span>切分：<code class="eval-code">{_esc(row["split"] or "—")}</code></span>'
                 f'<span>类别：<code class="eval-code">{_esc(_CATEGORY_LABELS.get(row["category"], row["category"] or "—"))}</code></span>'
@@ -2017,6 +2092,14 @@ def _format_prefill_csv(raw: Any) -> str:
     if isinstance(raw, Sequence):
         return ", ".join(str(x).strip() for x in raw if str(x).strip())
     return ""
+
+
+def _case_icon(path: str) -> str:
+    return (
+        '<svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        f'<path d="{path}"/></svg>'
+    )
 
 
 def _render_cases_tab(
@@ -2293,8 +2376,11 @@ def _render_cases_tab(
         "</div>"
         "</form>"
     )
+    edit_icon = _case_icon("M2 14l3.5-.8L14 4.7 11.3 2 2.8 10.5zM9.5 3.8l2.7 2.7")
+    run_icon = _case_icon("M4 2l9 6-9 6z")
+    delete_icon = _case_icon("M2 4h12M6 4V2h4v2M3.5 4l.8 10h7.4l.8-10M6.5 7v4M9.5 7v4")
     editor_dialog = action_dialog(
-        "eval-case-editor", "新增评测题", editor_form,
+        "eval-case-editor", "新增评测题", editor_form, icon_svg=_case_icon("M2 8h12M8 2v12"),
         title="新增 / 编辑评测题", opened=has_prefill or bool(form_error),
     )
 
@@ -2327,11 +2413,13 @@ def _render_cases_tab(
                 f"&category={_url_q(clean_cat)}&q={_url_q(clean_q)}"
                 f"&prefill_case_id={_url_q(c.case_id)}#eval-case-editor"
             )
-            delete_form = (
+            delete_dialog = action_dialog(
+                f"eval-delete-{len(rows_html)}", f"删除 {c.case_id}",
                 '<form method="post" action="/dashboard/eval/cases/delete">'
                 f'<input type="hidden" name="case_id" value="{_esc(c.case_id)}">'
-                '<button class="button button--danger-quiet button--xs" type="submit">删除</button>'
-                "</form>"
+                f'<p>{_esc(c.question or c.case_id)}</p>'
+                '<button class="button button--danger-quiet" type="submit">确认删除</button></form>',
+                title=f"删除评测题 {c.case_id}？", icon_svg=delete_icon, danger=True,
             )
 
             sandbox_href = f"/dashboard/eval?tab=sandbox&q={_url_q(c.question)}"
@@ -2360,7 +2448,7 @@ def _render_cases_tab(
                 detail_bits.append(f"<span>预期人工待办：{_esc('是' if c.expect_staff_todo else '否')}</span>")
             if c.fixture.kind == "active_clarification":
                 detail_bits.append(
-                    f"<span>澄清夹具：首轮「{_esc(c.fixture.original_question)}」→ 追问「{_esc(c.fixture.clarify_prompt)}」</span>"
+                    f"<span>澄清夹具：首轮「{_esc(c.fixture.original_question)}」，追问「{_esc(c.fixture.clarify_prompt)}」</span>"
                 )
             elif c.fixture.kind == "active_staff_case":
                 detail_bits.append(
@@ -2369,30 +2457,28 @@ def _render_cases_tab(
 
             case_summary = f'<code class="eval-code">{_esc(c.case_id)}</code> {split_badge} · {_esc(display_q)}'
             case_body = (
-                '<div class="eval-case-head">'
                 '<div class="eval-case-badges">'
                 f'<code class="eval-code">{_esc(c.case_id)}</code>'
                 f"{split_badge}{cat_badge}{action_badge}{gap_badge}{fixture_badge}"
                 "</div>"
-                '<div class="eval-case-ops">'
-                f'<a class="button button--quiet button--xs" href="{_esc(edit_href)}">编辑</a>'
-                f'<a class="button button--quiet button--xs" href="{_esc(sandbox_href)}">沙盒试跑</a>'
-                f"{delete_form}"
-                "</div>"
-                "</div>"
                 f'<p class="eval-case-question">{_esc(display_q)}</p>'
                 f'<div class="eval-kv-chips">{"".join(detail_bits)}</div>'
             )
-            rows_html.append(f'<li>{compact_item(case_summary, case_body)}</li>')
-        list_body = f'<ul class="eval-case-list">{"".join(rows_html)}</ul>'
+            rows_html.append(
+                f'<li>{compact_item(case_summary, case_body)}<div class="eval-case-ops">'
+                f'<a href="{_esc(edit_href)}" title="编辑" aria-label="编辑 {_esc(c.case_id)}">{edit_icon}</a>'
+                f'<a href="{_esc(sandbox_href)}" title="沙盒试跑" aria-label="沙盒试跑 {_esc(c.case_id)}">{run_icon}</a>'
+                f'{delete_dialog}</div></li>'
+            )
+        list_body = f'<ul class="eval-case-list eval-bank">{"".join(rows_html)}</ul>'
 
     list_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-cases-list-title">'
         '<div class="panel-head">'
-        '<h2 id="eval-cases-list-title">基准评测题库列表</h2>'
-        '<div class="eval-run-actions">'
+        '<div class="eval-bank-title"><h2 id="eval-cases-list-title">基准评测题库列表</h2>'
+        f'{editor_dialog}</div>'
         f'<span class="period-chip">显示 {len(filtered_cases)} / {len(all_cases)} 题</span>'
-        f'{editor_dialog}</div></div>{list_body}</section>'
+        f'</div>{list_body}</section>'
     )
 
     return f'{gap_banner_html}<div class="dashboard-grid">{filter_panel}{list_panel}</div>'
@@ -2662,14 +2748,16 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]], form_erro
         "</div>"
         "</form>"
     )
-    scan_dialog = action_dialog("eval-cand-scan", "配置样本扫描", scan_form, opened=bool(form_error))
+    scan_dialog = action_dialog(
+        "eval-cand-scan", "配置样本扫描", scan_form, opened=bool(form_error),
+        icon_svg=_case_icon("M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4M2 8h12"),
+    )
     scan_panel = (
         '<section class="panel panel--span-12" aria-labelledby="eval-cand-scan-title">'
         '<div class="panel-head">'
-        '<h2 id="eval-cand-scan-title">异常样本扫描</h2>'
-        '<div class="eval-run-actions">'
-        '<span class="badge good">SQLite ?mode=ro 只读</span>'
-        f'{scan_dialog}</div></div></section>'
+        '<div class="eval-bank-title"><h2 id="eval-cand-scan-title">异常样本扫描</h2>'
+        f'{scan_dialog}</div>'
+        '<span class="badge good">SQLite ?mode=ro 只读</span></div></section>'
     )
 
     cand_items = [c for c in candidates if isinstance(c, Mapping)]
@@ -2677,6 +2765,7 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]], form_erro
         list_body = '<p class="panel-note">暂无待审核的脱敏失败样本。点击「配置样本扫描」开始扫描。</p>'
     else:
         rows: list[str] = []
+        convert_icon = _case_icon("M8 14H2V2h8l3 3v3M5 6h4M5 9h2M12 9v6M9 12h6")
         for idx, cand in enumerate(cand_items, start=1):
             question = str(
                 cand.get("question")
@@ -2711,7 +2800,7 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]], form_erro
 
             cand_summary = f'<span class="draft-id">#{idx}</span> {_esc(date_bucket)} · {_esc(question or "（空文本）")}'
             cand_body = (
-                '<div class="eval-case-head" style="margin-bottom:8px">'
+                '<div class="eval-case-head">'
                 '<div class="eval-case-badges">'
                 f'<span class="draft-id">#{idx}</span>'
                 f'<span class="badge muted">{_esc(date_bucket)}</span>'
@@ -2720,16 +2809,18 @@ def _render_candidates_tab(*, candidates: Sequence[Mapping[str, Any]], form_erro
                 f'<span class="badge ochre">建议动作：{_esc(suggested)}</span>'
                 "</div>"
                 f'<p class="eval-case-question">{_esc(question or "（空文本）")}</p>'
-                '<div class="eval-candidate-tags" style="margin-bottom:10px">'
+                '<div class="eval-candidate-tags">'
                 f"{reason_badges}{redact_badges}"
                 "</div>"
                 '<div class="eval-candidate-foot">'
                 '<span class="panel-note">已剥离 OpenID · 人工复核后入库</span>'
-                f'<a class="button button--quiet button--xs" '
-                f'href="{_esc(convert_href)}">转为评测题</a>'
                 "</div>"
             )
-            rows.append(f'<li>{compact_item(cand_summary, cand_body)}</li>')
+            rows.append(
+                f'<li>{compact_item(cand_summary, cand_body)}<div class="eval-case-ops">'
+                f'<a href="{_esc(convert_href)}" title="转为评测题" aria-label="转为评测题 #{idx}">'
+                f'{convert_icon}</a></div></li>'
+            )
         list_body = f'<ul class="eval-case-list">{"".join(rows)}</ul>'
 
     list_panel = (

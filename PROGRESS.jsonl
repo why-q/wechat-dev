@@ -303,3 +303,10 @@
 {"date":"2026-12-16","event":"rag_align","change":"知识详情右侧图标与标题第一行垂直居中，窄屏辅助信息排在下方。","environment":"本地合成数据"}
 {"date":"2026-12-16","event":"rag_full_markdown","change":"原始 Markdown 弹窗显示全文，标题栏右侧并排显示编辑和关闭图标，保留编辑权限限制。","environment":"本地合成长文"}
 {"date":"2026-12-16","event":"rag_inline_edit","change":"从知识列表和 Markdown 预览打开弹窗编辑，原地校验和保存，保留列表筛选。","environment":"本地测试应用及合成文档"}
+{"date":"2026-12-16","event":"eval_report_icon","change":"评测工作台历史报告条目最右侧显示查看报告图标，无需展开即可切换报告，保留诊断筛选。","environment":"本地测试应用及合成报告"}
+{"date":"2026-12-16","event":"eval_report_borderless","change":"查看报告图标去掉边框和底色，保留原点击范围。","environment":"本地合成报告"}
+{"date":"2026-12-16","event":"eval_no_arrows","change":"去掉历史报告切换和题目明细的展开箭头，分别标注预期和实际动作。","environment":"本地合成报告"}
+{"date":"2026-12-16","event":"eval_bank_icons","change":"基准题库去掉箭头并放宽详情间距，标题旁显示新增图标，行尾提供编辑、沙盒试跑和删除图标，删除需确认。","environment":"本地题库样例"}
+{"date":"2026-12-16","event":"eval_candidate_icons","change":"脱敏候选样本池沿用题库行距和无箭头布局，行尾图标可转为评测题，扫描配置图标与标题对齐。","environment":"本地合成样本"}
+{"date":"2026-12-16","event":"eval_tag_alignment","change":"基准题库、评测报告、单题试跑和异常样本统一标签字号、内边距和单行高度，同排居中，长内容可换行。","environment":"本地合成数据"}
+{"date":"2026-12-16","event":"eval_tag_style","change":"四个评测视图的题号、样本编号、计数与状态标签使用同一字体、字重和实线边框，仅用颜色区分。","environment":"本地合成数据"}

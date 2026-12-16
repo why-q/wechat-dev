@@ -392,8 +392,10 @@ class TestDashboardEvalRenderer(unittest.TestCase):
         self.assertNotIn("自定义/已覆盖", html_out)
         self.assertIn("/dashboard/eval/cases/export", html_out)
         self.assertIn("导出题库 (.jsonl)", html_out)
-        self.assertIn(">编辑</a>", html_out)
-        self.assertIn(">删除</button>", html_out)
+        for label in ("编辑", "沙盒试跑", "删除"):
+            self.assertIn(f'aria-label="{label} eval_custom_099"', html_out)
+        self.assertIn('aria-label="新增评测题"', html_out)
+        self.assertIn("确认删除", html_out)
         self.assertIn("eval_custom_099", html_out)
         # Filtered out dev cases and non-matching holdout case
         self.assertNotIn("图书续借", html_out)
