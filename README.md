@@ -2,7 +2,7 @@
 
 这是汕头大学图书馆微信公众号/服务号的 AI 自动客服、工单协同与运维评测系统，采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
 
-- **微信云托管入口（[app.py](app.py) / [Dockerfile](Dockerfile)）**：只接收微信 `/wechat` 推送（含 `CheckContainerPath` 探测），用 `2` 项必填环境变量把消息同步转发到自建后端，不跑大模型也不存读者数据。
+- **微信云托管入口（[app.py](app.py) / [Dockerfile](Dockerfile)）**：只接收微信 `/wechat` 推送（含 `CheckContainerPath` 探测），把消息通过 HTTPS 同步转发到自建后端，不跑大模型也不存读者数据。
 - **自建服务器全栈（[relay_receiver.py](relay_receiver.py) + [support_backend/](support_backend/)）**：仓库中的 `wechat-relay.service` 与 Nginx 配置样例指向 `wechat-dev.997881.xyz`，由该服务代码承载前置过滤、SQLite WAL（`SCHEMA_VERSION=18`）、即时抢占/防抖调度、Tier 1 别名/自学习词库/多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、直连微信 `custom/send` 回发，以及含 RBAC、多图直复、模板双审、6 类动态 Markdown 资产库、模型热配、分层评测、服务监控、四级日志、分流航图、公告板与馆员问题反馈的后台。
 
 > [!NOTE]
@@ -51,11 +51,13 @@ flowchart LR
 
 ```ini
 WECHAT_FORWARD_URL=https://wechat-dev.997881.xyz/relay/wechat
-WECHAT_FORWARD_TOKEN=<与服务器 RELAY_INGEST_TOKEN 或 RELAY_AUTH_TOKEN 一致>
+WECHAT_FORWARD_TOKEN=<与服务器 RELAY_INGEST_TOKEN 一致>
 WECHAT_CLOUD_PUSH_ENABLED=true
 ```
 
 ### 2. 自建服务器（`/etc/wechat-relay.env`，权限 `0600`）
+
+新部署分别生成 `RELAY_INGEST_TOKEN` 和 `RELAY_ADMIN_TOKEN`。前者只接收回调，后者能读取读者消息和执行管理操作。旧部署迁移时，先在中继设置独立管理令牌并更新管理客户端，再切换回调令牌，最后移除共享的 `RELAY_AUTH_TOKEN`。若启用文章归档，另按[知识资产说明](docs/knowledge-assets.md)配置归档令牌。
 
 [wechat-relay.service](wechat-relay.service) 使用 `DynamicUser=yes` 和只读挂载；运行数据、SQLite 库及可写 Markdown 资产目录放在 `/var/lib/private/wechat-relay/`。完整模板见 [deploy/wechat-relay.env.example](deploy/wechat-relay.env.example)。服务配置文件使用固定的 `BindReadOnlyPaths` 路径，部署到其他项目副本前需按服务器目录核对。实际 `/etc/wechat-relay.env` 与云托管控制台配置不在仓库中，本节描述仓库配置，不证明线上当前状态：
 
@@ -87,10 +89,12 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 
 ## 日常运维与测试
 
+线上更新 `0.*` 资料后，在管理后台的知识库页面点「立即重建向量索引」，查看完成状态和索引块数。服务会使用当前生效的语料并热加载 `SUPPORT_RUNTIME_INDEX_DIR`。启动时优先读取该目录，重建下方的仓库基线不会替换已有的运行时索引。
+
 读者消息和中继日志默认长期保留。请监测状态目录的磁盘余量和日志大小。中继日志超过 64 MiB 时，在线备份和需要替换日志的恢复会停止。请先停服并离线备份完整状态目录，妥善保管其中的读者数据。
 
 ```bash
-# 重建 0.* 向量索引（自动读取 models.json，也支持 --env-file rag-poc/.env）
+# 仅重建仓库中的离线基线（自动读取 models.json，也支持 --env-file rag-poc/.env）
 rag-poc/.venv/bin/python -m support_backend build-index \
   --corpus rag-poc/corpus \
   --index-dir rag-poc/index_v2 \

@@ -35,6 +35,8 @@ rag-poc/.venv/bin/python -m support_backend eval --layer e2e --split dev --concu
 
 ## 3. 线上异常样本只读回流与网页端
 
+候选样本仍按读者私信保管。自动遮蔽无法识别所有姓名、宿舍门牌、住址或求助细节。合入题库或对外分享前，请逐条核对问题、上下文和建议动作，删除身份线索，必要时改用虚构示例。未经复核的导出文件不得放进公开仓库。
+
 - **回流范围与脱敏**：扫描支持 `?mode=ro` 只读打开线上 SQLite，自动纳入管理员分诊审计标注的 `triage_feedback`（`expected_route <> 'ok'`）并排除已忽略（`ignored`）记录；全程剥离 OpenID 并脱敏手机号/邮箱/学号，输出 `0600` 草稿文件供人工审核后合入题库：
   ```bash
   rag-poc/.venv/bin/python -m support_backend export-eval-candidates \
