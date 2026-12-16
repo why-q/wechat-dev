@@ -30,6 +30,8 @@
 - 维护前先备份运行目录。`build-index --dynamic-corpus <运行语料目录>` 按线上迁移状态选择语料，已完成迁移的目录即使清空，也不会重新加入已删种子。`clean-obsidian --policies-dir <运行策略目录>` 使用与后台一致的清洗规则。两个命令都支持 `--env-file`。执行批量迁移时请避开在线编辑时段。
 - **CLI 工具**：提供 `python -m support_backend migrate-assets [--dry-run] [--json]` 幂等迁移与 `python -m support_backend export-assets --to <dir>` 全量导出（保留 `export-corpus` / `export-presets` 兼容命令）。
 
+编辑语料或暂存文档时，若另一位管理员先保存或移除了文档，页面会提示保存冲突并保留当前输入。请打开最新版本，合并修改后再保存。
+
 ## 3. Obsidian Web Clipper 本地清洗（主用采集）
 
 微信官方 `freepublish/batchget` 不包含群发通知文章且直爬公开页易触发反爬，日常主用 Obsidian Web Clipper 剪藏 `.md` 后本地清洗（[obsidian_cleaner.py](../support_backend/obsidian_cleaner.py)）：
@@ -40,6 +42,8 @@ rag-poc/.venv/bin/python -m support_backend clean-obsidian examples --out data/c
 ```
 
 自动完成：回填 `author` 与 `published`（ISO 日期）、归一化公众号链接为 HTTPS、剔除图片与文末编审名单/`Read more`（规则由 `article_cleaning_rules.md` 托管）、修复邮箱与列表转义瑕疵、规范小节为 `##`/`###` 标题层级。
+
+默认输出文件名包含内容摘要。同一链接、标题和日期下的不同版本会分别保存。指定 `--keep-name` 时沿用原文件名，重跑会覆盖同名输出。
 
 ## 4. 微信云托管文章同步链路（备用）
 
