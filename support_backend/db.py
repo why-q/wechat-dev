@@ -4576,9 +4576,14 @@ class SupportStore:
         with self._lock, self._conn:
             if self._maintenance_epoch != expected_epoch:
                 return False, "cancelled"
+            now = self._clock()
             cursor = self._conn.execute(
-                "UPDATE outbound_replies SET status = 'sending' WHERE reply_id = ? AND status = 'shadow'",
-                (reply_id,),
+                """
+                UPDATE outbound_replies
+                SET status = 'sending', created_at_epoch = ?, created_at_utc = ?
+                WHERE reply_id = ? AND status = 'shadow'
+                """,
+                (now, _utc_iso(now), reply_id),
             )
             if cursor.rowcount:
                 return True, "sending"
@@ -6203,9 +6208,17 @@ class SupportStore:
                 ("shadow", "") if shadow else
                 ("sending", "")
             )
+            attempted_at = now if status == "sending" else None
             self._conn.execute(
-                "UPDATE outbound_replies SET status = ?, errmsg = ?, delivery_mode = ? WHERE reply_id = ?",
-                (status, errmsg, "shadow" if status == "shadow" else "direct_https", row["reply_id"]),
+                """
+                UPDATE outbound_replies
+                SET status = ?, errmsg = ?, delivery_mode = ?,
+                    created_at_epoch = COALESCE(?, created_at_epoch),
+                    created_at_utc = COALESCE(?, created_at_utc)
+                WHERE reply_id = ?
+                """,
+                (status, errmsg, "shadow" if status == "shadow" else "direct_https",
+                 attempted_at, _utc_iso(now) if attempted_at is not None else None, row["reply_id"]),
             )
             return 0 if stale else int(row["reply_id"])
 
@@ -6342,185 +6355,171 @@ class SupportStore:
             }
 
     def purge_expired_events(self, *, now_epoch: float | None = None) -> int:
-        """Delete expired inbound_events & media_attachments not referenced by active batches, cleaning local files."""
+        """Purge expired history outside active batches and retain failed media for retry."""
         if self.retention_seconds <= 0:
             return 0
-        with self._lock:
+        failure: OSError | None = None
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             now_val = float(self._clock() if now_epoch is None else now_epoch)
-            rows = self._conn.execute(
-                """
-                SELECT ie.seq
-                FROM inbound_events AS ie
-                WHERE ie.expires_at_epoch IS NOT NULL
-                  AND ie.expires_at_epoch <= ?
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM batch_messages AS bm
-                      JOIN merge_batches AS mb ON mb.batch_id = bm.batch_id
-                      WHERE bm.event_seq = ie.seq
-                        AND mb.status IN ('open', 'processing', 'queued')
-                  )
-                  AND (
-                      ie.batch_id IS NULL
-                      OR NOT EXISTS (
-                          SELECT 1
-                          FROM merge_batches AS mb2
-                          WHERE mb2.batch_id = ie.batch_id
-                            AND mb2.status IN ('open', 'processing', 'queued')
-                      )
-                  )
-                """,
-                (now_val,),
-            ).fetchall()
-            expired_seqs = [int(row["seq"]) for row in rows]
-
-            att_map: dict[int, str] = {}
-            expired_att_rows = self._conn.execute(
-                """
-                SELECT ma.attachment_id, ma.storage_name
-                FROM media_attachments AS ma
-                WHERE ma.expires_at_epoch IS NOT NULL
-                  AND ma.expires_at_epoch <= ?
-                  AND (
-                      ma.batch_id IS NULL
-                      OR NOT EXISTS (
+            att_map = {
+                int(row["attachment_id"]): str(row["storage_name"] or "")
+                for row in self._conn.execute(
+                    """
+                    SELECT ma.attachment_id, ma.storage_name
+                    FROM media_attachments AS ma
+                    LEFT JOIN inbound_events AS ie ON ie.seq = ma.event_seq
+                    WHERE ma.expires_at_epoch IS NOT NULL
+                      AND ma.expires_at_epoch <= ?
+                      AND NOT EXISTS (
                           SELECT 1
                           FROM merge_batches AS mb
-                          WHERE mb.batch_id = ma.batch_id
+                          WHERE mb.batch_id IN (ma.batch_id, ie.batch_id)
                             AND mb.status IN ('open', 'processing', 'queued')
                       )
-                  )
-                  AND (
-                      ma.event_seq IS NULL
-                      OR NOT EXISTS (
+                      AND NOT EXISTS (
                           SELECT 1
                           FROM batch_messages AS bm
-                          JOIN merge_batches AS mb2 ON mb2.batch_id = bm.batch_id
+                          JOIN merge_batches AS mb ON mb.batch_id = bm.batch_id
                           WHERE bm.event_seq = ma.event_seq
-                            AND mb2.status IN ('open', 'processing', 'queued')
+                            AND mb.status IN ('open', 'processing', 'queued')
                       )
-                  )
-                """,
-                (now_val,),
-            ).fetchall()
-            for arow in expired_att_rows:
-                att_map[int(arow["attachment_id"])] = str(arow["storage_name"] or "")
-
-            for start in range(0, len(expired_seqs), _PURGE_CHUNK_SIZE):
-                chunk = expired_seqs[start : start + _PURGE_CHUNK_SIZE]
-                placeholders = ",".join("?" for _ in chunk)
-                linked_att_rows = self._conn.execute(
-                    f"""
-                    SELECT attachment_id, storage_name
-                    FROM media_attachments
-                    WHERE event_seq IN ({placeholders})
                     """,
+                    (now_val,),
+                )
+            }
+            failed_names: set[str] = set()
+            if self.media_store is not None:
+                candidate_names = {name for name in att_map.values() if name}
+                if candidate_names:
+                    for row in self._conn.execute(
+                        "SELECT attachment_id, storage_name FROM media_attachments WHERE storage_name <> ''"
+                    ):
+                        if row["attachment_id"] not in att_map:
+                            candidate_names.discard(row["storage_name"])
+                        if not candidate_names:
+                            break
+                for name in sorted(candidate_names):
+                    try:
+                        self.media_store.delete_files((name,))
+                    except OSError as exc:
+                        failed_names.add(name)
+                        if failure is None:
+                            failure = exc
+
+            att_ids_to_delete = [att_id for att_id, name in att_map.items() if name not in failed_names]
+            for start in range(0, len(att_ids_to_delete), _PURGE_CHUNK_SIZE):
+                chunk = att_ids_to_delete[start : start + _PURGE_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"UPDATE staff_case_messages SET attachment_id = NULL WHERE attachment_id IN ({placeholders})",
                     chunk,
-                ).fetchall()
-                for arow in linked_att_rows:
-                    att_map[int(arow["attachment_id"])] = str(arow["storage_name"] or "")
+                )
+                self._conn.execute(
+                    f"UPDATE outbound_replies SET attachment_id = NULL WHERE attachment_id IN ({placeholders})",
+                    chunk,
+                )
+                self._conn.execute(
+                    f"DELETE FROM media_attachments WHERE attachment_id IN ({placeholders})",
+                    chunk,
+                )
 
-            att_ids_to_delete = sorted(att_map)
-            if not expired_seqs and not att_ids_to_delete:
-                return 0
-
-            deleted_total = 0
-            with self._conn:
+            expired_seqs = [
+                int(row["seq"])
+                for row in self._conn.execute(
+                    """
+                    SELECT ie.seq
+                    FROM inbound_events AS ie
+                    WHERE ie.expires_at_epoch IS NOT NULL
+                      AND ie.expires_at_epoch <= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM media_attachments AS ma WHERE ma.event_seq = ie.seq
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM batch_messages AS bm
+                          JOIN merge_batches AS mb ON mb.batch_id = bm.batch_id
+                          WHERE bm.event_seq = ie.seq
+                            AND mb.status IN ('open', 'processing', 'queued')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM merge_batches AS mb
+                          WHERE mb.batch_id = ie.batch_id
+                            AND mb.status IN ('open', 'processing', 'queued')
+                      )
+                    """,
+                    (now_val,),
+                )
+            ]
+            if expired_seqs:
                 has_preset_drafts = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'preset_drafts'"
                 ).fetchone() is not None
-                for start in range(0, len(expired_seqs), _PURGE_CHUNK_SIZE):
-                    chunk = expired_seqs[start : start + _PURGE_CHUNK_SIZE]
-                    placeholders = ",".join("?" for _ in chunk)
-                    ignored_batches = {
-                        int(row["batch_id"])
-                        for row in self._conn.execute(
-                            f"""
-                            SELECT DISTINCT COALESCE(ie.batch_id, bm.batch_id) AS batch_id
-                            FROM inbound_events AS ie
-                            LEFT JOIN batch_messages AS bm ON bm.event_seq = ie.seq
-                            WHERE ie.seq IN ({placeholders})
-                              AND ie.ignored_at_epoch IS NOT NULL
-                              AND COALESCE(ie.batch_id, bm.batch_id) IS NOT NULL
-                            """,
-                            chunk,
-                        ).fetchall()
-                    }
-                    for batch_id in ignored_batches:
-                        retained_texts = self._conn.execute(
-                            """
-                            SELECT bm.text_content
-                            FROM batch_messages AS bm
-                            JOIN inbound_events AS ie ON ie.seq = bm.event_seq
-                            WHERE bm.batch_id = ? AND ie.ignored_at_epoch IS NULL
-                            ORDER BY bm.received_at_epoch, bm.event_seq
-                            """,
-                            (batch_id,),
-                        ).fetchall()
-                        merged_text = "\n".join(
-                            str(row["text_content"])
-                            for row in retained_texts
-                            if str(row["text_content"] or "").strip()
-                        )
-                        self._conn.execute(
-                            "UPDATE merge_batches SET merged_text = ? WHERE batch_id = ?",
-                            (merged_text, batch_id),
-                        )
-                    if has_preset_drafts:
-                        self._conn.execute(
-                            f"""
-                            UPDATE preset_drafts SET source_question = ''
-                            WHERE source_event_seq IN (
-                                SELECT seq FROM inbound_events
-                                WHERE seq IN ({placeholders}) AND ignored_at_epoch IS NOT NULL
-                            )
-                            """,
-                            chunk,
-                        )
-
-                for start in range(0, len(att_ids_to_delete), _PURGE_CHUNK_SIZE):
-                    achunk = att_ids_to_delete[start : start + _PURGE_CHUNK_SIZE]
-                    aplaceholders = ",".join("?" for _ in achunk)
-                    self._conn.execute(
-                        f"UPDATE staff_case_messages SET attachment_id = NULL WHERE attachment_id IN ({aplaceholders})",
-                        achunk,
-                    )
-                    self._conn.execute(
-                        f"UPDATE outbound_replies SET attachment_id = NULL WHERE attachment_id IN ({aplaceholders})",
-                        achunk,
-                    )
-                    self._conn.execute(
-                        f"DELETE FROM media_attachments WHERE attachment_id IN ({aplaceholders})",
-                        achunk,
-                    )
-                for start in range(0, len(expired_seqs), _PURGE_CHUNK_SIZE):
-                    chunk = expired_seqs[start : start + _PURGE_CHUNK_SIZE]
-                    placeholders = ",".join("?" for _ in chunk)
-                    self._conn.execute(
-                        f"DELETE FROM batch_messages WHERE event_seq IN ({placeholders})",
+            deleted_total = 0
+            for start in range(0, len(expired_seqs), _PURGE_CHUNK_SIZE):
+                chunk = expired_seqs[start : start + _PURGE_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                ignored_batches = {
+                    int(row["batch_id"])
+                    for row in self._conn.execute(
+                        f"""
+                        SELECT DISTINCT COALESCE(ie.batch_id, bm.batch_id) AS batch_id
+                        FROM inbound_events AS ie
+                        LEFT JOIN batch_messages AS bm ON bm.event_seq = ie.seq
+                        WHERE ie.seq IN ({placeholders})
+                          AND ie.ignored_at_epoch IS NOT NULL
+                          AND COALESCE(ie.batch_id, bm.batch_id) IS NOT NULL
+                        """,
                         chunk,
-                    )
-                    self._conn.execute(
-                        f"UPDATE staff_case_messages SET event_seq = NULL WHERE event_seq IN ({placeholders})",
-                        chunk,
-                    )
-                    cursor = self._conn.execute(
-                        f"DELETE FROM inbound_events WHERE seq IN ({placeholders})",
-                        chunk,
-                    )
-                    deleted_total += int(cursor.rowcount)
-
-            candidate_names = {name for name in att_map.values() if name}
-            if candidate_names and self.media_store is not None:
-                remaining_names = {
-                    str(r["storage_name"])
-                    for r in self._conn.execute(
-                        "SELECT DISTINCT storage_name FROM media_attachments WHERE storage_name <> ''"
                     ).fetchall()
                 }
-                storage_names_to_delete = sorted(candidate_names - remaining_names)
-                if storage_names_to_delete:
-                    self.media_store.delete_files(storage_names_to_delete)
+                for batch_id in ignored_batches:
+                    retained_texts = self._conn.execute(
+                        """
+                        SELECT bm.text_content
+                        FROM batch_messages AS bm
+                        JOIN inbound_events AS ie ON ie.seq = bm.event_seq
+                        WHERE bm.batch_id = ? AND ie.ignored_at_epoch IS NULL
+                        ORDER BY bm.received_at_epoch, bm.event_seq
+                        """,
+                        (batch_id,),
+                    ).fetchall()
+                    merged_text = "\n".join(
+                        str(row["text_content"])
+                        for row in retained_texts
+                        if str(row["text_content"] or "").strip()
+                    )
+                    self._conn.execute(
+                        "UPDATE merge_batches SET merged_text = ? WHERE batch_id = ?",
+                        (merged_text, batch_id),
+                    )
+                if has_preset_drafts:
+                    self._conn.execute(
+                        f"""
+                        UPDATE preset_drafts SET source_question = ''
+                        WHERE source_event_seq IN (
+                            SELECT seq FROM inbound_events
+                            WHERE seq IN ({placeholders}) AND ignored_at_epoch IS NOT NULL
+                        )
+                        """,
+                        chunk,
+                    )
+                self._conn.execute(
+                    f"DELETE FROM batch_messages WHERE event_seq IN ({placeholders})",
+                    chunk,
+                )
+                self._conn.execute(
+                    f"UPDATE staff_case_messages SET event_seq = NULL WHERE event_seq IN ({placeholders})",
+                    chunk,
+                )
+                cursor = self._conn.execute(
+                    f"DELETE FROM inbound_events WHERE seq IN ({placeholders})",
+                    chunk,
+                )
+                deleted_total += int(cursor.rowcount)
+        if failure is not None:
+            raise failure
         return deleted_total
 
     def _history_table_counts_locked(self) -> dict[str, int]:
@@ -9654,19 +9653,17 @@ class SupportStore:
         )
         window_open = window_remaining_seconds > 0
         window_start = max(last_inbound, now_epoch - WECHAT_INTERACTION_WINDOW_SECONDS)
-        sent_in_window = int(
-            self._conn.execute(
-                """
-                SELECT COUNT(*)
-                FROM outbound_replies
-                WHERE account_id = ? AND reader_id = ?
-                  AND status = 'sent'
-                  AND created_at_epoch >= ?
-                """,
-                (acct, clean_reader, window_start),
-            ).fetchone()[0]
-        )
-        quota_remaining = max(0, WECHAT_INTERACTION_QUOTA_LIMIT - sent_in_window)
+        sent_in_window, occupied_in_window = self._conn.execute(
+            """
+            SELECT COUNT(*) FILTER (WHERE status = 'sent'), COUNT(*)
+            FROM outbound_replies
+            WHERE account_id = ? AND reader_id = ?
+              AND status IN ('sent', 'sending', 'unknown')
+              AND created_at_epoch >= ?
+            """,
+            (acct, clean_reader, window_start),
+        ).fetchone()
+        quota_remaining = max(0, WECHAT_INTERACTION_QUOTA_LIMIT - occupied_in_window)
         can_reply = window_open and quota_remaining > 0
         remaining_quota = quota_remaining if can_reply else 0
         blocked_reason = "" if can_reply else ("window_expired" if not window_open else "quota_exhausted")

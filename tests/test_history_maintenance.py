@@ -1351,7 +1351,7 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         resp = self.client.request("GET", "/dashboard/admin", headers=self._admin_headers())
         self.assertEqual(resp.status_code, 200)
         self.assertIn('id="history-maintenance"', resp.text)
-        self.assertIn("一键备份全部数据", resp.text)
+        self.assertIn("不含馆员反馈附件", resp.text)
         self.assertIn('name="include_media"', resp.text)
         self.assertIn("/dashboard/admin/history/backup", resp.text)
         self.assertIn("/dashboard/admin/history/restore", resp.text)

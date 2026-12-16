@@ -273,6 +273,7 @@ class FallbackHardeningTests(unittest.TestCase):
         env_patch = {
             "WECHAT_FORWARD_URL": "https://relay.example.com/relay/wechat",
             "WECHAT_FORWARD_TOKEN": "tok",
+            "WECHAT_CLOUD_PUSH_ENABLED": "true",
             "WECHAT_FORWARD_FAIL_OPEN": "false",
             "WECHAT_TOKEN": "",
         }
@@ -309,13 +310,14 @@ class FallbackHardeningTests(unittest.TestCase):
             self.assertEqual(sent_replies[0][0], "o_cloud_user")
             self.assertIn("0754-8650 3247", sent_replies[0][1])
 
-    def test_5b_app_cloud_2env_maintenance_reply_uses_open_api(self):
+    def test_5b_app_cloud_maintenance_reply_uses_open_api(self):
         was_loaded = "app" in sys.modules
         clean_env = {k: v for k, v in os.environ.items() if not k.startswith("WECHAT_")}
         clean_env.update(
             {
                 "WECHAT_FORWARD_URL": "https://relay.example.com/relay/wechat",
                 "WECHAT_FORWARD_TOKEN": "tok",
+                "WECHAT_CLOUD_PUSH_ENABLED": "true",
             }
         )
         requests: list[object] = []

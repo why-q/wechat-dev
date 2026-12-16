@@ -3543,17 +3543,17 @@ def _admin_history_maintenance_panel(store: SupportStore) -> str:
         'data-pending-title="正在打包历史数据备份" '
         'data-pending-desc="正在在线热备份 SQLite 数据库与所选附件为 ZIP 压缩包，完成后将自动开始下载，请稍候…">'
         '<div class="history-backup-checks">'
-        '<label class="confirm-label"><input type="checkbox" name="include_media" value="yes"> 同时打包本地图片附件（受 64 MB 恢复上限约束，超出部分将自动略过；默认仅备份数据库与中继日志）</label>'
+        '<label class="confirm-label"><input type="checkbox" name="include_media" value="yes"> 同时打包读者咨询图片（不含馆员反馈附件，超出 64 MB 恢复上限的图片将略过）</label>'
         '<label class="confirm-label"><input type="checkbox" name="include_assets" value="yes"> 同时打包知识、规则与评测题库资产（0./1./9./模板/过滤/提示词/策略/评测题库）</label>'
         "</div>"
-        '<button class="button" type="submit">一键备份全部数据</button>'
+        '<button class="button" type="submit">下载历史备份</button>'
         "</form>",
     )
     restore = action_dialog(
         "history-restore-details", "从备份导入恢复",
         '<div class="history-restore-box">'
         '<p class="history-restore-title">导入历史数据备份（支持 ZIP 备份包或 SQLite 文件）</p>'
-        '<p class="panel-note">上传由「一键备份全部数据」导出的 <code>.zip</code> 或单个 <code>.sqlite</code> 文件（上限 64 MB）。默认仅覆盖对话与分流业务历史及中继日志；账号、当前登录会话、运行日志与探活历史始终保留，且备份中未完成批次会自动归档，不会向读者重复发信。</p>'
+        '<p class="panel-note">上传由「下载历史备份」导出的 <code>.zip</code> 或单个 <code>.sqlite</code> 文件（上限 64 MB）。默认仅覆盖对话与分流业务历史及中继日志；账号、当前登录会话、运行日志与探活历史始终保留，且备份中未完成批次会自动归档，不会向读者重复发信。</p>'
         '<form class="history-restore-form" id="history-restore-form" method="post" '
         'action="/dashboard/admin/history/restore" enctype="multipart/form-data" '
         'data-pending-immediate="1" data-pending-title="正在导入并恢复历史备份" '

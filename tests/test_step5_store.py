@@ -471,7 +471,7 @@ class Step5StoreTests(unittest.TestCase):
             self.assertTrue(q_fresh["can_reply"])
             self.assertEqual(q_fresh["blocked_reason"], "")
 
-            # Shadow / failed replies do NOT consume quota; only status='sent' consumes quota.
+            # Shadow and failed replies leave the quota unchanged.
             store.record_outbound_reply(
                 account_id="gh_lib",
                 reader_id="o_reader_1",
@@ -493,6 +493,7 @@ class Step5StoreTests(unittest.TestCase):
                 operator_username="lib_a",
             )
             self.assertEqual(store.get_reader_reply_quota("gh_lib", "o_reader_1")["sent_in_window"], 0)
+            self.assertEqual(store.get_reader_reply_quota("gh_lib", "o_reader_1")["quota_remaining"], 5)
 
             # Send 5 successful replies -> exhausts 5/5 quota.
             for idx in range(5):
@@ -538,6 +539,70 @@ class Step5StoreTests(unittest.TestCase):
             self.assertEqual(ev_target["reader_id"], "o_reader_1")
             # Menu event seq must return None from get_inbox_event_target.
             self.assertIsNone(store.get_inbox_event_target(1))
+        finally:
+            store.close()
+
+    def test_reader_reply_quota_reserves_unconfirmed_deliveries_until_next_message(self):
+        clock = FakeClock()
+        store = SupportStore(self.db_path, clock=clock)
+        try:
+            event = {
+                "transport": "cloud",
+                "msg_type": "text",
+                "event": "",
+                "msg_id": "m1",
+                "from_user": "o_reader_1",
+                "to_user": "gh_lib",
+                "content": "如何续借？",
+            }
+            category = classify_message("text", event["content"])
+            inbound = store.ingest_event(event, category)
+            reply = {
+                "account_id": "gh_lib",
+                "reader_id": "o_reader_1",
+                "trigger_kind": "staff_dashboard_reply",
+                "trigger_ref_id": inbound.seq,
+                "content": "请在借阅记录中续借。",
+                "delivery_mode": "direct_https",
+            }
+            for _ in range(4):
+                store.record_outbound_reply(**reply, status="sent")
+
+            attempt = store.record_outbound_reply(**reply, status="sending")
+            sending = store.get_reader_reply_quota("gh_lib", "o_reader_1")
+            self.assertEqual(sending["sent_in_window"], 4)
+            self.assertEqual(sending["remaining_quota"], 0)
+            self.assertFalse(sending["can_reply"])
+
+            self.assertTrue(store.finish_outbound_reply(attempt, status="failed"))
+            failed = store.get_reader_reply_quota("gh_lib", "o_reader_1")
+            self.assertEqual(failed["sent_in_window"], 4)
+            self.assertEqual(failed["remaining_quota"], 1)
+            self.assertTrue(failed["can_reply"])
+
+            attempt = store.record_outbound_reply(**reply, status="sending")
+            self.assertTrue(store.finish_outbound_reply(attempt, status="unknown"))
+            unconfirmed = store.get_reader_reply_quota("gh_lib", "o_reader_1")
+            self.assertEqual(unconfirmed["sent_in_window"], 4)
+            self.assertEqual(unconfirmed["quota_remaining"], 0)
+            self.assertEqual(unconfirmed["remaining_quota"], 0)
+            self.assertFalse(unconfirmed["can_reply"])
+            self.assertEqual(unconfirmed["blocked_reason"], "quota_exhausted")
+
+            clock.advance(60)
+            inbound = store.ingest_event({**event, "msg_id": "m2"}, category)
+            fresh = store.get_reader_reply_quota("gh_lib", "o_reader_1")
+            self.assertEqual(fresh["sent_in_window"], 0)
+            self.assertEqual(fresh["remaining_quota"], 5)
+            self.assertEqual(fresh["window_remaining_seconds"], WECHAT_INTERACTION_WINDOW_SECONDS)
+            self.assertTrue(fresh["can_reply"])
+
+            reply["trigger_ref_id"] = inbound.seq
+            attempt = store.record_outbound_reply(**reply, status="sending")
+            self.assertTrue(store.finish_outbound_reply(attempt, status="sent"))
+            confirmed = store.get_reader_reply_quota("gh_lib", "o_reader_1")
+            self.assertEqual(confirmed["sent_in_window"], 1)
+            self.assertEqual(confirmed["remaining_quota"], 4)
         finally:
             store.close()
 

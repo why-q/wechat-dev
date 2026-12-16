@@ -70,6 +70,38 @@ class TriageOutboxTests(unittest.IsolatedAsyncioTestCase):
                 send.assert_not_called()
                 self.assertEqual(store.list_outbound_replies()[0]["status"], "cancelled")
 
+    async def test_old_pending_reply_reserves_current_window_on_claim_and_recovery(self):
+        now = 1_800_000_000.0
+        with TemporaryDirectory() as folder, closing(SupportStore(
+            Path(folder) / "support.sqlite", merge_enabled=True, clock=lambda: now,
+        )) as store:
+            message = "图书馆几点开门？"
+            event = {
+                "to_user": "library", "from_user": "reader", "msg_type": "text",
+                "msg_id": "opening", "content": message,
+            }
+            category = classify_message("text", message)
+            inbound = store.ingest_event(event, category)
+            batch = store.flush_batch(inbound.batch.batch_id).batch
+            run_id = store.record_triage_run(
+                batch_id=batch.batch_id, account_id=batch.account_id, reader_id=batch.reader_id,
+                generation=batch.generation, clarified_already=False, stage_path="tier2_short",
+                reply_preview="八点开门。", outbound=("tier2_short", batch.batch_id, inbound.seq),
+            )
+
+            now += 60
+            store.ingest_event({**event, "msg_id": "new-window"}, category)
+            self.assertEqual(store.get_reader_reply_quota("library", "reader")["remaining_quota"], 5)
+            self.assertGreater(store.claim_triage_reply(
+                run_id, store.maintenance_epoch, recovering=True, shadow=False,
+            ), 0)
+            self.assertEqual(store.get_reader_reply_quota("library", "reader")["remaining_quota"], 4)
+
+            store.recover_pending_outbound_replies()
+            quota = store.get_reader_reply_quota("library", "reader")
+            self.assertEqual(quota["remaining_quota"], 4)
+            self.assertEqual(quota["sent_in_window"], 0)
+
     async def test_restart_sends_committed_reply_once(self):
         reader = "reader"
         question = "请问图书馆几点开门？"

@@ -5,6 +5,7 @@ import threading
 import unittest
 
 from support_backend.db import SupportStore
+from support_backend.filters import classify_message
 from support_backend.pipeline import SupportPipeline
 
 
@@ -13,7 +14,8 @@ class ShadowReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
-        self.store = SupportStore(self.path / "support.db")
+        self.now = 1_800_000_000.0
+        self.store = SupportStore(self.path / "support.db", clock=lambda: self.now)
         self.addCleanup(self.store.close)
         self.args = {
             "account_id": "library",
@@ -74,6 +76,31 @@ class ShadowReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
         sent = await self.deliver(lambda *_: {"ok": True, "errcode": 0})
         self.assertTrue(sent["ok"])
         self.assertEqual(self.reply()["status"], "sent")
+
+    async def test_attempt_in_new_reply_window_reserves_quota_until_rejected(self):
+        self.now += 60
+        question = "图书馆几点闭馆？"
+        self.store.ingest_event({
+            "to_user": "library", "from_user": "reader", "msg_type": "text",
+            "msg_id": "new-window", "content": question,
+        }, classify_message("text", question))
+        quotas_during_send = []
+
+        def reject(*_):
+            quotas_during_send.append(self.store.get_reader_reply_quota("library", "reader"))
+            return {"ok": False, "errcode": 45015}
+
+        rejected = await self.deliver(reject)
+        self.assertEqual(rejected["status"], "shadow")
+        self.assertEqual(quotas_during_send[0]["remaining_quota"], 4)
+        self.assertEqual(quotas_during_send[0]["sent_in_window"], 0)
+        self.assertEqual(self.store.get_reader_reply_quota("library", "reader")["remaining_quota"], 5)
+
+        retry = await self.deliver(lambda *_: {"ok": False})
+        self.assertEqual(retry["status"], "unknown")
+        quota = self.store.get_reader_reply_quota("library", "reader")
+        self.assertEqual(quota["remaining_quota"], 4)
+        self.assertEqual(quota["sent_in_window"], 0)
 
     async def test_transport_failure_blocks_retry(self):
         sends = []

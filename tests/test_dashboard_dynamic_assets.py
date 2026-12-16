@@ -1291,7 +1291,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertIn("result=upload-unsafe-zip", r_sym.headers["location"])
 
     def test_history_backup_rejects_unrestorable_sizes(self) -> None:
-        for setting in ("_MAX_BACKUP_SQLITE_BYTES", "_MAX_BACKUP_UPLOAD_BYTES",
+        for setting in ("MAX_BACKUP_SQLITE_BYTES", "_MAX_BACKUP_UPLOAD_BYTES",
                         "MAX_UPLOAD_FILE_BYTES", "_MAX_BACKUP_ASSETS_TOTAL_BYTES"):
             with self.subTest(setting=setting), patch(f"support_backend.dashboard.{setting}", 100):
                 response = self.client.https_request(

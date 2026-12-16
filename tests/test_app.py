@@ -801,7 +801,7 @@ class CallbackDashboardTests(unittest.TestCase):
                 "MsgId": "hdr-1",
             }
         ).encode("utf-8")
-        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True):
+        with patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True), patch.object(wechat_app, "_TOKEN", ""):
             with patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False):
                 with patch.object(wechat_app, "_CLOUD_EXPECTED_SOURCE", "other"):
                     with patch.object(wechat_app, "_CLOUD_EXPECTED_ENV", "prod-env"):
@@ -966,12 +966,12 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertIn("error_type=URLError reason_type=ConnectionResetError errno=104", logged)
         self.assertNotIn("secret.invalid", logged)
 
-    def test_relay_only_mode_defaults_require_only_forward_url_and_token(self):
+    def test_unsigned_forwarding_requires_explicit_cloud_mode_and_no_signing_token(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(wechat_app._resolve_runtime_modes("", ""), (False, True, True))
             self.assertEqual(
                 wechat_app._resolve_runtime_modes("https://receiver.invalid/relay/wechat", ""),
-                (True, False, False),
+                (False, False, False),
             )
             self.assertEqual(
                 wechat_app._resolve_runtime_modes(
@@ -1014,6 +1014,12 @@ class CallbackDashboardTests(unittest.TestCase):
             "WECHAT_FORWARD_URL": "https://receiver.invalid/relay/wechat",
             "WECHAT_FORWARD_TOKEN": "relay-only-token",
         }
+        blocked = subprocess.run(
+            [sys.executable, "-c", "import app"], cwd=str(repo_root), env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("WECHAT_TOKEN must be set", blocked.stderr)
+        env["WECHAT_CLOUD_PUSH_ENABLED"] = "true"
         result = subprocess.run(
             [sys.executable, "-c", probe],
             cwd=str(repo_root),
@@ -1055,6 +1061,7 @@ class CallbackDashboardTests(unittest.TestCase):
         with (
             patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True),
             patch.object(wechat_app, "_CLOUD_EXPECTED_ENV", "prod-env"),
+            patch.object(wechat_app, "_TOKEN", ""),
         ):
             cloud_res = self.client.request(
                 "POST",
@@ -1101,6 +1108,9 @@ class CallbackDashboardTests(unittest.TestCase):
                 headers={"x-wx-source": "spoofed"},
             )
             self.assertEqual(res.status_code, 403)
+            with patch.object(wechat_app, "_CLOUD_EXPECTED_SOURCE", "other"):
+                unsigned = self.client.request("POST", "/wechat", body=body, headers={"x-wx-source": "other"})
+                self.assertEqual(unsigned.status_code, 403)
 
             async def run_lifespan():
                 async with wechat_app._lifespan(wechat_app.app):

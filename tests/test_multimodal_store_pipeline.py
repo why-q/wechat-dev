@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 from support_backend.db import (
     DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
@@ -1624,6 +1625,83 @@ class ImageSchemeAAndRetentionTests(unittest.TestCase):
             self.assertEqual(store.media_store.list_existing_files(), [])
         finally:
             store.close()
+
+
+    def test_purge_keeps_failed_media_for_retry_after_reopen(self) -> None:
+        db = self.root / "retry_media.sqlite"
+        with SupportStore(db, retention_seconds=10, clock=self.clock) as store:
+            media = store.media_store
+            assert media is not None
+            pipeline = SupportPipeline(store, fetch_media_fn=lambda _m, _u: _PNG_BYTES)
+            attachments = []
+            for reader in ("blocked", "removable"):
+                payload = _image_payload(msg_id=reader, reader=reader)
+                image = pipeline.ingest_sync(payload)
+                asyncio.run(pipeline.process_ingest_side_effects(image, payload))
+                attachments.append(store.get_media_attachment(image.pending_media_attachment_id))
+            blocked, removable = attachments
+            blocked_path = media.root_dir / blocked["storage_name"]
+            unlink = Path.unlink
+
+            def fail_unlink(path: Path, missing_ok: bool = False) -> None:
+                if path == blocked_path:
+                    raise PermissionError("image is locked")
+                unlink(path, missing_ok=missing_ok)
+
+            self.clock.advance(11)
+            with patch.object(Path, "unlink", fail_unlink):
+                with self.assertRaisesRegex(PermissionError, "image is locked"):
+                    store.purge_expired_events()
+            self.assertEqual(blocked_path.read_bytes(), _PNG_BYTES)
+            self.assertIsNotNone(store.get_media_attachment(blocked["attachment_id"]))
+            self.assertIsNone(store.get_media_attachment(removable["attachment_id"]))
+            self.assertFalse(media.exists(removable["storage_name"]))
+            self.assertEqual(store.history_table_counts()["inbound_events"], 1)
+
+        with SupportStore(db, retention_seconds=10, clock=self.clock) as store:
+            self.assertEqual(store.purge_expired_events(), 1)
+            self.assertIsNone(store.get_media_attachment(blocked["attachment_id"]))
+            self.assertFalse(blocked_path.exists())
+
+    def test_purge_only_removes_unreferenced_managed_regular_files(self) -> None:
+        with SupportStore(self.root / "media_boundaries.sqlite", retention_seconds=10, clock=self.clock) as store:
+            media = store.media_store
+            assert media is not None
+            shared = media.save_bytes(_PNG_BYTES)
+            pending = media.save_bytes(_PNG_BYTES)
+            outside = self.root / ("1" * 32 + ".png")
+            outside.write_bytes(_PNG_BYTES)
+            linked = media.root_dir / ("2" * 32 + ".png")
+            linked.symlink_to(outside)
+            directory = media.root_dir / ("3" * 32 + ".png")
+            directory.mkdir()
+            unrelated = media.root_dir / "administrator.png"
+            unrelated.write_bytes(_PNG_BYTES)
+
+            def attach(name: str) -> int:
+                return store.create_outbound_image_attachment(
+                    account_id="account", reader_id="reader", mime_type=shared.mime_type,
+                    byte_size=shared.byte_size, storage_name=name, sha256=shared.sha256,
+                )
+
+            expired = [attach(name) for name in (
+                shared.storage_name, f"../{outside.name}", linked.name, directory.name,
+                unrelated.name, "4" * 32 + ".png",
+            )]
+            self.clock.advance(6)
+            live_id = attach(shared.storage_name)
+            self.clock.advance(5)
+            store.purge_expired_events()
+
+            for att_id in expired:
+                self.assertIsNone(store.get_media_attachment(att_id))
+            self.assertIsNotNone(store.get_media_attachment(live_id))
+            self.assertEqual(media.read_bytes(shared.storage_name), _PNG_BYTES)
+            self.assertEqual(media.read_bytes(pending.storage_name), _PNG_BYTES)
+            self.assertEqual(outside.read_bytes(), _PNG_BYTES)
+            self.assertTrue(linked.is_symlink())
+            self.assertTrue(directory.is_dir())
+            self.assertEqual(unrelated.read_bytes(), _PNG_BYTES)
 
 
 class OutboundImageAndMultimodalReplyTests(unittest.TestCase):

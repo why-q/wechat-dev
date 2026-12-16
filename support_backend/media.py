@@ -533,17 +533,19 @@ class MediaStore:
         return path is not None and not path.is_symlink() and path.is_file()
 
     def delete_files(self, storage_names: Iterable[str]) -> int:
-        """Delete the specified local media files safely, returning count removed."""
+        """Delete specified managed regular files, raising on failures other than missing files."""
         removed = 0
         for name in storage_names:
-            path = self._safe_path(name, require_existing_dir=True)
-            if path is None or path.is_symlink():
+            if not is_safe_storage_name(name):
                 continue
             try:
-                if path.exists():
+                if not stat.S_ISDIR(self.root_dir.lstat().st_mode):
+                    raise NotADirectoryError("invalid_media_directory")
+                path = self.root_dir / name
+                if stat.S_ISREG(path.lstat().st_mode):
                     path.unlink()
                     removed += 1
-            except OSError:
+            except FileNotFoundError:
                 continue
         return removed
 

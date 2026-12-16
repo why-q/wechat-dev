@@ -43,13 +43,16 @@ flowchart LR
 
 ## 环境变量与部署
 
-### 1. 微信云托管（仅 2 项必填）
+### 1. 微信云托管
 
-绑定仓库分支 `main`、端口 `8080`、路径 `/wechat`、消息格式 JSON 后，配置以下两项环境变量（可选 `WECHAT_MAINTENANCE_FALLBACK_REPLY` 覆盖断网兜底文案）：
+升级前先限制 `/wechat` 只接受微信托管网关的流量，关闭容器公网直连。来源请求头只能用于筛选，不能证明身份。若入口对公网开放，请配置 `WECHAT_TOKEN` 使用签名回调。设置了该令牌时，服务始终校验签名。
+
+受信网关采用端口 `8080`、路径 `/wechat` 和 JSON 消息格式。无签名推送需显式启用，原有两项转发配置需补上第三项，否则服务会拒绝启动。
 
 ```ini
 WECHAT_FORWARD_URL=https://wechat-dev.997881.xyz/relay/wechat
 WECHAT_FORWARD_TOKEN=<与服务器 RELAY_INGEST_TOKEN 或 RELAY_AUTH_TOKEN 一致>
+WECHAT_CLOUD_PUSH_ENABLED=true
 ```
 
 ### 2. 自建服务器（`/etc/wechat-relay.env`，权限 `0600`）

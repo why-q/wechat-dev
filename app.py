@@ -88,7 +88,7 @@ def _validate_forward_url(url: str, *, env_name: str = "WECHAT_FORWARD_URL") -> 
 def _resolve_runtime_modes(forward_url: str, token: str) -> tuple[bool, bool, bool]:
     """Derive relay-only defaults when forwarding to an external backend."""
     relay_only = bool(forward_url)
-    cloud_push = _env_flag("WECHAT_CLOUD_PUSH_ENABLED", relay_only and not token)
+    cloud_push = not token and _env_flag("WECHAT_CLOUD_PUSH_ENABLED", False)
     auto_reply = _env_flag("WECHAT_AUTO_REPLY_ENABLED", not relay_only)
     dashboard = _env_flag("DASHBOARD_ENABLED", not relay_only)
     return cloud_push, auto_reply, dashboard
@@ -156,7 +156,7 @@ async def _lifespan(application: FastAPI):
     if _CLOUD_PUSH_ENABLED and header_checks == 0:
         _LOGGER.warning(
             "WeChat cloud push mode is enabled with all WECHAT_CLOUD_EXPECTED_* unset; "
-            "set WECHAT_CLOUD_EXPECTED_SOURCE/ENV/APPID to verify cloud push origin"
+            "restrict unsigned callbacks to trusted gateway traffic only"
         )
     if _FORWARD_URL:
         _LOGGER.info(
@@ -1549,14 +1549,8 @@ async def _send_forward_test_reply(to_user: str, content: str) -> None:
 async def receive_callback(
     request: Request, background_tasks: BackgroundTasks
 ) -> PlainTextResponse:
-    has_cloud_header_checks = bool(
-        _CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID
-    )
-    cloud_push = (
-        _CLOUD_PUSH_ENABLED
-        and bool(request.headers.get("x-wx-source"))
-        and (has_cloud_header_checks or not _TOKEN)
-    )
+    # Only a trusted Cloud Hosting gateway may supply unsigned callbacks.
+    cloud_push = _CLOUD_PUSH_ENABLED and not _TOKEN and bool(request.headers.get("x-wx-source"))
     if not cloud_push:
         _verify_signature(request)
     raw_body = await _read_bounded_body(
