@@ -656,7 +656,9 @@ def _record_timestamp_epoch(item: dict[str, Any]) -> float | None:
 class RelayEventStore:
     """Append-only callback log with a private disk index and pending SQLite imports."""
 
-    def __init__(self, log_path: Path, *, max_recent: int = _MAX_RECENT_EVENTS) -> None:
+    def __init__(
+        self, log_path: Path, *, max_recent: int = _MAX_RECENT_EVENTS, recover_epoch: int | None = None,
+    ) -> None:
         self.log_path = log_path
         self._index_path = log_path.with_name(f".{log_path.name}.sqlite3")
         self._max_recent = max_recent
@@ -696,6 +698,9 @@ class RelayEventStore:
                     relay_id TEXT NOT NULL
                 );
             """)
+            # Refreshing against the temporary empty log would discard unimported callbacks.
+            if recover_epoch is not None:
+                self.restore_history_clear(recover_epoch)
             if not self._refresh_index(index):
                 self._load_recent(index)
 
@@ -1080,9 +1085,12 @@ class RelayEventStore:
             if stage.is_symlink() or not stat.S_ISREG(stage.lstat().st_mode):
                 raise OSError("invalid_relay_history_stage")
             try:
-                self.log_path.unlink()
+                live = self.log_path.lstat()
             except FileNotFoundError:
                 pass
+            else:
+                if not stat.S_ISREG(live.st_mode) or live.st_size:
+                    raise FileExistsError("history_clear_relay_target_exists")
             stage.replace(self.log_path)
             with index:
                 index.execute("UPDATE log_checkpoint SET discard_on_replace=0")
@@ -1349,8 +1357,6 @@ async def _lifespan(application: FastAPI):
     pipeline: SupportPipeline | None = None
     service_monitor: ServiceMonitor | None = None
     try:
-        relay_store = await asyncio.to_thread(RelayEventStore, _LOG_PATH)
-        application.state.relay_store = relay_store
         db_path = (
             Path(_SUPPORT_DB_PATH_RAW)
             if _SUPPORT_DB_PATH_RAW
@@ -1371,6 +1377,11 @@ async def _lifespan(application: FastAPI):
                 staff_feedback_media_store=staff_feedback_media_store,
             ),
         )
+        # Only the next generation can have been staged without a committed SQLite clear.
+        recover_epoch = support_store.maintenance_epoch + 1
+        await asyncio.to_thread(media_store.restore_history_clear, recover_epoch)
+        relay_store = await asyncio.to_thread(RelayEventStore, _LOG_PATH, recover_epoch=recover_epoch)
+        application.state.relay_store = relay_store
         attach_log_store(support_store)
         install_stdlib_log_handler()
         corpus_dir = Path(_SUPPORT_CORPUS_DIR_RAW)

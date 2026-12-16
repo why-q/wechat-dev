@@ -4348,9 +4348,7 @@ _ADMIN_RESULT_NOTICES = {
     "invalid": "操作未执行，请先勾选条目或检查输入。",
     "history-clear-invalid": "清空未执行：请勾选二次确认并完整输入指定的确认语句。",
     "history-clear-failed": "清空历史记录前置操作失败，请检查运行日志后重试。",
-    "history-clear-cleanup-pending": "业务历史与中继活动日志已清空；旧媒体或日志文件仍隔离保留，可点击「仅清理上次残留」安全重试。",
-    "history-clear-cleanup-done": "已安全清理上次清空遗留文件；清空后新消息和媒体保持不变。",
-    "history-clear-stale": "清理重试已过期；没有删除任何新历史或媒体。",
+    "history-clear-stale": "清理重试已过期，没有删除任何新历史或媒体。",
     "history-restore-invalid": "导入未执行：请选择备份文件并勾选确认覆盖项。",
     "history-restore-too-large": "导入失败：备份文件超出大小限制（单文件上限 64 MB，解压上限 256 MB）。",
     "history-restore-corrupt": "导入失败：备份文件格式无效、损坏或数据结构不兼容，现有数据未受影响。",
@@ -4399,8 +4397,6 @@ def _admin_notice_from_params(result: str, query_params: Mapping[str, str] | Non
         )
     if clean == "history-clear-cleanup-done":
         return "已安全清理上次清空残留；期间新增消息和媒体保持不变。", "success"
-    if clean == "history-clear-stale":
-        return "清理重试已过期，没有删除任何新历史或媒体。", "error"
     if clean == "history-cleared":
         deleted = _parse_non_negative_notice_int(query_params.get("deleted") if query_params else None, default=0)
         relay_n = _parse_non_negative_notice_int(query_params.get("relay") if query_params else None, default=0)
@@ -8428,9 +8424,8 @@ def create_dashboard_router(
                 cleanup_epoch = int(cleanup_epoch_raw)
             except ValueError:
                 return _redirect_admin("history-clear-stale")
-            outcome = await run_maintenance(
-                lambda: store.retry_history_clear_cleanup(cleanup_epoch, relay_store)
-            )
+            # Cleanup owns only isolated files. Do not cancel current reader tasks.
+            outcome = await asyncio.to_thread(store.retry_history_clear_cleanup, cleanup_epoch, relay_store)
             if outcome is None:
                 return _redirect_admin("history-clear-stale")
             return _redirect_admin(

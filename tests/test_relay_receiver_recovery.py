@@ -83,6 +83,42 @@ class RelayReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
             copied = self.root / "corpus" / source.name
             self.assertEqual(copied.read_text(encoding="utf-8"), "修复后的语料")
 
+    async def test_restart_before_history_clear_commit_recovers_files_and_pending_callback(self):
+        async with self._start():
+            await self._fail_before_db_commit(_text("interrupted-clear"))
+            store = self.app.state.support_pipeline.store
+            image = store.media_store.save_bytes(_PNG)
+            epoch = store.maintenance_epoch + 1
+            store.media_store.stage_history_clear(epoch)
+            self.app.state.relay_store.stage_history_clear(epoch)
+
+        for _ in range(2):
+            async with self._start():
+                store = self.app.state.support_pipeline.store
+                self.assertEqual(store.media_store.read_bytes(image.storage_name), _PNG)
+                [event] = store.list_events()
+                self.assertEqual(event["msg_id"], "interrupted-clear")
+                self.assertEqual(self.app.state.relay_store.get_event(1)["msg_id"], "interrupted-clear")
+
+    async def test_restart_after_history_clear_commit_keeps_old_files_isolated(self):
+        async with self._start():
+            await self._fail_before_db_commit(_text("cleared"))
+            store = self.app.state.support_pipeline.store
+            image = store.media_store.save_bytes(_PNG)
+            relay = self.app.state.relay_store
+            with patch.object(relay, "cleanup_staged_history_clear", side_effect=PermissionError):
+                _, _, pending = store.clear_operational_history_with_relay(relay)
+            self.assertIsNotNone(pending)
+
+        async with self._start():
+            store = self.app.state.support_pipeline.store
+            relay = self.app.state.relay_store
+            self.assertEqual(store.list_events(), [])
+            self.assertEqual(relay.recent_events(), [])
+            self.assertFalse(store.media_store.exists(image.storage_name))
+            self.assertTrue(store.retry_history_clear_cleanup(pending, relay))
+            self.assertFalse(relay.has_staged_history_clear(pending))
+
     async def test_restart_after_db_failure_recovers_original_time_body_and_image(self):
         received = (datetime.now(timezone.utc) - timedelta(minutes=2)).replace(microsecond=0)
         raw_body = '{"MsgType":"image","Other":"原始内容"}'
@@ -144,10 +180,15 @@ class RelayReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
         async with self._start():
             await self._fail_before_db_commit(_text("pre-clear"))
             pipeline = self.app.state.support_pipeline
-            with patch.object(pipeline.store.media_store, "clear_all_files", side_effect=OSError("media clear interrupted")):
-                with self.assertRaisesRegex(OSError, "media clear interrupted"):
+            class Interrupted(BaseException):
+                pass
+
+            media = pipeline.store.media_store
+            media.save_bytes(_PNG)
+            with patch.object(media, "cleanup_staged_history_clear", side_effect=Interrupted):
+                with self.assertRaises(Interrupted):
                     await pipeline.clear_operational_history()
-            # The DB committed, but the dashboard never reached the JSONL clear.
+            # The database-only clear committed. The old log must not be reimported.
             self.assertEqual(self.app.state.relay_store.recent_events()[0]["msg_id"], "pre-clear")
         async with self._start():
             self.assertEqual(self.app.state.support_pipeline.store.list_events(), [])

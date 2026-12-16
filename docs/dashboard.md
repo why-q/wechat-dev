@@ -79,6 +79,7 @@
   - 此页面用于恢复读者历史。附件选项只包含读者和馆员在咨询中发送的图片。整机迁移请按[离线归档流程](observability.md#容量预警与离线归档)复制完整状态目录，包括馆员反馈附件目录 `staff-feedback-media/`。反馈附件另设目录时需一同复制。
 - **导入恢复（仅管理员，`POST /dashboard/admin/history/restore`）**：Nginx 放宽至 `64m`（解压上限 `256 MB` 防 Zip Bomb），支持 `.zip`/`.sqlite`；在单事务内按外键安全顺序还原 13 张读者业务表与 `relay-events.jsonl`，可选同步还原图片、白名单/草稿/自学习词库与 7 类资产（含 `eval/cases.jsonl` Schema 校验）并热重载建库；始终保留账号、会话、日志、探活与馆员反馈，自动归档原未完结合批并保持自增序列单调。
 - **一键清空历史（仅管理员，`POST /dashboard/admin/history/clear`）**：需二次确认并完整输入确认语句 `我明白此操作不可逆，确认清空全部历史记录`；排空在途任务后清空 13 张读者业务表、读者图片与 `relay-events.jsonl`，严格保留账号、配置规则、资产库、日志、探活与馆员反馈且不重置自增序列。
+  - 清空过程中若服务中断，重启时会恢复尚未提交清空的图片和中继日志。若页面提示历史已清空但旧文件仍在隔离区，点击「仅清理上次残留」。此操作不会清空新消息、移除新图片或中断当前回复。
 - **意见反馈导出（`GET /dashboard/feedback/export?format=md|csv`）**：管理员或 `view_workbench` 可用，全量导出脱敏后的 `feedback_records`（支持 `.md` 与带 UTF-8 BOM 防公式注入的 `.csv`）。
 
 ## 8. 统一等待进度与结果反馈弹窗（`#dashboard-feedback-dialog`）

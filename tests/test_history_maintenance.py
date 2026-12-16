@@ -1602,6 +1602,25 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             self.assertEqual(media.read_bytes(blocked.storage_name), new_png)
         self.assertFalse(remaining[0].exists())
 
+    def test_stale_cleanup_retry_does_not_cancel_live_reader_work(self) -> None:
+        async def during_reply(scope, receive, send):
+            finish = asyncio.Event()
+            task = asyncio.create_task(finish.wait())
+            self.pipeline._active_tasks[1] = (1, task)
+            try:
+                await self.app(scope, receive, send)
+                finish.set()
+                self.assertTrue(await task)
+            finally:
+                self.pipeline._active_tasks.pop(1, None)
+                finish.set()
+
+        response = _ASGIClient(during_reply).request(
+            "POST", "/dashboard/admin/history/clear", body=b"cleanup_epoch=1",
+            headers=self._admin_headers(same_origin=True),
+        )
+        self.assertIn("result=history-clear-stale", response.headers["location"])
+
     def test_clear_history_removes_old_data(self) -> None:
         media = self.store.media_store
         assert media is not None
