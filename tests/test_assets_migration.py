@@ -219,11 +219,15 @@ class AssetsMigrationTests(unittest.TestCase):
         self.assertFalse(is_category_seeded(None, "corpus"))
         self.assertFalse(is_category_seeded(self.runtime_root, "corpus"))
 
-        # Corrupt seed state degrades safely to {}.
+        # Corrupt seed state fails closed.
         self.runtime_root.mkdir(parents=True, exist_ok=True)
         (self.runtime_root / SEED_STATE_FILENAME).write_text("{broken json", encoding="utf-8")
-        self.assertEqual(read_seed_state(self.runtime_root), {})
-        self.assertFalse(is_category_seeded(self.runtime_root, "corpus"))
+        with self.assertRaises(ValueError):
+            read_seed_state(self.runtime_root)
+        with self.assertRaises(ValueError):
+            is_category_seeded(self.runtime_root, "corpus")
+
+        (self.runtime_root / SEED_STATE_FILENAME).unlink()
 
         # Runtime root resolver prioritizes db_path.parent then runtime subdirs.
         db_file = self.runtime_root / "support.db"
@@ -575,6 +579,23 @@ class AssetsMigrationTests(unittest.TestCase):
         self.assertFalse((self.runtime_root / "prompts" / "clarify_question.md").exists())
         self.assertFalse((self.runtime_root / "policies" / "site_branding.md").exists())
         self.assertFalse((self.runtime_root / "eval" / "cases.jsonl").exists())
+
+    def test_corrupt_seed_state_does_not_resurrect_deleted_files(self) -> None:
+        options = {
+            "runtime_root": self.runtime_root,
+            "static_corpus_dir": self.static_corpus,
+            "categories": ("corpus",),
+        }
+        first = migrate_runtime_assets(**options)["categories"]["corpus"]
+        self.assertTrue(first["seeded_now"])
+
+        deleted_seed = self.runtime_root / "corpus" / "0. 咨询台.md"
+        deleted_seed.unlink()
+        (self.runtime_root / SEED_STATE_FILENAME).write_text("{broken json", encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            migrate_runtime_assets(**options)
+        self.assertFalse(deleted_seed.exists())
 
     def test_templates_seed_inherits_sqlite_overrides_preserving_frontmatter(self) -> None:
         self._create_seed_templates_and_filters()

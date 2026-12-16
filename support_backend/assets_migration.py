@@ -156,15 +156,19 @@ def _replace_markdown_body_preserving_frontmatter(raw_markdown: str, new_body: s
 
 
 def read_seed_state(runtime_root: Path) -> dict[str, Any]:
-    """Safely parse ``<runtime_root>/.seed-state.json``; return ``{}`` if missing or unreadable."""
+    """Parse seed state, returning ``{}`` only when its file is missing."""
     state_path = Path(runtime_root) / SEED_STATE_FILENAME
-    if state_path.is_symlink() or not state_path.is_file():
-        return {}
+    if state_path.is_symlink():
+        raise ValueError(f"Refusing to read seed state through symlink: {state_path}")
     try:
         parsed = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except FileNotFoundError:
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid seed state file: {state_path}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Invalid seed state format: {state_path}")
+    return parsed
 
 
 def is_category_seeded(runtime_root: Path | None, category: str) -> bool:
