@@ -317,3 +317,4 @@
 {"date":"2026-12-16","event":"docs_reconciliation","change":"按用户需求从独立 detached worktree 基于 1c4c5a6 核对项目文档与代码、仓库配置、脚本和界面，处理续接阈值、合批等待、模型路由交互、dashboard-demo 范围、消息留存、部署配置与历史方案表述，并检查文档命令/API、链接、中文标点、JSONL 和空白。","environment":"仅改文档与 PROGRESS.jsonl，未改业务代码或数据。线上主机配置不在仓库，未据此声明部署状态。"}
 {"date":"2026-12-16","event":"history_reconciliation","change":"原 tip 1c4c5a6 留于 refs/archive/local-master-before-ui-squash。origin/main 上方 125 笔合为 88 笔。新 tip cda2df6 与旧 tip 文件树相同，未推送。47 个旧工作树已全部清理，独有版本归档在 refs/archive/。本地保留 master 和两个 vibe/rag-* 分支，stash 为 0。","environment":"本地 Git 仓库，按提交树、工作树和归档引用核对。"}
 {"date":"2026-12-16","event":"archive_vibe_rag_branches","change":"将本地 vibe/rag-corpus 和 vibe/rag-dynamic 归档至 refs/archive/heads/vibe/，本地仅保留 master。","environment":"本地 Git 仓库；未推送。"}
+{"date":"2026-12-16","event":"ui_preferences_update","file":"docs/ui-preferences.md","change":"按用户要求更新后台界面偏好，并忽略仓库根目录的 .impeccable/。","environment":"本地独立工作树，以近期进展和后台代码为依据。"}
