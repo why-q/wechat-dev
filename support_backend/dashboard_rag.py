@@ -35,6 +35,7 @@ from .articles import (
     _COLLAPSE_DASH_RE,
     _SAFE_SLUG_STRIP_RE,
     _TOMBSTONE_STATES,
+    _backup_archive_file,
     _normalize_article_url,
     _remove_archive_file,
     _restore_archive_file,
@@ -2561,17 +2562,27 @@ def save_edited_staged_markdown_file(
                 raise MarkdownEditConflictError from exc
             if markdown_edit_revision(current) != expected_revision:
                 raise MarkdownEditConflictError
-        atomic_write_text(locked_target, final_markdown, mode=0o600)
-        store.mark_file_edited(
-            locked_target.name,
-            title=validation.title,
-            source=validation.source,
-            author=validation.author,
-            published=validation.published,
-            content_sha256=content_sha256,
-            empty_content=is_empty,
-            char_count=validation.char_count,
-        )
+        backup = _backup_archive_file(locked_target)
+        try:
+            atomic_write_text(locked_target, final_markdown, mode=0o600)
+        except BaseException:
+            _remove_archive_file(backup)
+            raise
+        try:
+            store.mark_file_edited(
+                locked_target.name,
+                title=validation.title,
+                source=validation.source,
+                author=validation.author,
+                published=validation.published,
+                content_sha256=content_sha256,
+                empty_content=is_empty,
+                char_count=validation.char_count,
+            )
+        except BaseException:
+            _restore_archive_file(backup, locked_target)
+            raise
+        _remove_archive_file(backup)
     return True, validation
 
 

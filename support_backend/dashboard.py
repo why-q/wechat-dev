@@ -9343,6 +9343,7 @@ def create_dashboard_router(
         clean_name = filename
         attempted_save = action == "save"
         edit_conflict = False
+        save_error = ""
         if attempted_save:
             try:
                 saved_ok, validation = await asyncio.to_thread(
@@ -9357,6 +9358,10 @@ def create_dashboard_router(
                 validation = None
             except ArticleArchiveError:
                 return _redirect_rag("manifest-corrupt", tab=safe_tab)
+            except OSError:
+                _LOGGER.exception("Failed to save staged Markdown")
+                save_error = "保存失败，请稍后重试。"
+                validation = None
             else:
                 if saved_ok:
                     return _redirect_rag("edited", tab=safe_tab)
@@ -9379,6 +9384,7 @@ def create_dashboard_router(
             _compact_page_head(
                 title="编辑暂存文档",
             )
+            + render_notice_html(save_error, "error")
             + render_staged_markdown_editor_page(
                 filename=clean_name,
                 markdown_content=markdown_content,
@@ -9401,7 +9407,7 @@ def create_dashboard_router(
                 open_case_counts=_open_case_counts(store),
                 site_branding=_site_branding_from_request(request, store),
             ),
-            status_code=409 if edit_conflict else 200,
+            status_code=500 if save_error else (409 if edit_conflict else 200),
             headers=_PAGE_SECURITY_HEADERS,
         )
 

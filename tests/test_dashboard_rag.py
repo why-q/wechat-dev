@@ -1395,6 +1395,68 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual((resync_after_del.created, resync_after_del.updated, resync_after_del.skipped), (0, 0, 1))
         self.assertEqual(list(self.staged_dir.glob("*.md")), [])
 
+    def test_staged_edit_rolls_back_when_manifest_replace_fails(self):
+        from urllib.parse import urlencode
+
+        archive = ArticleArchiveStore(self.staged_dir)
+        article = {"article_id": "guide", "title": "借阅须知", "content": "<p>上游原正文</p>"}
+        batch = {"articles": [article]}
+        filename = archive.ingest_payload(batch).processed[0]["filename"]
+        target = self.staged_dir / filename
+        before = {file.name: file.read_bytes() for file in self.staged_dir.iterdir()}
+        path = "/dashboard/admin/rag/staged/edit"
+
+        def open_editor():
+            response = self.client.https_request(
+                "GET", path, query=urlencode({"filename": filename}), headers=self.admin_auth,
+            )
+            self.assertEqual(response.status_code, 200)
+            return _editor_revision(response.text)
+
+        def submit(revision, markdown):
+            return self.client.https_request(
+                "POST", path,
+                body=urlencode({
+                    "filename": filename, "action": "save", "revision": revision, "markdown_content": markdown,
+                }).encode(),
+                headers={
+                    **self.admin_auth, "origin": _PUBLIC_ORIGIN, "content-type": "application/x-www-form-urlencoded",
+                },
+            )
+
+        real_replace = os.replace
+
+        def fail_manifest_replace(source, target):
+            if target == archive.manifest_path:
+                raise OSError("manifest replace failed")
+            return real_replace(source, target)
+
+        revision = open_editor()
+        draft = before[filename].decode("utf-8").replace("上游原正文", "馆员编辑正文")
+        with patch("support_backend.shared.os.replace", side_effect=fail_manifest_replace):
+            failed = submit(revision, draft)
+
+        self.assertEqual({file.name: file.read_bytes() for file in self.staged_dir.iterdir()}, before)
+        self.assertEqual(failed.status_code, 500)
+        self.assertIn("保存失败", failed.text)
+        self.assertIn("馆员编辑正文", failed.text)
+        self.assertEqual(_editor_revision(failed.text), revision)
+
+        article["content"] = "<p>上游更新正文</p>"
+        self.assertEqual(archive.ingest_payload(batch).updated, 1)
+        updated = target.read_text(encoding="utf-8")
+        self.assertIn("上游更新正文", updated)
+
+        saved = submit(open_editor(), updated.replace("上游更新正文", "馆员编辑正文"))
+        self.assertEqual(saved.status_code, 303)
+        self.assertIn("result=edited", saved.headers["location"])
+        after_save = target.read_bytes()
+        self.assertIn("馆员编辑正文".encode("utf-8"), after_save)
+
+        article["content"] = "<p>上游再次更新正文</p>"
+        self.assertEqual(archive.ingest_payload(batch).processed[0]["status"], "skipped_edited")
+        self.assertEqual(target.read_bytes(), after_save)
+
     def test_staged_removal_restores_the_batch_when_manifest_replace_fails(self):
         batch = {"articles": [
             {"article_id": "first", "title": "入馆须知", "content": "<p>原正文一</p>"},
