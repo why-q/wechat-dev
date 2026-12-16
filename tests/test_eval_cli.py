@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import io
 import json
@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from support_backend import __main__ as cli
 from support_backend import eval_runner, eval_workspace
+from support_backend.eval_schema import EvalCase, serialize_eval_cases_jsonl
 
 
 class TestEvalCLI(unittest.TestCase):
@@ -29,6 +30,39 @@ class TestEvalCLI(unittest.TestCase):
         self.enterContext(patch.object(cli, "load_env_map", return_value={}))
         clock = self.enterContext(patch.object(cli, "datetime"))
         clock.now.return_value = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    def test_model_layers_reject_intent_leakage_before_overwriting_report(self) -> None:
+        cases = [
+            EvalCase(
+                case_id=f"emergency_{split}",
+                split=split,
+                category="filter_guard",
+                intent_group="emergency_shared",
+                question="图书馆起火了！",
+                expected_action="emergency",
+            )
+            for split in ("dev", "holdout")
+        ]
+        cases_path = self.root / "cases.jsonl"
+        report_path = self.root / "report.json"
+        for layer in ("retrieval", "e2e"):
+            with self.subTest(layer=layer):
+                argv = [*self.args, "--layer", layer, "--split", "holdout", "--out", str(report_path)]
+                cases_path.write_text(serialize_eval_cases_jsonl(cases[1:]), encoding="utf-8")
+                with patch.object(cli, f"run_{layer}_eval", return_value={"layer": layer, "passed": True}) as run:
+                    self.assertEqual(cli.main(argv), 0)
+                    self.assertEqual(run.call_args.args[0], cases[1:])
+                    valid_report = report_path.read_bytes()
+                    run.reset_mock()
+                    bank = serialize_eval_cases_jsonl(cases)
+                    cases_path.write_text(bank, encoding="utf-8")
+                    with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                        cli.main(argv)
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn("intent_group 'emergency_shared' leaks across splits", stderr.getvalue())
+                    run.assert_not_called()
+                self.assertEqual(report_path.read_bytes(), valid_report)
+                self.assertEqual(cases_path.read_text(encoding="utf-8"), bank)
 
     def test_concurrent_default_reports_survive_same_second(self) -> None:
         for layer in ("retrieval", "e2e"):

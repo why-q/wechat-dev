@@ -29,6 +29,7 @@ from .eval_schema import (
     DEFAULT_EVAL_CASES_PATH,
     load_eval_cases,
     run_deterministic_eval,
+    validated_eval_cases_for_split,
 )
 from .filter_rules import FilterRuleCatalog
 from .knowledge import main as knowledge_main
@@ -475,6 +476,18 @@ def _eval_cli(argv: list[str]) -> int:
     dynamic_presets_dir = args.dynamic_presets or (
         Path(dynamic_presets_raw) if dynamic_presets_raw else None
     )
+    try:
+        cases = load_eval_cases(cases_path)
+        if args.layer != "deterministic":
+            cases = validated_eval_cases_for_split(
+                cases,
+                corpus_dir=corpus_dir,
+                dynamic_corpus_dir=dynamic_corpus_dir,
+                dynamic_presets_dir=dynamic_presets_dir,
+                split=args.split,
+            )
+    except ValueError as exc:
+        parser.error(str(exc))
     filters_dir_raw = env_map.get("SUPPORT_FILTERS_DIR", "").strip()
     filters_dir = args.filters_dir or (Path(filters_dir_raw) if filters_dir_raw else None)
     filter_rule_catalog = (
@@ -504,7 +517,6 @@ def _eval_cli(argv: list[str]) -> int:
         index_dir = runtime_index_dir
     else:
         index_dir = Path(env_map.get("SUPPORT_INDEX_DIR") or "rag-poc/index_v2")
-    cases = load_eval_cases(cases_path, split="all" if args.layer == "deterministic" else args.split)
 
     def _cli_progress(prog: dict[str, object]) -> None:
         comp = int(prog.get("completed") or 0)

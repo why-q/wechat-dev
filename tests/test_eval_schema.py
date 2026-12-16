@@ -104,6 +104,25 @@ class TestEvalSchemaM1(unittest.TestCase):
             report = validate_eval_cases([answer], corpus_dir=Path(tmp))
             self.assertIn("0. 已移除.md", "\n".join(report.errors))
 
+    def test_deterministic_validates_evidence_outside_selected_split(self) -> None:
+        cases = [
+            EvalCase(
+                case_id="dev_answer", split="dev", category="answer", intent_group="hours",
+                question="几点闭馆？", expected_action="answer",
+                evidence_refs=(EvidenceRef(file_name="0. missing.md", section_title="开馆时间"),),
+            ),
+            EvalCase(
+                case_id="holdout_emergency", split="holdout", category="filter_guard",
+                intent_group="fire", question="图书馆起火了！", expected_action="emergency",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_deterministic_eval(cases, corpus_dir=Path(tmp), split="holdout").to_dict()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["total_cases"], 1)
+        self.assertEqual(result["filter_passed"], 1)
+        self.assertIn("dev_answer: evidence file '0. missing.md' not found in 0.* corpus", result["validation_errors"])
+
     def test_validator_warns_when_corpus_gap_topic_enters_corpus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_corpus = Path(tmp)

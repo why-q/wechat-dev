@@ -41,6 +41,7 @@ from .eval_schema import (
     run_deterministic_eval,
     serialize_eval_cases_jsonl,
     validate_eval_cases,
+    validated_eval_cases_for_split,
 )
 from .filter_rules import FilterRuleCatalog
 from .filters import classify_message
@@ -379,14 +380,14 @@ class EvalWorkspace:
         if split not in {"all", "dev", "holdout"}:
             raise ValueError(f"Unsupported split: {split}")
 
-        cases = self.load_cases(split="all" if layer == "deterministic" else split)
+        bank_cases = self.load_cases()
         if layer == "deterministic":
             with self._lock:
                 if self._running_job is not None and self._running_job.get("status") == "running":
                     raise RuntimeError("已有评测任务正在运行，请等待完成后再发起新任务。")
             with override_log_store(None):
                 summary = run_deterministic_eval(
-                    cases,
+                    bank_cases,
                     corpus_dir=self.corpus_dir,
                     dynamic_corpus_dir=self.dynamic_corpus_dir,
                     dynamic_presets_dir=self.dynamic_presets_dir,
@@ -401,10 +402,10 @@ class EvalWorkspace:
                     self._running_job = None
             return report_id, None
 
-        expected_total = (
-            sum(1 for c in cases if c.expected_action == "answer" and c.evidence_refs)
-            if layer == "retrieval"
-            else len(cases)
+        expected_total = sum(
+            1 for case in bank_cases
+            if (split == "all" or case.split == split)
+            and (layer == "e2e" or (case.expected_action == "answer" and case.evidence_refs))
         )
 
         with self._lock:
@@ -487,6 +488,13 @@ class EvalWorkspace:
         def _worker() -> None:
             try:
                 with override_log_store(None):
+                    cases = validated_eval_cases_for_split(
+                        bank_cases,
+                        corpus_dir=self.corpus_dir,
+                        dynamic_corpus_dir=self.dynamic_corpus_dir,
+                        dynamic_presets_dir=self.dynamic_presets_dir,
+                        split=split,
+                    )
                     env_map = self._active_env()
                     active_idx = self.active_index_dir()
                     if layer == "retrieval":

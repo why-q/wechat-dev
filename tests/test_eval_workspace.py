@@ -15,7 +15,13 @@ from unittest.mock import patch
 
 from support_backend.db import SupportStore
 from support_backend.decision_client import DecisionAnswer
-from support_backend.eval_schema import DEFAULT_EVAL_CASES_PATH, EvalCase, EvalFixture, EvidenceRef
+from support_backend.eval_schema import (
+    DEFAULT_EVAL_CASES_PATH,
+    EvalCase,
+    EvalFixture,
+    EvidenceRef,
+    serialize_eval_cases_jsonl,
+)
 from support_backend.eval_workspace import EvalWorkspace
 from support_backend.shared import atomic_write_text
 
@@ -399,6 +405,49 @@ class TestEvalWorkspace(unittest.TestCase):
             self.assertEqual(id2, "20261201-120000-dev-deterministic-2")
             self.assertEqual(id3, "20261201-120000-dev-deterministic-3")
             self.assertEqual(ws.load_report(id2)["report_id"], id2)
+
+    def test_model_jobs_fail_on_intent_leakage_across_splits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = EvalWorkspace(runtime_dir=root, corpus_dir=root, index_dir=root / "index", env_map={})
+            cases = [
+                EvalCase(
+                    case_id=f"emergency_{split}",
+                    split=split,
+                    category="filter_guard",
+                    intent_group="emergency_shared",
+                    question="图书馆起火了！",
+                    expected_action="emergency",
+                )
+                for split in ("dev", "holdout")
+            ]
+            ws.cases_path.write_text(serialize_eval_cases_jsonl(cases[1:]), encoding="utf-8")
+            prior_id, _ = ws.run_sync_or_start_job(layer="deterministic", split="holdout")
+            prior_report = ws.load_report(prior_id)
+            self.assertTrue(prior_report["passed"])
+            bank = serialize_eval_cases_jsonl(cases)
+            ws.cases_path.write_text(bank, encoding="utf-8")
+
+            for layer in ("retrieval", "e2e"):
+                with self.subTest(layer=layer), patch(
+                    f"support_backend.eval_workspace.run_{layer}_eval",
+                    return_value={"layer": layer, "passed": True},
+                ) as run:
+                    _, started = ws.run_sync_or_start_job(layer=layer, split="holdout")
+                    self.assertIsNotNone(started)
+                    for _ in range(100):
+                        snapshot = ws.get_job_status_snapshot()
+                        if not snapshot["running"]:
+                            break
+                        time.sleep(0.01)
+                    self.assertIsNotNone(snapshot["job"])
+                    self.assertEqual(snapshot["job"]["status"], "failed")
+                    self.assertIn("intent_group 'emergency_shared' leaks across splits", snapshot["job"]["error"])
+                    run.assert_not_called()
+                    self.assertEqual(snapshot["latest_report_id"], prior_id)
+                    self.assertEqual(ws.load_report(prior_id), prior_report)
+                    self.assertEqual([report["report_id"] for report in ws.list_reports()], [prior_id])
+                    self.assertEqual(ws.cases_path.read_text(encoding="utf-8"), bank)
 
     def test_error_redaction_and_thread_start_failure_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

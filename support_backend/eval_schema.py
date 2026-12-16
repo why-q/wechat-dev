@@ -441,7 +441,7 @@ def _scan_corpus_headers(
     try:
         files = list_tier2_source_files(active_corpus, dynamic_corpus_dir=active_dynamic)
     except KnowledgeError as exc:
-        if exc.code != "corpus_empty":
+        if exc.code not in {"corpus_empty", "corpus_missing"}:
             raise
         return []
     entries: list[tuple[str, str, str, str]] = []
@@ -486,7 +486,7 @@ def validate_eval_cases(
     dynamic_presets_dir: Path | None = None,
     split: str = "all",
 ) -> ValidationReport:
-    """Validate selected cases and check IDs and split isolation across the bank."""
+    """Validate the whole bank and report counts and warnings for the selected split."""
     if split != "all" and split not in VALID_SPLITS:
         raise ValueError(f"Unsupported split filter: {split}")
 
@@ -536,15 +536,15 @@ def validate_eval_cases(
             errors.append(f"{case.case_id}: invalid split '{case.split}'")
         intent_splits.setdefault(case.intent_group, set()).add(case.split)
 
-        if split != "all" and case.split != split:
-            continue
-        total_cases += 1
-        if valid_split:
-            split_counts[case.split] += 1
+        selected = split == "all" or case.split == split
+        if selected:
+            total_cases += 1
+            if valid_split:
+                split_counts[case.split] += 1
+            category_counts[case.category] = category_counts.get(case.category, 0) + 1
 
         if case.category not in VALID_CATEGORIES:
             errors.append(f"{case.case_id}: invalid category '{case.category}'")
-        category_counts[case.category] = category_counts.get(case.category, 0) + 1
 
         if case.expected_action not in VALID_ACTIONS:
             errors.append(f"{case.case_id}: invalid expected_action '{case.expected_action}'")
@@ -579,6 +579,8 @@ def validate_eval_cases(
         if case.abstain_reason == "corpus_gap":
             if not case.gap_topic:
                 errors.append(f"{case.case_id}: corpus_gap case requires non-empty gap_topic")
+            if not selected:
+                continue
             keywords = case.gap_keywords or ((case.gap_topic,) if case.gap_topic else ())
             for kw in keywords:
                 norm_kw = normalize_match_text(kw)
@@ -609,6 +611,27 @@ def validate_eval_cases(
         split_counts=split_counts,
         category_counts=category_counts,
     )
+
+
+def validated_eval_cases_for_split(
+    cases: list[EvalCase],
+    *,
+    corpus_dir: Path,
+    dynamic_corpus_dir: Path | None = None,
+    dynamic_presets_dir: Path | None = None,
+    split: str,
+) -> list[EvalCase]:
+    """Reject an invalid bank before selecting cases for a model-backed evaluation."""
+    validation = validate_eval_cases(
+        cases,
+        corpus_dir=corpus_dir,
+        dynamic_corpus_dir=dynamic_corpus_dir,
+        dynamic_presets_dir=dynamic_presets_dir,
+        split=split,
+    )
+    if not validation.ok:
+        raise ValueError("；".join(validation.errors[:3]))
+    return cases if split == "all" else [case for case in cases if case.split == split]
 
 
 def map_pipeline_outcome_to_action(
@@ -919,7 +942,7 @@ def run_deterministic_eval(
     filter_rule_catalog: Any = None,
     split: str = "all",
 ) -> DeterministicEvalSummary:
-    """Layer 1 (0 API calls): check bank structure and run the selected split."""
+    """Layer 1 (0 API calls): validate the whole bank and check the selected split."""
     validation = validate_eval_cases(
         cases,
         corpus_dir=corpus_dir,
