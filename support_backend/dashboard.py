@@ -3800,7 +3800,7 @@ def _build_history_backup_zip(
     media_count = 0
     media_bytes_total = 0
     media_omitted_count = 0
-    asset_count = 0
+    asset_snapshot: dict[str, bytes] = {}
     asset_bytes_total = 0
     empty_categories: list[str] = []
 
@@ -3816,6 +3816,19 @@ def _build_history_backup_zip(
                 counts = store.export_sqlite_backup(sqlite_path, max_bytes=MAX_BACKUP_SQLITE_BYTES)
                 media_epoch = store.maintenance_epoch
                 media_names = store.list_retained_media_storage_names() if include_media else ()
+            # Pin the bounded asset contents before a restore can replace them during compression.
+            if include_assets and asset_dirs:
+                asset_entries, empty_categories = _collect_backup_asset_entries(asset_dirs)
+                for arcname, path in asset_entries.items():
+                    limit = 64 * 1024 if path.name == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
+                    limit = min(limit, _MAX_BACKUP_ASSETS_TOTAL_BYTES - asset_bytes_total)
+                    with path.open("rb") as source:
+                        raw_asset = source.read(limit + 1)
+                    if len(raw_asset) > limit:
+                        raise ValueError("backup_too_large")
+                    asset_snapshot[arcname] = raw_asset
+                    asset_bytes_total += len(raw_asset)
+        asset_count = len(asset_snapshot)
         if sqlite_path.stat().st_size > MAX_BACKUP_SQLITE_BYTES:
             raise ValueError("backup_too_large")
         includes_relay = relay_bytes is not None
@@ -3831,18 +3844,9 @@ def _build_history_backup_zip(
                 zf.writestr("relay-events.jsonl", relay_bytes)
                 relay_bytes = None
 
-            if include_assets and asset_dirs:
-                asset_entries, empty_categories = _collect_backup_asset_entries(asset_dirs)
-                for arcname, path in asset_entries.items():
-                    limit = 64 * 1024 if path.name == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
-                    limit = min(limit, _MAX_BACKUP_ASSETS_TOTAL_BYTES - asset_bytes_total)
-                    with path.open("rb") as source:
-                        raw_asset = source.read(limit + 1)
-                    if len(raw_asset) > limit:
-                        raise ValueError("backup_too_large")
-                    zf.writestr(arcname, raw_asset)
-                    asset_count += 1
-                    asset_bytes_total += len(raw_asset)
+            for arcname, raw_asset in asset_snapshot.items():
+                zf.writestr(arcname, raw_asset)
+            asset_snapshot.clear()
 
             if include_media:
                 media_store = getattr(store, "media_store", None)
