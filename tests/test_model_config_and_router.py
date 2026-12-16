@@ -393,6 +393,25 @@ class TestModelConfig(unittest.TestCase):
                 )
             self.assertEqual(set(reg.get_config().provider_map().keys()), before_pids)
 
+    def test_enabled_requires_json_boolean_for_providers_and_models(self) -> None:
+        provider = {"id": "p", "base_url": "https://example.org/v1", "api_key": "test"}
+        model = {"id": "m", "model_name": "chat", "provider_id": "p"}
+        raw = {"providers": [provider], "models": [model], "slots": {SLOT_TIER2_RAG_CHAT: {"primary": "m"}}}
+        self.assertEqual([item.id for item in ModelsConfig.from_dict(raw).resolve_slot(SLOT_TIER2_RAG_CHAT)], ["m"])
+        for entry in (provider, model):
+            for invalid in ("false", "true", 0, 1, None):
+                with self.subTest(entry=entry["id"], enabled=invalid), patch.dict(entry, enabled=invalid):
+                    with self.assertRaisesRegex(ValueError, "enabled"):
+                        ModelsConfig.from_dict(raw)
+            with patch.dict(entry, enabled=False):
+                self.assertEqual(ModelsConfig.from_dict(raw).resolve_slot(SLOT_TIER2_RAG_CHAT), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = ModelRegistry(Path(tmp) / "models.json", env={})
+            with self.assertRaisesRegex(ValueError, "enabled"):
+                registry.upsert_model_with_custom_provider(provider_raw={**provider, "enabled": "false"}, model_raw=model)
+            self.assertEqual(registry.get_config().providers, ())
+
     def test_models_config_from_dict_strict_root_providers_and_models_validation(self) -> None:
         # Non-object root rejected
         for bad_root in ([], "bad", 123, None):

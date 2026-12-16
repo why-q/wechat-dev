@@ -7,6 +7,8 @@
 
 ## 1. 配置文件结构（`models.json`）
 
+提供商和模型的 `enabled` 默认为 `true`。要停用，请写 `false`，不要加引号。热加载遇到无效配置时，服务继续使用上一次有效的配置。
+
 - **`providers[]`**：`id`、`name`、`protocol`（`openai_chat` | `openai_responses` | `systemone`）、`base_url`、`api_key`、`default_timeout_seconds`、`max_concurrency`（默认 `2`，范围 `1..64`）、`enabled`。
 - **`models[]`**：`id`、`name`、`provider_id`、`model_name`、`capabilities`（`chat` / `decision` / `embedding`）、`reasoning_effort`（`default` | `none` | `low` | `medium` | `high`）、`reasoning_style`（`openai_reasoning_effort` | `deepseek_thinking` | `none`）、`timeout_seconds`、`temperature`、`enabled`。
 - **`slots`**（每个业务槽位配置 `primary` + `fallbacks[]`）：

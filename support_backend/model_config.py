@@ -166,6 +166,13 @@ def normalize_openai_base_url(base_url: str, protocol: str) -> str:
     return clean
 
 
+def _parse_enabled(raw: Mapping[str, Any], label: str) -> bool:
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError(f"{label} 的 enabled 必须为布尔值 true 或 false")
+    return enabled
+
+
 def _parse_max_concurrency(raw: object, *, field_label: str) -> int:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return DEFAULT_PROVIDER_MAX_CONCURRENCY
@@ -259,7 +266,6 @@ class ProviderConfig:
             raw.get("max_concurrency"),
             field_label=f"提供商 {pid} ",
         )
-        enabled = bool(raw.get("enabled", True))
         return cls(
             id=pid,
             name=name,
@@ -268,7 +274,7 @@ class ProviderConfig:
             api_key=api_key,
             default_timeout_seconds=round(timeout, 2),
             max_concurrency=max_concurrency,
-            enabled=enabled,
+            enabled=_parse_enabled(raw, f"提供商 {pid}"),
         )
 
 
@@ -368,7 +374,7 @@ class ModelConfig:
             reasoning_style=style,
             timeout_seconds=timeout_val,
             temperature=temp_val,
-            enabled=bool(raw.get("enabled", True)),
+            enabled=_parse_enabled(raw, f"模型 {mid}"),
         )
 
 
@@ -1038,7 +1044,7 @@ class ModelRegistry:
                     "api_key": str(provider_raw.get("api_key") or ""),
                     "default_timeout_seconds": eff_timeout,
                     "max_concurrency": provider_raw.get("max_concurrency"),
-                    "enabled": bool(provider_raw.get("enabled", True)),
+                    "enabled": provider_raw.get("enabled", True),
                 },
                 allow_private=allow_priv,
             )
