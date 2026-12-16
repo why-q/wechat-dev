@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import html
 import http.client
 import ipaddress
@@ -13,7 +15,8 @@ import socket
 import ssl
 import stat
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -602,6 +605,92 @@ def normalized_url_origin(url: str) -> tuple[str, str, int]:
     host = _normalize_hostname(raw_host) if raw_host else ""
     port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
     return (scheme, host, port)
+
+
+_OPERATION_LOG_LIMIT_BYTES = 8 * 1024 * 1024
+
+
+@contextmanager
+def _open_operation_log(directory_fd: int, name: str) -> Iterator[int]:
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(name, flags, 0o600, dir_fd=directory_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(errno.EINVAL, "operation log must be a regular file with one hard link", name)
+        os.fchmod(fd, 0o600)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _complete_jsonl_size(fd: int) -> int:
+    size = os.fstat(fd).st_size
+    if not size or os.pread(fd, 1, size - 1) == b"\n":
+        return size
+
+    # A killed writer may have left a fragment without the terminating newline.
+    end = size
+    while end:
+        start = max(0, end - 8192)
+        newline = os.pread(fd, end - start, start).rfind(b"\n")
+        if newline >= 0:
+            end = start + newline + 1
+            break
+        end = start
+    os.ftruncate(fd, end)
+    return end
+
+
+def _write_jsonl_line(fd: int, size: int, line: memoryview) -> None:
+    try:
+        while line:
+            written = os.write(fd, line)
+            if not written:
+                raise OSError(errno.EIO, "operation log write made no progress")
+            line = line[written:]
+    except BaseException:
+        os.ftruncate(fd, size)
+        raise
+
+
+def _append_rotating_jsonl(directory_fd: int, name: str, record: dict[str, Any]) -> None:
+    line = memoryview((json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+    if len(line) > _OPERATION_LOG_LIMIT_BYTES:
+        raise OSError(errno.EFBIG, "operation log record exceeds size limit", name)
+
+    # The directory inode stays stable across rotations, so every writer locks the same inode.
+    fcntl.flock(directory_fd, fcntl.LOCK_EX)
+    try:
+        with _open_operation_log(directory_fd, name) as fd:
+            size = _complete_jsonl_size(fd)
+            if size + len(line) <= _OPERATION_LOG_LIMIT_BYTES:
+                _write_jsonl_line(fd, size, line)
+                return
+
+        previous = f"{name}.1"
+        try:
+            info = os.stat(previous, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError(errno.EINVAL, "invalid operation log backup", previous)
+        # Stage the first record before replacing either retained log.
+        pending = f".{name}.next"
+        with _open_operation_log(directory_fd, pending) as fd:
+            try:
+                os.ftruncate(fd, 0)
+                _write_jsonl_line(fd, 0, line)
+                os.replace(name, previous, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                os.replace(pending, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            finally:
+                try:
+                    os.unlink(pending, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
+    finally:
+        fcntl.flock(directory_fd, fcntl.LOCK_UN)
 
 
 def atomic_write_text(

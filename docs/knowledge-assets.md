@@ -47,3 +47,5 @@ rag-poc/.venv/bin/python -m support_backend clean-obsidian examples --out data/c
 - **云托管侧**：需显式配置独立 `WECHAT_ARTICLE_SYNC_TOKEN` 后启用（不复用 `WECHAT_FORWARD_TOKEN`），分页拉取 `freepublish/batchget` 或 `material`。
 - **向后端归档**时，若已拆分令牌，在云托管配置 `WECHAT_ARTICLE_INGEST_TOKEN`，值与后端 `RELAY_ADMIN_TOKEN` 一致。缺省时会沿用 `WECHAT_FORWARD_TOKEN`，仅有回调写入权限的令牌不能归档文章。
 - **自建后端侧**：`POST /relay/articles/ingest`（单包上限 `8 MiB`，需管理 Bearer Token）剥离媒体与噪音转为纯文本 GFM Markdown，注入 YAML frontmatter 后按 `content_sha256` 幂等落盘至 `SUPPORT_ARTICLES_DIR`；`GET /relay/articles` 可查归档列表。
+
+文章同步日志 `sync-runs.jsonl` 和语料操作日志 `promotion-log.jsonl` 各按 8 MiB 轮转，保留当前文件和上一份。需要长期保存操作记录时，请定期另行归档。轮转不影响文章正文、清单或读者历史。

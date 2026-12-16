@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
+import errno
+import json
+import multiprocessing
 import os
 import stat
 import tempfile
@@ -9,8 +13,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from support_backend.knowledge import _open_corpus_directory
 from support_backend.shared import (
     SSRFBlockedError,
+    _append_rotating_jsonl,
     atomic_write_text,
     build_ssrf_safe_httpx_client,
     build_ssrf_safe_opener,
@@ -27,6 +33,136 @@ from support_backend.shared import (
     truncate_utf8,
     validate_http_base_url,
 )
+
+
+def _append_concurrent_operation_records(directory: Path, worker: int) -> None:
+    with _open_corpus_directory(directory) as fd, patch("support_backend.shared._OPERATION_LOG_LIMIT_BYTES", 2048):
+        for number in range(24):
+            _append_rotating_jsonl(fd, "operations.jsonl", {"id": f"{worker}:{number}"})
+
+
+class RotatingOperationLogTests(unittest.TestCase):
+    def test_byte_limit_and_single_backup(self) -> None:
+        limit = 8 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as tmp, _open_corpus_directory(Path(tmp)) as fd:
+            log = Path(tmp) / "operations.jsonl"
+            backup = log.with_suffix(".jsonl.1")
+            record = {"id": 1, "text": "界" * ((limit - 19) // 3) + "x" * ((limit - 19) % 3)}
+
+            _append_rotating_jsonl(fd, log.name, record)
+            self.assertEqual(log.stat().st_size, limit)
+            self.assertFalse(backup.exists())
+            with self.assertRaises(OSError) as error:
+                _append_rotating_jsonl(fd, log.name, {**record, "text": record["text"] + "x"})
+            self.assertEqual(error.exception.errno, errno.EFBIG)
+            self.assertEqual(log.stat().st_size, limit)
+            self.assertFalse(backup.exists())
+
+            record["id"] = 2
+            _append_rotating_jsonl(fd, log.name, record)
+            self.assertEqual(json.loads(backup.read_bytes())["id"], 1)
+            _append_rotating_jsonl(fd, log.name, {"id": 3})
+            self.assertEqual(json.loads(backup.read_bytes())["id"], 2)
+            self.assertEqual(json.loads(log.read_bytes()), {"id": 3})
+            self.assertEqual({p.name for p in Path(tmp).iterdir()}, {log.name, backup.name})
+            self.assertEqual([stat.S_IMODE(p.stat().st_mode) for p in (log, backup)], [0o600, 0o600])
+
+    def test_legacy_oversized_log_is_archived_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _open_corpus_directory(Path(tmp)) as fd:
+            log = Path(tmp) / "operations.jsonl"
+            old = b'{"id":1}\n' * 3
+            log.write_bytes(old)
+            with patch("support_backend.shared._OPERATION_LOG_LIMIT_BYTES", 20):
+                _append_rotating_jsonl(fd, log.name, {"id": 2})
+            self.assertEqual(log.with_suffix(".jsonl.1").read_bytes(), old)
+            self.assertEqual(json.loads(log.read_bytes()), {"id": 2})
+
+    def test_concurrent_processes_keep_every_record_across_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            log = directory / "operations.jsonl"
+            seed = b'{"id":"' + b"x" * (2048 - 10) + b'"}\n'
+            log.write_bytes(seed)
+            with ProcessPoolExecutor(max_workers=4, mp_context=multiprocessing.get_context("spawn")) as pool:
+                for future in [pool.submit(_append_concurrent_operation_records, directory, i) for i in range(4)]:
+                    future.result(timeout=10)
+            self.assertEqual(log.with_suffix(".jsonl.1").read_bytes(), seed)
+            records = [json.loads(line)["id"] for line in log.read_bytes().splitlines()]
+            self.assertCountEqual(records, [f"{worker}:{number}" for worker in range(4) for number in range(24)])
+
+    def test_short_writes_retry_and_failed_appends_restore_complete_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _open_corpus_directory(Path(tmp)) as fd:
+            log = Path(tmp) / "operations.jsonl"
+            log.write_bytes(b'{"id":1}\n{"interrupted":')
+            write = os.write
+
+            def write_part(target_fd, data):
+                return write(target_fd, data[:3])
+
+            with patch("support_backend.shared.os.write", side_effect=write_part):
+                _append_rotating_jsonl(fd, log.name, {"id": 2})
+            before = b'{"id":1}\n{"id":2}\n'
+            self.assertEqual(log.read_bytes(), before)
+
+            first_write = True
+
+            def write_then_fail(target_fd, data):
+                nonlocal first_write
+                if first_write:
+                    first_write = False
+                    return write_part(target_fd, data)
+                raise OSError(errno.ENOSPC, "disk full")
+
+            with patch("support_backend.shared.os.write", side_effect=write_then_fail), self.assertRaises(OSError) as error:
+                _append_rotating_jsonl(fd, log.name, {"id": 3})
+            self.assertEqual(error.exception.errno, errno.ENOSPC)
+            self.assertEqual(log.read_bytes(), before)
+
+    def test_failed_write_during_rollover_preserves_both_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _open_corpus_directory(Path(tmp)) as fd:
+            directory = Path(tmp)
+            log = directory / "operations.jsonl"
+            backup = log.with_suffix(".jsonl.1")
+            before = b'{"id":2}\n'
+            previous = b'{"id":1}\n'
+            log.write_bytes(before)
+            backup.write_bytes(previous)
+            with patch("support_backend.shared._OPERATION_LOG_LIMIT_BYTES", len(before)):
+                with patch("support_backend.shared.os.write", side_effect=OSError(errno.ENOSPC, "disk full")):
+                    with self.assertRaises(OSError) as error:
+                        _append_rotating_jsonl(fd, log.name, {"id": 3})
+                self.assertEqual(error.exception.errno, errno.ENOSPC)
+                self.assertEqual(log.read_bytes(), before)
+                self.assertEqual(backup.read_bytes(), previous)
+                self.assertEqual({p.name for p in directory.iterdir()}, {log.name, backup.name})
+
+                _append_rotating_jsonl(fd, log.name, {"id": 3})
+            self.assertEqual(json.loads(log.read_bytes()), {"id": 3})
+            self.assertEqual(backup.read_bytes(), before)
+
+    def test_refuses_linked_log_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "logs"
+            directory.mkdir()
+            target = root / "target"
+            target.write_bytes(b"protected\n")
+            log = directory / "operations.jsonl"
+            backup = log.with_suffix(".jsonl.1")
+            with _open_corpus_directory(directory) as fd:
+                for link in (log.symlink_to, log.hardlink_to):
+                    link(target)
+                    with self.assertRaises(OSError):
+                        _append_rotating_jsonl(fd, log.name, {"id": 1})
+                    log.unlink()
+                _append_rotating_jsonl(fd, log.name, {"id": 1})
+                backup.symlink_to(target)
+                with patch("support_backend.shared._OPERATION_LOG_LIMIT_BYTES", log.stat().st_size):
+                    with self.assertRaises(OSError):
+                        _append_rotating_jsonl(fd, log.name, {"id": 2})
+                self.assertEqual(json.loads(log.read_bytes()), {"id": 1})
+                self.assertTrue(backup.is_symlink())
+            self.assertEqual(target.read_bytes(), b"protected\n")
 
 
 class SharedHelpersTests(unittest.TestCase):

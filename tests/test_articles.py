@@ -378,6 +378,17 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
         runs = (self.articles_dir / "sync-runs.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(runs), 3)
 
+    def test_ingest_rotates_sync_run_log_without_changing_the_manifest(self):
+        self.store.ingest_articles([], sync_run_id="run-1")
+        log = self.articles_dir / "sync-runs.jsonl"
+        before = log.read_bytes()
+        manifest = self.store.manifest_path.read_bytes()
+        with patch("support_backend.shared._OPERATION_LOG_LIMIT_BYTES", len(before)):
+            self.store.ingest_articles([], sync_run_id="run-2")
+        self.assertEqual(log.with_suffix(".jsonl.1").read_bytes(), before)
+        self.assertEqual(json.loads(log.read_bytes())["sync_run_id"], "run-2")
+        self.assertEqual(self.store.manifest_path.read_bytes(), manifest)
+
     def test_manifest_write_failure_preserves_same_filename_update(self):
         article = {"article_id": "same", "title": "入馆须知", "content": "<p>原正文</p>"}
         original = self.store.ingest_payload({"articles": [article]})

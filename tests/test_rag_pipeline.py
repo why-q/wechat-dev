@@ -129,6 +129,28 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.store.close()
         self.tmpdir.cleanup()
 
+    def test_corpus_writes_rotate_the_promotion_log(self):
+        body = "---\ntitle: 测试文章\n---\n\n这是一篇测试文章的正文。\n"
+        self.dynamic_corpus_dir.chmod(0o750)
+        first, _ = self.manager.write_corpus_document("9. 甲.md", body, actor="test")
+        log = self.dynamic_corpus_dir / "promotion-log.jsonl"
+        before = log.read_bytes()
+        with patch("support_backend.shared._OPERATION_LOG_LIMIT_BYTES", len(before)):
+            second, _ = self.manager.write_corpus_document("9. 乙.md", body, actor="test")
+        self.assertEqual(log.with_suffix(".jsonl.1").read_bytes(), before)
+        self.assertEqual(json.loads(log.read_bytes())["file"], second.name)
+        self.assertEqual(first.read_text(encoding="utf-8"), second.read_text(encoding="utf-8"))
+        self.assertEqual(self.dynamic_corpus_dir.stat().st_mode & 0o777, 0o750)
+
+    def test_corpus_audit_does_not_follow_a_linked_directory(self):
+        alias = self.dynamic_corpus_dir.with_name("corpus-link")
+        alias.symlink_to(self.dynamic_corpus_dir, target_is_directory=True)
+        self.manager.dynamic_corpus_dir = alias
+        body = "---\ntitle: 测试文章\n---\n\n这是一篇测试文章的正文。\n"
+        target, _ = self.manager.write_corpus_document("9. 测试.md", body, actor="test")
+        self.assertEqual(target.read_text(encoding="utf-8"), body)
+        self.assertFalse((self.dynamic_corpus_dir / "promotion-log.jsonl").exists())
+
     def test_promote_staged_to_tier2_triggers_async_rebuild_and_hot_reload(self):
         saved = save_uploaded_markdown_files(
             self.staged_dir,

@@ -27,7 +27,8 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from html_to_markdown import ConversionOptions, InlineDataMedia, convert as html_to_md_convert
 import yaml
 
-from .shared import atomic_write_text
+from .knowledge import _open_corpus_directory
+from .shared import _append_rotating_jsonl, atomic_write_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -984,18 +985,8 @@ class ArticleArchiveStore:
             return dict(updated_entry)
 
     def _append_run_log_unlocked(self, record: dict[str, Any]) -> None:
-        self._ensure_dir()
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-        fd = os.open(
-            self.runs_log_path,
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-            0o600,
-        )
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, line.encode("utf-8"))
-        finally:
-            os.close(fd)
+        with _open_corpus_directory(self.runs_log_path.parent) as directory_fd:
+            _append_rotating_jsonl(directory_fd, self.runs_log_path.name, record)
 
     def ingest_payload(
         self,

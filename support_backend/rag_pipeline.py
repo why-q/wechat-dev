@@ -17,7 +17,6 @@ from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import inspect
-import json
 import logging
 import os
 from pathlib import Path
@@ -45,7 +44,7 @@ from .knowledge import KnowledgeError, _open_corpus_directory, _open_corpus_file
 from .preset_workflow import generate_preset_proposal
 from .presets import PresetCatalog, split_frontmatter
 from .runtime_logs import format_exception_detail, log_error, log_info
-from .shared import atomic_write_text
+from .shared import _append_rotating_jsonl, atomic_write_text
 
 
 UTC_PLUS_8 = timezone(timedelta(hours=8))
@@ -66,14 +65,8 @@ def _now_utc8_iso() -> str:
 
 
 def _append_audit_jsonl(path: Path, record: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, line.encode("utf-8"))
-    finally:
-        os.close(fd)
+    with _open_corpus_directory(path.parent, create=True) as directory_fd:
+        _append_rotating_jsonl(directory_fd, path.name, record)
 
 
 def safe_promoted_filename(prefix: str, title: str, *, seed: str = "") -> str:
